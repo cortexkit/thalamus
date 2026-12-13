@@ -10,6 +10,7 @@ use crate::claude_code::gateway::{
     GatewaySessions, MainRequest, RenderPlan, MAX_STEPS_REACHED, OUTPUT_CAP_CONTINUATION,
     OUTPUT_LIMIT_REACHED,
 };
+use serde_json::json;
 
 /// Wait until `run` is no longer `state`, reading the session file and observing the
 /// session meanwhile, and return its status.

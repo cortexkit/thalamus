@@ -1,4 +1,5 @@
-use super::*;
+use crate::runner::store::entry_codec::anthropic::Anthropic;
+use crate::runner::store::entry_codec::EntryCodec;
 use serde_json::json;
 
 #[test]
@@ -7,7 +8,7 @@ fn a_body_names_no_id_so_its_id_comes_from_the_index() {
     let decoded = Anthropic.decode(&message);
     assert_eq!(decoded.mid, None);
     assert!(Anthropic.ids_from_index());
-    let decoded = super::super::decode_with_id(&Anthropic, &message, "abc.1");
+    let decoded = crate::runner::store::entry_codec::decode_with_id(&Anthropic, &message, "abc.1");
     assert_eq!(decoded.mid, Some("abc.1"));
     assert_eq!(decoded.role, Some("user"));
     assert!(decoded.turn);
@@ -15,9 +16,11 @@ fn a_body_names_no_id_so_its_id_comes_from_the_index() {
     // stays visible to the caller's check.
     let pi_row = json!({"type": "message", "id": "e1", "timestamp": "2026-11-04T04:00:00.250Z",
         "message": {"role": "user", "content": "hi"}});
-    let pi = super::super::for_profile(crate::compaction::PI_SERIALIZER_PROFILE).unwrap();
+    let pi =
+        crate::runner::store::entry_codec::for_profile(crate::compaction::PI_SERIALIZER_PROFILE)
+            .unwrap();
     assert_eq!(
-        super::super::decode_with_id(pi, &pi_row, "other").mid,
+        crate::runner::store::entry_codec::decode_with_id(pi, &pi_row, "other").mid,
         Some("e1")
     );
 }

@@ -2125,6 +2125,7 @@ mod tests {
     use super::*;
     use super::{bring_in_failure, runs_first_request, BUSY_PASS};
     use crate::runner::stand_in::{fixture, owner, Fixture};
+    use crate::RunnerAssembly;
 
     include!("compaction_away_tests.rs");
     include!("loader_tests.rs");
@@ -4032,7 +4033,7 @@ mod tests {
             "PRE_USER_DEADLINE_MS",
         );
         let cap = declared_ms(
-            include_str!("../runner/step_transform.rs"),
+            include_str!("../../../thalamus-harness-runner/src/runner/step_transform.rs"),
             "ENGINE_HOOK_CAP_MS",
         );
         let room = 1_000;

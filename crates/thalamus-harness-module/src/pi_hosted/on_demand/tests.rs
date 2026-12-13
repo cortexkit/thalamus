@@ -7,6 +7,7 @@ use crate::pi_hosted::tests::{home_with, settings, Layout};
 use crate::runner::host::Host;
 use crate::runner::plan::{HeadPlan, HeadPlanSource};
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::StoreAssembly;
 use futures_util::FutureExt;
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
@@ -121,7 +122,8 @@ impl Rig {
         std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
         let f = fixture();
         let host = settings.host.clone();
-        *f.host.room_host.lock().unwrap() = Some(host.clone());
+        *f.host.room_host.lock().unwrap() =
+            Some(host.clone() as Arc<dyn crate::runner::host::Host>);
         let endpoint = Endpoint::new(
             f.runner.clone(),
             host.clone(),

@@ -2,6 +2,7 @@
 //! the recording leaves Claude Code's interrupt marker in the stopped prompt's message,
 //! which Claude Code sends merged with the prompt as one blob.
 use super::*;
+use serde_json::json;
 
 /// Every read the facts could appear on, as `(session.read with display facts, the same
 /// read in descriptors mode, raw session.history, display session.history)`.

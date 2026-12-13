@@ -1,6 +1,14 @@
 //! What a module restart's recovery and a closed route leave behind.
-use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::*;
+use crate::runner::*;
+use crate::RunnerAssembly;
+use cortexkit_role_llm_runner::run::interrupt_reasons::HOST_EXITED;
+use cortexkit_role_llm_runner::run::interrupt_reasons::RUNNER_SHUTDOWN;
+use serde_json::json;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 fn request_frame(channel: u16, corr: u64, body: Value) -> subc_protocol::Frame {
     subc_protocol::Frame::build(
@@ -376,7 +384,7 @@ async fn a_cancelled_subscription_is_answered_with_a_terminal_frame() {
 /// exit twice still leaves one run to continue.
 #[tokio::test]
 async fn a_held_hosts_end_pauses_only_its_taken_runs() {
-    use super::held_ends::{HeldHost, HOLDER_LOST, KEEPER_LOST};
+    use crate::runner::held_ends::{HeldHost, HOLDER_LOST, KEEPER_LOST};
     let mut f = fixture();
     let sent = f
         .call(&owner(), "session.send", send("hello", "a"))
@@ -444,8 +452,9 @@ async fn a_missed_stop_seal_does_not_discard_a_provider_error_reply() {
 }
 
 async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
-    use super::held_ends::{reason_of, HeldHost};
+    use crate::held_exit::reason_of;
     use crate::opencode2::driver::store_rows;
+    use crate::runner::held_ends::HeldHost;
     use thalamus_holder::record::ExitReason;
 
     let mut f = fixture();
@@ -560,7 +569,8 @@ async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
 /// Each end a holder records maps to the one run reason it means.
 #[test]
 fn each_recorded_holder_end_maps_to_its_run_reason() {
-    use super::held_ends::{reason_of, HOST_GONE_AT_START, KEEPER_LOST};
+    use crate::held_exit::reason_of;
+    use crate::runner::held_ends::{HOST_GONE_AT_START, KEEPER_LOST};
     use thalamus_holder::record::ExitReason;
     for (recorded, reason) in [
         (Some(ExitReason::HostExited), HOST_EXITED),
@@ -571,7 +581,7 @@ fn each_recorded_holder_end_maps_to_its_run_reason() {
     ] {
         assert_eq!(reason_of(recorded), reason, "{recorded:?}");
     }
-    assert_eq!(super::held_ends::HOLDER_LOST, "holder_lost");
+    assert_eq!(crate::runner::held_ends::HOLDER_LOST, "holder_lost");
     assert_eq!(KEEPER_LOST, "keeper_lost");
     assert_eq!(HOST_GONE_AT_START, "host_gone_at_start");
 }
@@ -627,7 +637,7 @@ async fn a_harness_seal_pauses_only_that_harness_runs() {
         .unwrap();
     assert_eq!(active["state"], "active", "{active}");
     f.runner
-        .shutdown_harness(crate::claude_code::HARNESS)
+        .shutdown_harness(crate::runner::host::CLAUDE_CODE)
         .await
         .unwrap();
     assert_eq!(
@@ -637,7 +647,7 @@ async fn a_harness_seal_pauses_only_that_harness_runs() {
         active
     );
     f.runner
-        .shutdown_harness(crate::opencode2::HARNESS)
+        .shutdown_harness(crate::runner::host::OPENCODE2)
         .await
         .unwrap();
     let paused = f.call(&owner(), "run.status", params).await.unwrap();
@@ -882,7 +892,7 @@ async fn disabled_carried_opencode_is_stopped_and_removed_and_its_run_waits_for_
     );
     let refused = opened
         .runner
-        .host_for_harness(crate::opencode2::HARNESS)
+        .host_for_harness(crate::runner::host::OPENCODE2)
         .err()
         .unwrap();
     assert_eq!(

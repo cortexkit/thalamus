@@ -1,0 +1,1495 @@
+//! Translate a frozen head into a pending admission on another harness.
+
+pub mod app;
+pub mod broca;
+pub mod files;
+pub mod mapping;
+pub mod move_in;
+mod reset;
+pub mod reverse;
+pub mod spool;
+pub mod state;
+pub mod transcript;
+
+use super::{
+    agent_data::{durable_reason, reason},
+    host::{CLAUDE_CODE, OPENCODE2},
+    move_hosts::{self, MoveHosts, OpenCodeMove},
+    route_session_ref,
+    store::message_numbers::{Numbers, Stored},
+    Refusal, Runner, SessionRecord,
+};
+use crate::{agent_data::cuts, neutral::views::Moved, runner_snapshot};
+#[cfg(any(test, feature = "test-seams"))]
+pub use app::test_moved_view_receipt;
+pub use app::{admit, serve_route};
+use cortexkit_role_agent_data::refs::{is_session_ref, Ref, Refs};
+use files::Files;
+use move_in::{MoveIn, Setup};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+pub(crate) use state::{active_holds, owns_cut};
+use state::{Intent, Phase};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{self, BufWriter, Write},
+    path::PathBuf,
+    sync::Arc,
+};
+use transcript::{Finished, MoveList, Transcript};
+use uuid::Uuid;
+
+pub const TRANSLATE: &str = "harness_move.translate";
+pub const ABORT: &str = "harness_move.abort";
+pub const FREEZE: &str = "harness_move.freeze";
+pub const LIST_PAGE: &str = "harness_move.list_page";
+pub const INSTALL_VIEW: &str = "harness_move.install_view";
+pub const RESET_DESTINATION: &str = "harness_move.reset_destination";
+pub const SOURCE_PAGE: usize = 16;
+const SOURCE_PAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const STAGING_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    ToClaude,
+    ToOpenCode,
+}
+
+pub struct Target {
+    direction: Direction,
+    id: Uuid,
+    limits: Option<(u64, u64)>,
+}
+
+impl Direction {
+    fn for_target(harness: &str) -> Result<Self, Refusal> {
+        match harness {
+            CLAUDE_CODE => Ok(Self::ToClaude),
+            OPENCODE2 => Ok(Self::ToOpenCode),
+            _ => Err(unsupported(
+                "only OpenCode 2 and Claude Code heads can be translated",
+            )),
+        }
+    }
+
+    pub fn target(self) -> &'static str {
+        match self {
+            Self::ToClaude => CLAUDE_CODE,
+            Self::ToOpenCode => OPENCODE2,
+        }
+    }
+
+    pub fn source(self) -> &'static str {
+        match self {
+            Self::ToClaude => OPENCODE2,
+            Self::ToOpenCode => CLAUDE_CODE,
+        }
+    }
+
+    pub fn native(self, id: Uuid) -> String {
+        match self {
+            Self::ToClaude => id.to_string(),
+            Self::ToOpenCode => format!("ses_{}", id.simple()),
+        }
+    }
+
+    fn reference(self, id: Uuid) -> String {
+        route_session_ref(self.target(), &self.native(id))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Translate {
+    pub session_ref: String,
+    pub to: String,
+    pub model: move_in::Model,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_mid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Abort {
+    pub session_ref: String,
+}
+
+#[derive(Deserialize)]
+struct Body {
+    method: String,
+    params: Value,
+}
+
+pub fn operation(bytes: &[u8]) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Method<'a> {
+        #[serde(borrow)]
+        method: &'a str,
+    }
+    match serde_json::from_slice::<Method<'_>>(bytes).ok()?.method {
+        TRANSLATE => Some(TRANSLATE),
+        ABORT => Some(ABORT),
+        FREEZE => Some(FREEZE),
+        LIST_PAGE => Some(LIST_PAGE),
+        INSTALL_VIEW => Some(INSTALL_VIEW),
+        RESET_DESTINATION => Some(RESET_DESTINATION),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+pub async fn serve(runner: &Runner, bytes: &[u8]) -> Result<Value, Refusal> {
+    serve_operator(runner, bytes).await
+}
+
+async fn serve_operator(runner: &Runner, bytes: &[u8]) -> Result<Value, Refusal> {
+    let body: Body = serde_json::from_slice(bytes).map_err(invalid)?;
+    match body.method.as_str() {
+        TRANSLATE => {
+            runner
+                .translate(serde_json::from_value(body.params).map_err(invalid)?)
+                .await
+        }
+        ABORT => {
+            runner
+                .abort_translation(serde_json::from_value(body.params).map_err(invalid)?)
+                .await
+        }
+        RESET_DESTINATION => {
+            runner
+                .reset_destination(serde_json::from_value(body.params).map_err(invalid)?)
+                .await
+        }
+        _ => Err(invalid("unknown harness_move method")),
+    }
+}
+
+fn invalid(why: impl std::fmt::Display) -> Refusal {
+    Refusal::new("invalid_request", &why.to_string(), None)
+}
+
+fn invalid_session_name(message: &str) -> Refusal {
+    Refusal::new("invalid_params", message, None)
+}
+
+fn destination_held() -> Refusal {
+    Refusal::new("held", "the destination session name is already held", None)
+}
+
+fn moving() -> Refusal {
+    Refusal::new(
+        "session_moving",
+        "Another harness move is already open for this chat.",
+        None,
+    )
+}
+
+fn unavailable(why: impl std::fmt::Display) -> Refusal {
+    Refusal::new("unavailable", &why.to_string(), None)
+}
+
+fn unsupported(why: &str) -> Refusal {
+    Refusal::new("harness_move_not_supported", why, None)
+}
+
+pub fn disabled_target(direction: Direction) -> Refusal {
+    let name = match direction {
+        Direction::ToClaude => "Claude Code",
+        Direction::ToOpenCode => "OpenCode 2",
+    };
+    unavailable(format!("the {name} host is not enabled"))
+}
+
+enum Destination<'a, W> {
+    Claude(mapping::Mapping, Transcript<'a, W>),
+    OpenCode(reverse::Transcript<'a, W>),
+}
+
+impl<'a, W: Write> Destination<'a, W> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        out: W,
+        reference: &'a str,
+        source: &'a SessionRecord,
+        target: &Target,
+        setup: &Setup,
+        list: MoveList,
+        claude_cwd: &'a str,
+        hosts: &'a dyn MoveHosts,
+    ) -> Result<Self, Refusal> {
+        match target.direction {
+            Direction::ToClaude => Ok(Self::Claude(
+                mapping::Mapping::new(hosts.claude_journal_format().line_limit),
+                Transcript::new(out, target.id, claude_cwd, list, hosts),
+            )),
+            Direction::ToOpenCode => Ok(Self::OpenCode(
+                reverse::Transcript::new(
+                    out,
+                    reference,
+                    target.id,
+                    source,
+                    &setup.model,
+                    list,
+                    hosts,
+                )
+                .map_err(unavailable)?,
+            )),
+        }
+    }
+
+    fn push(
+        &mut self,
+        source: mapping::Source,
+        body: Option<&Value>,
+        rides: BTreeMap<String, String>,
+    ) -> Result<(), Refusal> {
+        match self {
+            Self::Claude(mapping, transcript) => {
+                for row in mapping
+                    .push(
+                        source,
+                        body.expect("forward mapping reads runner rows"),
+                        rides,
+                        transcript.spool(),
+                    )
+                    .map_err(unavailable)?
+                {
+                    transcript.push(row).map_err(unavailable)?;
+                }
+            }
+            Self::OpenCode(transcript) => transcript.push(source, body).map_err(unavailable)?,
+        }
+        Ok(())
+    }
+
+    fn finish(self, numbers: Numbers) -> Result<Finished, Refusal> {
+        match self {
+            Self::Claude(mut mapping, mut transcript) => {
+                for row in mapping.finish() {
+                    transcript.push(row).map_err(unavailable)?;
+                }
+                transcript.finish(numbers)
+            }
+            Self::OpenCode(transcript) => transcript.finish(numbers),
+        }
+        .map_err(unavailable)
+    }
+}
+
+fn recorded_model_mismatch() -> Refusal {
+    Refusal::new(
+        "harness_move_plan_mismatch",
+        "a translation is already recorded for another target model",
+        Some(json!({"field":"model"})),
+    )
+}
+
+fn source_ref(reference: &str) -> Result<(), Refusal> {
+    if is_session_ref(reference) {
+        Ok(())
+    } else {
+        Err(invalid("session_ref must be a hosted session reference"))
+    }
+}
+
+fn source_refs(reference: &str, harness: &str) -> rusqlite::Result<Refs> {
+    let kind = crate::agent_data::REF_KINDS
+        .iter()
+        .find(|(candidate, _)| *candidate == harness)
+        .map(|(_, kind)| *kind)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    vec![Ref::new(kind, reference)]
+        .try_into()
+        .map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
+pub struct Head {
+    pub session: SessionRecord,
+    first: u64,
+    end: u64,
+    pub newest: Option<String>,
+}
+
+impl Head {
+    pub fn read(
+        tx: &super::store::Tx<'_>,
+        direction: Direction,
+    ) -> rusqlite::Result<Result<Self, Refusal>> {
+        Self::read_source(tx, Some(direction.source()))
+    }
+
+    fn read_source(
+        tx: &super::store::Tx<'_>,
+        harness: Option<&str>,
+    ) -> rusqlite::Result<Result<Self, Refusal>> {
+        let session = tx.session::<SessionRecord>()?;
+        let Some(session) = session.filter(crate::agent_streams::is_agent_head) else {
+            return Ok(Err(Refusal::new(
+                "session_not_found",
+                "the runner does not hold this agent head",
+                None,
+            )));
+        };
+        if let Some(harness) = harness.filter(|harness| session.harness != *harness) {
+            return Ok(Err(unsupported(&format!(
+                "this translation requires a {harness} source"
+            ))));
+        }
+        let entries = tx.entry_catalog(&session.lineage)?;
+        Ok(Ok(Self {
+            session,
+            first: entries.first_ordinal,
+            end: entries.end,
+            newest: entries.last_mid,
+        }))
+    }
+
+    fn through_refusal(&self, through: Option<&str>) -> Option<Refusal> {
+        through
+            .filter(|mid| self.newest.as_deref() != Some(*mid))
+            .map(|_| {
+                let newest = self.newest.as_deref().unwrap_or("no message");
+                Refusal::new(
+                    "harness_move_newer_message",
+                    &format!("the fenced source's newest message is {newest}"),
+                    Some(json!({"newest_mid": self.newest})),
+                )
+            })
+    }
+
+    /// The idle head's last entry must be an assistant answer. A user tail would
+    /// merge with the next prompt on resume and lose its entry id and old numbers.
+    pub fn tail_refusal(&self, translated: &Finished) -> Option<Refusal> {
+        if translated.tail_has_tools {
+            return Some(Refusal::new(
+                "harness_move_newest_has_tools",
+                "the newest entry has tool calls or tool results across the cut",
+                None,
+            ));
+        }
+        (translated.cut.is_none()
+            || translated.tail_role != Some(mapping::Role::Assistant)
+            || self.newest.as_deref() != translated.tail_source.as_ref().map(|s| s.mid.as_str()))
+        .then(|| {
+            Refusal::new(
+                "harness_move_newest_not_standalone",
+                "the newest message must map to a standalone assistant entry after a nonempty cut",
+                None,
+            )
+        })
+    }
+}
+
+pub use state::{
+    admission, commit, committed_source, retiring_source, seed, seed_with_floor, Ready,
+};
+
+impl Runner {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn test_move_artifacts(&self, reference: &str) -> Value {
+        let (intent, _, _) = self
+            .store
+            .read(reference, |tx| state::at_source(tx.tx, reference))
+            .unwrap()
+            .unwrap();
+        intent.answer(&Files::new(
+            self.move_root().unwrap(),
+            &intent,
+            self.move_hosts.as_ref(),
+        ))
+    }
+
+    pub(super) fn is_releasable_harness_source(
+        &self,
+        reference: &str,
+    ) -> Result<bool, super::Error> {
+        self.store.read(reference, |tx| {
+            Ok(state::release_cut(tx.tx, reference)?.is_some())
+        })
+    }
+
+    pub(super) fn cleanup_released_harness_source(&self, reference: &str) -> Result<(), Refusal> {
+        if let Some(record) = self
+            .store
+            .read(reference, |tx| broca::at_source(tx.tx, reference))?
+        {
+            return self.remove_broca_translation(reference, &record, false);
+        }
+        let Some((intent, ready)) = self
+            .store
+            .read(reference, |tx| committed_source(tx.tx, reference))?
+        else {
+            return Ok(());
+        };
+        let files = Files::new(self.move_root()?, &intent, self.move_hosts.as_ref());
+        files.remove_list(&ready.list)?;
+        files.clear_staging()?;
+        let cut = intent.cut_id();
+        self.store
+            .cuts
+            .db
+            .with_conn_fenced(|tx| {
+                crate::agent_data::fences::remove(tx, &cut)?;
+                tx.execute("DELETE FROM runner_move_cut WHERE cut_id=?1", [&cut])?;
+                Ok(())
+            })
+            .map_err(unavailable)?;
+        self.store.cuts.gate.thaw(&cut, [reference]);
+        self.store.cuts.gate.lift_hold(&cut, reference);
+        Ok(())
+    }
+
+    pub fn translated_marker_cut(&self, reference: &str) -> Result<Option<String>, Refusal> {
+        self.store
+            .read(reference, |tx| {
+                let Some(session) = tx.session::<SessionRecord>()? else {
+                    return Ok(None);
+                };
+                state::seed(tx.tx, reference, &session.lineage)
+                    .map(|seed| seed.map(|seed| seed.cut))
+            })
+            .map_err(Into::into)
+    }
+    pub fn set_harness_move_root(&self, root: PathBuf) {
+        if let Err(error) = files::clean_previews(&root, true) {
+            tracing::warn!(%error, "could not clear harness move previews at startup");
+        }
+        if let Err(refusal) = files::clean_stale_spools(&root, |id| {
+            self.store
+                .cuts
+                .db
+                .with_read(|tx| state::has_staging(tx, id))
+                .map_err(unavailable)
+        }) {
+            tracing::warn!(reason = %refusal.message, "could not remove stale harness move staging at startup");
+        }
+        let _ = self.harness_move_root.set(root);
+    }
+
+    pub fn expire_harness_move_previews(&self) {
+        if let Some(root) = self.harness_move_root.get() {
+            if let Err(error) = files::clean_previews(root, false) {
+                tracing::warn!(%error, "could not remove old harness move previews");
+            }
+        }
+    }
+
+    pub(super) fn move_root(&self) -> Result<&std::path::Path, Refusal> {
+        self.harness_move_root
+            .get()
+            .map(PathBuf::as_path)
+            .ok_or_else(|| unavailable("no harness move data directory"))
+    }
+
+    pub async fn validate_claude_move_attachment(
+        &self,
+        intent: &Intent,
+        ready: &Ready,
+        content: Option<&super::store::harness_content::ContentLocator>,
+    ) -> Result<(), Refusal> {
+        use super::store::harness_content::ContentLocator;
+        if intent.direction() != Direction::ToClaude {
+            return Ok(());
+        }
+        let files = Files::new(self.move_root()?, intent, self.move_hosts.as_ref());
+        let expected = files.file.expect("Claude moves publish a journal");
+        if !matches!(content, Some(ContentLocator::ClaudeCode {file, session})
+            if *file == expected && *session == intent.native())
+        {
+            return Err(unavailable(
+                "Claude Code did not attach the staged journal; abort is still available",
+            ));
+        }
+        let seal = ready.journal.clone();
+        // The Ready record binds the translated cut and tail to these sealed bytes.
+        let matches = tokio::task::spawn_blocking(move || seal.open(&expected).is_ok())
+            .await
+            .map_err(unavailable)?;
+        if !matches {
+            return Err(unavailable(
+                "Claude Code's staged journal is missing or changed; abort is still available",
+            ));
+        }
+        Ok(())
+    }
+
+    fn move_opencode(&self) -> Result<&dyn MoveHosts, Refusal> {
+        self.move_hosts
+            .has_opencode2()
+            .then_some(self.move_hosts.as_ref())
+            .ok_or_else(|| disabled_target(Direction::ToOpenCode))
+    }
+
+    pub async fn move_target(
+        &self,
+        direction: Direction,
+        id: Uuid,
+        source: &SessionRecord,
+        setup: &Setup,
+        preview: bool,
+    ) -> Result<Target, Refusal> {
+        let model = setup.model.open();
+        if preview
+            && direction == Direction::ToOpenCode
+            && !self.hosts.contains_key(direction.target())
+        {
+            return Ok(Target {
+                direction,
+                id,
+                limits: None,
+            });
+        }
+        let limits = match direction {
+            Direction::ToClaude => self.move_hosts.claude_limits(&model),
+            Direction::ToOpenCode => self
+                .move_opencode()?
+                .opencode_limits(&model, &source.project_root)
+                .await
+                .map_err(|_| unavailable("the OpenCode 2 model catalog is not available"))?,
+        }
+        .ok_or_else(|| {
+            Refusal::new(
+                "invalid_params",
+                "the destination host does not report limits for the target model",
+                Some(json!({"field":"model"})),
+            )
+        })?;
+        Ok(Target {
+            direction,
+            id,
+            limits: Some(limits),
+        })
+    }
+
+    pub async fn translate(&self, request: Translate) -> Result<Value, Refusal> {
+        self.translate_for(request, false).await
+    }
+
+    async fn translate_for(&self, request: Translate, app: bool) -> Result<Value, Refusal> {
+        source_ref(&request.session_ref)?;
+        if request.to == broca::HARNESS {
+            return if app {
+                self.translate_broca(request).await
+            } else {
+                Err(unsupported(
+                    "Model Runner moves require the app's frozen session route",
+                ))
+            };
+        }
+        let direction = Direction::for_target(&request.to)?;
+        let destination = match (direction, request.session_name.as_deref()) {
+            (Direction::ToClaude, Some(name)) if crate::moved_view::valid_session_name(name) => {
+                Some(route_session_ref(direction.target(), name))
+            }
+            (Direction::ToClaude, Some(_)) => {
+                return Err(invalid_session_name(
+                    "session_name must be 1 to 128 ASCII letters, digits, underscores or hyphens",
+                ));
+            }
+            (Direction::ToClaude, None) => {
+                return Err(invalid_session_name(
+                    "Claude Code moves require session_name",
+                ));
+            }
+            (Direction::ToOpenCode, Some(_)) => {
+                return Err(invalid_session_name(
+                    "OpenCode 2 moves do not take session_name",
+                ));
+            }
+            (Direction::ToOpenCode, None) => None,
+        };
+        if direction == Direction::ToClaude
+            && (request.model.provider != "anthropic"
+                || self
+                    .move_hosts
+                    .claude_limits(&request.model.open())
+                    .is_none())
+        {
+            return Err(Refusal::new(
+                "invalid_params",
+                "the target must be an Anthropic model whose limits Claude Code reports",
+                Some(json!({"field":"model"})),
+            ));
+        }
+        if request.through_mid.as_deref() == Some("")
+            || (!request.dry_run && request.through_mid.is_none())
+        {
+            return Err(invalid(
+                "through_mid must name the newest source message after wrap-up",
+            ));
+        }
+        let root = self.move_root()?;
+        if request.dry_run {
+            return self.preview_translation(root, direction, request).await;
+        }
+        if !self.hosts.contains_key(direction.target()) {
+            return Err(disabled_target(direction));
+        }
+        let reference = &request.session_ref;
+        let _source = self.send_gate(reference).await;
+        let (source, recorded, hold, broca_move) = self.store.read(reference, |tx| {
+            // Validate a caller-named move's source before waiting for a second
+            // send gate. A Claude route cannot also be its OpenCode source.
+            let source = destination
+                .as_ref()
+                .map(|_| Head::read(tx, direction))
+                .transpose()?;
+            Ok((
+                source,
+                state::at_source(tx.tx, reference)?.is_some(),
+                state::hold_at_source(tx.tx, reference)?,
+                broca::at_source(tx.tx, reference)?.is_some(),
+            ))
+        })?;
+        if broca_move {
+            return Err(moving());
+        }
+        if let Some(head) = source {
+            head?;
+        }
+        if app && hold.is_none() {
+            return Err(if recorded {
+                moving()
+            } else {
+                Refusal::new(
+                    "harness_move_not_frozen",
+                    "freeze the old chat before translating it",
+                    None,
+                )
+            });
+        }
+        if !app && hold.is_some() {
+            return Err(moving());
+        }
+        if !recorded {
+            // Observation can normally deliver queued work. Refuse work the store
+            // already knows about rather than starting it while taking the cut.
+            if let Some(refusal) = self.store.snapshot(reference, |tx| {
+                self.busy_translation(tx.tx, reference, hold.as_deref())
+            })? {
+                return Err(refusal);
+            }
+            let mut guard = Some(self.lock(reference).await);
+            self.observe_locked_at_send(reference, &mut guard).await;
+            self.observed(reference)?;
+        }
+        // A named destination can already have a host start in flight. Serialize
+        // with it before checking that the route is free and reserving the move.
+        let named_gate = match &destination {
+            Some(destination) => Some(self.send_gate(destination).await),
+            None => None,
+        };
+        let (head, intent, phase, ready) =
+            self.freeze_translation_for(direction, &request, hold.as_deref())?;
+        let _destination = match named_gate {
+            Some(gate) => gate,
+            None => self.send_gate(&intent.destination).await,
+        };
+        let files = Files::new(root, &intent, self.move_hosts.as_ref());
+        let ready = match phase {
+            Phase::Pending | Phase::Committed => {
+                if app {
+                    return app::translation_answer(&intent, ready.as_ref());
+                }
+                files.clear_staging()?;
+                return Ok(intent.answer(&files));
+            }
+            Phase::Aborting => {
+                return Err(unavailable(
+                    "translation abort was interrupted; retry harness_move.abort",
+                ))
+            }
+            Phase::Ready => {
+                ready.ok_or_else(|| unavailable("ready translation has no recorded output"))?
+            }
+            Phase::Building => {
+                self.stage_translation(&files, &head, reference, &intent)
+                    .await?
+            }
+        };
+        if let Err(refusal) = self
+            .publish_translation(&head, &files, &intent, &ready)
+            .await
+        {
+            if app && refusal.code == "harness_move_destination_not_fresh" {
+                self.remove_translation(reference, &files, &intent, Some(&ready), true)
+                    .await?;
+            }
+            return Err(refusal);
+        }
+        files.clear_staging()?;
+        if app {
+            app::translation_answer(&intent, Some(&ready))
+        } else {
+            Ok(intent.answer(&files))
+        }
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn freeze_translation(
+        &self,
+        direction: Direction,
+        request: &Translate,
+    ) -> Result<(Head, Intent, Phase, Option<Ready>), Refusal> {
+        self.freeze_translation_for(direction, request, None)
+    }
+
+    fn freeze_translation_for(
+        &self,
+        direction: Direction,
+        request: &Translate,
+        hold: Option<&str>,
+    ) -> Result<(Head, Intent, Phase, Option<Ready>), Refusal> {
+        let reference = &request.session_ref;
+        let cuts = &self.store.cuts;
+        let (head, intent, phase, ready, reservation) = cuts
+            .db
+            .with_conn_fenced(|tx| {
+                let head = match Head::read(&self.store.reading(tx, reference), direction)? {
+                    Ok(head) => head,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let recorded = state::at_source(tx, reference)?;
+                if let Some((intent, _, _)) = &recorded {
+                    if hold.is_some() && !state::same_request(tx, intent, request)? {
+                        return Ok(Err(moving()));
+                    }
+                }
+                if let Some(refusal) = head.through_refusal(request.through_mid.as_deref()) {
+                    return Ok(Err(refusal));
+                }
+                if let Some((intent, phase, ready)) = recorded {
+                    if intent.setup.model != request.model {
+                        return Ok(Err(recorded_model_mismatch()));
+                    }
+                    if let Some(refusal) = intent.name_mismatch(request.session_name.as_deref()) {
+                        return Ok(Err(refusal));
+                    }
+                    return Ok(Ok((head, intent, phase, ready, None)));
+                }
+                if let Some(refusal) = self.busy_translation(tx, reference, hold)? {
+                    return Ok(Err(refusal));
+                }
+                let Some(native) = &head.session.launch.native_id else {
+                    return Ok(Err(unavailable(
+                        "the source has no recorded native session",
+                    )));
+                };
+                let setup = match Setup::source(&head.session, &request.model) {
+                    Ok(setup) => setup,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let intent = match Intent::new(
+                    hold.map(Uuid::parse_str)
+                        .transpose()
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?
+                        .unwrap_or_else(Uuid::new_v4),
+                    &head.session,
+                    direction,
+                    setup,
+                    request.session_name.clone(),
+                ) {
+                    Ok(intent) => intent,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                if state::destination_held(tx, direction, &intent.destination)? {
+                    let mut refusal = destination_held();
+                    if hold.is_some() {
+                        refusal.code = "harness_move_destination_not_fresh".into();
+                    }
+                    return Ok(Err(refusal));
+                }
+                if intent.native() == head.session.session {
+                    return Ok(Err(Refusal::new(
+                        "harness_move_destination_not_fresh",
+                        "the destination must be a different, unused session",
+                        None,
+                    )));
+                }
+                let cut = intent.cut_id();
+                let reservation = match cuts.gate.reserve(&cut, &[reference]) {
+                    Ok(reservation) => reservation,
+                    Err(blocked) => {
+                        let (mut code, text) =
+                            reason(Some(blocked[0].1), None).expect("blocked reserve has a reason");
+                        if hold.is_some() && code != "session_moving" {
+                            code = "session_busy";
+                        }
+                        return Ok(Err(Refusal::new(code, text, None)));
+                    }
+                };
+                let refs = source_refs(reference, direction.source())?;
+                cuts::begin(
+                    tx,
+                    &cut,
+                    &refs,
+                    std::iter::once((
+                        reference.as_str(),
+                        head.session.session.as_str(),
+                        native.0.as_str(),
+                    )),
+                )?;
+                state::begin(tx, &intent, request)?;
+                Ok(Ok((head, intent, Phase::Building, None, Some(reservation))))
+            })
+            .map_err(unavailable)??;
+        if let Some(reservation) = reservation {
+            reservation.committed();
+        }
+        Ok((head, intent, phase, ready))
+    }
+
+    fn busy_translation(
+        &self,
+        tx: &Connection,
+        reference: &str,
+        hold: Option<&str>,
+    ) -> rusqlite::Result<Option<Refusal>> {
+        let (durable, run) = durable_reason(tx, reference)?;
+        Ok(
+            reason(self.store.cuts.gate.blocked(reference, hold), durable).map(
+                |(code, message)| {
+                    let code = if hold.is_some() && code != "session_moving" {
+                        "session_busy"
+                    } else {
+                        code
+                    };
+                    Refusal::new(code, message, run.map(|run_id| json!({"run_id": run_id})))
+                },
+            ),
+        )
+    }
+
+    async fn preview_translation(
+        &self,
+        root: &std::path::Path,
+        direction: Direction,
+        request: Translate,
+    ) -> Result<Value, Refusal> {
+        let reference = &request.session_ref;
+        let (head, busy, existing, held) = self.store.snapshot(reference, |tx| {
+            let existing = state::at_source(tx.tx, reference)?;
+            let held = if let (None, Some(name)) = (&existing, &request.session_name) {
+                state::destination_held(
+                    tx.tx,
+                    direction,
+                    &route_session_ref(direction.target(), name),
+                )?
+            } else {
+                false
+            };
+            let busy = if existing.is_none() {
+                self.busy_translation(tx.tx, reference, None)?
+            } else {
+                None
+            };
+            Ok((Head::read(tx, direction)?, busy, existing, held))
+        })?;
+        let head = head?;
+        let id = Uuid::new_v4();
+        let setup = Setup::source(&head.session, &request.model)?;
+        let target = self
+            .move_target(direction, id, &head.session, &setup, true)
+            .await?;
+        let floor = self.tag_floor(reference, &head.session)?.unwrap_or(0);
+        let numbers = self.source_numbers(reference, &head, floor);
+        let list = root
+            .join("harness-move-previews")
+            .join(format!("{id}.json"));
+        files::parents(&list)?;
+        let messages = spool::Spool::temporary(list.parent().expect("preview has a folder"))
+            .map_err(unavailable)?;
+        let translated = self
+            .map_translation(
+                reference,
+                &head,
+                Destination::new(
+                    io::sink(),
+                    reference,
+                    &head.session,
+                    &target,
+                    &setup,
+                    MoveList::new(floor, messages),
+                    &head.session.project_root,
+                    self.move_hosts.as_ref(),
+                )?,
+                numbers.as_ref().copied().unwrap_or(None),
+            )
+            .await?;
+        let still_current = self
+            .store
+            .snapshot(reference, |tx| Head::read(tx, direction))??;
+        if head.session.lineage != still_current.session.lineage
+            || head.session.history_version != still_current.session.history_version
+            || head.end != still_current.end
+            || head.newest != still_current.newest
+            || floor
+                != self
+                    .tag_floor(reference, &still_current.session)?
+                    .unwrap_or(0)
+        {
+            return Err(unavailable(
+                "the source changed while its move list was being read; retry",
+            ));
+        }
+        let refusal = head
+            .through_refusal(request.through_mid.as_deref())
+            .or_else(|| {
+                (!self.hosts.contains_key(direction.target())).then(|| disabled_target(direction))
+            })
+            .or(busy)
+            .or_else(|| held.then(destination_held))
+            .or_else(|| {
+                let (intent, _, _) = existing.as_ref()?;
+                intent.name_mismatch(request.session_name.as_deref())
+            })
+            .or_else(|| match existing {
+                Some((intent, _, _)) if intent.setup.model != request.model => {
+                    Some(recorded_model_mismatch())
+                }
+                Some((_, Phase::Aborting, _)) => Some(unavailable(
+                    "translation abort was interrupted; retry harness_move.abort",
+                )),
+                Some((_, Phase::Pending | Phase::Committed | Phase::Ready, _)) => None,
+                Some((_, Phase::Building, _)) | None => head.tail_refusal(&translated),
+            })
+            .or_else(|| numbers.err());
+        let route_name = request.session_name.unwrap_or_else(|| direction.native(id));
+        let move_in = MoveIn::new(
+            self,
+            &head.session,
+            target,
+            route_name,
+            setup,
+            translated.list,
+        )
+        .await;
+        files::write(&list, &move_in)?;
+        let mut reply = json!({"move_list": list});
+        if let Some(refusal) = refusal {
+            reply["would_refuse"] = json!(refusal);
+        }
+        Ok(reply)
+    }
+
+    pub async fn stage_translation(
+        &self,
+        files: &Files,
+        head: &Head,
+        reference: &str,
+        intent: &Intent,
+    ) -> Result<Ready, Refusal> {
+        let staged = async {
+            let ready = tokio::time::timeout(
+                STAGING_BUDGET,
+                self.build_translation(files, head, reference, intent),
+            )
+            .await
+            .map_err(|_| unavailable("translation exceeded the staging time budget"))??;
+            self.store
+                .cuts
+                .db
+                .with_conn_fenced(|tx| state::stage(tx, intent, Phase::Ready, Some(ready.clone())))
+                .map_err(unavailable)?;
+            Ok::<_, Refusal>(ready)
+        }
+        .await;
+        match staged {
+            Ok(ready) => Ok(ready),
+            Err(mut refusal) => {
+                if self
+                    .remove_translation(reference, files, intent, None, true)
+                    .await
+                    .is_ok()
+                {
+                    refusal
+                        .message
+                        .push_str(if self.check_move_intake(reference).is_err() {
+                            "; nothing was published or sent, and the old chat is still frozen"
+                        } else {
+                            "; nothing was published or sent and the source was thawed"
+                        });
+                } else {
+                    refusal.message.push_str("; nothing was published or sent, but the source could not be thawed; retry harness_move.abort");
+                }
+                Err(refusal)
+            }
+        }
+    }
+
+    async fn build_translation(
+        &self,
+        files: &Files,
+        head: &Head,
+        reference: &str,
+        intent: &Intent,
+    ) -> Result<Ready, Refusal> {
+        let deadline = std::time::Instant::now() + STAGING_BUDGET;
+        let target = self
+            .move_target(
+                intent.direction(),
+                intent.id,
+                &head.session,
+                &intent.setup,
+                false,
+            )
+            .await?;
+        files.prepare()?;
+        files.clear_staging()?;
+        let messages = spool::Spool::create(&files.spool, deadline).map_err(unavailable)?;
+        let floor = self.tag_floor(reference, &head.session)?.unwrap_or(0);
+        let numbers = self.source_numbers(reference, head, floor);
+        let mut file = crate::private_fs::temp_file_in(
+            files
+                .staged_file
+                .parent()
+                .expect("journal stage has a parent"),
+        )
+        .map_err(unavailable)?;
+        let translated = self
+            .map_translation(
+                reference,
+                head,
+                Destination::new(
+                    BufWriter::new(&mut file),
+                    reference,
+                    &head.session,
+                    &target,
+                    &intent.setup,
+                    MoveList::new(floor, messages),
+                    intent.claude_project.as_deref().unwrap_or(&intent.folder),
+                    self.move_hosts.as_ref(),
+                )?,
+                numbers.as_ref().copied().unwrap_or(None),
+            )
+            .await?;
+        if let Some(refusal) = head.tail_refusal(&translated) {
+            return Err(refusal);
+        }
+        let numbers = numbers?;
+        let checkpoint = translated.list.checkpoint(numbers);
+        let tail = translated
+            .list
+            .newest
+            .clone()
+            .expect("the translated tail was checked");
+        let app_move = self.store.read(reference, |tx| {
+            translated.list.messages.collect_facts(tx.tx, reference)?;
+            Ok(state::hold_at_source(tx.tx, reference)?.is_some())
+        })?;
+        let messages = app_move
+            .then(|| translated.list.messages.message_count())
+            .transpose()
+            .map_err(unavailable)?;
+        let move_in = MoveIn::new(
+            self,
+            &head.session,
+            target,
+            intent.route_name(),
+            intent.setup.clone(),
+            translated.list,
+        )
+        .await;
+        files::persist(file, &files.staged_file)?;
+        files::write(&files.staged_list, &move_in)?;
+        let list_info = messages
+            .map(|messages| {
+                std::fs::metadata(&files.staged_list).map(|file| state::ListInfo {
+                    messages,
+                    bytes: file.len(),
+                })
+            })
+            .transpose()
+            .map_err(unavailable)?;
+        drop(move_in);
+        crate::private_fs::open_regular(&files.spool)
+            .and_then(|file| file.sync_all())
+            .map_err(unavailable)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(unavailable("translation exceeded the staging time budget"));
+        }
+        Ok(Ready {
+            journal: files::Seal::record(&files.staged_file, deadline)?,
+            list: files::Seal::record(&files.staged_list, deadline)?,
+            spool: files::digest(&files.spool, deadline)?,
+            cut: translated.cut.expect("the translated cut was checked").mid,
+            tail,
+            numbers,
+            tag_floor: floor,
+            checkpoint: Some(checkpoint),
+            import_may_have_reached_host: false,
+            list_info,
+        })
+    }
+
+    fn source_numbers(&self, reference: &str, head: &Head, floor: u64) -> Result<Numbers, Refusal> {
+        let Some(newest) = &head.newest else {
+            return Ok(None);
+        };
+        let numbers = self
+            .store
+            .read(reference, |tx| tx.message_numbers(&[newest]))?;
+        match numbers.as_slice() {
+            [Stored::Row(numbers)] => Ok(*numbers),
+            _ if floor == 0 => Ok(None),
+            _ => Err(unavailable(
+                "the source's newest message has no recorded part numbers",
+            )),
+        }
+    }
+
+    async fn map_translation<W: Write>(
+        &self,
+        reference: &str,
+        head: &Head,
+        mut destination: Destination<'_, W>,
+        numbers: Numbers,
+    ) -> Result<Finished, Refusal> {
+        let forward = matches!(destination, Destination::Claude(..));
+        let parked = (!forward && (head.session.host.is_none() || head.session.content.is_some()))
+            .then(|| ParkedJournal::open(reference, &head.session, &self.store.content))
+            .transpose()?;
+        let mut next = head.first;
+        while next < head.end {
+            tokio::task::yield_now().await;
+            let page = self.store.snapshot(reference, |tx| {
+                tx.entry_page_index(&head.session.lineage, next, SOURCE_PAGE, SOURCE_PAGE_BYTES)
+            })?;
+            let entries = page
+                .entries
+                .into_iter()
+                .take_while(|entry| entry.ordinal < head.end)
+                .collect::<Vec<_>>();
+            if entries.first().is_none_or(|entry| entry.ordinal != next) {
+                return Err(unavailable(
+                    "the source's message index changed while translating",
+                ));
+            }
+            let wanted: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.origin == "host")
+                .map(|entry| entry.mid.clone())
+                .collect();
+            let mut rides = if forward {
+                let assistants: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| entry.role == "assistant")
+                    .map(|entry| entry.mid.as_str())
+                    .collect();
+                self.result_ride_suffixes(reference, &head.session.lineage, &assistants)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut bodies = if let Some(journal) = &parked {
+                journal.rows(wanted).await?
+            } else {
+                self.host_messages(reference, &head.session, &wanted)
+                    .await
+                    .map_err(unavailable)?
+            };
+            for entry in entries {
+                next = entry.ordinal + 1;
+                let body = if entry.origin == "host" {
+                    Some(bodies.remove(&entry.mid).ok_or_else(|| {
+                        unavailable(format!(
+                            "{} did not return {}",
+                            head.session.harness, entry.mid
+                        ))
+                    })?)
+                } else if forward {
+                    Some(serde_json::from_str(&entry.raw).map_err(unavailable)?)
+                } else {
+                    None
+                };
+                let source = mapping::Source {
+                    mid: entry.mid,
+                    ordinal: entry.ordinal,
+                };
+                let suffixes = rides.remove(&source.mid).unwrap_or_default();
+                destination.push(source, body.as_ref(), suffixes)?;
+            }
+        }
+        destination.finish(numbers)
+    }
+
+    pub async fn publish_translation(
+        &self,
+        head: &Head,
+        files: &Files,
+        intent: &Intent,
+        ready: &Ready,
+    ) -> Result<(), Refusal> {
+        ready.list.open(&files.staged_list)?;
+        let _verified_spool = files::verified(&files.spool, &ready.spool)?;
+        let spool = spool::Spool::read(&files.spool).map_err(unavailable)?;
+        if !spool.matches(ready).map_err(unavailable)? {
+            return Err(unavailable("the staged move list does not match the recorded cut and tail; abort is still available"));
+        }
+        // The send gates own these writes. A detached task could keep writing the
+        // destination's still-private facts after an abort has erased them.
+        spool
+            .publish_display(&self.store, &intent.destination, std::thread::yield_now)
+            .map_err(unavailable)?;
+        let mut published = ready.clone();
+        if intent.direction() == Direction::ToOpenCode {
+            let import = ready.journal.open(&files.staged_file)?;
+            published.import_may_have_reached_host = true;
+            self.move_opencode()?
+                .import_opencode(
+                    import,
+                    &opencode_move(intent, ready),
+                    Box::new(|| {
+                        self.store
+                            .cuts
+                            .db
+                            .with_conn_fenced(|tx| {
+                                state::stage(tx, intent, Phase::Ready, Some(published.clone()))
+                            })
+                            .map_err(unavailable)
+                    }),
+                )
+                .await?;
+            #[cfg(any(test, feature = "test-seams"))]
+            if std::fs::remove_file(self.move_root()?.join(".test-lose-harness-import-reply"))
+                .is_ok()
+            {
+                return Err(Refusal::new(
+                    "unavailable",
+                    "synthetic lost import reply",
+                    Some(json!({"native":intent.native()})),
+                ));
+            }
+        }
+        files.publish(&ready.journal, &ready.list)?;
+        let newest = &ready.tail;
+        self.store
+            .cuts
+            .db
+            .with_conn_fenced(|tx| {
+                runner_snapshot::stage_translation(
+                    tx,
+                    runner_snapshot::Translation {
+                        destination: &intent.destination,
+                        harness: intent.direction().target(),
+                        session: &intent.route_name(),
+                        lineage: &format!("lin_move_{}", intent.id.simple()),
+                        last_activity: head.session.last_activity,
+                        moved: Moved {
+                            through: ready.cut.clone(),
+                            checkpoint: ready.window_checkpoint(),
+                        },
+                        move_in_tag_floor: ready.checkpoint.map(|_| ready.tag_floor),
+                        newest: &newest.mid,
+                        ordinal: newest.ordinal,
+                        numbers: ready.numbers,
+                    },
+                )
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                state::stage(tx, intent, Phase::Pending, Some(published))
+            })
+            .map_err(unavailable)
+    }
+
+    /// Abort is safe only while the old chat can resume using its own memory.
+    /// Model Runner owns the import and first view, so Prefrontal must not call
+    /// abort after Magic Context moves the memory; Thalamus sees neither operation.
+    pub async fn abort_translation(&self, request: Abort) -> Result<Value, Refusal> {
+        let reference = &request.session_ref;
+        source_ref(reference)?;
+        let _source = self.send_gate(reference).await;
+        if let Some(record) = self
+            .store
+            .read(reference, |tx| broca::at_source(tx.tx, reference))?
+        {
+            if self
+                .session(reference)?
+                .is_some_and(|session| session.released.is_some())
+            {
+                return Err(Refusal::new(
+                    "harness_move_committed",
+                    "the old chat has already been released",
+                    None,
+                ));
+            }
+            self.remove_broca_translation(reference, &record, false)?;
+            return Ok(json!({"aborted": true}));
+        }
+        let (recorded, hold) = self.store.read(reference, |tx| {
+            Ok((
+                state::at_source(tx.tx, reference)?,
+                state::hold_at_source(tx.tx, reference)?,
+            ))
+        })?;
+        let Some((intent, phase, ready)) = recorded else {
+            if let Some(cut) = hold {
+                self.store
+                    .cuts
+                    .db
+                    .with_conn_fenced(|tx| {
+                        tx.execute("DELETE FROM runner_move_cut WHERE cut_id=?1", [&cut])?;
+                        Ok(())
+                    })
+                    .map_err(unavailable)?;
+                self.store.cuts.gate.lift_hold(&cut, reference);
+                return Ok(json!({"aborted": true}));
+            }
+            return Ok(json!({"aborted": false}));
+        };
+        let _destination = self.send_gate(&intent.destination).await;
+        if self.store.read(reference, |tx| {
+            state::has_installed_view(tx.tx, &intent.cut_id())
+        })? {
+            return Err(Refusal::new(
+                "harness_move_past_no_return",
+                "The chat's memory has moved. Finish setting up the new chat instead.",
+                None,
+            ));
+        }
+        if matches!(phase, Phase::Committed) || self.session(&intent.destination)?.is_some() {
+            return Err(Refusal::new(
+                "harness_move_committed",
+                "scoped harness.host_start consumed the pending import; retry session.adopt",
+                None,
+            ));
+        }
+        let files = Files::new(self.move_root()?, &intent, self.move_hosts.as_ref());
+        self.remove_translation(reference, &files, &intent, ready.as_ref(), false)
+            .await?;
+        Ok(json!({"aborted": true}))
+    }
+
+    async fn remove_translation(
+        &self,
+        reference: &str,
+        files: &Files,
+        intent: &Intent,
+        ready: Option<&Ready>,
+        preserve_hold: bool,
+    ) -> Result<(), Refusal> {
+        let cut = intent.cut_id();
+        self.store
+            .cuts
+            .db
+            .with_conn_fenced(|tx| state::stage(tx, intent, Phase::Aborting, ready.cloned()))
+            .map_err(unavailable)?;
+        if let Some(ready) = ready.filter(|ready| {
+            ready.import_may_have_reached_host && intent.direction() == Direction::ToOpenCode
+        }) {
+            self.move_opencode()?
+                .abort_opencode(&opencode_move(intent, ready))
+                .await?;
+        }
+        let staged_cleanup = files.discard(ready.map(|ready| (&ready.journal, &ready.list)));
+        if ready.is_some() {
+            staged_cleanup?;
+        } else if let Err(refusal) = staged_cleanup {
+            // Staging is private to this intent. A failed unlink cannot have exposed
+            // history or let a future move write over it under another intent's id.
+            tracing::warn!(reason = %refusal.message, "could not discard unpublished harness move staging");
+        }
+        loop {
+            let removed = self.store.write(&intent.destination, |tx| tx.tx.execute(
+                "DELETE FROM harness_runner_imported_display WHERE session_ref=?1 AND (kind,id) IN
+                 (SELECT kind,id FROM harness_runner_imported_display WHERE session_ref=?1 LIMIT 128)", [&intent.destination]))?;
+            if removed == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let demoted = self
+            .store
+            .cuts
+            .db
+            .with_conn_fenced(|tx| {
+                runner_snapshot::abort(tx, &intent.destination)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                crate::agent_data::fences::remove(tx, &cut)?;
+                let keep = preserve_hold && state::hold_at_source(tx, reference)?.is_some();
+                if keep {
+                    state::demote(tx, intent)?;
+                } else {
+                    tx.execute("DELETE FROM runner_move_cut WHERE cut_id=?1", [&cut])?;
+                }
+                Ok(keep)
+            })
+            .map_err(unavailable)?;
+        self.store.cuts.gate.thaw(&cut, [reference]);
+        if !demoted {
+            self.store.cuts.gate.lift_hold(&cut, reference);
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_committed_move_freeze(&self, reference: &str) -> Result<bool, super::Error> {
+        let Err(crate::agent_data::freeze::Frozen::Moving(cut)) =
+            self.store.cuts.gate.check(reference)
+        else {
+            return Ok(false);
+        };
+        self.store.read(reference, |tx| {
+            Ok(committed_source(tx.tx, reference)?
+                .is_some_and(|(intent, _)| intent.cut_id() == cut))
+        })
+    }
+}
+
+fn opencode_move<'a>(intent: &'a Intent, ready: &'a Ready) -> OpenCodeMove<'a> {
+    let native = intent.native();
+    OpenCodeMove {
+        marker: reverse::marker_id(&native),
+        native,
+        folder: &intent.folder,
+        cut: &ready.cut,
+        tail: &ready.tail.mid,
+        checkpoint: ready.window_checkpoint(),
+        import_may_have_reached_host: ready.import_may_have_reached_host,
+    }
+}
+
+pub struct ParkedJournal(pub Arc<dyn super::store::harness_content::HarnessContent>);
+
+impl ParkedJournal {
+    pub fn open(
+        reference: &str,
+        session: &SessionRecord,
+        sources: &super::store::harness_content::ContentSources,
+    ) -> Result<Self, Refusal> {
+        let Some(locator @ super::store::harness_content::ContentLocator::ClaudeCode { .. }) =
+            &session.content
+        else {
+            return Err(unavailable(
+                "the parked source's Claude Code journal is not recorded",
+            ));
+        };
+        sources
+            .reader(
+                reference,
+                locator,
+                session.launch.host_text_rules.unwrap_or_default(),
+            )
+            .map(Self)
+            .map_err(unavailable)
+    }
+
+    pub async fn rows(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, Refusal> {
+        if mids.len() > SOURCE_PAGE {
+            return Err(unavailable(
+                "the journal read exceeds one source index page",
+            ));
+        }
+        let journal = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let mids: Vec<_> = mids.iter().map(String::as_str).collect();
+            journal
+                .transcript_rows(&mids, SOURCE_PAGE_BYTES)
+                .map_err(unavailable)
+        })
+        .await
+        .map_err(unavailable)?
+    }
+}

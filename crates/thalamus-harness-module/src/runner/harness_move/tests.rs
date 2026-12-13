@@ -1,21 +1,58 @@
-use super::{
-    mapping::{Mapping, Source},
-    *,
-};
 use crate::claude_code::{
     self,
     journal::{marker, Journal},
     HARNESS,
 };
+use crate::neutral::views::Moved;
+use crate::runner::harness_move::app;
+use crate::runner::harness_move::disabled_target;
+use crate::runner::harness_move::files;
+use crate::runner::harness_move::move_in;
+use crate::runner::harness_move::reverse;
+use crate::runner::harness_move::spool;
+use crate::runner::harness_move::state;
+use crate::runner::harness_move::transcript;
+use crate::runner::harness_move::Abort;
+use crate::runner::harness_move::Direction;
+use crate::runner::harness_move::Head;
+use crate::runner::harness_move::ParkedJournal;
+use crate::runner::harness_move::Translate;
+use crate::runner::harness_move::SOURCE_PAGE;
+use crate::runner::harness_move::STAGING_BUDGET;
+use crate::runner::harness_move::{
+    mapping::{Mapping, Source},
+    *,
+};
+use crate::runner::host::OPENCODE2;
+use crate::runner::route_session_ref;
+use crate::runner::Refusal;
 use crate::runner::{
     stand_in::{fixture, owner, Fixture},
     tests::send,
     Binding, SendRecord, SendState,
 };
 use crate::runner_assembly::test_move_hosts as hosts;
+use crate::runner_snapshot;
+use cortexkit_role_agent_data::refs::Ref;
+use files::Files;
+use move_in::MoveIn;
+use move_in::Setup;
+use serde_json::json;
+use serde_json::Value;
+use state::Intent;
+use state::Phase;
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use transcript::Finished;
+use transcript::MoveList;
+use transcript::Transcript;
+use uuid::Uuid;
 
+#[path = "tests/app_flow.rs"]
 mod app_flow;
+#[path = "tests/reset.rs"]
 mod reset;
 
 fn user(text: &str) -> Value {
@@ -285,7 +322,10 @@ fn harness_move_resume_omits_only_the_known_standalone_marker() {
 #[test]
 fn harness_move_resume_keeps_the_native_effort_frame_out_of_the_moved_ordinals_only() {
     use crate::claude_code::journal::{message_hash, MOVE_IN_REQUEST_SOURCE};
-    let captured: Value = serde_json::from_str(include_str!("resume-tail.json")).unwrap();
+    let captured: Value = serde_json::from_str(include_str!(
+        "../../../../thalamus-harness-runner/src/runner/harness_move/resume-tail.json"
+    ))
+    .unwrap();
     let tail: Vec<String> = serde_json::from_value(captured["tail"].clone()).unwrap();
     let blobs = captured["blobs"].as_array().unwrap();
     assert_eq!(
@@ -1077,7 +1117,9 @@ async fn harness_move_reverse_parked_journal_reads_at_most_one_index_page() {
             session: Uuid::nil().to_string(),
         },
     );
-    let sources = crate::runner::store::harness_content::ContentSources::default();
+    let sources = crate::runner::store::harness_content::ContentSources::new(
+        crate::runner_assembly::adapters(),
+    );
     let journal = ParkedJournal::open(&request.session_ref, &session, &sources).unwrap();
     assert_eq!(journal.0.journal_read_bytes(), (0, 0));
     let error = journal.rows(mids.clone()).await.unwrap_err();
@@ -1834,7 +1876,10 @@ async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
     let name = request.session_name.unwrap();
     let wire =
         json!(MoveIn::new(&f.runner, &source, target, name.clone(), setup, mapped.list).await);
-    let forward: Value = serde_json::from_str(include_str!("forward.json")).unwrap();
+    let forward: Value = serde_json::from_str(include_str!(
+        "../../../../thalamus-harness-runner/src/runner/harness_move/forward.json"
+    ))
+    .unwrap();
     let keys = |value: &Value| {
         value
             .as_object()

@@ -1,0 +1,1342 @@
+use super::{
+    cuts::{self, Closed, Cuts, Return},
+    unavailable, value,
+};
+use crate::{
+    agent_streams::{
+        door::{Digest, Door, DoorError, Transport},
+        frame::FRAME_VERSION,
+    },
+    runner_snapshot,
+};
+use cortexkit_role_agent_data::{
+    describe::Formats,
+    diverged::{DivergedEntry, DivergedReply, DivergedState},
+    errors::{
+        Detail, DigestMismatchDetail, ErrorBody, IncompatibleVersionDetail,
+        ParticipantFailedDetail, RefusalCode,
+    },
+    import::{ImportReply, ImportedItem},
+    refs::{is_session_ref, Ref, Refs},
+    request::{CutRequest, Request},
+    step::Step,
+    EmptyReply,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub mod folder;
+pub mod handoff;
+pub mod host;
+pub mod journal;
+mod spool;
+pub mod stage;
+
+#[cfg(any(test, feature = "test-seams"))]
+pub use folder::tests::{root as test_root, Inventory as TestInventory};
+pub(crate) use folder::Registry;
+pub use host::Host;
+pub use host::{Connected, Server};
+pub use journal::{FileHost, JournalHost};
+
+/// Download a sealed cut and replay it exactly as `import` stages it, returning the
+/// runner state that activation would install.
+#[cfg(any(test, feature = "test-seams"))]
+pub(crate) async fn sealed_runner_state(
+    door: Arc<dyn Transport>,
+    cut: &str,
+    reference: &str,
+    folder: &Path,
+    kind: Kind,
+) -> Result<Vec<u8>, ErrorBody> {
+    let path = folder.join(format!("{cut}-{reference}"));
+    let digest = stage::download(&Door::new(door), cut, reference, &path).await?;
+    stage::replay(&path, &digest, kind)?.state.state_bytes()
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    OpenCode,
+    Pi,
+    ClaudeCode,
+}
+
+impl Kind {
+    pub fn harness(self) -> &'static str {
+        match self {
+            Self::OpenCode => crate::runner::host::OPENCODE2,
+            Self::Pi => crate::runner::host::PI,
+            Self::ClaudeCode => crate::runner::host::CLAUDE_CODE,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::OpenCode => "OpenCode 2",
+            Self::Pi => "Pi",
+            Self::ClaudeCode => "Claude Code",
+        }
+    }
+
+    fn ref_kind(self) -> &'static str {
+        super::ref_kind(self.harness()).expect("every harness Kind names has a ref kind")
+    }
+}
+
+pub struct Receiver {
+    root: PathBuf,
+    door: Door<dyn Transport>,
+    registry: Arc<dyn Registry>,
+    opencode: Option<Arc<dyn Host>>,
+    /// What the configured OpenCode 2 executable reported when no server was running.
+    /// The executable is fixed for the module's life, so it is asked at most once.
+    probed_opencode: tokio::sync::OnceCell<String>,
+    pi: Option<FileHost>,
+    claude_code: Option<FileHost>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Pending {
+    pub folder: folder::Folder,
+    pub native: String,
+    pub agent: String,
+    #[serde(default)]
+    pub kind: Kind,
+    // The local Pi journal may have a different first-line length from the cut.
+    // Stream handoff needs both lengths to map the covered file offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_header: Option<journal::PiHeaderLengths>,
+    pub version: String,
+    pub digest: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<Closed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_paths: Option<crate::runner::host::PrivateHostPaths>,
+}
+
+impl Receiver {
+    pub fn new(
+        root: &Path,
+        door: Arc<dyn Transport>,
+        registry: Arc<dyn Registry>,
+        opencode: Option<Arc<dyn Host>>,
+    ) -> Self {
+        Self {
+            root: root.join("agent-move-staging"),
+            door: Door::new(door),
+            registry,
+            opencode,
+            probed_opencode: tokio::sync::OnceCell::new(),
+            pi: None,
+            claude_code: None,
+        }
+    }
+
+    pub fn with_file_hosts(mut self, pi: Option<FileHost>, claude_code: Option<FileHost>) -> Self {
+        self.pi = pi;
+        self.claude_code = claude_code;
+        self
+    }
+
+    pub(crate) fn pi_paths(
+        &self,
+        key: &str,
+        pending: &Pending,
+    ) -> Result<crate::runner::host::PrivateHostPaths, ErrorBody> {
+        if let Some(paths) = &pending.pi_paths {
+            return Ok(paths.clone());
+        }
+        self.pi
+            .as_ref()
+            .ok_or_else(|| {
+                failed(
+                    "receiver_harness_missing",
+                    "the receiver cannot start Pi heads",
+                )
+            })?
+            .pi_paths(key)
+    }
+
+    /// The OpenCode 2 version this computer runs for moves: the running server's, or else
+    /// what the configured executable reports. `None` when no OpenCode 2 host is
+    /// configured here.
+    async fn opencode_version(&self) -> Result<Option<String>, ErrorBody> {
+        let Some(host) = &self.opencode else {
+            return Ok(None);
+        };
+        if let Some(version) = host.running_version().await? {
+            return Ok(Some(version));
+        }
+        self.probed_opencode
+            .get_or_try_init(|| host.probe_version())
+            .await
+            .cloned()
+            .map(Some)
+    }
+
+    fn host(&self, kind: Kind) -> Result<&dyn Host, ErrorBody> {
+        let host = match kind {
+            Kind::OpenCode => self.opencode.as_deref(),
+            Kind::Pi => self.pi.as_ref().map(|host| host as &dyn Host),
+            Kind::ClaudeCode => self.claude_code.as_ref().map(|host| host as &dyn Host),
+        };
+        host.ok_or_else(|| {
+            failed(
+                "receiver_harness_missing",
+                match kind {
+                    Kind::Pi => "the receiver cannot start Pi heads: Pi is disabled or pi.hosted_heads is not configured".into(),
+                    _ => format!("the receiver cannot start {} heads", kind.name()),
+                },
+            )
+        })
+    }
+
+    pub(crate) async fn import(
+        &self,
+        runner: &crate::runner::Runner,
+        cuts: &Cuts,
+        request: &Request,
+        req: &CutRequest,
+    ) -> Result<Value, ErrorBody> {
+        let id = req.cut_id.as_str();
+        let result = self.stage(runner, cuts, request, req).await;
+        if result.is_err() && matches!(cuts.status(id), Ok(Step::None)) {
+            self.remove_files(id).await;
+        }
+        result
+    }
+
+    async fn stage(
+        &self,
+        runner: &crate::runner::Runner,
+        cuts: &Cuts,
+        request: &Request,
+        req: &CutRequest,
+    ) -> Result<Value, ErrorBody> {
+        let id = req.cut_id.as_str();
+        let mut refs = Vec::with_capacity(req.refs.len());
+        for reference in req.refs.as_slice() {
+            let kind = check_ref(reference)?;
+            self.host(kind)?;
+            let key = import_key(cuts, &self.door, id, kind, reference).await?;
+            refs.push((reference, kind, key));
+        }
+        let _gates = runner
+            .move_receive_gates(refs.iter().map(|(_, _, key)| key.as_str()))
+            .await;
+        let mut staged = Vec::with_capacity(refs.len());
+        let mut items = Vec::with_capacity(refs.len());
+        if !refs.is_empty() {
+            let mut keys = std::collections::BTreeSet::new();
+            for (reference, _, key) in &refs {
+                if !keys.insert(key) {
+                    return Err(ErrorBody::new(
+                        RefusalCode::InvalidRequest,
+                        "more than one ref names the same session",
+                    ));
+                }
+                let occupied = cuts
+                    .db
+                    .with_read(|conn| unavailable_target(conn, key))
+                    .map_err(cuts::store_error)?;
+                if occupied {
+                    return Err(held(&reference.r#ref));
+                }
+            }
+            for (reference, kind, key) in &refs {
+                let kind = *kind;
+                let raw = &reference.r#ref;
+                let host = self.host(kind)?.connect().await?;
+                let version = host.version().await?;
+                let path = self.path(id, key);
+                let closed = cuts
+                    .db
+                    .with_read(|conn| cuts::closed(conn, key))
+                    .map_err(cuts::store_error)?;
+                let pi_paths = if kind == Kind::Pi && closed.is_some() {
+                    Some(closed_pi_paths(runner, key, raw)?)
+                } else {
+                    None
+                };
+                if let Some(closed) = &closed {
+                    let cut = self
+                        .door
+                        .cut_metadata(id, key)
+                        .await
+                        .map_err(door_refusal)?;
+                    if return_mode(raw, closed, &cut)? == Return::Reopen && reopens(closed, req) {
+                        let Exact {
+                            pi_header,
+                            source,
+                            root,
+                            ..
+                        } = check_exact(runner, cuts, key, raw, closed, None).await?;
+                        if source.harness != kind.harness() {
+                            return Err(held(raw));
+                        }
+                        check_version(
+                            kind,
+                            &source.host_version,
+                            &version,
+                            &runner.move_fallbacks,
+                        )?;
+                        let folder = folder::find(self.registry.as_ref(), &source.agent_id).await?;
+                        if folder.path != root {
+                            return Err(held(raw));
+                        }
+                        let pending = Pending {
+                            folder,
+                            kind,
+                            pi_header: pi_header.map(journal::PiHeaderLengths::unchanged),
+                            native: closed.native.clone(),
+                            agent: source.agent_id,
+                            version: source.host_version,
+                            digest: cut,
+                            closed: Some(closed.clone()),
+                            pi_paths,
+                        };
+                        if !host.target(key, &pending)?.present().await? {
+                            return Err(held(raw));
+                        }
+                        items.push(ImportedItem::new(
+                            key,
+                            pending.digest.end,
+                            &pending.digest.digest,
+                        ));
+                        staged.push((key, raw, pending));
+                        continue;
+                    }
+                }
+                let root = self.root.clone();
+                let cut = root.join(id);
+                stage::blocking(move || {
+                    stage::mkdir(&root)?;
+                    stage::mkdir(&cut)
+                })
+                .await?;
+                let digest = stage::download(&self.door, id, key, &path).await?;
+                let loaded = load(cuts, key, path, digest.clone(), kind).await?;
+                check_format(kind, &loaded.format, &version, &runner.move_fallbacks)?;
+                let folder = folder::find(self.registry.as_ref(), &loaded.source.agent_id).await?;
+                let pi_header = if kind == Kind::Pi {
+                    let file = loaded.journal().clone();
+                    let path = folder.path.clone();
+                    Some(stage::blocking(move || journal::pi_lengths(&file, &path)).await?)
+                } else {
+                    None
+                };
+                let pending = Pending {
+                    folder,
+                    kind,
+                    pi_header,
+                    native: loaded.native,
+                    agent: loaded.source.agent_id,
+                    version: loaded.source.host_version,
+                    digest,
+                    closed,
+                    pi_paths,
+                };
+                let target = host.target(key, &pending)?;
+                let present = target.present().await?;
+                match &pending.closed {
+                    Some(closed) if present && closed.native == pending.native => {
+                        // If the digests match but the archive names a different cut,
+                        // there is no proof that this is the copy the archive closed.
+                        if return_mode(raw, closed, &pending.digest)? == Return::Reopen {
+                            return Err(held(raw));
+                        }
+                        self.verify_closed_prefix(cuts, id, key, raw, &pending, &target)
+                            .await?;
+                    }
+                    None if !present => {}
+                    _ => return Err(held(raw)),
+                }
+                items.push(ImportedItem::new(
+                    key,
+                    pending.digest.end,
+                    &pending.digest.digest,
+                ));
+                staged.push((key, raw, pending));
+            }
+        }
+        let reply = value(ImportReply::new(items));
+        cuts.db.with_conn_fenced(|tx| {
+            // Check every ref before writing any; another cut or a fresh admission may
+            // have installed the same logical or native session while the door was read.
+            for (key, raw, pending) in &staged {
+                if unavailable_target(tx, key)?
+                    || cuts::closed(tx, key)? != pending.closed
+                    || native_reserved(tx, key, &pending.native)?
+                {
+                    return Ok(Err(held(raw)));
+                }
+            }
+            cuts::finish(tx, request, Step::Imported, &reply)?;
+            for (key, _, pending) in &staged {
+                tx.execute(
+                    "INSERT INTO runner_move_receive(session_ref,cut_id,native_session,metadata) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id, native_session=excluded.native_session, metadata=excluded.metadata, started=0",
+                    params![key, id, pending.native, value(pending).to_string()],
+                )?;
+            }
+            Ok(Ok(()))
+        }).map_err(cuts::store_error)??;
+        Ok(reply)
+    }
+
+    pub(crate) async fn activate(
+        &self,
+        runner: &crate::runner::Runner,
+        cuts: &Cuts,
+        request: &Request,
+        req: &CutRequest,
+    ) -> Result<Value, ErrorBody> {
+        let id = req.cut_id.as_str();
+        let entries = activation_entries(cuts, id, req.refs.len())?;
+        let _gates = runner
+            .move_receive_gates(entries.iter().map(|(entry, _)| entry.key.as_str()))
+            .await;
+        let mut snapshots = Vec::with_capacity(entries.len());
+        if !entries.is_empty() {
+            self.check_files(id, entries.iter().map(|(entry, _)| entry))
+                .await?;
+            for (entry, raw) in entries {
+                let Staged {
+                    key,
+                    pending,
+                    started,
+                } = entry;
+                let kind = pending.kind;
+                let receiver_host = self.host(kind)?;
+                let host = receiver_host.connect().await?;
+                let version = host.version().await?;
+                if check_version(kind, &pending.version, &version, &runner.move_fallbacks).is_err()
+                {
+                    return Err(failed(
+                        "receiver_host_version_changed",
+                        format!(
+                            "{} changed from {} to {version} after staging",
+                            kind.name(),
+                            pending.version
+                        ),
+                    ));
+                }
+                if let Some(closed) = pending.closed.as_ref().filter(|_| exact(&pending)) {
+                    let Exact {
+                        state,
+                        source,
+                        root,
+                        ..
+                    } = check_exact(runner, cuts, &key, &raw, closed, Some(self.root.join(id)))
+                        .await?;
+                    if source.agent_id != pending.agent
+                        || root != pending.folder.path
+                        || !host.target(&key, &pending)?.present().await?
+                    {
+                        return Err(held(&raw));
+                    }
+                    snapshots.push((
+                        key,
+                        raw,
+                        state.expect("activation spools exact return state"),
+                        pending,
+                        Some(Return::Reopen),
+                        None,
+                    ));
+                    continue;
+                }
+                let mut loaded = load(
+                    cuts,
+                    &key,
+                    self.path(id, &key),
+                    pending.digest.clone(),
+                    kind,
+                )
+                .await?;
+                if (
+                    loaded.native.as_str(),
+                    loaded.source.agent_id.as_str(),
+                    loaded.source.host_version.as_str(),
+                ) != (
+                    pending.native.as_str(),
+                    pending.agent.as_str(),
+                    pending.version.as_str(),
+                ) {
+                    return Err(digest_mismatch(
+                        "staging_identity_mismatch",
+                        "the staged identity does not match the recorded cut",
+                    ));
+                }
+                if !Path::new(&pending.folder.path).is_dir() {
+                    return Err(failed(
+                        "receiver_folder_missing",
+                        "the receiver's staged project folder is no longer on disk",
+                    ));
+                }
+                if kind == Kind::Pi {
+                    let folder = pending.folder.path.clone();
+                    let lengths = pending.pi_header;
+                    loaded = stage::blocking(move || {
+                        if lengths.is_none() {
+                            return Err(digest_mismatch(
+                                "staging_identity_mismatch",
+                                "the cut has no recorded Pi header lengths",
+                            ));
+                        }
+                        loaded.rewrite_pi(&folder, lengths)?;
+                        Ok(loaded)
+                    })
+                    .await?;
+                }
+                let target = host.target(&key, &pending)?;
+                let present = target.present().await?;
+                let mode = pending
+                    .closed
+                    .as_ref()
+                    .map(|closed| return_mode(&raw, closed, &pending.digest))
+                    .transpose()?;
+                let replace = match mode {
+                    Some(Return::Reopen) if present => false,
+                    Some(Return::Reopen) => return Err(held(&raw)),
+                    Some(Return::Rebuild) if present => {
+                        if started && target.verify(&loaded, &pending).await.is_ok() {
+                            false
+                        } else {
+                            self.verify_closed_prefix(cuts, id, &key, &raw, &pending, &target)
+                                .await?;
+                            runner
+                                .stop_closed_for_rebuild(&key, kind == Kind::OpenCode)
+                                .await?;
+                            true
+                        }
+                    }
+                    Some(Return::Rebuild) if started => false,
+                    Some(Return::Rebuild) => return Err(held(&raw)),
+                    None if present && !started => return Err(held(&raw)),
+                    None => false,
+                };
+                if replace || !present {
+                    // This intent survives a lost reply. A repeat verifies an existing
+                    // native copy instead of replacing it or importing it again.
+                    target.rebuild(&loaded, &pending, replace, || cuts.db.with_conn_fenced(|tx| {
+                        if !current_target(tx, &key, &pending)? {
+                            return Ok(Err(held(&raw)));
+                        }
+                        if tx.execute("UPDATE runner_move_receive SET started=1 WHERE cut_id=?1 AND session_ref=?2", params![id, key])? != 1 {
+                            return Err(rusqlite::Error::InvalidQuery);
+                        }
+                        Ok(Ok(()))
+                    }).map_err(cuts::store_error)?).await?;
+                }
+                target.verify(&loaded, &pending).await?;
+                let seed =
+                    handoff::prepare(&key, &pending, &loaded, &target, receiver_host).await?;
+                snapshots.push((key, raw, loaded.stream.state, pending, mode, Some(seed)));
+            }
+        }
+        let reply = value(EmptyReply::new());
+        let mut rejected = None;
+        let written = cuts.db.with_conn_fenced(|tx| {
+            for (key, raw, state, pending, mode, seed) in &snapshots {
+                if !current_target(tx, key, pending)? {
+                    rejected = Some(held(raw));
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                if let Some(closed) = &pending.closed {
+                    cuts::open_closed(tx, key, closed)?;
+                }
+                let bytes = match state.state_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        rejected = Some(error);
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                };
+                if let Err(error) = match mode {
+                    Some(Return::Reopen) => runner_snapshot::reopen(tx, &bytes),
+                    Some(Return::Rebuild) => {
+                        // Erasing the closed copy also removes its old cursor and record index.
+                        runner.drop_closed_for_rebuild(tx, key)?;
+                        runner_snapshot::apply(tx, &bytes)
+                    }
+                    None => runner_snapshot::apply(tx, &bytes),
+                } {
+                    rejected = Some(snapshot_error(error));
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                drop(bytes);
+                match (mode, seed) {
+                    (Some(Return::Reopen), None) => handoff::reuse_exact(tx, key, pending)?,
+                    (Some(Return::Rebuild) | None, Some(seed)) => seed.write(tx)?,
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                }
+            }
+            cuts::finish(tx, request, Step::Activated, &reply)
+        });
+        if let Some(error) = rejected {
+            return Err(error);
+        }
+        written.map_err(cuts::store_error)?;
+        for (key, _, _, pending, mode, _) in &snapshots {
+            if let Some(closed) = &pending.closed {
+                runner.finish_return(key, *mode == Some(Return::Rebuild));
+                cuts.gate.thaw(&closed.cut, [key.as_str()]);
+            }
+        }
+        drop(snapshots);
+        self.remove_files(id).await;
+        Ok(reply)
+    }
+
+    async fn verify_closed_prefix(
+        &self,
+        cuts: &Cuts,
+        id: &str,
+        key: &str,
+        raw: &str,
+        pending: &Pending,
+        target: &host::Target<'_>,
+    ) -> Result<(), ErrorBody> {
+        let closed = pending.closed.as_ref().expect("return has a closed cut");
+        let loaded = {
+            let path = self.path(id, key);
+            let old = closed.digest.clone();
+            let new = pending.digest.clone();
+            let kind = pending.kind;
+            let db = cuts.db.clone();
+            let key = key.to_owned();
+            let folder = pending.folder.path.clone();
+            stage::blocking(move || {
+                let mut loaded = load_from_replay(
+                    &db,
+                    &key,
+                    kind,
+                    stage::replay_prefix(&path, &new, &old, kind)?,
+                )?;
+                if kind == Kind::Pi {
+                    loaded.rewrite_pi(&folder, None)?;
+                }
+                Ok(loaded)
+            })
+            .await?
+        };
+        if loaded.native != pending.native || loaded.source.agent_id != pending.agent {
+            return Err(held(raw));
+        }
+        target.verify(&loaded, pending).await.map_err(|error| {
+            if error.code == RefusalCode::DigestMismatch {
+                held(raw)
+            } else {
+                error
+            }
+        })
+    }
+
+    pub(crate) async fn check_abort(&self, cuts: &Cuts, id: &str) -> Result<(), ErrorBody> {
+        let entries = staged(cuts, id)?;
+        if entries.iter().any(|entry| entry.started) {
+            return Err(unavailable(
+                "native activation has started; repeat activate to finish the move",
+            ));
+        }
+        self.check_files(id, &entries).await
+    }
+
+    async fn check_files<'a>(
+        &self,
+        cut: &str,
+        entries: impl IntoIterator<Item = &'a Staged>,
+    ) -> Result<(), ErrorBody> {
+        let files: Vec<_> = entries
+            .into_iter()
+            .filter(|entry| !exact(&entry.pending))
+            .map(|entry| (self.path(cut, &entry.key), entry.pending.digest.clone()))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            for (path, digest) in files {
+                stage::verified(&path, &digest)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(cuts::store_error)?
+    }
+
+    fn path(&self, cut: &str, reference: &str) -> PathBuf {
+        self.root.join(cut).join(reference)
+    }
+
+    pub(crate) async fn remove_files(&self, cut: &str) {
+        let root = self.root.clone();
+        let name = cut.to_owned();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            match fs::remove_dir_all(root.join(&name)) {
+                Ok(()) => {
+                    if let Err(error) = stage::sync_directory(&root) {
+                        tracing::warn!(cut = name, reason = %error.message, "could not sync move staging cleanup");
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(cut = name, %error, "could not remove private move staging"),
+            }
+        }).await {
+            tracing::warn!(cut, %error, "move staging cleanup did not finish");
+        }
+    }
+}
+
+fn closed_pi_paths(
+    runner: &crate::runner::Runner,
+    key: &str,
+    raw: &str,
+) -> Result<crate::runner::host::PrivateHostPaths, ErrorBody> {
+    use crate::runner::store::harness_content::ContentLocator;
+    let session = runner
+        .session(key)
+        .map_err(|why| unavailable(why.message))?
+        .ok_or_else(|| held(raw))?;
+    match (session.launch.private_host_paths, session.content) {
+        (Some(paths), Some(ContentLocator::Pi { file, .. }))
+            if paths.session_dir.join("session.jsonl") == file =>
+        {
+            Ok(paths)
+        }
+        _ => Err(held(raw)),
+    }
+}
+
+fn exact(pending: &Pending) -> bool {
+    pending
+        .closed
+        .as_ref()
+        .is_some_and(|closed| cuts::compare_closed(closed, &pending.digest) == Some(Return::Reopen))
+}
+
+struct Exact {
+    state: Option<spool::File>,
+    source: runner_snapshot::Source,
+    pi_header: Option<usize>,
+    root: String,
+}
+
+async fn check_exact(
+    runner: &crate::runner::Runner,
+    cuts: &Cuts,
+    key: &str,
+    raw: &str,
+    closed: &Closed,
+    stage: Option<PathBuf>,
+) -> Result<Exact, ErrorBody> {
+    let session = runner
+        .session(key)
+        .map_err(|why| unavailable(why.message))?
+        .ok_or_else(|| held(raw))?;
+    let Some(head) = crate::agent_streams::producer::head_of(key, &session) else {
+        return Err(held(raw));
+    };
+    if session.expired_at.is_some() || head.native != closed.native {
+        return Err(held(raw));
+    }
+    let db = cuts.db.clone();
+    let key = key.to_owned();
+    let raw = raw.to_owned();
+    let cut = closed.cut.clone();
+    let digest = closed.digest.clone();
+    tokio::task::spawn_blocking(move || {
+        let (state, source, pi_header, stamp) = db.with_read(|conn| {
+            // Read only the decoded snapshot and borrow its bytes directly from SQLite.
+            // SQLite does not support incremental BLOB I/O on this WITHOUT ROWID table.
+            let mut query = conn.prepare(
+                "SELECT CASE WHEN length(CAST(json_extract(reply,'$.snapshot') AS BLOB)) <= ?3
+                        THEN CAST(json_extract(reply,'$.snapshot') AS BLOB) END,
+                        json_extract(reply,'$.digest'), json_extract(reply,'$.native'),
+                         json_extract(reply,'$.pi_header'), json_type(reply,'$.snapshot')
+                 FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+            )?;
+            let mut rows = query.query(params![cut, format!("internal.export_proof:{key}"), runner_snapshot::MAX_MOVE_STATE as i64])?;
+            let Some(row) = rows.next()? else { return Ok(Err(held(&raw))); };
+            if !matches!(row.get_ref(4)?.as_str(), Ok("text")) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let Ok(bytes) = row.get_ref(0)?.as_blob() else {
+                return Ok(Err(stage::malformed("the closed runner state exceeds 1 GiB")));
+            };
+            let sealed: Digest = cuts::read_json(row, 1)?;
+            let stamp: cuts::NativeStamp = cuts::read_json(row, 2)?;
+            let (source, newest) = match runner_snapshot::inspect_move(conn, bytes, &key) {
+                Ok(evidence) => evidence,
+                Err(error) => return Ok(Err(snapshot_error(error))),
+            };
+            let current: Option<String> = conn.query_row(
+                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND origin='host' ORDER BY ordinal DESC LIMIT 1",
+                params![key, session.lineage], |row| row.get(0),
+            ).optional()?;
+            if sealed != digest || newest != current {
+                return Ok(Err(held(&raw)));
+            }
+            let pi_header = row.get::<_, Option<i64>>(3)?
+                .map(usize::try_from).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let state = stage.map(|folder| {
+                use std::io::Write;
+                stage::mkdir(folder.parent().expect("move staging root"))?;
+                stage::mkdir(&folder)?;
+                let mut out = spool::Writer::create(&folder)?;
+                out.write_all(bytes).map_err(stage::io_error)?;
+                out.finish()
+            }).transpose();
+            Ok(state.map(|state| (state, source, pi_header, stamp)))
+        }).map_err(cuts::store_error)??;
+        let native = cuts::NativeStamp::read(&head).map_err(|_| held(&raw))?;
+        if stamp != native {
+            return Err(held(&raw));
+        }
+        Ok(Exact { state, source, pi_header, root: head.project_root })
+    }).await.map_err(cuts::store_error)?
+}
+
+pub struct Loaded {
+    pub stream: stage::Stream,
+    pub native: String,
+    pub source: runner_snapshot::Source,
+    pub newest: Option<String>,
+    /// The cut's format, from the harness version its runner state recorded and the
+    /// frame version its header names.
+    pub format: String,
+}
+
+impl Loaded {
+    pub fn journal(&self) -> &Arc<spool::File> {
+        self.stream.journal.as_ref().expect("file stream")
+    }
+
+    fn records(&self) -> &spool::RecordSpool {
+        self.stream.records.as_ref().expect("record stream")
+    }
+
+    pub fn rewrite_pi(
+        &mut self,
+        folder: &str,
+        lengths: Option<journal::PiHeaderLengths>,
+    ) -> Result<(), ErrorBody> {
+        if let Some(rewritten) = journal::rewrite_pi(self.journal(), folder, lengths)? {
+            self.stream.journal = Some(Arc::new(rewritten));
+        }
+        Ok(())
+    }
+}
+
+async fn load(
+    cuts: &Cuts,
+    key: &str,
+    path: PathBuf,
+    digest: Digest,
+    kind: Kind,
+) -> Result<Loaded, ErrorBody> {
+    let db = cuts.db.clone();
+    let key = key.to_owned();
+    tokio::task::spawn_blocking(move || {
+        load_from_replay(&db, &key, kind, stage::replay(&path, &digest, kind)?)
+    })
+    .await
+    .map_err(cuts::store_error)?
+}
+
+fn load_from_replay(
+    db: &cortexkit_store::SqliteStore,
+    key: &str,
+    kind: Kind,
+    stream: stage::Stream,
+) -> Result<Loaded, ErrorBody> {
+    let bytes = stream.state.state_bytes()?;
+    let (source, newest) = db
+        .with_read(|conn| Ok(runner_snapshot::inspect_move(conn, &bytes, key)))
+        .map_err(cuts::store_error)?
+        .map_err(snapshot_error)?;
+    drop(bytes);
+    let bad = |message| failed("invalid_cut_stream", message);
+    if source.harness != kind.harness() {
+        return Err(bad(
+            "the cut's harness does not match the requested reference kind",
+        ));
+    }
+    let native = if kind == Kind::OpenCode {
+        let info: Value = serde_json::from_slice(
+            stream
+                .info
+                .as_deref()
+                .ok_or_else(|| bad("the cut has no session info"))?,
+        )
+        .map_err(|error| failed("invalid_cut_stream", error.to_string()))?;
+        if let Some(newest) = &newest {
+            if !spool::lock(stream.records.as_ref().expect("record stream"))
+                .contains(newest)
+                .map_err(stage::io_error)?
+            {
+                return Err(bad(
+                    "the native history does not hold the runner's newest indexed entry",
+                ));
+            }
+        }
+        info["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| bad("the cut has no native session id"))?
+            .to_owned()
+    } else {
+        journal::native(kind, stream.journal.as_deref().expect("file stream"))?
+    };
+    if let Some(header) = &stream.header {
+        // Check these member names only for the current format. The caller checks
+        // the format before importing the stream into the host.
+        if header["format"] == FRAME_VERSION
+            && (header["session_ref"] != key
+                || header["harness"] != source.harness
+                || (kind == Kind::OpenCode && header["host_version"] != source.host_version)
+                || header["native_session"] != native)
+        {
+            return Err(bad(
+                "the stream header does not match its runner_state or native session",
+            ));
+        }
+    }
+    // A cut trimmed past its header frame still decoded under this build's frame layout,
+    // which is all the header's version would tell.
+    let frame = stream.header.as_ref().map_or_else(
+        || FRAME_VERSION.to_string(),
+        |header| header["format"].to_string(),
+    );
+    Ok(Loaded {
+        format: super::format(&source.harness, &source.host_version, frame),
+        stream,
+        native,
+        source,
+        newest,
+    })
+}
+
+struct Staged {
+    key: String,
+    pending: Pending,
+    started: bool,
+}
+
+fn staged(cuts: &Cuts, id: &str) -> Result<Vec<Staged>, ErrorBody> {
+    cuts.db.with_read(|conn| {
+        conn.prepare("SELECT session_ref, metadata, started FROM runner_move_receive WHERE cut_id=?1 ORDER BY session_ref")?
+            .query_map([id], |row| Ok(Staged { key: row.get(0)?, pending: cuts::read_json(row, 1)?, started: row.get(2)? }))?
+            .collect()
+    }).map_err(cuts::store_error)
+}
+
+fn activation_entries(
+    cuts: &Cuts,
+    id: &str,
+    count: usize,
+) -> Result<Vec<(Staged, String)>, ErrorBody> {
+    let missing = || {
+        failed(
+            "staging_missing",
+            "the cut does not hold a staged copy of every requested session",
+        )
+    };
+    let entries = staged(cuts, id)?;
+    if entries.len() != count {
+        return Err(missing());
+    }
+    // Import saved its reply in request order. Keep using that ref-to-stream mapping
+    // on retries, even if a different local session has since taken a candidate key.
+    let (refs, reply): (Refs, ImportReply) = cuts
+        .db
+        .with_read(|conn| {
+            conn.query_row(
+            "SELECT c.refs, r.reply FROM runner_move_cut c JOIN runner_move_reply r USING(cut_id)
+             WHERE c.cut_id=?1 AND r.op='agent_data.import'",
+            [id],
+            |row| Ok((cuts::read_json(row, 0)?, cuts::read_json(row, 1)?)),
+        )
+        })
+        .map_err(cuts::store_error)?;
+    if refs.len() != count || reply.items.len() != count {
+        return Err(missing());
+    }
+    let mut names: BTreeMap<_, _> = reply
+        .items
+        .into_iter()
+        .zip(refs.as_slice())
+        .map(|(item, reference)| (item.session_ref, reference.r#ref.clone()))
+        .collect();
+    entries
+        .into_iter()
+        .map(|entry| {
+            let raw = names.remove(&entry.key).ok_or_else(missing)?;
+            Ok((entry, raw))
+        })
+        .collect()
+}
+
+fn runner_held(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1)
+           OR EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
+        [key],
+        |r| r.get(0),
+    )
+}
+
+fn current_target(conn: &Connection, key: &str, pending: &Pending) -> rusqlite::Result<bool> {
+    Ok(cuts::closed(conn, key)? == pending.closed
+        && runner_held(conn, key)? == pending.closed.is_some()
+        && !retiring(conn, key)?)
+}
+
+fn retiring(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_stream_discard WHERE session_ref=?1 AND confirmed=1)", [key], |r| r.get(0))
+}
+
+fn unavailable_target(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    let closed = cuts::closed(conn, key)?.is_some();
+    let held = runner_held(conn, key)?;
+    Ok(closed != held || retiring(conn, key)? || conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_move_receive r JOIN runner_move_cut c ON c.cut_id=r.cut_id
+         WHERE r.session_ref=?1 AND (NOT ?2 OR c.step<>'activated'))",
+        params![key, closed], |r| r.get::<_, bool>(0),
+    )?)
+}
+
+fn native_reserved(conn: &Connection, key: &str, native: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_move_receive WHERE native_session=?1 AND session_ref<>?2)",
+        params![native, key],
+        |r| r.get(0),
+    )
+}
+
+fn return_mode(key: &str, closed: &Closed, digest: &Digest) -> Result<Return, ErrorBody> {
+    match cuts::compare_closed(closed, digest) {
+        Some(Return::Rebuild) if digest.floor >= closed.digest.end => Err(failed(
+            "return_cut_trimmed",
+            format!("the cut no longer retains the closed history of {key}"),
+        )),
+        Some(mode) => Ok(mode),
+        None => Err(held(key)),
+    }
+}
+
+/// A return move reopens the closed copy when the incoming cut ends where it was closed.
+/// A restore from an archive file also names the cut the archive was sealed under, and
+/// reopens only the copy this computer closed under that cut.
+fn reopens(closed: &Closed, req: &CutRequest) -> bool {
+    req.source_cut_id
+        .as_ref()
+        .is_none_or(|source| source.as_str() == closed.cut)
+}
+
+pub(crate) fn admission(conn: &Connection, key: &str) -> rusqlite::Result<Option<(bool, Pending)>> {
+    conn.query_row(
+        "SELECT c.step='activated', i.metadata FROM runner_move_receive i
+         JOIN runner_move_cut c ON c.cut_id=i.cut_id WHERE i.session_ref=?1",
+        [key],
+        |row| Ok((row.get(0)?, cuts::read_json(row, 1)?)),
+    )
+    .optional()
+}
+
+/// A reopened copy still has its previous execution plan. The runner reports that
+/// plan when the controller (Prefrontal) adopts the head, before any plan refresh.
+pub(crate) fn reopen_adoption(
+    conn: &Connection,
+    key: &str,
+    binding: &crate::runner::Binding,
+) -> rusqlite::Result<bool> {
+    let Some((true, pending)) = admission(conn, key)? else {
+        return Ok(false);
+    };
+    let unchanged = pending.closed.as_ref().is_some_and(|closed| {
+        cuts::compare_closed(closed, &pending.digest) == Some(Return::Reopen)
+    });
+    let qualified = binding
+        .attested()
+        .is_some_and(crate::module_identity::is_prefrontal)
+        && binding.stamp.as_ref().is_some_and(|stamp| {
+            stamp.kind == subc_protocol::scope::ScopeKind::Head
+                && stamp.attributes.agent_id.as_deref() == Some(&pending.agent)
+                && stamp.project_id.as_deref() == Some(&pending.folder.project)
+        });
+    if unchanged && qualified {
+        conn.query_row(
+            "SELECT started=0 FROM runner_move_receive WHERE session_ref=?1",
+            [key],
+            |r| r.get(0),
+        )
+    } else {
+        Ok(false)
+    }
+}
+
+pub(crate) fn pending_lineage(conn: &Connection, key: &str) -> rusqlite::Result<(String, u64)> {
+    conn.query_row(
+        "SELECT json_extract(CAST(snapshot AS TEXT), '$.session.lineage'),
+                json_extract(CAST(snapshot AS TEXT), '$.session.lineage_no')
+         FROM harness_runner_pending_import WHERE session_ref=?1 AND length(snapshot)<=?2",
+        params![key, runner_snapshot::MAX_MOVE_STATE as i64],
+        |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)),
+    )
+}
+
+pub(crate) fn take_pending(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<()> {
+    if !runner_snapshot::take_pending(tx, key)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
+
+fn check_ref(reference: &Ref) -> Result<Kind, ErrorBody> {
+    let kind = match reference.ref_kind.as_str() {
+        "opencode2-session" => Kind::OpenCode,
+        "pi-session" => Kind::Pi,
+        "claude-code-session" => Kind::ClaudeCode,
+        _ => {
+            return Err(failed(
+                "receiver_harness_unsupported",
+                format!("this receiver cannot import {}", reference.ref_kind),
+            ))
+        }
+    };
+    Ok(kind)
+}
+
+fn local_key(cuts: &Cuts, kind: Kind, reference: &Ref) -> Result<String, ErrorBody> {
+    let raw = &reference.r#ref;
+    if is_session_ref(raw)
+        && cuts
+            .db
+            .with_read(|conn| runner_held(conn, raw))
+            .map_err(cuts::store_error)?
+    {
+        return Ok(raw.clone());
+    }
+    Ok(crate::runner::route_session_ref(kind.harness(), raw))
+}
+
+async fn import_key(
+    cuts: &Cuts,
+    door: &Door<dyn Transport>,
+    id: &str,
+    kind: Kind,
+    reference: &Ref,
+) -> Result<String, ErrorBody> {
+    let raw = &reference.r#ref;
+    let key = local_key(cuts, kind, reference)?;
+    if !is_session_ref(raw) || key == *raw {
+        return Ok(key);
+    }
+    // On a fresh receiver a hex ref may be a name or a legacy stream identifier.
+    // Prefer the derived name and try the literal hash only if that item is absent.
+    match door.cut_metadata(id, &key).await {
+        Ok(_) => Ok(key),
+        Err(error) if error.code == "cut_item_missing" => Ok(raw.clone()),
+        Err(error) => Err(door_refusal(error)),
+    }
+}
+
+/// The Pi releases whose same-version moves passed the real move tests. Pi releases the
+/// host accepts only for rollback (1.6.x) are not among them, so a computer running one
+/// declares no Pi format and a move is refused before anything freezes.
+const PI_MOVE_VERSIONS: &[&str] = &["1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0"];
+
+/// Claude Code releases whose same-version moves passed the real move tests.
+const CLAUDE_MOVE_VERSIONS: &[&str] = &[
+    "2.1.332", "2.1.335", "2.1.336", "2.1.337", "2.1.341", "2.1.346",
+];
+
+/// The format this build writes for `kind` when its host runs `version`, or `None` when
+/// moves at that version haven't been proven on a real host. This is the only rule for
+/// what this build reads: it reads exactly what it writes, because a move between
+/// different harness versions is refused until that pair has passed a real test.
+pub fn write_format(kind: Kind, version: &str) -> Option<String> {
+    let proven = match kind {
+        Kind::OpenCode => true,
+        Kind::Pi => PI_MOVE_VERSIONS.contains(&version),
+        Kind::ClaudeCode => CLAUDE_MOVE_VERSIONS.contains(&version),
+    };
+    proven.then(|| super::format(kind.harness(), version, FRAME_VERSION))
+}
+
+/// What `describe` declares: a write format for each harness whose host is enabled and
+/// installed on this computer, and no other. A ref kind is written in the format of the
+/// harness version this computer launches: OpenCode 2's running server or configured
+/// executable, or the configured Pi or Claude Code executable if that release supports
+/// moves. `reads` holds exactly the `writes` formats.
+pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, ErrorBody> {
+    let mut versions = Vec::new();
+    if let Some(receiver) = receiver {
+        if let Some(version) = receiver.opencode_version().await? {
+            versions.push((Kind::OpenCode, version));
+        }
+        if let Some(pi) = &receiver.pi {
+            versions.push((Kind::Pi, pi.version().await?));
+        }
+        if let Some(claude) = &receiver.claude_code {
+            versions.push((Kind::ClaudeCode, claude.version().await?));
+        }
+    }
+    let writes: BTreeMap<String, String> = versions
+        .into_iter()
+        .filter_map(|(kind, version)| {
+            Some((kind.ref_kind().to_owned(), write_format(kind, &version)?))
+        })
+        .collect();
+    let reads = writes.values().cloned().collect();
+    Ok(Formats::new(writes, reads))
+}
+
+/// Refuse a cut whose `format` this computer can't read: its reads for `kind` are the
+/// one format it writes with the host version it runs ([`write_format`]).
+pub(crate) fn check_format(
+    kind: Kind,
+    found: &str,
+    running: &str,
+    fallbacks: &MoveFallbacks,
+) -> Result<(), ErrorBody> {
+    let reads = write_format(kind, running);
+    if reads.as_deref() == Some(found) {
+        return Ok(());
+    }
+    let required = reads.unwrap_or_else(|| {
+        // The runtime has no move format. Suggest a supported version, without
+        // advertising it as one this runtime can read.
+        let proven = match kind {
+            Kind::OpenCode => running,
+            Kind::Pi => fallbacks.pi,
+            Kind::ClaudeCode => fallbacks.claude_code,
+        };
+        super::format(kind.harness(), proven, FRAME_VERSION)
+    });
+    Err(ErrorBody::with_typed_detail(
+        Detail::IncompatibleVersion(IncompatibleVersionDetail::new(found, &required)),
+        format!(
+            "the cut is in format {found}; this computer runs {} {running} and needs {required}. A move between other versions is refused until that pair passes a real test",
+            kind.name()
+        ),
+    ))
+}
+
+/// [`check_format`] for a conversation recorded at harness version `found` in this
+/// build's frame layout.
+pub fn check_version(
+    kind: Kind,
+    found: &str,
+    running: &str,
+    fallbacks: &MoveFallbacks,
+) -> Result<(), ErrorBody> {
+    check_format(
+        kind,
+        &super::format(kind.harness(), found, FRAME_VERSION),
+        running,
+        fallbacks,
+    )
+}
+
+/// The host versions a move refusal suggests when the version a computer runs has no
+/// proven move format: the version each file host launches by default. The module's
+/// assembly gives them to the runner (`Runner::build`).
+#[derive(Clone, Copy, Debug)]
+pub struct MoveFallbacks {
+    pub pi: &'static str,
+    pub claude_code: &'static str,
+}
+
+pub(crate) fn claude_move_version(path: &Path, native: &str) -> std::io::Result<Option<String>> {
+    journal::latest_claude_version(
+        std::io::BufReader::new(crate::private_fs::open_regular(path)?),
+        native,
+    )
+}
+
+pub(crate) async fn diverged(
+    cuts: &Cuts,
+    receiver: Option<&Receiver>,
+    req: &CutRequest,
+) -> Result<Value, ErrorBody> {
+    let mut entries = Vec::with_capacity(req.refs.len());
+    for reference in req.refs.as_slice() {
+        let kind = check_ref(reference)
+            .map_err(|why| ErrorBody::new(RefusalCode::InvalidRequest, why.message))?;
+        let key = local_key(cuts, kind, reference)?;
+        let (closed, held) = cuts
+            .db
+            .with_read(|conn| Ok((cuts::closed(conn, &key)?, runner_held(conn, &key)?)))
+            .map_err(cuts::store_error)?;
+        let state = match (closed, held) {
+            (Some(closed), true) => {
+                let receiver =
+                    receiver.ok_or_else(|| unavailable("the move receiver is not running"))?;
+                let incoming = receiver
+                    .door
+                    .cut_metadata(req.cut_id.as_str(), &key)
+                    .await
+                    .map_err(|why| match why.code.as_str() {
+                        "cut_takeover_closed" | "cut_item_missing" => {
+                            ErrorBody::new(RefusalCode::ExternalNotPresent, why.to_string())
+                        }
+                        _ => door_refusal(why),
+                    })?;
+                if cuts::compare_closed(&closed, &incoming).is_some() {
+                    DivergedState::AtCut
+                } else {
+                    DivergedState::Advanced
+                }
+            }
+            (None, false) => DivergedState::AtCut,
+            _ => DivergedState::Unknown,
+        };
+        entries.push(DivergedEntry::new(state));
+    }
+    Ok(value(DivergedReply::new(entries)))
+}
+
+fn held(key: &str) -> ErrorBody {
+    ErrorBody::new(
+        RefusalCode::LocalAdvanced,
+        format!("the local copy of {key} cannot be proved to be at the cut"),
+    )
+}
+
+fn snapshot_error(error: runner_snapshot::Error) -> ErrorBody {
+    match error {
+        runner_snapshot::Error::Sql(error) => cuts::store_error(error),
+        other => failed(other.code(), other.to_string()),
+    }
+}
+
+pub fn failed(code: &str, message: impl Into<String>) -> ErrorBody {
+    ErrorBody::with_participant_failed_detail(ParticipantFailedDetail::new(code), message)
+}
+
+pub fn digest_mismatch(reason: &str, message: impl Into<String>) -> ErrorBody {
+    ErrorBody::with_digest_mismatch_detail(DigestMismatchDetail::new(reason), message)
+}
+
+fn door_refusal(error: DoorError) -> ErrorBody {
+    let message = format!("Engram {}: {}", error.code, error.message);
+    match error.code.as_str() {
+        "not_found" | "cut_not_published" | "cut_import_pending" | "cut_range_not_local" => {
+            ErrorBody::new(RefusalCode::CutNotReady, message)
+        }
+        "cut_item_missing" | "cut_takeover_closed" | "offset_out_of_range" | "below_floor" => {
+            failed(&error.code, message)
+        }
+        _ => unavailable(message),
+    }
+}

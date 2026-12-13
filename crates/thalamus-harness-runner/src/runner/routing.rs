@@ -1,0 +1,1039 @@
+use super::*;
+use crate::routing::{Admission, SelectionFence};
+use std::future::Future;
+use thalamus_harness::ledger::ReceiptState;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpendAsk<'a> {
+    Legacy,
+    Side,
+    Main,
+    Claude {
+        run_id: &'a str,
+        messages_digest: &'a str,
+    },
+}
+
+fn stopped(stop: super::spend_check::Stop) -> crate::routing::Selection {
+    let mut selection = crate::routing::Selection::of(Admission::NoRun);
+    selection.spend_stop = Some(stop.refusal());
+    selection
+}
+
+/// How often one account request asks routing: under its admission's attempt, and once
+/// more under the next when routing answers that admission expired.
+const ADMISSION_ASKS: u32 = 2;
+
+/// Where an account request's admission attempt is kept, among the session's request
+/// answers, by the plugin's request id.
+const ADMISSION_ATTEMPT: &str = "routing.admission_attempt";
+
+#[cfg(test)]
+#[path = "tests_routing.rs"]
+mod tests_routing;
+
+impl Runner {
+    pub fn routing_relay_snapshot(&self) -> Option<Value> {
+        self.store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|relay| relay.snapshot())
+    }
+
+    pub fn set_routing(&self, relay: Arc<crate::routing::Relay>) {
+        relay.attach_runner(self.self_ref.clone());
+        *self
+            .store
+            .routing
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(relay);
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_account_reuse(&self, enabled: bool) {
+        self.store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("install the routing relay before setting reuse")
+            .set_account_reuse(enabled);
+    }
+
+    /// An auth plugin's account question or report (`op`), answered with the account
+    /// routing chose alone: null when routing chose none, whatever the reason.
+    pub async fn route_account(&self, session: &str, value: &Value) -> Value {
+        self.route_account_reply(session, value).await["choice"].take()
+    }
+
+    /// The whole answer to an auth plugin's account question or report, as the host
+    /// plugins hand it back: `choice`, the account routing chose or null, `ask`, the
+    /// admission behind a choice, and, for a
+    /// plugin that asked with `refusals: true`, `refused` when routing refused the
+    /// request an account ([`crate::routing::Selection::refusal`]). A plugin that asks
+    /// that way sends nothing on a refusal. A spend denial pauses a main step; other
+    /// terminal refusals are kept as what the run ends on. Without the flag a refusal
+    /// reads as null, and the plugin sends on an account
+    /// of its own choosing.
+    pub async fn route_account_reply(&self, session: &str, value: &Value) -> Value {
+        if value["op"] == "unused" {
+            let relay = self
+                .store
+                .routing
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let (Some(relay), Some(ask)) = (relay, value["ask"].as_str()) {
+                relay.unused(session, ask);
+            }
+            return json!({});
+        }
+        // The auth plugin's turn-note reports come through the same accessor, but belong
+        // to the runner (`turn_notes`), whether or not routing is reachable. So do its
+        // cache reports, which move the session's cache clock (`cache_policy`), and its
+        // billing reports, which become payer rows (`runner::store::payer_queue`).
+        if value["op"] == "report"
+            && (self.take_cache_report(session, &value["report"])
+                || self.take_billing_report(session, &value["report"])
+                || self.take_turn_note_report(session, &value["report"]).await)
+        {
+            return json!({"choice": null});
+        }
+        let choice = match value["op"].as_str() {
+            Some("account_for") => {
+                // Seconds, as the auth plugin computed them. A value that isn't a
+                // whole number of seconds is left out, so routing keeps its default.
+                let hold_wait_max_s = match value.get("hold_wait_max_s") {
+                    None | Some(Value::Null) => None,
+                    Some(seconds) => {
+                        let parsed = seconds.as_u64();
+                        if parsed.is_none() {
+                            tracing::warn!(target: "routing", session_ref = session, "account_for hold_wait_max_s is not a whole number of seconds; left out");
+                        }
+                        parsed
+                    }
+                };
+                // Only a plugin that asked for refusals is told of one, and only it keeps
+                // the request from being sent. Any other plugin is answered null and
+                // sends on an account of its own choosing, as it does when routing
+                // couldn't be asked at all.
+                let refusals = value["refusals"] == json!(true);
+                let waits_for_capacity = refusals && value["waits_for_capacity"] == json!(true);
+                // A plugin that marks its asks `waits_for_selection: true` waits and asks
+                // again when told routing didn't answer, so a run that holds no account yet
+                // is never sent on the plugin's own login while routing is silent. A plugin
+                // that doesn't is still answered null then, which lets it send on a login
+                // of its own: until every pinned auth plugin ships the flag, refusing it
+                // would fail its runs whenever routing is briefly away (see "When routing
+                // doesn't answer" in docs/harness-llm-runner.md).
+                let waits_for_selection = refusals && value["waits_for_selection"] == json!(true);
+                // The plugin's own deadline for this ask, in milliseconds: routing is
+                // waited for a little less, so the plugin hears the answer before it gives up.
+                let reply_wait = crate::routing::plugin_reply_wait(value["deadline_ms"].as_u64());
+                let selection = self
+                    .admit_selection(
+                        session,
+                        value["provider"].as_str().unwrap_or(""),
+                        value["model"].as_str().unwrap_or(""),
+                        hold_wait_max_s,
+                        value.get("warm_credential"),
+                        value.get("candidates"),
+                        super::answers::request_id(value),
+                        value["mode"] == "continue",
+                        waits_for_capacity,
+                        waits_for_selection,
+                        if !refusals {
+                            SpendAsk::Legacy
+                        } else if value["step"] == "main" {
+                            SpendAsk::Main
+                        } else {
+                            SpendAsk::Side
+                        },
+                        reply_wait,
+                        None::<std::future::Pending<()>>,
+                        |selection| refusals && selection.refusal(waits_for_capacity).is_some(),
+                    )
+                    .await;
+                if !refusals
+                    && selection.refused.as_deref()
+                        == Some(cortexkit_role_budget::SPEND_LIMIT_REACHED)
+                {
+                    if let Some(relay) = self
+                        .store
+                        .routing
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        relay.warn_legacy_spend_denial(session);
+                    }
+                }
+                let mut reply = json!({"choice": selection.admission.choice()});
+                if let Some(refused) = selection
+                    .spend_stop
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| selection.refusal(waits_for_capacity))
+                    .filter(|_| refusals)
+                {
+                    reply["refused"] = refused;
+                } else if let Some(ask) = selection.admission_id {
+                    reply["ask"] = json!(ask);
+                }
+                return reply;
+            }
+            Some("report") => {
+                let relay = self
+                    .store
+                    .routing
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if let (Some(relay), Some(sequence)) =
+                    (relay, value["sequence"].as_u64().filter(|s| *s > 0))
+                {
+                    relay.report(session, sequence, &value["report"]);
+                }
+                Value::Null
+            }
+            _ => Value::Null,
+        };
+        json!({"choice": choice})
+    }
+
+    /// The module's own gateway saw the provider refuse a request of `session`, sent on an
+    /// account routing chose, with a rate limit: routing hears it for the session's latest
+    /// admission (`Relay::rate_limited`). Without a relay there is no one to tell.
+    pub fn rate_limited(&self, session: &str, sequence: u64, limit: &crate::routing::RateLimited) {
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(relay) = relay {
+            relay.rate_limited(session, sequence, limit);
+        }
+    }
+
+    pub fn note_gateway_attempt(&self, session: &str, attempt: crate::routing::GatewayAttempt) {
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(relay) = relay {
+            relay.note_gateway_attempt(session, attempt);
+        }
+    }
+
+    /// Forward a typed company-gateway authentication refusal to the matching admission.
+    pub fn gateway_credential_refused(
+        &self,
+        session: &str,
+        sequence: u64,
+        refusal: &crate::routing::GatewayCredentialRefused,
+    ) {
+        if let Some(relay) = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            relay.gateway_credential_refused(session, sequence, refusal);
+        }
+    }
+
+    /// Routing's answer for one model request of `session` on `provider` and `model`,
+    /// for the session's active run. Only `NoRouter` (no relay, or routing chooses no
+    /// accounts here) and `NoRun` (no active run) leave the account to the host.
+    /// `request_id` is the plugin's id for the request, which a retry repeats: routing is
+    /// asked under an admission id made from it ([`crate::routing::admission_id`]).
+    /// `withholds` says whether the caller sends nothing when the answer gives it no
+    /// account: the relay keeps it with the answer, since only a refusal that kept the
+    /// request from being sent can explain how the run ends. Tests only: the gateway,
+    /// the one in-module caller, asks through [`Self::admit_account_until_capacity`].
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn admit_account(
+        &self,
+        session: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        request_id: Option<&str>,
+        withholds: bool,
+    ) -> Admission {
+        self.admit_selection(
+            session,
+            provider,
+            model,
+            hold_wait_max_s,
+            None,
+            None,
+            request_id,
+            false,
+            false,
+            false,
+            SpendAsk::Legacy,
+            crate::routing::TIMEOUT,
+            None::<std::future::Pending<()>>,
+            |_| withholds,
+        )
+        .await
+        .admission
+    }
+
+    /// The Claude Code gateway's account question for one model request. A capacity
+    /// refusal holds that request on its original run until routing's reset time, then
+    /// asks the same question again, unless the gateway client disconnects or the module
+    /// stops first. With no reusable choice and no `request_id`, each attempt asks
+    /// under a fresh id. A refused ask holds no place at routing, and the request
+    /// writes no kept admission answer to the store.
+    pub async fn admit_account_until_capacity(
+        &self,
+        session: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        request_id: Option<&str>,
+        abort: impl Future<Output = ()> + Send,
+    ) -> Admission {
+        self.admit_selection(
+            session,
+            provider,
+            model,
+            hold_wait_max_s,
+            None,
+            None,
+            request_id,
+            false,
+            true,
+            false,
+            SpendAsk::Legacy,
+            crate::routing::TIMEOUT,
+            Some(abort),
+            |_| true,
+        )
+        .await
+        .admission
+    }
+
+    /// Select the account for a Claude Code main-thread step. The digest binds a
+    /// resumed routing grant but is not part of the routing request. The verdict
+    /// belongs to the later spend gate, which knows which lease was actually picked.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_claude_main(
+        &self,
+        session: &str,
+        run_id: &str,
+        messages_digest: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        continues: bool,
+        abort: impl Future<Output = ()> + Send,
+    ) -> Admission {
+        self.admit_selection(
+            session,
+            provider,
+            model,
+            hold_wait_max_s,
+            None,
+            None,
+            None,
+            continues,
+            true,
+            false,
+            SpendAsk::Claude {
+                run_id,
+                messages_digest,
+            },
+            crate::routing::TIMEOUT,
+            Some(abort),
+            |_| true,
+        )
+        .await
+        .admission
+    }
+
+    /// [`Self::admit_account`] with the times and code of routing's refusal kept beside
+    /// the admission, for a caller that passes them on. `withholds` decides from routing's
+    /// answer whether the caller sends nothing on it. `reply_wait` bounds how long routing
+    /// is waited for on one ask.
+    ///
+    /// `waits_for_selection` is an auth plugin's word that it waits and asks again when
+    /// told routing didn't answer. Such a plugin, on a run that holds no account yet, is
+    /// told so ([`crate::routing::Selection::unanswered`]) rather than given no answer,
+    /// which a plugin reads as leave to send on a login of its own; the run shows the
+    /// wait meanwhile. A run that already holds an account keeps using it, as the plugin
+    /// does when given no answer.
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_selection(
+        &self,
+        session: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&Value>,
+        candidates: Option<&Value>,
+        request_id: Option<&str>,
+        continues: bool,
+        waits_for_capacity: bool,
+        waits_for_selection: bool,
+        spend_ask: SpendAsk<'_>,
+        reply_wait: std::time::Duration,
+        abort: Option<impl Future<Output = ()> + Send>,
+        withholds: impl FnOnce(&crate::routing::Selection) -> bool,
+    ) -> crate::routing::Selection {
+        use crate::routing::Selection;
+        let deadline = tokio::time::Instant::now() + reply_wait;
+        // The module couldn't read its own records of the session's runs: no reason for
+        // the host to choose an account itself, so a plugin that waits is told to.
+        let unreadable = || {
+            if waits_for_selection {
+                Selection::unanswered(crate::routing::SELECTION_RETRY_FIRST_MS, None)
+            } else {
+                Selection::of(Admission::Unavailable("store"))
+            }
+        };
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if relay.is_none() && spend_ask == SpendAsk::Legacy {
+            return Selection::of(Admission::NoRouter);
+        }
+        let run = match self.admitted_run(session) {
+            Ok(Some(run)) => run,
+            Ok(None) => return Selection::of(Admission::NoRun),
+            Err(error) => {
+                tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the session's runs");
+                return unreadable();
+            }
+        };
+        let grant = if let SpendAsk::Claude {
+            run_id,
+            messages_digest,
+        } = spend_ask
+        {
+            match self.claim_claude_spend_resume(session, run_id, messages_digest) {
+                Ok(grant) if run.run_id == run_id => grant,
+                Ok(_) => return stopped(super::spend_check::Stop::RunEnded),
+                Err(stop) => return stopped(stop),
+            }
+        } else if spend_ask != SpendAsk::Legacy {
+            if run.cancel_requested {
+                return stopped(super::spend_check::Stop::RunEnded);
+            }
+            let grant = match self.claim_spend_resume(
+                session,
+                &run,
+                request_id,
+                spend_ask == SpendAsk::Main,
+                true,
+            ) {
+                Ok(grant) => grant,
+                Err(stop) => return stopped(stop),
+            };
+            if spend_ask == SpendAsk::Main && run.spend_request_is_old(request_id) {
+                return stopped(super::spend_check::Stop::RunEnded);
+            }
+            grant
+        } else {
+            None
+        };
+        let Some(relay) = relay else {
+            return Selection::of(Admission::NoRouter);
+        };
+        if provider.is_empty() || model.is_empty() {
+            return Selection::of(Admission::Refused("invalid_request".into()));
+        }
+        // Whether the session is a head, which the router is told (`head_turn`).
+        let head_scope = match self.session(session) {
+            Ok(Some(record)) => record.head_scope,
+            Ok(None) => return Selection::of(Admission::NoRun),
+            Err(error) => {
+                tracing::warn!(target: "routing", session_ref = session, code = %error.code, error = %error.message, "account_for could not read the session");
+                return unreadable();
+            }
+        };
+        // An auth plugin names the provider as its host registers it, which need not be
+        // the name routing knows the model's route by: antigravity-auth registers
+        // Google's models under a provider of its own name, and routing, asked about
+        // that name, finds no credential and refuses. The run was started on the
+        // route's own provider and model, so when the plugin asks about the run's model
+        // the run's provider is the one sent. A question about any other model is the
+        // plugin's own business and keeps the plugin's name.
+        let requested_provider = provider;
+        let provider = match &run.model {
+            Some(route) if route.model == model => route.provider.as_str(),
+            _ => provider,
+        };
+        let warm_credential = warm_credential
+            .filter(|_| run.model.as_ref().is_some_and(|route| route.model == model));
+        let reuse_enabled = relay.account_reuse_enabled();
+        // With general reuse disabled, keep the exception for a run started with an
+        // explicit routing decision and no candidate view.
+        let decision_choice = if !continues
+            && !reuse_enabled
+            && candidates.is_none()
+            && run.route_decision_id.is_some()
+        {
+            relay.recorded_choice(session, &run.run_id, provider, model)
+        } else {
+            None
+        };
+        let (relay, run, decision_choice, grant) = (&relay, &run, &decision_choice, &grant);
+        let fence = SelectionFence {
+            revision: run.spend_revision(),
+            side: spend_ask == SpendAsk::Side,
+            held: run.budget_hold.is_some(),
+        };
+        let protected_side = fence.side && fence.held;
+        let ask = |deadline| async move {
+            if let Some(super::spend_resume::Grant::Routing {
+                choice,
+                admission_id,
+            }) = grant
+            {
+                let mut selection = Selection::of(Admission::Chosen(choice.clone()));
+                selection.admission_id = Some(admission_id.clone());
+                return selection;
+            }
+            if let Some((choice, id)) = decision_choice {
+                let mut selection = Selection::of(Admission::Chosen(choice.clone()));
+                selection.admission_id = Some(id.clone());
+                return selection;
+            }
+            if reuse_enabled && !continues {
+                if let Some(selection) =
+                    relay.reuse_choice(session, &run.run_id, requested_provider, model, candidates)
+                {
+                    return selection;
+                }
+            }
+            let continuation = if continues && !protected_side {
+                relay
+                    .continue_account(
+                        session,
+                        &run.run_id,
+                        provider,
+                        model,
+                        candidates,
+                        head_scope,
+                        run.scope.as_ref(),
+                        Some(fence),
+                        deadline,
+                        || self.now(),
+                    )
+                    .await
+            } else {
+                None
+            };
+            let selection = match (continuation, request_id) {
+                (Some(selection), _) => selection,
+                (None, Some(request_id)) => {
+                    self.select_derived(
+                        relay,
+                        session,
+                        run,
+                        provider,
+                        model,
+                        hold_wait_max_s,
+                        warm_credential,
+                        candidates,
+                        request_id,
+                        head_scope,
+                        fence,
+                        deadline,
+                    )
+                    .await
+                }
+                (None, None) => {
+                    let hint = relay
+                        .warm_hint_until(
+                            crate::routing::warm_credential(session, warm_credential),
+                            deadline,
+                        )
+                        .await;
+                    relay
+                        .select_with_fence_until(
+                            session,
+                            &run.run_id,
+                            provider,
+                            model,
+                            hold_wait_max_s,
+                            hint.as_deref(),
+                            candidates,
+                            run.route_decision_id.as_deref(),
+                            None,
+                            head_scope,
+                            run.scope.as_ref(),
+                            Some(fence),
+                            deadline,
+                            || self.now(),
+                        )
+                        .await
+                }
+            };
+            if spend_ask == SpendAsk::Legacy {
+                relay.remember_selection(
+                    session,
+                    &run.run_id,
+                    requested_provider,
+                    model,
+                    &selection,
+                );
+            }
+            selection
+        };
+        let holds_account = || {
+            relay
+                .recorded_choice(session, &run.run_id, provider, model)
+                .is_some()
+        };
+        let selection = if let Some(abort) = abort {
+            relay.wait_for_capacity(
+                session,
+                &run.run_id,
+                || ask(tokio::time::Instant::now() + crate::routing::TIMEOUT),
+                abort,
+                || matches!(self.admitted_run(session), Ok(Some(current)) if current.run_id == run.run_id && !current.cancel_requested),
+                holds_account,
+                || self.now(),
+            ).await
+        } else {
+            let selection = ask(deadline).await;
+            if waits_for_selection && selection.unanswered_by_routing() && !holds_account() {
+                let wait = relay.next_selection_wait(session, &run.run_id, self.now());
+                Selection::unanswered(wait.delay_ms, Some(wait))
+            } else {
+                selection
+            }
+        };
+        if selection.refused.as_deref() == Some(cortexkit_role_budget::SPEND_LIMIT_REACHED) {
+            return self.apply_routing_spend_denial(session, run, spend_ask, request_id, selection);
+        }
+        if spend_ask != SpendAsk::Legacy {
+            let revision = selection
+                .spend_revision
+                .unwrap_or_else(|| run.spend_revision());
+            let credential = selection.admission.credential_id();
+            let valid = if spend_ask == SpendAsk::Main && credential.is_some() {
+                self.check_spend(
+                    session,
+                    &run.run_id,
+                    revision,
+                    credential,
+                    request_id,
+                    deadline,
+                    relay,
+                )
+                .await
+            } else {
+                self.store
+                    .snapshot(session, |tx| {
+                        Ok(self.spend_current(tx, &run.run_id, revision)?.map(|_| ()))
+                    })
+                    .unwrap_or(Err(super::spend_check::Stop::RunEnded))
+            };
+            if let Err(stop) = valid {
+                return stopped(stop);
+            }
+            if !protected_side && !selection.side_admission {
+                relay.remember_selection(
+                    session,
+                    &run.run_id,
+                    requested_provider,
+                    model,
+                    &selection,
+                );
+            }
+        }
+        if protected_side || selection.side_admission {
+            return selection;
+        }
+        // Noted before the run is read again below: a run that ended meanwhile is
+        // released there, which drops the note with it.
+        let withheld = withholds(&selection);
+        relay.note_selection(
+            session,
+            &run.run_id,
+            &selection,
+            withheld,
+            waits_for_capacity,
+        );
+        // A run may end while the provider answers. Never leave that late admission
+        // pinned, or offer it to a host whose run has ended.
+        match self
+            .store
+            .snapshot(session, |tx| tx.run::<RunRecord>(&run.run_id))
+        {
+            Ok(Some(current)) if !current.terminal() => selection,
+            // A request routing held for capacity stays refused when its run ends: `NoRun`
+            // would let the gateway send it on an account of its own choosing.
+            Ok(_)
+                if selection.admission
+                    == Admission::Unavailable(crate::routing::CAPACITY_WAIT_ENDED) =>
+            {
+                relay.run_finished(session, &run.run_id);
+                selection
+            }
+            Ok(_) => {
+                relay.run_finished(session, &run.run_id);
+                if spend_ask == SpendAsk::Legacy {
+                    Selection::of(Admission::NoRun)
+                } else {
+                    stopped(super::spend_check::Stop::RunEnded)
+                }
+            }
+            Err(error) => {
+                relay.run_finished(session, &run.run_id);
+                tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the run it asked for");
+                if spend_ask == SpendAsk::Legacy {
+                    unreadable()
+                } else {
+                    stopped(super::spend_check::Stop::RunEnded)
+                }
+            }
+        }
+    }
+
+    fn apply_routing_spend_denial(
+        &self,
+        session: &str,
+        run: &RunRecord,
+        spend_ask: SpendAsk<'_>,
+        request_id: Option<&str>,
+        mut selection: crate::routing::Selection,
+    ) -> crate::routing::Selection {
+        use super::spend_check::{RoutingPause, SpendPause, Stop};
+
+        if spend_ask == SpendAsk::Legacy {
+            return selection;
+        }
+        let Some(denial) = selection.spend_denial.take() else {
+            return crate::routing::Selection::of(Admission::Unavailable("malformed"));
+        };
+        let revision = run.spend_revision();
+        let outcome = if matches!(spend_ask, SpendAsk::Main | SpendAsk::Claude { .. }) {
+            self.store.write(session, |tx| {
+                let mut current = match self.spend_current(tx, &run.run_id, revision)? {
+                    Ok(run) => run,
+                    Err(stop) => return Ok(stop),
+                };
+                let pause = SpendPause::Routing(RoutingPause {
+                    plugin_request_id: request_id.map(str::to_owned),
+                    denial,
+                });
+                self.record_spend_pause_in(tx, &mut current, pause)
+            })
+        } else {
+            self.store.snapshot(session, |tx| {
+                Ok(match self.spend_current(tx, &run.run_id, revision)? {
+                    Ok(_) => Stop::Paused(denial.refusal()),
+                    Err(stop) => stop,
+                })
+            })
+        };
+        let stop = outcome.unwrap_or_else(|error| {
+            tracing::warn!(target: "routing", session_ref = session, %error, "could not read or record the run's spend denial");
+            Stop::RunEnded
+        });
+        stopped(stop)
+    }
+
+    /// Routing's answer for plugin request `request_id`, asked under the admission id
+    /// derived from it ([`crate::routing::admission_id`]): first under the request's attempt
+    /// kept so far, then, when routing answers that admission expired unstarted, once more
+    /// under the next attempt, which is kept first, so a retry after a stop asks under it.
+    #[allow(clippy::too_many_arguments)]
+    async fn select_derived(
+        &self,
+        relay: &Arc<crate::routing::Relay>,
+        session: &str,
+        run: &RunRecord,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&Value>,
+        candidates: Option<&Value>,
+        request_id: &str,
+        head_scope: bool,
+        fence: SelectionFence,
+        deadline: tokio::time::Instant,
+    ) -> crate::routing::Selection {
+        // A restarted module has unknown capabilities again. Replaying an admission
+        // must nevertheless repeat its original hint, including an explicit absence.
+        // If the store cannot read that decision, answer Unavailable rather than ask
+        // without a hint: different hints under one admission id are different questions.
+        let (epoch, plan) = self.answer_scope(session);
+        let kept = self.store.read(session, |tx| {
+            tx.request_answer(
+                ADMISSION_ATTEMPT,
+                request_id,
+                epoch.as_deref(),
+                plan.as_deref(),
+            )
+        });
+        let hint = match kept {
+            Ok(Some(_)) => None,
+            Ok(None) => {
+                relay
+                    .warm_hint_until(
+                        crate::routing::warm_credential(session, warm_credential),
+                        deadline,
+                    )
+                    .await
+            }
+            Err(_) => return crate::routing::Selection::of(Admission::Unavailable("store")),
+        };
+        let question = self.store.write(session, |tx| {
+            if let Some(kept) = tx.request_answer(
+                ADMISSION_ATTEMPT,
+                request_id,
+                epoch.as_deref(),
+                plan.as_deref(),
+            )? {
+                return Ok((
+                    kept["attempt"].as_u64().unwrap_or(0) as u32,
+                    kept["warm_credential"].as_str().map(str::to_owned),
+                ));
+            }
+            tx.keep_request_answer(
+                ADMISSION_ATTEMPT,
+                request_id,
+                &json!({"attempt": 0, "warm_credential": hint}),
+                epoch.as_deref(),
+                plan.as_deref(),
+                crate::now().0,
+            )?;
+            Ok((0, hint))
+        });
+        let Ok((mut attempt, hint)) = question else {
+            return crate::routing::Selection::of(Admission::Unavailable("store"));
+        };
+        let mut asked = 0;
+        loop {
+            let selection = relay
+                .select_with_fence_until(
+                    session,
+                    &run.run_id,
+                    provider,
+                    model,
+                    hold_wait_max_s,
+                    hint.as_deref(),
+                    candidates,
+                    run.route_decision_id.as_deref(),
+                    Some(crate::routing::admission_id(session, request_id, attempt)),
+                    head_scope,
+                    run.scope.as_ref(),
+                    Some(fence),
+                    deadline,
+                    || self.now(),
+                )
+                .await;
+            asked += 1;
+            // The last ask's answer stands even when it too expired: it reads as
+            // `Unavailable("expired")`, which gives the plugin no account to act on.
+            if !selection.expired || asked == ADMISSION_ASKS {
+                return selection;
+            }
+            attempt += 1;
+            if !self.keep_admission_attempt(session, request_id, attempt, hint.as_deref()) {
+                return crate::routing::Selection::of(Admission::Unavailable("store"));
+            }
+        }
+    }
+
+    fn keep_admission_attempt(
+        &self,
+        session: &str,
+        request_id: &str,
+        attempt: u32,
+        hint: Option<&str>,
+    ) -> bool {
+        let (epoch, plan) = self.answer_scope(session);
+        if let Err(error) = self.store.write(session, |tx| {
+            tx.keep_request_answer(
+                ADMISSION_ATTEMPT,
+                request_id,
+                &json!({"attempt": attempt, "warm_credential": hint}),
+                epoch.as_deref(),
+                plan.as_deref(),
+                crate::now().0,
+            )
+        }) {
+            tracing::warn!(target: "routing", session_ref = session, %error,
+                "an account request's admission attempt could not be kept");
+            return false;
+        }
+        true
+    }
+
+    /// The store's restore epoch and the session's plan identity, which a kept answer
+    /// is read and kept under.
+    fn answer_scope(&self, session: &str) -> (Option<String>, Option<String>) {
+        let plan = self
+            .session(session)
+            .ok()
+            .flatten()
+            .and_then(|session| session.plan_identity);
+        (self.store.epoch(), plan)
+    }
+
+    /// The run a model request of `session` belongs to, as checked by account admission
+    /// and the Claude Code gateway: the active run, or the one pending run whose prompt
+    /// the host has already taken. A host may report a prompt delivered only once a model request
+    /// has carried it (Claude Code does), so that run's first request reaches routing
+    /// while the run is still pending, and the request is that run's own. A pending run
+    /// whose prompt the host hasn't taken can't have sent anything yet, and when two runs
+    /// qualify the request's run is unknown: neither case names a run to admit for.
+    pub fn admitted_run(&self, session: &str) -> Result<Option<RunRecord>, crate::Error> {
+        self.store.snapshot(session, |tx| self.admitted_run_in(tx))
+    }
+
+    pub(super) fn admitted_run_in(
+        &self,
+        tx: &store::Tx<'_>,
+    ) -> rusqlite::Result<Option<RunRecord>> {
+        let mut runs = tx.live_runs::<RunRecord>()?;
+        if let Some(active) = runs.iter().rposition(|r| r.state == "active") {
+            return Ok(Some(runs.swap_remove(active)));
+        }
+        let mut taken = None;
+        for run in runs {
+            let Some(send) = tx.send::<SendRecord>(&run.send_id)? else {
+                continue;
+            };
+            // Handed over, or already landed in a request the runner hasn't taken in yet:
+            // either way the host holds the prompt and its run is about to start.
+            let held = tx
+                .delivery_receipt(&send.delivery_id)?
+                .is_some_and(|receipt| {
+                    matches!(
+                        receipt.state,
+                        ReceiptState::HandedToHost | ReceiptState::Landed { .. }
+                    )
+                });
+            if held {
+                if taken.is_some() {
+                    return Ok(None);
+                }
+                taken = Some(run);
+            }
+        }
+        Ok(taken)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::{tests::Fake, Relay};
+
+    /// Only no router and no active run leave the account to the host. A refusal keeps
+    /// routing's code for the host, though the plugins' relay shape still reads null.
+    #[tokio::test]
+    async fn only_no_router_and_no_run_leave_the_account_to_the_host() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        let admit = || {
+            f.runner
+                .admit_account(&session, "anthropic", "opus", Some(200), None, false)
+        };
+        assert_eq!(admit().await, Admission::NoRouter);
+        let fake = Fake::new();
+        f.runner.set_routing(Relay::new(fake.clone()));
+        assert_eq!(admit().await, Admission::NoRun);
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"typed", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        *fake.answer.lock().unwrap() = Err(json!({"code":"account_pool_exhausted"}));
+        assert_eq!(
+            admit().await,
+            Admission::Refused("account_pool_exhausted".into())
+        );
+        let request = json!({"op":"account_for","provider":"anthropic","model":"opus"});
+        assert_eq!(
+            f.runner.route_account(&session, &request).await,
+            Value::Null
+        );
+        fake.unreachable.store(true, Relaxed);
+        assert_eq!(admit().await, Admission::Unavailable("unreachable"));
+        fake.unreachable.store(false, Relaxed);
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&session).await;
+        assert_eq!(admit().await, Admission::NoRun);
+    }
+
+    /// A run's earlier answer is reused only for the provider and model it was given for:
+    /// a request for another model asks routing again, still under the run's decision.
+    #[tokio::test]
+    async fn a_decision_runs_answer_is_reused_only_for_its_provider_and_model() {
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        let fake = Fake::new();
+        f.runner.set_routing(Relay::new(fake.clone()));
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"decided", "route_decision_id":"d1", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":"b","credential_id":"cb"}}));
+        let request = json!({"op":"account_for","provider":"anthropic","model":"sonnet"});
+        assert_eq!(
+            f.runner.route_account(&session, &request).await["account_id"],
+            "b",
+            "the run's answer for opus was reused for sonnet"
+        );
+        let asked: Vec<Value> = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, method, _)| method == "route.account_for")
+            .map(|(_, _, params)| params.clone())
+            .collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert_eq!(asked[1]["decision_id"], "d1");
+        assert_eq!(asked[1]["model"], "sonnet");
+    }
+
+    /// The decision a run starts under is checked with routing for the model the run
+    /// runs under, not the one its session was launched with: the caller made the
+    /// decision for the model in use, and a session whose plan changed its model since
+    /// its launch would have it weighed against a model it no longer runs.
+    #[tokio::test]
+    async fn a_runs_decision_is_checked_for_the_model_the_run_runs_under() {
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        // The session's first send launches it on `opus`, and that run ends.
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"first", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&session).await;
+        let fake = Fake::new();
+        f.runner.set_routing(Relay::new(fake.clone()));
+        // A later run under a decision runs on another model.
+        f.call(&binding, "session.send", json!({"prompt":"again", "send_id":"decided", "route_decision_id":"d1", "model":{"provider":"anthropic","model":"another-model"}})).await.unwrap();
+        let asked: Vec<Value> = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, method, _)| method == "route.account_for")
+            .map(|(_, _, params)| params.clone())
+            .collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0]["decision_id"], "d1");
+        assert_eq!(asked[0]["model"], "another-model", "{asked:?}");
+    }
+}

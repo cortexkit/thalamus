@@ -32,7 +32,7 @@ async fn recorded(rig: &Rig, binding: &Binding, method: &str, file: &str, params
         std::fs::write(out.join(format!("{file}.params.json")), &params).unwrap();
         std::fs::write(
             out.join(format!("{file}.reply.json")),
-            crate::wire::runner_reply_body(&reply).unwrap(),
+            crate::runner::runner_reply_body(&reply).unwrap(),
         )
         .unwrap();
     }

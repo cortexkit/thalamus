@@ -3,7 +3,10 @@ use crate::native_tools::{read_late_once, HandedBack, RouteSource};
 use crate::runner::stand_in::Fixture;
 use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
 use crate::sqlite_integer::read_usize;
+use serde_json::json;
+use serde_json::Value;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -23,7 +26,7 @@ impl Retirement {
         let reference = owner().session_ref().unwrap();
         let mut request = send("content to erase", "withdraw-at-retirement");
         request["retention"] = json!(1);
-        request["plan"] = super::super::tests::worker_plan();
+        request["plan"] = crate::runner::tests::worker_plan();
         f.call(&owner(), "session.send", request).await.unwrap();
         f.handover_finished(&reference).await;
         f.host.answer(&f.host.only(), "turn ended");

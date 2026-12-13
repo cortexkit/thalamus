@@ -248,7 +248,12 @@ fn pi_head(rows: &[Value]) -> Result<Value, String> {
 
 /// A Pi session's active branch, root to leaf, read from its journal `file`.
 fn pi_rows(file: &std::path::Path, session: &str) -> Result<Vec<Value>, String> {
-    let rows = crate::runner::store::harness_content::pi_journal(file, session).transcript()?;
+    let rows = crate::runner::store::harness_content::pi_journal(
+        crate::runner_assembly::adapters(),
+        file,
+        session,
+    )
+    .transcript()?;
     if rows.is_empty() {
         return Err(format!("{} holds no entries", file.display()));
     }

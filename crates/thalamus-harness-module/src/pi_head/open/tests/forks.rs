@@ -4,6 +4,7 @@
 use super::*;
 use crate::payer::report::Row;
 use crate::runner::Refusal;
+use crate::StoreAssembly;
 use cortexkit_role_llm_runner::{errors, ops};
 
 mod fork_effort;

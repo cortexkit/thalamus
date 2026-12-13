@@ -1,8 +1,8 @@
 //! A moved session's history taken in from its rows file
 //! (`crate::opencode2::driver::moved`): the intake holds one batch, however long the file.
-use super::output_references::{key, opencode2_setup};
-use super::*;
 use crate::opencode2::driver::moved::{take_lines, BATCH};
+use crate::runner::tests::output_references::{key, opencode2_setup};
+use serde_json::json;
 
 async fn store_unfinished_reply(
     launched_at_ms: Option<u64>,

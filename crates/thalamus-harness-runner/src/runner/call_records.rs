@@ -1,0 +1,678 @@
+//! The runner's side of the durable records of the plan tool calls a host plugin runs in
+//! the module (`head_tools`, [`store::tool_call_records`]).
+use super::*;
+use store::entry_codec::{CallState as HostCallState, EntryCodec};
+use store::tool_call_records::ToolCallRecord;
+
+/// What became of a new call's record ([`Runner::record_new_tool_call`]).
+pub(crate) enum NewCall {
+    /// Recorded here: the call is to be sent.
+    Recorded(shutdown_tools::Dispatch),
+    /// Its key was recorded first by another request, whose record answers it.
+    AlreadyRecorded,
+    /// A restart cut the step or daemon shutdown fenced dispatch: the call is never sent.
+    CutByRestart,
+}
+
+/// A finished host message was stored now: the calls whose results it holds no longer
+/// need their outcomes kept ([`store::Tx::tombstone_tool_calls`]). OpenCode 2 keeps a
+/// call's result in the assistant message's tool part, under the call's key; Pi keeps it
+/// in a `toolResult` entry of its own, which names only the model's call id. A call a
+/// stop cut off before its provider answered keeps its record whole
+/// ([`ToolCallRecord::stopped_unanswered`]): reads take that stop from it.
+pub(super) fn results_stored(
+    tx: &store::Tx<'_>,
+    codec: &dyn EntryCodec,
+    message: &Value,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in codec
+        .tool_calls(message)
+        .into_iter()
+        .filter(|call| matches!(call.state, HostCallState::Completed | HostCallState::Failed))
+        .filter_map(|call| call.call_key)
+    {
+        if !tx
+            .tool_call_record(&key)?
+            .is_some_and(|record| record.stopped_unanswered())
+        {
+            keys.push(key);
+        }
+    }
+    let pi_result = call_identity::is_pi_entry(message)
+        && message["type"] == "message"
+        && message["message"]["role"] == "toolResult";
+    let call_ids: Vec<String> = pi_result
+        .then(|| message["message"]["toolCallId"].as_str())
+        .flatten()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    tx.tombstone_tool_calls(&keys, &call_ids, now)
+}
+
+/// Whether call `key` of run `run` ended with no answer because a caller stopped the run:
+/// its owner or a sender stopped it (`run.cancel`, `session.stop_all` and an interrupting
+/// send all mark the run `cancel_requested`), and the call's record says its provider
+/// never answered it ([`ToolCallRecord::stopped_unanswered`]). Reads mark such a call
+/// `unanswered: cancelled` (llm-runner display rows); a call whose provider answered
+/// before the stop keeps no mark.
+pub(super) fn unanswered_by_stop(
+    tx: &store::Tx<'_>,
+    key: &str,
+    run: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let Some(run) = run else {
+        return Ok(false);
+    };
+    let stopped = tx
+        .run_state::<RunRecord>(run)?
+        .is_some_and(|run| run.cancel_requested || run.state == "cancelled");
+    Ok(stopped
+        && tx
+            .tool_call_record(key)?
+            .is_some_and(|record| record.stopped_unanswered()))
+}
+
+impl Runner {
+    pub(crate) async fn model_tool_position(
+        &self,
+        reference: &str,
+        key: &str,
+        call: &str,
+    ) -> Option<super::host::ToolPosition> {
+        let session = self.session(reference).ok()??;
+        self.host_for(&session)
+            .ok()?
+            .tool_position(reference, &session.host.as_ref()?.native_id.0, key, call)
+            .await
+    }
+
+    /// Read the whole sibling prefix in one snapshot, so `done` describes one point
+    /// in time even when several providers are settling calls concurrently.
+    pub(crate) fn sibling_records(
+        &self,
+        reference: &str,
+        keys: impl Iterator<Item = String>,
+    ) -> Result<Vec<Option<crate::native_tools::step::RecordedSibling>>, Error> {
+        self.store.snapshot(reference, |tx| {
+            keys.map(|key| {
+                let Some(record) = tx.tool_call_record(&key)? else {
+                    return Ok(None);
+                };
+                Ok(Some(crate::native_tools::step::RecordedSibling {
+                    provider: record.provider,
+                    state: record.state,
+                    dispatched: tx.call_dispatch(&key)?.is_some(),
+                    answered: tx.call_times(&key)?.answered_at.is_some(),
+                }))
+            })
+            .collect()
+        })
+    }
+
+    /// The session's record of call `key`, if one was written.
+    pub fn tool_call_record(
+        &self,
+        session_ref: &str,
+        key: &str,
+    ) -> Result<Option<ToolCallRecord>, Error> {
+        self.store
+            .snapshot(session_ref, |tx| tx.tool_call_record(key))
+    }
+
+    /// Whether call `key` names a host message the session's store lacked when it was
+    /// repaired after a restore: a call that may have been sent before the restore
+    /// ([`store::restore_calls`]).
+    pub fn call_before_restore(&self, session_ref: &str, key: &str) -> Result<bool, Error> {
+        self.store
+            .snapshot(session_ref, |tx| tx.restore_message_call(key))
+    }
+
+    /// Record a call about to be sent, unless its key is already recorded; answers
+    /// whether it was recorded here ([`store::Tx::record_tool_call`]). For tests that seed
+    /// records; the module records a new call with [`Runner::record_new_tool_call`].
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn record_tool_call(
+        &self,
+        session_ref: &str,
+        record: &ToolCallRecord,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.record_tool_call(record, crate::now().0)
+        })
+    }
+
+    /// Record a new call about to be sent, unless its key is already recorded
+    /// ([`store::Tx::record_tool_call`]) or a restart cut the step it belongs to
+    /// ([`super::restart::fences_new_call`]). `step` is
+    /// the host message the call's key names, when it names one. The check and the record
+    /// are one write, so a seal of the run lands either before the check, which then
+    /// refuses the call, or after the record, which the seal then finds in flight.
+    pub(crate) fn record_new_tool_call(
+        &self,
+        session_ref: &str,
+        record: &ToolCallRecord,
+        step: Option<&str>,
+    ) -> Result<NewCall, Error> {
+        let resume = self.resume_after_restart();
+        self.store.write(session_ref, |tx| {
+            let Some(dispatch) = self.shutdown_tools.admit() else {
+                return Ok(NewCall::CutByRestart);
+            };
+            if resume && super::restart::fences_new_call(tx, step)? {
+                let prefix = record
+                    .call_key
+                    .strip_suffix(&record.tool_call_id)
+                    .and_then(|key| key.strip_suffix('/'));
+                super::restart::exclude_unrun_pi_reply(tx, step, prefix, self.now())?;
+                return Ok(NewCall::CutByRestart);
+            }
+            Ok(if tx.record_tool_call(record, crate::now().0)? {
+                NewCall::Recorded(dispatch)
+            } else {
+                NewCall::AlreadyRecorded
+            })
+        })
+    }
+
+    /// The provider holds call `key` ([`store::Tx::tool_call_held`]).
+    pub fn tool_call_held(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.tool_call_held(key, incarnation, dispatches, crate::now().0)
+        })
+    }
+
+    /// Record call `key`'s outcome and take its stored late results, in one transaction
+    /// ([`store::Tx::settle_tool_call`]).
+    pub fn settle_tool_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+    ) -> Result<bool, Error> {
+        self.settle_tool_call_inner(session_ref, key, incarnation, dispatches, outcome, false)
+    }
+
+    /// Record an unknown result the accepting drain is about to give to the host.
+    /// An unanswered dispatch instead stays open, so sealing the run can interrupt it.
+    pub(crate) fn settle_shutdown_tool_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+    ) -> Result<bool, Error> {
+        self.settle_tool_call_inner(session_ref, key, incarnation, dispatches, outcome, true)
+    }
+
+    fn settle_tool_call_inner(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+        publishing_shutdown_result: bool,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            // A lost route alone doesn't prove the host can store the unknown result.
+            // Only publish it during the accepting drain's result window, while the
+            // host can still record it. Otherwise leave the call unanswered for shutdown
+            // sealing, which must not resume a run whose host has no result for it.
+            if self.shutdown_tools.fenced()
+                && outcome["outcome"] == "outcome_unknown"
+                && !(publishing_shutdown_result && self.shutdown_tools.publishing_unknown())
+            {
+                return Ok(false);
+            }
+            self.settle_call_in(tx, key, incarnation, dispatches, outcome, crate::now().0)
+        })
+    }
+
+    pub(crate) async fn wait_for_shutdown_result_journal(
+        &self,
+        reference: &str,
+        key: &str,
+        deadline: tokio::time::Instant,
+    ) {
+        let journaled = async {
+            loop {
+                if self.tool_call_record(reference, key).is_ok_and(|record| {
+                    record.is_some_and(|record| {
+                        record.state == store::tool_call_records::CallState::Tombstone
+                    })
+                }) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        let _ = tokio::time::timeout_at(deadline, journaled).await;
+    }
+
+    fn settle_call_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        let settled = tx.settle_tool_call(key, incarnation, dispatches, outcome, now)?;
+        if settled {
+            tx.record_tool_change(key, outcome, |harness| self.tool_versions_on(harness))?;
+        }
+        Ok(settled)
+    }
+
+    /// The provider answered call `key`'s withdrawal ([`store::Tx::record_withdrawal`]).
+    pub fn record_withdrawal(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        answer: &Value,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.record_withdrawal(key, incarnation, dispatches, answer, crate::now().0)
+        })
+    }
+
+    /// Replace the pending withdrawal with its final reply and settle the call in
+    /// one write, so a restart can neither lose the retry nor repeat a settled call.
+    pub(crate) fn settle_withdrawal(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        answer: &Value,
+        outcome: &Value,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            let now = crate::now().0;
+            if !tx.record_withdrawal(key, incarnation, dispatches, answer, now)? {
+                return Ok(false);
+            }
+            self.settle_call_in(tx, key, incarnation, dispatches, outcome, now)
+        })
+    }
+
+    /// Call `key`'s result was lost ([`store::Tx::lose_tool_call`]).
+    pub fn lose_tool_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.lose_tool_call(key, incarnation, dispatches, crate::now().0)
+        })
+    }
+
+    /// Send call `key` again ([`store::Tx::resend_tool_call`]).
+    pub(crate) fn resend_tool_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        from: (&str, u64),
+        incarnation: &str,
+        deadline_at: u64,
+    ) -> Result<Option<(String, shutdown_tools::Dispatch)>, Error> {
+        self.store.write(session_ref, |tx| {
+            let Some(dispatch) = self.shutdown_tools.admit() else {
+                return Ok(None);
+            };
+            Ok(tx
+                .resend_tool_call(key, from, incarnation, deadline_at, crate::now().0)?
+                .map(|key| (key, dispatch)))
+        })
+    }
+
+    /// Every recorded call still waiting for its outcome, with its session reference.
+    pub fn open_tool_calls(&self) -> Result<Vec<(String, ToolCallRecord)>, Error> {
+        self.store.open_tool_calls()
+    }
+
+    /// Session `session_ref`'s recorded calls still waiting for their outcomes.
+    pub fn open_tool_calls_of(&self, session_ref: &str) -> Result<Vec<ToolCallRecord>, Error> {
+        Ok(self
+            .store
+            .open_tool_calls()?
+            .into_iter()
+            .filter(|(reference, _)| reference == session_ref)
+            .map(|(_, record)| record)
+            .collect())
+    }
+
+    /// Call `key`, sent by an earlier run of the module, may have run and can't be
+    /// stopped from here ([`store::Tx::tool_call_unknown`]).
+    pub fn tool_call_unknown(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            // An accepted withdrawal is still reachable after restart and must stay open.
+            if tx
+                .tool_call_record(key)?
+                .is_some_and(|record| record.withdrawal_retry_at().is_some())
+            {
+                return Ok(false);
+            }
+            tx.tool_call_unknown(key, incarnation, dispatches, crate::now().0)
+        })
+    }
+
+    /// The host's history now holds the results of session `session_ref`'s calls named
+    /// by `keys` ([`store::Tx::tombstone_tool_calls`]), for a host that keys its calls
+    /// itself and passes no model call ids.
+    pub fn tombstone_tool_calls(&self, session_ref: &str, keys: &[String]) -> Result<(), Error> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.store.write(session_ref, |tx| {
+            tx.tombstone_tool_calls(keys, &[], crate::now().0)
+        })
+    }
+
+    /// Whether the session `session_ref` runs on `host`. One module can host several
+    /// harnesses over one store, and each host's plan tool calls are served by that host's
+    /// own [`crate::head_tools::HeadTools`], which takes up again at start only its own
+    /// sessions' calls: a call taken up by two of them would be sent again twice, and its
+    /// late notice delivered twice. A session the runner no longer holds runs on none.
+    pub(crate) fn runs_on(&self, session_ref: &str, host: &Arc<dyn host::Host>) -> bool {
+        matches!(self.session(session_ref), Ok(Some(record))
+            if self.host_for(&record).is_ok_and(|own| std::ptr::addr_eq(Arc::as_ptr(own), Arc::as_ptr(host))))
+    }
+
+    /// The host registered for `harness`'s sessions, if one is.
+    pub fn host_of_harness(&self, harness: &str) -> Option<Arc<dyn host::Host>> {
+        self.hosts.get(harness).cloned()
+    }
+
+    /// Call `key` was handed back on the person's steer: record `outcome`, its interim
+    /// result, and that its late result is owed to the session as a notice, in one
+    /// transaction ([`store::Tx::settle_yielded_call`]).
+    pub fn settle_yielded_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+        call: &crate::native_tools::HandedBack,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.settle_yielded_call(key, incarnation, dispatches, outcome, call, crate::now().0)
+        })
+    }
+
+    /// Handed-back call `key`'s notice was dealt with ([`store::Tx::yielded_call_noticed`]).
+    pub(crate) fn yielded_call_noticed(&self, session_ref: &str, key: &str) -> Result<(), Error> {
+        self.store.write(session_ref, |tx| {
+            tx.yielded_call_noticed(key, crate::now().0)
+        })
+    }
+
+    /// Every handed-back call whose late result is still owed to its session.
+    pub fn waiting_notices(&self) -> Result<Vec<store::handed_back_calls::WaitingNotice>, Error> {
+        self.store.waiting_notices()
+    }
+
+    /// Drop the tombstones of calls whose results the host has held for long enough.
+    pub(crate) fn prune_tool_call_tombstones(&self) -> Result<usize, Error> {
+        self.store.prune_tool_call_tombstones(crate::now().0)
+    }
+
+    /// End the session as its owner would, for tests.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn end_session_for_test(&self, session_ref: &str) {
+        self.store
+            .write(session_ref, |tx| {
+                let mut record = tx.session::<SessionRecord>()?.expect("a session");
+                record.ended_reason = Some("closed".into());
+                tx.put_session(&record, crate::now().0)
+            })
+            .unwrap();
+    }
+
+    /// Move call `key`'s answer deadline to `at`, as time passing would, for tests.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_tool_call_deadline_for_test(&self, session_ref: &str, key: &str, at: u64) {
+        self.store
+            .write(session_ref, |tx| tx.set_tool_call_deadline(key, at))
+            .unwrap();
+    }
+
+    /// The host stored `message` in the session's history, as the runner sees it when it
+    /// stores the host's messages, for tests.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn results_stored_for_test(&self, session_ref: &str, message: &Value) {
+        self.store
+            .write(session_ref, |tx| {
+                let session = tx.session::<SessionRecord>()?.expect("a session");
+                let codec = store::entry_codec::for_session(&session)?;
+                results_stored(tx, codec, message, crate::now().0)
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StoreAssembly;
+
+    fn record(key: &str, call: &str) -> ToolCallRecord {
+        ToolCallRecord {
+            tool_route: None,
+            call_key: key.into(),
+            tool_call_id: call.into(),
+            incarnation: "run-1".into(),
+            provider: "aft".into(),
+            tool: "bash".into(),
+            schema_pin: "pin".into(),
+            args_digest: "digest".into(),
+            args: None,
+            execution_mode: None,
+            scope: "{}".into(),
+            deadline_at: 1,
+            state: store::tool_call_records::CallState::Dispatched,
+            outcome: None,
+            provider_key: key.into(),
+            dispatches: 1,
+            withdrawal: None,
+        }
+    }
+
+    /// A call's outcome is kept until the host's history holds the call's result: an
+    /// OpenCode 2 reply's finished tool part names the call by its key, a Pi
+    /// `toolResult` entry by the model's call id. The record then keeps only that the
+    /// call ran, for 30 days. A call still out is left alone.
+    #[test]
+    fn a_stored_result_turns_a_finished_calls_record_into_a_tombstone_for_30_days() {
+        use store::tool_call_records::{CallState, TOMBSTONE_KEPT_MS};
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let raw = db.clone();
+        let store = store::Store::open(db).unwrap();
+        let outcome = json!({"outcome": "completed", "result": "RAN"});
+        store
+            .write("s", |tx| {
+                for (key, call) in [
+                    ("msg_a/call_1", "call_1"),
+                    ("msg_a/call_3", "call_3"),
+                    ("e1/call_2", "call_2"),
+                ] {
+                    assert!(tx.record_tool_call(&record(key, call), 10)?);
+                }
+                assert!(tx.settle_tool_call("msg_a/call_1", "run-1", 1, &outcome, 20)?);
+                assert!(tx.settle_tool_call("e1/call_2", "run-1", 1, &outcome, 20)?);
+                Ok(())
+            })
+            .unwrap();
+        let state = |key: &str| {
+            store
+                .read("s", |tx| tx.tool_call_record(key))
+                .unwrap()
+                .map(|record| (record.state, record.outcome.is_some()))
+        };
+        let opencode2 = json!({"id": "msg_a", "time": {"completed": 5}, "content": [
+            {"type": "tool", "id": "call_1", "name": "bash", "state": {"status": "completed", "content": []}},
+            {"type": "tool", "id": "call_3", "name": "bash", "state": {"status": "completed", "content": []}}]});
+        let pi = json!({"type": "message", "id": "e2", "parentId": "e1",
+            "timestamp": "2026-11-06T00:00:00.000Z",
+            "message": {"role": "toolResult", "toolCallId": "call_2", "content": []}});
+        let now = 1_000;
+        store
+            .write("s", |tx| {
+                results_stored(
+                    tx,
+                    store::entry_codec::for_harness(crate::runner::host::OPENCODE2)?,
+                    &opencode2,
+                    now,
+                )?;
+                results_stored(tx, store::entry_codec::for_harness("pi")?, &pi, now)
+            })
+            .unwrap();
+        assert_eq!(state("msg_a/call_1"), Some((CallState::Tombstone, false)));
+        assert_eq!(state("e1/call_2"), Some((CallState::Tombstone, false)));
+        assert_eq!(
+            state("msg_a/call_3"),
+            Some((CallState::Dispatched, false)),
+            "a call still out"
+        );
+        // Kept for 30 days, then gone.
+        store
+            .prune_tool_call_tombstones(now + TOMBSTONE_KEPT_MS)
+            .unwrap();
+        assert_eq!(state("msg_a/call_1"), Some((CallState::Tombstone, false)));
+        // A session frozen for a move refuses every delete of its rows (the move's SQL
+        // backstop): its tombstones wait for the move to end, and the prune doesn't fail.
+        raw.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS runner_move_cut(cut_id TEXT PRIMARY KEY NOT NULL,
+                   refs TEXT NOT NULL, step TEXT NOT NULL);
+                 INSERT INTO runner_move_cut VALUES ('cut','[]','none');
+                 CREATE TABLE IF NOT EXISTS runner_move_freeze(session_ref TEXT PRIMARY KEY NOT NULL,
+                   cut_id TEXT NOT NULL, runner_session TEXT NOT NULL, native_session TEXT NOT NULL);
+                 INSERT INTO runner_move_freeze VALUES ('s','cut','s','s');
+                 CREATE TRIGGER block_frozen BEFORE DELETE ON harness_runner_tool_call
+                   WHEN OLD.session_ref IN ('s') BEGIN SELECT RAISE(ABORT, 'session_moving'); END;",
+            )
+        })
+        .unwrap();
+        store
+            .prune_tool_call_tombstones(now + TOMBSTONE_KEPT_MS + 1)
+            .unwrap();
+        assert_eq!(state("msg_a/call_1"), Some((CallState::Tombstone, false)));
+        raw.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TRIGGER block_frozen; DELETE FROM runner_move_freeze WHERE session_ref='s';",
+            )
+        })
+        .unwrap();
+        store
+            .prune_tool_call_tombstones(now + TOMBSTONE_KEPT_MS + 1)
+            .unwrap();
+        assert_eq!(state("msg_a/call_1"), None);
+        assert_eq!(state("e1/call_2"), None);
+        assert_eq!(state("msg_a/call_3"), Some((CallState::Dispatched, false)));
+    }
+
+    /// A late result stored for a call whose record still waits for it is kept however
+    /// old it gets (the module may be away for longer than the hour others are kept), and
+    /// it goes in the same write that records it as the call's outcome.
+    #[test]
+    fn a_late_result_of_an_open_call_is_kept_until_the_call_takes_it() {
+        use thalamus_harness::ledger::LATE_RESULT_KEPT_MS;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = store::Store::open(db).unwrap();
+        let mut ledger = ledger.lock().unwrap();
+        ledger.keep_late_results_while(store::tool_call_records::LATE_KEPT_WHILE);
+        store
+            .write("s", |tx| tx.record_tool_call(&record("m/open", "open"), 0))
+            .unwrap();
+        let entry = |key: &str| (format!("event-{key}"), key.to_owned(), "{}".to_owned());
+        ledger
+            .store_late_page("aft", &[entry("m/open"), entry("m/other")], "1", 0)
+            .unwrap();
+        ledger
+            .store_late_page("aft", &[], "2", LATE_RESULT_KEPT_MS + 1)
+            .unwrap();
+        assert_eq!(ledger.late_entries("aft", "m/open").unwrap().len(), 1);
+        assert!(ledger.late_entries("aft", "m/other").unwrap().is_empty());
+        let outcome = json!({"outcome": "completed", "result": "LATE"});
+        store
+            .write("s", |tx| {
+                tx.settle_tool_call("m/open", "run-1", 1, &outcome, 5)
+            })
+            .unwrap();
+        assert!(ledger.late_entries("aft", "m/open").unwrap().is_empty());
+    }
+
+    /// A call asked to stop where nothing can reach it (an earlier run of the module sent
+    /// it) is answered that it may have run, and the result that comes for it afterwards
+    /// is still recorded as its outcome: the stop never stopped it. Only the sending the
+    /// record names is set so or settled.
+    #[test]
+    fn a_call_set_unknown_still_takes_its_late_result() {
+        use store::tool_call_records::CallState;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = store::Store::open(db).unwrap();
+        let state = |key: &str| {
+            store
+                .read("s", |tx| tx.tool_call_record(key))
+                .unwrap()
+                .map(|record| (record.state, record.outcome))
+        };
+        store
+            .write("s", |tx| {
+                assert!(tx.record_tool_call(&record("m/held", "held"), 1)?);
+                assert!(tx.tool_call_held("m/held", "run-1", 1, 2)?);
+                assert!(
+                    !tx.tool_call_unknown("m/held", "run-2", 1, 3)?,
+                    "another instance's sending"
+                );
+                assert!(tx.tool_call_unknown("m/held", "run-1", 1, 3)?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(state("m/held"), Some((CallState::Unknown, None)));
+        let outcome = json!({"outcome": "completed", "result": "LATE"});
+        store
+            .write("s", |tx| {
+                assert!(
+                    !tx.settle_tool_call("m/held", "run-1", 2, &outcome, 4)?,
+                    "a sending the record doesn't name"
+                );
+                assert!(tx.settle_tool_call("m/held", "run-1", 1, &outcome, 4)?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            state("m/held"),
+            Some((CallState::Done, Some(outcome))),
+            "the late result settled the call"
+        );
+    }
+}

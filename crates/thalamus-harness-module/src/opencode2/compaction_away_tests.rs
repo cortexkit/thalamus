@@ -1,3 +1,4 @@
+use crate::StoreAssembly;
 use crate::neutral::provider::CallError;
 use crate::runner::test_providers::{attach_to_runner, Mc};
 use std::sync::atomic::Ordering;

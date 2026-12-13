@@ -8,6 +8,7 @@
 //! `outcome_unknown`.
 use super::live::played;
 use super::*;
+use serde_json::json;
 use thalamus_harness::ledger::ReceiptState;
 
 impl Rig {

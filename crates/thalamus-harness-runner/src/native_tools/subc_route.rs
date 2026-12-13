@@ -1,0 +1,602 @@
+//! Replies settle the request with the matching correlation ID; Push notifications
+//! arrive independently. Dropping a waiting caller sends Cancel to the owner,
+//! because abandoning a local future alone would leave its command running.
+use super::*;
+use cortexkit_role_tool_provider::{CALL_YIELD_V1, HELD_REPLY_V1, TOOL_RESULT_V1_CAPABILITY};
+use std::{path::Path, sync::atomic::Ordering};
+use subc_client_rs::CatalogEntry;
+use subc_protocol::{BindIdentity, ErrorBody, RouteTarget};
+use tokio::time::timeout;
+
+pub(super) async fn modules(provider: &SubcProvider) -> Result<Vec<String>, Outcome> {
+    provider_modules(&provider.catalog().await?)
+}
+
+pub(super) async fn system_text_default_modules(
+    provider: &SubcProvider,
+) -> Result<Vec<String>, Outcome> {
+    system_text_default_providers(&provider.catalog().await?)
+}
+
+pub(super) async fn modules_providing(
+    provider: &SubcProvider,
+    capability: &str,
+) -> Result<Vec<String>, Outcome> {
+    providers_of(&provider.catalog().await?, capability)
+}
+
+/// The catalog's modules that list `capability` in `capabilities.provides`.
+pub(super) fn providers_of(catalog: &Value, capability: &str) -> Result<Vec<String>, Outcome> {
+    let rows = catalog["modules"]
+        .as_array()
+        .ok_or_else(Outcome::unavailable)?;
+    Ok(rows
+        .iter()
+        .filter(|row| {
+            row["capabilities"]["provides"]
+                .as_array()
+                .is_some_and(|provides| provides.iter().any(|token| token == capability))
+        })
+        .filter_map(|row| row["module_id"].as_str().map(str::to_owned))
+        .collect())
+}
+
+pub(super) async fn execution_modes(
+    provider: &SubcProvider,
+) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
+    Ok(declared_execution_modes(&provider.catalog().await?))
+}
+
+type CatalogSnapshot = Option<Result<Value, Outcome>>;
+
+pub(super) fn kept_catalog(modules: Vec<CatalogEntry>) -> Value {
+    // Newer daemons also list installed modules that aren't running; older ones omit
+    // state and list only running modules.
+    project_catalog(modules.into_iter().filter(CatalogEntry::is_running))
+}
+
+/// The part of the daemon catalog the module reads: each module's id, the capabilities it
+/// provides, its role names, and each tool provider's tool names and execution modes.
+/// Everything else in an entry, tool schemas above all, is dropped before the snapshot is
+/// cached, so the cache holds a few kilobytes instead of every provider's parsed schemas.
+/// Each entry is converted on its own, so only one module's schemas are parsed at a time.
+pub(super) fn project_catalog(modules: impl IntoIterator<Item = impl serde::Serialize>) -> Value {
+    let kept: Vec<Value> = modules
+        .into_iter()
+        .filter_map(|module| serde_json::to_value(module).ok())
+        .map(|module| {
+            let roles: Option<Vec<Value>> = module["roles"].as_array().map(|roles| {
+                roles
+                    .iter()
+                    .map(|role| {
+                        let tools: Vec<Value> = role["tools"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(|tool| {
+                                json!({"name": tool["name"], "execution_mode": tool["execution_mode"]})
+                            })
+                            .collect();
+                        json!({"role": role["role"], "tools": tools})
+                    })
+                    .collect()
+            });
+            // A module without a roles list keeps none, so `provider_modules` still
+            // refuses such a catalog as it did on the whole entry.
+            json!({
+                "module_id": module["module_id"],
+                "capabilities": {"provides": module["capabilities"]["provides"]},
+                "roles": roles,
+            })
+        })
+        .collect();
+    json!({"modules": kept})
+}
+
+#[derive(Default)]
+pub struct CatalogCache {
+    watched: Mutex<Option<(u64, watch::Receiver<CatalogSnapshot>)>>,
+}
+impl CatalogCache {
+    pub(super) fn tool_provider_listed(&self, generation: u64, module_id: &str) -> Option<bool> {
+        // An idle feed must not wait for discovery or use a listing from a closed watch.
+        let slot = self.watched.try_lock().ok()?;
+        let (previous, watched) = slot.as_ref()?;
+        if *previous != generation || watched.has_changed().is_err() {
+            return None;
+        }
+        let snapshot = watched.borrow();
+        let catalog = snapshot.as_ref()?.as_ref().ok()?;
+        let modules = provider_modules(catalog).ok()?;
+        Some(modules.iter().any(|id| id == module_id))
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(super) fn watch_for_test(&self) -> watch::Sender<CatalogSnapshot> {
+        let (updated, watched) = watch::channel(None);
+        *self.watched.try_lock().unwrap() = Some((0, watched));
+        updated
+    }
+
+    pub async fn read(&self, connection: &Path) -> Result<Value, Outcome> {
+        self.read_generation(connection, 0).await
+    }
+
+    pub(super) async fn read_generation(
+        &self,
+        connection: &Path,
+        generation: u64,
+    ) -> Result<Value, Outcome> {
+        timeout(Duration::from_millis(DISCOVERY_MS), async {
+            let mut slot = self.watched.lock().await;
+            if slot.as_ref().is_none_or(|(previous, watched)| {
+                *previous != generation || watched.has_changed().is_err()
+            }) {
+                let consumer =
+                    subc_client_rs::SubcConsumer::connect(connection, Default::default())
+                        .await
+                        .map_err(|_| Outcome::unavailable())?;
+                let mut subscription = consumer.catalog_watch().await.map_err(call_failure)?;
+                let (updated, watched) = watch::channel(None);
+                tokio::spawn(async move {
+                    loop {
+                        let push = tokio::select! {
+                            _ = updated.closed() => break,
+                            push = subscription.next() => push,
+                        };
+                        match push {
+                            Ok(Some(_)) => {
+                                // The watch's first push covers the initial generation.
+                                // Subsequent reads happen only when the daemon pushes again.
+                                let answer = consumer
+                                    .catalog_list()
+                                    .await
+                                    .map_err(call_failure)
+                                    .map(|catalog| kept_catalog(catalog.modules));
+                                let failed = answer.is_err();
+                                updated.send_replace(Some(answer));
+                                if failed {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    consumer.close().await;
+                });
+                *slot = Some((generation, watched));
+            }
+            let mut watched = slot.as_ref().expect("catalog watch installed").1.clone();
+            drop(slot);
+            loop {
+                if let Some(answer) = watched.borrow().clone() {
+                    return answer;
+                }
+                watched
+                    .changed()
+                    .await
+                    .map_err(|_| Outcome::unavailable())?;
+            }
+        })
+        .await
+        .map_err(|_| Outcome::unavailable())?
+    }
+}
+
+/// The catalog's modules that list `system-text-default/v1` in `capabilities.provides`.
+pub(super) fn system_text_default_providers(catalog: &Value) -> Result<Vec<String>, Outcome> {
+    let rows = catalog["modules"]
+        .as_array()
+        .ok_or_else(Outcome::unavailable)?;
+    Ok(rows
+        .iter()
+        .filter(|row| {
+            row["capabilities"]["provides"]
+                .as_array()
+                .is_some_and(|provides| {
+                    provides.iter().any(|token| {
+                        token == cortexkit_role_llm_runner::SYSTEM_TEXT_DEFAULT_PROVIDER_CAPABILITY
+                    })
+                })
+        })
+        .filter_map(|row| row["module_id"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// Each tool's execution mode as its module's `tool_provider` role declares it in the
+/// catalog: `(module id, tool name, mode)`. A tool whose mode doesn't decode is left out,
+/// so it counts as mutating.
+pub(super) fn declared_execution_modes(
+    catalog: &Value,
+) -> Vec<(String, String, subc_protocol::manifest::ExecutionMode)> {
+    let mut modes = Vec::new();
+    for row in catalog["modules"].as_array().into_iter().flatten() {
+        let Some(module) = row["module_id"].as_str() else {
+            continue;
+        };
+        for role in row["roles"].as_array().into_iter().flatten() {
+            if role["role"] != "tool_provider" {
+                continue;
+            }
+            for tool in role["tools"].as_array().into_iter().flatten() {
+                let (Some(name), Ok(mode)) = (
+                    tool["name"].as_str(),
+                    serde_json::from_value(tool["execution_mode"].clone()),
+                ) else {
+                    continue;
+                };
+                modes.push((module.to_owned(), name.to_owned(), mode));
+            }
+        }
+    }
+    modes
+}
+
+pub(super) fn provider_modules(catalog: &Value) -> Result<Vec<String>, Outcome> {
+    let rows = catalog["modules"]
+        .as_array()
+        .ok_or_else(Outcome::unavailable)?;
+    let mut modules = Vec::new();
+    for row in rows {
+        let roles = row["roles"].as_array().ok_or_else(Outcome::unavailable)?;
+        if roles.iter().any(|role| role["role"] == "tool_provider") {
+            modules.push(
+                row["module_id"]
+                    .as_str()
+                    .ok_or_else(Outcome::unavailable)?
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(modules)
+}
+
+struct Transport {
+    module_id: String,
+    consumer: Arc<subc_client_rs::SubcConsumer>,
+    handle: subc_client_rs::RouteHandle,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Requests on this route that haven't settled yet ([`InFlight`]).
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Counts one request on a route while it waits for its answer. A route's connection
+/// closes once the route has ended and no request on it is still settling: closing it
+/// earlier would settle such a request as a lost connection rather than with the
+/// route's own end. Whichever comes last, the route's end or the last request
+/// settling, closes it.
+struct InFlight {
+    consumer: Arc<subc_client_rs::SubcConsumer>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl InFlight {
+    fn start(transport: &Transport) -> Self {
+        transport.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self {
+            consumer: transport.consumer.clone(),
+            closed: transport.closed.clone(),
+            in_flight: transport.in_flight.clone(),
+        }
+    }
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 && self.closed.load(Ordering::SeqCst)
+        {
+            close_connection(self.consumer.clone());
+        }
+    }
+}
+
+/// Close a route's connection without waiting, on the current Tokio runtime. Outside a
+/// runtime it does nothing; the connection then closes when its last holder drops it.
+/// Closing twice is harmless.
+fn close_connection(consumer: Arc<subc_client_rs::SubcConsumer>) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move { consumer.close().await });
+    }
+}
+
+struct CancelOnDrop(Option<oneshot::Sender<()>>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+#[async_trait]
+impl Route for Transport {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+    async fn request(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
+        self.request_body(body, budget, false).await
+    }
+    async fn request_tool(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
+        self.request_body(body, budget, true).await
+    }
+    async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self
+            .consumer
+            .close_handle(&self.handle, Default::default())
+            .await;
+        self.consumer.close().await;
+    }
+}
+
+impl Transport {
+    async fn request_body(
+        &self,
+        body: Value,
+        budget: Duration,
+        tool: bool,
+    ) -> Result<Value, Outcome> {
+        if self.is_closed() {
+            return Err(Outcome::unavailable_for(&self.module_id));
+        }
+        let _in_flight = InFlight::start(self);
+        let (cancelled, cancellation) = oneshot::channel();
+        let mut cancel_on_drop = CancelOnDrop(Some(cancelled));
+        let consumer = self.consumer.clone();
+        let handle = self.handle;
+        let body = serde_json::to_vec(&body).map_err(|_| Outcome::unavailable())?;
+        let (answer, waiting) = oneshot::channel();
+        tokio::spawn(async move {
+            let (cancel, reply) = consumer.request_cancellable(
+                &handle,
+                body,
+                subc_client_rs::CallOptions {
+                    timeout: budget,
+                    ..Default::default()
+                },
+            );
+            tokio::pin!(reply);
+            tokio::select! {
+                result = &mut reply => {
+                    let deadline = result.as_ref().err().is_some_and(|error| error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::Deadline));
+                    let _ = answer.send(result);
+                    if deadline {
+                        cancel.cancel().await;
+                    }
+                }
+                _ = cancellation => { cancel.cancel().await; }
+            }
+        });
+        let result = waiting.await.map_err(|_| {
+            if tool {
+                Outcome::unknown(
+                    "provider_route_closed",
+                    json!({"cause": "reply_channel_closed"}),
+                )
+            } else {
+                Outcome::unavailable()
+            }
+        })?;
+        cancel_on_drop.0.take();
+        if result.as_ref().err().is_some_and(|error| {
+            error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::RouteEnded)
+        }) {
+            self.closed.store(true, Ordering::Release);
+        }
+        let bytes = result
+            .map_err(call_failure)
+            .map_err(|outcome| match outcome {
+                Outcome::DeadlineExceeded if tool => {
+                    Outcome::unknown("deadline_exceeded", json!({"cause": "deadline"}))
+                }
+                other => other,
+            })?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            if tool {
+                Outcome::unknown(
+                    "invalid_provider_reply",
+                    json!({"cause": "undecodable_reply"}),
+                )
+            } else {
+                Outcome::unavailable()
+            }
+        })
+    }
+}
+
+fn call_failure(error: subc_client_rs::CallError) -> Outcome {
+    if matches!(error.not_sent_cause(), Some(subc_client_rs::consumer::NotSentCause::DaemonRefusedBeforeForward { code }) if code == "module_reloading")
+        && error.never_forwarded() == Some(true)
+    {
+        return Outcome::ProviderError {
+            code: "module_reloading".into(),
+            message: "the daemon refused the tool request before forwarding it".into(),
+            detail: Value::Null,
+        };
+    }
+    if error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::Deadline) {
+        return Outcome::DeadlineExceeded;
+    }
+    if let Some(body) = error.route_open_refusal() {
+        return provider_error(body);
+    }
+    match error {
+        subc_client_rs::CallError::Module(body) => provider_error(&body),
+        // GOODBYE, not an advisory route.closed JSON push, retires the SDK route.
+        // Keep its typed error code; an unlabelled end still means unknown outcome,
+        // never permission to retry an in-flight tool call.
+        subc_client_rs::CallError::OutcomeUnknown(_) => Outcome::unknown(
+            error.code().unwrap_or("provider_route_closed"),
+            json!({"cause": if error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::RouteEnded) {
+                "route_closed"
+            } else {
+                "transport"
+            }}),
+        ),
+        _ => Outcome::unavailable(),
+    }
+}
+fn provider_error(body: &ErrorBody) -> Outcome {
+    Outcome::ProviderError {
+        code: body.code.clone(),
+        message: body.message.clone(),
+        detail: body.detail.clone().unwrap_or(Value::Null),
+    }
+}
+
+pub(super) const SESSION_CAPABILITIES: &[&str] =
+    &[TOOL_RESULT_V1_CAPABILITY, HELD_REPLY_V1, CALL_YIELD_V1];
+pub(super) const FORK_CAPABILITIES: &[&str] = &[TOOL_RESULT_V1_CAPABILITY];
+
+pub(super) async fn open(
+    connection: &Path,
+    module_id: &str,
+    bind: Option<&BindIdentity>,
+    scope: Option<&crate::management::SessionScope>,
+    consumer_capabilities: &[&str],
+) -> Result<OpenedRoute, super::RouteOpenError> {
+    let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
+    let bind = bind.ok_or_else(|| Outcome::unavailable_for(module_id))?;
+    let result = timeout(Duration::from_millis(DISCOVERY_MS), async {
+        let consumer = Arc::new(
+            subc_client_rs::SubcConsumer::connect(connection, Default::default())
+                .await
+                .map_err(|_| Outcome::unavailable_for(module_id))?,
+        );
+        let mut options = subc_client_rs::CallOptions {
+            timeout: Duration::from_millis(DISCOVERY_MS),
+            role_versions: Some(std::collections::BTreeMap::from([(
+                "tool-provider".into(),
+                "v1".into(),
+            )])),
+            ..Default::default()
+        };
+        for &capability in consumer_capabilities {
+            options = options
+                .with_consumer_capability(capability)
+                .expect("static tool capability");
+        }
+        let handle = consumer
+            .open_route_scoped(
+                RouteTarget::ToolProvider {
+                    module_id: module_id.into(),
+                },
+                bind.clone(),
+                scope.selector(),
+                options,
+            )
+            .await
+            .map_err(call_failure)?;
+        start(consumer, handle, module_id.to_owned())
+    })
+    .await
+    .unwrap_or_else(|_| Err(Outcome::unavailable_for(module_id)));
+    result.map_err(|outcome| open_failure(module_id, outcome))
+}
+
+fn open_failure(module_id: &str, outcome: Outcome) -> super::RouteOpenError {
+    let refusal = match &outcome {
+        Outcome::ProviderError { code, detail, .. } => Some(super::RouteRefusal {
+            code: Some(code.clone()),
+            detail: detail.clone(),
+        }),
+        Outcome::ProviderUnavailable { .. } => Some(super::RouteRefusal {
+            code: None,
+            detail: Value::Null,
+        }),
+        _ => None,
+    };
+    let outcome = match outcome {
+        Outcome::ProviderError { ref code, .. } if !code.starts_with("scope_") => {
+            Outcome::unavailable_for(module_id)
+        }
+        Outcome::ProviderUnavailable { .. } => Outcome::unavailable_for(module_id),
+        other => other,
+    };
+    super::RouteOpenError {
+        outcome,
+        refusal: refusal.map(Box::new),
+    }
+}
+
+pub(super) fn start(
+    consumer: Arc<subc_client_rs::SubcConsumer>,
+    handle: subc_client_rs::RouteHandle,
+    module_id: String,
+) -> Result<OpenedRoute, Outcome> {
+    let mut events = consumer.push_events(&handle).map_err(call_failure)?;
+    let (tx, pushes) = mpsc::channel(64);
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ended = closed.clone();
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let settling = in_flight.clone();
+    // Weak, so that a route dropped without `close` still drops its consumer, whose
+    // drop closes the connection.
+    let connection = Arc::downgrade(&consumer);
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let Ok(body) = serde_json::from_slice(&event.body) {
+                // Notices are drained and discarded by the lane. Never let that
+                // obsolete notice path delay requests or the SDK's route-end signal.
+                let _ = tx.try_send(body);
+            }
+        }
+        ended.store(true, Ordering::SeqCst);
+        // The route has ended: the daemon closed it (its scope ended, say) or we did.
+        // Every route has a consumer connection of its own, and a lane may hold an
+        // ended route in its slot until the session's next call, which may never come.
+        // The daemon caps a module's open connections, so close this one now, or, if a
+        // request is still settling, when the last one settles ([`InFlight`]).
+        if settling.load(Ordering::SeqCst) == 0 {
+            if let Some(consumer) = connection.upgrade() {
+                close_connection(consumer);
+            }
+        }
+    });
+    Ok(OpenedRoute {
+        route: Arc::new(Transport {
+            module_id,
+            consumer,
+            handle,
+            closed,
+            in_flight,
+        }),
+        pushes,
+    })
+}
+
+#[cfg(test)]
+mod open_failure_tests {
+    use super::*;
+
+    #[test]
+    fn an_open_refusal_keeps_the_daemon_code_and_detail_and_the_old_outcome() {
+        for expected_back in [true, false] {
+            let detail = json!({"expected_back":expected_back,"state":"restarting"});
+            let failure = open_failure(
+                "aft",
+                Outcome::ProviderError {
+                    code: "target_unavailable".into(),
+                    message: "not connected".into(),
+                    detail: detail.clone(),
+                },
+            );
+            assert_eq!(failure.outcome, Outcome::unavailable_for("aft"));
+            let refusal = failure.refusal.unwrap();
+            assert_eq!(refusal.code.as_deref(), Some("target_unavailable"));
+            assert_eq!(refusal.detail, detail);
+            assert_eq!(refusal.away(), expected_back);
+        }
+    }
+
+    #[test]
+    fn an_unreachable_daemon_is_away_but_local_scope_validation_is_not() {
+        let failure = open_failure("aft", Outcome::unavailable());
+        assert_eq!(failure.outcome, Outcome::unavailable_for("aft"));
+        let refusal = failure.refusal.unwrap();
+        assert!(refusal.code.is_none());
+        assert!(refusal.away());
+        let failure = open_failure("aft", Outcome::SessionScopeMissing);
+        assert_eq!(failure.outcome, Outcome::SessionScopeMissing);
+        assert!(failure.refusal.is_none());
+    }
+}

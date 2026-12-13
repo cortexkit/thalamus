@@ -1,0 +1,117 @@
+use serde_json::{json, Value};
+
+/// A private-use mark that keeps a prompt from being read as a host command.
+pub const MARK: char = '\u{E000}';
+
+/// Take the one [`MARK`] placed before a command-like prompt off `entry`, a Pi journal entry: a user
+/// message's first text (its string content, or its first text part) loses a mark at its
+/// start. Every other entry, and every other text, is left as it is. Answers whether the
+/// entry changed.
+pub fn unmark_entry(entry: &mut Value) -> bool {
+    if entry["type"] != "message" || entry["message"]["role"] != "user" {
+        return false;
+    }
+    let text = match entry["message"].get_mut("content") {
+        Some(Value::String(text)) => text,
+        Some(Value::Array(parts)) => match parts
+            .iter_mut()
+            .find(|part| part["type"] == "text")
+            .and_then(|part| part.get_mut("text"))
+        {
+            Some(Value::String(text)) => text,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if !text.starts_with(MARK) {
+        return false;
+    }
+    text.replace_range(..MARK.len_utf8(), "");
+    true
+}
+
+/// Whether a user message Pi stored (or lists in its queue) with text `stored` is the
+/// message it was given as `given`. For a prompt that carries images, Pi stores its text
+/// followed by a blank line and one note per image it converted, resized or left out, each
+/// on a line of its own (`[Image: original WxH, displayed at ...]`, `[Image converted from
+/// ...]`, `[Image omitted: ...]`; `AgentSession._normalizePromptImages` in
+/// pi-coding-agent 1.6.0, for prompts and for queued messages alike).
+pub fn stored_as(stored: &str, given: &str) -> bool {
+    stored == given
+        || stored
+            .strip_prefix(given)
+            .and_then(|rest| rest.strip_prefix("\n\n"))
+            .is_some_and(|notes| {
+                !notes.is_empty()
+                    && notes
+                        .split('\n')
+                        .all(|line| line.starts_with("[Image") && line.ends_with(']'))
+            })
+}
+
+/// A Pi user message as its sender wrote it. For a prompt with images, Pi stores its text
+/// followed by a blank line and one note per image it converted, resized or left out
+/// ([`stored_as`]). Those notes tell the model how the image it sees maps to the
+/// original; they aren't the person's words, so a read shows the message without them.
+/// `sent` answers the text of the delivery that wrote the message, which tells where the
+/// sender's words end: a sender's own last paragraph can look like a note, and only what
+/// Pi added after the sent text is taken off. A message whose delivery can't be found is
+/// shown as stored. `None` when the entry has nothing to take off.
+pub fn without_image_notes(entry: &Value, sent: impl FnOnce() -> Option<String>) -> Option<Value> {
+    if entry["type"] != "message" || entry["message"]["role"] != "user" {
+        return None;
+    }
+    let blocks = entry["message"]["content"].as_array()?;
+    if !blocks.iter().any(|block| block["type"] == "image") {
+        return None;
+    }
+    let sent = sent()?;
+    let mut out = entry.clone();
+    for block in out["message"]["content"].as_array_mut()? {
+        if block["type"] != "text" {
+            continue;
+        }
+        let Some(text) = block["text"].as_str() else {
+            continue;
+        };
+        if text != sent && stored_as(text, &sent) {
+            block["text"] = json!(sent);
+            return Some(out);
+        }
+    }
+    None
+}
+
+pub fn tool_position(
+    mid: &str,
+    call: &str,
+    row: &Value,
+) -> Option<crate::runner::host::ToolPosition> {
+    use crate::runner::{
+        call_identity::pi_calls,
+        host::{ModelToolCall, ToolPosition},
+    };
+
+    if row["message"]["role"] != "assistant" {
+        return None;
+    }
+    ToolPosition::find(
+        mid,
+        call,
+        pi_calls(row)
+            .map(|block| ModelToolCall {
+                id: block["id"].as_str().unwrap_or_default().to_owned(),
+                name: block["name"].as_str().unwrap_or_default().to_owned(),
+                arguments: block["arguments"].clone(),
+                refused: false,
+            })
+            .collect(),
+    )
+}
+
+pub fn empty_abort(entry: &Value) -> bool {
+    let message = &entry["message"];
+    message["role"] == "assistant"
+        && message["stopReason"] == "aborted"
+        && message["content"].as_array().is_some_and(Vec::is_empty)
+}

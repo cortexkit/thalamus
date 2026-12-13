@@ -1,0 +1,151 @@
+use super::{fixture, owner, send, worker_plan, Binding, Fixture, RunRecord, SendRecord};
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering::SeqCst;
+
+fn without_default(harness: &'static str) -> (Fixture, Binding) {
+    let f = crate::runner::stand_in::fixture_for(harness);
+    f.host.configured_model.store(false, SeqCst);
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(harness, "s1");
+    (f, binding)
+}
+
+fn prompt(id: &str) -> Value {
+    json!({"send_id":id,"prompt":id})
+}
+
+#[tokio::test]
+async fn opencode2_send_accepts_a_model_from_the_send_or_plan() {
+    for from_plan in [false, true] {
+        let (f, binding) = without_default(crate::runner::host::OPENCODE2);
+        let request = if from_plan {
+            let mut plan = worker_plan();
+            plan["model"] = json!({"provider":"anthropic","model":"claude-opus-5"});
+            let mut request = prompt("first");
+            request["plan"] = plan;
+            request
+        } else {
+            send("first", "first")
+        };
+        let reply = f.call(&binding, "session.send", request).await.unwrap();
+        assert!(reply["run_id"].is_string(), "{reply}");
+        let launches = f.host.launches.lock().unwrap();
+        assert_eq!(launches[0].model.as_ref().unwrap().id, "claude-opus-5");
+    }
+}
+
+#[tokio::test]
+async fn opencode2_send_accepts_a_session_with_a_recorded_model() {
+    let (f, binding) = without_default(crate::runner::host::OPENCODE2);
+    let first = f
+        .call(&binding, "session.send", send("first", "first"))
+        .await
+        .unwrap();
+    let reference = binding.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "finished");
+    f.observe(&reference).await;
+    assert_eq!(run_state(&f, &reference, &first), "completed");
+    let stored = f.runner.session(&reference).unwrap().unwrap();
+    assert!(stored.plan_identity.is_none());
+    assert!(stored.head_selection.asked.is_some());
+
+    let second = f
+        .call(&binding, "session.send", prompt("second"))
+        .await
+        .unwrap();
+    assert!(second["run_id"].is_string(), "{second}");
+    assert_ne!(second["run_id"], first["run_id"]);
+    assert_eq!(f.host.launches.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pi_and_claude_code_send_does_not_require_a_model() {
+    for harness in [crate::runner::host::PI, crate::runner::host::CLAUDE_CODE] {
+        let (f, binding) = without_default(harness);
+        f.call(&binding, "session.send", prompt("first"))
+            .await
+            .unwrap();
+        let launches = f.host.launches.lock().unwrap();
+        assert_eq!(launches.len(), 1, "{harness}");
+        assert!(launches[0].model.is_none(), "{harness}");
+    }
+}
+
+fn run_state(f: &Fixture, reference: &str, reply: &Value) -> String {
+    let id = reply["run_id"].as_str().unwrap();
+    let run: RunRecord = f
+        .runner
+        .store
+        .read(reference, |tx| tx.run(id))
+        .unwrap()
+        .unwrap();
+    run.state
+}
+
+#[tokio::test]
+async fn opencode2_send_rechecks_a_modelless_steer_after_observing_the_run_end() {
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let first = f
+        .call(&binding, "session.send", prompt("first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    assert_eq!(run_state(&f, &reference, &first), "active");
+    // Simulate a session admitted with a deployment default that was later removed.
+    f.host.configured_model.store(false, SeqCst);
+    let stored = f.runner.session(&reference).unwrap().unwrap();
+    assert!(stored.launch.model.is_none() && stored.head_selection.is_empty());
+
+    let mut steer = prompt("joining");
+    steer["delivery"] = json!("steer");
+    let joined = f
+        .call(&binding, "session.send", steer.clone())
+        .await
+        .unwrap();
+    assert_eq!(joined["run_id"], first["run_id"]);
+    f.handover_finished(&reference).await;
+
+    // Catch-up in the next send ingests the host's reply, after preflight sees the
+    // still-active run. No watcher or timing assumption is needed to end the run.
+    f.host.answer(&f.host.only(), "finished");
+    assert_eq!(run_state(&f, &reference, &first), "active");
+    let rows = f.host.session(|host| host.rows.clone());
+    let host_writes = *f.host.next.lock().unwrap();
+    steer["send_id"] = json!("raced");
+    let refusal = f.call(&binding, "session.send", steer).await.unwrap_err();
+    assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
+    assert_eq!(refusal.detail, Some(json!({"field":"model"})));
+    assert_eq!(run_state(&f, &reference, &first), "completed");
+    assert_no_send(&f, &reference, "raced");
+    assert_eq!(f.host.session(|host| host.rows.clone()), rows);
+    assert_eq!(*f.host.next.lock().unwrap(), host_writes);
+}
+
+#[tokio::test]
+async fn opencode2_send_requires_a_model_for_an_ordered_idle_start_fallback() {
+    let (f, binding) = without_default(crate::runner::host::OPENCODE2);
+    let reference = binding.session_ref().unwrap();
+    let mut request = prompt("first");
+    request["delivery"] = json!(["steer", "idle_start"]);
+    let refusal = f
+        .call(&binding, "session.send", request.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
+    assert_eq!(refusal.detail, Some(json!({"field":"model"})));
+    assert_no_send(&f, &reference, "first");
+    assert!(f.host.launches.lock().unwrap().is_empty());
+
+    request["delivery"] = json!(["steer"]);
+    f.call(&binding, "session.send", request).await.unwrap();
+}
+
+fn assert_no_send(f: &Fixture, reference: &str, id: &str) {
+    let key = json!(["prefrontal-core", id]).to_string();
+    let send: Option<SendRecord> = f.runner.store.read(reference, |tx| tx.send(&key)).unwrap();
+    assert!(send.is_none(), "refused send was recorded");
+}

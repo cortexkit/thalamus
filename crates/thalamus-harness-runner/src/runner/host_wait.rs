@@ -1,0 +1,326 @@
+//! A due prompt that can be proven not to have reached a host cannot wait forever for one.
+use super::*;
+use std::collections::BTreeSet;
+use thalamus_harness::ledger::ReceiptState;
+
+const WAIT_MS: u64 = 300_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HostWait {
+    due_at_ms: u64,
+    cause: String,
+}
+
+/// A fresh delivery id does not erase an earlier hand-over. Require retained proof
+/// for every earlier retry generation; a gap or an unreadable receipt is not proof.
+fn earlier_attempts_proven(
+    base: &str,
+    current: &str,
+    receipts: &[thalamus_harness::ledger::Receipt],
+) -> bool {
+    let Some(mut stem) = current
+        .strip_suffix(":start")
+        .or_else(|| current.strip_suffix(":join"))
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    while stem != base {
+        let Some((prefix, attempt)) = stem.rsplit_once(':') else {
+            return false;
+        };
+        let previous = if attempt == "again" {
+            prefix.to_owned()
+        } else if let Some(number) = attempt
+            .strip_prefix("again")
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            match number {
+                0 | 1 => return false,
+                2 => format!("{prefix}:again"),
+                n => format!("{prefix}:again{}", n - 1),
+            }
+        } else if let Some(number) = attempt
+            .strip_prefix('r')
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            match number {
+                0 => return false,
+                1 => prefix.to_owned(),
+                n => format!("{prefix}:r{}", n - 1),
+            }
+        } else {
+            return false;
+        };
+        if !receipts.iter().any(|receipt| {
+            receipt.request.delivery_id.0 == format!("{previous}:start")
+                || receipt.request.delivery_id.0 == format!("{previous}:join")
+        }) {
+            return false;
+        }
+        stem = previous;
+    }
+    receipts
+        .iter()
+        .filter(|receipt| receipt.request.delivery_id.0 != current)
+        .all(|receipt| {
+            receipt.state == ReceiptState::Accepted
+                || (matches!(receipt.state, ReceiptState::NotSent { .. })
+                    && receipt.not_forwarded.is_some())
+        })
+}
+
+impl Runner {
+    #[cfg(any(test, feature = "test-seams"))]
+    #[cfg(any(unix, windows))]
+    pub fn hold_host_handover_for_test(&self, reference: &str) {
+        assert!(self.begin_intake(reference));
+    }
+
+    /// Advance only an already recorded host wait in real-host tests. The clock-rule
+    /// tests use the injected runner clock; these tests avoid five minutes of wall time.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn age_host_wait_for_test(&self, reference: &str, send_id: &str, elapsed: u64) {
+        self.store
+            .write(reference, |tx| {
+                let mut send: SendRecord = tx.send(send_id)?.expect("accepted send");
+                send.host_wait
+                    .as_mut()
+                    .expect("a proven host wait")
+                    .due_at_ms = self.now().saturating_sub(elapsed);
+                tx.put_send(send_id, &send)
+            })
+            .unwrap();
+    }
+
+    /// Record a host-only wait, or retire waits already recorded past their deadline.
+    /// Callers hold the session lock, including before any relaunch or hand-over. The
+    /// ledger lock fences retirement against an adapter claiming the same delivery.
+    pub fn host_waiting(&self, reference: &str, cause: Option<&str>) -> Result<(), Error> {
+        self.host_waiting_on(reference, cause, None)
+    }
+
+    /// A caller that has already read the current lineage under the session lock
+    /// can use it directly instead of extracting it again from the session record.
+    pub(super) fn host_waiting_on(
+        &self,
+        reference: &str,
+        cause: Option<&str>,
+        lineage: Option<&str>,
+    ) -> Result<(), Error> {
+        if self.intake_running(reference) {
+            return Ok(());
+        }
+        let draining = self.has_host_drains()
+            && self
+                .store
+                .snapshot(reference, |tx| tx.session::<SessionRecord>())?
+                .is_some_and(|session| self.host_drain_phase(&session).is_some());
+        let cause = if draining { None } else { cause };
+        let now = self.now();
+        let waiting = self.store.snapshot(reference, |tx| {
+            let sends: Vec<SendRecord> = match lineage {
+                Some(lineage) => tx.live_sends_on(lineage)?,
+                None => tx.live_sends()?,
+            };
+            Ok(sends.iter().any(|send| {
+                send.state == SendState::Accepted
+                    && send.delivered.is_none()
+                    && send.not_delivered.is_none()
+                    && match &send.host_wait {
+                        Some(wait) => draining || now >= wait.due_at_ms.saturating_add(WAIT_MS),
+                        None => cause.is_some(),
+                    }
+            }))
+        })?;
+        if !waiting {
+            return Ok(());
+        }
+        if draining {
+            // A previously unreachable host can be adopted for a planned update.
+            // Do not carry a host-unavailable deadline into the drain.
+            return self.store.write(reference, |tx| {
+                let sends: Vec<SendRecord> = tx.live_sends()?;
+                for mut send in sends {
+                    if send.host_wait.take().is_some() {
+                        tx.put_send(&send.send_id, &send)?;
+                    }
+                }
+                Ok(())
+            });
+        }
+        // The session guard keeps the timing facts current until the write below.
+        // Only a new wait or a deadline that can fire needs to read past live runs.
+        let boundary = self.store.snapshot(reference, |tx| match lineage {
+            Some(lineage) => tx.host_wait_boundary(lineage).map(Some),
+            None => tx
+                .session::<SessionRecord>()?
+                .map(|s| tx.host_wait_boundary(&s.lineage))
+                .transpose(),
+        })?;
+        let Some((due_after, ceiling_wait, paused)) = boundary else {
+            return Ok(());
+        };
+        // An unreachable host does not prove that a context ceiling cleared.
+        if ceiling_wait {
+            return Ok(());
+        }
+        let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+        let notices = self.store.write(reference, |tx| {
+            let Some(session) = tx.session::<SessionRecord>()? else {
+                return Ok(Vec::new());
+            };
+            if session.expired_at.is_some()
+                || session.ended_reason.is_some()
+                || session.relaunch_failure.is_some()
+            {
+                return Ok(Vec::new());
+            }
+            let (_, transport) = tx.transport()?;
+            if !transport["refusal"].is_null() {
+                return Ok(Vec::new());
+            }
+            let mut sends: Vec<SendRecord> = tx.live_sends_on(&session.lineage)?;
+            let mut runs: Vec<RunRecord> = tx.live_runs_on(&session.lineage)?;
+            let busy = paused || runs.iter().any(|run| run.state == "active");
+            let first_start = sends
+                .iter()
+                .find(|send| {
+                    send.lineage == session.lineage
+                        && send.state == SendState::Accepted
+                        && send.delivered.is_none()
+                        && !send.delivery.is_empty()
+                        && runs.iter().any(|run| {
+                            run.run_id == send.run_id
+                                && run.send_id == send.send_id
+                                && run.state == "pending"
+                        })
+                })
+                .map(|send| send.send_id.clone());
+            let describe = self.delivery_describe(&session.harness);
+            let launch_block = std::cell::OnceCell::new();
+            let mut notices = Vec::new();
+            for send in &mut sends {
+                if send.lineage != session.lineage
+                    || send.state != SendState::Accepted
+                    || send.delivered.is_some()
+                    || send.not_delivered.is_some()
+                {
+                    continue;
+                }
+                let receipt = tx.delivery_receipt(&send.delivery_id)?;
+                let unhanded = match &receipt {
+                    Some(receipt) => receipt.state == ReceiptState::Accepted,
+                    None => send.prompt.is_some(),
+                };
+                if !unhanded {
+                    continue;
+                }
+                let base = format!(
+                    "{DELIVERY_PREFIX}{reference}:{}:{}",
+                    session.lineage_no,
+                    super::send::short(&send.send_id)
+                );
+                let attempts = tx.deliveries_under(&base)?;
+                if !earlier_attempts_proven(&base, &send.delivery_id, &attempts) {
+                    continue;
+                }
+                let run = runs.iter().find(|run| run.run_id == send.run_id);
+                let joining = send.delivery == "steer"
+                    && run.is_some_and(|run| run.state == "active" && run.send_id != send.send_id);
+                let own_pending =
+                    run.is_some_and(|run| run.send_id == send.send_id && run.state == "pending");
+                let ordered_due = send.delivery.is_empty()
+                    && send.ordered.as_ref().is_some_and(|order| {
+                        !order.withdraw_requested
+                            && !order.staged
+                            && !order.expires_at_ms.is_some_and(|at| now >= at)
+                            && super::delivery::choose(order, false, false, false, &describe)
+                                == Some(cortexkit_role_llm_runner::delivery_order::Mode::IdleStart)
+                    });
+                let first = first_start.as_ref().is_none_or(|id| id == &send.send_id);
+                if !joining && (busy || !first || (!own_pending && !ordered_due)) {
+                    continue;
+                }
+                if send.host_wait.is_none() {
+                    let Some(cause) = cause else { continue };
+                    send.host_wait = Some(HostWait {
+                        due_at_ms: send.accepted_at.max(if joining { 0 } else { due_after }),
+                        cause: cause.into(),
+                    });
+                    tx.put_send(&send.send_id, send)?;
+                }
+                let wait = send.host_wait.as_ref().expect("the host wait was recorded");
+                if now < wait.due_at_ms.saturating_add(WAIT_MS) {
+                    continue;
+                }
+                let cause = wait.cause.clone();
+                for earlier in attempts
+                    .iter()
+                    .filter(|receipt| receipt.request.delivery_id.0 != send.delivery_id)
+                {
+                    if let store::Retired::Now(notice) =
+                        tx.retire_unhanded(&ledger, &earlier.request.delivery_id.0, now)?
+                    {
+                        notices.push(notice);
+                    }
+                }
+                let retired = if receipt.is_none() {
+                    let Some(request) = send
+                        .prompt
+                        .as_deref()
+                        .and_then(|prompt| self.delivery_request(&session, send, prompt))
+                    else {
+                        continue;
+                    };
+                    tx.retire_unadmitted(&ledger, request, now)?
+                } else {
+                    tx.retire_unhanded(&ledger, &send.delivery_id, now)?
+                };
+                match retired {
+                    store::Retired::Handed => continue,
+                    store::Retired::Now(notice) => notices.push(notice),
+                    store::Retired::Nothing => {}
+                }
+                let mut events = Vec::new();
+                let mut changed = BTreeSet::new();
+                super::events::not_delivered(
+                    send,
+                    &mut runs,
+                    cortexkit_role_llm_runner::send::REASON_HOST_UNAVAILABLE,
+                    Some(&cause),
+                    now,
+                    &mut events,
+                    &mut changed,
+                );
+                if let Some((message, detail)) = launch_block.get_or_init(|| {
+                    self.host_for(&session)
+                        .ok()
+                        .and_then(|host| host.launch_block())
+                }) {
+                    // The run still ends as host_unavailable; name the launch refusal
+                    // rather than the generic unavailability of the stopped server.
+                    for run in runs.iter_mut().filter(|run| changed.contains(&run.run_id)) {
+                        if let Some(error) = &mut run.error {
+                            error["message"] = json!(message);
+                            error["detail"] = detail.clone();
+                        }
+                    }
+                }
+                tx.put_send(&send.send_id, send)?;
+                for run in runs.iter().filter(|run| changed.contains(&run.run_id)) {
+                    tx.put_run_state(&run.run_id, run)?;
+                }
+                for event in events {
+                    tx.event(event);
+                }
+            }
+            Ok(notices)
+        })?;
+        drop(ledger);
+        for notice in notices {
+            notice.publish();
+        }
+        Ok(())
+    }
+}

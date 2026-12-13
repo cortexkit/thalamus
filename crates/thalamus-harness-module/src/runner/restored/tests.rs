@@ -1,6 +1,8 @@
 //! Case 8's sequences: the store S = [a, b, c] (oldest first) against host histories H.
 
-use super::*;
+use crate::runner::restored::reconcile;
+use crate::runner::restored::Reconciled;
+use crate::runner::restored::Standing;
 
 /// Reconcile `host` (oldest first) against `store` (oldest first), reading the host two ids
 /// a page, newest first.
@@ -138,4 +140,5 @@ fn a_store_with_no_message_takes_the_hosts_whole_history_as_ahead() {
     );
 }
 
+#[path = "tests/held.rs"]
 mod held;

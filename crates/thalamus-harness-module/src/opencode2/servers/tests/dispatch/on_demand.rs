@@ -137,7 +137,7 @@ async fn worker_read_after_an_abnormal_gone_can_settle_the_ending() {
         .set(Box::new(move |reason| {
             assert_eq!(
                 reason,
-                crate::runner::held_ends::reason_of(Some(record::ExitReason::HostExited))
+                crate::held_exit::reason_of(Some(record::ExitReason::HostExited))
             );
             let (runner, reference, checked) = (runner.clone(), reference.clone(), checked.clone());
             Box::pin(async move {

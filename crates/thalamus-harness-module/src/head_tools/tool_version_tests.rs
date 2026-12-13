@@ -1,11 +1,18 @@
 use super::*;
+use crate::bridge::shim_v4::Transport;
 use crate::pi_head::open::tests::{call_as, head_binding, head_plan};
+use crate::runner::Runner;
 use crate::runner::{
     store::{tool_call_records::ToolCallRecord, Store},
     Binding, RunRecord,
 };
 use crate::sqlite_integer::read_u64;
+use crate::{RunnerAssembly, StoreAssembly};
 use cortexkit_role_tool_provider::catalog::{schema_digest, ToolVersion};
+use serde_json::json;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
 
 fn version(provider: &FakeProvider, tool: &str, major: u64, minor: u64) {
     provider.tool_versions.lock().unwrap().insert(
@@ -833,7 +840,7 @@ async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
         "cannot guess the admitted request"
     );
 
-    session.harness = crate::claude_code::HARNESS.to_owned();
+    session.harness = crate::runner::host::CLAUDE_CODE.to_owned();
     hosted.runner.enable_tool_versions_for_test();
     store
         .write(&hosted.reference, |tx| {
@@ -1057,7 +1064,7 @@ async fn claude_code_without_tool_versions_refuses_refetch_and_keeps_major_refus
     // Reuse the stand-in tool dispatch while exercising the shared runner's decisions
     // for a stored Claude Code session.
     let mut session = hosted.runner.session(&hosted.reference).unwrap().unwrap();
-    session.harness = crate::claude_code::HARNESS.to_owned();
+    session.harness = crate::runner::host::CLAUDE_CODE.to_owned();
     Store::open(hosted.store.clone())
         .unwrap()
         .write(&hosted.reference, |tx| {

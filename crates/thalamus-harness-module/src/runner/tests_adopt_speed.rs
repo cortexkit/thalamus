@@ -5,12 +5,13 @@
 //! adopt answers while a Pi journal is still being handed over. An ordinary session's
 //! operations still wait for the host's report. The real OpenCode 2 tests cover adopt's
 //! answer on a moved OpenCode 2 head.
-use super::stand_in::{owner, StandInHost};
-use super::tests::fakes::{FakeProvider, ProviderHandle};
-use super::tests::worker_plan;
-use super::{host, Refusal, Runner, HOST_START_EXTENSION};
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::management::OpenModel;
+use crate::runner::stand_in::{owner, StandInHost};
+use crate::runner::tests::fakes::{FakeProvider, ProviderHandle};
+use crate::runner::tests::worker_plan;
+use crate::runner::{host, Refusal, Runner, HOST_START_EXTENSION};
+use crate::RunnerAssembly;
 use serde_json::{json, value::RawValue, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, Weak};
@@ -206,7 +207,7 @@ fn journal_row(n: usize) -> Value {
 async fn the_compaction_provider_hears_of_the_history_once_it_is_all_in() {
     // A head as `harness.host_start` records it, awaiting adoption with its plan applied,
     // moved to a Pi journal whose plan names Magic Context.
-    let template = super::stand_in::fixture();
+    let template = crate::runner::stand_in::fixture();
     template
         .call(
             &owner(),
@@ -264,8 +265,8 @@ async fn the_compaction_provider_hears_of_the_history_once_it_is_all_in() {
         .store
         .write(&reference, |tx| tx.put_session(&record, runner.now()))
         .unwrap();
-    let mc = Arc::new(super::test_providers::Mc::default());
-    super::test_providers::attach_to_runner(&runner, &store, &mc);
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&runner, &store, &mc);
     host.runner.set(Arc::downgrade(&runner)).unwrap();
     host.reference.set(reference.clone()).unwrap();
 
@@ -356,7 +357,7 @@ async fn pi_adopt_during_a_long_journal_handover() {
         .unwrap_or(117_000);
     // A head as `harness.host_start` records it, awaiting adoption with its plan applied,
     // moved to a Pi head on a runner serving Pi heads: Pi's attach records the same.
-    let template = super::stand_in::fixture();
+    let template = crate::runner::stand_in::fixture();
     template
         .call(
             &owner(),
@@ -519,7 +520,7 @@ impl host::Host for IntakeHost {
                 live: false,
                 point_read: false,
                 tag_rendered: None,
-                digest: super::store::transcript::digest(&row),
+                digest: crate::runner::store::transcript::digest(&row),
                 edit: None,
                 tags: Vec::new(),
                 message: row,
@@ -668,16 +669,16 @@ impl Rig {
             crate::high_water::test_handle(&store),
             ledger,
             BTreeMap::from([(
-                crate::opencode2::HARNESS.to_owned(),
+                crate::runner::host::OPENCODE2.to_owned(),
                 host.clone() as Arc<dyn host::Host>,
             )]),
             Some(Arc::new(ProviderHandle(provider))),
         )
         .unwrap();
-        super::test_providers::attach_to_runner(
+        crate::runner::test_providers::attach_to_runner(
             &runner,
             &store,
-            &Arc::new(super::test_providers::Mc::default()),
+            &Arc::new(crate::runner::test_providers::Mc::default()),
         );
         host.runner.set(Arc::downgrade(&runner)).unwrap();
         Arc::new(Self {

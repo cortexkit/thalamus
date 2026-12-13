@@ -4,6 +4,7 @@ use crate::runner::{
     test_fakes::{FakeProvider, ProviderHandle},
     Runner,
 };
+use crate::{RunnerAssembly, StoreAssembly};
 use serde_json::value::RawValue;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;

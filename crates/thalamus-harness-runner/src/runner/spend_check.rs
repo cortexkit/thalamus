@@ -1,0 +1,568 @@
+use super::*;
+use crate::routing::{Relay, RoutingSpendDenial, VERDICT_WAIT};
+use cortexkit_role_budget::{Kind, SpendLimitReached, Verdict, VerdictRequest, MAX_NANOS};
+use std::num::NonZeroU64;
+use tokio::time::Instant;
+
+/// Only `Forward` permits forwarding a request that has a lease.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    Forward { step_token: Option<String> },
+    Pause { spend_limit: SpendLimitReached },
+    Stop,
+}
+
+/// Kept on the run so a lost reply doesn't price a retry against a new catalog.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Checks {
+    pub(super) revision: u64,
+    pub(super) credential_id: Option<String>,
+    pub ordinal: u64,
+    pub steps: BTreeMap<String, StepCheck>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    claude_placements: BTreeMap<String, ClaudePlacement>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ClaudePlacement {
+    admission_id: String,
+    credential_id: String,
+}
+
+#[derive(Default)]
+struct Checked {
+    step_token: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StepCheck {
+    ordinal: u64,
+    pub estimate: Option<NonZeroU64>,
+    pub questions: BTreeMap<String, VerdictRequest>,
+}
+
+impl RunRecord {
+    pub fn spend_revision(&self) -> u64 {
+        self.spend_checks
+            .as_ref()
+            .map_or(0, |checks| checks.revision)
+    }
+
+    pub(super) fn spend_request_is_old(&self, request_id: Option<&str>) -> bool {
+        self.spend_checks.as_ref().is_some_and(|state| {
+            request_id
+                .and_then(|id| state.steps.get(id))
+                .is_some_and(|step| step.ordinal != state.ordinal)
+        })
+    }
+
+    pub(super) fn alias_spend_step(
+        &mut self,
+        ordinal: u64,
+        question: &VerdictRequest,
+        request: &str,
+    ) -> rusqlite::Result<()> {
+        let checks = self
+            .spend_checks
+            .as_mut()
+            .filter(|checks| checks.ordinal == ordinal)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let step = checks
+            .steps
+            .values()
+            .find(|step| {
+                step.ordinal == ordinal && step.questions.contains_key(&question.request_id)
+            })
+            .cloned()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        checks.steps.insert(request.into(), step);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct VerdictPause {
+    pub ordinal: u64,
+    pub plugin_request_id: Option<String>,
+    pub question: VerdictRequest,
+    pub spend_limit: SpendLimitReached,
+    pub budget_verdict: BudgetDenial,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct RoutingPause {
+    pub plugin_request_id: Option<String>,
+    #[serde(flatten)]
+    pub denial: RoutingSpendDenial,
+}
+
+pub enum SpendPause<V = VerdictPause, R = RoutingPause> {
+    Verdict(V),
+    Routing(R),
+}
+
+pub(super) type SpendPauseRef<'a> = SpendPause<&'a VerdictPause, &'a RoutingPause>;
+
+impl SpendPause {
+    pub(super) fn as_ref(&self) -> SpendPauseRef<'_> {
+        match self {
+            Self::Verdict(pause) => SpendPause::Verdict(pause),
+            Self::Routing(pause) => SpendPause::Routing(pause),
+        }
+    }
+}
+
+impl<'a> SpendPauseRef<'a> {
+    pub fn limit(&self) -> &'a SpendLimitReached {
+        match self {
+            Self::Routing(pause) => &pause.denial.spend_limit,
+            Self::Verdict(pause) => &pause.spend_limit,
+        }
+    }
+
+    pub(super) fn refusal(&self) -> Value {
+        match self {
+            Self::Routing(pause) => pause.denial.refusal(),
+            Self::Verdict(pause) => pause.refusal(),
+        }
+    }
+
+    pub(super) fn plugin_request_id(&self) -> Option<&'a str> {
+        match self {
+            Self::Routing(pause) => pause.plugin_request_id.as_deref(),
+            Self::Verdict(pause) => pause.plugin_request_id.as_deref(),
+        }
+    }
+
+    pub(super) fn owned(&self) -> SpendPause {
+        match self {
+            Self::Routing(pause) => SpendPause::Routing((*pause).clone()),
+            Self::Verdict(pause) => SpendPause::Verdict((*pause).clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetDenial {
+    Refuse,
+    Pending,
+}
+
+impl VerdictPause {
+    fn refusal(&self) -> Value {
+        json!({"code": PLUGIN_STOP_CODE, "routing_code": SPEND_LIMIT_ROUTING_CODE,
+            "spend_limit": self.spend_limit, "budget_verdict": self.budget_verdict})
+    }
+}
+
+/// The refusal code an auth plugin gets when the spending limits stop a step. Every
+/// released plugin already ends `account_selection_final` without a model call and without
+/// waiting, and drops the members it doesn't know, so a stopped step is never sent on the
+/// plugin's own login. `routing_code` says why: [`SPEND_LIMIT_ROUTING_CODE`] or
+/// [`RUN_ENDED_ROUTING_CODE`].
+pub(crate) const PLUGIN_STOP_CODE: &str = "account_selection_final";
+
+/// `routing_code` of a step paused at a spending limit.
+pub(crate) const SPEND_LIMIT_ROUTING_CODE: &str = "spend_limit";
+
+/// `routing_code` of a step whose run already ended.
+pub(crate) const RUN_ENDED_ROUTING_CODE: &str = "run_ended";
+
+pub enum Stop {
+    RunEnded,
+    Paused(Value),
+}
+
+impl Stop {
+    pub(crate) fn refusal(self) -> Value {
+        match self {
+            Self::RunEnded => {
+                json!({"code": PLUGIN_STOP_CODE, "routing_code": RUN_ENDED_ROUTING_CODE})
+            }
+            Self::Paused(refusal) => refusal,
+        }
+    }
+}
+
+impl RunRecord {
+    pub(super) fn spend_stop(&self) -> Option<Stop> {
+        self.restart
+            .as_ref()?
+            .spend_pause()
+            .map(|pause| Stop::Paused(pause.refusal()))
+    }
+}
+
+impl Runner {
+    pub(super) fn record_spend_pause_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        run: &mut RunRecord,
+        pause: SpendPause,
+    ) -> rusqlite::Result<Stop> {
+        let detail = pause.as_ref().limit().clone();
+        let stop = Stop::Paused(pause.as_ref().refusal());
+        let now = self.now();
+        let mut restart = super::restart::Restart::for_spend(tx, run, now, pause)?;
+        restart.reask = Some(Box::new(super::spend_resume::ReaskSchedule::new(self, now)));
+        run.restart = Some(restart);
+        self.publish_spend_pause_in(tx, run, detail)?;
+        Ok(stop)
+    }
+
+    pub(super) fn publish_spend_pause_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        run: &RunRecord,
+        detail: SpendLimitReached,
+    ) -> rusqlite::Result<()> {
+        use cortexkit_role_llm_runner::live::{self, LiveEvent, RunEnded};
+
+        let mut event =
+            RunEnded::new(&run.run_id, live::run_reasons::SPEND_LIMIT).with_spend_limit(detail);
+        if let Some(wait) = run.restart.as_ref().and_then(|restart| restart.awaits()) {
+            event = event.with_awaits(wait);
+        }
+        tx.put_run_state(&run.run_id, run)?;
+        tx.event(json!({"event": LiveEvent::RunPaused(event)}));
+        Ok(())
+    }
+
+    /// Validate against the same snapshot used to read or change the check. A
+    /// run may still be nonterminal after losing its place as the live run.
+    pub(super) fn spend_current(
+        &self,
+        tx: &store::Tx<'_>,
+        run_id: &str,
+        revision: u64,
+    ) -> rusqlite::Result<Result<RunRecord, Stop>> {
+        let Some(run) = self.admitted_run_in(tx)? else {
+            return Ok(Err(Stop::RunEnded));
+        };
+        if run.run_id != run_id || run.cancel_requested {
+            return Ok(Err(Stop::RunEnded));
+        }
+        if let Some(stop) = run.spend_stop() {
+            return Ok(Err(stop));
+        }
+        if run.spend_revision() != revision {
+            return Ok(Err(Stop::RunEnded));
+        }
+        Ok(Ok(run))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn check_spend(
+        &self,
+        session: &str,
+        run_id: &str,
+        revision: u64,
+        credential_id: Option<&str>,
+        plugin_request_id: Option<&str>,
+        deadline: Instant,
+        relay: &Relay,
+    ) -> Result<(), Stop> {
+        self.check_spend_until(
+            session,
+            run_id,
+            revision,
+            credential_id,
+            plugin_request_id,
+            false,
+            deadline,
+            Some(relay),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn check_claude_spend(
+        &self,
+        session: &str,
+        run_id: &str,
+        messages_digest: &str,
+        credential_id: Option<&str>,
+    ) -> Answer {
+        let checked = async {
+            // Claim before reading the revision: a verdict grant may alias the paused
+            // ordinal to the replay's digest inside its own transaction.
+            self.claim_claude_spend_resume(session, run_id, messages_digest)?;
+            let run = self
+                .admitted_run(session)
+                .map_err(check_store_error)?
+                .filter(|run| run.run_id == run_id && !run.cancel_requested)
+                .ok_or(Stop::RunEnded)?;
+            if let Some(stop) = run.spend_stop() {
+                return Err(stop);
+            }
+            let Some(credential_id) = credential_id else {
+                // There is nothing to send. Preserve an ordinary routing refusal, but
+                // a stored spend pause (above) takes precedence.
+                return Ok(Checked::default());
+            };
+            if run.budget_hold.is_none() {
+                return Ok(Checked::default());
+            }
+            let relay = self
+                .store
+                .routing
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            self.check_spend_until(
+                session,
+                run_id,
+                run.spend_revision(),
+                Some(credential_id),
+                Some(messages_digest),
+                true,
+                Instant::now() + VERDICT_WAIT,
+                relay.as_deref(),
+            )
+            .await
+        }
+        .await;
+        match checked {
+            Ok(Checked { step_token }) => Answer::Forward { step_token },
+            Err(Stop::RunEnded) => Answer::Stop,
+            Err(Stop::Paused(mut refusal)) => {
+                match serde_json::from_value(refusal["spend_limit"].take()) {
+                    Ok(spend_limit) => Answer::Pause { spend_limit },
+                    Err(_) => Answer::Stop,
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn check_spend_until(
+        &self,
+        session: &str,
+        run_id: &str,
+        revision: u64,
+        credential_id: Option<&str>,
+        request_key: Option<&str>,
+        claude: bool,
+        deadline: Instant,
+        relay: Option<&Relay>,
+    ) -> Result<Checked, Stop> {
+        let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
+        let key = request_key
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let plan = self
+            .store
+            .snapshot(session, |tx| {
+                let run = match self.spend_current(tx, run_id, revision)? {
+                    Ok(run) => run,
+                    Err(stop) => return Ok(Err(stop)),
+                };
+                let (Some(hold), Some(credential_id)) = (run.budget_hold.as_ref(), credential_id)
+                else {
+                    return Ok(Ok(None));
+                };
+                let state = run.spend_checks.as_ref();
+                if state
+                    .and_then(|state| state.credential_id.as_deref())
+                    .is_some_and(|current| current != credential_id)
+                    && !run
+                        .restart
+                        .as_ref()
+                        .and_then(|restart| restart.spend_grant.as_ref())
+                        .is_some_and(|grant| grant.bound_to(&key))
+                {
+                    return Ok(Err(Stop::RunEnded));
+                }
+                let last = state.map_or(0, |state| state.ordinal);
+                let stored = state.and_then(|state| state.steps.get(&key));
+                let ordinal = match stored {
+                    Some(step) if step.ordinal != last => return Ok(Err(Stop::RunEnded)),
+                    Some(step) => step.ordinal,
+                    None => last.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?,
+                };
+                let request_id = verdict_id(&hold.admission_id, run_id, ordinal, credential_id);
+                let previous = if stored.is_none() {
+                    tx.previous_held_step(run_id, ordinal)?
+                } else {
+                    None
+                };
+                Ok(Ok(Some((run, ordinal, request_id, previous))))
+            })
+            .map_err(check_store_error)??;
+        let Some((run, ordinal, request_id, previous)) = plan else {
+            return Ok(Checked::default());
+        };
+        let credential_id = credential_id.expect("a planned check has a credential");
+        let hold = run
+            .budget_hold
+            .as_ref()
+            .expect("a planned check has a hold");
+        let step_token = claude.then(|| {
+            crate::routing::request_uuid([
+                "claude_step",
+                session,
+                run_id,
+                &hold.admission_id,
+                credential_id,
+            ])
+        });
+        let record_placement = step_token.as_ref().is_some_and(|token| {
+            run.spend_checks
+                .as_ref()
+                .is_none_or(|checks| !checks.claude_placements.contains_key(token))
+        });
+        let stored = run
+            .spend_checks
+            .as_ref()
+            .and_then(|state| state.steps.get(&key));
+        let (revision, question) = if let Some(question) = stored
+            .and_then(|step| step.questions.get(&request_id))
+            .filter(|_| !record_placement)
+        {
+            (revision, Some(question.clone()))
+        } else if !record_placement
+            && stored.is_some_and(|step| step.estimate.is_none())
+            && run
+                .spend_checks
+                .as_ref()
+                .and_then(|checks| checks.credential_id.as_deref())
+                == Some(credential_id)
+        {
+            return Ok(Checked { step_token });
+        } else {
+            let estimate = match (stored, previous) {
+                (Some(step), _) => step.estimate,
+                (None, Some(previous)) => {
+                    self.price_held_step(
+                        &previous,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .await
+                }
+                (None, None) => None,
+            };
+            self.store
+                .write(session, |tx| {
+                    let mut run = match self.spend_current(tx, run_id, revision)? {
+                        Ok(run) => run,
+                        Err(stop) => return Ok(Err(stop)),
+                    };
+                    let hold = run
+                        .budget_hold
+                        .as_ref()
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    let question = estimate.map(|estimate| {
+                        if let Some(saved) = stored.and_then(|step| step.questions.get(&request_id))
+                        {
+                            return saved.clone();
+                        }
+                        let mut question = VerdictRequest::new(
+                            request_id.clone(),
+                            Kind::Model,
+                            estimate.get().min(MAX_NANOS),
+                        )
+                        .with_hold_id(&hold.hold_id)
+                        .with_credential_id(credential_id);
+                        question.agent_id = run.scope.as_ref().and(run.agent_id.clone());
+                        question
+                    });
+                    let state = run.spend_checks.get_or_insert_with(Checks::default);
+                    if let Some(token) = step_token.as_ref().filter(|_| record_placement) {
+                        state.claude_placements.insert(
+                            token.clone(),
+                            ClaudePlacement {
+                                admission_id: hold.admission_id.clone(),
+                                credential_id: credential_id.to_owned(),
+                            },
+                        );
+                    }
+                    state.revision = state
+                        .revision
+                        .checked_add(1)
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    state.credential_id = Some(credential_id.to_owned());
+                    state.ordinal = ordinal;
+                    let step = state.steps.entry(key.clone()).or_insert_with(|| StepCheck {
+                        ordinal,
+                        estimate,
+                        questions: BTreeMap::new(),
+                    });
+                    if let Some(question) = &question {
+                        step.questions.insert(request_id, question.clone());
+                    }
+                    let revision = state.revision;
+                    tx.put_run_state(run_id, &run)?;
+                    Ok(Ok((revision, question)))
+                })
+                .map_err(check_store_error)??
+        };
+        let Some(question) = question else {
+            return Ok(Checked { step_token });
+        };
+        let checked = || {
+            self.store
+                .snapshot(session, |tx| {
+                    Ok(self
+                        .spend_current(tx, run_id, revision)?
+                        .map(|_| Checked { step_token }))
+                })
+                .map_err(check_store_error)?
+        };
+        if run
+            .restart
+            .as_ref()
+            .and_then(|restart| restart.spend_grant.as_ref())
+            .is_some_and(|grant| grant.permits_verdict(&key, ordinal, &question))
+        {
+            return checked();
+        }
+        let answer = match relay {
+            Some(relay) => {
+                relay
+                    .budget_verdict(run.scope.as_ref(), &question, deadline)
+                    .await
+            }
+            None => None,
+        };
+        let (budget_verdict, spend_limit) = match answer {
+            Some(Verdict::Refuse { limit, .. }) => {
+                (BudgetDenial::Refuse, SpendLimitReached::new(limit))
+            }
+            Some(Verdict::Pending { limit, card_id, .. }) => (
+                BudgetDenial::Pending,
+                SpendLimitReached::new(limit).with_card_id(card_id),
+            ),
+            _ => return checked(),
+        };
+        self.store
+            .write(session, |tx| {
+                let mut run = match self.spend_current(tx, run_id, revision)? {
+                    Ok(run) => run,
+                    Err(stop) => return Ok(Err(stop)),
+                };
+                let pause = VerdictPause {
+                    ordinal,
+                    plugin_request_id: request_key.filter(|_| !claude).map(str::to_owned),
+                    question,
+                    spend_limit,
+                    budget_verdict,
+                };
+                Ok(Err(self.record_spend_pause_in(
+                    tx,
+                    &mut run,
+                    SpendPause::Verdict(pause),
+                )?))
+            })
+            .map_err(check_store_error)?
+    }
+}
+
+fn check_store_error(error: crate::Error) -> Stop {
+    tracing::warn!(target: "budget", %error, "could not read or record the model step's budget check");
+    Stop::RunEnded
+}
+
+pub fn verdict_id(placement: &str, run: &str, ordinal: u64, credential: &str) -> String {
+    crate::routing::request_uuid([placement, run, &ordinal.to_string(), credential])
+}

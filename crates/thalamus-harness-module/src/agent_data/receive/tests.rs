@@ -1,9 +1,24 @@
-use super::*;
+use crate::agent_data::receive::check_version;
+use crate::agent_data::receive::host;
+use crate::agent_data::receive::*;
+use crate::agent_streams::door::Door;
+use crate::agent_streams::frame::FRAME_VERSION;
 use crate::agent_streams::{
     frame::{encode, Kind},
     stand_in::StandInDoor,
 };
+use crate::runner_snapshot;
+use cortexkit_role_agent_data::errors::ErrorBody;
+use cortexkit_role_agent_data::errors::RefusalCode;
+use cortexkit_role_agent_data::request::Request;
+use rusqlite::params;
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::Value;
 use serde_json::{json, value::RawValue};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex,
@@ -14,6 +29,7 @@ const NATIVE: &str = "ses_incoming";
 const VERSION: &str = "2.4.3";
 
 #[cfg(any(unix, windows))]
+#[path = "tests/file.rs"]
 mod file;
 
 #[derive(Default)]
@@ -344,8 +360,25 @@ async fn import_falls_back_to_the_literal_hash_only_if_the_derived_item_is_missi
 
 #[test]
 fn only_a_proven_version_pair_is_accepted() {
-    check_version(super::Kind::OpenCode, "2.4.3", "2.4.3").unwrap();
-    let refused = check_version(super::Kind::OpenCode, "2.4.2", "2.4.3").unwrap_err();
+    // OpenCode suggests the version it runs, so the file hosts' fallbacks are unused here.
+    let fallbacks = crate::agent_data::receive::MoveFallbacks {
+        pi: "unused",
+        claude_code: "unused",
+    };
+    check_version(
+        crate::agent_data::receive::Kind::OpenCode,
+        "2.4.3",
+        "2.4.3",
+        &fallbacks,
+    )
+    .unwrap();
+    let refused = check_version(
+        crate::agent_data::receive::Kind::OpenCode,
+        "2.4.2",
+        "2.4.3",
+        &fallbacks,
+    )
+    .unwrap_err();
     assert_eq!(refused.code, RefusalCode::IncompatibleVersion);
     assert_eq!(
         refused.detail.unwrap(),

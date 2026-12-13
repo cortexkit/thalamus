@@ -68,6 +68,7 @@ pub(crate) mod ending;
 mod fork;
 pub(crate) mod held;
 mod idle;
+pub(crate) mod runner_hosts;
 mod servers;
 mod tool_step;
 pub(crate) use crate::runner::host::ServerRole;
@@ -2366,7 +2367,7 @@ impl Opencode2Host {
                                 "the held OpenCode 2 server ended; a new one starts once its holder has exited");
                             self.record_ending(
                                 &record.holder.identity,
-                                crate::runner::held_ends::reason_of(Some(notice.reason)),
+                                crate::held_exit::reason_of(Some(notice.reason)),
                             )?;
                             return Ok(self.claim_or_wait(&record.holder.identity, |claim| {
                                 Reached::AwaitGone { then: None, claim }
@@ -2483,7 +2484,8 @@ impl Opencode2Host {
         server: &mut Option<Server>,
         may_launch: bool,
     ) -> Result<Reached, Value> {
-        use crate::runner::held_ends::{reason_of, HOLDER_LOST};
+        use crate::held_exit::reason_of;
+        use crate::runner::held_ends::HOLDER_LOST;
         use thalamus_holder::classify::{classify_found, Classification};
         use thalamus_holder::record::{absence, Absence};
         // While a caller ends an ended server's runs and waits for its holder to exit,

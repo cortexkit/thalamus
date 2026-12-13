@@ -1,4 +1,5 @@
 use super::*;
+use crate::RunnerAssembly;
 use crate::{
     opencode2::prompt_tests::{server_replying, Server},
     runner::{

@@ -1,0 +1,206 @@
+//! Startup restore repair shared by the harness's adapters and runner surface.
+
+use crate::sqlite_integer::{read_optional_u64, read_u64, sql_i64};
+use cortexkit_store::SqliteStore;
+use runner_state::{self as runner, LostSession, RunnerStateLost};
+use rusqlite::{params, Transaction};
+use std::{path::Path, sync::Arc};
+use thalamus_harness::high_water::{exists, RECEIPT_OUTBOX, SESSION_EVENT};
+use thalamus_high_water::{HighWater, Scrub, LINEAGES};
+
+pub mod runner_state;
+
+#[cfg(any(test, feature = "test-seams"))]
+type Registered = (std::sync::Weak<SqliteStore>, std::sync::Weak<HighWater>);
+#[cfg(any(test, feature = "test-seams"))]
+static TEST_HANDLES: std::sync::Mutex<Vec<Registered>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts event batches, not public WAL positions. Subscriber history can change
+/// without allocating a tag, notice, lineage or adapter-event number.
+pub const EVENT_LOG: thalamus_high_water::Family = thalamus_high_water::Family {
+    name: "runner_event_log",
+    block: 4_096,
+    unbounded: thalamus_high_water::Unbounded::WallClock,
+};
+
+/// Render confirmations reserve a restore-safe sequence just like notices.
+/// The session record survives window replacement; a scrub raises its sequence
+/// above confirmations that a restored database may have forgotten.
+pub const RENDERS: thalamus_high_water::Family = thalamus_high_water::Family {
+    name: "runner_renders",
+    block: 4_096,
+    unbounded: thalamus_high_water::Unbounded::WallClock,
+};
+
+pub const FAMILIES: &[thalamus_high_water::Family] = &[
+    runner::TAGS,
+    runner::NOTICES,
+    SESSION_EVENT,
+    RECEIPT_OUTBOX,
+    LINEAGES,
+    EVENT_LOG,
+    RENDERS,
+];
+
+pub fn start_top_up(handle: &Arc<HighWater>) {
+    let weak = Arc::downgrade(handle);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            let Some(handle) = weak.upgrade() else {
+                break;
+            };
+            let result = tokio::task::spawn_blocking(move || handle.top_up()).await;
+            if !matches!(result, Ok(Ok(_))) {
+                tracing::warn!(target: "high_water", reason="reservation_top_up_failed", "allocations will reserve synchronously");
+            }
+        }
+    });
+}
+
+/// Whether `session`'s lifetime is retired: the same condition the retention fence
+/// triggers on `harness_runner_event` refuse writes under.
+fn retired(tx: &Transaction<'_>, session: &str) -> rusqlite::Result<bool> {
+    if !exists(tx, "runner_retention")? {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_retention WHERE session=?1 AND retired=1)",
+        [session],
+        |r| r.get(0),
+    )
+}
+
+fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
+    runner::repair(tx, scrub)?;
+    thalamus_harness::high_water::repair(tx, scrub)?;
+    let mut highest = 0;
+    let mut highest_render = 0;
+    if exists(tx, "harness_runner_session")? {
+        // The restore check needs only each session's lineage counters, so it reads just those
+        // fields. It never loads a transcript, even from an old development record that
+        // still carries one.
+        let mut q = tx.prepare("SELECT session_ref,json_extract(record,'$.lineage_no'),json_extract(record,'$.lineage_generation'),json_extract(record,'$.history_version') FROM harness_runner_session")?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    read_optional_u64(r, 1)?.unwrap_or(0),
+                    read_optional_u64(r, 2)?.unwrap_or(0),
+                    read_optional_u64(r, 3)?.unwrap_or(0),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (session, lineage_no, lineage_generation, history_version) in rows {
+            let rendered: u64 = tx.query_row("SELECT COALESCE(json_extract(record,'$.render_seq'),0) FROM harness_runner_session WHERE session_ref=?1", [&session], |row| read_u64(row, 0))?;
+            highest_render = highest_render.max(rendered);
+            tx.execute("UPDATE harness_runner_session SET record=json_set(record,'$.render_seq',?2) WHERE session_ref=?1", params![session,sql_i64(scrub.raise(RENDERS.name).apply(rendered))?])?;
+            highest = highest
+                .max(lineage_no)
+                .max(lineage_generation)
+                .max(history_version);
+            tx.execute(
+                "UPDATE harness_runner_session SET record=json_set(record,'$.lineage_no',?2,'$.lineage_generation',?3,'$.history_version',?4) WHERE session_ref=?1",
+                params![session, sql_i64(scrub.raise(LINEAGES.name).apply(lineage_no))?,sql_i64(scrub.raise(LINEAGES.name).apply(lineage_generation))?,sql_i64(scrub.raise(LINEAGES.name).apply(history_version))?],
+            )?;
+            scrub.mark_affected(tx, runner::OWNER, &session)?;
+            // A retired session has no event log left to tell, and its retention fence
+            // refuses every new event row, so the restore notice would fail the whole
+            // open. Every restore of a store holding a retired session reaches this,
+            // including one whose removals journal retired a session during the open.
+            if retired(tx, &session)? {
+                continue;
+            }
+            let wal: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+                [&session],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO harness_runner_event VALUES (?1,?2,0,?3)",
+                params![
+                    session,
+                    wal,
+                    serde_json::json!({"event":"store_restored","generation":scrub.generation()})
+                        .to_string()
+                ],
+            )?;
+            // Opening reserves these repaired clocks before exposing any handle or
+            // subscriber, so count this control batch in the scrub transaction too.
+            tx.execute(
+                "UPDATE high_water_clock SET value=value+1 WHERE family=?1",
+                [EVENT_LOG.name],
+            )?;
+        }
+    }
+    scrub.lift_floor(tx, LINEAGES.name, highest)?;
+    scrub.lift_floor(tx, RENDERS.name, highest_render)?;
+    if exists(tx, "harness_compaction_state")? {
+        tx.execute("DELETE FROM harness_compaction_state", [])?;
+    }
+    Ok(())
+}
+
+pub fn open(store: Arc<SqliteStore>, path: &Path) -> Result<Arc<HighWater>, crate::Error> {
+    #[cfg(any(test, feature = "test-seams"))]
+    let registered = Arc::downgrade(&store);
+    let handle = thalamus_high_water::check(
+        &store,
+        &thalamus_high_water::Config::new(crate::MODULE_ID, path, FAMILIES),
+    )?
+    .finish(store, repair)?;
+    if handle.report().is_warning() {
+        tracing::warn!(target: "high_water", path = %path.display(), report = ?handle.report(), "store high-water repaired or anomalous");
+    }
+    #[cfg(any(test, feature = "test-seams"))]
+    {
+        // Startup already opened this handle. Fixtures must share it rather than
+        // create competing in-memory reservations for the same sidecar.
+        let mut handles = TEST_HANDLES.lock().unwrap_or_else(|p| p.into_inner());
+        handles.retain(|(s, h)| {
+            s.strong_count() > 0 && h.strong_count() > 0 && !s.ptr_eq(&registered)
+        });
+        handles.push((registered, Arc::downgrade(&handle)));
+    }
+    Ok(handle)
+}
+
+pub struct Transition<'a>(pub &'a crate::runner::Runner);
+impl RunnerStateLost for Transition<'_> {
+    type Error = crate::Error;
+    fn runner_state_lost(&mut self, lost: &LostSession) -> Result<runner_state::Lost, Self::Error> {
+        self.0.restore_lost(lost)
+    }
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+pub fn test_handle(store: &Arc<SqliteStore>) -> Arc<HighWater> {
+    let mut handles = TEST_HANDLES.lock().unwrap_or_else(|p| p.into_inner());
+    handles.retain(|(s, h)| s.strong_count() > 0 && h.strong_count() > 0);
+    if let Some(h) = handles
+        .iter()
+        .find(|(s, _)| s.upgrade().is_some_and(|s| Arc::ptr_eq(&s, store)))
+        .and_then(|(_, h)| h.upgrade())
+    {
+        return h;
+    }
+    let path: String = store
+        .with_read(|c| {
+            c.query_row(
+                "SELECT file FROM pragma_database_list WHERE name='main'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    let handle = thalamus_high_water::check(
+        store,
+        &thalamus_high_water::Config::new(crate::MODULE_ID, Path::new(&path), FAMILIES),
+    )
+    .unwrap()
+    .finish(store.clone(), repair)
+    .unwrap();
+    handles.push((Arc::downgrade(store), Arc::downgrade(&handle)));
+    handle
+}

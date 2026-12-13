@@ -4,6 +4,7 @@ use super::*;
 use crate::claude_code::gateway::{self, tests::Provider};
 use crate::runner::Refusal;
 use cortexkit_role_llm_runner::{errors, ops};
+use serde_json::json;
 
 const CALLER: &str = "prefrontal-core";
 

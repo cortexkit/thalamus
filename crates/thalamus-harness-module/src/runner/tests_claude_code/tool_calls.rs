@@ -4,6 +4,7 @@
 //! the `tool_result` Claude Code stored. Each test that mirrors a published conformance
 //! kit case names it.
 use super::*;
+use serde_json::json;
 use store::tool_call_records::{CallState, ToolCallRecord};
 
 /// A session file built a model step at a time, as Claude Code 2.1.318 writes one: each

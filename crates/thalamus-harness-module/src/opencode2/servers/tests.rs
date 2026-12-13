@@ -1,5 +1,6 @@
 use super::*;
 use crate::runner::Runner;
+use crate::RunnerAssembly;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 mod dispatch;

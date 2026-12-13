@@ -145,10 +145,11 @@ fn tool_refused_at_step_limit() -> Value {
 impl Endpoint {
     pub(crate) fn move_host(&self) -> Option<crate::agent_data::receive::FileHost> {
         #[cfg(any(unix, windows))]
-        return self
-            .host
-            .session_supervisor()
-            .map(crate::agent_data::receive::FileHost::Pi);
+        return self.host.session_supervisor().map(|host| {
+            crate::agent_data::receive::FileHost::Pi(
+                host as std::sync::Arc<dyn crate::agent_data::receive::JournalHost>,
+            )
+        });
         #[cfg(not(any(unix, windows)))]
         None
     }

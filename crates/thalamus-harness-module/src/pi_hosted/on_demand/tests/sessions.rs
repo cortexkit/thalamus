@@ -2,6 +2,7 @@ use super::*;
 use crate::bridge::shim_v4::{PI_OUTBOX, PI_RESTART, PI_STEP, PI_TOOLS_EXECUTE, WATCH};
 use crate::pi_head::open::tests as open_tests;
 use crate::runner::{Binding, Refusal, SEND_RECORDED_BARRIER};
+use crate::StoreAssembly;
 
 #[path = "sessions/restart.rs"]
 mod restart;

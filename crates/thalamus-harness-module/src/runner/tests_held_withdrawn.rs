@@ -5,7 +5,8 @@
 //! run of its own, and only what the next server can't account for gets an unknown
 //! outcome. The OpenCode 2 stand-in plays both servers: its rows are the shared history,
 //! its inbox the shared inbox.
-use super::{fixture, owner, send, Fixture};
+use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::send;
 use crate::runner::{
     held_ends::{HeldHost, NextHost, PromptDisposition},
     stand_in::StandInHost,
@@ -392,7 +393,7 @@ async fn held_ends_does_not_withdraw_a_frozen_heads_old_unknown_receipt() {
         .store
         .write(&reference, |tx| tx.put_session(&head, f.runner.now()))
         .unwrap();
-    super::agent_data::tests::freeze_opencode2_head(&f.runner, &reference);
+    crate::runner::agent_data::tests::freeze_opencode2_head(&f.runner, &reference);
 
     assert!(end_through(&f, false).await.is_empty());
     assert_eq!(held_by_host(&f, "unknown prompt"), (0, 1));

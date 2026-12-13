@@ -1,10 +1,21 @@
 use super::*;
+use crate::runner::harness_move::Translate;
+use crate::runner::host::OPENCODE2;
+use crate::runner::store::message_numbers::Stored;
+use crate::runner::Refusal;
+use crate::runner::Runner;
 use crate::runner::{host, stand_in::ProviderHandle, test_providers, RunRecord};
+use crate::RunnerAssembly;
 use cortexkit_role_compaction::{
     read::Role,
     view::{Edit, EditOp, InsertAt, InsertedMessage, View},
 };
+use serde_json::json;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::{fs, path::Path};
+use uuid::Uuid;
 
 struct ResetRig {
     f: Fixture,
@@ -32,8 +43,11 @@ impl ResetRig {
                 executable: "/nonexistent/claude".into(),
                 version: claude_code::process::PINNED_VERSION.into(),
                 plugin: Some(
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../claude-code-plugin/thalamus"),
+                    PathBuf::from(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../thalamus-harness-module"
+                    ))
+                    .join("../../claude-code-plugin/thalamus"),
                 ),
                 fork_tools: false,
             },
@@ -473,7 +487,7 @@ async fn harness_move_reset_preserves_head_backup_cursor_and_index() {
     use crate::agent_streams::{
         cursor::{Cursors, IdChanges, Put},
         door::Door,
-        producer::{Driver, Head, Heads, LiveHosts, Parts},
+        producer::{Driver, Head, Heads, Parts},
         sources::Source,
         stand_in::StandInDoor,
         ContainerNaming, Pacing,
@@ -505,7 +519,7 @@ async fn harness_move_reset_preserves_head_backup_cursor_and_index() {
         store: rig.f.store.clone(),
         door: door.clone(),
         heads: heads.clone(),
-        hosts: Arc::new(LiveHosts {
+        hosts: Arc::new(crate::opencode2::runner_hosts::LiveHosts {
             opencode2: None,
             claude_code_version: None,
         }),

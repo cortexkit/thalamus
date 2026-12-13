@@ -255,7 +255,7 @@ async fn recorded_call(rig: &Rig, binding: &Binding, method: &str, params: Value
         std::fs::create_dir_all(&out).unwrap();
         std::fs::write(
             out.join(format!("{method}.reply.json")),
-            crate::wire::runner_reply_body(&reply).unwrap(),
+            crate::runner::runner_reply_body(&reply).unwrap(),
         )
         .unwrap();
     }

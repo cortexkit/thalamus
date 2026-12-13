@@ -1,0 +1,478 @@
+//! Move-local indexes which do not need to be held with the native transcript bodies.
+
+use super::{
+    mapping::Source,
+    transcript::{MoveRow, Position},
+};
+use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::{ser::SerializeSeq, Serialize, Serializer};
+use std::{
+    io::{self, Write},
+    path::Path,
+    time::Instant,
+};
+
+pub struct Spool {
+    db: Connection,
+    _temporary: Option<tempfile::NamedTempFile>,
+    deadline: Option<Instant>,
+}
+
+fn io_error(error: rusqlite::Error) -> io::Error {
+    io::Error::other(error)
+}
+
+impl Spool {
+    fn open(path: &Path, write: bool) -> io::Result<Connection> {
+        let access = if write {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
+        Connection::open_with_flags(path, access | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+            .map_err(io_error)
+    }
+
+    fn initialize(db: Connection, temporary: Option<tempfile::NamedTempFile>) -> io::Result<Self> {
+        db.execute_batch("PRAGMA journal_mode=OFF; PRAGMA temp_store=FILE; PRAGMA cache_size=-2048;
+            CREATE TABLE moves(seq INTEGER PRIMARY KEY, source_entry INTEGER, entry INTEGER, mid TEXT NOT NULL,
+                source_mid TEXT, merged_into INTEGER, added INTEGER NOT NULL);
+            CREATE UNIQUE INDEX move_ordinal ON moves(entry) WHERE entry IS NOT NULL;
+            CREATE INDEX move_source ON moves(source_mid) WHERE source_mid IS NOT NULL;
+            CREATE TABLE repeats(hash TEXT PRIMARY KEY, count INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE TABLE prefix(seq INTEGER PRIMARY KEY, hash TEXT NOT NULL);
+            CREATE TABLE tail(singleton INTEGER PRIMARY KEY CHECK(singleton=1), floor INTEGER NOT NULL, newest TEXT NOT NULL);
+            CREATE TABLE facts(seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, source TEXT NOT NULL, value TEXT NOT NULL, element INTEGER NOT NULL);
+            CREATE INDEX fact_source ON facts(kind,source,seq);
+            CREATE TABLE deferred(seq INTEGER PRIMARY KEY, source_entry INTEGER NOT NULL, mid TEXT NOT NULL, merged INTEGER NOT NULL);
+            BEGIN;").map_err(io_error)?;
+        Ok(Self {
+            db,
+            _temporary: temporary,
+            deadline: None,
+        })
+    }
+
+    pub fn create(path: &Path, deadline: Instant) -> io::Result<Self> {
+        drop(crate::private_fs::create_file(path)?);
+        let mut spool = Self::initialize(Self::open(path, true)?, None)?;
+        spool.deadline = Some(deadline);
+        Ok(spool)
+    }
+
+    pub fn read(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            db: Self::open(path, false)?,
+            _temporary: None,
+            deadline: None,
+        })
+    }
+
+    pub fn temporary(folder: &Path) -> io::Result<Self> {
+        let file = crate::private_fs::temp_file_in(folder)?;
+        Self::initialize(Self::open(file.path(), true)?, Some(file))
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn memory() -> Self {
+        Self::initialize(Connection::open_in_memory().unwrap(), None).unwrap()
+    }
+
+    fn check_deadline(&self) -> io::Result<()> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(io::Error::other(
+                "translation exceeded the staging time budget",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn record(&self, row: MoveRow) -> io::Result<()> {
+        self.db.execute("INSERT INTO moves(source_entry,entry,mid,source_mid,merged_into,added) VALUES (?,?,?,?,?,?)",
+            params![optional_sql_i64(row.source_entry).map_err(io_error)?, optional_sql_i64(row.entry).map_err(io_error)?, row.mid, row.source_mid, optional_sql_i64(row.merged_into).map_err(io_error)?, row.added]).map_err(io_error)?;
+        Ok(())
+    }
+
+    pub fn message_count(&self) -> io::Result<u64> {
+        self.db
+            .query_row("SELECT count(*) FROM moves", [], |row| read_u64(row, 0))
+            .map_err(io_error)
+    }
+
+    pub fn defer(&self, source: Source, merged: bool) -> io::Result<()> {
+        self.db
+            .prepare_cached("INSERT INTO deferred(source_entry,mid,merged) VALUES (?,?,?)")
+            .map_err(io_error)?
+            .execute(params![
+                sql_i64(source.ordinal).map_err(io_error)?,
+                source.mid,
+                merged
+            ])
+            .map_err(io_error)?;
+        Ok(())
+    }
+
+    pub fn flush_deferred(&self, ordinal: Option<u64>) -> io::Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO moves(source_entry,mid,source_mid,merged_into,added)
+            SELECT source_entry,mid,mid,CASE WHEN merged THEN ?1 END,0 FROM deferred ORDER BY seq",
+            )
+            .map_err(io_error)?
+            .execute([optional_sql_i64(ordinal).map_err(io_error)?])
+            .map_err(io_error)?;
+        self.db
+            .execute("DELETE FROM deferred", [])
+            .map_err(io_error)?;
+        Ok(())
+    }
+
+    pub fn deferred_drops(&self, mut write: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT mid FROM deferred WHERE NOT merged ORDER BY seq")
+            .map_err(io_error)?;
+        let mut rows = statement.query([]).map_err(io_error)?;
+        while let Some(row) = rows.next().map_err(io_error)? {
+            let mid: String = row.get(0).map_err(io_error)?;
+            write(&mid)?;
+        }
+        Ok(())
+    }
+
+    /// Source messages carried by the export, including folded rows but not idle placeholders.
+    pub fn carried_source_page(&self, after: i64) -> io::Result<Vec<(i64, String)>> {
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT seq, source_mid FROM moves WHERE seq>?1 AND source_mid IS NOT NULL
+                 AND (entry IS NOT NULL OR merged_into IS NOT NULL) ORDER BY seq LIMIT ?2",
+            )
+            .map_err(io_error)?;
+        let limit = sql_i64(super::SOURCE_PAGE).map_err(io_error)?;
+        let rows = statement
+            .query_map(params![after, limit], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(io_error)?;
+        rows.collect::<Result<_, _>>().map_err(io_error)
+    }
+
+    pub fn write_source_map(
+        &self,
+        mut out: impl Write,
+        source: &serde_json::Value,
+    ) -> io::Result<()> {
+        out.write_all(b"{\"source\":")?;
+        serde_json::to_writer(&mut out, source)?;
+        out.write_all(b",\"rows\":[")?;
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT row.source_entry, row.source_mid, row.entry, row.mid, carrier.mid
+             FROM moves AS row LEFT JOIN moves AS carrier ON carrier.entry=row.merged_into
+             WHERE row.source_entry IS NOT NULL ORDER BY row.seq",
+            )
+            .map_err(io_error)?;
+        let mut rows = statement.query([]).map_err(io_error)?;
+        let mut first = true;
+        while let Some(row) = rows.next().map_err(io_error)? {
+            self.check_deadline()?;
+            let source_entry = read_u64(row, 0).map_err(io_error)?;
+            let source_mid: String = row.get(1).map_err(io_error)?;
+            let entry = read_optional_u64(row, 2).map_err(io_error)?;
+            let mid: String = row.get(3).map_err(io_error)?;
+            let merged_into: Option<String> = row.get(4).map_err(io_error)?;
+            let dropped;
+            let id = if entry.is_some() {
+                Some(mid.as_str())
+            } else if merged_into.is_none() {
+                dropped = super::broca::dropped_id(&source_mid);
+                Some(dropped.as_str())
+            } else {
+                None
+            };
+            if !std::mem::replace(&mut first, false) {
+                out.write_all(b",")?;
+            }
+            serde_json::to_writer(
+                &mut out,
+                &super::broca::MapRow {
+                    id,
+                    source_mid: &source_mid,
+                    source_entry,
+                    merged_into: merged_into.as_deref(),
+                },
+            )?;
+        }
+        out.write_all(b"]}")?;
+        out.flush()
+    }
+
+    pub fn identify(&self, hash: &str) -> io::Result<String> {
+        let count = self.db.query_row("INSERT INTO repeats VALUES (?1,0) ON CONFLICT(hash) DO UPDATE SET count=count+1 RETURNING count",
+            [hash], |row| read_u64(row, 0)).map_err(io_error)?;
+        Ok(if count == 0 {
+            hash.to_owned()
+        } else {
+            format!("{hash}.{count}")
+        })
+    }
+
+    pub fn push_hash(&self, hash: &str) -> io::Result<()> {
+        self.db
+            .execute("INSERT INTO prefix(hash) VALUES (?)", [hash])
+            .map_err(io_error)?;
+        Ok(())
+    }
+
+    pub fn finish(&self, floor: u64, newest: &Option<Position>) -> io::Result<()> {
+        self.db
+            .execute(
+                "INSERT INTO tail VALUES (1,?1,?2)",
+                params![
+                    sql_i64(floor).map_err(io_error)?,
+                    serde_json::to_string(newest)?
+                ],
+            )
+            .map_err(io_error)?;
+        self.db.execute_batch("COMMIT;").map_err(io_error)
+    }
+
+    pub fn matches(&self, ready: &super::Ready) -> io::Result<bool> {
+        let (floor, newest): (u64, String) = self
+            .db
+            .query_row("SELECT floor,newest FROM tail", [], |r| {
+                Ok((read_u64(r, 0)?, r.get(1)?))
+            })
+            .map_err(io_error)?;
+        let newest = serde_json::from_str::<Option<Position>>(&newest)?;
+        let Some(cut) = ready.tail.ordinal.checked_sub(1) else {
+            return Ok(false);
+        };
+        let at: Option<String> = self
+            .db
+            .query_row(
+                "SELECT mid FROM moves WHERE entry=?1",
+                [sql_i64(cut).map_err(io_error)?],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(io_error)?;
+        Ok(floor == ready.tag_floor
+            && newest.as_ref() == Some(&ready.tail)
+            && at.as_deref() == Some(ready.cut.as_str()))
+    }
+
+    pub fn collect_facts(&self, tx: &Connection, reference: &str) -> rusqlite::Result<()> {
+        self.db.execute_batch("BEGIN")?;
+        crate::runner_snapshot::display::visit_translation(
+            tx,
+            reference,
+            |kind, id, value, replace, element| {
+                self.check_deadline()
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                if value.len() > crate::runner_snapshot::display::FACT_BYTES {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        io::Error::other("display fact exceeds the move byte limit"),
+                    )));
+                }
+                if replace {
+                    self.db
+                        .prepare_cached("DELETE FROM facts WHERE kind=?1 AND source=?2")?
+                        .execute(params![kind, id])?;
+                }
+                self.db
+                    .prepare_cached(
+                        "INSERT INTO facts(kind,source,value,element) VALUES (?,?,?,?)",
+                    )?
+                    .execute(params![kind, id, value, element])?;
+                Ok(())
+            },
+        )?;
+        self.db.execute_batch("COMMIT")
+    }
+
+    pub fn publish_display(
+        &self,
+        store: &crate::runner::store::Store,
+        destination: &str,
+        mut after_page: impl FnMut(),
+    ) -> io::Result<()> {
+        self.display_pages(|page| {
+            store
+                .write(destination, |tx| {
+                    let mut insert = tx.tx.prepare_cached(
+                        "INSERT INTO harness_runner_imported_display VALUES (?1,?2,?3,?4)
+                    ON CONFLICT(session_ref,kind,id) DO UPDATE SET facts=excluded.facts",
+                    )?;
+                    for row in page {
+                        insert.execute(params![destination, row.kind, row.id, row.value])?;
+                    }
+                    Ok(())
+                })
+                .map_err(io::Error::other)?;
+            after_page();
+            Ok(())
+        })
+    }
+
+    fn display_pages(
+        &self,
+        mut write: impl FnMut(&[DisplayRow]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use crate::runner_snapshot::display::FACT_BYTES;
+        let mut query = self
+            .db
+            .prepare(
+                "SELECT f.kind, f.source, dest.mid, f.value, f.element FROM facts f
+            LEFT JOIN moves src ON src.source_mid=f.source AND f.kind IN ('message','cut_calls')
+            LEFT JOIN moves dest ON dest.entry=coalesce(src.entry,src.merged_into)
+            WHERE f.kind='rich_ui' OR dest.mid IS NOT NULL
+            ORDER BY f.kind,coalesce(dest.mid,f.source),f.source,f.seq",
+            )
+            .map_err(io_error)?;
+        let mut rows = query.query([]).map_err(io_error)?;
+        let mut page = Vec::<DisplayRow>::new();
+        let mut bytes = 0;
+        let mut current: Option<DisplayRow> = None;
+        let mut push = |row: DisplayRow| -> io::Result<()> {
+            if page.len() == 128 || bytes + row.value.len() > FACT_BYTES {
+                write(&page)?;
+                page.clear();
+                bytes = 0;
+            }
+            bytes += row.value.len();
+            page.push(row);
+            Ok(())
+        };
+        while let Some(row) = rows.next().map_err(io_error)? {
+            let kind: String = row.get(0).map_err(io_error)?;
+            let id = row
+                .get::<_, Option<String>>(2)
+                .map_err(io_error)?
+                .map_or_else(|| row.get::<_, String>(1).map_err(io_error), Ok)?;
+            let value: String = row.get(3).map_err(io_error)?;
+            let element: bool = row.get(4).map_err(io_error)?;
+            if current
+                .as_ref()
+                .is_some_and(|prior| prior.kind != kind || prior.id != id)
+            {
+                push(current.take().expect("a display row is pending").finish())?;
+            }
+            let group = current.get_or_insert_with(|| DisplayRow::new(kind, id));
+            group.append(value, element)?;
+        }
+        if let Some(row) = current {
+            push(row.finish())?;
+        }
+        if !page.is_empty() {
+            write(&page)?;
+        }
+        Ok(())
+    }
+}
+
+struct DisplayRow {
+    kind: String,
+    id: String,
+    value: String,
+}
+
+impl DisplayRow {
+    fn new(kind: String, id: String) -> Self {
+        let value = if kind == "rich_ui" {
+            String::new()
+        } else {
+            "[".into()
+        };
+        Self { kind, id, value }
+    }
+
+    fn append(&mut self, value: String, element: bool) -> io::Result<()> {
+        let array = self.kind != "rich_ui";
+        let incoming = if array && !element {
+            value
+                .trim()
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .map(str::trim)
+                .ok_or_else(|| io::Error::other("imported move facts should be a JSON array"))?
+        } else {
+            &value
+        };
+        if incoming.is_empty() {
+            return Ok(());
+        }
+        if self.value.len() + incoming.len() + usize::from(array) * 2
+            > crate::runner_snapshot::display::FACT_BYTES
+        {
+            return Err(io::Error::other(
+                "merged display facts exceed the move byte limit",
+            ));
+        }
+        if array && self.value.len() > 1 {
+            self.value.push(',');
+        }
+        self.value.push_str(incoming);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Self {
+        if self.kind != "rich_ui" {
+            self.value.push(']');
+        }
+        self
+    }
+}
+
+pub(super) fn messages<S: Serializer>(spool: &Spool, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::Error as _;
+    let mut statement = spool
+        .db
+        .prepare(
+            "SELECT source_entry,entry,mid,source_mid,merged_into,added FROM moves ORDER BY seq",
+        )
+        .map_err(S::Error::custom)?;
+    let mut rows = statement.query([]).map_err(S::Error::custom)?;
+    let mut sequence = serializer.serialize_seq(None)?;
+    while let Some(row) = rows.next().map_err(S::Error::custom)? {
+        spool.check_deadline().map_err(S::Error::custom)?;
+        let value = (|| -> rusqlite::Result<MoveRow> {
+            Ok(MoveRow {
+                source_entry: read_optional_u64(row, 0)?,
+                entry: read_optional_u64(row, 1)?,
+                mid: row.get(2)?,
+                source_mid: row.get(3)?,
+                merged_into: read_optional_u64(row, 4)?,
+                added: row.get(5)?,
+            })
+        })()
+        .map_err(S::Error::custom)?;
+        sequence.serialize_element(&value)?;
+    }
+    sequence.end()
+}
+
+pub(super) struct Prefix<'a>(pub &'a Spool);
+
+impl Serialize for Prefix<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        let mut statement = self
+            .0
+            .db
+            .prepare("SELECT hash FROM prefix ORDER BY seq")
+            .map_err(S::Error::custom)?;
+        let mut rows = statement.query([]).map_err(S::Error::custom)?;
+        let mut sequence = serializer.serialize_seq(None)?;
+        while let Some(row) = rows.next().map_err(S::Error::custom)? {
+            self.0.check_deadline().map_err(S::Error::custom)?;
+            let hash: String = row.get(0).map_err(S::Error::custom)?;
+            sequence.serialize_element(&hash)?;
+        }
+        sequence.end()
+    }
+}

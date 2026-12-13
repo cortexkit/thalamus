@@ -154,7 +154,7 @@ async fn stop_one(
                         &launch.session_ref,
                         &pi.head,
                         &pi.launch_token_hash,
-                        crate::runner::held_ends::reason_of(
+                        crate::held_exit::reason_of(
                             found.exit_reason.or(Some(record::ExitReason::Stopped)),
                         ),
                         &Default::default(),

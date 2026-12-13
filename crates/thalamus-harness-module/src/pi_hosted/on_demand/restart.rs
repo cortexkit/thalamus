@@ -255,10 +255,10 @@ impl Supervisor {
                     self.stop_at_start(&attached, "idle_at_start").await
                 }
                 Classification::Ended(attached, notice) => {
-                    self.stop_at_start(&attached, held_ends::reason_of(Some(notice.reason)))
+                    self.stop_at_start(&attached, crate::held_exit::reason_of(Some(notice.reason)))
                         .await
                 }
-                Classification::Gone(found) => Ok(held_ends::reason_of(found.exit_reason)),
+                Classification::Gone(found) => Ok(crate::held_exit::reason_of(found.exit_reason)),
                 Classification::Unknown(error) => Err(error),
                 Classification::Absent => unreachable!("holder was read before classification"),
             }

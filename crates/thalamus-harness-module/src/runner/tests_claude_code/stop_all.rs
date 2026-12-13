@@ -5,7 +5,9 @@
 //! runner also hosts an OpenCode 2 session on the stand-in OpenCode 2 host, which a stop of
 //! the Claude Code session leaves running. Each test names the kit cases it repeats.
 use super::*;
+use crate::RunnerAssembly;
 use cortexkit_role_llm_runner::delivery_order::PlanSender;
+use serde_json::json;
 use std::sync::atomic::Ordering;
 
 /// One module's runner over an OpenCode 2 session and a Claude Code session, each with a
@@ -42,7 +44,7 @@ fn model() -> Value {
 
 /// `binding`, moved to the Claude Code session `session` in `project`.
 fn on_claude_code(mut binding: Binding, session: &str, project: &std::path::Path) -> Binding {
-    binding.identity = subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, session);
+    binding.identity = subc_protocol::BindIdentity::new(crate::runner::host::CLAUDE_CODE, session);
     binding.set_folder(project);
     binding
 }
@@ -63,11 +65,11 @@ impl Stopping {
             f.ledger.clone(),
             BTreeMap::from([
                 (
-                    crate::opencode2::HARNESS.to_owned(),
+                    crate::runner::host::OPENCODE2.to_owned(),
                     f.host.clone() as Arc<dyn host::Host>,
                 ),
                 (
-                    crate::claude_code::HARNESS.to_owned(),
+                    crate::runner::host::CLAUDE_CODE.to_owned(),
                     reporting.clone() as Arc<dyn host::Host>,
                 ),
             ]),

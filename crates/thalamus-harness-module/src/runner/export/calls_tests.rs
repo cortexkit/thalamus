@@ -1,5 +1,8 @@
 //! Frozen facts exported for calls, including facts the source never recorded.
-use super::*;
+use crate::runner::export::call_row;
+use serde_json::json;
+use serde_json::Value;
+use subc_protocol::BindIdentity;
 
 #[test]
 fn call_rows_preserve_absence_and_only_the_eight_import_members() {
@@ -53,13 +56,13 @@ async fn exported_session_calls_keep_pins_unanswered_running_and_only_held_ident
 
     let f = fixture();
     let mut binding = owner();
-    binding.identity = BindIdentity::new(crate::opencode2::HARNESS, "export-call-facts");
+    binding.identity = BindIdentity::new(crate::runner::host::OPENCODE2, "export-call-facts");
     let reference = binding.session_ref().unwrap();
-    super::tests::idle_session(&f, &binding).await;
+    crate::runner::export::tests::idle_session(&f, &binding).await;
     let mut session = f.runner.session(&reference).unwrap().unwrap();
     session
         .imported_calls
-        .push(super::super::call_identity::ImportedCalls {
+        .push(crate::runner::call_identity::ImportedCalls {
             carrier: "thalamus-pi".into(),
             through: None,
             keys: [("facts/pinned".to_owned(), "original-key".to_owned())].into(),
@@ -97,7 +100,7 @@ async fn exported_session_calls_keep_pins_unanswered_running_and_only_held_ident
             tx.put_session(&session, 1)?;
             tx.record_call_dispatch("facts/pinned", "aft", "tp1:bash:frozen")?;
             tx.append_entries_as(
-                crate::compaction::serializer_profile(crate::opencode2::HARNESS).unwrap(),
+                crate::compaction::serializer_profile(crate::runner::host::OPENCODE2).unwrap(),
                 &session.lineage,
                 std::slice::from_ref(&input),
                 SourceCheckpoint::default(),
@@ -105,7 +108,7 @@ async fn exported_session_calls_keep_pins_unanswered_running_and_only_held_ident
             // A call in another history line must never leak into this export.
             tx.create_lineage("discarded")?;
             tx.append_entries_as(
-                crate::compaction::serializer_profile(crate::opencode2::HARNESS).unwrap(),
+                crate::compaction::serializer_profile(crate::runner::host::OPENCODE2).unwrap(),
                 "discarded",
                 &[EntryInput {
                     mid: "discarded-facts",
@@ -138,7 +141,7 @@ async fn exported_session_calls_keep_pins_unanswered_running_and_only_held_ident
             100,
             1_000_000,
             MediaMode::Inline,
-            super::super::read::ReadOptions {
+            crate::runner::read::ReadOptions {
                 display_facts: true,
                 ..Default::default()
             },
@@ -164,12 +167,12 @@ async fn exported_session_calls_keep_pins_unanswered_running_and_only_held_ident
         })
         .collect();
     assert_eq!(calls, served, "export differs from served tool_times");
-    let keys = super::super::call_identity::CallKeys::of(&session);
+    let keys = crate::runner::call_identity::CallKeys::of(&session);
     let held = f
         .runner
         .store
         .snapshot(&reference, |tx| {
-            keys.of_message(&super::super::call_identity::index_of(tx), &native)
+            keys.of_message(&crate::runner::call_identity::index_of(tx), &native)
         })
         .unwrap();
     for (call, (_, keyed)) in calls.iter().zip(held) {

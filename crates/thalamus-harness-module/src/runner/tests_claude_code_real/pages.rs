@@ -1890,48 +1890,7 @@ fn write_set(cases: Vec<Case>) {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// What in `text` a published sample must never hold, if anything: a home or temporary
-/// folder of the machine that recorded it, as a path or as Claude Code names a project's
-/// folder after its path (each `/` made `-`), or an email address.
-pub(in crate::runner) fn private(text: &str) -> Option<String> {
-    for folder in ["/Users/", "/home/", "/var/folders"] {
-        let named = folder.replace('/', "-");
-        for found in [folder, named.as_str()] {
-            if text.contains(found) {
-                return Some(found.to_owned());
-            }
-        }
-    }
-    email(text)
-}
-
-/// The first email address in `text`: address characters, `@`, then a domain of at least
-/// two labels whose last is letters only.
-pub(super) fn email(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let local = |b: u8| b.is_ascii_alphanumeric() || b"._%+-".contains(&b);
-    let domain = |b: u8| b.is_ascii_alphanumeric() || b".-".contains(&b);
-    for (at, _) in text.match_indices('@') {
-        let start = bytes[..at]
-            .iter()
-            .rposition(|b| !local(*b))
-            .map_or(0, |found| found + 1);
-        let end = bytes[at + 1..]
-            .iter()
-            .position(|b| !domain(*b))
-            .map_or(bytes.len(), |found| at + 1 + found);
-        let host = text[at + 1..end].trim_end_matches(['.', '-']);
-        let last = host.rsplit('.').next().unwrap_or_default();
-        if start < at
-            && host.contains('.')
-            && last.len() >= 2
-            && last.bytes().all(|b| b.is_ascii_alphabetic())
-        {
-            return Some(text[start..at + 1 + host.len()].to_owned());
-        }
-    }
-    None
-}
+pub(in crate::runner) use crate::runner::tests::{email, private};
 
 /// The recorder's privacy check finds what it must refuse, and passes what a set holds.
 #[test]

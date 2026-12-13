@@ -1,4 +1,5 @@
 use crate::runner::import::app as chat_import;
+use crate::runner_assembly::UpgradeAssembly;
 use crate::{
     cli, health::Health, management::SharedLedger, runner::retention::apply as retention_apply,
     Error, MODULE_ID,
@@ -607,7 +608,7 @@ pub(crate) fn open_runner(
         crate::MODULE_ID,
         health.bus.clone(),
     ));
-    let events = crate::session_events::Publisher::open(store.clone(), health)?;
+    let events = crate::session_events::Publisher::open(store.clone(), health.as_ref())?;
     events.start_with_bus(bus.clone());
     health.late_results(ledger);
     crate::native_tools::late_events::start(
@@ -2964,15 +2965,7 @@ pub(crate) fn runner_reply(request: &Frame, text: &str) -> Result<Frame, Error> 
     )?)
 }
 
-/// The RESPONSE body [`runner_reply`] sends for `text`, the answer the runner encoded:
-/// the answer is taken as JSON rather than wrapped as a string, and encoded again inside
-/// the envelope, which can change its length. A reply that must fit one transport frame
-/// is measured with this function, so it counts the bytes the frame carries.
-pub(crate) fn runner_reply_body(text: &str) -> Result<Vec<u8>, serde_json::Error> {
-    let answer: &serde_json::value::RawValue = serde_json::from_str(text)?;
-    let body = cortexkit_role_llm_runner::wire::reply_body(answer)?;
-    Ok(body)
-}
+pub(crate) use crate::runner::runner_reply_body;
 
 /// One `session.subscribe` event as a STREAM_DATA frame: the event object itself,
 /// never the `result` envelope role replies carry.

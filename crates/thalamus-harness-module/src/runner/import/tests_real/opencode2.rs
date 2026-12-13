@@ -1,4 +1,5 @@
 use super::*;
+use crate::RunnerAssembly;
 use crate::{
     opencode2::{Config, Opencode2Host, Running},
     runner::{
@@ -208,7 +209,11 @@ struct Rig {
 impl Rig {
     fn new(binary: PathBuf) -> Self {
         let model = Model::start("opencode");
-        let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../opencode2-plugin/thalamus");
+        let plugin = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../../opencode2-plugin/thalamus");
         let config = Config {
             fork_tools: false,
             worker_server: false,

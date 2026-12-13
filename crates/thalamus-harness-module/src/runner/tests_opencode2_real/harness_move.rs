@@ -1,4 +1,5 @@
 use super::*;
+use crate::RunnerAssembly;
 use crate::{
     claude_code::{
         self,
@@ -159,7 +160,7 @@ async fn real_harness_move_broca_from_opencode() {
     let rig = Rig::start_with("opencode-broca-move", Some(mc)).await;
     let client = rig.running.host().running_client().await.unwrap();
     assert_eq!(
-        crate::agent_streams::server::client_version(&client)
+        crate::opencode2::runner_hosts::client_version(&client)
             .await
             .unwrap(),
         super::binary_versions::executable_version(&rig.config.executable)
@@ -359,7 +360,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     let mut rig = Rig::start_with("opencode-claude-move", Some(mc.clone())).await;
     let client = rig.running.host().running_client().await.unwrap();
     assert_eq!(
-        crate::agent_streams::server::client_version(&client)
+        crate::opencode2::runner_hosts::client_version(&client)
             .await
             .unwrap(),
         super::binary_versions::executable_version(&rig.config.executable)
@@ -464,7 +465,11 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
         executable: executable.clone(),
         version: claude_version.into(),
         plugin: Some(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../claude-code-plugin/thalamus"),
+            PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../thalamus-harness-module"
+            ))
+            .join("../../claude-code-plugin/thalamus"),
         ),
         fork_tools: false,
     };
@@ -482,7 +487,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
         rig.ledger.clone(),
         BTreeMap::from([
             (
-                crate::opencode2::HARNESS.into(),
+                crate::runner::host::OPENCODE2.into(),
                 opencode.clone() as Arc<dyn super::super::host::Host>,
             ),
             (
@@ -1074,7 +1079,7 @@ async fn reverse_round_trip(
     };
     assert_eq!(stable(person.clone()), stable(landed.clone()));
     let mut destination = original.clone();
-    destination.identity = BindIdentity::new(crate::opencode2::HARNESS, native);
+    destination.identity = BindIdentity::new(crate::runner::host::OPENCODE2, native);
     frozen_reads(runner, source, "before-host-start", &mut samples).await;
     let refused = call(
         runner,

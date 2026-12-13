@@ -5,7 +5,11 @@ use super::*;
 async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driver() {
     let root = crate::tests::scratch::scratch("real-opencode2-serves");
     let (store, ledger) = crate::tests::open(&root.join("store.db"));
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("../..");
     let (_model, port) = stand_in_model(&repo, false);
     let config = crate::opencode2::Config {
         executable: std::env::var_os("THALAMUS_OPENCODE2_BIN")

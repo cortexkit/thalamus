@@ -7,6 +7,7 @@
 //! after that, by whichever module run makes it.
 use super::*;
 use crate::claude_code::billing::DELETE_AFTER_MS;
+use serde_json::json;
 use std::sync::atomic::Ordering;
 
 /// The retention the tests' sends ask for, in seconds.

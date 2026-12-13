@@ -18,7 +18,14 @@ pub(super) fn ready(
     restored: bool,
     naming: ContainerNaming,
 ) -> Result<(Serving, Producer), Error> {
-    let restorer = Restorer::new(store.clone(), door.clone(), runner, opencode2.clone())?;
+    let restorer = Restorer::new(
+        store.clone(),
+        door.clone(),
+        runner,
+        opencode2
+            .clone()
+            .map(|host| host as Arc<dyn crate::agent_streams::restore::ImportHost>),
+    )?;
     let restorer = if naming == ContainerNaming::SessionRef {
         restorer.with_move_cursors(store.clone())?
     } else {
@@ -28,8 +35,10 @@ pub(super) fn ready(
         store,
         door,
         runner,
-        opencode2.clone(),
-        claude_code_version,
+        Arc::new(crate::opencode2::runner_hosts::LiveHosts {
+            opencode2: opencode2.clone(),
+            claude_code_version,
+        }),
         restored,
         naming,
     )?;
@@ -52,6 +61,7 @@ mod tests {
     use crate::agent_streams::{container_ref, stand_in::StandInDoor, RESTORE_OPERATION};
     use crate::runner::{stand_in, store::harness_content::ContentLocator, store::Store};
     use crate::wire::{flags, serve_from, Health};
+    use crate::StoreAssembly;
     use serde_json::json;
     use std::time::Duration;
     use subc_protocol::{Frame, FrameType};

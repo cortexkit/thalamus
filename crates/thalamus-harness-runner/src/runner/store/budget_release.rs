@@ -1,0 +1,91 @@
+use super::*;
+use crate::{management::SessionScope, routing::PlacedHold};
+
+pub struct Release {
+    pub hold_id: String,
+    pub scope: Option<SessionScope>,
+    pub expires_at_ms: u64,
+    pub due_ms: u64,
+    backoff_ms: u64,
+}
+
+impl Tx<'_> {
+    pub(super) fn owe_terminal_budget_release(&self, run: &Value) -> rusqlite::Result<()> {
+        let Some(hold) = run.get("budget_hold").filter(|hold| !hold.is_null()) else {
+            return Ok(());
+        };
+        let parse_error = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+        let hold: PlacedHold = serde_json::from_value(hold.clone()).map_err(parse_error)?;
+        let scope: Option<SessionScope> =
+            serde_json::from_value(run["scope"].clone()).map_err(parse_error)?;
+        self.owe_budget_release(&hold, scope.as_ref())
+    }
+
+    pub(in crate::runner) fn owe_budget_release(
+        &self,
+        hold: &PlacedHold,
+        scope: Option<&SessionScope>,
+    ) -> rusqlite::Result<()> {
+        let scope = scope.map(encode).transpose()?;
+        let inserted = self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_budget_release(hold_id, scope, expires_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![hold.hold_id, scope, sqlite_ms(hold.expires_at_ms)],
+        )?;
+        if inserted != 0 {
+            self.budget_release_added.set(true);
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    pub fn next_budget_release(&self) -> Result<Option<Release>, Error> {
+        Ok(self.db.with_read(|conn| {
+            conn.query_row(
+                "SELECT hold_id, scope, expires_at_ms, due_ms, backoff_ms
+                 FROM harness_runner_budget_release ORDER BY due_ms, hold_id LIMIT 1",
+                [],
+                |row| {
+                    let scope: Option<String> = row.get(1)?;
+                    Ok(Release {
+                        hold_id: row.get(0)?,
+                        scope: scope.as_deref().map(decode).transpose()?,
+                        expires_at_ms: read_u64(row, 2)?,
+                        due_ms: read_u64(row, 3)?,
+                        backoff_ms: read_u64(row, 4)?,
+                    })
+                },
+            )
+            .optional()
+        })?)
+    }
+
+    pub(in crate::runner) fn settle_budget_release(
+        &self,
+        work: &Release,
+        answered: bool,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        Ok(self.db.with_conn_fenced(|tx| {
+            if answered || now_ms >= work.expires_at_ms {
+                tx.execute(
+                    "DELETE FROM harness_runner_budget_release WHERE hold_id=?1",
+                    [&work.hold_id],
+                )?;
+            } else {
+                let due = now_ms.saturating_add(work.backoff_ms).min(work.expires_at_ms);
+                let backoff = (work.backoff_ms * 2).min(300_000);
+                tx.execute(
+                    "UPDATE harness_runner_budget_release SET due_ms=?2, backoff_ms=?3 WHERE hold_id=?1",
+                    params![work.hold_id, sqlite_ms(due), sqlite_ms(backoff)],
+                )?;
+            }
+            Ok(())
+        })?)
+    }
+}
+
+fn sqlite_ms(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}

@@ -85,8 +85,11 @@ impl Model {
     fn start(probe: &str) -> Self {
         let mut child = process::Command::new("python3")
             .arg(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join(format!("../../probes/{probe}/mock_provider.py")),
+                Path::new(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../thalamus-harness-module"
+                ))
+                .join(format!("../../probes/{probe}/mock_provider.py")),
             )
             .stdout(process::Stdio::piped())
             .spawn()

@@ -1,6 +1,8 @@
 //! `session.history` on a Pi session: the runner's index of Pi's active path, numbered
 //! from 1, with bodies read from Pi's journal and display rows from the Pi projection.
 use super::*;
+use crate::RunnerAssembly;
+use serde_json::json;
 use std::io::Write;
 
 struct Rig {

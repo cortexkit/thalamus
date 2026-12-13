@@ -4,6 +4,7 @@
 //! assertions it repeats.
 use super::tool_calls::{call, ok, result, Script, Spent, SPENT};
 use super::*;
+use serde_json::json;
 
 /// The members a read serves beside an entry only when display facts are asked for.
 const FACTS: [&str; 6] = [
@@ -154,7 +155,7 @@ async fn a_reply_carries_its_completion_time_and_a_prompt_none() {
 
 /// The finish the contract normalizes Claude Code's `stop_reason` `raw` to.
 fn finish_of(raw: &str) -> Value {
-    let source = store::entry_codec::for_harness(crate::claude_code::HARNESS)
+    let source = store::entry_codec::for_harness(crate::runner::host::CLAUDE_CODE)
         .unwrap()
         .finish_source()
         .expect("Claude Code names a finish source");

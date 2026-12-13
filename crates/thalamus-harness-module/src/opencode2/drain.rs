@@ -81,7 +81,7 @@ impl Opencode2Host {
             Some(held::End::Exit(notice))
                 if notice.reason != thalamus_holder::record::ExitReason::Stopped =>
             {
-                held_ends::reason_of(Some(notice.reason))
+                crate::held_exit::reason_of(Some(notice.reason))
             }
             _ if stopped.is_ok() => held_ends::PLUGIN_REPLACED,
             _ => return false,

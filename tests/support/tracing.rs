@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-pub(crate) trait Capture: Send + Sync + 'static {
+pub trait Capture: Send + Sync + 'static {
     fn event(&self, event: &tracing::Event<'_>);
     fn new_span(&self, _: &tracing::span::Attributes<'_>) {}
     fn record(&self, _: &tracing::span::Record<'_>) {}
@@ -24,7 +24,7 @@ thread_local! {
 
 /// Observes events and span fields emitted on this thread. Async callers must
 /// use a current-thread runtime; spawned OS threads do not inherit the observer.
-pub(crate) fn enter(capture: impl Capture) -> Guard {
+pub fn enter(capture: impl Capture) -> Guard {
     static INSTALLED: OnceLock<()> = OnceLock::new();
     INSTALLED.get_or_init(|| {
         tracing::subscriber::set_global_default(Forward).expect("install test tracing dispatcher");
@@ -33,7 +33,7 @@ pub(crate) fn enter(capture: impl Capture) -> Guard {
     Guard(PhantomData)
 }
 
-pub(crate) struct Guard(PhantomData<Rc<()>>);
+pub struct Guard(PhantomData<Rc<()>>);
 
 impl Drop for Guard {
     fn drop(&mut self) {

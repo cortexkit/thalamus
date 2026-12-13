@@ -9,7 +9,7 @@ use std::{
 };
 use subc_protocol::session::{HealthReport, HealthStatus};
 
-pub(crate) mod bus;
+pub(crate) use thalamus_harness_runner::health::bus;
 
 /// How long a health report waits for the writer-lease read before it reports the
 /// lease as unknown rather than holding up the reply.
@@ -106,6 +106,12 @@ impl Default for Health {
             opencode2: RwLock::new(Weak::new()),
             loaders: RwLock::default(),
         }
+    }
+}
+
+impl crate::session_events::Registry for Health {
+    fn session_events(&self, publisher: &Arc<crate::session_events::Publisher>) {
+        Health::session_events(self, publisher)
     }
 }
 

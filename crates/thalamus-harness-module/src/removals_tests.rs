@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use cortexkit_store::{RemovalJournal, RemovalRecord, RemovalsHandler, SqliteStore};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 
-use super::{HEAD_BACKUP_STREAM, REMOVALS, RUNNER_SESSION};
+use crate::removals::{HEAD_BACKUP_STREAM, REMOVALS, RUNNER_SESSION};
 use crate::{tests::scratch::scratch, wire, MODULE_ID};
 
 fn descriptor(path: &Path) -> StorageDescriptor {
@@ -58,7 +58,10 @@ fn the_first_open_adopts_the_journal_and_a_plain_open_is_then_refused() {
     let refused = cortexkit_store::open_sqlite(&descriptor(&path))
         .err()
         .expect("an open without the handler would skip the journal");
-    assert_eq!(super::reason(&refused), Some("removals_handler_required"));
+    assert_eq!(
+        crate::removals::reason(&refused),
+        Some("removals_handler_required")
+    );
 }
 
 #[test]

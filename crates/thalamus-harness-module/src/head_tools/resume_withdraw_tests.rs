@@ -1,5 +1,10 @@
 use super::*;
+use crate::native_tools::Outcome;
 use crate::runner::store::tool_call_records::ToolCallRecord;
+use serde_json::json;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
 
 fn seed(hosted: &Hosted, call: &Value, scope: &crate::management::SessionScope) -> ToolCallRecord {
     let key = call["call_key"].as_str().unwrap().to_owned();
@@ -11,7 +16,7 @@ fn seed(hosted: &Hosted, call: &Value, scope: &crate::management::SessionScope) 
         provider: "aft".into(),
         tool: "bash".into(),
         schema_pin: "original-schema".into(),
-        args_digest: super::super::durable::args_digest(&call["args"]),
+        args_digest: crate::head_tools::durable::args_digest(&call["args"]),
         args: None,
         execution_mode: Some("mutating".into()),
         scope: serde_json::to_string(scope).unwrap(),

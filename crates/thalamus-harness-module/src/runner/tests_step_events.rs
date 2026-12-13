@@ -1,10 +1,10 @@
 //! Step hints (`step.finished.v1`) of OpenCode 2 sessions and Pi heads: one per finished
 //! step, carrying the counts and times its host stored, queued after the write that
 //! records the step and ahead of its run's `turn_ended`.
-use super::super::stand_in::{fixture, owner, Fixture};
-use super::super::store::entries::{EntryInput, SourceCheckpoint};
-use super::super::tests::send;
-use super::super::{RunRecord, SessionRecord};
+use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
+use crate::runner::tests::send;
+use crate::runner::{RunRecord, SessionRecord};
 use crate::session_events::{Notice, Publisher, STEP_FINISHED};
 use cortexkit_role_llm_runner::step_events::{decode_step_finished, StepFinished};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use thalamus_harness::contract::HarnessIdentity;
 fn publisher(f: &Fixture) -> Arc<Publisher> {
     f.runner.set_step_message_id(false);
     f.runner.set_claude_code_step_key(false);
-    let publisher = Publisher::open(f.store.clone(), &crate::health::Health::default()).unwrap();
+    let publisher = Publisher::open(f.store.clone(), &crate::session_events::Unreported).unwrap();
     f.runner.set_step_publisher(publisher.clone());
     publisher
 }
@@ -100,10 +100,10 @@ async fn store_row(
     let before = publisher.pending_for_test(0).await.len();
     let lineage = f.runner.session(key).unwrap().unwrap().lineage;
     let raw = row.to_string();
-    let digest = super::super::store::transcript::digest(row);
-    let role = if harness == crate::pi_head::HARNESS {
+    let digest = crate::runner::store::transcript::digest(row);
+    let role = if harness == crate::runner::host::PI {
         row["message"]["role"].as_str()
-    } else if harness == crate::claude_code::HARNESS {
+    } else if harness == crate::runner::host::CLAUDE_CODE {
         row["role"].as_str()
     } else {
         row["type"].as_str()
@@ -344,7 +344,7 @@ async fn an_unfinished_step_has_no_hint_and_a_failed_or_stopped_one_says_how_it_
             .map(|hint| hint.terminal_status)
             .collect::<Vec<_>>()
     };
-    let opencode2 = crate::opencode2::HARNESS;
+    let opencode2 = crate::runner::host::OPENCODE2;
     let mut unfinished = opencode2_step("o_open", 10, 0, "stop", json!({}));
     unfinished["time"] = json!({"created": 10});
     let mut failed = opencode2_step("o_failed", 10, 20, "error", json!({}));
@@ -374,8 +374,8 @@ async fn an_unfinished_step_has_no_hint_and_a_failed_or_stopped_one_says_how_it_
     assert_eq!(status(queued), ["cancelled"]);
 
     // Pi writes an assistant entry with no `stopReason` only while its step runs.
-    host_session_as(&f, &key, crate::pi_head::HARNESS, HarnessIdentity::Pi);
-    let pi = crate::pi_head::HARNESS;
+    host_session_as(&f, &key, crate::runner::host::PI, HarnessIdentity::Pi);
+    let pi = crate::runner::host::PI;
     for (mid, stop, expected) in [
         ("p_open", None, vec![]),
         ("p_failed", Some("error"), vec!["failed"]),
@@ -394,14 +394,14 @@ async fn a_pi_steps_hint_keeps_each_reported_zero() {
     let f = fixture();
     let publisher = publisher(&f);
     let (key, run) = active_run(&f).await;
-    host_session_as(&f, &key, crate::pi_head::HARNESS, HarnessIdentity::Pi);
+    host_session_as(&f, &key, crate::runner::host::PI, HarnessIdentity::Pi);
     let mut row = pi_step("p_counts", Some("stop"));
     row["message"]["usage"]["reasoning"] = json!(0);
     let queued = store_row(
         &f,
         &publisher,
         &key,
-        crate::pi_head::HARNESS,
+        crate::runner::host::PI,
         (&run, "p_counts", &row),
         None,
     )
@@ -433,7 +433,7 @@ async fn a_pi_steps_hint_keeps_each_reported_zero() {
         .iter()
         .find(|notice| notice.event_name == STEP_FINISHED)
         .unwrap();
-    super::super::tests::record_host_parity_sample(
+    crate::runner::tests::record_host_parity_sample(
         "pi-step-finished-zero.json",
         &serde_json::from_str(&notice.body).unwrap(),
     );
@@ -443,7 +443,7 @@ async fn a_pi_steps_hint_keeps_each_reported_zero() {
         &f,
         &publisher,
         &key,
-        crate::pi_head::HARNESS,
+        crate::runner::host::PI,
         (&run, "p_absent_reasoning", &absent_reasoning),
         None,
     )
@@ -483,7 +483,7 @@ async fn a_pi_steps_hint_names_the_key_its_recorded_row_is_stored_under() {
     let f = fixture();
     let publisher = publisher(&f);
     let (key, run) = active_run(&f).await;
-    let pi = crate::pi_head::HARNESS;
+    let pi = crate::runner::host::PI;
     host_session_as(&f, &key, pi, HarnessIdentity::Pi);
     let mut answered = pi_step("p_response", Some("stop"));
     answered["message"]["responseId"] = json!("msg_01XFDUDYJgAACzvnptvVoYEL");
@@ -513,19 +513,19 @@ async fn a_pi_steps_hint_names_the_key_its_recorded_row_is_stored_under() {
 /// model call started (`message.timestamp`), as the recorded row's key does.
 #[test]
 fn a_pi_steps_key_follows_its_entrys_own_time_not_its_messages() {
-    let pi = crate::pi_head::HARNESS;
+    let pi = crate::runner::host::PI;
     let row = pi_step("p_time", Some("stop"));
-    let key = super::harness_step_ref(pi, &row, "p_time").unwrap();
+    let key = crate::runner::step_events::harness_step_ref(pi, &row, "p_time").unwrap();
     assert_eq!(Some(&key), recorded_pi_key(&row).as_ref());
     let mut started_earlier = row.clone();
     started_earlier["message"]["timestamp"] = json!(1_793_787_300_000u64);
     assert_eq!(
-        super::harness_step_ref(pi, &started_earlier, "p_time").unwrap(),
+        crate::runner::step_events::harness_step_ref(pi, &started_earlier, "p_time").unwrap(),
         key
     );
     let mut written_later = row.clone();
     written_later["timestamp"] = json!("2026-11-04T10:15:42.765Z");
-    let later = super::harness_step_ref(pi, &written_later, "p_time").unwrap();
+    let later = crate::runner::step_events::harness_step_ref(pi, &written_later, "p_time").unwrap();
     assert_ne!(later, key);
     assert_eq!(Some(later), recorded_pi_key(&written_later));
 }
@@ -559,11 +559,14 @@ async fn a_pi_step_whose_key_cant_be_derived_gets_no_hint() {
     let f = fixture();
     let publisher = publisher(&f);
     let (key, run) = active_run(&f).await;
-    let pi = crate::pi_head::HARNESS;
+    let pi = crate::runner::host::PI;
     host_session_as(&f, &key, pi, HarnessIdentity::Pi);
     let mut row = pi_step("p_no_id", Some("stop"));
     row.as_object_mut().unwrap().remove("id");
-    assert_eq!(super::harness_step_ref(pi, &row, "p_no_id"), Err("id"));
+    assert_eq!(
+        crate::runner::step_events::harness_step_ref(pi, &row, "p_no_id"),
+        Err("id")
+    );
     let logs = Logs::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(logs.clone())
@@ -603,7 +606,7 @@ async fn a_step_recorded_with_its_runs_end_goes_out_before_that_end() {
         &f,
         &publisher,
         &key,
-        crate::opencode2::HARNESS,
+        crate::runner::host::OPENCODE2,
         (&run, "m_last", &row),
         Some("completed"),
     )
@@ -626,35 +629,35 @@ async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them()
     let pi = pi_step("d_pi", Some("stop"));
     for (harness, identity, describe, mid, row) in [
         (
-            crate::opencode2::HARNESS,
+            crate::runner::host::OPENCODE2,
             HarnessIdentity::Opencode2,
-            super::super::describe_opencode2(),
+            crate::runner::describe_opencode2(),
             "d_opencode2",
             &opencode2,
         ),
         (
-            crate::pi_head::HARNESS,
+            crate::runner::host::PI,
             HarnessIdentity::Pi,
-            super::super::describe_pi(),
+            crate::runner::describe_pi(),
             "d_pi",
             &pi,
         ),
         (
-            crate::claude_code::HARNESS,
+            crate::runner::host::CLAUDE_CODE,
             HarnessIdentity::ClaudeCode,
-            super::super::describe_claude_code(),
+            crate::runner::describe_claude_code(),
             "d_claude",
             &claude,
         ),
     ] {
         host_session_as(&f, &key, harness, identity);
         let session = f.runner.session(&key).unwrap().unwrap();
-        let mut facts = super::super::store::entry_codec::for_harness(harness)
+        let mut facts = crate::runner::store::entry_codec::for_harness(harness)
             .unwrap()
             .decode(row)
             .run_facts;
-        if harness == crate::claude_code::HARNESS {
-            super::super::window_ingest::fill_step_facts(
+        if harness == crate::runner::host::CLAUDE_CODE {
+            crate::runner::window_ingest::fill_step_facts(
                 &mut facts,
                 &crate::bridge::shim_v4::StepFacts {
                     mid: mid.into(),
@@ -670,10 +673,10 @@ async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them()
                 },
             );
         }
-        let notice = super::notice(
+        let notice = crate::runner::step_events::notice(
             &session,
             None,
-            &super::RecordedStep {
+            &crate::runner::step_events::RecordedStep {
                 lineage: &session.lineage,
                 ordinal: 1,
                 mid,
@@ -688,7 +691,7 @@ async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them()
             .unwrap()
             .iter()
             .any(|group| group == "step_events");
-        let count = if harness == crate::claude_code::HARNESS {
+        let count = if harness == crate::runner::host::CLAUDE_CODE {
             usize::from(notice.is_some())
         } else {
             steps(&store_row(&f, &publisher, &key, harness, (&run, mid, row), None).await).len()
@@ -717,7 +720,7 @@ async fn claude_code_hints_keep_reported_zeros_and_observed_endings_without_cach
     host_session_as(
         &f,
         &key,
-        crate::claude_code::HARNESS,
+        crate::runner::host::CLAUDE_CODE,
         HarnessIdentity::ClaudeCode,
     );
     let session = f.runner.session(&key).unwrap().unwrap();
@@ -727,11 +730,12 @@ async fn claude_code_hints_keep_reported_zeros_and_observed_endings_without_cach
         (StepEnding::Failed, "failed"),
         (StepEnding::Interrupted, "interrupted"),
     ] {
-        let mut facts = super::super::store::entry_codec::for_harness(crate::claude_code::HARNESS)
-            .unwrap()
-            .decode(&row)
-            .run_facts;
-        super::super::window_ingest::fill_step_facts(
+        let mut facts =
+            crate::runner::store::entry_codec::for_harness(crate::runner::host::CLAUDE_CODE)
+                .unwrap()
+                .decode(&row)
+                .run_facts;
+        crate::runner::window_ingest::fill_step_facts(
             &mut facts,
             &StepFacts {
                 mid: "msg_cc".into(),
@@ -756,10 +760,10 @@ async fn claude_code_hints_keep_reported_zeros_and_observed_endings_without_cach
                 ..Default::default()
             },
         );
-        let notice = super::notice(
+        let notice = crate::runner::step_events::notice(
             &session,
             None,
-            &super::RecordedStep {
+            &crate::runner::step_events::RecordedStep {
                 lineage: &session.lineage,
                 ordinal: 1,
                 mid: "msg_cc",
@@ -785,7 +789,13 @@ async fn claude_code_hints_keep_reported_zeros_and_observed_endings_without_cach
         assert_eq!(hint.reasoning_tokens, None);
         assert_eq!(hint.reasoning_included_in_output, None);
         assert!(hint.cache.is_none());
-        let cancelled = super::host_step(crate::claude_code::HARNESS, &row, &facts, true).unwrap();
+        let cancelled = crate::runner::step_events::host_step(
+            crate::runner::host::CLAUDE_CODE,
+            &row,
+            &facts,
+            true,
+        )
+        .unwrap();
         assert_eq!(
             cancelled.terminal_status,
             if ending == StepEnding::Interrupted {
@@ -902,7 +912,7 @@ async fn a_matched_billing_report_puts_its_cache_facts_on_the_step_event() {
         &f,
         &publisher,
         &key,
-        crate::opencode2::HARNESS,
+        crate::runner::host::OPENCODE2,
         (&run, "m_cache", &row),
         None,
     )
@@ -953,7 +963,7 @@ async fn step_events_emit_cache_chain_only_when_enabled() {
             &f,
             &publisher,
             &key,
-            crate::opencode2::HARNESS,
+            crate::runner::host::OPENCODE2,
             (&run, "m_chain", &row),
             None,
         )
@@ -986,7 +996,7 @@ async fn a_pi_step_takes_the_cache_of_its_matching_response() {
     let publisher = publisher(&f);
     let held = attach_payer(&f);
     let (key, run) = active_run(&f).await;
-    let pi = crate::pi_head::HARNESS;
+    let pi = crate::runner::host::PI;
     host_session_as(&f, &key, pi, HarnessIdentity::Pi);
     let cache = json!({"implicit": true, "warming": {"on": true}});
     let mut report = billing(
@@ -1064,7 +1074,7 @@ async fn a_malformed_cache_chain_warns_and_preserves_the_other_step_cache_facts(
             &f,
             &publisher,
             &key,
-            crate::opencode2::HARNESS,
+            crate::runner::host::OPENCODE2,
             (&run, &id, &row),
             None,
         )
@@ -1096,7 +1106,7 @@ async fn a_matched_report_without_cache_counts_the_missing_facts() {
         &f,
         &publisher,
         &key,
-        crate::opencode2::HARNESS,
+        crate::runner::host::OPENCODE2,
         (&run, "m_no_cache", &row),
         None,
     )
@@ -1118,12 +1128,12 @@ async fn a_rolled_back_step_does_not_count_as_an_event_without_cache() {
     let (key, run) = active_run(&f).await;
     let row = opencode2_step("m_rolled_back", 2_000, 2_400, "stop", json!({"input": 12}));
     let raw = row.to_string();
-    let digest = super::super::store::transcript::digest(&row);
+    let digest = crate::runner::store::transcript::digest(&row);
     let lineage = f.runner.session(&key).unwrap().unwrap().lineage;
     let before = publisher.pending_for_test(0).await.len();
     let result: Result<(), _> = f.runner.store.write(&key, |tx| {
         tx.append_entries_as(
-            crate::compaction::serializer_profile(crate::opencode2::HARNESS).unwrap(),
+            crate::compaction::serializer_profile(crate::runner::host::OPENCODE2).unwrap(),
             &lineage,
             &[EntryInput {
                 mid: "m_rolled_back",
@@ -1210,7 +1220,7 @@ async fn an_unusable_cache_keeps_the_payer_row_and_leaves_the_event_without_cach
             &f,
             &publisher,
             &key,
-            crate::opencode2::HARNESS,
+            crate::runner::host::OPENCODE2,
             (&run, "m_bad", &row),
             None,
         )
@@ -1248,7 +1258,7 @@ async fn a_report_arriving_after_the_row_leaves_the_event_without_cache_facts() 
     let publisher = publisher(&f);
     let held = attach_payer(&f);
     let (key, run) = active_run(&f).await;
-    let pi = crate::pi_head::HARNESS;
+    let pi = crate::runner::host::PI;
     host_session_as(&f, &key, pi, HarnessIdentity::Pi);
     let mut row = pi_step("p_late", Some("stop"));
     row["message"]["responseId"] = json!("msg_late");
@@ -1273,7 +1283,7 @@ async fn a_report_arriving_after_the_row_leaves_the_event_without_cache_facts() 
         pending,
         "a late report does not republish the step event"
     );
-    let step_ref = super::harness_step_ref(pi, &row, "p_late").unwrap();
+    let step_ref = crate::runner::step_events::harness_step_ref(pi, &row, "p_late").unwrap();
     assert_eq!(
         payer_rows(&f, &held.payer),
         vec![json!({
@@ -1294,7 +1304,14 @@ async fn a_report_arriving_after_the_row_leaves_the_event_without_cache_facts() 
 }
 
 /// Fixed identities keep compatibility assertions independent of generated run ids.
-async fn fixed_step(harness: &str) -> (Fixture, SessionRecord, Value, super::EntryFacts) {
+async fn fixed_step(
+    harness: &str,
+) -> (
+    Fixture,
+    SessionRecord,
+    Value,
+    crate::runner::step_events::EntryFacts,
+) {
     let f = fixture();
     let (key, _) = active_run(&f).await;
     let mut session = f.runner.session(&key).unwrap().unwrap();
@@ -1309,12 +1326,12 @@ async fn fixed_step(harness: &str) -> (Fixture, SessionRecord, Value, super::Ent
         }
         _ => unreachable!(),
     };
-    let mut facts = super::super::store::entry_codec::for_harness(harness)
+    let mut facts = crate::runner::store::entry_codec::for_harness(harness)
         .unwrap()
         .decode(&row)
         .run_facts;
-    if harness == crate::claude_code::HARNESS {
-        super::super::window_ingest::fill_step_facts(
+    if harness == crate::runner::host::CLAUDE_CODE {
+        crate::runner::window_ingest::fill_step_facts(
             &mut facts,
             &crate::bridge::shim_v4::StepFacts {
                 mid: "reply".into(),
@@ -1337,14 +1354,14 @@ async fn fixed_step(harness: &str) -> (Fixture, SessionRecord, Value, super::Ent
 fn fixed_notice(
     session: &SessionRecord,
     row: &Value,
-    facts: &super::EntryFacts,
+    facts: &crate::runner::step_events::EntryFacts,
     mid: &str,
     message_id: bool,
 ) -> Notice {
-    super::notice_with_switches(
+    crate::runner::step_events::notice_with_switches(
         session,
         None,
-        &super::RecordedStep {
+        &crate::runner::step_events::RecordedStep {
             lineage: &session.lineage,
             ordinal: 1,
             mid,
@@ -1355,7 +1372,7 @@ fn fixed_notice(
         None,
         message_id,
         false,
-        super::causes::Facts::default(),
+        crate::runner::step_events::causes::Facts::default(),
     )
     .unwrap()
 }
@@ -1412,7 +1429,7 @@ async fn cause_noncompacting_requests_capture_zero_view_and_the_existing_floor()
     f.runner
         .store
         .write(&key, |tx| {
-            tx.put_signed_floor(&super::super::signed_floor::Floor {
+            tx.put_signed_floor(&crate::runner::signed_floor::Floor {
                 through_mid: "floor-entry".into(),
                 through_ordinal: 0,
                 tools_digest: "stored-tools".into(),
@@ -1440,7 +1457,8 @@ async fn cause_noncompacting_requests_capture_zero_view_and_the_existing_floor()
     assert_eq!(hints.len(), 1);
     assert_eq!(hints[0].view_version, Some(0));
     assert_eq!(hints[0].signed_floor.as_deref(), Some("floor-entry"));
-    let (tools_digest, system_digest) = super::causes::digests("system", &tools);
+    let (tools_digest, system_digest) =
+        crate::runner::step_events::causes::digests("system", &tools);
     assert_eq!(
         hints[0].tools_digest.as_deref(),
         Some(tools_digest.as_str())
@@ -1555,15 +1573,15 @@ async fn cause_request_capture_is_host_specific_and_missing_after_restart() {
                 .of(&key, &run, &session.lineage, u64::MAX)
                 .unwrap();
             assert_eq!(sent.view_version, Some(4));
-            let (tools, system) = super::causes::digests("system", &json!([]));
+            let (tools, system) = crate::runner::step_events::causes::digests("system", &json!([]));
             assert_eq!(sent.tools_digest, Some(tools));
             assert_eq!(sent.system_digest, Some(system));
             f.runner.store.step_causes.forget(&key);
         }
-        let notice = super::notice_with_switches(
+        let notice = crate::runner::step_events::notice_with_switches(
             &session,
             None,
-            &super::RecordedStep {
+            &crate::runner::step_events::RecordedStep {
                 lineage: &session.lineage,
                 ordinal: 1,
                 mid: "reply",
@@ -1599,8 +1617,8 @@ async fn cause_request_capture_is_host_specific_and_missing_after_restart() {
 async fn cause_reader_vectors_match_each_hosts_exact_body() {
     let before = json!([{"name": "read", "description": "Read a synthetic entry", "input_schema": {"type": "object"}}]);
     let after = json!([]);
-    let original = super::causes::digests("Synthetic system", &before);
-    let changed = super::causes::digests("Synthetic system", &after);
+    let original = crate::runner::step_events::causes::digests("Synthetic system", &before);
+    let changed = crate::runner::step_events::causes::digests("Synthetic system", &after);
     assert_ne!(original.0, changed.0);
     assert_eq!(original.1, changed.1);
     for harness in ["opencode2", "pi", "claude-code"] {
@@ -1608,7 +1626,7 @@ async fn cause_reader_vectors_match_each_hosts_exact_body() {
         if harness == "claude-code" {
             facts.host_message_id = Some("reply".into());
         }
-        let cause = super::causes::Facts {
+        let cause = crate::runner::step_events::causes::Facts {
             account_ref: Some(cortexkit_role_llm_runner::step_events::account_ref(
                 "synthetic-account",
                 "synthetic-credential",
@@ -1618,10 +1636,10 @@ async fn cause_reader_vectors_match_each_hosts_exact_body() {
             system_digest: (harness != "claude-code").then(|| changed.1.clone()),
             signed_floor: (harness != "claude-code").then(|| "previous-reply".into()),
         };
-        let notice = super::notice_with_switches(
+        let notice = crate::runner::step_events::notice_with_switches(
             &session,
             None,
-            &super::RecordedStep {
+            &crate::runner::step_events::RecordedStep {
                 lineage: "lineage",
                 ordinal: 1,
                 mid: "reply",
@@ -1643,16 +1661,28 @@ async fn cause_reader_vectors_match_each_hosts_exact_body() {
         // pinned by its own later set; v1 stays as those readers decoded it.
         let (vector, sums) = match harness {
             "opencode2" => (
-                include_str!("../../test-vectors/step-cause-v1/opencode2.json"),
-                include_str!("../../test-vectors/step-cause-v1/SHA256SUMS"),
+                include_str!(
+                    "../../../thalamus-harness-module/test-vectors/step-cause-v1/opencode2.json"
+                ),
+                include_str!(
+                    "../../../thalamus-harness-module/test-vectors/step-cause-v1/SHA256SUMS"
+                ),
             ),
             "pi" => (
-                include_str!("../../test-vectors/step-cause-pi-v2/pi.json"),
-                include_str!("../../test-vectors/step-cause-pi-v2/SHA256SUMS"),
+                include_str!(
+                    "../../../thalamus-harness-module/test-vectors/step-cause-pi-v2/pi.json"
+                ),
+                include_str!(
+                    "../../../thalamus-harness-module/test-vectors/step-cause-pi-v2/SHA256SUMS"
+                ),
             ),
             "claude-code" => (
-                include_str!("../../test-vectors/step-cause-v1/claude-code.json"),
-                include_str!("../../test-vectors/step-cause-v1/SHA256SUMS"),
+                include_str!(
+                    "../../../thalamus-harness-module/test-vectors/step-cause-v1/claude-code.json"
+                ),
+                include_str!(
+                    "../../../thalamus-harness-module/test-vectors/step-cause-v1/SHA256SUMS"
+                ),
             ),
             _ => unreachable!(),
         };
@@ -1676,10 +1706,11 @@ async fn cause_reader_vectors_match_each_hosts_exact_body() {
 #[tokio::test]
 async fn claude_code_cause_reader_vector_matches_its_exact_body() {
     let tools = json!([{"name": "read", "description": "Read a synthetic entry", "input_schema": {"type": "object"}}]);
-    let (tools_digest, system_digest) = super::causes::digests("Synthetic system", &tools);
+    let (tools_digest, system_digest) =
+        crate::runner::step_events::causes::digests("Synthetic system", &tools);
     let (_f, session, row, mut facts) = fixed_step("claude-code").await;
     facts.host_message_id = Some("reply".into());
-    let cause = super::causes::Facts {
+    let cause = crate::runner::step_events::causes::Facts {
         account_ref: Some(cortexkit_role_llm_runner::step_events::account_ref(
             "synthetic-account",
             "synthetic-credential",
@@ -1689,10 +1720,10 @@ async fn claude_code_cause_reader_vector_matches_its_exact_body() {
         system_digest: Some(system_digest),
         signed_floor: Some("previous-reply".into()),
     };
-    let notice = super::notice_with_switches(
+    let notice = crate::runner::step_events::notice_with_switches(
         &session,
         None,
-        &super::RecordedStep {
+        &crate::runner::step_events::RecordedStep {
             lineage: "lineage",
             ordinal: 1,
             mid: "reply",
@@ -1706,9 +1737,13 @@ async fn claude_code_cause_reader_vector_matches_its_exact_body() {
         cause,
     )
     .unwrap();
-    let vector = include_str!("../../test-vectors/step-cause-claude-code-v1/claude-code.json");
+    let vector = include_str!(
+        "../../../thalamus-harness-module/test-vectors/step-cause-claude-code-v1/claude-code.json"
+    );
     assert_eq!(format!("{}\n", notice.body), vector);
-    let sums = include_str!("../../test-vectors/step-cause-claude-code-v1/SHA256SUMS");
+    let sums = include_str!(
+        "../../../thalamus-harness-module/test-vectors/step-cause-claude-code-v1/SHA256SUMS"
+    );
     assert_eq!(
         sums,
         format!(
@@ -1721,7 +1756,7 @@ async fn claude_code_cause_reader_vector_matches_its_exact_body() {
 #[tokio::test]
 async fn message_id_off_is_byte_identical_for_every_host() {
     // The shipped default: this stops compiling if the switch is committed off.
-    const { assert!(super::MESSAGE_ID) };
+    const { assert!(crate::runner::step_events::MESSAGE_ID) };
     let recorded = [
         (
             "opencode2",
@@ -1780,7 +1815,7 @@ async fn message_id_on_names_only_a_placed_reply_and_uses_contract_validation() 
 #[tokio::test]
 async fn message_id_on_matches_opencode2_session_read() {
     let f = fixture();
-    let publisher = Publisher::open(f.store.clone(), &crate::health::Health::default()).unwrap();
+    let publisher = Publisher::open(f.store.clone(), &crate::session_events::Unreported).unwrap();
     f.runner.set_step_publisher(publisher.clone());
     let (key, _) = active_run(&f).await;
     f.host.push(opencode2_step(
@@ -1815,13 +1850,13 @@ async fn message_id_on_matches_opencode2_session_read() {
 fn claude_key_notice(
     session: &SessionRecord,
     row: &Value,
-    facts: &super::EntryFacts,
+    facts: &crate::runner::step_events::EntryFacts,
     key_on: bool,
 ) -> Option<Notice> {
-    super::notice_with_switches(
+    crate::runner::step_events::notice_with_switches(
         session,
         None,
-        &super::RecordedStep {
+        &crate::runner::step_events::RecordedStep {
             lineage: &session.lineage,
             ordinal: 1,
             mid: "reply",
@@ -1832,7 +1867,7 @@ fn claude_key_notice(
         None,
         false,
         key_on,
-        super::causes::Facts::default(),
+        crate::runner::step_events::causes::Facts::default(),
     )
 }
 
@@ -1933,10 +1968,10 @@ async fn step_event_switches_are_independent_on_every_host() {
         facts.host_message_id = Some("provider_reply".into());
         for message_id in [false, true] {
             for key_on in [false, true] {
-                let notice = super::notice_with_switches(
+                let notice = crate::runner::step_events::notice_with_switches(
                     &session,
                     None,
-                    &super::RecordedStep {
+                    &crate::runner::step_events::RecordedStep {
                         lineage: &session.lineage,
                         ordinal: 1,
                         mid: "reply",
@@ -1947,12 +1982,13 @@ async fn step_event_switches_are_independent_on_every_host() {
                     None,
                     message_id,
                     key_on,
-                    super::causes::Facts::default(),
+                    crate::runner::step_events::causes::Facts::default(),
                 )
                 .unwrap();
                 let hint = decoded(&notice);
                 assert_eq!(hint.message_id.as_deref(), message_id.then_some("reply"));
-                let legacy = super::harness_step_ref(harness, &row, "reply").unwrap();
+                let legacy =
+                    crate::runner::step_events::harness_step_ref(harness, &row, "reply").unwrap();
                 assert_eq!(
                     hint.harness_step_ref.as_deref(),
                     Some(if harness == "claude-code" && key_on {
@@ -1971,7 +2007,7 @@ async fn step_event_switches_are_independent_on_every_host() {
 
 #[tokio::test]
 async fn host_step_ids_never_change_stored_entries_bodies_or_digests() {
-    use super::super::store::{entry_codec, transcript::NewEntry, window::WindowInput};
+    use crate::runner::store::{entry_codec, transcript::NewEntry, window::WindowInput};
     for harness in ["opencode2", "pi", "claude-code"] {
         let mut before = None;
         for ids_present in [false, true] {
@@ -1981,7 +2017,7 @@ async fn host_step_ids_never_change_stored_entries_bodies_or_digests() {
             let mut entry = entry_codec::decode_with_id(codec, &row, "reply");
             let digests = (entry.semantic_digest.clone(), entry.content_digest.clone());
             if ids_present {
-                super::super::window_ingest::fill_step_facts(
+                crate::runner::window_ingest::fill_step_facts(
                     &mut entry.run_facts,
                     &crate::bridge::shim_v4::StepFacts {
                         host_request_id: Some("req_not_stored".into()),

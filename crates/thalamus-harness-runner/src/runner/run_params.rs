@@ -1,0 +1,551 @@
+//! The limits a send can name under llm-runner §9.3.1: `tools: []` (no tools),
+//! `generation.max_output_tokens` (an output cap per model request), and
+//! `stop_when.max_steps` (a cap on model steps per run). Each host declares and
+//! enforces the limits it supports.
+//!
+//! All three are fixed when the session is admitted. `tools: []` is accepted only on
+//! the admitting send, with or without a plan: the model is then offered no tools at
+//! all, the plan's included. A later send carrying `tools` is refused regardless of
+//! its value. `generation` and `stop_when`
+//! are frozen like the other admission members: a later send repeats them exactly or
+//! omits them, and one that differs is refused naming the member.
+use super::read::Row;
+use super::*;
+
+pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
+pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
+
+/// The run limits a single send asks for: an output-token cap and a maximum number of
+/// model steps. Absent fields mean the send asks for no such limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunParams {
+    /// `tools: []`: the session is created with every tool denied.
+    pub no_tools: bool,
+    pub max_output_tokens: Option<u64>,
+    pub max_steps: Option<u64>,
+}
+
+/// Refuse any member of `group` (`generation`, `stop_when`) other than the one limit
+/// this runner honours there, by its full name: `generation.temperature`, say.
+fn only_member(object: &Map<String, Value>, group: &str, name: &str) -> Result<(), Refusal> {
+    let other = object
+        .get(group)
+        .and_then(Value::as_object)
+        .and_then(|members| members.keys().find(|k| k.as_str() != name).cloned());
+    match other {
+        Some(other) => Err(Refusal::invalid(format!("{group}.{other}"))),
+        None => Ok(()),
+    }
+}
+
+/// Decode the run limits a send names, through llm-runner's typed accessors
+/// (`SendRequest::no_tools`, `max_output_tokens`, `max_steps`), which read the members
+/// at their wire positions and name the offending field of a malformed one. A
+/// non-empty `tools` is still refused: this runner offers no per-send tool list, only
+/// "no tools at all". A null member is taken as absent, as for the send's other members.
+pub(super) fn parse(object: &Map<String, Value>) -> Result<RunParams, Refusal> {
+    let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
+    for member in ["tools", "generation", "stop_when"] {
+        if let Some(value) = object.get(member).filter(|v| !v.is_null()) {
+            request
+                .runner_params
+                .insert(member.to_owned(), value.clone());
+        }
+    }
+    let no_tools = match request.no_tools().map_err(Refusal::invalid)? {
+        Some(true) => true,
+        Some(false) => return Err(Refusal::invalid("tools")),
+        None => false,
+    };
+    let max_output_tokens = request.max_output_tokens().map_err(Refusal::invalid)?;
+    let max_steps = request.max_steps().map_err(Refusal::invalid)?;
+    only_member(&request.runner_params, "generation", "max_output_tokens")?;
+    only_member(&request.runner_params, "stop_when", "max_steps")?;
+    Ok(RunParams {
+        no_tools,
+        max_output_tokens,
+        max_steps,
+    })
+}
+
+/// Refuse with `invalid_params`, naming the field, any limit this host can't enforce,
+/// whether the send asks for it or it is an output cap or step limit the session froze
+/// at admission. The runner contract says a run limit is either honoured or refused by name, never
+/// silently ignored (llm-runner §9.3.1).
+pub(super) fn check_support(
+    sent: &RunParams,
+    frozen: Option<&Map<String, Value>>,
+    support: super::host::RunLimitSupport,
+) -> Result<(), Refusal> {
+    let session = frozen.map(of_session).unwrap_or_default();
+    if sent.no_tools && !support.no_tools {
+        return Err(Refusal::invalid("tools"));
+    }
+    if (sent.max_output_tokens.is_some() || session.max_output_tokens.is_some())
+        && !support.max_output_tokens
+    {
+        return Err(Refusal::invalid("generation.max_output_tokens"));
+    }
+    if (sent.max_steps.is_some() || session.max_steps.is_some()) && !support.max_steps {
+        return Err(Refusal::invalid("stop_when.max_steps"));
+    }
+    Ok(())
+}
+
+/// The run limits recorded in the session when it was admitted, stored beside
+/// `FROZEN_FIELDS`, so every later send runs under the same limits.
+pub(super) fn frozen(params: &RunParams) -> Map<String, Value> {
+    let mut frozen = Map::new();
+    if let Some(cap) = params.max_output_tokens {
+        frozen.insert("generation".into(), json!({ "max_output_tokens": cap }));
+    }
+    if let Some(steps) = params.max_steps {
+        frozen.insert("stop_when".into(), json!({ "max_steps": steps }));
+    }
+    frozen
+}
+
+/// The limits the session froze at admission.
+pub fn of_session(frozen: &Map<String, Value>) -> RunParams {
+    RunParams {
+        no_tools: false,
+        max_output_tokens: frozen
+            .get("generation")
+            .and_then(|g| g["max_output_tokens"].as_u64()),
+        max_steps: frozen
+            .get("stop_when")
+            .and_then(|s| s["max_steps"].as_u64()),
+    }
+}
+
+impl Runner {
+    /// The run limits session `session_ref` froze when it was admitted, which hold every
+    /// run of it: for a host that holds them itself at each model request and tool call
+    /// (Claude Code's gateway and gate). `no_tools` is the session's launch's.
+    pub fn run_limits(&self, session_ref: &str) -> Result<RunParams, Refusal> {
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::transient("session record missing"))?;
+        Ok(RunParams {
+            no_tools: session.launch.no_tools,
+            ..of_session(&session.frozen)
+        })
+    }
+
+    /// Freeze an output cap and a step limit on session `session_ref`, as an admitting send
+    /// naming them records them: for tests whose session was opened another way.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn freeze_run_limits(
+        &self,
+        session_ref: &str,
+        max_output_tokens: Option<u64>,
+        max_steps: Option<u64>,
+    ) {
+        let mut session = self.session(session_ref).unwrap().unwrap();
+        session.frozen.make_mut().extend(frozen(&RunParams {
+            no_tools: false,
+            max_output_tokens,
+            max_steps,
+        }));
+        self.store
+            .write(session_ref, |tx| tx.put_session(&session, self.now()))
+            .unwrap();
+    }
+
+    /// The run limits the next model request of `session_ref` is held to, for a host
+    /// that renders each request itself (OpenCode 2): the frozen output cap, and the
+    /// step limit with the steps the session's current run has completed. `final_step`
+    /// marks the run's last allowed step, whose tool calls must not run; `reached` marks
+    /// a request past it, which is not sent. `cut` marks a request after the run's answer
+    /// was cut at the output cap: the host asks again to continue that answer, which
+    /// the cap forbids, so it isn't sent either. The newest indexed entry can also
+    /// identify a run whose limit or tool-loop stop still applies. An empty object means
+    /// no frozen limit or stop to report.
+    /// Steps are counted from the run's stored answers, so the host must hand over the
+    /// run's finished messages before asking.
+    pub fn step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {
+        self.step_limits_with(session_ref, false)
+    }
+
+    /// Pi takes in the journal before it answers a step. If intake has already ended
+    /// the run, the newest entry can still identify the turn trying to continue. A
+    /// queued send is not that turn until its prompt actually lands.
+    pub fn pi_step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {
+        self.step_limits_with(session_ref, true)
+    }
+
+    fn step_limits_with(&self, session_ref: &str, pi_step: bool) -> Result<Value, Refusal> {
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::transient("session record missing"))?;
+        let limits = of_session(&session.frozen);
+        // The run a request belongs to: the active one, or else the newest still pending,
+        // whose prompt the host may have started on before the runner saw it land.
+        let tool_loop = cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP;
+        let (run_id, steps, cut, three_cuts, loop_stopped) =
+            self.store.read(session_ref, |tx| {
+                let runs = tx.live_runs::<RunRecord>()?;
+                let newest =
+                    |state: &str| runs.iter().rev().find(|run| run.state == state).cloned();
+                let journal_run = if pi_step {
+                    tx.newest_entry_run(&session.lineage)?.flatten()
+                } else {
+                    None
+                };
+                let run_id = journal_run.or_else(|| {
+                    newest("active")
+                        .or_else(|| newest("pending"))
+                        .map(|run| run.run_id)
+                });
+                let run_id = match run_id {
+                    // A limit stop's empty abort row is not owned by the model run. If
+                    // there is no new prompt, the ended run can still be the one asked for.
+                    None if pi_step => tx
+                        .newest_run_summary::<RunRecord>(&session.lineage, None)?
+                        .map(|(_, run)| run.run_id),
+                    None => {
+                        let last = tx.newest_entry_run(&session.lineage)?.flatten();
+                        if let Some(run) = last {
+                            let (three, cut) =
+                                super::cut_steps::decision(tx, &session.lineage, &run)?;
+                            let stopped = tx.run_state::<RunRecord>(&run)?.is_some_and(|run| {
+                                run.error
+                                    .as_ref()
+                                    .is_some_and(|error| error["provider_code"] == tool_loop)
+                            });
+                            (three || cut || stopped).then_some(run)
+                        } else {
+                            None
+                        }
+                    }
+                    other => other,
+                };
+                let Some(run_id) = run_id else {
+                    return Ok((None, 0, false, false, false));
+                };
+                let facts = tx.run_facts(&session.lineage, &run_id)?;
+                let (three_cuts, cut) = super::cut_steps::decision(tx, &session.lineage, &run_id)?;
+                let loop_stopped = tx.run_state::<RunRecord>(&run_id)?.is_some_and(|run| {
+                    run.error
+                        .as_ref()
+                        .is_some_and(|error| error["provider_code"] == tool_loop)
+                });
+                Ok((
+                    Some(run_id),
+                    facts.map_or(0, |facts| facts.completed_steps),
+                    cut,
+                    three_cuts,
+                    loop_stopped,
+                ))
+            })?;
+        if limits.max_output_tokens.is_none()
+            && limits.max_steps.is_none()
+            && !cut
+            && !three_cuts
+            && !loop_stopped
+        {
+            return Ok(json!({}));
+        }
+        let max = limits.max_steps;
+        Ok(json!({
+            "max_output_tokens": limits.max_output_tokens,
+            "max_steps": max,
+            "run_id": run_id,
+            "completed_steps": steps,
+            "final_step": max.is_some_and(|max| steps + 1 >= max),
+            "reached": max.is_some_and(|max| steps >= max),
+            "cut": cut,
+            "three_cuts": three_cuts,
+            "tool_loop": loop_stopped,
+        }))
+    }
+
+    /// Count a Pi call's stored reply, not whichever run is active now. A call
+    /// already dispatched is answered from its existing record before this check.
+    pub fn pi_tool_at_step_limit(
+        &self,
+        reference: &str,
+        mid: &str,
+        max: u64,
+    ) -> Result<bool, &'static str> {
+        self.store
+            .snapshot(reference, |tx| {
+                let Some(session) = tx.session::<SessionRecord>()? else {
+                    return Ok(Err("session_missing"));
+                };
+                let Some(entry) = tx.entry_index_by_mid(&session.lineage, mid)? else {
+                    return Ok(Err("unmatched_call_key"));
+                };
+                let Some(run) = entry.run_id.as_deref() else {
+                    return Ok(Err("unmatched_call_key"));
+                };
+                let Some(facts) = tx.run_facts(&session.lineage, run)? else {
+                    return Ok(Err("unmatched_call_key"));
+                };
+                if facts.final_assistant != Some(entry.ordinal) {
+                    return Ok(Err("unmatched_call_key"));
+                }
+                if facts.completed_steps >= max {
+                    return Ok(Ok(true));
+                }
+                if tx
+                    .run_state::<RunRecord>(run)?
+                    .is_none_or(|run| run.state != "active")
+                {
+                    return Ok(Err("unmatched_call_key"));
+                }
+                Ok(Ok(false))
+            })
+            .map_err(|_| "shim_unavailable")?
+    }
+
+    /// Keep the refusal before asking Pi to stop. If Pi records the aborted attempt,
+    /// journal intake can distinguish it from an aborted response the model started,
+    /// even if it has already ended a run on its cut final answer.
+    pub fn keep_pi_limit_stop(
+        &self,
+        reference: &str,
+        run_id: &str,
+        reason: &str,
+    ) -> Result<bool, &'static str> {
+        self.store
+            .write(reference, |tx| {
+                let Some(run) = tx.run_state::<RunRecord>(run_id)? else {
+                    return Ok(false);
+                };
+                if reason == OUTPUT_LIMIT_REACHED {
+                    super::cut_steps::guard_final_answer(tx, &run, reason)?;
+                }
+                if run.terminal() {
+                    return Ok(false);
+                }
+                tx.set_step_refusal(
+                    Some(&StepRefusal {
+                        run_id: run_id.to_owned(),
+                        reason: reason.to_owned(),
+                    }),
+                    self.now(),
+                )?;
+                Ok(true)
+            })
+            .map_err(|_| "store_busy")
+    }
+}
+
+/// Check a later send's limits against what the session froze. `tools` is refused on
+/// every later send, whatever it holds.
+pub(super) fn check_follow(
+    object: &Map<String, Value>,
+    frozen: &Map<String, Value>,
+) -> Result<(), Refusal> {
+    if object.contains_key("tools") {
+        return Err(Refusal::invalid("tools"));
+    }
+    let sent = parse(object)?;
+    let session = of_session(frozen);
+    if object.get("generation").is_some_and(|v| !v.is_null())
+        && sent.max_output_tokens != session.max_output_tokens
+    {
+        return Err(Refusal::invalid("generation.max_output_tokens"));
+    }
+    if object.get("stop_when").is_some_and(|v| !v.is_null()) && sent.max_steps != session.max_steps
+    {
+        return Err(Refusal::invalid("stop_when.max_steps"));
+    }
+    Ok(())
+}
+
+/// The model steps a run has completed: its finished, error-free answers. Each host
+/// writes one assistant entry per model step.
+fn completed_steps(rows: &[&Row]) -> u64 {
+    rows.iter()
+        .filter(|r| r.role == "assistant" && !r.summary && r.completed && r.error.is_none())
+        .count() as u64
+}
+
+/// Whether `row`, a finished model step, asked for a tool call that leads to another
+/// step. Read from the step's own tool calls, never from its finish reason: a provider
+/// can report `unknown` for a step with no tool call, or `stop` for one with tool calls,
+/// and the host keeps looping on a call it runs whatever the step's finish reason says.
+/// A call the provider ran itself needs no further model step.
+pub(super) fn requested_tool_call(row: &Row) -> bool {
+    row.calls_host_tools
+}
+
+/// The run's newest finished model step, when it finished without an error.
+fn last_good_step<'a>(rows: &[&'a Row]) -> Option<&'a Row> {
+    rows.iter()
+        .rev()
+        .find(|r| r.role == "assistant" && !r.summary && r.completed)
+        .copied()
+        .filter(|r| r.error.is_none())
+}
+
+/// Whether a run whose host rows are `rows` has used its last allowed step and that
+/// step asked for a tool call that would need another step: the run ends `max_steps`
+/// (CONTRACT.md §9.3.1). A last step with no tool call ends the run `completed`
+/// instead ([`answered_at_limit`]).
+pub(super) fn reached(max_steps: Option<u64>, rows: &[&Row]) -> bool {
+    let Some(max) = max_steps else {
+        return false;
+    };
+    completed_steps(rows) >= max && last_good_step(rows).is_some_and(requested_tool_call)
+}
+
+/// Whether a run whose host rows are `rows` has used its last allowed step and that
+/// step asked for no tool call: the run ends `completed` with that step as its final
+/// message, whatever finish reason OpenCode recorded for it. OpenCode keeps looping
+/// after a step it reports as `unknown`, so the run has to end here rather than wait
+/// for the host to go idle; the plugin refuses the step OpenCode starts next, because
+/// the window's limits name the run's step limit as reached.
+pub(super) fn answered_at_limit(max_steps: Option<u64>, rows: &[&Row]) -> bool {
+    let Some(max) = max_steps else {
+        return false;
+    };
+    completed_steps(rows) >= max && last_good_step(rows).is_some_and(|r| !requested_tool_call(r))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn decodes_the_three_limits_and_refuses_anything_else_by_name() {
+        let params = parse(&object(json!({
+            "tools": [], "generation": {"max_output_tokens": 300}, "stop_when": {"max_steps": 1}
+        })))
+        .unwrap();
+        assert_eq!(
+            params,
+            RunParams {
+                no_tools: true,
+                max_output_tokens: Some(300),
+                max_steps: Some(1)
+            }
+        );
+        for (value, field) in [
+            (json!({"tools": [{"name": "read"}]}), "tools"),
+            (json!({"tools": "none"}), "tools"),
+            (
+                json!({"generation": {"temperature": 0.2}}),
+                "generation.temperature",
+            ),
+            (
+                json!({"generation": {"max_output_tokens": 0}}),
+                "generation.max_output_tokens",
+            ),
+            (json!({"generation": 5}), "generation"),
+            (
+                json!({"stop_when": {"max_steps": -1}}),
+                "stop_when.max_steps",
+            ),
+            (json!({"stop_when": {"text": "END"}}), "stop_when.text"),
+        ] {
+            let refusal = parse(&object(value.clone())).unwrap_err();
+            assert_eq!(refusal.detail, Some(json!({"field": field})), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_later_send_repeats_the_frozen_limits_or_omits_them_and_never_names_tools() {
+        let frozen = frozen(
+            &parse(&object(json!({
+                "generation": {"max_output_tokens": 300}, "stop_when": {"max_steps": 2}
+            })))
+            .unwrap(),
+        );
+        assert!(check_follow(&object(json!({})), &frozen).is_ok());
+        assert!(check_follow(
+            &object(
+                json!({"generation": {"max_output_tokens": 300}, "stop_when": {"max_steps": 2}})
+            ),
+            &frozen
+        )
+        .is_ok());
+        for (value, field) in [
+            (
+                json!({"generation": {"max_output_tokens": 301}}),
+                "generation.max_output_tokens",
+            ),
+            (
+                json!({"stop_when": {"max_steps": 3}}),
+                "stop_when.max_steps",
+            ),
+            (json!({"tools": []}), "tools"),
+        ] {
+            let refusal = check_follow(&object(value.clone()), &frozen).unwrap_err();
+            assert_eq!(refusal.detail, Some(json!({"field": field})), "{value}");
+        }
+        // A session that froze no cap refuses one added later.
+        let refusal = check_follow(
+            &object(json!({"generation": {"max_output_tokens": 300}})),
+            &Map::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"field": "generation.max_output_tokens"}))
+        );
+    }
+
+    /// A Claude Code step (an `anthropic-messages` body) that holds a `tool_use` block asked
+    /// for a call, which needs another step: a run whose last allowed step it is ends
+    /// `max_steps`. A step with only text ends such a run `completed`.
+    #[test]
+    fn a_claude_code_step_asks_for_another_step_by_its_tool_use_blocks() {
+        let body =
+            |value: Value| serde_json::value::RawValue::from_string(value.to_string()).unwrap();
+        let rows = super::super::read::parse_indexed(vec![
+            (
+                "msg_call".into(),
+                body(json!({"role": "assistant", "content": [
+                    {"type": "text", "text": "calling"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "echo", "input": {}}]})),
+            ),
+            (
+                "msg_text".into(),
+                body(json!({"role": "assistant", "content": [{"type": "text", "text": "done"}]})),
+            ),
+        ]);
+        assert!(requested_tool_call(&rows[0]));
+        assert!(!requested_tool_call(&rows[1]));
+        assert!(reached(Some(1), &[&rows[0]]));
+        assert!(!answered_at_limit(Some(1), &[&rows[0]]));
+        assert!(!reached(Some(1), &[&rows[1]]));
+        assert!(answered_at_limit(Some(1), &[&rows[1]]));
+    }
+
+    /// A Pi step that holds a `toolCall` block asked for a call Pi runs, which needs
+    /// another step, whatever its `stopReason` says: a run whose last allowed step it is
+    /// ends `max_steps`. A Pi step with only text ends such a run `completed`.
+    #[test]
+    fn a_pi_step_asks_for_another_step_by_its_tool_call_blocks() {
+        let entry = |id: &str, content: Value| {
+            serde_json::value::RawValue::from_string(
+                json!({"type": "message", "id": id, "parentId": null,
+                    "timestamp": "2026-10-31T10:00:00.000Z",
+                    "message": {"role": "assistant", "stopReason": "stop", "content": content}})
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let rows = super::super::read::parse_rows(vec![
+            entry(
+                "e1",
+                json!([{"type": "text", "text": "calling"},
+                    {"type": "toolCall", "id": "call_1", "name": "read", "arguments": {}}]),
+            ),
+            entry("e2", json!([{"type": "text", "text": "done"}])),
+        ]);
+        assert!(requested_tool_call(&rows[0]));
+        assert!(!requested_tool_call(&rows[1]));
+        assert!(reached(Some(1), &[&rows[0]]));
+        assert!(!answered_at_limit(Some(1), &[&rows[0]]));
+        assert!(!reached(Some(1), &[&rows[1]]));
+        assert!(answered_at_limit(Some(1), &[&rows[1]]));
+    }
+}

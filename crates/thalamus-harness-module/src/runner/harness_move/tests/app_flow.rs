@@ -1,8 +1,27 @@
 use super::*;
+use crate::neutral::views::Moved;
+use crate::runner::harness_move::broca;
+use crate::runner::harness_move::reverse;
+use crate::runner::harness_move::spool;
+use crate::runner::harness_move::state;
+use crate::runner::harness_move::Direction;
+use crate::runner::harness_move::Translate;
+use crate::runner::host::CLAUDE_CODE;
+use crate::runner::route_session_ref;
+use crate::runner::Refusal;
+use crate::runner_snapshot;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use files::Files;
+use serde_json::json;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use state::Phase;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::{path::Path, sync::atomic::Ordering};
 use subc_protocol::Principal;
+use transcript::MoveList;
+use uuid::Uuid;
 
 const MC: &str = "magic-context";
 
@@ -205,6 +224,8 @@ async fn app_harness_move_freeze_drains_already_accepted_sends() {
 
 #[tokio::test]
 async fn app_harness_move_broca_seals_and_aborts_across_restart() {
+    // Exports go to the shared test folder only with the runner test seams switched on.
+    thalamus_harness_runner::test_seams::switch_on();
     let (mut f, owner, mut request) = app_source(false).await;
     seed_broca_source_numbers(&f, &request.session_ref, 0);
     request.to = broca::HARNESS.into();

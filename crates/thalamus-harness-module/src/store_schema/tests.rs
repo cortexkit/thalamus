@@ -5,7 +5,8 @@ use rusqlite::{params, Connection};
 
 use crate::{preflight, tests, wire};
 
-const BASELINE: &str = include_str!("../../test-vectors/store-schema-baseline.sql");
+const BASELINE: &str =
+    include_str!("../../../thalamus-harness-module/test-vectors/store-schema-baseline.sql");
 const OLD_VERSION: &str =
     "run Thalamus build fed625f31 first; harness_ledger is at version 4, expected 5";
 
@@ -113,7 +114,7 @@ fn budget_release_chain_does_not_change_the_previous_builds_chains() {
     let hello = tests::ack(&path);
     let descriptor = serde_json::from_value(hello.storage.unwrap()).unwrap();
     let store = crate::removals::open(&descriptor).unwrap();
-    let previous: Vec<_> = super::CHAINS
+    let previous: Vec<_> = crate::store_schema::CHAINS
         .iter()
         .take_while(|(name, _)| *name != "thalamus_budget_release")
         .collect();
@@ -123,7 +124,7 @@ fn budget_release_chain_does_not_change_the_previous_builds_chains() {
     store.with_conn_fenced(|_| Ok(())).unwrap();
     let versions_before = store.with_read(|conn| Ok(versions(conn))).unwrap();
     let schema_before = store.with_read(|conn| Ok(stored_schema(conn))).unwrap();
-    let (name, chain) = super::CHAINS[previous.len()];
+    let (name, chain) = crate::store_schema::CHAINS[previous.len()];
     thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
     store.with_conn_fenced(|tx| {
         tx.execute("INSERT INTO harness_runner_budget_release(hold_id, expires_at_ms) VALUES ('old-hold', 1000)", [])?;
@@ -158,7 +159,7 @@ fn held_steps_chain_does_not_change_the_previous_builds_chains() {
     let hello = tests::ack(&path);
     let descriptor = serde_json::from_value(hello.storage.unwrap()).unwrap();
     let store = crate::removals::open(&descriptor).unwrap();
-    let previous = super::CHAINS
+    let previous = crate::store_schema::CHAINS
         .iter()
         .take_while(|(name, _)| *name != "thalamus_held_steps");
     for (name, chain) in previous.clone() {
@@ -167,7 +168,7 @@ fn held_steps_chain_does_not_change_the_previous_builds_chains() {
     store.with_conn_fenced(|_| Ok(())).unwrap();
     let before = store.with_read(|conn| Ok(versions(conn))).unwrap();
     let schema = store.with_read(|conn| Ok(stored_schema(conn))).unwrap();
-    super::migrate(&store).unwrap();
+    crate::store_schema::migrate(&store).unwrap();
     store.with_conn_fenced(|tx| {
         tx.execute("INSERT INTO harness_runner_held_step VALUES ('s','m','ref','r',1,'p','m','{}','a')", [])?;
         Ok(())
@@ -207,7 +208,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_import");
     previous.remove("thalamus_budget_release");
     previous.remove("thalamus_held_steps");
-    for (name, chain) in super::CHAINS {
+    for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
         }
@@ -356,7 +357,7 @@ async fn an_interrupted_squash_finishes_from_a_fresh_or_squash_point_store() {
         let hello = tests::ack(&path);
         let descriptor = serde_json::from_value(hello.storage.clone().unwrap()).unwrap();
         let store = cortexkit_store::open_sqlite(&descriptor).unwrap();
-        let (name, chain) = super::CHAINS[0];
+        let (name, chain) = crate::store_schema::CHAINS[0];
         thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
         let (mut expected, old_before) = store
             .with_read(|conn| Ok((versions(conn), old_rows(conn))))

@@ -150,7 +150,7 @@ pub(super) async fn replace(
     }
     let reason = match attached.ended() {
         Some(End::Exit(notice)) if notice.reason != record::ExitReason::Stopped => {
-            held_ends::reason_of(Some(notice.reason))
+            crate::held_exit::reason_of(Some(notice.reason))
         }
         _ => held_ends::PLUGIN_REPLACED,
     };

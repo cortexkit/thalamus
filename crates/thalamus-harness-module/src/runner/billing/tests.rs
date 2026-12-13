@@ -1,10 +1,22 @@
-use super::*;
+use crate::runner::billing::declared_part;
+use crate::runner::billing::Billing;
+use crate::runner::billing::ForkItem;
+use crate::runner::billing::SHARED_STORE;
+use crate::runner::host::ServerRole;
+use crate::runner::store::harness_content::ContentLocator;
+use crate::runner::SessionRecord;
+use crate::runner::HOST_START_EXTENSION;
 use crate::runner::{
     stand_in::{fixture, owner, Fixture},
     tests::send,
 };
 use crate::sqlite_integer::sql_i64;
+use serde_json::json;
+use serde_json::Value;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use subc_protocol::Principal;
 
 fn billing(f: &Fixture) -> Arc<Billing> {
     f.runner.billing.read().unwrap().as_ref().unwrap().clone()
@@ -311,7 +323,7 @@ async fn roots_bytes_are_pinned_in_both_session_orders() {
             parent: "a".into(),
             content: None,
         }];
-        let copies = vec![super::super::store::scenario_copies::Copy {
+        let copies = vec![crate::runner::store::scenario_copies::Copy {
             native: "ses_c".into(),
             session_ref: "c".into(),
             imported_through_seq: 9,
@@ -385,7 +397,10 @@ async fn two_shared_stores_match_the_astrocyte_sample() {
             .unwrap(),
         Some(1234)
     );
-    let sample = include_str!("../../opencode2/testdata/two-shared-billing-roots.json").trim_end();
+    let sample = include_str!(
+        "../../../../thalamus-harness-module/src/opencode2/testdata/two-shared-billing-roots.json"
+    )
+    .trim_end();
     let json_path = serde_json::to_string(&root).unwrap();
     let recorded = String::from_utf8(bytes(&f))
         .unwrap()

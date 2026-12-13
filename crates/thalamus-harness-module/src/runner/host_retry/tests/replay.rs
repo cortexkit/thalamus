@@ -1,4 +1,7 @@
-use super::*;
+use crate::runner::host_retry::tests::wait_frames;
+use crate::runner::host_retry::Runner;
+use serde_json::json;
+use serde_json::Value;
 
 const NOW: u64 = 1_000_000;
 
@@ -12,9 +15,9 @@ enum Host {
 impl Host {
     fn start(self) -> Value {
         serde_json::from_str(match self {
-            Self::OpenCode => include_str!("../fixtures/opencode2-event.json"),
-            Self::Pi => include_str!("../fixtures/pi-event.json"),
-            Self::ClaudeCode => include_str!("../fixtures/claude-code-event.json"),
+            Self::OpenCode => include_str!("../../../../../thalamus-harness-runner/src/runner/host_retry/fixtures/opencode2-event.json"),
+            Self::Pi => include_str!("../../../../../thalamus-harness-runner/src/runner/host_retry/fixtures/pi-event.json"),
+            Self::ClaudeCode => include_str!("../../../../../thalamus-harness-runner/src/runner/host_retry/fixtures/claude-code-event.json"),
         })
         .unwrap()
     }
@@ -52,7 +55,7 @@ impl Host {
                 "assistantMessageID": start["data"]["assistantMessageID"]
             }}),
             Self::Pi => {
-                serde_json::from_str(include_str!("../fixtures/pi-end-event.json")).unwrap()
+                serde_json::from_str(include_str!("../../../../../thalamus-harness-runner/src/runner/host_retry/fixtures/pi-end-event.json")).unwrap()
             }
             Self::ClaudeCode => unreachable!("Claude resumes at the gateway"),
         }
@@ -178,7 +181,7 @@ fn claude_code_retry_wait_ignores_unrelated_stdout() {
 
 #[test]
 fn retry_wait_reason_uses_only_status_or_known_category() {
-    use super::super::RetryScheduled;
+    use crate::runner::host_retry::RetryScheduled;
     use cortexkit_role_llm_runner::run::RunReason;
 
     for (status, category, expected) in [

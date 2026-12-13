@@ -4,6 +4,7 @@
 use super::live::played;
 use super::*;
 use crate::runner::session_change::{PendingPlan, HOST_TOOLS};
+use serde_json::json;
 use thalamus_harness::ledger::ReceiptState;
 
 fn tool(name: &str) -> Value {

@@ -1,8 +1,12 @@
 //! `session.plan_view` on the stand-in host: the applied plan's system text and tools as
 //! the plan built them, the newest request handed over under it, a pending plan and its
 //! note, and the refusals.
-use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::*;
+use crate::runner::*;
+use cortexkit_role_llm_runner::errors;
+use serde_json::json;
+use serde_json::Value;
 use std::sync::atomic::Ordering;
 
 fn key() -> String {
@@ -110,9 +114,9 @@ async fn pi_view_uses_the_reported_order_and_requires_the_exact_tool_set() {
     let f = in_place();
     started(&f, worker_plan()).await;
     let mut session = f.runner.session(&key()).unwrap().unwrap();
-    session.harness = crate::pi_head::HARNESS.into();
+    session.harness = crate::runner::host::PI.into();
     let view = |order: Option<&[String]>| {
-        super::super::plan_view::plan_view_of(&session, None, None, order)
+        crate::runner::plan_view::plan_view_of(&session, None, None, order)
     };
     let mut names = [
         "read",
@@ -306,12 +310,13 @@ async fn between_runs_the_head_selection_names_the_model_before_the_launch_model
         )),
         "with no switch recorded, the host's model"
     );
-    session.head_selection.current = Some(super::head_selection::Choice {
-        provider: "google".into(),
-        model: "antigravity-gemini-4-neon".into(),
-        variant: Some("xhigh".into()),
-        at_ms: 1,
-    });
+    session.head_selection = serde_json::from_value(json!({"current": {
+        "provider": "google",
+        "model": "antigravity-gemini-4-neon",
+        "variant": "xhigh",
+        "at_ms": 1,
+    }}))
+    .unwrap();
     f.runner
         .store
         .write(&key(), |tx| tx.put_session(&session, 1_000_000))
@@ -700,7 +705,7 @@ async fn a_note_of_several_texts_is_served_in_the_order_the_model_got_them() {
     session
         .change
         .notes
-        .push(super::super::plan_notes::PlanNote {
+        .push(crate::runner::plan_notes::PlanNote {
             generation: generation + 1,
             run_id: "run".into(),
             after: "m1".into(),
@@ -711,7 +716,7 @@ async fn a_note_of_several_texts_is_served_in_the_order_the_model_got_them() {
             lost_at_ms: None,
         });
     let view = serde_json::to_value(
-        super::super::plan_view::plan_view_of(&session, None, None, None).unwrap(),
+        crate::runner::plan_view::plan_view_of(&session, None, None, None).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -723,7 +728,7 @@ async fn a_note_of_several_texts_is_served_in_the_order_the_model_got_them() {
     // listed on requests any more, so the model isn't told.
     session.change.notes[0].lost_at_ms = Some(2);
     let view = serde_json::to_value(
-        super::super::plan_view::plan_view_of(&session, None, None, None).unwrap(),
+        crate::runner::plan_view::plan_view_of(&session, None, None, None).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -742,13 +747,13 @@ async fn a_note_of_several_texts_is_served_in_the_order_the_model_got_them() {
 fn a_reply_past_the_frame_limit_is_refused_too_large() {
     use cortexkit_role_llm_runner::plan_view::{PlanView, System};
     let sized = |text_len: usize| PlanView::new(1, System::new("x".repeat(text_len)), Vec::new());
-    let body = |view: &str| crate::wire::runner_reply_body(view).unwrap().len();
+    let body = |view: &str| crate::runner::runner_reply_body(view).unwrap().len();
     let overhead = body(&serde_json::to_string(&sized(0)).unwrap());
     let fitting = 4_194_304 - 21 - overhead;
-    let served = super::super::plan_view::within_frame(&sized(fitting)).unwrap();
+    let served = crate::runner::plan_view::within_frame(&sized(fitting)).unwrap();
     assert_eq!(body(&served) + 21, 4_194_304);
     assert!(body(&served) > served.len(), "the envelope adds bytes");
-    let refused = super::super::plan_view::within_frame(&sized(fitting + 1)).unwrap_err();
+    let refused = crate::runner::plan_view::within_frame(&sized(fitting + 1)).unwrap_err();
     assert_eq!(refused.code, errors::TOO_LARGE, "{refused:?}");
 }
 
@@ -756,8 +761,11 @@ fn a_reply_past_the_frame_limit_is_refused_too_large() {
 #[test]
 fn committed_plan_view_samples_decode_with_the_pinned_role() {
     use cortexkit_role_llm_runner::plan_view::{PlanView, PlanViewRequest};
-    let root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/session-plan-view-v1");
+    let root = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/session-plan-view-v1");
     let cases = [
         ("01-opencode2-in-force", None),
         ("02-opencode2-pending", None),

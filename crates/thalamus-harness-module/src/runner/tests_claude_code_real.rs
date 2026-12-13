@@ -16,6 +16,7 @@ use super::tests::{owner, settle};
 use super::Runner;
 use crate::claude_code::host::{ClaudeCodeHost, Tools};
 use crate::claude_code::mcp;
+use crate::RunnerAssembly;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -174,7 +175,11 @@ fn plan() -> Value {
 }
 
 fn repo() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("../..")
 }
 
 /// The stand-in Anthropic server, writing what it receives under `out`, with `plans` (a
@@ -357,13 +362,13 @@ impl Rig {
             crate::high_water::test_handle(store),
             ledger.clone(),
             std::collections::BTreeMap::from([(
-                crate::claude_code::HARNESS.to_owned(),
+                crate::runner::host::CLAUDE_CODE.to_owned(),
                 host.clone() as Arc<dyn super::host::Host>,
             )]),
             Some(plans),
         )
         .unwrap();
-        runner.set_fork_tools_on(crate::claude_code::HARNESS, config.fork_tools);
+        runner.set_fork_tools_on(crate::runner::host::CLAUDE_CODE, config.fork_tools);
         host.attach_runner(&runner);
         // The stand-in in the gateway's place: Claude Code sends it its requests as they
         // are, plan tools under Claude Code's names.
@@ -418,7 +423,7 @@ impl Rig {
         let project = self.root.join(format!("project-{session}"));
         std::fs::create_dir_all(&project).unwrap();
         let mut binding = owner();
-        binding.identity = BindIdentity::new(crate::claude_code::HARNESS, session);
+        binding.identity = BindIdentity::new(crate::runner::host::CLAUDE_CODE, session);
         binding.set_folder(&project);
         binding
     }
@@ -2970,6 +2975,8 @@ async fn follow_again(rig: &Rig, reference: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write() {
+    // It interrupts a rewrite through the runner test seam that waits for this switch.
+    thalamus_harness_runner::test_seams::switch_on();
     use super::lineage::{RewriteStep, INTERRUPT_REWRITE, REWRITE_STEPS};
     let mut rig = Rig::start("real-claude-code-pre-deploy").await;
     let binding = rig.binding("cc-pre-deploy");
@@ -3636,7 +3643,7 @@ async fn real_claude_code_lists_a_runs_tool_calls_with_their_keys_and_pins() {
         .call(&binding, "run.result", json!({"run_id": run}))
         .await["finish"]
         .clone();
-    let source = super::store::entry_codec::for_harness(crate::claude_code::HARNESS)
+    let source = super::store::entry_codec::for_harness(crate::runner::host::CLAUDE_CODE)
         .unwrap()
         .finish_source()
         .unwrap();

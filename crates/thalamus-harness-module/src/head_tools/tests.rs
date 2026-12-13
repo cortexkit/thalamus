@@ -1,11 +1,21 @@
 //! Plan tool calls from a host plugin, run through a session the module hosts with the
 //! fake tool provider the runner tests use.
-use super::durable::KEY_CONFLICT;
-use super::*;
+use crate::bridge::shim_v4::Transport;
+use crate::head_tools::durable::KEY_CONFLICT;
+use crate::head_tools::*;
+use crate::management::SharedLedger;
+use crate::native_tools::NoticeTarget;
+use crate::native_tools::Outcome;
 use crate::native_tools::{OpenedRoute, Provider};
 use crate::runner::plan::{HeadPlan, HeadPlanSource};
 use crate::runner::store::tool_call_records::CallState;
 use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
+use crate::runner::Runner;
+use crate::RunnerAssembly;
+use serde_json::json;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
 use subc_protocol::manifest::ExecutionMode;
 
 #[path = "away_tests.rs"]
@@ -1156,7 +1166,10 @@ async fn a_lost_mutating_call_is_answered_outcome_unknown_and_never_sent_again()
     .await
     .expect("the call was answered");
     assert_eq!(answer["result"]["outcome"], "outcome_unknown", "{answer}");
-    assert_eq!(answer["result"]["message"], super::durable::LOST);
+    assert_eq!(
+        answer["result"]["message"],
+        crate::head_tools::durable::LOST
+    );
     let record = hosted.record("msg_1/call_14").unwrap();
     assert_eq!((record.state, record.dispatches), (CallState::Unknown, 1));
     assert_eq!(record.execution_mode.as_deref(), Some("mutating"));
@@ -1194,7 +1207,7 @@ async fn a_call_whose_result_the_history_holds_is_not_answered_again() {
     );
     assert_eq!(
         hosted.execute(call).await.unwrap(),
-        json!({"accepted": false, "reason": super::durable::NO_LONGER_HELD})
+        json!({"accepted": false, "reason": crate::head_tools::durable::NO_LONGER_HELD})
     );
     assert_eq!(hosted.runs("bash"), 1);
 }
@@ -1367,12 +1380,12 @@ async fn a_withdrawal_that_finds_the_call_ran_or_gets_no_answer_does_not_claim_i
         (
             Some(json!({"answer": "already_started", "outcome": "unknown"})),
             json!({"outcome": "outcome_unknown", "code": "withdraw_already_started",
-                "message": super::durable::LOST}),
+                "message": crate::head_tools::durable::LOST}),
         ),
         (
             None,
             json!({"outcome": "outcome_unknown", "code": "withdraw_unanswered",
-                "detail": {"cause": "withdraw_unanswered"}, "message": super::durable::LOST}),
+                "detail": {"cause": "withdraw_unanswered"}, "message": crate::head_tools::durable::LOST}),
         ),
     ]
     .into_iter()
@@ -1551,7 +1564,7 @@ async fn an_ended_sessions_lane_is_let_go_once_its_calls_end() {
 /// A tool provider's notice for a session whose plan doesn't name the provider as a
 /// sender yet, sent through the runner as the tool lane sends it.
 mod plan_wait {
-    use super::super::notices::{RunnerNotices, PLAN_POLL, PLAN_WAIT};
+    use crate::head_tools::notices::{RunnerNotices, PLAN_POLL, PLAN_WAIT};
     use crate::native_tools::{NoticeSender, ProviderNotice};
     use crate::runner::stand_in::{fixture, owner, Fixture};
     use serde_json::{json, Value};

@@ -116,11 +116,14 @@ fn record(rig: &Rig, name: &str, value: &Value) {
     let Some(folder) = std::env::var_os("THALAMUS_HOST_ROWS_RECORD_DIR") else {
         return;
     };
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
+    let repo = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .parent()
+    .unwrap()
+    .parent()
+    .unwrap();
     let mut text = serde_json::to_string_pretty(value).unwrap() + "\n";
     text = text
         .replace(rig.root.to_str().unwrap(), "/scratch")

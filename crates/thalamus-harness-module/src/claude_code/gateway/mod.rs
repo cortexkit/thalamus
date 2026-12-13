@@ -321,7 +321,7 @@ pub fn continues_cut_answer(sent: &Value) -> bool {
 pub const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
 
 /// Run-error detail reserved for a 502 the gateway generated after a failed connection.
-pub(crate) const UPSTREAM_UNREACHABLE: &str = "thalamus.claude_code.upstream_unreachable";
+pub(crate) use crate::routing::UPSTREAM_UNREACHABLE;
 
 /// One message of a request on a session whose plan names a compaction provider, as the
 /// session's history knows it ([`GatewaySessions::known_messages`]).

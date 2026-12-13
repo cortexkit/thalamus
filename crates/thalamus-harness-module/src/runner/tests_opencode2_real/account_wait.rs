@@ -179,9 +179,12 @@ fn record(root: &std::path::Path, name: &str, value: &Value) {
     for private in ["/home/", "/Users/", "@"] {
         assert!(!text.contains(private), "{name} holds {private}: {text}");
     }
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(dir);
+    let dir = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("../..")
+    .join(dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(format!("{name}.json")), text + "\n").unwrap();
 }
@@ -748,9 +751,12 @@ async fn real_opencode2_a_plugin_that_throws_the_wait_end_text_ends_on_an_accoun
         .unwrap_or_else(|| panic!("no stored session error: {listed}"));
     println!("THROWN_SESSION_ERROR {session_error}");
     if let Some(dir) = std::env::var_os("THALAMUS_RUNNER_ERROR_RECORD_DIR") {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(dir);
+        let dir = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..")
+        .join(dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("opencode2-thrown-session-error.json"),

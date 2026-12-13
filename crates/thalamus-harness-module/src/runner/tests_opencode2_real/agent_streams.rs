@@ -3,11 +3,11 @@
 //! rebuilt from its stream through OpenCode's import; and a turn that completes while the
 //! door answers nothing.
 use super::{model, plan, Rig};
-use crate::agent_streams::producer::LiveHosts;
 use crate::agent_streams::restore::ImportHost;
 use crate::agent_streams::round_trip::{Listed, Streaming};
 use crate::agent_streams::stand_in::StandInDoor;
 use crate::agent_streams::{note, Change, Pacing};
+use crate::opencode2::runner_hosts::LiveHosts;
 use crate::runner::store::harness_content::ContentLocator;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -110,7 +110,7 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
     for host in [&source_host, &destination_host] {
         let client = host.running_client().await.unwrap();
         assert_eq!(
-            crate::agent_streams::server::client_version(&client)
+            crate::opencode2::runner_hosts::client_version(&client)
                 .await
                 .unwrap(),
             under_test

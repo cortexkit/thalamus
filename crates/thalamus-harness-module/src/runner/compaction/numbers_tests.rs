@@ -8,7 +8,9 @@
 
 use serde_json::{json, Value};
 
-use super::rig::{indexed_body as body, mid, pi_row, surface, taken, Rig, Shape};
+use crate::runner::compaction::rig::{
+    indexed_body as body, mid, pi_row, surface, taken, Rig, Shape,
+};
 use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
 use crate::runner::store::message_numbers::Numbers;
 
@@ -124,7 +126,7 @@ async fn whole(rig: &Rig) -> Vec<(String, Numbers)> {
         .unwrap();
     entries
         .iter()
-        .map(|entry| (entry.mid.clone(), super::tagged(entry)))
+        .map(|entry| (entry.mid.clone(), crate::runner::compaction::tagged(entry)))
         .collect()
 }
 

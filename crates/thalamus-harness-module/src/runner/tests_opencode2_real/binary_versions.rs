@@ -44,7 +44,7 @@ async fn rig(binary: &Path, claude: bool) -> Rig {
 
 async fn version(rig: &Rig) -> String {
     let client = rig.running.host().running_client().await.unwrap();
-    crate::agent_streams::server::client_version(&client)
+    crate::opencode2::runner_hosts::client_version(&client)
         .await
         .unwrap()
 }

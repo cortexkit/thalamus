@@ -124,7 +124,11 @@ impl Rig {
                 "input":["text"],"reasoning":false}]
         }}}).to_string()).unwrap();
         let extension = fs::canonicalize(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pi-extension/thalamus"),
+            Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../thalamus-harness-module"
+            ))
+            .join("../../pi-extension/thalamus"),
         )
         .unwrap();
         let commit = pi_hosted::build_commit().unwrap_or_else(|| "012345678".to_owned());

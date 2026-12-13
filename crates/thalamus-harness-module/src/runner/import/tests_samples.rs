@@ -3,7 +3,7 @@
 //! recording of the v1 examples instead of checking its pinned bytes.
 //! Set `THALAMUS_TEST_IMPORT_SAMPLES_V2_3_DIR` to write the listing examples.
 
-use super::{app, list::pi::TruncateAfterHeader};
+use crate::runner::import::{app, list::pi::TruncateAfterHeader};
 use crate::runner::{
     harness_move::LIST_PAGE, stand_in, stand_in::fixture_for, Binding, Refusal, Runner,
 };
@@ -117,7 +117,7 @@ async fn import_record_samples_v2() {
 
 #[tokio::test]
 async fn import_record_samples_v2_1() {
-    use super::install::tests::{add_oc_row, Rig, OC_ID};
+    use crate::runner_tests::runner_import_install_tests::{add_oc_row, Rig, OC_ID};
 
     let rig = Rig::new();
     let conn = rig.recording_source();
@@ -231,7 +231,7 @@ async fn import_record_samples_v2_1() {
 
 #[tokio::test]
 async fn import_record_samples_v2_2_pi() {
-    use super::install::tests::{pi_ordinal_rows, Rig, PI_ID};
+    use crate::runner_tests::runner_import_install_tests::{pi_ordinal_rows, Rig, PI_ID};
 
     let Some(output) = std::env::var_os("THALAMUS_TEST_IMPORT_SAMPLES_V2_2_PI_DIR") else {
         return;
@@ -745,12 +745,12 @@ async fn import_samples_match_approved_wire_examples() {
         );
     }
     let root = Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
         "/test-vectors/thalamus-import-samples-v1"
     ));
     check_approved(root, &recording);
     let recorded = Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
         "/test-vectors/thalamus-import-samples-v2.2/recorded"
     ));
     publish_or_check(recorded, recording, "THALAMUS_IMPORT_OPS_SAMPLES");
@@ -856,7 +856,7 @@ async fn import_record_listing_samples_v2_3() {
         record_json(&mut recording, reply_file, &json!({"result":reply}));
     }
     let recorded = Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
         "/test-vectors/thalamus-import-samples-v2.3/recorded"
     ));
     publish_or_check(recorded, recording, "THALAMUS_TEST_IMPORT_SAMPLES_V2_3_DIR");

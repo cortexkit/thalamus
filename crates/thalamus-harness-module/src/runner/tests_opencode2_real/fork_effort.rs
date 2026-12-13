@@ -12,13 +12,13 @@ async fn real_opencode2_fork_effort_handoff_lowers_the_question_variant() {
     let forks = rig
         .runner
         .hosts
-        .get(crate::opencode2::HARNESS)
+        .get(crate::runner::host::OPENCODE2)
         .unwrap()
         .fork_host()
         .unwrap()
         .forks();
     forks.set_effort_models(vec![RecordedModel {
-        host: crate::opencode2::HARNESS,
+        host: crate::runner::host::OPENCODE2,
         provider: "claude",
         model: "claude-opus-5-5",
         requires_adaptive: true,

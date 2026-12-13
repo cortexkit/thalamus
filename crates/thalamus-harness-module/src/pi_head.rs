@@ -7,6 +7,7 @@
 //! entries and renders each model request; it never carries a delivery.
 #[cfg(test)]
 use crate::bridge::shim_v4::WatchState;
+use crate::StoreAssembly;
 use crate::{
     management::{OpenModel, SharedLedger},
     pi_hosted::rpc::{Level, PiRpc, RpcError, THINKING_LEVELS},
@@ -2850,7 +2851,12 @@ impl Host for PiHeadHost {
         };
         let (file, session) = (file.clone(), session.clone());
         let rows = tokio::task::spawn_blocking(move || {
-            crate::runner::store::harness_content::pi_journal(&file, &session).transcript()
+            crate::runner::store::harness_content::pi_journal(
+                crate::runner_assembly::adapters(),
+                &file,
+                &session,
+            )
+            .transcript()
         })
         .await
         .map_err(|error| error.to_string())??;
