@@ -242,9 +242,9 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
             ("thalamus_legacy_discard".into(), 1),
             ("thalamus_media_boundary".into(), 1),
             ("thalamus_payer_pending_run".into(), 1),
-            ("thalamus_stopped_steps".into(), 1),
             ("thalamus_retirement_erase".into(), 1),
             ("thalamus_routing_admissions".into(), 1),
+            ("thalamus_stopped_steps".into(), 1),
             ("thalamus_stream_discard".into(), 1),
             ("thalamus_tool_call_prune".into(), 1),
         ]
