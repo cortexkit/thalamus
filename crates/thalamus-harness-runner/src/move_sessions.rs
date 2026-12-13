@@ -176,6 +176,7 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_restore_calls", SessionRef, Local),
         ("harness_runner_payer_report", SessionRef, Local),
         ("harness_runner_payer_awaiting", SessionRef, Local),
+        ("harness_runner_payer_pending_run", SessionRef, Local),
         ("harness_runner_output_ref_set", SessionRef, Keep),
         // Range reads can resolve these content-addressed snapshots only here, even
         // when their bytes were originally captured from a host's tool result.

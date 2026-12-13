@@ -239,6 +239,8 @@ async fn bill_like_head(
             provider_response_id: None,
             usage_json: None,
             admission_id: None,
+            run_id: None,
+            turn_id: None,
         }])
         .unwrap();
     // The stand-in model has no auth plugin, so seed the head's account details.

@@ -28,6 +28,7 @@ const PROVIDER: &str = "anthropic";
 pub(super) struct Attempt {
     sessions: Arc<dyn GatewaySessions>,
     session_ref: String,
+    run_id: Option<String>,
     /// The report as far as it is known once the provider answered.
     report: Value,
     /// The provider's message id (`msg_…`), once the response named it.
@@ -106,20 +107,21 @@ fn counts(usage: &Value) -> Value {
     Value::Object(counts)
 }
 
-/// The request `hosted` sent as `model` on the login `chosen` was answered with `status`
-/// and `headers`. `step_token` is the spending limits' token for the step, when they gave
+/// The request `hosted` sent as `model` on the login `chosen` was answered. `run_id`
+/// is the admitted run at send time. `step_token` is the spending limits' token, when they gave
 /// one. The runner validates the token against a retained placement and writes that
 /// placement's `admission_id` on an eligible payer row; `payer.db` does not store the token.
-pub(super) fn answered(
+pub(super) fn answered<B>(
     sessions: &Arc<dyn GatewaySessions>,
     hosted: &HostedSession,
     chosen: &Chosen,
     model: &str,
-    status: u16,
-    headers: &HeaderMap,
+    response: &hyper::Response<B>,
+    run_id: Option<&str>,
     step_token: Option<&str>,
 ) -> Arc<Attempt> {
-    let request_id = headers
+    let request_id = response
+        .headers()
         .get("request-id")
         .and_then(|value| value.to_str().ok())
         .filter(|id| !id.is_empty());
@@ -135,7 +137,7 @@ pub(super) fn answered(
         // served as. This host serves Anthropic, not the gateway's own provider id.
         names::PROVIDER: PROVIDER,
         names::MODEL: model,
-        names::STATUS: status,
+        names::STATUS: response.status().as_u16(),
         names::ATTEMPT: 1,
     });
     if let Some(request_id) = request_id {
@@ -150,6 +152,7 @@ pub(super) fn answered(
     Arc::new(Attempt {
         sessions: sessions.clone(),
         session_ref: hosted.session_ref.clone(),
+        run_id: run_id.map(str::to_owned),
         report,
         message: Mutex::default(),
         sent: Default::default(),
@@ -214,10 +217,14 @@ impl Attempt {
                 "a forwarded request's payer row had no runtime to go out on");
             return;
         };
-        let (sessions, session_ref) = (self.sessions.clone(), self.session_ref.clone());
+        let (sessions, session_ref, run_id) = (
+            self.sessions.clone(),
+            self.session_ref.clone(),
+            self.run_id.clone(),
+        );
         runtime.spawn(async move {
             sessions
-                .route_account(&session_ref, json!({"op": "report", "report": report}))
+                .bill_attempt(&session_ref, report, run_id.as_deref())
                 .await;
         });
     }

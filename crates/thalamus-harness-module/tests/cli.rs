@@ -158,6 +158,7 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_import", 1_u32),
                 ("thalamus_budget_release", 1_u32),
                 ("thalamus_held_steps", 1_u32),
+                ("thalamus_payer_pending_run", 1_u32),
             ]
             .into_iter()
             .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))

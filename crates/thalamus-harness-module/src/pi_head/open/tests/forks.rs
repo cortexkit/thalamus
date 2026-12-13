@@ -813,6 +813,8 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_session() {
             provider_response_id: None,
             usage_json: None,
             admission_id: None,
+            run_id: None,
+            turn_id: None,
         }])
         .unwrap();
     let fork_id = prepare(&f, &core).await.unwrap();

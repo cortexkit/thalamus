@@ -13,7 +13,7 @@ use thalamus_harness::session_events::{self as contract, Observation, SessionBin
 /// The notices for the run events among `events`, which the transaction queued for
 /// `session`. `log_seq` is where the transaction's events start in the session's event
 /// log; each event's position below it keeps every notice's sequence unique and rising.
-pub(super) fn notices(
+pub fn notices(
     session: &SessionRecord,
     events: &[Value],
     log_seq: u64,

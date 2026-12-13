@@ -146,6 +146,9 @@ mod tests_sweep_sets;
 mod turn_events;
 #[cfg(any(test, feature = "test-seams"))]
 pub use tests::fakes as test_fakes;
+/// Build the publisher's event bodies for comparison with the payer-runs-v1 rows.
+#[cfg(feature = "test-seams")]
+pub use turn_events::notices as test_turn_notices;
 #[cfg(test)]
 mod tests_dispatch_size;
 #[cfg(test)]

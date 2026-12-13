@@ -76,7 +76,10 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
                     )?,
                     rows(
                         conn,
-                        "SELECT * FROM payer_record WHERE harness=?1 AND session=?2 ORDER BY seq",
+                    "SELECT seq,attempt_id,harness,session,request_kind,step_ref,recorded_at_ms,
+                        provider,model,charge_basis,auth_selection,account_ref,outcome,
+                        provider_request_id,provider_response_id,usage_json,admission_id
+                     FROM payer_record WHERE harness=?1 AND session=?2 ORDER BY seq",
                         native,
                     )?,
                 ))

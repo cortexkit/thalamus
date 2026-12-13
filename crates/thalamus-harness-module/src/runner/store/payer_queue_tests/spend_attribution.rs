@@ -1,4 +1,5 @@
 use super::*;
+use crate::payer::report::kinds;
 use serde_json::json;
 use serde_json::Value;
 
@@ -134,4 +135,41 @@ fn payer_opencode_late_refusal_uses_held_step_but_other_leftovers_do_not() {
     let admissions = rig.admissions();
     assert_eq!(admissions["refusal"].as_deref(), Some("placement-a"));
     assert_eq!(admissions["ordinary"], None);
+}
+
+#[test]
+fn payer_rows_attribute_claude_gateway_attempts_but_never_plugin_run_ids() {
+    let rig = rig();
+    let reference = "0123456789abcdef0123456789abcdef";
+    rig.session(reference, "claude-code", "native");
+    let mut untrusted = report("plugin");
+    untrusted["run_id"] = json!("forged-run");
+    untrusted["turn_id"] = json!("forged-turn");
+    rig.report(reference, untrusted);
+
+    for (id, outcome) in [("refused", "failed"), ("stored", "completed")] {
+        let report = primary(id, 1, outcome, Some(json!({"input":5,"output":6})));
+        let Read::Billing(report) = Report::read(&report) else {
+            panic!("expected a billing report")
+        };
+        rig.store
+            .write(reference, |tx| {
+                tx.take_billing(&report, 1000, Some("run_original"))
+            })
+            .unwrap();
+    }
+    let rows = rig.outbox();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        (rows[0].run_id.as_deref(), rows[0].turn_id.as_deref()),
+        (None, None)
+    );
+    assert_eq!(rows[1].request_kind, kinds::FAILED_BEFORE_ROW);
+    assert_eq!(rows[2].request_kind, kinds::MAIN);
+    for row in &rows[1..] {
+        assert_eq!(row.run_id.as_deref(), Some("run_original"));
+        assert_eq!(row.turn_id, rows[1].turn_id);
+        assert_eq!(row.admission_id, None);
+    }
+    assert!(rows[1].turn_id.is_some());
 }

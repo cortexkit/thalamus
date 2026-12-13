@@ -489,6 +489,10 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_request_id: Option<String>,
@@ -516,10 +520,21 @@ impl Row {
             auth_selection: report.credential_id.clone(),
             account_ref: report.account_id.clone(),
             admission_id: None,
+            run_id: None,
+            turn_id: None,
             outcome: Some(report.outcome.clone()),
             provider_request_id: report.provider_request_id.clone(),
             provider_response_id: report.provider_response_id.clone(),
             usage_json: None,
+        }
+    }
+
+    pub(crate) fn attribute_run(&mut self, session_ref: &str, run_id: &str) {
+        use thalamus_harness::session_events::{SessionRef, TurnToken};
+
+        if let Ok(session) = SessionRef::try_from(session_ref) {
+            self.run_id = Some(run_id.to_owned());
+            self.turn_id = Some(TurnToken::derive(&session, run_id).into());
         }
     }
 

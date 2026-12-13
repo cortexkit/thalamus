@@ -92,6 +92,7 @@ versions as JSON, without opening a store.
 | `thalamus_import` | `thalamus-harness-module` | [Import receipts, claims, installed chats and numbered-part ranges](../crates/thalamus-harness-module/src/runner/import/store.rs) |
 | `thalamus_budget_release` | `thalamus-harness-module` | [Pending budget releases](../crates/thalamus-harness-module/src/runner/store/budget_release.sql). A release commits with a run ending or hold replacement and survives run and session erasure. |
 | `thalamus_held_steps` | `thalamus-harness-module` | [Held model steps](../crates/thalamus-harness-module/src/runner/store/held_steps.sql). A held run's step facts and placement admission commit with the step and are removed by session erasure. Older builds ignore the namespace. |
+| `thalamus_payer_pending_run` | `thalamus-harness-runner` | [Pending payer matches](../crates/thalamus-harness-runner/src/runner/store/payer_pending_run.sql). A reply's run ID is kept until its pending match is removed. Older builds can still open the main store. |
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
@@ -223,17 +224,22 @@ runner history. The check opens the store read-only. Exit codes: `0` safe, `1` r
 Who paid for each model request the module's sessions send is kept in a second SQLite
 store, `<module data folder>/payer/payer.db`, apart from `store.db`. Astrocyte reads
 this store; Thalamus is its only writer. See the
-[schema migrations](../crates/thalamus-harness-module/src/payer/store.rs) and the
+[schema migrations](../crates/thalamus-harness-runner/src/payer/store.rs) and the
 deletion rule below.
 
 - **Schema.** The `payer` namespace of that store's own `cortexkit_schema_version`
   records the migrations. Version 1 creates `payer_meta` (`schema_version` `1`,
   `incarnation`), `payer_session` and `payer_record`. Version 2 adds nullable
   `admission_id TEXT` to `payer_record`. It records version `2` in both the `payer`
-  namespace and `payer_meta.schema_version`. Existing rows get SQL NULL. This is not a chain of `store.db`, so
-  `--migration-chains` doesn't list it; a build that predates the payer store never
-  opens the file. A build that knows only schema 1 refuses a schema-2 store as
-  `payer store schema ahead`.
+  namespace and `payer_meta.schema_version`. The separate `payer_runs` namespace's
+  version 1 adds nullable `run_id TEXT` and `turn_id TEXT` without changing either
+  payer version marker. Builds that know payer schema 2 still open the store and
+  leave the new columns NULL when they insert. Pre-existing rows also have NULL in
+  both columns. Readers must check for the new columns rather than infer their
+  presence from `payer_meta.schema_version`. `--migration-chains` lists only
+  `store.db` chains. A build that predates the payer store never opens the file;
+  a build that knows only schema 1
+  refuses a schema-2 store as `payer store schema ahead`.
 - **Incarnation.** A random id written when the store is created. The store has its
   own `store.high-water` beside it. With the intact sidecar from a terminal stop,
   detected row loss gives the restored payer store a new incarnation. The repair also
@@ -286,8 +292,24 @@ deletion rule below.
   stores the same id with the hold. A matched model step's `payer_record.admission_id` stores that id,
   not the `hold_id`. New rows without a matched held step also stay NULL. The Spending
   Tracker can use the id to match spend to the hold placed under that admission.
+- **Runs and turns.** `run_id` is the runner's ID for the run that made the attempt;
+  on that runner session it opens the run through `run.status` and `run.result`.
+  `turn_id` is the same opaque ID as in that run's `turn_started` and `turn_ended`
+  [session events](harness-session-events.md#turns). It uses the runner session
+  reference, not the native `payer_record.session`. OpenCode 2 and Pi stamp every
+  attempt in a group matched to a stored reply with the reply's run, independently of
+  whether it had an admission. Claude Code uses the gateway's admitted run at send
+  time, including failed attempts with no stored reply. With `keep_warm: tool_waits`,
+  Claude Code can send a request to keep the provider cache alive while a run waits
+  for tools. That request is charged to the run when the gateway knows it is still
+  waiting at send time. Session-level warming, fork requests and reports without a
+  known run leave both columns NULL. See the
+  [head and worker capture](../crates/thalamus-harness-module/test-vectors/payer-runs-v1/).
 - **Deletion.** A finished session's rows are deleted once Astrocyte's `watermark.get`
   is at or past each row's `recorded_at_ms` plus 60 seconds; its `payer_session` row
-  goes with its last row. A live session's rows stay.
+  goes with its last row. The run and turn IDs are on the payer row and go with it.
+  A live session's rows stay.
 - **Retention in `store.db`.** A retired session's queued reports go out to the outbox
-  as leftovers, and its queue rows are erased with its other content tables.
+  as leftovers, and its queue rows are erased with its other content tables. A pending
+  reply's run link is in its own additive namespace and is deleted with the pending
+  reply on match, expiry or retirement.

@@ -3107,6 +3107,12 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
+    async fn bill_attempt(&self, session_ref: &str, report: Value, run_id: Option<&str>) {
+        if let Some(runner) = self.runner() {
+            runner.take_billing_report_for_run(session_ref, &report, run_id);
+        }
+    }
+
     async fn rate_limited(
         &self,
         session_ref: &str,
@@ -3646,10 +3652,11 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn run_active(&self, session_ref: &str) -> bool {
-        self.runner()
-            .and_then(|runner| runner.admitted_run(session_ref).ok().flatten())
-            .is_some()
+    fn warm_run(&self, session_ref: &str) -> Option<String> {
+        self.runner()?
+            .admitted_run(session_ref)
+            .ok()?
+            .map(|run| run.run_id)
     }
 
     fn warm_dir(&self, session_ref: &str) -> Option<std::path::PathBuf> {

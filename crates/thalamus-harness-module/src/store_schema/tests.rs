@@ -33,7 +33,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_stream_discard', 'thalamus_media_boundary',
                                   'thalamus_legacy_discard', 'thalamus_tool_call_prune',
                                   'thalamus_retirement_erase', 'thalamus_delivery_session_index',
-                                  'thalamus_import', 'thalamus_budget_release', 'thalamus_held_steps')
+                                  'thalamus_import', 'thalamus_budget_release', 'thalamus_held_steps',
+                                  'thalamus_payer_pending_run')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -104,6 +105,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_import".into(), 1),
         ("thalamus_budget_release".into(), 1),
         ("thalamus_held_steps".into(), 1),
+        ("thalamus_payer_pending_run".into(), 1),
     ])
 }
 
@@ -168,7 +170,11 @@ fn held_steps_chain_does_not_change_the_previous_builds_chains() {
     store.with_conn_fenced(|_| Ok(())).unwrap();
     let before = store.with_read(|conn| Ok(versions(conn))).unwrap();
     let schema = store.with_read(|conn| Ok(stored_schema(conn))).unwrap();
-    crate::store_schema::migrate(&store).unwrap();
+    let (name, chain) = crate::store_schema::CHAINS
+        .iter()
+        .find(|(name, _)| *name == "thalamus_held_steps")
+        .unwrap();
+    thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
     store.with_conn_fenced(|tx| {
         tx.execute("INSERT INTO harness_runner_held_step VALUES ('s','m','ref','r',1,'p','m','{}','a')", [])?;
         Ok(())
@@ -197,6 +203,63 @@ fn held_steps_chain_does_not_change_the_previous_builds_chains() {
 }
 
 #[test]
+fn payer_pending_run_chain_allows_the_previous_main_store_open_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let descriptor = serde_json::from_value(tests::ack(&path).storage.unwrap()).unwrap();
+    let store = crate::removals::open(&descriptor).unwrap();
+    let previous = &crate::store_schema::CHAINS[..14];
+    for (name, chain) in previous {
+        thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
+    }
+    store.with_conn_fenced(|_| Ok(())).unwrap();
+    let schema = store.with_read(|conn| Ok(stored_schema(conn))).unwrap();
+    crate::store_schema::migrate(&store).unwrap();
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "INSERT INTO harness_runner_payer_awaiting VALUES ('s','response','step',23);
+         INSERT INTO harness_runner_payer_pending_run VALUES ('s','response','run');",
+            )
+        })
+        .unwrap();
+    drop(store);
+
+    let reopened = crate::removals::open(&descriptor).unwrap();
+    for (name, chain) in previous {
+        thalamus_high_water::restore_install::apply(&reopened, name, chain).unwrap();
+    }
+    let mut after = reopened.with_read(|conn| Ok(stored_schema(conn))).unwrap();
+    after.retain(|(_, name, _)| name != "harness_runner_payer_pending_run");
+    assert_eq!(after, schema);
+    reopened
+        .with_conn_fenced(|tx| {
+            assert_eq!(
+                tx.execute(
+                    "DELETE FROM harness_runner_payer_awaiting WHERE session_ref='s'",
+                    []
+                )?,
+                1
+            );
+            assert_eq!(
+                tx.query_row(
+                    "SELECT COUNT(*) FROM harness_runner_payer_pending_run",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                0
+            );
+            // The previous writer uses the unchanged four-column table and need not create a link.
+            tx.execute(
+                "INSERT INTO harness_runner_payer_awaiting VALUES ('s','response','other-step',24)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");
@@ -208,6 +271,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_import");
     previous.remove("thalamus_budget_release");
     previous.remove("thalamus_held_steps");
+    previous.remove("thalamus_payer_pending_run");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -290,6 +354,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_media_boundary"
                         | "harness_runner_move_stream"
                         | "harness_runner_move_stream_id"
+                        | "harness_runner_payer_pending_run"
                         | "harness_runner_pending_import"
                         | "harness_runner_tool_call_prune"
                         | "harness_runner_retirement_erase"
@@ -323,6 +388,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_media_boundary",
             "harness_runner_move_stream",
             "harness_runner_move_stream_id",
+            "harness_runner_payer_pending_run",
             "harness_runner_pending_import",
             "harness_runner_retirement_erase",
             "harness_runner_routing_admissions",

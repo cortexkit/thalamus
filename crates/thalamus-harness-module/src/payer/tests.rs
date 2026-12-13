@@ -842,6 +842,78 @@ fn payer_schema_two_migrates_schema_one_and_records_the_held_row_sample() {
 }
 
 #[test]
+fn payer_runs_columns_allow_previous_payer_chain_to_open_and_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, high_water) = payer_in(dir.path());
+    let mut attributed = row("new", "ses_1");
+    attributed.run_id = Some("run_sample".into());
+    attributed.turn_id = Some("11111111111111111111111111111111".into());
+    assert_eq!(
+        store::insert(&db, &high_water, &[attributed], 7)
+            .unwrap()
+            .new,
+        1
+    );
+    high_water.close().unwrap();
+    drop((high_water, db));
+
+    let path = store::path(dir.path());
+    let previous = cortexkit_store::open_sqlite(&cortexkit_store::StorageDescriptor {
+        module_id: crate::MODULE_ID.into(),
+        storage_namespace: format!("{}-payer", crate::MODULE_ID),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap();
+    let chain = previous.migrate("payer", &store::MIGRATIONS[..2]).unwrap();
+    assert_eq!(chain.recorded, 2);
+    assert!(!chain.store_ahead());
+    previous
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO payer_record(attempt_id,harness,session,request_kind,step_ref,
+                recorded_at_ms,provider,model,charge_basis,auth_selection,account_ref,
+                outcome,provider_request_id,provider_response_id,usage_json,admission_id)
+             VALUES ('old','opencode','ses_1','main','msg_old',8,'anthropic','model',NULL,
+                'vault',NULL,'completed',NULL,NULL,NULL,NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    previous
+        .with_read(|conn| {
+            let version: String = conn.query_row(
+                "SELECT value FROM payer_meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(version, "2");
+            let mut query =
+                conn.prepare("SELECT attempt_id,run_id,turn_id FROM payer_record ORDER BY seq")?;
+            let rows = query
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].0, "new");
+            assert_eq!(rows[0].1.as_deref(), Some("run_sample"));
+            assert_eq!(rows[0].2, Some("11111111111111111111111111111111".into()));
+            assert_eq!(rows[1], ("old".to_owned(), None, None));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn opening_payer_store_discards_retired_bus_rows_only_and_is_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let incarnation = {
@@ -985,7 +1057,10 @@ fn rows_of_done_sessions_go_only_once_the_watermark_passes_them() {
     let (db, high_water) = payer_in(dir.path());
     store::declare(&db, "opencode", "ses_done", Some("astrocyte-test"), 500).unwrap();
     store::declare(&db, "opencode", "ses_live", None, 500).unwrap();
-    store::insert(&db, &high_water, &[row("a", "ses_done")], 1_000).unwrap();
+    let mut attributed = row("a", "ses_done");
+    attributed.run_id = Some("run_retired".into());
+    attributed.turn_id = Some("22222222222222222222222222222222".into());
+    store::insert(&db, &high_water, &[attributed], 1_000).unwrap();
     store::insert(&db, &high_water, &[row("b", "ses_done")], 2_000).unwrap();
     store::insert(&db, &high_water, &[row("c", "ses_live")], 1_000).unwrap();
     let done = |harness: &str, session: &str| harness == "opencode" && session == "ses_done";

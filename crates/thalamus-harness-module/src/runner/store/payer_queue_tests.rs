@@ -15,6 +15,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+#[path = "payer_queue_tests/runs_sample.rs"]
+mod runs_sample;
 #[path = "payer_queue_tests/spend_attribution.rs"]
 mod spend_attribution;
 
@@ -127,13 +129,13 @@ impl Rig {
         };
         let now = self.clock.load(Ordering::SeqCst);
         self.store
-            .write(reference, |tx| tx.take_billing(&report, now))
+            .write(reference, |tx| tx.take_billing(&report, now, None))
             .unwrap();
     }
 
     fn stored(&self, reference: &str, mid: &str, row: Value) {
         self.store
-            .write(reference, |tx| tx.payer_on_step(mid, &row))
+            .write(reference, |tx| tx.payer_on_step(mid, &row, None))
             .unwrap();
     }
 
@@ -324,8 +326,8 @@ fn payer_cache_split_vectors_are_recorded_through_the_real_intake() {
         assert!(rig.queued(&reference).is_empty());
         assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 1);
 
-        // Read every stored column, not the in-memory row. Check that admission_id is
-        // null, then compare the sample published before that column existed.
+        // Read every stored column, not the in-memory row. Check the nullable columns
+        // added since this sample was published, then compare its original projection.
         let mut stored = rig
             .payer_db
             .with_read(|conn| {
@@ -349,10 +351,12 @@ fn payer_cache_split_vectors_are_recorded_through_the_real_intake() {
         assert_eq!(stored["request_kind"], "main");
         assert_eq!(stored["step_ref"], step);
         assert_eq!(stored["usage_json"], json!(expected));
-        assert_eq!(
-            stored.as_object_mut().unwrap().remove("admission_id"),
-            Some(Value::Null)
-        );
+        for column in ["admission_id", "run_id", "turn_id"] {
+            assert_eq!(
+                stored.as_object_mut().unwrap().remove(column),
+                Some(Value::Null)
+            );
+        }
         let bytes = serde_json::to_vec_pretty(&stored).unwrap();
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&bytes)));
         if rewrite {

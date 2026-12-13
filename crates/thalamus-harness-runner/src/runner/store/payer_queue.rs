@@ -7,6 +7,8 @@
 //! - `harness_runner_payer_awaiting`: Pi rows stored before their report arrived, by
 //!   provider response id, and recent unmatched OpenCode errors with counts, by step
 //!   key under a reserved prefix. Both are pruned on the same waiting window.
+//! - `harness_runner_payer_pending_run`: the run of a pending reply when it is known.
+//!   The link is deleted with the pending reply.
 //! - `harness_runner_payer_outbox`: payer rows decided and not yet written to the payer
 //!   store, in the order they were decided. Keyed by attempt, not by session: a row
 //!   decided as its session retires is still written.
@@ -145,29 +147,48 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Keep a stored reply's run beside its pending match, even if the run has no hold
+    /// or the transcript is cut before the report arrives. Deleting the match also
+    /// deletes its run link, including when a rollback build handles the match.
+    fn remember_payer_run(&self, key: &str, run_id: Option<&str>) -> rusqlite::Result<()> {
+        if let Some(run_id) = run_id {
+            self.tx.execute(
+                "INSERT OR REPLACE INTO harness_runner_payer_pending_run
+                 (session_ref,response_id,run_id) VALUES (?1,?2,?3)",
+                params![self.session_ref, key, run_id],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Validate against all retained runs of this session, not today's active hold.
     /// The report can arrive after the run ends or routing replaces its hold. Runs are
     /// read newest first (`harness_runner_run_order`), so the lookup stops at the run that
     /// placed the token, usually the session's newest, instead of reading every run a
     /// long session kept.
-    fn claude_step_admission(
+    fn claude_step_placement(
         &self,
         token: &str,
         credential: &str,
-    ) -> rusqlite::Result<Option<String>> {
+    ) -> rusqlite::Result<Option<(String, String)>> {
         self.tx.prepare_cached(
-            "SELECT placement.value->>'admission_id'
+            "SELECT run.run_id, placement.value->>'admission_id'
              FROM harness_runner_run AS run, json_each(run.summary, '$.spend_checks.claude_placements') AS placement
              WHERE run.session_ref=?1 AND placement.key=?2 AND placement.value->>'credential_id'=?3
              ORDER BY run.seq DESC
              LIMIT 1",
-        )?.query_row(params![self.session_ref, token, credential], |row| row.get(0)).optional()
+        )?.query_row(params![self.session_ref, token, credential], |row| Ok((row.get(0)?, row.get(1)?))).optional()
     }
 
     /// Take a billing report of this session, received at `now`: a row-less kind goes out
     /// at once; a Claude Code request goes out tied to its own `request-id`; an OpenCode 2
     /// or Pi `primary` waits for its row.
-    pub fn take_billing(&self, report: &Report, now: u64) -> rusqlite::Result<()> {
+    pub fn take_billing(
+        &self,
+        report: &Report,
+        now: u64,
+        gateway_run: Option<&str>,
+    ) -> rusqlite::Result<()> {
         let Some((harness, session)) = self.payer_host()? else {
             tracing::debug!(target: "payer", session = %self.session_ref,
                 "a billing report names no session the payer store covers; dropped");
@@ -180,7 +201,11 @@ impl Tx<'_> {
         };
         match class {
             Class::RowLess(kind) => {
-                self.payer_out(&[Row::row_less(report, harness, &session, kind)])
+                let mut row = Row::row_less(report, harness, &session, kind);
+                if let Some(run_id) = gateway_run.filter(|_| harness == CLAUDE_CODE) {
+                    row.attribute_run(self.session_ref, run_id);
+                }
+                self.payer_out(&[row])
             }
             // The gateway's own report: Claude Code stores a reply it got, whole or cut,
             // under the response's `request-id`, so the row names it at once. A request
@@ -193,24 +218,29 @@ impl Tx<'_> {
             // stays empty: it only ever holds the header.
             Class::Primary if harness == CLAUDE_CODE => {
                 let stored = report.completed() || report.outcome == names::CUT;
-                let row = if stored {
+                let placement = match report.step_token.as_deref() {
+                    Some(token) => self.claude_step_placement(token, &report.credential_id)?,
+                    None => None,
+                };
+                let mut row = if stored {
                     let step_ref = report
                         .provider_request_id
                         .clone()
                         .or_else(|| report.provider_response_id.clone());
                     let mut row = Row::main(report, harness, &session, step_ref);
-                    if let Some(token) = report
-                        .step_token
-                        .as_deref()
-                        .filter(|_| row.step_ref.is_some())
-                    {
+                    if row.step_ref.is_some() {
                         row.admission_id =
-                            self.claude_step_admission(token, &report.credential_id)?;
+                            placement.as_ref().map(|(_, admission)| admission.clone());
                     }
                     row
                 } else {
                     Row::row_less(report, harness, &session, kinds::FAILED_BEFORE_ROW)
                 };
+                if let Some(run_id) =
+                    gateway_run.or_else(|| placement.as_ref().map(|(run, _)| run.as_str()))
+                {
+                    row.attribute_run(self.session_ref, run_id);
+                }
                 self.payer_out(&[row])
             }
             Class::Primary
@@ -301,22 +331,24 @@ impl Tx<'_> {
         let Some(response) = &report.provider_response_id else {
             return Ok(());
         };
-        let step_ref: Option<String> = self
+        let pending: Option<(String, Option<String>)> = self
             .tx
             .query_row(
-                "SELECT step_ref FROM harness_runner_payer_awaiting WHERE session_ref=?1 AND response_id=?2",
+                "SELECT step_ref,run_id FROM harness_runner_payer_awaiting
+                 LEFT JOIN harness_runner_payer_pending_run USING(session_ref,response_id)
+                 WHERE session_ref=?1 AND response_id=?2",
                 params![self.session_ref, response],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(step_ref) = step_ref {
+        if let Some((step_ref, run_id)) = pending {
             self.tx.execute(
                 "DELETE FROM harness_runner_payer_awaiting WHERE session_ref=?1 AND response_id=?2",
                 params![self.session_ref, response],
             )?;
             // The row was stored first, so its hint is already built. Matching now records
             // the payer row and does not republish the hint, so this cache is not attached.
-            let _matched = self.pi_match(response, &step_ref, None)?;
+            let _matched = self.pi_match(response, &step_ref, None, run_id.as_deref())?;
         }
         Ok(())
     }
@@ -361,12 +393,18 @@ impl Tx<'_> {
         selected: usize,
         end: End<'_>,
         admission_id: Option<String>,
+        run_id: Option<&str>,
     ) -> rusqlite::Result<()> {
         let Some(first) = group.first() else {
             return Ok(());
         };
         let mut rows = matching::group_rows(group, selected, end);
         rows[selected].admission_id = admission_id;
+        if let Some(run_id) = run_id {
+            for row in &mut rows {
+                row.attribute_run(self.session_ref, run_id);
+            }
+        }
         self.payer_out(&rows)?;
         self.tx.execute(
             "DELETE FROM harness_runner_payer_report WHERE session_ref=?1 AND request_group=?2",
@@ -384,6 +422,7 @@ impl Tx<'_> {
         response: &str,
         step_ref: &str,
         mid: Option<&str>,
+        run_id: Option<&str>,
     ) -> rusqlite::Result<Option<StepCache>> {
         let queued = self.payer_queued()?;
         let Some(group) = queued
@@ -402,11 +441,18 @@ impl Tx<'_> {
             .position(|item| item.report.provider_response_id.as_deref() == Some(response))
             .unwrap_or(members.len() - 1);
         let cache = StepCache::matched(&members[last].report);
-        let admission_id = match mid {
-            Some(mid) => self.held_step_admission(mid)?,
-            None => self.held_step_admission_by_ref(step_ref)?,
+        let held = match mid {
+            Some(mid) => self.held_step_placement(mid)?,
+            None => self.held_step_placement_by_ref(step_ref)?,
         };
-        self.payer_resolve(members, last, End::Matched(step_ref), admission_id)?;
+        let (held_run, admission_id) = held.unzip();
+        self.payer_resolve(
+            members,
+            last,
+            End::Matched(step_ref),
+            admission_id,
+            run_id.or(held_run.as_deref()),
+        )?;
         Ok(Some(cache))
     }
 
@@ -415,7 +461,12 @@ impl Tx<'_> {
     /// OpenCode 2 and Pi steps are matched here; the gateway names Claude Code's itself.
     /// Nothing is done while the payer store isn't open. Matching is not limited to hosts
     /// in `payer.declare`.
-    pub fn payer_on_step(&self, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
+    pub fn payer_on_step(
+        &self,
+        mid: &str,
+        row: &Value,
+        run_id: Option<&str>,
+    ) -> rusqlite::Result<StepCache> {
         let Some(payer) = self.payer else {
             return Ok(StepCache::Uncovered);
         };
@@ -423,8 +474,8 @@ impl Tx<'_> {
             return Ok(StepCache::Uncovered);
         };
         match harness {
-            OPENCODE => self.opencode2_step(payer, mid, row),
-            PI => self.pi_step(payer, mid, row),
+            OPENCODE => self.opencode2_step(payer, mid, row, run_id),
+            PI => self.pi_step(payer, mid, row, run_id),
             _ => Ok(StepCache::Uncovered),
         }
     }
@@ -437,7 +488,7 @@ impl Tx<'_> {
         }
         for row in rows.iter().filter(|row| row["type"] == "assistant") {
             if let Some(mid) = row["id"].as_str().filter(|mid| !mid.is_empty()) {
-                self.payer_on_step(mid, row)?;
+                self.payer_on_step(mid, row, None)?;
             }
         }
         self.payer_flush(None)
@@ -455,17 +506,21 @@ impl Tx<'_> {
         counts: RowCounts,
         response_id: Option<&str>,
         now: u64,
+        run_id: Option<&str>,
     ) -> rusqlite::Result<()> {
         let key = format!("{OPENCODE_AWAITING_PREFIX}{mid}");
         let data = AwaitingOpenCode {
             counts,
             response_id: response_id.map(str::to_owned),
         };
-        self.tx.execute(
+        let added = self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_payer_awaiting(session_ref,response_id,step_ref,stored_at_ms)
              VALUES (?1,?2,?3,?4)",
             params![self.session_ref, key, super::encode(&data)?, now as i64],
         )?;
+        if added != 0 {
+            self.remember_payer_run(&key, run_id)?;
+        }
         self.tx.execute(
             "DELETE FROM harness_runner_payer_awaiting WHERE session_ref=?1 AND response_id IN (
                 SELECT response_id FROM harness_runner_payer_awaiting
@@ -489,7 +544,8 @@ impl Tx<'_> {
     ) -> rusqlite::Result<bool> {
         let cutoff = now.saturating_sub(crate::payer::WAIT_MS);
         let mut query = self.tx.prepare(
-            "SELECT response_id,step_ref FROM harness_runner_payer_awaiting
+            "SELECT response_id,step_ref,run_id FROM harness_runner_payer_awaiting
+             LEFT JOIN harness_runner_payer_pending_run USING(session_ref,response_id)
              WHERE session_ref=?1 AND response_id>=?2 AND response_id<?3 AND stored_at_ms>?4
              ORDER BY stored_at_ms,response_id LIMIT ?5",
         )?;
@@ -501,11 +557,17 @@ impl Tx<'_> {
                 cutoff as i64,
                 OPENCODE_AWAITING_LIMIT
             ],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
         )?;
         let mut agreed = None;
         for row in rows {
-            let (key, data) = row?;
+            let (key, data, run_id) = row?;
             let data: AwaitingOpenCode = super::decode(&data)?;
             if !matching::agrees(report, &data.counts) {
                 continue;
@@ -516,22 +578,26 @@ impl Tx<'_> {
                 .zip(data.response_id.as_deref())
             {
                 Some((reported, stored)) if reported == stored => {
-                    agreed = Some(key);
+                    agreed = Some((key, run_id));
                     break;
                 }
                 Some(_) => continue,
-                None if agreed.is_none() => agreed = Some(key),
+                None if agreed.is_none() => agreed = Some((key, run_id)),
                 None => {}
             }
         }
-        let Some(key) = agreed else {
+        let Some((key, run_id)) = agreed else {
             return Ok(false);
         };
         let mid = &key[OPENCODE_AWAITING_PREFIX.len()..];
         // The step's hint is already built. Tie only this send to the existing reply;
         // other reports for the request can still be waiting for their own fate.
         let mut row = Row::main(report, OPENCODE, session, Some(mid.to_owned()));
-        row.admission_id = self.held_step_admission(mid)?;
+        let (held_run, admission_id) = self.held_step_placement(mid)?.unzip();
+        row.admission_id = admission_id;
+        if let Some(run_id) = run_id.or(held_run) {
+            row.attribute_run(self.session_ref, &run_id);
+        }
         self.payer_out(&[row])?;
         self.tx.execute(
             "DELETE FROM harness_runner_payer_awaiting WHERE session_ref=?1 AND response_id=?2",
@@ -540,7 +606,13 @@ impl Tx<'_> {
         Ok(true)
     }
 
-    fn opencode2_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
+    fn opencode2_step(
+        &self,
+        payer: &Payer,
+        mid: &str,
+        row: &Value,
+        run_id: Option<&str>,
+    ) -> rusqlite::Result<StepCache> {
         let groups = matching::groups(self.payer_queued()?);
         let response_id = row["provider_response_id"]
             .as_str()
@@ -550,7 +622,7 @@ impl Tx<'_> {
         let row = RowCounts::opencode2(row);
         let decision = matching::on_row(&groups, &row, response_id, reply_errored);
         if reply_errored && !row.is_zero() && !matches!(decision, Decision::Matched { .. }) {
-            self.opencode2_remember_error(mid, row, response_id, payer.now())?;
+            self.opencode2_remember_error(mid, row, response_id, payer.now(), run_id)?;
         }
         match decision {
             Decision::Nothing => Ok(StepCache::NoReport),
@@ -564,7 +636,7 @@ impl Tx<'_> {
                 for members in &groups {
                     let id = members[0].group;
                     if leftovers.contains(&id) {
-                        self.payer_resolve(members, members.len() - 1, End::Leftover, None)?;
+                        self.payer_resolve(members, members.len() - 1, End::Leftover, None, None)?;
                     } else if id == group {
                         let selected = &members[report].report;
                         if agreeing > 1 {
@@ -574,11 +646,13 @@ impl Tx<'_> {
                                 "multiple billing reports agree with the stored row; selected one send");
                         }
                         cache = StepCache::matched(selected);
+                        let (held_run, admission_id) = self.held_step_placement(mid)?.unzip();
                         self.payer_resolve(
                             members,
                             report,
                             End::Matched(mid),
-                            self.held_step_admission(mid)?,
+                            admission_id,
+                            run_id.or(held_run.as_deref()),
                         )?;
                     }
                 }
@@ -594,13 +668,19 @@ impl Tx<'_> {
                     attempt_id = %members[last].report.attempt_id,
                     report = ?members[last].report.total(), row = ?row,
                     "no queued billing report agrees with the stored row; the oldest goes out unmatched");
-                self.payer_resolve(members, last, End::Unmatched, None)?;
+                self.payer_resolve(members, last, End::Unmatched, None, None)?;
                 Ok(StepCache::NoReport)
             }
         }
     }
 
-    fn pi_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
+    fn pi_step(
+        &self,
+        payer: &Payer,
+        mid: &str,
+        row: &Value,
+        run_id: Option<&str>,
+    ) -> rusqlite::Result<StepCache> {
         let Some(response) = row["message"]["responseId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -612,7 +692,7 @@ impl Tx<'_> {
         else {
             return Ok(StepCache::NoReport);
         };
-        if let Some(matched) = self.pi_match(response, &step_ref, Some(mid))? {
+        if let Some(matched) = self.pi_match(response, &step_ref, Some(mid), run_id)? {
             return Ok(matched);
         }
         // The report hasn't come yet: the row waits for it, for as long as a report waits
@@ -623,6 +703,7 @@ impl Tx<'_> {
              VALUES (?1,?2,?3,?4)",
             params![self.session_ref, response, step_ref, payer.now() as i64],
         )?;
+        self.remember_payer_run(response, run_id)?;
         Ok(StepCache::NoReport)
     }
 
@@ -651,7 +732,7 @@ impl Tx<'_> {
                 .unwrap_or(0);
             let row_may_come = under_way_since.is_some_and(|since| newest >= since);
             if cutoff.is_none_or(|cutoff| newest <= cutoff && !row_may_come) {
-                self.payer_resolve(&members, members.len() - 1, End::Leftover, None)?;
+                self.payer_resolve(&members, members.len() - 1, End::Leftover, None, None)?;
             }
         }
         self.tx.execute(
@@ -857,6 +938,17 @@ impl Runner {
     /// Take a routing report of `session_ref` that is a billing report, and say whether it
     /// was one. A billing report is never handed on to routing, whatever becomes of it.
     pub fn take_billing_report(&self, session_ref: &str, report: &Value) -> bool {
+        self.take_billing_report_for_run(session_ref, report, None)
+    }
+
+    /// Only the in-process Claude Code gateway can pass a run here. The routing wire
+    /// reports no run id: a plugin cannot choose a run to bill.
+    pub fn take_billing_report_for_run(
+        &self,
+        session_ref: &str,
+        report: &Value,
+        gateway_run: Option<&str>,
+    ) -> bool {
         // Every billing report taken is logged with its attempt id, also the ones that
         // write no row: when a request ends up without a payer row, these lines say
         // whether its report never arrived or arrived and was set aside.
@@ -885,7 +977,7 @@ impl Runner {
         let now = payer.now();
         if let Err(error) = self
             .store
-            .write(session_ref, |tx| tx.take_billing(&report, now))
+            .write(session_ref, |tx| tx.take_billing(&report, now, gateway_run))
         {
             tracing::warn!(target: "payer", session = %session_ref, %error,
                 "a billing report could not be queued; its request goes without a payer row");

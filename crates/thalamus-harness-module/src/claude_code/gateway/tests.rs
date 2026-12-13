@@ -127,6 +127,7 @@ struct Sessions {
     /// others are used.
     admissions: Mutex<VecDeque<Admission>>,
     calls: Mutex<Vec<(String, Value)>>,
+    billed_runs: Mutex<Vec<Option<String>>>,
     outcomes: Mutex<Vec<(String, ResponseOutcome)>>,
     /// Every typed rate-limit report, with its session and sequence.
     limits: Mutex<Vec<(String, u64, RateLimited)>>,
@@ -282,6 +283,15 @@ impl GatewaySessions for Sessions {
             .unwrap()
             .push((session_ref.to_owned(), request));
         Value::Null
+    }
+
+    async fn bill_attempt(&self, session_ref: &str, report: Value, run_id: Option<&str>) {
+        self.billed_runs
+            .lock()
+            .unwrap()
+            .push(run_id.map(str::to_owned));
+        self.route_account(session_ref, json!({"op": "report", "report": report}))
+            .await;
     }
 
     async fn main_account_for(
@@ -2988,7 +2998,7 @@ fn spend_limit() -> cortexkit_role_budget::SpendLimitReached {
 
 /// A main-thread step names its run and its messages' digest when it asks for an account,
 /// and is checked against the spending limits on the lease that sends it. The step's token
-/// goes on its billing report.
+/// goes on its billing report; the run ID travels separately on the internal callback.
 #[tokio::test]
 async fn a_step_the_spending_limits_allow_goes_out_with_its_token_on_the_billing_report() {
     use crate::claude_code::spend_gate::{messages_digest, Answer};
@@ -3012,10 +3022,12 @@ async fn a_step_the_spending_limits_allow_goes_out_with_its_token_on_the_billing
     );
     assert_eq!(
         *rig.sessions.spend_checks.lock().unwrap(),
-        [(run, digest, Some(ONE.to_owned()))]
+        [(run.clone(), digest, Some(ONE.to_owned()))]
     );
     let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
     assert_eq!(billed["step_token"], "tok-1", "{billed}");
+    assert_eq!(*rig.sessions.billed_runs.lock().unwrap(), [Some(run)]);
+    assert!(billed.get("run_id").is_none());
     assert!(rig.sessions.spend_pauses.lock().unwrap().is_empty());
 }
 

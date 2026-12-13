@@ -63,6 +63,14 @@ UPDATE payer_meta SET value='2' WHERE key='schema_version';",
     },
 ];
 
+// Keep the payer chain at version 2 so older builds can still open and write the store.
+const RUNS_NAMESPACE: &str = "payer_runs";
+const RUNS_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: "ALTER TABLE payer_record ADD COLUMN run_id TEXT;
+ALTER TABLE payer_record ADD COLUMN turn_id TEXT;",
+}];
+
 /// The payer store's one counter family: every `payer_record` row inserted is counted on
 /// it, so the restore check sees a copy older than the rows it handed out.
 pub(crate) const ROWS: thalamus_high_water::Family = thalamus_high_water::Family {
@@ -109,6 +117,12 @@ pub fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Er
     crate::removals::flush_checkpoints_fully(&store)?;
     if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
         return Err("payer store schema ahead".into());
+    }
+    if store
+        .migrate(RUNS_NAMESPACE, RUNS_MIGRATIONS)?
+        .store_ahead()
+    {
+        return Err("payer runs schema ahead".into());
     }
     crate::fact_events::enable_payer(&store)?;
     // Payer bus facts have no reader. A rollback build would only publish these
@@ -239,8 +253,8 @@ pub fn insert(
                 "INSERT OR IGNORE INTO payer_record(attempt_id, harness, session, request_kind,
                     step_ref, recorded_at_ms, provider, model, charge_basis, auth_selection,
                     account_ref, outcome, provider_request_id, provider_response_id, usage_json,
-                    admission_id)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                    admission_id, run_id, turn_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     row.attempt_id,
                     row.harness,
@@ -258,6 +272,8 @@ pub fn insert(
                     row.provider_response_id,
                     row.usage_json,
                     row.admission_id,
+                    row.run_id,
+                    row.turn_id,
                 ],
             )?;
             written += new;

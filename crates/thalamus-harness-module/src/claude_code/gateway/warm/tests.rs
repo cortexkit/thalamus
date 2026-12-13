@@ -77,6 +77,7 @@ struct Sessions {
     root: Mutex<Option<PathBuf>>,
     reports: Mutex<Vec<Value>>,
     billed: Mutex<Vec<Value>>,
+    billed_runs: Mutex<Vec<Option<String>>>,
 }
 
 #[async_trait]
@@ -116,9 +117,15 @@ impl GatewaySessions for Sessions {
 
     fn spend_paused(&self, _session_ref: &str) {}
 
-    async fn route_account(&self, _session_ref: &str, request: Value) -> Value {
-        self.billed.lock().unwrap().push(request["report"].clone());
+    async fn route_account(&self, _session_ref: &str, _request: Value) -> Value {
         Value::Null
+    }
+    async fn bill_attempt(&self, _session_ref: &str, report: Value, run_id: Option<&str>) {
+        self.billed_runs
+            .lock()
+            .unwrap()
+            .push(run_id.map(str::to_owned));
+        self.billed.lock().unwrap().push(report);
     }
     fn warm_policy(&self, _session_ref: &str) -> Option<Cache> {
         self.policy.lock().unwrap().clone()
@@ -126,8 +133,10 @@ impl GatewaySessions for Sessions {
     fn warmable(&self, _session_ref: &str) -> bool {
         !self.ended.load(Ordering::SeqCst)
     }
-    fn run_active(&self, _session_ref: &str) -> bool {
-        self.running.load(Ordering::SeqCst)
+    fn warm_run(&self, _session_ref: &str) -> Option<String> {
+        self.running
+            .load(Ordering::SeqCst)
+            .then(|| "tool-run".to_owned())
     }
     fn warm_report(&self, _session_ref: &str, report: Value) {
         self.reports.lock().unwrap().push(report);
@@ -313,6 +322,7 @@ async fn a_due_warm_resends_the_last_request_and_keeps_the_cache() {
     assert_eq!(billed[0]["request_kind"], "keep_warm");
     assert_eq!(billed[0]["outcome"], "completed");
     assert_eq!(billed[0]["credential_id"], ONE);
+    assert_eq!(*rig.sessions.billed_runs.lock().unwrap(), [None]);
     assert_eq!(billed[0]["usage"]["cache_read"], 100_000);
     assert_eq!(
         billed[0]["cache"],
@@ -372,6 +382,11 @@ async fn tool_waits_warms_only_while_the_run_is_in_progress() {
     assert_eq!(rig.provider.received.lock().unwrap().len(), 1);
     let kept = rig.clock_of().unwrap();
     assert_eq!(kept.warms, 1);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        *rig.sessions.billed_runs.lock().unwrap(),
+        [Some("tool-run".into())]
+    );
     // The run ended: the next due warm stops, and the runner is told why.
     rig.sessions.running.store(false, Ordering::SeqCst);
     rig.clock.store(kept.due(), Ordering::SeqCst);

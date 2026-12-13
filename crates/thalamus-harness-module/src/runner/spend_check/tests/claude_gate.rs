@@ -403,7 +403,7 @@ async fn claude_payer_validates_delayed_tokens_against_the_stored_session_and_cr
         rig.f
             .runner
             .store
-            .write(session, |tx| tx.take_billing(&report, 1_000_000))
+            .write(session, |tx| tx.take_billing(&report, 1_000_000, None))
             .unwrap();
         let stamped: Option<String> = rig.f.runner.store.snapshot(session, |tx| {
             tx.tx.query_row("SELECT json_extract(row,'$.admission_id') FROM harness_runner_payer_outbox WHERE attempt_id=?1", [attempt], |row| row.get(0))

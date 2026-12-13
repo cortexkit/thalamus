@@ -454,6 +454,13 @@ pub trait GatewaySessions: Send + Sync {
     /// takes it as it takes the plugins' reports, for the session's active run.
     async fn route_account(&self, session_ref: &str, request: Value) -> Value;
 
+    /// Billing from this gateway carries the run it actually sent under, not a run id
+    /// supplied by a host plugin or looked up after the response.
+    async fn bill_attempt(&self, session_ref: &str, report: Value, _run_id: Option<&str>) {
+        self.route_account(session_ref, json!({"op": "report", "report": report}))
+            .await;
+    }
+
     /// The provider's 429 proved exhaustion of the routed account or a usage window.
     async fn rate_limited(&self, _session_ref: &str, _sequence: u64, _limit: RateLimited) {}
 
@@ -561,11 +568,11 @@ pub trait GatewaySessions: Send + Sync {
         false
     }
 
-    /// Whether the session has a run in progress: it hasn't ended, so between its model
+    /// The session's run in progress: it hasn't ended, so between its model
     /// requests it waits on a tool call (or on an account for its next request). A run
     /// asking `keep_warm: "tool_waits"` is warmed only then.
-    fn run_active(&self, _session_ref: &str) -> bool {
-        false
+    fn warm_run(&self, _session_ref: &str) -> Option<String> {
+        None
     }
 
     /// A cache report about the session (`cache_touch` from a warm, `cache_warm_stopped`),
@@ -1615,8 +1622,8 @@ async fn serve(
                         hosted,
                         &chosen,
                         model,
-                        status,
-                        response.headers(),
+                        &response,
+                        main_step.map(|step| step.run_id),
                         step_token.as_deref(),
                     )
                     .refused();
@@ -1650,8 +1657,8 @@ async fn serve(
         hosted,
         &chosen,
         model,
-        status.as_u16(),
-        response.headers(),
+        &response,
+        main_step.map(|step| step.run_id),
         step_token.as_deref(),
     );
     // A 400's body is read for the provider's words on a length refusal; a 401 or 403 from

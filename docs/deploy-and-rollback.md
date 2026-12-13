@@ -127,6 +127,12 @@ adds `payer_record.admission_id` when it opens the store. A build that knows onl
 1 then refuses the store as `payer store schema ahead`. The restore procedure is in
 [Spending limits and payer schema 2](#spending-limits-and-payer-schema-2).
 
+**Payer run and turn IDs do not change the payer schema version.** The `payer_runs` chain
+adds nullable columns without advancing the `payer` chain or the schema marker.
+A schema-2 rollback build reads and writes the same database, leaving the new columns
+NULL on rows it writes. Before placing a build that writes those columns, check Astrocyte's
+join with the [payer Runs sample](../crates/thalamus-harness-module/test-vectors/payer-runs-v1/).
+
 Keep the currently placed binary as the rollback copy, then run, for the module's
 live store:
 

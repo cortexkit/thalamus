@@ -339,14 +339,23 @@ impl Warmer {
         // No real request is on its way: a run in progress waits on a tool call (or on an
         // account for its next request); with none, the run has ended.
         let mode = policy.as_ref().map_or(KeepWarm::Off, Cache::keep_warm);
-        if mode == KeepWarm::ToolWaits && !self.sessions.run_active(&session_ref) {
+        let run_id = (mode == KeepWarm::ToolWaits)
+            .then(|| self.sessions.warm_run(&session_ref))
+            .flatten();
+        if mode == KeepWarm::ToolWaits && run_id.is_none() {
             return self.stop(&session_ref, Some(generation), Some(reasons::RUN_ENDED));
         }
         let Ok(body) = warm_body(&request.body) else {
             return self.stop(&session_ref, Some(generation), Some(reasons::UNSUPPORTED));
         };
         match self
-            .send(&session_ref, &request, body.into(), clock.ttl_ms)
+            .send(
+                &session_ref,
+                &request,
+                body.into(),
+                clock.ttl_ms,
+                run_id.as_deref(),
+            )
             .await
         {
             Outcome::Kept => {
@@ -406,6 +415,7 @@ impl Warmer {
         request: &KeptRequest,
         body: Bytes,
         ttl_ms: u64,
+        run_id: Option<&str>,
     ) -> Outcome {
         let mut lease = match self.vault.lease(&request.account, false).await {
             Ok(lease) => lease,
@@ -420,6 +430,10 @@ impl Warmer {
             };
             // The usage is read from the response, so it must come uncompressed.
             headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+            // Leasing can overlap the run's end. Attribute only if the same run is
+            // still waiting when this attempt goes out, never to its successor.
+            let attempt_run =
+                run_id.filter(|run| self.sessions.warm_run(session_ref).as_deref() == Some(*run));
             let response = match self
                 .sender
                 .send(&lease.upstream, &request.path, headers, body.clone())
@@ -441,6 +455,7 @@ impl Warmer {
             };
             self.bill(
                 session_ref,
+                attempt_run,
                 payer::warm(
                     &lease,
                     &request.model,
@@ -481,11 +496,15 @@ impl Warmer {
     }
 
     /// Hand a warm's payer row to the runner, on its own task like a real request's.
-    fn bill(&self, session_ref: &str, report: Value) {
-        let (sessions, session_ref) = (self.sessions.clone(), session_ref.to_owned());
+    fn bill(&self, session_ref: &str, run_id: Option<&str>, report: Value) {
+        let (sessions, session_ref, run_id) = (
+            self.sessions.clone(),
+            session_ref.to_owned(),
+            run_id.map(str::to_owned),
+        );
         tokio::spawn(async move {
             sessions
-                .route_account(&session_ref, json!({"op": "report", "report": report}))
+                .bill_attempt(&session_ref, report, run_id.as_deref())
                 .await;
         });
     }

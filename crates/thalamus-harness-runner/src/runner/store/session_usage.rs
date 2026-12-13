@@ -69,7 +69,7 @@ impl Tx<'_> {
         // left queued (OpenCode 2) and is not put on the hint: the hint is not held for
         // the report, and not republished when the report arrives. A payer fault never
         // costs the step its record.
-        let cache = match self.payer_on_step(step.mid, step.row) {
+        let cache = match self.payer_on_step(step.mid, step.row, Some(step.run_id)) {
             Ok(cache) => cache,
             Err(error) => {
                 tracing::warn!(target: "payer", session = %self.session_ref, %error,
