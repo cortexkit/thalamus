@@ -23,6 +23,7 @@ mod deferred;
 mod forward;
 mod generate;
 mod native;
+pub mod native_forward;
 mod payer;
 mod provider_error;
 mod request;
@@ -260,6 +261,7 @@ async fn serve(
     request: Request<Incoming>,
 ) -> Result<Response<Body>, Refusal> {
     let run = &registration.session.run;
+    let user_agent = request.headers().get(hyper::header::USER_AGENT).cloned();
     match (
         request.method(),
         request.uri().path(),
@@ -331,6 +333,7 @@ async fn serve(
             model: run.route_id.clone(),
             body,
         },
+        user_agent.as_ref(),
     )
     .await
 }

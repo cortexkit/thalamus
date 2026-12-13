@@ -2,27 +2,34 @@ use std::io;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
-use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::header::CONTENT_TYPE;
+use http_body_util::{BodyExt, Full};
+use hyper::header::{HeaderValue, CONTENT_TYPE};
 use hyper::{Method, Request, Response};
 use serde_json::{json, Value};
 
-use super::{generate, Account, Refusal};
+use super::{generate, Account, Body, Refusal};
 use crate::Error;
 
 #[async_trait::async_trait]
 pub trait Forward: Send + Sync {
-    /// Send the rendered request for this account and project, returning the raw
-    /// streaming upstream response. Any provider token stays inside the implementation.
-    async fn send(&self, call: ForwardCall<'_>) -> Result<Response<Incoming>, Refusal>;
+    /// Send the rendered request for this account and project, returning the upstream's
+    /// streaming response with its body decoded. Any provider token stays inside the
+    /// implementation.
+    async fn send(&self, call: ForwardCall<'_>) -> Result<Response<Body>, Refusal>;
 }
 
 pub struct ForwardCall<'a> {
+    pub session_ref: &'a str,
     pub project: &'a str,
     pub route_id: &'a str,
     pub body: &'a Value,
     pub account: &'a Account,
+    /// The `User-Agent` the agent sent on its request to the gateway.
+    pub user_agent: Option<&'a HeaderValue>,
+    /// This send repeats the last one of the same request (after a wait or a refusal).
+    pub retry: bool,
+    /// Google refused the account's last token: read one the vault has renewed.
+    pub fresh: bool,
 }
 
 /// Send to a synthetic upstream at a loopback socket address without following redirects.
@@ -49,7 +56,7 @@ impl SyntheticForward {
 
 #[async_trait::async_trait]
 impl Forward for SyntheticForward {
-    async fn send(&self, call: ForwardCall<'_>) -> Result<Response<Incoming>, Refusal> {
+    async fn send(&self, call: ForwardCall<'_>) -> Result<Response<Body>, Refusal> {
         let payload = json!({"project": call.project, "model": call.route_id, "input": call.body});
         let upstream = Request::builder()
             .method(Method::POST)
@@ -57,9 +64,11 @@ impl Forward for SyntheticForward {
             .header(CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(payload.to_string())))
             .expect("a loopback socket address forms a valid HTTP URI");
-        tokio::time::timeout(generate::UPSTREAM_TIMEOUT, self.client.request(upstream))
-            .await
-            .map_err(|_| generate::upstream_unavailable())?
-            .map_err(|_| generate::upstream_unavailable())
+        let response =
+            tokio::time::timeout(generate::UPSTREAM_TIMEOUT, self.client.request(upstream))
+                .await
+                .map_err(|_| generate::upstream_unavailable())?
+                .map_err(|_| generate::upstream_unavailable())?;
+        Ok(response.map(|body| body.map_err(super::BoxError::from).boxed_unsync()))
     }
 }

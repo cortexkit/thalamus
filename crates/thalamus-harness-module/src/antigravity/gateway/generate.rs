@@ -1,8 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use http_body_util::Full;
 use hyper::header::{CONTENT_TYPE, RETRY_AFTER};
 use hyper::{Response, StatusCode};
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -41,6 +40,7 @@ pub(super) async fn serve(
     state: &State,
     registration: &Registration,
     request: ModelRequest,
+    user_agent: Option<&hyper::header::HeaderValue>,
 ) -> Result<Response<Body>, Refusal> {
     let deps = &state.deps;
     let session = &registration.session;
@@ -67,6 +67,7 @@ pub(super) async fn serve(
     let mut receipt = receipt(state, &account, ReceiptRead::Current).await?;
     let mut refreshed = false;
     let mut backed_off = 0;
+    let mut sent = false;
     loop {
         check_live(registration)?;
         let admission_id = if class == RequestClass::Planner {
@@ -79,10 +80,14 @@ pub(super) async fn serve(
         let response = deps
             .forward
             .send(ForwardCall {
+                session_ref: &session.session_ref,
                 project: &receipt.project,
                 route_id: &rendered.model,
                 body: &rendered.body,
                 account: &account,
+                user_agent,
+                retry: std::mem::replace(&mut sent, true),
+                fresh: refreshed,
             })
             .await?;
         let status = response.status();
@@ -115,14 +120,9 @@ pub(super) async fn serve(
 
         let retry = retry_wait(&response);
         drop(attempt);
-        let body = tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            Limited::new(response.into_body(), MAX_ERROR_BYTES).collect(),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map_or_else(Bytes::new, |collected| collected.to_bytes());
+        let body = super::native_forward::collect(response, MAX_ERROR_BYTES)
+            .await
+            .unwrap_or_default();
         match provider_error::classify(status, &body) {
             Outcome::Exhausted { resets_at_ms } => {
                 let refusal = Refusal::new(
@@ -235,7 +235,7 @@ fn check_live(registration: &Registration) -> Result<(), Refusal> {
     }
 }
 
-fn retry_wait(response: &Response<Incoming>) -> Duration {
+fn retry_wait<B>(response: &Response<B>) -> Duration {
     response
         .headers()
         .get(RETRY_AFTER)

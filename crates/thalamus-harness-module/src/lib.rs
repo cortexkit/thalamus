@@ -87,6 +87,7 @@ pub(crate) mod scenario_copy;
 pub use thalamus_harness_runner::session_events;
 pub mod session_rows;
 pub mod staging;
+mod upstream_tls;
 use thalamus_harness_runner::store_schema;
 pub mod vault_relay;
 pub mod wire;

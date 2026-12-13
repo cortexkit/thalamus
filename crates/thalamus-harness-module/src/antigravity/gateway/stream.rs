@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
-use hyper::body::{Frame, Incoming};
+use hyper::body::Frame;
 use serde_json::Value;
 
 use super::{Body, BoxError};
@@ -12,7 +12,7 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct Lines {
-    body: Incoming,
+    body: Body,
     chunk: Bytes,
     line: Vec<u8>,
 }
@@ -46,7 +46,7 @@ impl Lines {
 
 /// Observe usage before emitting each event. The observer is dropped on EOF, stream
 /// error, or reader cancellation, even if the agent never polls the response body.
-pub(super) fn relay(body: Incoming, observe: impl FnMut(&Value, bool) + Send + 'static) -> Body {
+pub(super) fn relay(body: Body, observe: impl FnMut(&Value, bool) + Send + 'static) -> Body {
     let lines = Lines {
         body,
         chunk: Bytes::new(),

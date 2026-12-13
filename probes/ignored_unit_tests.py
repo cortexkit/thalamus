@@ -1297,8 +1297,6 @@ WINDOWS_ONLY = {
 # The Antigravity gateway currently has only a synthetic loopback upstream. These
 # checks name the unimplemented native transport pieces; none opens a connection.
 DEFERRED_ANTIGRAVITY_UPSTREAM = {
-    "thalamus-harness-module antigravity::gateway::deferred::native_request_matches_capture",
-    "thalamus-harness-module antigravity::gateway::deferred::native_upstream_connection_is_implemented",
     "thalamus-harness-module antigravity::gateway::deferred::route_ids_match_reference_table",
 }
 

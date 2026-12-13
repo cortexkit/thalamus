@@ -214,11 +214,29 @@ mod tests {
     #[test]
     fn steps_rise_strictly_even_within_a_millisecond() {
         let first = Step::next(None, 1_000);
-        assert_eq!(first, Step { at_ms: 1_000, index: 0 });
+        assert_eq!(
+            first,
+            Step {
+                at_ms: 1_000,
+                index: 0
+            }
+        );
         let same_ms = Step::next(Some(first), 1_000);
-        assert_eq!(same_ms, Step { at_ms: 1_001, index: 1 });
+        assert_eq!(
+            same_ms,
+            Step {
+                at_ms: 1_001,
+                index: 1
+            }
+        );
         let later = Step::next(Some(same_ms), 5_000);
-        assert_eq!(later, Step { at_ms: 5_000, index: 2 });
+        assert_eq!(
+            later,
+            Step {
+                at_ms: 5_000,
+                index: 2
+            }
+        );
     }
 
     /// The envelope has the capture's keys in the capture's order, top level, request and
@@ -242,7 +260,10 @@ mod tests {
             "MODEL_PLACEHOLDER_M532",
             &body,
             &conversation,
-            Step { at_ms: 1_700_000_000_000, index: 2 },
+            Step {
+                at_ms: 1_700_000_000_000,
+                index: 2,
+            },
         )
         .unwrap();
         let text = String::from_utf8(bytes).unwrap();
