@@ -35,6 +35,8 @@ pub struct State {
     /// Conformance stops wait for the requested prefix, not merely for the sent request.
     pub stopped_streams: std::collections::BTreeMap<String, usize>,
     pub held_prefixes: std::collections::BTreeSet<String>,
+    /// Delay the prefix too, until the reader has seen a durable frame and is attached.
+    pub midstream_prefix_holds: std::collections::BTreeSet<String>,
     pub dispatch_keys: BTreeMap<String, Vec<String>>,
     pub dispatch_pins: BTreeMap<String, Option<String>>,
     pub changed_tool_definition: bool,

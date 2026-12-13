@@ -173,6 +173,65 @@ impl Route {
         let mut stream = route.stream.lock().await;
         rpc(&mut stream, route.channel, route.epoch, 1000, body).await
     }
+
+    /// Dedicated reader for cases that need one subscription to span a model hold.
+    /// Read complete transport frames in the task; a timed wait for the next event
+    /// must not cancel a partially read frame.
+    pub async fn record(self, params: Value) -> Result<Recording, HarnessError> {
+        let mut stream = self.stream.into_inner();
+        send(
+            &mut stream,
+            FrameType::Request,
+            self.channel,
+            self.epoch,
+            1001,
+            json!({"method":"session.subscribe","params":params}),
+        )
+        .await
+        .map_err(|error| HarnessError::new(error.message))?;
+        let (sender, events) = tokio::sync::mpsc::channel(128);
+        let task = tokio::spawn(async move {
+            loop {
+                let result = match receive(&mut stream, 1001).await {
+                    Ok(frame) if frame.header.ty == FrameType::StreamData => {
+                        serde_json::from_slice(&frame.body).map_err(failure)
+                    }
+                    Ok(frame) => Err(failure(format!(
+                        "subscription ended with {:?}: {}",
+                        frame.header.ty,
+                        String::from_utf8_lossy(&frame.body)
+                    ))),
+                    Err(error) => Err(error),
+                };
+                let ended = result.is_err();
+                if sender.send(result).await.is_err() || ended {
+                    break;
+                }
+            }
+        });
+        Ok(Recording { events, task })
+    }
+}
+
+pub struct Recording {
+    events: tokio::sync::mpsc::Receiver<Result<Value, RouteFailure>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Recording {
+    pub async fn next(&mut self) -> Result<Value, HarnessError> {
+        self.events
+            .recv()
+            .await
+            .ok_or_else(|| HarnessError::new("subscription reader closed"))?
+            .map_err(|error| HarnessError::new(error.message))
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 #[async_trait::async_trait]
 impl RunnerRoute for Route {

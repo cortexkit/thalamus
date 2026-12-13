@@ -992,6 +992,13 @@ impl Subject {
         harness_env["THALAMUS_TEST_RETENTION_CLOCK_FILE"] = json!(root.join(RETENTION_CLOCK_FILE));
         harness_env["THALAMUS_TEST_READER_WATERMARK_FILE"] =
             json!(root.join(READER_WATERMARK_FILE));
+        if std::env::var_os("THALAMUS_TEST_BLOCK_ORDER").as_deref() == Some("1".as_ref()) {
+            harness_env["THALAMUS_TEST_BLOCK_ORDER"] = json!("1");
+            if std::env::var_os("KIT_BLOCK_ORDER_CAPTURE").is_some() {
+                harness_env["THALAMUS_TEST_BLOCK_ORDER_GAP_SESSION"] =
+                    json!(native::session_reference(block_order::GAP_SESSION)?);
+            }
+        }
         if self.host == Host::Pi {
             super::pi::stage(root, &self.repo, &self.model.address)?;
             harness_env["HOME"] = json!(root.join("home"));
@@ -1288,6 +1295,15 @@ impl Harness for Subject {
 
 #[async_trait::async_trait]
 impl LlmRunnerSubject for Subject {
+    async fn block_order_observation(
+        &self,
+        handle: &Instance,
+        request: cortexkit_role_llm_runner::live::LiveSubscribeRequest,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::block_order::Observation>, HarnessError>
+    {
+        block_order::observe(self, handle, request).await.map(Some)
+    }
+
     fn serves_harnesses(&self) -> Option<Vec<String>> {
         let manifest = serde_json::to_value(thalamus_harness_module::wire::manifest(None)).ok()?;
         let harnesses = manifest.pointer("/role_declarations/routing~1v1/runner/harnesses")?;
@@ -3328,6 +3344,9 @@ impl LlmRunnerSubject for Subject {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+#[path = "block_order.rs"]
+mod block_order;
 
 /// The file, in an instance's root, holding the time of the module's forks' idle clock in
 /// Unix milliseconds (the module's `THALAMUS_TEST_FORK_CLOCK_FILE`, read on every fork

@@ -2410,6 +2410,19 @@ impl Runner {
             return Err("expired");
         }
         let block_order = self.block_order_on(&record.harness);
+        #[cfg(feature = "test-support")]
+        if block_order
+            && std::env::var_os("THALAMUS_TEST_BLOCK_ORDER_GAP_SESSION").as_deref()
+                == Some(std::ffi::OsStr::new(session))
+        {
+            // Model a host event-stream gap for one private session: native storage
+            // and durable controls still arrive, but no host display frame makes it in.
+            batch.gap |= batch
+                .batch
+                .iter()
+                .any(|frame| frame["kind"] == "block_started");
+            batch.batch.retain(|frame| frame["kind"] == "control");
+        }
         if !block_order && !batch.batch.is_empty() {
             batch.batch.retain(|frame| frame["kind"] != "block_started");
             if batch.batch.is_empty() && !batch.gap {

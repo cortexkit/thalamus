@@ -1,0 +1,567 @@
+//! Collects ordered frames over real daemon routes while the loopback model is held.
+use super::{error, model, Host, Instance, Subject};
+use crate::route::{Recording, Route};
+use cortexkit_role_harness::HarnessError;
+use cortexkit_role_llm_runner::{
+    display::DisplayPage, live::LiveSubscribeRequest, read::ReadPage, subscribe::SubscribeFrom,
+};
+use cortexkit_role_llm_runner_conformance::{
+    block_order::{Observation, Replay, ReplaySource, StoredMessage},
+    LlmRunnerSubject, Reply, RunnerRoute, Script, ScriptedPart, ScriptedToolCall, ScriptedTurn,
+};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::time::timeout;
+
+const WORDS: &str = "Ordered reply";
+const FINAL: &str = "All done";
+const WITHDRAWN: &str = "Draft before cancellation";
+pub(super) const GAP_SESSION: &str = "cf-block-order-display-gap";
+
+struct ModelGate {
+    shared: model::Shared,
+    model: String,
+}
+
+impl ModelGate {
+    async fn arm(subject: &Subject, session: &str) -> Result<Self, HarnessError> {
+        let model = subject.model(session);
+        subject.hold_next_model_step(session).await?;
+        let shared = subject.model.shared.clone();
+        {
+            let mut state = shared.0.lock().unwrap();
+            state.midstream_models.insert(model.clone());
+            state.midstream_prefix_holds.insert(model.clone());
+        }
+        Ok(Self { shared, model })
+    }
+
+    fn open_prefix(&self) {
+        self.shared
+            .0
+            .lock()
+            .unwrap()
+            .midstream_prefix_holds
+            .remove(&self.model);
+        self.shared.1.notify_all();
+    }
+}
+
+impl Drop for ModelGate {
+    fn drop(&mut self) {
+        let mut state = self.shared.0.lock().unwrap();
+        state.midstream_prefix_holds.remove(&self.model);
+        state.midstream_models.remove(&self.model);
+        state.model_holds.remove(&self.model);
+        drop(state);
+        self.shared.1.notify_all();
+    }
+}
+
+async fn request(route: &Route, method: &str, params: Value) -> Result<Value, HarnessError> {
+    match route
+        .request(method, params)
+        .await
+        .map_err(|e| error(e.message))?
+    {
+        Reply::Response(value) => Ok(value),
+        other => Err(error(format!("{method}: {other:?}"))),
+    }
+}
+
+async fn through(
+    recording: &mut Recording,
+    frames: &mut Vec<Value>,
+    label: &str,
+    done: impl Fn(&[Value]) -> bool,
+) -> Result<(), HarnessError> {
+    timeout(Duration::from_secs(60), async {
+        while !done(frames) {
+            frames.push(recording.next().await?);
+        }
+        Ok::<_, HarnessError>(())
+    })
+    .await
+    .map_err(|_| error(format!("waiting for {label}; observed {frames:?}")))?
+}
+
+async fn snapshot(recording: &mut Recording) -> Result<Vec<Value>, HarnessError> {
+    let mut frames = Vec::new();
+    through(recording, &mut frames, "attach reset", |frames| {
+        frames
+            .iter()
+            .any(|frame| frame["event"]["type"] == "display_reset")
+    })
+    .await?;
+    // The provider stays paused, so only the already-buffered snapshot
+    // follows the reset. A quiet stream marks the end; there is no wire end marker.
+    while let Ok(frame) = timeout(Duration::from_millis(500), recording.next()).await {
+        frames.push(frame?);
+    }
+    Ok(frames)
+}
+
+fn live_events(frames: &[Value]) -> Vec<Value> {
+    // The base subscription also reports queue/delivery bookkeeping records with
+    // `runner_event` but no llm-runner live event. Keep them in the reader capture,
+    // but give the kit only its live-event lane, without touching any event payload.
+    frames
+        .iter()
+        .filter(|frame| {
+            frame.get("event").is_some()
+                || frame["kind"] != "control"
+                || !frame["runner_event"].is_string()
+        })
+        .cloned()
+        .collect()
+}
+
+async fn stored(route: &Route, mid: &str) -> Result<(StoredMessage, Value), HarnessError> {
+    let wire = request(
+        route,
+        "session.read",
+        json!({"include_display_facts":true,"media":"descriptors"}),
+    )
+    .await?;
+    let page: ReadPage = serde_json::from_value(wire.clone()).map_err(error)?;
+    let entry = page
+        .messages
+        .into_iter()
+        .find(|entry| entry.mid == mid)
+        .ok_or_else(|| error(format!("read page has no stored message {mid}: {wire}")))?;
+    let part_keys = entry
+        .part_digests
+        .as_ref()
+        .map(|digests| digests.iter().map(|digest| digest.part.clone()).collect())
+        .or_else(|| entry.part_keys.clone())
+        .ok_or_else(|| error("read entry has neither part_digests nor part_keys"))?;
+    let display = request(route, "session.history", json!({"form":"display"})).await?;
+    let page: DisplayPage = serde_json::from_value(display).map_err(error)?;
+    let display = page
+        .messages
+        .into_iter()
+        .find(|entry| entry.mid == mid)
+        .ok_or_else(|| error(format!("display page has no stored message {mid}")))?;
+    Ok((StoredMessage::new(entry, display, part_keys), wire))
+}
+
+pub(super) async fn observe(
+    subject: &Subject,
+    handle: &Instance,
+    request_options: LiveSubscribeRequest,
+) -> Result<Observation, HarnessError> {
+    let name = subject.current_case.lock().unwrap().clone();
+    let session = &format!("cf-{name}-tool");
+    let stamp = subject.owner_stamp();
+    let route = subject.session_route(handle, session, &stamp).await?;
+    let arguments = json!({"marker":"ordered-tool"});
+    subject
+        .install_script(
+            session,
+            Script {
+                turns: vec![
+                    ScriptedTurn::new(vec![
+                        ScriptedPart::Text(String::new()),
+                        ScriptedPart::Text(WORDS.into()),
+                        ScriptedPart::ToolCall(ScriptedToolCall {
+                            tool_call_id: "call_ordered".into(),
+                            tool: "conformance_echo".into(),
+                            arguments: arguments.clone(),
+                            result: json!({"marker":"ordered-result"}),
+                            hold: true,
+                        }),
+                    ]),
+                    ScriptedTurn::new(vec![ScriptedPart::Text(FINAL.into())]),
+                ],
+            },
+        )
+        .await?;
+
+    let gate = ModelGate::arm(subject, session).await?;
+    let opts = request_options.with_live_ids(subject.host == Host::Pi);
+    let mut first = opts.clone();
+    first.from = Some(SubscribeFrom::Start);
+    let mut live = subject
+        .session_route(handle, session, &stamp)
+        .await?
+        .record(serde_json::to_value(first).map_err(error)?)
+        .await?;
+    let mut params = Value::Object(subject.send_fields(session, true));
+    params["send_id"] = json!("ordered-reply");
+    params["prompt"] = json!("Write a short reply and call the echo tool.");
+    request(&route, "session.send", params).await?;
+
+    let mut frames = Vec::new();
+    through(
+        &mut live,
+        &mut frames,
+        "a durable cursor before the model prefix",
+        |frames| frames.iter().any(|frame| frame["cursor"].is_object()),
+    )
+    .await?;
+    gate.open_prefix();
+    through(
+        &mut live,
+        &mut frames,
+        "model text before the held terminal marker",
+        |frames| {
+            frames.iter().any(|frame| {
+                frame["event"]["type"] == "text_delta" && frame["event"]["delta"] == WORDS
+            })
+        },
+    )
+    .await?;
+    // Take the cursor from a read after the host has landed the prompt, not the
+    // early admission record from before the host's session was established.
+    let before_tool = request(&route, "session.read", json!({})).await?;
+    let cursor = before_tool["head"]
+        .as_object()
+        .ok_or_else(|| error("session.read has no head before the tool call"))?
+        .clone();
+
+    let mut attach = subject
+        .session_route(handle, session, &stamp)
+        .await?
+        .record(serde_json::to_value(&opts).map_err(error)?)
+        .await?;
+    let attached = snapshot(&mut attach).await?;
+    let attach_events = live_events(&attached);
+    let replayed_control = attach_events
+        .iter()
+        .take_while(|frame| frame["kind"] == "control")
+        .count();
+    // The model is still held; consume the same prefix on the original reader that
+    // was coalesced by the attach snapshot.
+    let blocks = attached
+        .iter()
+        .filter(|frame| frame["event"]["type"] == "block_started")
+        .count();
+    through(
+        &mut live,
+        &mut frames,
+        "all attached blocks on the original reader",
+        |frames| {
+            frames
+                .iter()
+                .filter(|frame| frame["event"]["type"] == "block_started")
+                .count()
+                >= blocks
+        },
+    )
+    .await?;
+    let before_attach = frames.clone();
+    drop(attach);
+
+    subject.release_model_step(session).await?;
+    through(&mut live, &mut frames, "tool start", |frames| {
+        frames
+            .iter()
+            .any(|frame| frame["event"]["type"] == "tool_started")
+    })
+    .await?;
+    let mid = frames
+        .iter()
+        .find(|frame| frame["event"]["type"] == "tool_started")
+        .and_then(|frame| frame["event"]["mid"].as_str())
+        .ok_or_else(|| error("tool start has no mid"))?
+        .to_owned();
+    // OpenCode 2 stores its assistant and tool result together, after the tool
+    // returns. Pi and Claude Code can store the assistant while it is still running.
+    subject.release_tool_call(&arguments).await?;
+    through(
+        &mut live,
+        &mut frames,
+        "stored tool call message",
+        |frames| {
+            frames.iter().any(|frame| {
+                frame["event"]["type"] == "message_finished" && frame["event"]["mid"] == mid
+            })
+        },
+    )
+    .await?;
+    let (mut observed, mut read) = stored(&route, &mid).await?;
+    if subject.host == Host::OpenCode2 {
+        // OpenCode's display row gives the tool call and its inline result the same
+        // native key. The kit's storage check accepts only one projected part per key,
+        // so check the follow-up text message there. Its read page includes both replies.
+        through(
+            &mut live,
+            &mut frames,
+            "the final text response stored",
+            |frames| {
+                final_mid(frames).is_some_and(|mid| {
+                    frames.iter().any(|frame| {
+                        frame["event"]["type"] == "message_finished" && frame["event"]["mid"] == mid
+                    })
+                })
+            },
+        )
+        .await?;
+        (observed, read) = stored(&route, final_mid(&frames).unwrap()).await?;
+    }
+
+    let mut resume = opts.clone();
+    resume.from = Some(SubscribeFrom::After(cursor.clone()));
+    let mut replay = subject
+        .session_route(handle, session, &stamp)
+        .await?
+        .record(serde_json::to_value(&resume).map_err(error)?)
+        .await?;
+    let mut resumed = Vec::new();
+    through(
+        &mut replay,
+        &mut resumed,
+        "cursor-replayed tool start",
+        |frames| {
+            frames
+                .iter()
+                .any(|frame| frame["event"]["type"] == "tool_started")
+        },
+    )
+    .await?;
+    let live_call = frames
+        .iter()
+        .find(|frame| frame["event"]["type"] == "tool_started")
+        .unwrap();
+    let replayed_call = &resumed.last().unwrap()["event"];
+    if replayed_call["mid"] != mid
+        || replayed_call["tool_call_id"] != live_call["event"]["tool_call_id"]
+        || !replayed_call["order"].is_u64()
+        || replayed_call["order"] != live_call["event"]["order"]
+    {
+        return Err(error(format!(
+            "cursor replay changed the ordered tool start: {live_call} -> {replayed_call}"
+        )));
+    }
+    let mut replays = vec![Replay::new(
+        live_events(&before_attach),
+        attach_events,
+        ReplaySource::LiveAttach { replayed_control },
+    )];
+    if name == "block_order_reset_and_attach" {
+        match cancellation_reset(subject, handle, &opts).await {
+            Ok(replay) => replays.push(replay),
+            Err(error) => eprintln!(
+                "KIT_BLOCK_ORDER_NATURAL_RESET_UNAVAILABLE {}: {}",
+                subject.host.harness(),
+                error.message
+            ),
+        }
+    }
+    if let Some(directory) = std::env::var_os("KIT_BLOCK_ORDER_CAPTURE") {
+        let dir = std::path::PathBuf::from(directory);
+        std::fs::create_dir_all(&dir).map_err(error)?;
+        let host = subject.host.harness();
+        let sample = json!({"live":frames,"attach":attached,"read":read,
+            "cursor_from":cursor,"cursor_replay":resumed});
+        std::fs::write(
+            dir.join(format!("{host}-{name}.json")),
+            serde_json::to_vec_pretty(&sample).map_err(error)?,
+        )
+        .map_err(error)?;
+        if name == "block_order_storage" {
+            let gap = storage_after_gap(subject, handle, &opts).await?;
+            std::fs::write(
+                dir.join(format!("{host}-gap.json")),
+                serde_json::to_vec_pretty(&gap).map_err(error)?,
+            )
+            .map_err(error)?;
+        }
+    }
+    Ok(Observation::new(live_events(&frames), observed, replays))
+}
+
+fn final_mid(frames: &[Value]) -> Option<&str> {
+    frames
+        .iter()
+        .find(|frame| frame["event"]["type"] == "text_delta" && frame["event"]["delta"] == FINAL)
+        .and_then(|frame| frame["event"]["mid"].as_str())
+}
+
+async fn storage_after_gap(
+    subject: &Subject,
+    handle: &Instance,
+    opts: &LiveSubscribeRequest,
+) -> Result<Value, HarnessError> {
+    let session = GAP_SESSION;
+    let stamp = subject.owner_stamp();
+    let route = subject.session_route(handle, session, &stamp).await?;
+    subject
+        .install_script(
+            session,
+            Script {
+                turns: vec![ScriptedTurn::new(vec![ScriptedPart::Text(
+                    "Recovered at storage".into(),
+                )])],
+            },
+        )
+        .await?;
+    let gate = ModelGate::arm(subject, session).await?;
+    let mut from_start = opts.clone();
+    from_start.from = Some(SubscribeFrom::Start);
+    let mut live = subject
+        .session_route(handle, session, &stamp)
+        .await?
+        .record(serde_json::to_value(from_start).map_err(error)?)
+        .await?;
+    let mut params = Value::Object(subject.send_fields(session, true));
+    params["send_id"] = json!("storage-after-gap");
+    params["prompt"] = json!("Write a reply during an event-stream gap.");
+    let sent = request(&route, "session.send", params).await?;
+    let run = sent["run_id"]
+        .as_str()
+        .ok_or_else(|| error("send gave no run id"))?;
+    let mut live_frames = Vec::new();
+    through(
+        &mut live,
+        &mut live_frames,
+        "a durable cursor before the lost model prefix",
+        |frames| frames.iter().any(|frame| frame["cursor"].is_object()),
+    )
+    .await?;
+    gate.open_prefix();
+    through(
+        &mut live,
+        &mut live_frames,
+        "a host display gap",
+        |frames| {
+            frames
+                .iter()
+                .any(|frame| frame["event"]["type"] == "display_gap")
+        },
+    )
+    .await?;
+    if live_frames
+        .iter()
+        .any(|frame| frame["event"]["type"] == "block_started")
+    {
+        return Err(error(
+            "the model's block was announced before storage despite the gap",
+        ));
+    }
+    subject.release_model_step(session).await?;
+    through(
+        &mut live,
+        &mut live_frames,
+        "the completed run after the gap",
+        |frames| {
+            frames.iter().any(|frame| {
+                frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == run
+            })
+        },
+    )
+    .await?;
+    let mid = live_frames
+        .iter()
+        .find(|frame| frame["event"]["type"] == "block_started")
+        .and_then(|frame| frame["event"]["mid"].as_str())
+        .ok_or_else(|| {
+            error(format!(
+                "no at-storage block after the gap: {live_frames:?}"
+            ))
+        })?;
+    let (observed, read) = stored(&route, mid).await?;
+    // The kit's loss-free checker excludes the separate gap notification; the
+    // reader sample below retains the original recording including that notification.
+    let mut uninterrupted = live_events(&live_frames);
+    uninterrupted.retain(|frame| frame["event"]["type"] != "display_gap");
+    cortexkit_role_llm_runner_conformance::block_order::check_storage(&uninterrupted, &observed)
+        .map_err(error)?;
+    Ok(json!({"live":live_frames,"read":read}))
+}
+
+async fn cancellation_reset(
+    subject: &Subject,
+    handle: &Instance,
+    opts: &LiveSubscribeRequest,
+) -> Result<Replay, HarnessError> {
+    let session = "cf-block-order-cancel";
+    let stamp = subject.owner_stamp();
+    let route = subject.session_route(handle, session, &stamp).await?;
+    subject
+        .install_script(
+            session,
+            Script {
+                turns: vec![ScriptedTurn::new(vec![ScriptedPart::Text(
+                    WITHDRAWN.into(),
+                )])],
+            },
+        )
+        .await?;
+    let gate = ModelGate::arm(subject, session).await?;
+    let mut from_start = opts.clone();
+    from_start.from = Some(SubscribeFrom::Start);
+    let mut live = subject
+        .session_route(handle, session, &stamp)
+        .await?
+        .record(serde_json::to_value(from_start).map_err(error)?)
+        .await?;
+    let mut params = Value::Object(subject.send_fields(session, true));
+    params["send_id"] = json!("cancel-an-incomplete-reply");
+    params["prompt"] = json!("Write a draft.");
+    let sent = request(&route, "session.send", params).await?;
+    let run = sent["run_id"]
+        .as_str()
+        .ok_or_else(|| error("send gave no run id"))?;
+
+    let mut before = Vec::new();
+    through(
+        &mut live,
+        &mut before,
+        "a durable cursor before the cancelled response",
+        |frames| frames.iter().any(|frame| frame["cursor"].is_object()),
+    )
+    .await?;
+    gate.open_prefix();
+    through(
+        &mut live,
+        &mut before,
+        "draft words before cancellation",
+        |frames| {
+            frames.iter().any(|frame| {
+                frame["event"]["type"] == "text_delta" && frame["event"]["delta"] == WITHDRAWN
+            })
+        },
+    )
+    .await?;
+    let outcome = request(&route, "run.cancel", json!({"run_id": run, "at":"now"})).await?;
+    drop(gate);
+    let mut after = Vec::new();
+    through(
+        &mut live,
+        &mut after,
+        "the cancelled run's terminal control",
+        |frames| {
+            frames.iter().any(|frame| {
+                frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == run
+            })
+        },
+    )
+    .await?;
+    while let Ok(frame) = timeout(Duration::from_millis(500), live.next()).await {
+        after.push(frame?);
+    }
+    let page = request(&route, "session.read", json!({})).await?;
+    // The provider was stopped mid-response. The cancellation reply and the stored
+    // transcript, not the reset itself, establish whether the draft was lost.
+    if page.to_string().contains(WITHDRAWN) {
+        return Err(error(format!(
+            "the native host kept the cancelled draft: {outcome}"
+        )));
+    }
+    let reset = after
+        .into_iter()
+        .find(|frame| frame["event"]["type"] == "display_reset")
+        .ok_or_else(|| {
+            error(format!(
+                "the cancelled draft had no display_reset: {outcome}"
+            ))
+        })?;
+    Ok(Replay::new(
+        live_events(&before),
+        vec![reset],
+        ReplaySource::Reset {
+            words_withdrawn: true,
+        },
+    ))
+}

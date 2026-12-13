@@ -1094,7 +1094,7 @@ pub fn groups_for_harness(harness: &str) -> &'static [&'static str] {
 /// Whether the runner serving `harness` declares `group`.
 pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     if group == groups::BLOCK_ORDER {
-        return block_order_declared(harness, DECLARE_BLOCK_ORDER);
+        return block_order_declared(harness, declare_block_order());
     }
     if group == groups::FORK_EFFORT {
         return fork::effort::declared(harness);
@@ -1114,11 +1114,19 @@ fn as_declared(list: &[&'static str]) -> Vec<String> {
 }
 
 pub fn declared_host_groups(harness: &str) -> Vec<&'static str> {
-    declared_host_groups_with_block_order(harness, DECLARE_BLOCK_ORDER)
+    declared_host_groups_with_block_order(harness, declare_block_order())
 }
 
 // Every host must report block starts before ordered streams are advertised.
 const DECLARE_BLOCK_ORDER: bool = false;
+
+fn declare_block_order() -> bool {
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("THALAMUS_TEST_BLOCK_ORDER").as_deref() == Some("1".as_ref()) {
+        return true;
+    }
+    DECLARE_BLOCK_ORDER
+}
 
 fn block_order_declared(harness: &str, enabled: bool) -> bool {
     let groups = groups_for_harness(harness);

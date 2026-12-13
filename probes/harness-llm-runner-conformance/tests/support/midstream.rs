@@ -11,6 +11,7 @@ pub(super) struct HeldStream {
     tail: Cursor<Vec<u8>>,
     shared: Shared,
     model: String,
+    started: bool,
     released: bool,
     report_prefix: bool,
 }
@@ -25,16 +26,21 @@ impl HeldStream {
             .map(|end| {
                 // Pad with an SSE comment so tiny_http flushes the short prefix before
                 // reading the held suffix. The model client ignores the padding.
-                let comment = ":\n\n".repeat(8192);
+                let comment = ":
+
+".repeat(8192);
                 payload.insert_str(end, &comment);
                 end + comment.len()
             })
             .unwrap_or_else(|| {
-                payload
-                    .rmatch_indices("data: ")
-                    .nth(1)
-                    .expect("scripted OpenAI terminal chunk")
-                    .0
+                payload.rfind("event: message_delta
+").unwrap_or_else(|| {
+                    payload
+                        .rmatch_indices("data: ")
+                        .nth(1)
+                        .expect("scripted OpenAI terminal chunk")
+                        .0
+                })
             });
         let mut prefix = payload.as_bytes()[..end].to_vec();
         // Make the partial body larger than the HTTP writer's buffer, so its real
@@ -45,6 +51,7 @@ impl HeldStream {
             tail: Cursor::new(payload.into_bytes()[end..].to_vec()),
             shared,
             model,
+            started: false,
             released: false,
             report_prefix: prefix_end.is_some(),
         }
@@ -54,6 +61,25 @@ impl Read for HeldStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
+        }
+        if !self.started {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut state = self.shared.0.lock().unwrap();
+            while state.midstream_prefix_holds.contains(&self.model) {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the midstream prefix release was lost",
+                    ));
+                }
+                state = self
+                    .shared
+                    .1
+                    .wait_timeout(state, Duration::from_millis(100))
+                    .unwrap()
+                    .0;
+            }
+            self.started = true;
         }
         let read = self.prefix.read(buffer)?;
         if read != 0 {

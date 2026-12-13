@@ -139,6 +139,9 @@ pub fn model_provider(case: &str) -> &'static str {
             | "media_descriptors_largest_first"
             | "run_usage_counts_reported_steps"
             | "fork_answer_refuses_tool_call"
+            | "block_order_announcements"
+            | "block_order_storage"
+            | "block_order_reset_and_attach"
     ) {
         MESSAGES_PROVIDER
     } else {
