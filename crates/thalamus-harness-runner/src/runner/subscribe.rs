@@ -2,6 +2,7 @@
 use super::events::RECOVERY_WAIT;
 use super::*;
 use cortexkit_role_llm_runner::display::Limits;
+use cortexkit_role_llm_runner::live::block_kinds;
 use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
 use std::collections::HashMap;
 
@@ -199,6 +200,13 @@ pub(super) fn restart_display_gaps(
                     return Ok(true);
                 }
             }
+            // A message that showed words or blocks before it was stored, on a live path
+            // that reports no `message_started` first.
+            for (id, _) in state[DISPLAY_ACTIVE].as_object().into_iter().flatten() {
+                if tx.message_assignment(id)?.is_none() {
+                    return Ok(true);
+                }
+            }
             Ok(false)
         })?;
         if unstored {
@@ -239,6 +247,9 @@ pub struct Subscription {
     /// Where the attach snapshot falls among ordered frames: it shows the live text as
     /// of subscribing, so ordered events before this point come before it.
     attach_order: u64,
+    /// The newest durable event when the subscription opened, while its attach snapshot
+    /// hasn't gone out: a control after it comes after the snapshot.
+    attach_through: Option<Cursor>,
 }
 
 impl Runner {
@@ -403,6 +414,7 @@ impl Runner {
             attach.push(json!({"type":"display_reset"}));
         }
         let attach_order = state.order;
+        let attach_through = last.clone().filter(|_| !attach.is_empty());
         let restart_gap = requested_after
             && after.as_ref().is_some_and(|after| {
                 self.restart_display_gaps
@@ -426,6 +438,7 @@ impl Runner {
             live_ids,
             block_order,
             attach_order,
+            attach_through,
         })
     }
 
@@ -611,20 +624,19 @@ impl Runner {
             }
             if subscription.block_order && event["event"]["type"] == "message_finished" {
                 if let Some(mid) = event["event"]["mid"].as_str() {
-                    let stored = self
-                        .store
-                        .snapshot(&subscription.session_ref, |tx| tx.message_assignment(mid))?
-                        .is_some();
-                    let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-                    if states.get(&subscription.session_ref).is_some_and(|state| {
-                        state.ordered.pending.contains_key(mid)
-                            || (!stored && state.ordered.waiting_for_storage(mid))
-                    }) {
+                    if self.finish_waits(&subscription.session_ref, mid)? {
                         break;
                     }
                 }
             }
             let before = subscription.after.replace(cursor.clone());
+            if subscription
+                .attach_through
+                .as_ref()
+                .is_some_and(|through| &cursor > through)
+            {
+                event["_after_attach"] = json!(true);
+            }
             if !tool_versions && event["event"]["type"] == "tool_changed" {
                 continue;
             }
@@ -749,20 +761,59 @@ impl Runner {
                     break;
                 };
                 if subscription.block_order {
-                    let mid = event["event"]["mid"].as_str().unwrap_or_default();
-                    let call = event["event"]["tool_call_id"].as_str().unwrap_or_default();
-                    let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-                    let state = states.get(&subscription.session_ref);
-                    let order = state
-                        .and_then(|s| s.ordered.tool_order(mid, call))
-                        .or(stored_order);
-                    if let Some(order) = order {
-                        event["event"]["order"] = json!(order);
-                    } else if state.is_some_and(|s| s.ordered.waiting_for_storage(mid)) {
-                        // Keep the durable cursor before the call. A missing start can
-                        // arrive in a later batch or be supplied by storage.
-                        subscription.after = before;
-                        break;
+                    let mid = event["event"]["mid"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let call = event["event"]["tool_call_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let (live_order, unlinked, waiting) = {
+                        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                        states
+                            .get(&subscription.session_ref)
+                            .map_or((None, false, false), |s| {
+                                (
+                                    s.ordered.tool_order(&mid, &call),
+                                    s.ordered.unlinked().any(|known| *known == mid),
+                                    s.ordered.waiting_for_storage(&mid),
+                                )
+                            })
+                    };
+                    let found = match (live_order, stored_order) {
+                        (Some(order), _) => CallOrder::Known(order),
+                        // A stored reply whose live id isn't linked yet has no row: the
+                        // order its stored position suggests could still change.
+                        (None, CallOrder::Known(_)) if unlinked => CallOrder::Unknown,
+                        (None, found) => found,
+                    };
+                    let found = match found {
+                        // A missing start can arrive in a later batch or be supplied
+                        // by storage.
+                        CallOrder::Unknown if waiting => None,
+                        CallOrder::Unknown => {
+                            self.committed_call_order(&subscription.session_ref, &mid, &call)?
+                        }
+                        found => Some(found),
+                    };
+                    match found {
+                        Some(CallOrder::Known(order)) => event["event"]["order"] = json!(order),
+                        // The stored message has no orders; neither does its call.
+                        Some(CallOrder::Unordered) => {}
+                        // Keep the durable cursor before the call until its order is known.
+                        None => {
+                            subscription.after = before;
+                            break;
+                        }
+                        // Its order can no longer be known: the reader must reattach.
+                        Some(CallOrder::Unknown) => {
+                            subscription.invalidated = true;
+                            result.push(
+                                json!({"kind":"display","event":{"type":"display_gap","dropped":1}}),
+                            );
+                            break;
+                        }
                     }
                 }
                 let arguments = serde_json::to_string(&arguments)?;
@@ -790,7 +841,7 @@ impl Runner {
         // controls do, and goes out just before the first control made after it. The
         // attach snapshot falls where the subscription opened. Unordered live text
         // keeps today's place, after the page's controls.
-        let controls: Vec<(Option<u64>, Value)> = result
+        let controls: Vec<(Option<u64>, bool, Value)> = result
             .into_iter()
             .map(|mut event| {
                 // A `message_started` names the `live_id` its words streamed under only to
@@ -800,12 +851,17 @@ impl Runner {
                         event.remove("live_id");
                     }
                 }
-                (take_order(&mut event), event)
+                let after_attach = event
+                    .as_object_mut()
+                    .and_then(|event| event.remove("_after_attach"))
+                    .is_some();
+                (take_order(&mut event), after_attach, event)
             })
             .collect();
         let mut displays: Vec<(u64, Value)> = Vec::new();
         let mut block_frames = BTreeMap::new();
         let mut block_seals = BTreeMap::new();
+        let mut attached_now = false;
         // The control page may have been read before a stamp change committed. Check
         // under the same lock as the drain so new words cannot slip past that control.
         let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
@@ -827,6 +883,7 @@ impl Runner {
             }
             subscription.replay_through = None;
             let active = |mid: &str| display.is_some_and(|state| state.active.contains(mid));
+            attached_now = !subscription.attach.is_empty();
             displays.extend(
                 std::mem::take(&mut subscription.attach)
                     .into_iter()
@@ -872,34 +929,42 @@ impl Runner {
                         }
                         displays.push((order.unwrap_or(u64::MAX), json!({"kind":"display","event":event})));
                     }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(dropped)) if subscription.block_order => {
+                        // The frames after a lag start mid-stream: a start or its words
+                        // may be missing. The gap goes right after the frames trusted so
+                        // far, nothing after it is sent, and the reader must reattach.
+                        let at = displays
+                            .iter()
+                            .map(|(order, _)| *order)
+                            .filter(|order| *order != u64::MAX)
+                            .max()
+                            .map_or(0, |order| order.saturating_add(1));
+                        displays.push((at, json!({"kind":"display","event":{"type":"display_gap","dropped":dropped}})));
+                        subscription.invalidated = true;
+                        break;
+                    }
                     Err(tokio::sync::broadcast::error::TryRecvError::Lagged(dropped)) => displays.push((u64::MAX, json!({"kind":"display","event":{"type":"display_gap","dropped":dropped}}))),
                     Err(_) => break,
                 }
             }
         }
         drop(states);
-        if subscription.block_order
-            && displays
-                .iter()
-                .any(|(_, frame)| frame["event"]["_stored_blocks"] == true)
-        {
-            let stored = self
-                .store
-                .snapshot(&subscription.session_ref, flight)?
-                .map(|(_, mid)| self.stored_block_snapshot(&subscription.session_ref, &mid))
-                .transpose()?
-                .unwrap_or_default();
-            let mut rebuilt = Vec::new();
+        if attached_now {
+            subscription.attach_through = None;
+        }
+        if subscription.block_order {
+            // A reset carries the stored step's announcements as they stood when it was
+            // made; they follow it at its place in the stream.
+            let mut rebuilt = Vec::with_capacity(displays.len());
             for (at, mut frame) in displays {
-                let replay = frame["event"]
+                let stored = frame["event"]
                     .as_object_mut()
-                    .and_then(|event| event.remove("_stored_blocks"))
-                    .is_some();
+                    .and_then(|event| event.remove("_stored_frames"));
                 rebuilt.push((at, frame));
-                if replay {
+                if let Some(Value::Array(stored)) = stored {
                     rebuilt.extend(
                         stored
-                            .iter()
+                            .into_iter()
                             .map(|event| (at, json!({"kind":"display", "event":event}))),
                     );
                 }
@@ -909,7 +974,13 @@ impl Runner {
         displays.sort_by_key(|(order, _)| *order);
         let mut displays = displays.into_iter().peekable();
         let mut result: Vec<Value> = Vec::new();
-        for (mut order, control) in controls {
+        for (mut order, after_attach, control) in controls {
+            // The attach snapshot separates the replay from what came after it, whatever
+            // order a later control was given when it was made.
+            if attached_now && after_attach {
+                let barrier = subscription.attach_order.saturating_add(1);
+                order = Some(order.map_or(barrier, |order| order.max(barrier)));
+            }
             if subscription.block_order && !replaying {
                 let event = &control["event"];
                 if let Some(mid) = event["mid"].as_str() {
@@ -1210,6 +1281,47 @@ impl DisplayState {
         self.raw.retain(|(message, _), _| message != mid);
     }
 
+    /// Whether taking in these display frames can reset the display: a reset itself, or
+    /// cleaned text that no longer extends what readers were shown ([`Self::show_as`]).
+    /// Raw text and reasoning only ever grow, so only cleaned text can rewrite.
+    fn may_reset(&self, frames: &[&Value], clean: bool) -> bool {
+        let mut seen: BTreeMap<(String, PartKey), (String, String)> = BTreeMap::new();
+        for frame in frames.iter().filter(|frame| frame["kind"] == "display") {
+            let event = &frame["event"];
+            match event["type"].as_str() {
+                Some("display_reset") => return true,
+                Some("text_delta") if clean => {
+                    let (Some(id), Some(part), Some(delta)) = (
+                        event["mid"].as_str().or(event["live_id"].as_str()),
+                        event["part"].as_str(),
+                        event["delta"].as_str(),
+                    ) else {
+                        continue;
+                    };
+                    let key = (id.to_owned(), PartKey::new(part));
+                    let (raw, shown) = seen.entry(key.clone()).or_insert_with(|| {
+                        (
+                            self.raw.get(&key).cloned().unwrap_or_default(),
+                            self.parts
+                                .get(&key)
+                                .and_then(|whole| whole["delta"].as_str())
+                                .unwrap_or("")
+                                .to_owned(),
+                        )
+                    });
+                    raw.push_str(delta);
+                    let next = showable(raw, "text", clean);
+                    if !next.starts_with(shown.as_str()) {
+                        return true;
+                    }
+                    *shown = next;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Show a live part's text as the host now reports it, keyed by `mid` or, when
     /// `live`, by a `live_id`: readers get only what extends the text they were shown, or
     /// a reset and the whole text when it no longer extends it. An ordered frame carries
@@ -1271,7 +1383,7 @@ impl DisplayState {
                 Vec::new()
             };
             if !frames.is_empty() {
-                self.send_ordered(ordered::ordered_reset_frame(), order);
+                self.send_ordered(self.ordered_reset_frame(), order);
                 for frame in frames {
                     self.send_ordered(frame, order);
                 }
@@ -1536,11 +1648,22 @@ impl OpenCodeToolSession {
 
 /// One tool event's call name, input and call key ([`tool_sources`]). `None` for a call
 /// whose message no longer holds it.
-type ToolSource = Option<(String, Value, Option<String>, Option<u32>)>;
+type ToolSource = Option<(String, Value, Option<String>, CallOrder)>;
+
+/// The order of a call's block as storage gives it, for `tool_started`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallOrder {
+    Known(u32),
+    /// The call's message is stored with no orders: it could not be given orders that
+    /// agree with what was announced, so its reads carry no `part_orders` either.
+    Unordered,
+    /// Not from storage: the message isn't stored, or wasn't when the page was read.
+    Unknown,
+}
 
 /// The calls of a page's tool events, by `(mid, tool_call_id)`.
 type ToolSources = HashMap<(String, String), ToolSource>;
-type IndexedTools = (ToolSources, BTreeMap<String, Vec<u32>>);
+type IndexedTools = (ToolSources, BTreeMap<String, block_order::OrderRow>);
 
 /// The `(mid, tool_call_id)` of each tool event in `events` that needs its call's name,
 /// input and call key ([`tool_sources`]).
@@ -1583,15 +1706,15 @@ fn tool_index(
             if !stored.contains(&mid) {
                 stored.push(mid);
                 if ordered {
-                    if let Some(orders) = tx.block_orders(mid)? {
-                        holes.insert(mid.to_owned(), orders);
+                    if let Some(row) = tx.block_order_row(mid)? {
+                        holes.insert(mid.to_owned(), row);
                     }
                 }
             }
         } else {
             let found = tx
                 .live_tool(mid, call)?
-                .map(|call| (call.name, call.args, call.call_key, None));
+                .map(|call| (call.name, call.args, call.call_key, CallOrder::Unknown));
             live.insert((mid.to_owned(), call.to_owned()), found);
         }
     }
@@ -1623,15 +1746,16 @@ fn tool_sources(
         .map(|entry| serde_json::from_str(&entry.raw).map(|message| (entry.mid, message)))
         .collect::<Result<_, _>>()?;
     let mut orders = HashMap::new();
+    let mut unordered = std::collections::HashSet::new();
     if ordered {
         for (mid, message) in &messages {
             let parts = super::block_order::stored(codec.profile(), message)?;
-            let positions = holes
-                .get(mid)
-                .cloned()
-                .unwrap_or_else(|| super::block_order::identity(parts.len()).collect());
+            let Some(positions) = super::block_order::resolve(holes.get(mid), &parts).0 else {
+                unordered.insert(mid.as_str());
+                continue;
+            };
             for ((_, part), order) in parts.into_iter().zip(positions) {
-                if let Some(call) = part.call {
+                if let Some(call) = part.call.filter(|_| part.kind == block_kinds::TOOL_CALL) {
                     orders.insert((mid.as_str(), call), order);
                 }
             }
@@ -1640,12 +1764,12 @@ fn tool_sources(
     for (mid, call) in wanted_tools(events) {
         if let Some(message) = messages.get(mid) {
             let source = codec.tool_call(message, call).map(|found| {
-                (
-                    found.name,
-                    found.input,
-                    found.call_key,
-                    orders.get(&(mid, call.to_owned())).copied(),
-                )
+                let order = match orders.get(&(mid, call.to_owned())) {
+                    Some(order) => CallOrder::Known(*order),
+                    None if unordered.contains(mid) => CallOrder::Unordered,
+                    None => CallOrder::Unknown,
+                };
+                (found.name, found.input, found.call_key, order)
             });
             live.insert((mid.to_owned(), call.to_owned()), source);
         }
@@ -2030,6 +2154,9 @@ pub(super) struct AnthropicEntry<'a> {
 /// The calls of Claude Code answers stored and started, whose results aren't stored yet:
 /// by `tool_use` id, each call's key, the answer holding it and its run.
 const ANTHROPIC_CALLS: &str = "anthropic_calls";
+/// Live message ids that showed words or blocks during the current run
+/// ([`Runner::record_display_active`]).
+const DISPLAY_ACTIVE: &str = "display_active";
 
 /// Record the lifecycle of a Claude Code entry the runner just stored, keyed by the
 /// entry's id, since its body names none. Claude Code runs an answer's calls before it
@@ -2225,25 +2352,203 @@ fn anthropic_result_content_bytes(content: &Value) -> u64 {
 }
 
 impl Runner {
+    /// Whether an ordered subscriber must stop before `mid`'s `message_finished`: its
+    /// storage announcements haven't been published yet. A message whose run ended
+    /// without storing it never will be, so it is withdrawn instead of waited for.
+    fn finish_waits(&self, session: &str, mid: &str) -> Result<bool, Error> {
+        let (stored, active) = self.store.snapshot(session, |tx| {
+            Ok((
+                tx.message_assignment(mid)?.is_some(),
+                tx.live_runs::<RunRecord>()?
+                    .iter()
+                    .any(|run| run.state == "active"),
+            ))
+        })?;
+        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(state) = states.get_mut(session) else {
+            return Ok(false);
+        };
+        if state.ordered.pending.contains_key(mid) {
+            return Ok(true);
+        }
+        if stored || !state.ordered.waiting_for_storage(mid) {
+            return Ok(false);
+        }
+        if active {
+            return Ok(true);
+        }
+        state.withdraw_ordered(&[mid.to_owned()]);
+        Ok(false)
+    }
+
+    /// A `tool_started` whose order neither the live display nor the page's read gave:
+    /// read the committed order again. `None` waits for the seal of a message still
+    /// being written; `Unknown` means the order can't be known any more.
+    fn committed_call_order(
+        &self,
+        session: &str,
+        mid: &str,
+        call: &str,
+    ) -> Result<Option<CallOrder>, Error> {
+        let ((harness, row, stored, active), rows) =
+            self.store.entries_unlocked(session, |tx| {
+                let harness = tx
+                    .session::<SessionGlance>()?
+                    .map(|session| (session.harness, session.lineage));
+                let active = tx
+                    .live_runs::<RunRecord>()?
+                    .iter()
+                    .any(|run| run.state == "active");
+                let stored = tx.message_assignment(mid)?.is_some();
+                let Some((harness, lineage)) = harness.filter(|_| stored) else {
+                    return Ok(((String::new(), None, stored, active), Vec::new()));
+                };
+                let rows = tx.entry_indexes_by_mid(&lineage, &[mid])?;
+                Ok(((harness, tx.block_order_row(mid)?, stored, active), rows))
+            })?;
+        if !stored {
+            return Ok(if active {
+                None
+            } else {
+                Some(CallOrder::Unknown)
+            });
+        }
+        let Some(entry) = rows.first() else {
+            return Ok(Some(CallOrder::Unknown));
+        };
+        let codec = store::entry_codec::for_harness(&harness)?;
+        let parts =
+            super::block_order::stored(codec.profile(), &serde_json::from_str(&entry.raw)?)?;
+        let Some(orders) = super::block_order::resolve(row.as_ref(), &parts).0 else {
+            return Ok(Some(CallOrder::Unordered));
+        };
+        Ok(Some(
+            parts
+                .iter()
+                .zip(orders)
+                .find_map(|((_, block), order)| {
+                    (block.kind == block_kinds::TOOL_CALL && block.call.as_deref() == Some(call))
+                        .then_some(CallOrder::Known(order))
+                })
+                .unwrap_or(CallOrder::Unknown),
+        ))
+    }
+
+    /// Record each message id the run shows words or blocks under, durably and before
+    /// they go out, so a restart sees a message announced before it was stored on
+    /// every host's live path, also where no `message_started` precedes storage
+    /// (Claude Code's gateway, Pi's provisional ids). A run's end clears the record.
+    fn record_display_active(&self, session: &str, shown: &[&Value]) -> Result<(), &'static str> {
+        let keys: std::collections::BTreeSet<String> = shown
+            .iter()
+            .filter_map(|frame| {
+                let event = canonical_event(frame);
+                event["mid"]
+                    .as_str()
+                    .or(event["live_id"].as_str())
+                    .map(str::to_owned)
+            })
+            .collect();
+        let fresh: Vec<String> = {
+            let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+            let recorded = states.get(session).map(|state| &state.ordered.recorded);
+            keys.into_iter()
+                .filter(|key| recorded.is_none_or(|recorded| !recorded.contains(key)))
+                .collect()
+        };
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .write(session, |tx| {
+                let (_, mut state) = tx.transport()?;
+                if !state[DISPLAY_ACTIVE].is_object() {
+                    state[DISPLAY_ACTIVE] = json!({});
+                }
+                let mut changed = false;
+                for key in &fresh {
+                    if state[DISPLAY_ACTIVE][key] != true {
+                        state[DISPLAY_ACTIVE][key] = json!(true);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    tx.put_transport(&state)?;
+                }
+                Ok(())
+            })
+            .map_err(super::window::unreadable!())?;
+        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        states
+            .entry(session.to_owned())
+            .or_default()
+            .ordered
+            .recorded
+            .extend(fresh);
+        Ok(())
+    }
+
+    fn display_run_may_reset(&self, session: &str, shown: &[&Value], clean: bool) -> bool {
+        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        let empty = DisplayState::default();
+        states
+            .get(session)
+            .unwrap_or(&empty)
+            .may_reset(shown, clean)
+    }
+
+    /// The block announcements of the stored step in flight, which a reset made now
+    /// sends again after it. A failed read leaves them out rather than hold up intake.
+    fn stored_step_blocks(&self, session: &str) -> Vec<Value> {
+        self.store
+            .snapshot(session, flight)
+            .and_then(|flight| {
+                flight
+                    .map(|(_, mid)| self.stored_block_snapshot(session, &mid))
+                    .transpose()
+            })
+            .map(Option::unwrap_or_default)
+            .unwrap_or_else(|error| {
+                tracing::warn!(target: "thalamus-harness.display", session, %error,
+                    "could not read the stored step's blocks for a reset");
+                Vec::new()
+            })
+    }
+
+    /// Stored replies whose orders wait for their live id's link (`Ordered::unlinked`).
+    pub(super) fn unlinked_seals(&self, session: &str) -> std::collections::BTreeSet<String> {
+        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        states
+            .get(session)
+            .map(|state| state.ordered.unlinked().cloned().collect())
+            .unwrap_or_default()
+    }
+
     fn stored_block_snapshot(&self, session: &str, mid: &str) -> Result<Vec<Value>, Error> {
-        let ((harness, orders), rows) = self.store.entries_unlocked(session, |tx| {
+        let ((harness, row), rows) = self.store.entries_unlocked(session, |tx| {
             let Some(session) = tx.session::<SessionGlance>()? else {
                 return Ok(((String::new(), None), Vec::new()));
             };
             let rows = tx.entry_indexes_by_mid(&session.lineage, &[mid])?;
-            let orders = if rows.is_empty() {
+            let row = if rows.is_empty() {
                 None
             } else {
-                tx.block_orders(mid)?
+                tx.block_order_row(mid)?
             };
-            Ok(((session.harness, orders), rows))
+            Ok(((session.harness, row), rows))
         })?;
-        let Some(row) = rows.first().filter(|row| row.role == "assistant") else {
+        let Some(entry) = rows.first().filter(|row| row.role == "assistant") else {
             return Ok(Vec::new());
         };
+        if row.is_none() && self.unlinked_seals(session).contains(mid) {
+            return Ok(Vec::new());
+        }
         let codec = store::entry_codec::for_harness(&harness)?;
-        let parts = super::block_order::stored(codec.profile(), &serde_json::from_str(&row.raw)?)?;
-        let orders = orders.unwrap_or_else(|| super::block_order::identity(parts.len()).collect());
+        let parts =
+            super::block_order::stored(codec.profile(), &serde_json::from_str(&entry.raw)?)?;
+        let Some(orders) = super::block_order::resolve(row.as_ref(), &parts).0 else {
+            return Ok(Vec::new());
+        };
         Ok(parts
             .into_iter()
             .zip(orders)
@@ -2275,8 +2580,18 @@ impl Runner {
     }
 
     pub(super) fn reset_restart_display(&self, session: &str) {
+        let ordered = {
+            let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+            states.get(session).is_some_and(|state| state.block_order)
+        };
+        let blocks = if ordered {
+            self.stored_step_blocks(session)
+        } else {
+            Vec::new()
+        };
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
+            state.ordered.reset_blocks = blocks;
             state.canonical(&json!({"type": "display_reset"}));
         }
     }
@@ -2648,10 +2963,19 @@ impl Runner {
                     Ok(shown)
                 })
                 .map_err(super::window::unreadable!())?;
+            let clean_text = cleans_model_text(record, tags_moved);
+            let mut reset_blocks = Vec::new();
+            if block_order {
+                self.record_display_active(session, &shown)?;
+                if self.display_run_may_reset(session, &shown, clean_text) {
+                    reset_blocks = self.stored_step_blocks(session);
+                }
+            }
             let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
             let state = states.entry(session.to_owned()).or_default();
-            state.clean_text = cleans_model_text(record, tags_moved);
+            state.clean_text = clean_text;
             state.block_order = block_order;
+            state.ordered.reset_blocks = reset_blocks;
             for frame in shown {
                 if frame["kind"] == "block_started" {
                     state.ordered_start(frame);
@@ -2858,6 +3182,10 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
                 .remove("canonical_controls");
             changed = true;
         }
+    }
+    // Nothing of the ended run streams any more.
+    if let Some(object) = state.as_object_mut() {
+        changed |= object.remove(DISPLAY_ACTIVE).is_some();
     }
     if changed {
         tx.put_transport(&state)?;

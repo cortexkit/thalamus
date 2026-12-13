@@ -986,7 +986,9 @@ impl Runner {
                     )?;
                 }
                 let mut ordered_parts = Vec::new();
-                if block_order_at.is_some() {
+                // Moved or imported rows are stored history, not live activity: they get
+                // no seal, no row and no announcement.
+                if block_order_at.is_some() && !batch.historical {
                     for ((message, entry), fresh) in batch.messages.iter().zip(&decoded).zip(&fresh)
                     {
                         if !*fresh || entry.role != Some("assistant") {

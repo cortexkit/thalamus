@@ -6,6 +6,7 @@ use crate::runner::{
     block_order::{self, Block, Stored, WindowBlocks},
     store,
 };
+use cortexkit_role_llm_runner::live::block_kinds;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -21,7 +22,15 @@ impl PartKey {
 #[derive(Default)]
 pub(super) struct Ordered {
     messages: BTreeMap<String, Message>,
-    pub pending: BTreeMap<String, Stored>,
+    /// Pi replies stored before `message_started` linked their live id, with the orders
+    /// already written for them when the one live reply matched every stored part.
+    pub pending: BTreeMap<String, (Stored, Option<Vec<u32>>)>,
+    /// The block announcements of the stored step in flight, read when the display run
+    /// that may reset the display was taken in. A reset made in that run re-announces
+    /// these, the step as it stood then, not as it stands when a reader polls.
+    pub reset_blocks: Vec<Value>,
+    /// Live message ids already recorded as showing on the stream (`display_active`).
+    pub recorded: std::collections::BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -38,6 +47,9 @@ pub(in crate::runner) struct Seal {
     orders: Vec<u32>,
     mismatch: bool,
     pending: bool,
+    /// Whether `orders` go in the row now: false for a pending seal no live reply
+    /// matched, and for a link whose orders were written at first storage.
+    write: bool,
     error: Option<String>,
 }
 
@@ -60,6 +72,15 @@ impl Ordered {
         self.messages.remove(mid);
     }
 
+    /// Stored replies whose orders wait for their live id's link: no row is written for
+    /// them yet, so nothing may serve or announce an order for them.
+    pub fn unlinked(&self) -> impl Iterator<Item = &String> {
+        self.pending
+            .iter()
+            .filter(|(_, (_, written))| written.is_none())
+            .map(|(mid, _)| mid)
+    }
+
     fn unnamed(&self) -> bool {
         self.messages.values().any(|message| message.live)
     }
@@ -67,9 +88,9 @@ impl Ordered {
 
 impl Seal {
     pub(super) fn write(&mut self, tx: &store::Tx<'_>) {
-        // Pi's `message_started` links a provisional live id to the stored
-        // message id. Save the signature even before that link arrives: the
-        // cached block starts refine the orders once the two ids are linked.
+        if !self.write {
+            return;
+        }
         if let Err(error) = tx.seal_block_orders(&self.mid, &self.orders, &self.parts) {
             self.orders = block_order::identity(self.parts.len()).collect();
             self.error.get_or_insert_with(|| error.to_string());
@@ -108,6 +129,7 @@ impl Runner {
                             parts,
                             pending: false,
                             mismatch: false,
+                            write: true,
                             error: Some(error.to_string()),
                         }
                     } else {
@@ -132,14 +154,36 @@ impl Runner {
 
 impl DisplayState {
     fn plan_seal(&self, mid: &str, parts: Stored) -> Seal {
-        let pending = !self.ordered.messages.contains_key(mid) && self.ordered.unnamed();
-        let (orders, mismatch) = self.reconcile_orders(mid, &parts);
+        if self.ordered.messages.contains_key(mid) || !self.ordered.unnamed() {
+            let (orders, mismatch) = self.reconcile_orders(mid, &parts);
+            return Seal {
+                mid: mid.to_owned(),
+                parts,
+                orders,
+                mismatch,
+                pending: false,
+                write: true,
+                error: None,
+            };
+        }
+        // Stored before Pi linked its live id. Pi streams one reply at a time, so when
+        // exactly one live reply accounts for every stored part, those orders are final
+        // now. Otherwise nothing is written until the link names the reply.
+        let mut live = self.ordered.messages.iter().filter(|(_, m)| m.live);
+        let matched = match (live.next(), live.next()) {
+            (Some((id, _)), None) => {
+                let (orders, mismatch) = self.reconcile_orders(id, &parts);
+                (!mismatch).then_some(orders)
+            }
+            _ => None,
+        };
         Seal {
             mid: mid.to_owned(),
             parts,
-            orders,
-            mismatch,
-            pending,
+            write: matched.is_some(),
+            orders: matched.unwrap_or_default(),
+            mismatch: false,
+            pending: true,
             error: None,
         }
     }
@@ -164,8 +208,19 @@ impl DisplayState {
         if self.ordered.unnamed() {
             return;
         }
-        for (mid, parts) in std::mem::take(&mut self.ordered.pending) {
-            let seal = self.plan_seal(&mid, parts);
+        for (mid, (parts, written)) in std::mem::take(&mut self.ordered.pending) {
+            let seal = match written {
+                Some(orders) => Seal {
+                    mid,
+                    parts,
+                    orders,
+                    mismatch: false,
+                    pending: false,
+                    write: false,
+                    error: None,
+                },
+                None => self.plan_seal(&mid, parts),
+            };
             let at = self.next_order();
             self.seal(runner, session, harness, seal, at);
         }
@@ -262,7 +317,7 @@ impl DisplayState {
             .values()
             .any(|message| message.sent != 0)
         {
-            self.send_ordered(ordered_reset_frame(), Some(at));
+            self.send_ordered(self.ordered_reset_frame(), Some(at));
         }
     }
 
@@ -313,14 +368,22 @@ impl DisplayState {
     }
 
     pub(super) fn plan_rekey_seal(&self, live: &str, mid: &str) -> Option<Seal> {
-        let parts = self.ordered.pending.get(mid)?.clone();
-        let (orders, mismatch) = self.reconcile_orders(live, &parts);
+        let (parts, written) = self.ordered.pending.get(mid)?.clone();
+        // Orders written at first storage are final; the link only announces them.
+        let (orders, mismatch, write) = match written {
+            Some(orders) => (orders, false, false),
+            None => {
+                let (orders, mismatch) = self.reconcile_orders(live, &parts);
+                (orders, mismatch, true)
+            }
+        };
         Some(Seal {
             mid: mid.to_owned(),
             parts,
             orders,
             mismatch,
             pending: false,
+            write,
             error: None,
         })
     }
@@ -339,10 +402,13 @@ impl DisplayState {
             orders,
             mismatch,
             pending,
+            write,
             error,
         } = seal;
         if pending {
-            self.ordered.pending.insert(mid, parts);
+            self.ordered
+                .pending
+                .insert(mid, (parts, write.then_some(orders)));
             return;
         }
         self.ordered.pending.remove(&mid);
@@ -352,26 +418,80 @@ impl DisplayState {
             tracing::warn!(target: "thalamus-harness.display", session, mid, %error,
                 "could not record block order; serving stored order");
         }
-        let sent = self
+        let (sent, announced) = self
             .ordered
             .messages
             .get(&mid)
-            .map_or(0, |message| message.sent);
+            .map_or((0, None), |message| (message.sent, Some(&message.blocks)));
+        let mut frames = Vec::new();
         for ((_, block), position) in parts.iter().zip(orders) {
             if position >= sent {
-                self.send_ordered(block.frame(&mid, false, position), Some(at));
-                if let Some(whole) = self.whole_at(&mid, position) {
-                    self.send_ordered(delta_at(whole, position), Some(at));
+                frames.push(block.frame(&mid, false, position));
+                // Words held for a position go with the stored part only when the
+                // position is the part's own: an announced block it matched, or the
+                // identity a message with no unmatched part keeps. A fresh order's
+                // number is not a host position.
+                let own =
+                    announced.is_some_and(|blocks| blocks.contains_key(&position)) || !mismatch;
+                if let Some(whole) = self
+                    .whole_at(&mid, position)
+                    .filter(|whole| own && held_for(whole, block))
+                {
+                    frames.push(delta_at(whole, position));
                 }
             }
+        }
+        for frame in frames {
+            self.send_ordered(frame, Some(at));
         }
         self.ordered.messages.remove(&mid);
         self.send_ordered(json!({"type":"_block_order_sealed", "mid":mid}), Some(at));
     }
+
+    /// Withdraw ordered messages that will never be stored (their run ended): readers
+    /// drop their announcements, and a held finish no longer waits for a seal.
+    pub(super) fn withdraw_ordered(&mut self, mids: &[String]) {
+        let mut announced = false;
+        for mid in mids {
+            if let Some(message) = self.ordered.messages.remove(mid) {
+                announced |= message.sent != 0;
+            }
+        }
+        if announced {
+            let at = self.next_order();
+            self.send_ordered(
+                json!({"type":"display_reset", "_stored_frames":[]}),
+                Some(at),
+            );
+            for mid in mids {
+                self.send_ordered(json!({"type":"_block_order_sealed", "mid":mid}), Some(at));
+            }
+        }
+    }
 }
 
-pub(super) fn ordered_reset_frame() -> Value {
-    json!({"type":"display_reset", "_stored_blocks":true})
+/// Whether held words fit the block: words of its kind and, for a call, its call id.
+fn held_for(whole: &Value, block: &Block) -> bool {
+    match whole["type"].as_str() {
+        Some("text_delta") => block.kind == block_kinds::TEXT,
+        Some("reasoning_delta") => block.kind == block_kinds::REASONING,
+        Some("tool_input_delta") => {
+            block.kind == block_kinds::TOOL_CALL
+                && block
+                    .call
+                    .as_deref()
+                    .is_none_or(|call| whole["tool_call_id"] == call)
+        }
+        _ => false,
+    }
+}
+
+impl DisplayState {
+    /// A reset of the ordered lane, carrying the stored step's announcements as they
+    /// stood when the reset was made (`Ordered::reset_blocks`).
+    pub(super) fn ordered_reset_frame(&self) -> Value {
+        json!({"type":"display_reset", "_stored_frames": self.ordered.reset_blocks})
+    }
 }
 
 fn has_delta(part: &Value) -> bool {

@@ -12,7 +12,10 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::Ordering,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Block {
@@ -190,16 +193,19 @@ impl WindowBlocks {
 
 pub(super) struct ReadOrders {
     profile: &'static str,
-    rows: BTreeMap<String, String>,
+    rows: BTreeMap<String, OrderRow>,
+    unlinked: BTreeSet<String>,
 }
 
 pub(super) fn identity(len: usize) -> impl Iterator<Item = u32> {
     (0..len).map(|pos| u32::try_from(pos).expect("message part count fits in u32"))
 }
 
-/// A compacted array preserves a hole only when both the earliest and latest possible
-/// matches pick the same survivors. When kinds alone leave a tie, prefer an exact
-/// match to the words already streamed. An unresolved tie still falls back to identity.
+/// When every stored part sits at its own position among the announced blocks (or no
+/// block was announced there), the orders are the identity. Otherwise each stored part
+/// that matches an announced block keeps that block's order ([`assign`]): a call by its
+/// id, other parts by kind, preferring an exact match to the words already streamed and
+/// otherwise the first remaining candidate by position.
 pub(super) fn reconcile<'a>(
     live: &BTreeMap<u32, Block>,
     stored: &Stored,
@@ -217,61 +223,182 @@ pub(super) fn reconcile<'a>(
     {
         return (identity(len).collect(), false);
     }
-    if let Some((first, last)) = alignment_bounds(live, stored, |_, _| true) {
-        if first == last {
-            return (first, false);
-        }
-        let preferred: Vec<_> = stored
-            .iter()
-            .zip(first.into_iter().zip(last))
-            .map(|((_, block), (first, last))| {
-                let Some(words) = block.words.as_deref().filter(|_| first != last) else {
-                    return Vec::new();
-                };
-                live.range(first..=last)
-                    .filter_map(|(&order, live)| {
-                        (live.matches(block) && live_words(order).unwrap_or("") == words)
-                            .then_some(order)
-                    })
-                    .collect()
+    let known: Vec<u32> = live.keys().copied().collect();
+    assign(
+        len,
+        &known,
+        |index| {
+            let block = &stored[index].1;
+            let call = block.call.as_ref()?;
+            live.iter().find_map(|(&order, live)| {
+                (live.kind == block.kind && live.call.as_ref() == Some(call)).then_some(order)
             })
-            .collect();
-        if preferred.iter().any(|orders| !orders.is_empty()) {
-            if let Some((first, last)) = alignment_bounds(live, stored, |index, order| {
-                preferred[index].is_empty() || preferred[index].binary_search(&order).is_ok()
-            }) {
-                if first == last {
-                    return (first, false);
-                }
-            }
-        }
-    }
-    (identity(len).collect(), true)
+        },
+        |index, order| {
+            let block = &stored[index].1;
+            live[&order].matches(block).then(|| {
+                block
+                    .words
+                    .as_deref()
+                    .is_some_and(|words| live_words(order).unwrap_or("") == words)
+            })
+        },
+    )
 }
 
-fn alignment_bounds(
-    live: &BTreeMap<u32, Block>,
-    stored: &Stored,
-    eligible: impl Fn(usize, u32) -> bool,
-) -> Option<(Vec<u32>, Vec<u32>)> {
-    let keep = |index, block: &Block, &order: &u32, live: &Block| {
-        (live.matches(block) && eligible(index, order)).then_some(order)
+/// The one rule for giving stored parts orders against the orders already given to
+/// blocks (`known`, ascending): the blocks announced live, or the parts of the body
+/// sealed before a rewrite. `forced(index)` is the order a part's call id ties it to.
+/// `fit(index, order)` is `Some(true)` for an exact match, `Some(false)` for a match by
+/// kind alone and `None` for none.
+///
+/// Every forced match holds. Each other part takes, between the matches around it, its
+/// first exact candidate or else its first candidate by position. A part with no match
+/// after every match gets a fresh order above the highest known one. A part with no
+/// match before a match, or forced matches out of ascending order, can't be given orders
+/// that agree with what was announced: the message then has none (an empty list, with
+/// the flag set). The flag says whether any part went unmatched.
+fn assign(
+    len: usize,
+    known: &[u32],
+    forced: impl Fn(usize) -> Option<u32>,
+    fit: impl Fn(usize, u32) -> Option<bool>,
+) -> (Vec<u32>, bool) {
+    let forced: Vec<Option<u32>> = (0..len).map(forced).collect();
+    let tied: Vec<u32> = forced.iter().flatten().copied().collect();
+    if !tied.windows(2).all(|pair| pair[0] < pair[1]) {
+        return (Vec::new(), true);
+    }
+    let mut floor: Option<u32> = None;
+    let mut matched: Vec<Option<u32>> = Vec::with_capacity(len);
+    for index in 0..len {
+        let pick = forced[index].or_else(|| {
+            let ceiling = forced[index + 1..].iter().flatten().next().copied();
+            let mut first = None;
+            for &order in known.iter().filter(|&&order| {
+                floor.is_none_or(|floor| order > floor) && ceiling.is_none_or(|top| order < top)
+            }) {
+                match fit(index, order) {
+                    Some(true) => return Some(order),
+                    Some(false) => {
+                        first.get_or_insert(order);
+                    }
+                    None => {}
+                }
+            }
+            first
+        });
+        if pick.is_some() {
+            floor = pick;
+        }
+        matched.push(pick);
+    }
+    let unmatched = matched.iter().any(Option::is_none);
+    if matched
+        .iter()
+        .rposition(Option::is_some)
+        .is_some_and(|last| matched[..last].iter().any(Option::is_none))
+    {
+        return (Vec::new(), true);
+    }
+    let mut fresh = known.last().map_or(0, |highest| highest.saturating_add(1));
+    let orders = matched
+        .into_iter()
+        .map(|order| {
+            order.unwrap_or_else(|| {
+                let order = fresh;
+                fresh = fresh.saturating_add(1);
+                order
+            })
+        })
+        .collect();
+    (orders, unmatched)
+}
+
+/// A rewrite, or a row an older build left stale, matched against the previously sealed
+/// body: same kind, same call id, and for text and reasoning the same text digest. A
+/// call is tied to the old part with its id.
+fn match_signature(prior: &[(PartSignature, u32)], next: &[PartSignature]) -> (Vec<u32>, bool) {
+    let known: Vec<u32> = prior.iter().map(|(_, order)| *order).collect();
+    assign(
+        next.len(),
+        &known,
+        |index| {
+            let part = &next[index];
+            part.1.as_ref()?;
+            prior
+                .iter()
+                .find_map(|(old, order)| (old.0 == part.0 && old.1 == part.1).then_some(*order))
+        },
+        |index, order| {
+            prior
+                .iter()
+                .find(|(_, known)| *known == order)
+                .and_then(|(old, _)| (*old == next[index]).then_some(true))
+        },
+    )
+}
+
+/// A stored row as written: orders paired with the signature of the body they were
+/// given for; a message that could not be given orders (an empty order list over a
+/// non-empty body); or a row no reader can trust.
+enum Row {
+    Paired(Vec<(PartSignature, u32)>),
+    Unordered(Vec<PartSignature>),
+    Untrusted,
+}
+
+fn parse_row(orders: &str, signature: &str) -> Row {
+    let (Ok(orders), Ok(parts)) = (
+        serde_json::from_str::<Vec<u32>>(orders),
+        serde_json::from_str::<Vec<PartSignature>>(signature),
+    ) else {
+        return Row::Untrusted;
     };
-    let mut left = live.iter();
-    let first = stored
-        .iter()
-        .enumerate()
-        .map(|(index, (_, block))| left.find_map(|(order, live)| keep(index, block, order, live)))
-        .collect::<Option<Vec<_>>>()?;
-    let mut right = live.iter().rev();
-    let mut last = stored
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(index, (_, block))| right.find_map(|(order, live)| keep(index, block, order, live)))
-        .collect::<Option<Vec<_>>>()?;
-    last.reverse();
-    Some((first, last))
+    if orders.is_empty() && !parts.is_empty() {
+        return Row::Unordered(parts);
+    }
+    if orders.len() != parts.len() || !orders.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Row::Untrusted;
+    }
+    Row::Paired(parts.into_iter().zip(orders).collect())
+}
+
+/// A message's row as stored: its orders and the signature of the body they were for.
+pub(super) type OrderRow = (String, String);
+
+/// The orders a stored message's parts are served with, from its row, checked against
+/// the body as stored now. Reads, the attach and reset snapshots and `tool_started` all
+/// use this one resolver, so they never disagree. `None` serves no orders: the message
+/// could not be given orders that agree with what was announced. The flag is set when
+/// the row didn't describe this body.
+pub(super) fn resolve(row: Option<&OrderRow>, parts: &Stored) -> (Option<Vec<u32>>, bool) {
+    let Some((orders, recorded)) = row else {
+        // Never announced: stored before the switch, moved here, or on an unordered
+        // path. Its stored order is the only order a reader could have seen.
+        return (Some(identity(parts.len()).collect()), false);
+    };
+    let current = signature(parts);
+    match parse_row(orders, recorded) {
+        Row::Paired(prior) => {
+            if prior.len() == current.len()
+                && prior.iter().zip(&current).all(|((old, _), new)| old == new)
+            {
+                return (
+                    Some(prior.into_iter().map(|(_, order)| order).collect()),
+                    false,
+                );
+            }
+            // An older build edited the body without keeping the row up to date.
+            let (orders, _) = match_signature(&prior, &current);
+            (
+                (current.is_empty() || !orders.is_empty()).then_some(orders),
+                true,
+            )
+        }
+        Row::Unordered(prior) => (None, prior != current),
+        Row::Untrusted => (Some(identity(parts.len()).collect()), true),
+    }
 }
 
 impl store::Tx<'_> {
@@ -280,20 +407,32 @@ impl store::Tx<'_> {
         lineage: &str,
         first: u64,
         last: u64,
-    ) -> rusqlite::Result<BTreeMap<String, String>> {
+    ) -> rusqlite::Result<BTreeMap<String, OrderRow>> {
         self.tx
             .prepare(
-                "SELECT entry.mid, blocks.orders FROM harness_runner_entry entry
+                "SELECT entry.mid, blocks.orders, blocks.signature FROM harness_runner_entry entry
              JOIN thalamus_block_order blocks USING(session_ref, mid)
              WHERE entry.session_ref=?1 AND entry.lineage=?2 AND entry.ordinal BETWEEN ?3 AND ?4",
             )?
             .query_map(
                 params![self.session_ref, lineage, sql_i64(first)?, sql_i64(last)?],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))),
             )?
             .collect()
     }
 
+    pub(super) fn block_order_row(&self, mid: &str) -> rusqlite::Result<Option<OrderRow>> {
+        self.tx
+            .prepare_cached(
+                "SELECT orders, signature FROM thalamus_block_order WHERE session_ref=?1 AND mid=?2",
+            )?
+            .query_row(params![self.session_ref, mid], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+    }
+
+    #[cfg(test)]
     pub(super) fn block_orders(&self, mid: &str) -> rusqlite::Result<Option<Vec<u32>>> {
         self.tx
             .query_row(
@@ -341,37 +480,20 @@ impl store::Tx<'_> {
         profile: &'static str,
         body: &Value,
     ) -> rusqlite::Result<()> {
-        let Some((orders, prior)) = self.tx.prepare_cached(
-            "SELECT orders, signature FROM thalamus_block_order WHERE session_ref=?1 AND mid=?2",
-        )?.query_row(params![self.session_ref, mid], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        }).optional()? else {
+        let Some((orders, prior)) = self.block_order_row(mid)? else {
             return Ok(());
         };
         let parts = stored(profile, body);
         let next = parts.as_ref().map(signature).unwrap_or_default();
-        let kept = parts
-            .is_ok()
-            .then(|| {
-                let orders: Vec<u32> = serde_json::from_str(&orders).ok()?;
-                let prior: Vec<PartSignature> = serde_json::from_str(&prior).ok()?;
-                if orders.len() != prior.len() || !orders.windows(2).all(|pair| pair[0] < pair[1]) {
-                    return None;
-                }
-                // Match in order, picking the first identical part still available.
-                // Anything skipped is a hole; a moved or changed part cannot match.
-                let mut candidates = prior.iter().zip(orders);
-                next.iter()
-                    .map(|part| {
-                        candidates.find_map(|(known, order)| (known == part).then_some(order))
-                    })
-                    .collect::<Option<Vec<_>>>()
-            })
-            .flatten();
-        let orders = kept.unwrap_or_else(|| {
+        let (orders, mismatch) = match (parts.is_ok(), parse_row(&orders, &prior)) {
+            (true, Row::Paired(prior)) => match_signature(&prior, &next),
+            // A message that had no orders keeps having none.
+            (true, Row::Unordered(_)) => (Vec::new(), false),
+            _ => (identity(next.len()).collect(), true),
+        };
+        if mismatch {
             self.note_block_order_mismatch(mid, profile);
-            identity(next.len()).collect()
-        });
+        }
         self.put_block_orders(mid, &orders, &next)
     }
 
@@ -438,6 +560,7 @@ impl Runner {
         Some(ReadOrders {
             profile: codec.profile(),
             rows,
+            unlinked: self.unlinked_seals(reference),
         })
     }
 
@@ -462,28 +585,26 @@ impl Runner {
             }
         };
         let keys: Vec<_> = parts.iter().map(|(key, _)| key.as_str()).collect();
-        let facts = |orders: Vec<u32>| {
-            ReadMessage::new(0, mid, Value::Null).with_part_orders(
-                keys.iter()
-                    .zip(orders)
-                    .map(|(&part, order)| PartOrder::new(part, order))
-                    .collect(),
-            )
-        };
-        if let Some(raw) = page.rows.get(mid) {
-            if let Ok(orders) = serde_json::from_str::<Vec<u32>>(raw) {
-                if orders.len() == keys.len() {
-                    let entry = facts(orders);
-                    if entry.check_part_orders(role, &keys).is_ok() {
-                        return entry.part_orders;
-                    }
-                }
-            }
-            // A stale or invalid row must never describe this body. Reads do not
-            // repair the row; only a write that seals the body can do that.
+        let row = page.rows.get(mid);
+        if row.is_none() && page.unlinked.contains(mid) {
+            // Stored before its live id was linked, with no unique match yet: an order
+            // served now could still change.
+            return Vec::new();
+        }
+        let (orders, stale) = resolve(row, &parts);
+        if stale {
+            // Reads do not repair the row; only a write that seals the body can do that.
             self.block_order_mismatch(reference, mid, &session.harness);
         }
-        let entry = facts(identity(keys.len()).collect());
+        let Some(orders) = orders else {
+            return Vec::new();
+        };
+        let entry = ReadMessage::new(0, mid, Value::Null).with_part_orders(
+            keys.iter()
+                .zip(orders)
+                .map(|(&part, order)| PartOrder::new(part, order))
+                .collect(),
+        );
         if entry.check_part_orders(role, &keys).is_ok() {
             entry.part_orders
         } else {
