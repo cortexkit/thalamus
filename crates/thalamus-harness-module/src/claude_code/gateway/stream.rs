@@ -148,6 +148,16 @@ pub enum LiveFrame {
     /// The response began (`message_start`): `message` is its provider message id, the
     /// id the answer is stored under once Claude Code writes it.
     Started { message: String },
+    /// Content block `index` of response `message` began (`content_block_start`), before
+    /// any of its words: `block` is its display kind (`text`, `reasoning`, `tool_call`, or
+    /// `other` for redacted thinking and provider blocks), and a tool call's `call` holds
+    /// its id and the model's name for its tool.
+    BlockStarted {
+        message: String,
+        index: u64,
+        block: &'static str,
+        call: Option<(String, String)>,
+    },
     /// Text the model wrote into content block `index` of response `message`: an answer's
     /// text (`text_delta`), or its reasoning (`thinking_delta`) when `reasoning`.
     Delta {
@@ -477,16 +487,38 @@ impl<B> Tee<B> {
             }
             "content_block_start" => {
                 self.blocks += 1;
+                let index = value.get("index").and_then(Value::as_u64);
                 if let Some(block) = value.get("content_block") {
                     self.call_seen(self.message_id.as_deref(), block);
                     if let ("tool_use", Some(index), Some(call), Some(name)) = (
                         block["type"].as_str().unwrap_or_default(),
-                        value.get("index").and_then(Value::as_u64),
+                        index,
                         block["id"].as_str(),
                         block["name"].as_str(),
                     ) {
                         self.calls_by_block
                             .insert(index, (call.to_owned(), name.to_owned()));
+                    }
+                    if let (Some(message), Some(index)) = (self.message_id.clone(), index) {
+                        // The kinds the stored answer's parts show as, so a reader can match
+                        // the live block with the stored part at the same position.
+                        let kind = match block["type"].as_str() {
+                            Some("text") => "text",
+                            Some("thinking") => "reasoning",
+                            Some("tool_use") => "tool_call",
+                            _ => "other",
+                        };
+                        let call = self
+                            .calls_by_block
+                            .get(&index)
+                            .filter(|_| kind == "tool_call")
+                            .cloned();
+                        self.tell(LiveFrame::BlockStarted {
+                            message,
+                            index,
+                            block: kind,
+                            call,
+                        });
                     }
                 }
                 let top = scan::object(data, &scan::root(data).ok()?).ok()?;
@@ -956,6 +988,12 @@ mod tests {
                     LiveFrame::Started {
                         message: "msg_live".into()
                     },
+                    LiveFrame::BlockStarted {
+                        message: "msg_live".into(),
+                        index: 1,
+                        block: "tool_call",
+                        call: Some(("toolu_say".into(), "say".into())),
+                    },
                     input("{\"text\":\"Hel"),
                     input("lo\"}"),
                     LiveFrame::Ended {
@@ -1029,5 +1067,69 @@ mod tests {
             })
         );
         assert_eq!(told.len(), 5, "{told:?}");
+    }
+
+    /// Each content block's start is told before its words, at its own index, with the
+    /// kind its stored part shows as; redacted thinking and provider blocks are `other`.
+    #[tokio::test]
+    async fn each_block_start_is_told_before_its_words_with_its_display_kind() {
+        use super::LiveFrame;
+        let stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_live\",\"content\":[],\"usage\":{\"input_tokens\":3}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Hmm\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\"input\":{}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\",\"input\":{}}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let start =
+            |index: u64, block: &'static str, call: Option<(&str, &str)>| LiveFrame::BlockStarted {
+                message: "msg_live".into(),
+                index,
+                block,
+                call: call.map(|(id, name)| (id.into(), name.into())),
+            };
+        let delta = |index: u64, reasoning: bool, text: &str| LiveFrame::Delta {
+            message: "msg_live".into(),
+            index,
+            reasoning,
+            text: text.into(),
+        };
+        for size in [1, 5, stream.len()] {
+            let (told, out) = live_through(stream, size).await;
+            assert_eq!(out, stream, "chunks of {size}");
+            assert_eq!(
+                told,
+                vec![
+                    LiveFrame::Started {
+                        message: "msg_live".into()
+                    },
+                    start(0, "reasoning", None),
+                    delta(0, true, "Hmm"),
+                    start(1, "other", None),
+                    start(2, "text", None),
+                    delta(2, false, "Hi"),
+                    start(3, "other", None),
+                    start(4, "tool_call", Some(("toolu_1", "read"))),
+                    LiveFrame::Ended {
+                        message: "msg_live".into(),
+                        complete: true
+                    },
+                ],
+                "chunks of {size}"
+            );
+        }
     }
 }

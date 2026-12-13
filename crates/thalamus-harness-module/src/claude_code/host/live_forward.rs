@@ -5,10 +5,10 @@ use super::*;
 use crate::claude_code::gateway::LiveFrame;
 
 /// Pass the live frames of `session`'s responses, as the gateway saw them stream
-/// ([`LiveFrame`]), on to the runner, in order, as the display deltas
-/// readers follow an answer by: its text and reasoning, by content block, under the
-/// provider message id its stored answer carries. Frames that arrived together go in one
-/// batch, with a block's consecutive words joined.
+/// ([`LiveFrame`]), on to the runner, in order: each content block's start, then the
+/// display deltas readers follow an answer by (its text and reasoning, by content block),
+/// under the provider message id its stored answer carries. Frames that arrived together
+/// go in one batch, with a block's consecutive words joined.
 ///
 /// Before the first words of a response go, the runner is brought up to date with the
 /// session file ([`ClaudeCodeHost::before_response`]), so the run the response belongs
@@ -45,6 +45,26 @@ pub(super) async fn forward_live(
                     // The words of an earlier response go out first.
                     send_live(&runner, &session, std::mem::take(&mut batch)).await;
                     host.before_response(&session, previous.as_deref()).await;
+                }
+                LiveFrame::BlockStarted {
+                    message,
+                    index,
+                    block,
+                    call,
+                } => {
+                    let Ok(position) = u32::try_from(index) else {
+                        continue;
+                    };
+                    // An announced block is withdrawn like words if its response is never
+                    // stored.
+                    shown.insert(message.clone());
+                    let tool = call.as_ref().map(|(id, name)| (id.as_str(), name.as_str()));
+                    batch.push(crate::bridge::shim_v4::block_started(
+                        crate::bridge::shim_v4::BlockMessage::Mid(&message),
+                        position,
+                        block,
+                        tool,
+                    ));
                 }
                 LiveFrame::Delta {
                     message,
