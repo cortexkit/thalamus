@@ -831,7 +831,7 @@ impl Admitted {
             .tools
             .native_call_id(params)
             .await
-            .filter(|id| well_formed(id))
+            .filter(|id| well_formed(&id.as_str()))
         else {
             return json_response(&rpc_result(&id, reply::refusal("unattributable_tool_call")));
         };
