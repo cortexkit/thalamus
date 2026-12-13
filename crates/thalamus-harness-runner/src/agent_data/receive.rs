@@ -102,6 +102,8 @@ pub struct Receiver {
     probed_opencode: tokio::sync::OnceCell<String>,
     pi: Option<FileHost>,
     claude_code: Option<FileHost>,
+    #[cfg(feature = "test-seams")]
+    after_return_cutoff: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -147,12 +149,21 @@ impl Receiver {
             probed_opencode: tokio::sync::OnceCell::new(),
             pi: None,
             claude_code: None,
+            #[cfg(feature = "test-seams")]
+            after_return_cutoff: Default::default(),
         }
     }
 
     pub fn with_file_hosts(mut self, pi: Option<FileHost>, claude_code: Option<FileHost>) -> Self {
         self.pi = pi;
         self.claude_code = claude_code;
+        self
+    }
+
+    /// Run once after a file-return billing cutoff is on disk, before journal replacement.
+    #[cfg(feature = "test-seams")]
+    pub fn with_after_return_cutoff(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        *self.after_return_cutoff.get_mut().unwrap() = Some(Box::new(hook));
         self
     }
 
@@ -568,6 +579,17 @@ impl Receiver {
                             // No wait before the replacement: when Astrocyte finds a listed
                             // journal with a new file identity, it re-reads the entry's
                             // cutoff before reading the file, so it sees the raised value.
+                            #[cfg(feature = "test-seams")]
+                            {
+                                let hook = self.after_return_cutoff.lock().unwrap().take();
+                                if let Some(hook) = hook {
+                                    stage::blocking(move || {
+                                        hook();
+                                        Ok(())
+                                    })
+                                    .await?;
+                                }
+                            }
                             Some(bytes)
                         }
                         _ => None,
