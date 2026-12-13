@@ -132,6 +132,9 @@ export type OpenState = WindowState & {
   system_text?: string | null;
   // The store the module answers from, which each queued report is kept with.
   store_epoch?: string;
+  // Present and true only when the module declares block order: the live stream then
+  // announces each reply block (`block_started`).
+  block_order?: boolean;
 };
 export type OpenAnswer = OpenState & { session_token: string; watch_session_token?: boolean };
 

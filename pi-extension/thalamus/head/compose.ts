@@ -296,6 +296,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // entries.
   const live = registerEvents(pi, { head: managed, create: ({ connection }) => createEvents({
     post: (payload) => connection.events(payload), identify: identifyStored,
+    blockOrder: () => connection.blockOrder?.() === true,
   }) });
   const windowHooks = registerWindow(pi, { head: managed, create, onError, fenced: () => marked(),
     runOver: (id) => tools.runOver(id),

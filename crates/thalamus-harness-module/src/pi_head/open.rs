@@ -31,6 +31,18 @@ pub(crate) const DEFAULT_PI_VERSION: &str = "1.10.0";
 /// pi-extension/thalamus/head/bootstrap.ts), so an extension and a module that split
 /// the work differently never run one head together.
 pub(crate) const RUN_CONTROL: &str = "rpc";
+
+/// Tell the extension, in its attach answer, that this runner declares block order: only
+/// then does it announce reply blocks (pi-extension/thalamus/head/events.ts). While the
+/// declaration is off the member is absent, so the answer and the extension's frames
+/// stay exactly as they were before block order existed.
+fn declare_block_order(reply: &mut Value) {
+    if crate::runner::declared_host_groups(crate::runner::host::PI)
+        .contains(&cortexkit_role_llm_runner::capabilities::BLOCK_ORDER)
+    {
+        reply["block_order"] = json!(true);
+    }
+}
 /// How long after Pi's run state changed the module reads the session's journal for a
 /// turn-end call the extension didn't get through ([`Endpoint::take_in`]).
 const SETTLED_READ_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1641,6 +1653,7 @@ impl Endpoint {
         // The module controls this Pi's turns over RPC; an extension that doesn't find
         // this would report and stop turns itself, so it refuses to attach instead.
         reply["run_control"] = json!(RUN_CONTROL);
+        declare_block_order(&mut reply);
         let credential = self
             .sessions
             .lock()

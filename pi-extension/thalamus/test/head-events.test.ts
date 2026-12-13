@@ -21,6 +21,8 @@ function rig(options: Partial<Parameters<typeof createEvents>[0]> = {}) {
     post: async (batch) => { posts.push(structuredClone(batch)); return { accepted: true }; },
     identify: (message) => ids.get(message),
     schedule: (fn) => scheduled.push(fn), retry: (fn) => scheduled.push(fn),
+    // Most tests here are of the announced stream; the undeclared one opts out.
+    blockOrder: () => true,
     ...options,
   }) as TestEvents;
   return { events, posts, ids,
@@ -549,5 +551,63 @@ test("words_found_only_in_the_whole_reply_follow_its_earlier_blocks", async () =
   const order = r.all().map((item) => item.kind === "block_started" ? `start ${item.part} ${item.block}` : `${item.event.type}`);
   assert.deepEqual(order, ["message_started", "start 0 tool_call", "start 1 text", "text_delta"]);
   assert.equal(r.blocks()[0].tool_call_id, "toolu_1");
+  r.events.close();
+});
+
+// A whole turn with a block that never streams (hidden reasoning), a call whose arguments
+// arrive whole, and many short text parts, with nothing posted until the end.
+function zeroDeltaTurn(r: ReturnType<typeof rig>, message: AgentMessage, parts: number) {
+  const partial = fake<AgentMessage>({ role: "assistant", stopReason: "toolUse", content: [
+    { type: "thinking", thinking: "" }, { type: "toolCall", id: "toolu_1", name: "read", arguments: { path: "a" } },
+    ...Array.from({ length: parts }, () => ({ type: "text", text: "" }))] });
+  r.events.agentStart();
+  r.events.messageStart({ message });
+  start(r.events, message, "thinking_start", 0, partial);
+  start(r.events, message, "toolcall_start", 1, partial);
+  for (let part = 2; part < parts + 2; part++) {
+    start(r.events, message, "text_start", part, partial);
+    update(r.events, message, part, `w${part}`);
+  }
+}
+
+test("with_block_order_undeclared_the_stream_sends_no_starts_and_keeps_its_budget", async () => {
+  const r = rig({ blockOrder: () => false }), message = assistant();
+  zeroDeltaTurn(r, message, 127);
+  r.ids.set(message, "a");
+  r.events.messageEnd({ message });
+  await r.drain();
+  assert.deepEqual(r.blocks(), []);
+  // 127 words and the reply's two controls fit the batcher's 256 events, as they did
+  // before block starts existed: no gap and no recovery.
+  assert.ok(r.posts.every((post) => post.gap === false), JSON.stringify(r.posts.map((post) => post.gap)));
+  r.events.close();
+});
+
+test("with_block_order_undeclared_a_reply_without_words_names_no_live_id", async () => {
+  const r = rig({ blockOrder: () => false }), message = assistant();
+  zeroDeltaTurn(r, message, 0);
+  r.ids.set(message, "a");
+  r.events.messageEnd({ message });
+  await r.drain();
+  const started = r.frames().find((item) => item.event.type === "message_started");
+  assert.equal(started?.event.live_id, undefined, JSON.stringify(started));
+  assert.deepEqual(r.blocks(), []);
+  r.events.close();
+});
+
+test("a_recovered_snapshot_is_paged_within_the_routes_event_limit", async () => {
+  const r = rig(), message = assistant();
+  // 129 short parts with their starts overflow the queue before anything is posted.
+  zeroDeltaTurn(r, message, 129);
+  await r.drain();
+  for (const post of r.posts) assert.ok(post.batch.length <= 256, `a post of ${post.batch.length} events`);
+  const recovered = r.all().filter((item) => item._snapshot);
+  const kinds = recovered.map((item) => item.kind === "block_started" ? "block_started" : item.event.type);
+  assert.equal(kinds[0], "display_reset");
+  assert.equal(kinds.filter((kind) => kind === "block_started").length, 131);
+  assert.equal(kinds.filter((kind) => kind === "text_delta").length, 129);
+  assert.ok(kinds.lastIndexOf("block_started") < kinds.indexOf("text_delta"), kinds.join(","));
+  assert.ok(r.posts.length >= 2, "the snapshot continues on the next post");
+  assert.equal(recovered.at(-1)?.event.delta, "w130");
   r.events.close();
 });

@@ -136,6 +136,7 @@ impl Endpoint {
         reply["system_text"] = json!(surface.system_text);
         reply["tools"] = json!(surface.tools);
         reply["surface_generation"] = json!(surface.generation);
+        super::declare_block_order(&mut reply);
         Ok(reply)
     }
 

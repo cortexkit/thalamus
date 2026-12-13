@@ -1284,6 +1284,14 @@ async fn an_attach_names_rpc_control_and_reads_pis_state() {
     let f = fixture();
     let opened = open(&f, "pi-one").await;
     assert_eq!(opened["run_control"], "rpc");
+    // Block order is declared only by a test-support build asked for it, so this
+    // answer leaves the member out and the extension announces no blocks.
+    assert_eq!(
+        opened.get("block_order").is_some(),
+        crate::runner::declared_host_groups(crate::runner::host::PI)
+            .contains(&cortexkit_role_llm_runner::capabilities::BLOCK_ORDER),
+        "{opened}"
+    );
     f.pi.until_busy(Some(false)).await;
     assert_eq!(f.pi.kinds(), ["get_state"]);
     let record = f

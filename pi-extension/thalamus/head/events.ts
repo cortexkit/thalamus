@@ -66,9 +66,14 @@ function resultContentBytes(result: unknown): number {
 // both so a reader moves the words over (runner contract `live_ids`). Lifecycle
 // controls are durable and always carry the stored id; nothing is matched by text.
 // Runs aren't reported: the runner starts and ends them from the entries it stores.
-export function createEvents({ post, identify = () => undefined, ...options }: Omit<EventsOptions, "post"> & {
+// Reply blocks are announced only while the module declares block order (`blockOrder`,
+// from its open answer). Until then the stream sends exactly what it sent before block
+// starts existed: no `block_started`, and a message counts as having streamed under its
+// live id only once it showed words.
+export function createEvents({ post, identify = () => undefined, blockOrder = () => false, ...options }: Omit<EventsOptions, "post"> & {
   post: (body: EventsBody) => Promise<{ accepted?: boolean } | null | undefined>;
   identify?: Identify;
+  blockOrder?: () => boolean;
 }) {
   let sequence = 0;
   let run: boolean | undefined;
@@ -105,11 +110,15 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
     state.liveUsed = true;
     return { live_id: state.liveId };
   };
+  // The reset, then every block start, then the words: a snapshot too long for one post
+  // is sent in pages (shim/events.ts), and no page may carry words ahead of their block.
   function snapshot() {
     const result = [frame("display", { type: "display_reset" })];
-    for (const state of states()) {
-      if (state.ended || state.message.role !== "assistant") continue;
+    const streaming = [...states()].filter((state) => !state.ended && state.message.role === "assistant");
+    for (const state of streaming) {
       result.push(...starts(state).map((item) => ({ ...item, event: { ...item.event, ...key(state) } })));
+    }
+    for (const state of streaming) {
       for (const [part, value] of state.parts) {
         if (value.text) result.push(frame("display", { ...replayed(part, value), ...key(state) }));
       }
@@ -232,7 +241,7 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
   // stream never saw (it attached mid-reply) announces its block from the delta's kind.
   function announce(state: MessageState, index: string | number | undefined, block: string, call?: unknown, name?: unknown) {
     const part = String(index);
-    if (!/^(0|[1-9][0-9]*)$/.test(part) || state.blocks.has(part)) return;
+    if (!blockOrder() || !/^(0|[1-9][0-9]*)$/.test(part) || state.blocks.has(part)) return;
     const start: BlockStart = { block };
     if (block === "tool_call" && typeof call === "string") {
       start.tool_call_id = call;

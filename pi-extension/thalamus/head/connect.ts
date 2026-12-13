@@ -303,6 +303,9 @@ export type HeadConnection = {
   stepRendered(payload: StepRenderedBody): Promise<unknown>;
   marker(payload: Record<string, never>): Promise<MarkerAnswer>;
   reopen(): Promise<OpenState>;
+  // Whether the module's latest open answer declared block order (`block_order`): only
+  // then does the live stream announce reply blocks.
+  blockOrder?(): boolean;
   // Settles at once while the module answers; during an outage, once it answers again,
   // or rejects `thalamus_unavailable` at the outage's deadline. A model request checks
   // it before it waits on anything else (head/step.ts).
@@ -367,6 +370,7 @@ export function createHeadConnector({
   // What the module's last answers named: the store they came from, and the run of the
   // last step with how many of its steps were answered. A report is keyed by these.
   let storeEpoch: string | undefined;
+  let blockOrder = false;
   // For a Pi started by session.send, the tool-order report proves which open
   // installed the tools. The holder's transport credential stays separate.
   let watchSessionToken: string | undefined;
@@ -469,6 +473,7 @@ export function createHeadConnector({
     const { session_token, watch_session_token, ...state } = reply;
     watchSessionToken = watch_session_token === true ? session_token : undefined;
     if (typeof state.store_epoch === "string") storeEpoch = state.store_epoch;
+    blockOrder = state.block_order === true;
     needsDrain = true;
     // The holder checks its token; the module never sees it.
     credentials = link;
@@ -581,6 +586,7 @@ export function createHeadConnector({
       return opening;
     },
     setToolOrder(order) { toolOrder = order; },
+    blockOrder: () => blockOrder,
     toolGeneration: () => toolOrder?.generation,
     // The module holds an unchanged watch for up to 25 s before answering.
     // The first poll after a cold attach carries the order of the tools installed from
