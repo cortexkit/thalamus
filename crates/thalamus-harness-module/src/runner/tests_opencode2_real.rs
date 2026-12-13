@@ -638,11 +638,12 @@ impl Rig {
             // list the session and its OpenCode database in the billing roots file.
             runner.enable_billing(root, None).unwrap();
         }
-        // As a module start does: the watcher ends runs whose host went quiet.
-        let watcher = watch.then(|| runner.spawn_watcher());
         let running = crate::opencode2::start(&runner, host.clone())
             .await
             .unwrap();
+        // Match module startup: register both plugin endpoints before the watcher can
+        // recover a session and attach to its holder.
+        let watcher = watch.then(|| runner.spawn_watcher());
         (runner, running, watcher)
     }
 
