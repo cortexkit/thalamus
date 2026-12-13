@@ -63,6 +63,9 @@ impl Tx<'_> {
                     Ok(None)
                 })
         })?;
+        if transcript_supplies(&facts, &usage) {
+            return Ok(facts);
+        }
         let record = Finalized {
             usage,
             provider: facts.provider.clone(),
@@ -250,4 +253,23 @@ impl Tx<'_> {
         }
         Ok(false)
     }
+}
+
+/// Whether the stored entry already reports every counter `usage` carries, with none
+/// estimated. A provider that refuses a reply part-way sends its whole usage with the
+/// refusal, and the host stores it: the transcript then supplies the step's usage, as for
+/// a completed step, and there is no stopped step to record.
+fn transcript_supplies(facts: &EntryFacts, usage: &stopped::Usage) -> bool {
+    if usage.estimated().is_some() {
+        return false;
+    }
+    let counts = stopped::step_counts(&usage.counts());
+    let stored = &facts.usage;
+    stored.input_tokens.is_some()
+        && stored.output_tokens.is_some()
+        && stored.input_tokens == counts.input_tokens
+        && stored.output_tokens == counts.output_tokens
+        && stored.cached_input_tokens == counts.cached_input_tokens
+        && stored.cache_write_tokens == counts.cache_write_tokens
+        && stored.reasoning_tokens == counts.reasoning_tokens
 }

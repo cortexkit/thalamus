@@ -295,3 +295,61 @@ fn stopped_usage_persists_inputs_and_retains_only_a_hold_for_the_last_billable_s
         "release"
     );
 }
+
+/// A reply the provider refused part-way, whose stored entry already reports every counter,
+/// is no stopped step: the transcript supplies its usage as for a completed step, so its
+/// main billing row carries none of its own.
+#[test]
+fn a_refused_reply_whose_entry_reports_its_usage_records_no_stopped_step() {
+    use super::entries::{EntryInput, SourceCheckpoint};
+    let (_dir, store) = rig();
+    let prompt = json!({"id":"b","type":"user","time":{"created":3},"content":[{"type":"text","text":"go"}]});
+    let refused = json!({"id":"r", "type":"assistant", "time":{"created":4,"completed":5,"firstToken":4},
+        "finish":"content-filter", "error":{"type":"provider.content-filter","message":"blocked"},
+        "content":[{"type":"text","text":"I cannot answer the request."}],
+        "model":{"providerID":"anthropic","id":"claude-opus-5-5"},
+        "tokens":{"input":11,"output":17,"cache":{"read":5,"write":222}}});
+    store
+        .write("session", |tx| {
+            tx.put_session(
+                &json!({"harness":"opencode2","session":"s","host":{"native_id":"s"}}),
+                1,
+            )?;
+            tx.create_lineage("line")?;
+            for row in [&prompt, &refused] {
+                tx.append_entries(
+                    "line",
+                    &[EntryInput {
+                        mid: row["id"].as_str().unwrap(),
+                        raw: &row.to_string(),
+                        written_at: 6,
+                        role: row["type"].as_str().unwrap(),
+                        parent_mid: None,
+                        origin: "host",
+                        host_semantic_digest: "semantic",
+                        entry_digest: "content",
+                        run_id: Some("run"),
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    }],
+                    SourceCheckpoint::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let records: i64 = store
+        .read("session", |tx| {
+            tx.tx.query_row(
+                "SELECT count(*) FROM harness_runner_stopped_step WHERE session_ref='session'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        records, 0,
+        "the transcript supplies the refused reply's usage"
+    );
+}
