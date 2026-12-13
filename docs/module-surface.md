@@ -615,16 +615,20 @@ destination message ID, ordinal, and content digest. The destination `session` i
 the list uses the route name. A preview uses the supplied `session_name` for
 Claude Code and a fresh preview ID for OpenCode 2; its mapped history matches a
 real translation of the same unchanged source.
-Each ordered row has `source_entry` (source ordinal or
-null), `entry` (destination ordinal or null), and `mid` (destination content id, or
-the source id for a row without an entry). `source_mid` names every indexed source
-row, including where its id is unchanged. `merged_into` names the carrying entry's
-ordinal for a merged source row; a dropped row omits it. On Claude Code a
-destination-only tool result has `source_entry: null` and `added: true` and belongs
-to the source entry before it. On OpenCode 2 tool results become parts of their
-assistant entry. A source row containing only results maps to that assistant via
-`merged_into`; a row that also contains a person's message maps to the separate
-OpenCode user entry. Repeated content ids keep their `.<n>` suffix.
+Each ordered row has `source_entry` (source compaction ordinal or null), `entry`
+(destination ordinal or null), and `mid` (destination content id, or the source id
+for a row without a destination entry). `source_mid` names the source compaction
+entry, including where its id is unchanged. `merged_into` names the carrying
+entry's ordinal for a merged source entry; a dropped entry omits it. A runner-only
+row is omitted unless it becomes a destination entry of its own. Like a Claude Code
+destination-only tool result, that entry has `source_entry: null` and `added: true`,
+omits `source_mid`, and belongs to the preceding source entry. The runner refuses
+`harness_move_added_entry_without_source` if no source entry precedes it.
+
+On OpenCode 2 tool results become parts of their assistant entry. A source row
+containing only results maps to that assistant via `merged_into`; a row that also
+contains a person's message maps to the separate OpenCode user entry. Repeated
+content ids keep their `.<n>` suffix.
 
 Only prefrontal prepares and commits the switch. Between those two steps, the
 operator translates the history, runs Magic Context's `ck-mc move-in` with the exact

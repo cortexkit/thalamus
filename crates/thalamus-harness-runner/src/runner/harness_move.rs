@@ -1154,6 +1154,7 @@ impl Runner {
         let parked = (!forward && (head.session.host.is_none() || head.session.content.is_some()))
             .then(|| ParkedJournal::open(reference, &head.session, &self.store.content))
             .transpose()?;
+        let line = self.whole_line(reference, &head.session).await?;
         let mut next = head.first;
         while next < head.end {
             tokio::task::yield_now().await;
@@ -1208,13 +1209,15 @@ impl Runner {
                 };
                 let source = mapping::Source {
                     mid: entry.mid,
-                    ordinal: entry.ordinal,
+                    ordinal: line.mapped(entry.ordinal),
                 };
                 let suffixes = rides.remove(&source.mid).unwrap_or_default();
                 destination.push(source, body.as_ref(), suffixes)?;
             }
         }
-        destination.finish(numbers)
+        let translated = destination.finish(numbers)?;
+        translated.list.require_source_before_added()?;
+        Ok(translated)
     }
 
     pub async fn publish_translation(

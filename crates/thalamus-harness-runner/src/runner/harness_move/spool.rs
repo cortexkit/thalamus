@@ -13,6 +13,8 @@ use std::{
     time::Instant,
 };
 
+const LIST_ROWS: &str = "FROM moves WHERE source_entry IS NOT NULL OR entry IS NOT NULL";
+
 pub struct Spool {
     db: Connection,
     temporary: Option<tempfile::NamedTempFile>,
@@ -94,7 +96,7 @@ impl Spool {
             CREATE TABLE tail(singleton INTEGER PRIMARY KEY CHECK(singleton=1), floor INTEGER NOT NULL, newest TEXT NOT NULL);
             CREATE TABLE facts(seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, source TEXT NOT NULL, value TEXT NOT NULL, element INTEGER NOT NULL);
             CREATE INDEX fact_source ON facts(kind,source,seq);
-            CREATE TABLE deferred(seq INTEGER PRIMARY KEY, source_entry INTEGER NOT NULL, mid TEXT NOT NULL, merged INTEGER NOT NULL);
+             CREATE TABLE deferred(seq INTEGER PRIMARY KEY, source_entry INTEGER, mid TEXT NOT NULL, merged INTEGER NOT NULL);
             BEGIN;").map_err(io_error)?;
         Ok(Self {
             db,
@@ -163,7 +165,21 @@ impl Spool {
 
     pub fn message_count(&self) -> io::Result<u64> {
         self.db
-            .query_row("SELECT count(*) FROM moves", [], |row| read_u64(row, 0))
+            .query_row(&format!("SELECT count(*) {LIST_ROWS}"), [], |row| {
+                read_u64(row, 0)
+            })
+            .map_err(io_error)
+    }
+
+    pub(super) fn starts_with_added(&self) -> io::Result<bool> {
+        self.db
+            .query_row(
+                &format!("SELECT source_entry IS NULL {LIST_ROWS} ORDER BY seq LIMIT 1"),
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map(|added| added.unwrap_or(false))
             .map_err(io_error)
     }
 
@@ -172,7 +188,7 @@ impl Spool {
             .prepare_cached("INSERT INTO deferred(source_entry,mid,merged) VALUES (?,?,?)")
             .map_err(io_error)?
             .execute(params![
-                sql_i64(source.ordinal).map_err(io_error)?,
+                optional_sql_i64(source.ordinal).map_err(io_error)?,
                 source.mid,
                 merged
             ])
@@ -496,22 +512,29 @@ pub(super) fn messages<S: Serializer>(spool: &Spool, serializer: S) -> Result<S:
     use serde::ser::Error as _;
     let mut statement = spool
         .db
-        .prepare(
-            "SELECT source_entry,entry,mid,source_mid,merged_into,added FROM moves ORDER BY seq",
-        )
+        .prepare(&format!(
+            "SELECT source_entry,entry,mid,source_mid,merged_into {LIST_ROWS} ORDER BY seq"
+        ))
         .map_err(S::Error::custom)?;
     let mut rows = statement.query([]).map_err(S::Error::custom)?;
     let mut sequence = serializer.serialize_seq(None)?;
     while let Some(row) = rows.next().map_err(S::Error::custom)? {
         spool.check_deadline().map_err(S::Error::custom)?;
         let value = (|| -> rusqlite::Result<MoveRow> {
+            let source_entry = read_optional_u64(row, 0)?;
             Ok(MoveRow {
-                source_entry: read_optional_u64(row, 0)?,
+                source_entry,
                 entry: read_optional_u64(row, 1)?,
                 mid: row.get(2)?,
-                source_mid: row.get(3)?,
+                // The spool keeps the runner id for display facts, but the provider
+                // can only name source messages that have compaction ordinals.
+                source_mid: if source_entry.is_some() {
+                    row.get(3)?
+                } else {
+                    None
+                },
                 merged_into: read_optional_u64(row, 4)?,
-                added: row.get(5)?,
+                added: source_entry.is_none(),
             })
         })()
         .map_err(S::Error::custom)?;

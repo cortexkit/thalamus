@@ -90,7 +90,7 @@ fn map_with_rides(
     for (i, row) in rows.iter().enumerate() {
         let source = Source {
             mid: format!("oc-{}", i + 1),
-            ordinal: i as u64 + 1,
+            ordinal: Some(i as u64 + 1),
         };
         let suffixes = rides.remove(&source.mid).unwrap_or_default();
         for mapped in mapping
@@ -1083,7 +1083,7 @@ async fn map_reverse(rows: &[Option<Value>]) -> (Value, Value) {
             .push(
                 Source {
                     mid: format!("cc-{i}"),
-                    ordinal: i as u64 + 1,
+                    ordinal: Some(i as u64 + 1),
                 },
                 body.as_ref(),
             )
@@ -1222,7 +1222,7 @@ fn harness_move_refuses_a_merged_claude_row_before_it_exceeds_the_line_limit() {
             .push(
                 Source {
                     mid: format!("row-{ordinal}"),
-                    ordinal,
+                    ordinal: Some(ordinal),
                 },
                 &chunk,
                 BTreeMap::new(),
@@ -1235,7 +1235,7 @@ fn harness_move_refuses_a_merged_claude_row_before_it_exceeds_the_line_limit() {
         .push(
             Source {
                 mid: "overflow".into(),
-                ordinal: 128,
+                ordinal: Some(128),
             },
             &chunk,
             BTreeMap::new(),

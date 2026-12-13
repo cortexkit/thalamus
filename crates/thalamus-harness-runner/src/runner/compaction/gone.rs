@@ -51,7 +51,7 @@ impl Runner {
     /// [`Self::indexed_ordinal`] places messages on. Built once for the messages a step
     /// places, since counting in the messages a restart left behind asks the host for
     /// them.
-    pub(super) async fn whole_line(
+    pub(in crate::runner) async fn whole_line(
         &self,
         session_ref: &str,
         session: &SessionRecord,

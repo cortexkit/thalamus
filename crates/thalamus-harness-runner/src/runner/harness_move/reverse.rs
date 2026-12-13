@@ -81,6 +81,11 @@ impl<'a, W: Write> Transcript<'a, W> {
     }
 
     pub fn push(&mut self, source: Source, row: Option<&Value>) -> io::Result<()> {
+        // Model Runner's map only names compaction entries; a runner-only row needs
+        // neither a map row nor an exported placeholder for it to point to.
+        if self.broca && source.ordinal.is_none() {
+            return Ok(());
+        }
         let Some(row) = row.filter(|row| row["type"] == "message") else {
             self.missing(source, false)?;
             return Ok(());

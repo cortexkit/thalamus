@@ -99,13 +99,15 @@ pub(super) struct MapRow<'a> {
 }
 
 impl MapRow<'_> {
-    fn identity(source: &Source) -> MapRow<'_> {
-        MapRow {
+    fn identity(source: &Source) -> Result<MapRow<'_>, Refusal> {
+        Ok(MapRow {
             id: Some(&source.mid),
             source_mid: &source.mid,
-            source_entry: source.ordinal,
+            source_entry: source.ordinal.ok_or_else(|| {
+                unavailable("the OpenCode 2 export contains a runner-only index row")
+            })?,
             merged_into: None,
-        }
+        })
     }
 }
 
@@ -326,12 +328,12 @@ impl Runner {
                 )
                 .await
                 .map_err(export::export_refusal)?;
-            let index = self.broca_source_index(reference, &head).await?;
             let mut raw = Vec::new();
             staged
                 .reopen()
                 .and_then(|mut file| file.read_to_end(&mut raw))
                 .map_err(unavailable)?;
+            let index = self.broca_source_index(reference, &head, &raw).await?;
             let session = native_projection(
                 &raw,
                 &index,
@@ -339,11 +341,15 @@ impl Runner {
                 &mut BufWriter::new(Writer(&mut export_file)),
                 &mut BufWriter::new(Writer(&mut map_file)),
             )?;
-            // A successful projection kept exactly the messages in the source index.
+            // A successful projection kept every compaction entry in the source index.
             let mut numbers = None;
             if source_floor.is_some() {
                 for page in index.chunks(SOURCE_PAGE) {
-                    let mids: Vec<_> = page.iter().map(|row| row.mid.as_str()).collect();
+                    let mids: Vec<_> = page
+                        .iter()
+                        .filter(|row| row.ordinal.is_some())
+                        .map(|row| row.mid.as_str())
+                        .collect();
                     self.extend_broca_numbers(reference, &mids, &mut numbers)?;
                     tokio::task::yield_now().await;
                 }
@@ -433,7 +439,20 @@ impl Runner {
         &self,
         reference: &str,
         head: &Head,
+        export: &[u8],
     ) -> Result<Vec<Source>, Refusal> {
+        let line = if head.session.host.is_none() {
+            self.index_line_with(
+                reference,
+                &head.session,
+                u64::MAX,
+                Some(&|mids| exported_candidates(export, mids)),
+            )
+            .await
+            .map_err(|why| unavailable(format!("the runner's line can't be read: {why}")))?
+        } else {
+            self.whole_line(reference, &head.session).await?
+        };
         let mut next = head.first;
         let mut index = Vec::new();
         while next < head.end {
@@ -453,7 +472,7 @@ impl Runner {
                 }
                 index.push(Source {
                     mid: entry.mid,
-                    ordinal: entry.ordinal,
+                    ordinal: line.mapped(entry.ordinal),
                 });
                 next += 1;
             }
@@ -518,6 +537,35 @@ impl Runner {
     }
 }
 
+#[derive(Deserialize)]
+struct MessageId<'a> {
+    #[serde(borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+}
+
+fn exported_candidates(
+    raw: &[u8],
+    mids: &[String],
+) -> Result<HashMap<String, Value>, &'static str> {
+    #[derive(Deserialize)]
+    struct Export<'a> {
+        #[serde(borrow)]
+        messages: Vec<&'a RawValue>,
+    }
+    const UNREADABLE: &str = "the OpenCode 2 export is unreadable";
+    let export: Export<'_> = serde_json::from_slice(raw).map_err(|_| UNREADABLE)?;
+    let wanted: std::collections::HashSet<_> = mids.iter().map(String::as_str).collect();
+    let mut rows = HashMap::new();
+    for row in export.messages {
+        let fields: MessageId<'_> = serde_json::from_str(row.get()).map_err(|_| UNREADABLE)?;
+        if let Some(mid) = fields.id.as_deref().filter(|id| wanted.contains(id)) {
+            let row = serde_json::from_str(row.get()).map_err(|_| UNREADABLE)?;
+            rows.insert(mid.to_owned(), row);
+        }
+    }
+    Ok(rows)
+}
+
 fn native_projection(
     raw: &[u8],
     index: &[Source],
@@ -525,11 +573,6 @@ fn native_projection(
     export: &mut impl Write,
     map: &mut impl Write,
 ) -> Result<String, Refusal> {
-    #[derive(Deserialize)]
-    struct Message<'a> {
-        #[serde(borrow)]
-        id: Option<std::borrow::Cow<'a, str>>,
-    }
     let mut document: BTreeMap<String, &RawValue> =
         serde_json::from_slice(raw).map_err(unavailable)?;
     let info: Value = serde_json::from_str(
@@ -554,7 +597,7 @@ fn native_projection(
     let mut kept_mids = Vec::with_capacity(index.len());
     let mut dropped = 0;
     for row in messages {
-        let fields: Message<'_> = serde_json::from_str(row.get()).map_err(unavailable)?;
+        let fields: MessageId<'_> = serde_json::from_str(row.get()).map_err(unavailable)?;
         if let Some(mid) = fields.id.as_deref().and_then(|id| indexed.get(id)) {
             kept_mids.push(*mid);
             kept.push(row);
@@ -567,10 +610,9 @@ fn native_projection(
     // that rode a model request and was never stored by the host. Builds before the
     // tool-result ride indexed such a send under its own id; no host message carries it.
     // It is left out of the export and the source map alike.
-    if let Some(first_missing) = index
-        .iter()
-        .find(|row| !matched.contains(row.mid.as_str()) && !runner_minted(&row.mid))
-    {
+    if let Some(first_missing) = index.iter().find(|row| {
+        !matched.contains(row.mid.as_str()) && (row.ordinal.is_some() || !runner_minted(&row.mid))
+    }) {
         return Err(missing_message(&first_missing.mid));
     }
     let expected = index
@@ -601,26 +643,18 @@ fn native_projection(
             ));
         }
         if kept.len() >= 2 && tail["type"] == "assistant" && has_text(content) {
+            let rows = index
+                .iter()
+                .filter(|row| matched.contains(row.mid.as_str()))
+                .map(MapRow::identity)
+                .collect::<Result<_, _>>()?;
             write_native_projection(export, document, kept).map_err(unavailable)?;
             #[derive(Serialize)]
             struct SourceMap<'a> {
                 source: Value,
                 rows: Vec<MapRow<'a>>,
             }
-            serde_json::to_writer(
-                &mut *map,
-                &SourceMap {
-                    source,
-                    // A runner-minted row the export leaves out is left out of the map
-                    // too. Source entries only have to rise, so its ordinal is just absent.
-                    rows: index
-                        .iter()
-                        .filter(|row| matched.contains(row.mid.as_str()))
-                        .map(MapRow::identity)
-                        .collect(),
-                },
-            )
-            .map_err(unavailable)?;
+            serde_json::to_writer(&mut *map, &SourceMap { source, rows }).map_err(unavailable)?;
             map.flush().map_err(unavailable)?;
             tracing::debug!(
                 dropped,
@@ -672,11 +706,11 @@ mod tests {
             let index = [
                 Source {
                     mid: "a".into(),
-                    ordinal: 9,
+                    ordinal: Some(9),
                 },
                 Source {
                     mid: "b".into(),
-                    ordinal: 10,
+                    ordinal: Some(10),
                 },
             ];
             let mut export = Vec::new();
@@ -733,15 +767,15 @@ mod tests {
         let index = [
             Source {
                 mid: "a".into(),
-                ordinal: 9,
+                ordinal: Some(9),
             },
             Source {
                 mid: "thalamus-send-0123456789abcdef01234567".into(),
-                ordinal: 10,
+                ordinal: None,
             },
             Source {
                 mid: "b".into(),
-                ordinal: 11,
+                ordinal: Some(10),
             },
         ];
         let user = r#"{"id":"a","type":"user","text":"look here"}"#;
@@ -763,9 +797,9 @@ mod tests {
             map["rows"],
             json!([
                 {"id":"a","source_entry":9,"source_mid":"a"},
-                {"id":"b","source_entry":11,"source_mid":"b"}
+                {"id":"b","source_entry":10,"source_mid":"b"}
             ]),
-            "the runner-minted row is absent and the source entries still rise"
+            "the projection preserves the compaction ordinals of host messages"
         );
         assert!(!String::from_utf8(export)
             .unwrap()
@@ -775,15 +809,15 @@ mod tests {
         let index = [
             Source {
                 mid: "thalamus-send-0123456789abcdef01234567".into(),
-                ordinal: 9,
+                ordinal: None,
             },
             Source {
                 mid: "lost".into(),
-                ordinal: 10,
+                ordinal: Some(9),
             },
             Source {
                 mid: "b".into(),
-                ordinal: 11,
+                ordinal: Some(10),
             },
         ];
         let raw = format!(r#"{{"info":{{"id":"s"}},"messages":[{user},{assistant}]}}"#);

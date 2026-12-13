@@ -350,6 +350,244 @@ fn seed_broca_source_numbers(f: &Fixture, reference: &str, checkpoint: u64) {
         .unwrap();
 }
 
+fn append_runner_send(
+    tx: &crate::runner::store::Tx<'_>,
+    lineage: &str,
+    profile: &str,
+    mid: &str,
+    written_at: u64,
+) -> rusqlite::Result<()> {
+    use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
+
+    let raw = json!({"id":mid,"type":"user","time":{"created":written_at},
+        "text":"Delivered on a model request"});
+    tx.append_entries_as(
+        profile,
+        lineage,
+        &[EntryInput {
+            mid,
+            raw: &raw.to_string(),
+            written_at,
+            role: "user",
+            parent_mid: None,
+            origin: "runner",
+            host_semantic_digest: "",
+            entry_digest: "",
+            run_id: None,
+            delivered_as: None,
+            anchor_mid: None,
+            tag_rendered: false,
+        }],
+        SourceCheckpoint::default(),
+    )?;
+    Ok(())
+}
+
+fn runner_send_mid() -> String {
+    crate::runner::tool_result::entry_mid("ride-with-no-host-row")
+}
+
+async fn app_opencode_with_runner_send(merge: bool) -> (Fixture, Binding, Translate) {
+    let (f, owner, mut request) = app_source(false).await;
+    let reference = &request.session_ref;
+    if merge {
+        f.host.push(json!({"id":"m_next_user","type":"user",
+            "time":{"created":9},"text":"Another question"}));
+        f.observe(reference).await;
+    }
+    let session = f.runner.session(reference).unwrap().unwrap();
+    let mid = runner_send_mid();
+    f.runner
+        .store
+        .write(reference, |tx| {
+            append_runner_send(
+                tx,
+                &session.lineage,
+                crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                &mid,
+                f.runner.now(),
+            )
+        })
+        .unwrap();
+    f.host.answer(&f.host.only(), "Newest answer");
+    f.observe(reference).await;
+    let mut session = f.runner.session(reference).unwrap().unwrap();
+    session.compaction = Some(fake_compaction());
+    f.runner
+        .store
+        .write(reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+    let index = f
+        .runner
+        .store
+        .read(reference, |tx| tx.full_entry_index(&session.lineage))
+        .unwrap();
+    let runner_at = if merge { 3 } else { 2 };
+    assert_eq!(index.entries.len(), runner_at + 2);
+    assert_eq!(
+        (
+            index.entries[runner_at].mid.as_str(),
+            index.entries[runner_at].ordinal
+        ),
+        (mid.as_str(), runner_at as u64 + 1)
+    );
+    request.through_mid = Some(index.entries.last().unwrap().mid.clone());
+    (f, owner, request)
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_uses_compaction_ordinals_after_a_runner_send() {
+    let (f, owner, mut request) = app_opencode_with_runner_send(false).await;
+    let reference = &request.session_ref;
+    let session = f.runner.session(reference).unwrap().unwrap();
+    f.host.compaction.store(true, Ordering::SeqCst);
+    let (_, entries, _) = f
+        .runner
+        .whole_transcript(reference, &session)
+        .await
+        .unwrap();
+    f.host.compaction.store(false, Ordering::SeqCst);
+    let [first, answer, newest] = entries.as_slice() else {
+        panic!("expected a user and two assistant messages, got {entries:?}");
+    };
+    assert_eq!((first.ordinal, answer.ordinal, newest.ordinal), (1, 2, 3));
+
+    request.to = broca::HARNESS.into();
+    request.session_name = None;
+    let map = broca_map(&f, &owner, &request).await;
+    assert_eq!(
+        map["rows"],
+        json!([
+            {"id":first.mid, "source_mid":first.mid, "source_entry":first.ordinal},
+            {"id":answer.mid, "source_mid":answer.mid, "source_entry":answer.ordinal},
+            {"id":newest.mid, "source_mid":newest.mid, "source_entry":newest.ordinal}
+        ])
+    );
+}
+
+async fn broca_map(f: &Fixture, owner: &Binding, request: &Translate) -> Value {
+    freeze(f, owner, false, "").await;
+    let reply = call(f, owner, TRANSLATE, params(request), "")
+        .await
+        .unwrap();
+    let map = serde_json::from_slice(
+        &std::fs::read(reply["source_map"]["path"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    call(f, owner, ABORT, json!({}), "").await.unwrap();
+    map
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_resolves_a_left_behind_message_from_a_parked_export() {
+    let (f, owner, mut request) = app_source(false).await;
+    let reference = &request.session_ref;
+    let session = f.runner.session(reference).unwrap().unwrap();
+    let left = format!("{}-left-behind", request.through_mid.as_deref().unwrap());
+    f.runner.set_resume_after_restart(true);
+    f.runner
+        .exclude_host_message(reference, &left)
+        .await
+        .unwrap();
+    f.host
+        .push(json!({"id":left,"type":"user","time":{"created":5},"text":"Resume"}));
+    f.host.answer(&f.host.only(), "Newest answer");
+    f.observe(reference).await;
+    let index = f
+        .runner
+        .store
+        .read(reference, |tx| tx.full_entry_index(&session.lineage))
+        .unwrap();
+    assert_eq!(index.entries.len(), 3);
+    assert!(index.entries.iter().all(|row| row.mid != left));
+    let newest = &index.entries[2].mid;
+    assert!(left < *newest);
+    request.through_mid = Some(newest.clone());
+    request.to = broca::HARNESS.into();
+    request.session_name = None;
+
+    let before_live = f.host.point_reads.load(Ordering::SeqCst);
+    let live_map = broca_map(&f, &owner, &request).await;
+    let after_live = f.host.point_reads.load(Ordering::SeqCst);
+    assert!(after_live > before_live);
+    assert_eq!(live_map["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(live_map["rows"][2]["source_mid"], *newest);
+    assert_eq!(live_map["rows"][2]["source_entry"], 4);
+
+    let mut session = f.runner.session(reference).unwrap().unwrap();
+    let handle = session.host.take().unwrap();
+    session.launch.native_id = Some(thalamus_harness::contract::NativeSessionId(handle.id.0));
+    session.parked = true;
+    f.runner
+        .store
+        .write(reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+    f.host.forget();
+    assert_eq!(broca_map(&f, &owner, &request).await, live_map);
+    assert_eq!(f.host.point_reads.load(Ordering::SeqCst), after_live);
+}
+
+async fn translate_forward_runner_send(merge: bool) -> (Value, String, String) {
+    let (f, owner, request) = app_opencode_with_runner_send(merge).await;
+    freeze(&f, &owner, false, "").await;
+    let reply = call(&f, &owner, TRANSLATE, params(&request), "")
+        .await
+        .unwrap();
+    let artifacts = f.runner.test_move_artifacts(&request.session_ref);
+    let list: Value =
+        serde_json::from_slice(&std::fs::read(artifacts["move_list"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let journal = std::fs::read_to_string(artifacts["file"].as_str().unwrap()).unwrap();
+    call(&f, &owner, ABORT, json!({}), "").await.unwrap();
+    assert_eq!(
+        reply["list"]["messages"],
+        list["messages"].as_array().unwrap().len()
+    );
+    (list, journal, request.through_mid.unwrap())
+}
+
+#[tokio::test]
+async fn app_harness_move_forward_sends_a_runner_only_entry_as_added() {
+    let (list, journal, newest) = translate_forward_runner_send(false).await;
+    let rows = list["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["source_entry"], 1);
+    assert_eq!(rows[1]["source_entry"], 2);
+    assert_eq!(
+        rows[2],
+        json!({
+            "mid":rows[2]["mid"],"source_entry":null,"entry":3,"added":true
+        })
+    );
+    assert!(rows[2]["mid"].is_string());
+    assert_eq!(rows[3]["source_entry"], 3);
+    assert_eq!(rows[3]["source_mid"], newest);
+    assert!(journal.contains("Delivered on a model request"));
+}
+
+#[tokio::test]
+async fn app_harness_move_forward_omits_a_merged_runner_send_from_the_list() {
+    let (list, journal, newest) = translate_forward_runner_send(true).await;
+    let rows = list["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[2]["source_mid"], "m_next_user");
+    assert_eq!(rows[2]["source_entry"], 3);
+    assert_eq!(rows[2]["entry"], 3);
+    assert_eq!(rows[3]["source_mid"], newest);
+    assert_eq!(rows[3]["source_entry"], 4);
+    assert_eq!(rows[3]["entry"], 4);
+    assert!(lines(journal.as_bytes()).iter().any(|row| {
+        row["message"]["content"].as_array().is_some_and(|content| {
+            content
+                .iter()
+                .any(|block| block["text"] == "Another question")
+                && content
+                    .iter()
+                    .any(|block| block["text"] == "Delivered on a model request")
+        })
+    }));
+}
+
 #[tokio::test]
 async fn app_harness_move_broca_tag_floor_for_moved_in_opencode() {
     let (f, owner, mut request) = app_source(false).await;
@@ -405,14 +643,14 @@ async fn app_harness_move_broca_tag_floor_without_numbered_parts() {
     assert_eq!(reply["tag_floor"], 31);
 }
 
-#[tokio::test]
-async fn app_harness_move_broca_tag_floor_for_claude() {
+async fn app_parked_claude(with_runner_send: bool) -> (Fixture, Binding, Translate, [String; 2]) {
     use crate::runner::store::{
         entries::{EntryInput, SourceCheckpoint},
         harness_content::ContentLocator,
     };
 
-    let (f, mut owner, mut request) = app_source(false).await;
+    let (f, mut owner, mut request) = source_in(Direction::ToOpenCode, false).await;
+    f.runner.set_harness_move_root(f._dir.path().to_path_buf());
     let mut session = f.runner.session(&request.session_ref).unwrap().unwrap();
     let name = Uuid::nil().to_string();
     owner.identity = subc_protocol::BindIdentity::new(CLAUDE_CODE, &name);
@@ -450,6 +688,15 @@ async fn app_harness_move_broca_tag_floor_for_claude() {
         .write(reference, |tx| {
             tx.put_session(&session, f.runner.now())?;
             for (mid, role) in [(first, "user"), (last, "assistant")] {
+                if role == "assistant" && with_runner_send {
+                    append_runner_send(
+                        tx,
+                        &session.lineage,
+                        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
+                        &runner_send_mid(),
+                        f.runner.now(),
+                    )?;
+                }
                 tx.append_entries_as(
                     crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
                     &session.lineage,
@@ -473,17 +720,67 @@ async fn app_harness_move_broca_tag_floor_for_claude() {
             Ok(())
         })
         .unwrap();
-    seed_broca_source_numbers(&f, reference, 56);
-
-    request.to = broca::HARNESS.into();
     request.session_name = None;
     request.through_mid = Some(last.clone());
+    (f, owner, request, [first.clone(), last.clone()])
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_tag_floor_for_claude() {
+    let (f, owner, mut request, _) = app_parked_claude(false).await;
+    seed_broca_source_numbers(&f, &request.session_ref, 56);
+    request.to = broca::HARNESS.into();
     freeze(&f, &owner, false, "").await;
     let reply = call(&f, &owner, TRANSLATE, params(&request), "")
         .await
         .unwrap();
     call(&f, &owner, ABORT, json!({}), "").await.unwrap();
     assert_eq!(reply["tag_floor"], 56);
+}
+
+#[tokio::test]
+async fn app_harness_move_reverse_omits_a_dropped_runner_send_from_the_list() {
+    let (f, _, mut request, [first, newest]) = app_parked_claude(true).await;
+    request.to = Direction::ToOpenCode.target().into();
+    request.dry_run = true;
+    let reply = f.runner.translate(request).await.unwrap();
+    let list: Value =
+        serde_json::from_slice(&std::fs::read(reply["move_list"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let rows = list["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["source_mid"], first);
+    assert_eq!(rows[0]["source_entry"], 1);
+    assert_eq!(rows[1]["source_mid"], newest);
+    assert_eq!(rows[1]["source_entry"], 2);
+    assert_eq!(rows[1]["entry"], 2);
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_omits_claude_runner_send_from_map_and_export() {
+    let (f, owner, mut request, [first, newest]) = app_parked_claude(true).await;
+    request.to = broca::HARNESS.into();
+    freeze(&f, &owner, false, "").await;
+    let reply = call(&f, &owner, TRANSLATE, params(&request), "")
+        .await
+        .unwrap();
+    let native: Value =
+        serde_json::from_slice(&std::fs::read(reply["source"]["path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let map: Value = serde_json::from_slice(
+        &std::fs::read(reply["source_map"]["path"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    call(&f, &owner, ABORT, json!({}), "").await.unwrap();
+    let messages = native["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "no placeholder for the runner-only row");
+    assert_eq!(
+        map["rows"],
+        json!([
+            {"id":messages[0]["id"], "source_mid":first, "source_entry":1},
+            {"id":messages[1]["id"], "source_mid":newest, "source_entry":2}
+        ])
+    );
 }
 
 fn record_broca_file(name: &str, bytes: &[u8]) {
@@ -570,7 +867,7 @@ async fn app_harness_move_broca_source_map_matches_fold_and_drop_sample() {
             .push(
                 mapping::Source {
                     mid: mid.into(),
-                    ordinal: sequence as u64 + 1,
+                    ordinal: Some(sequence as u64 + 1),
                 },
                 Some(&json!({"type":"message","message":message})),
             )

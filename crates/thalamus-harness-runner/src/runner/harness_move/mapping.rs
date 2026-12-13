@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Source {
     pub mid: String,
-    pub ordinal: u64,
+    /// The compaction entry ordinal, absent for rows written only to the runner index.
+    pub ordinal: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

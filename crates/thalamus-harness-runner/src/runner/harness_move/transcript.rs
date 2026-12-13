@@ -50,14 +50,11 @@ pub struct Position {
     pub digest: Option<cortexkit_role_compaction::Digest>,
 }
 
-/// Magic Context's runner-entries move list. `source_entry`/`entry` are the source
-/// and destination ordinals (null for a missing entry). `mid` always exists: it is
-/// the destination content id, or the source id if there is no destination entry.
-/// `source_mid` always names an indexed source row. `merged_into` points from
-/// a numbered source row without its own destination entry to its carrying entry.
-/// A destination-only `added` row
-/// belongs to the source entry immediately before it. The list includes the newest
-/// destination position and the highest part number issued by the source.
+/// Magic Context's runner-entries move list. `source_entry` is the source's compaction
+/// ordinal; `entry` is the destination ordinal. A row without a source ordinal is only
+/// sent if it has a destination entry, marked `added` without a `source_mid`.
+/// An `added` row belongs to the preceding source entry. `merged_into` points from a
+/// numbered source row without its own destination entry to its carrying entry.
 #[derive(Serialize)]
 pub struct MoveList {
     pub source_runner_entries: bool,
@@ -81,9 +78,24 @@ impl MoveList {
         numbers.map_or(self.tag_floor, |(low, _)| low.saturating_sub(1))
     }
 
+    pub(super) fn require_source_before_added(&self) -> Result<(), super::Refusal> {
+        if self
+            .messages
+            .starts_with_added()
+            .map_err(super::unavailable)?
+        {
+            return Err(super::Refusal::new(
+                "harness_move_added_entry_without_source",
+                "the translation starts with a destination-only entry before any source compaction entry",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
     pub fn missing(&mut self, source: Source, merged_into: Option<u64>) -> io::Result<()> {
         self.messages.record(MoveRow {
-            source_entry: Some(source.ordinal),
+            source_entry: source.ordinal,
             entry: None,
             mid: source.mid.clone(),
             source_mid: Some(source.mid),
@@ -95,7 +107,7 @@ impl MoveList {
     pub fn entry(&mut self, source: Option<&Source>, mid: String) -> io::Result<Option<Position>> {
         let ordinal = self.newest.as_ref().map_or(1, |newest| newest.ordinal + 1);
         self.messages.record(MoveRow {
-            source_entry: source.map(|s| s.ordinal),
+            source_entry: source.and_then(|s| s.ordinal),
             entry: Some(ordinal),
             source_mid: source.map(|s| s.mid.clone()),
             merged_into: None,
@@ -416,4 +428,33 @@ fn timestamp(time_ms: u64) -> String {
     jiff::Timestamp::from_millisecond(ms)
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harness_move_refuses_an_added_runner_entry_before_any_source_entry() {
+        let mut list = MoveList::new(0, Spool::memory());
+        let runner_only = Source {
+            mid: "runner-send".into(),
+            ordinal: None,
+        };
+        list.missing(runner_only.clone(), None).unwrap();
+        list.require_source_before_added().unwrap();
+        list.entry(Some(&runner_only), "first".into()).unwrap();
+        list.entry(
+            Some(&Source {
+                mid: "host".into(),
+                ordinal: Some(1),
+            }),
+            "second".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            list.require_source_before_added().unwrap_err().code,
+            "harness_move_added_entry_without_source"
+        );
+    }
 }

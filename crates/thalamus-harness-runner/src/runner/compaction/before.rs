@@ -118,6 +118,7 @@ pub(super) struct ReadBefore {
 
 /// Why a read couldn't be answered from the entries it needs before the window alone.
 type Why = &'static str;
+type ListRows<'a> = dyn Fn(&[String]) -> Result<HashMap<String, Value>, Why> + Sync + 'a;
 
 /// Why a read before the window wasn't answered from the messages it names.
 #[derive(Clone, Debug, PartialEq)]
@@ -259,7 +260,7 @@ fn numbered_by_row(
 /// OpenCode 2 that the index never took in ([`LeftBehind`]). So the host message the
 /// index holds at ordinal `i` takes `i` less the runner-written entries before it, plus
 /// the left-behind messages before it.
-pub(super) struct Line {
+pub(in crate::runner) struct Line {
     /// The cut's ordinal in the index.
     cut: u64,
     /// The index ordinals of the runner-written entries at or before the cut, lowest
@@ -290,7 +291,7 @@ impl Line {
     /// The ordinal the whole-transcript read gives the index's entry at `indexed`, at or
     /// before the cut. `None` for a runner-written entry, which that read doesn't hold, and
     /// for an entry after the cut, which this line doesn't count up to.
-    pub(super) fn mapped(&self, indexed: u64) -> Option<u64> {
+    pub(in crate::runner) fn mapped(&self, indexed: u64) -> Option<u64> {
         if indexed > self.cut {
             return None;
         }
@@ -610,6 +611,18 @@ impl Runner {
         session: &SessionRecord,
         cut: u64,
     ) -> Result<Line, Why> {
+        self.index_line_with(session_ref, session, cut, None).await
+    }
+
+    /// The caller can supply the host's exported rows when the session is parked and
+    /// has no live handle for the usual by-id reads.
+    pub(in crate::runner) async fn index_line_with(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        cut: u64,
+        from_export: Option<&ListRows<'_>>,
+    ) -> Result<Line, Why> {
         let lineage = session.lineage.clone();
         // Only OpenCode 2's intake leaves a restart's leftovers out of the index while its
         // window numbers them: Pi indexes the replies it excludes, and Claude Code's
@@ -639,7 +652,10 @@ impl Runner {
             })
             .map_err(|_| INDEX_UNREADABLE)?;
         let mids: Vec<String> = placed.iter().map(|(_, mid)| mid.clone()).collect();
-        let rows = self.listed_by_host(session, &mids).await?;
+        let rows = match from_export {
+            Some(read) if !mids.is_empty() => read(&mids)?,
+            _ => self.listed_by_host(session, &mids).await?,
+        };
         let mut left = Vec::new();
         for (at, mid) in placed {
             // A message the host doesn't hold (an undo removed it, or the resume prompt was
