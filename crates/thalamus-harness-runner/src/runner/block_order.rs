@@ -1,6 +1,7 @@
 //! Reconcile live block positions with the top-level parts the transcript kept.
 
-use super::{store, Error, Refusal, Runner, SessionRecord};
+use super::{store, Runner, SessionRecord};
+use crate::sqlite_integer::sql_i64;
 use cortexkit_role_llm_runner::{
     display::{self, DisplayPart},
     live::block_kinds,
@@ -77,7 +78,14 @@ pub(super) fn project(
 
 pub(super) type Stored = Vec<(String, Block)>;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PROJECTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn stored(profile: &str, message: &Value) -> Result<Stored, display::ProjectionError> {
+    #[cfg(test)]
+    PROJECTIONS.set(PROJECTIONS.get() + 1);
     let row = project(profile, message, Some(&display::Limits::new(0, 0, 0)))?;
     let mut parts = Vec::new();
     for part in row.parts {
@@ -104,6 +112,42 @@ pub(super) fn stored(profile: &str, message: &Value) -> Result<Stored, display::
         parts.push((key.to_owned(), Block { kind, call, name }));
     }
     Ok(parts)
+}
+
+pub(super) struct WindowBlocks {
+    pub parts: Stored,
+    pub error: Option<display::ProjectionError>,
+}
+
+impl WindowBlocks {
+    pub fn from_entry(entry: &store::entry_codec::DecodedEntry<'_>) -> Self {
+        match stored(entry.codec.profile(), entry.value) {
+            Ok(parts) => Self { parts, error: None },
+            Err(error) => Self {
+                parts: entry
+                    .native_parts
+                    .iter()
+                    .flatten()
+                    .map(|part| {
+                        (
+                            part.id.clone(),
+                            Block {
+                                kind: block_kinds::OTHER,
+                                call: None,
+                                name: None,
+                            },
+                        )
+                    })
+                    .collect(),
+                error: Some(error),
+            },
+        }
+    }
+}
+
+pub(super) struct ReadOrders {
+    profile: &'static str,
+    rows: BTreeMap<String, String>,
 }
 
 pub(super) fn identity(len: usize) -> impl Iterator<Item = u32> {
@@ -148,6 +192,25 @@ pub(super) fn reconcile(live: &BTreeMap<u32, Block>, stored: &Stored) -> (Vec<u3
 }
 
 impl store::Tx<'_> {
+    fn block_orders_in_page(
+        &self,
+        lineage: &str,
+        first: u64,
+        last: u64,
+    ) -> rusqlite::Result<BTreeMap<String, String>> {
+        self.tx
+            .prepare(
+                "SELECT entry.mid, blocks.orders FROM harness_runner_entry entry
+             JOIN thalamus_block_order blocks USING(session_ref, mid)
+             WHERE entry.session_ref=?1 AND entry.lineage=?2 AND entry.ordinal BETWEEN ?3 AND ?4",
+            )?
+            .query_map(
+                params![self.session_ref, lineage, sql_i64(first)?, sql_i64(last)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect()
+    }
+
     pub(super) fn block_orders(&self, mid: &str) -> rusqlite::Result<Option<Vec<u32>>> {
         self.tx
             .query_row(
@@ -194,6 +257,39 @@ impl Runner {
             "live block order does not match stored parts; serving stored order");
     }
 
+    pub(super) fn read_block_order_page(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        ordinals: &[u64],
+        display_facts: bool,
+    ) -> Option<ReadOrders> {
+        if !display_facts || !self.block_order_on(&session.harness) {
+            return None;
+        }
+        let (&first, &last) = ordinals.iter().min().zip(ordinals.iter().max())?;
+        let codec = match store::entry_codec::for_session(session) {
+            Ok(codec) => codec,
+            Err(error) => {
+                tracing::warn!(target: "thalamus-harness.display", session = reference, %error,
+                    "cannot project stored block orders without an entry codec");
+                return None;
+            }
+        };
+        let rows = self.store.snapshot(reference, |tx| {
+            tx.block_orders_in_page(&session.lineage, first, last)
+        });
+        let rows = rows.unwrap_or_else(|error| {
+            tracing::warn!(target: "thalamus-harness.display", session = reference, %error,
+                "could not load block order rows; serving stored order");
+            BTreeMap::new()
+        });
+        Some(ReadOrders {
+            profile: codec.profile(),
+            rows,
+        })
+    }
+
     pub(super) fn read_part_orders(
         &self,
         reference: &str,
@@ -201,44 +297,46 @@ impl Runner {
         mid: &str,
         role: &str,
         message: &Value,
-        display_facts: bool,
-    ) -> Result<Vec<PartOrder>, Refusal> {
-        if !display_facts || role != "assistant" || !self.block_order_on(&session.harness) {
-            return Ok(Vec::new());
-        }
-        let profile = store::entry_codec::for_session(session)
-            .map_err(|_| Refusal::transient("stored block order profile unavailable"))?
-            .profile();
-        let parts = stored(profile, message)
-            .map_err(|_| Refusal::transient("stored block order projection unavailable"))?;
+        page: Option<&ReadOrders>,
+    ) -> Vec<PartOrder> {
+        let Some(page) = page.filter(|_| role == "assistant") else {
+            return Vec::new();
+        };
+        let parts = match stored(page.profile, message) {
+            Ok(parts) => parts,
+            Err(error) => {
+                tracing::warn!(target: "thalamus-harness.display", session = reference, mid, %error,
+                    "could not project the stored blocks; omitting part_orders");
+                return Vec::new();
+            }
+        };
         let keys: Vec<_> = parts.iter().map(|(key, _)| key.as_str()).collect();
-        self.part_orders(reference, mid, &keys)
-            .map_err(|_| Refusal::transient("stored block order unavailable"))
-    }
-
-    fn part_orders(
-        &self,
-        session: &str,
-        mid: &str,
-        keys: &[&str],
-    ) -> Result<Vec<PartOrder>, Error> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
+        let facts = |orders: Vec<u32>| {
+            ReadMessage::new(0, mid, Value::Null).with_part_orders(
+                keys.iter()
+                    .zip(orders)
+                    .map(|(&part, order)| PartOrder::new(part, order))
+                    .collect(),
+            )
+        };
+        if let Some(raw) = page.rows.get(mid) {
+            if let Ok(orders) = serde_json::from_str::<Vec<u32>>(raw) {
+                if orders.len() == keys.len() {
+                    let entry = facts(orders);
+                    if entry.check_part_orders(role, &keys).is_ok() {
+                        return entry.part_orders;
+                    }
+                }
+            }
+            // An edit can change the stored parts after the original stream. Leave the
+            // sparse row alone on a read, but never let it describe the edited entry.
+            self.block_order_mismatch(reference, mid, &session.harness);
         }
-        let orders = self
-            .store
-            .snapshot(session, |tx| tx.block_orders(mid))?
-            .unwrap_or_else(|| identity(keys.len()).collect());
-        if orders.len() != keys.len() {
-            return Err("stored block order count differs from the stored part count".into());
+        let entry = facts(identity(keys.len()).collect());
+        if entry.check_part_orders(role, &keys).is_ok() {
+            entry.part_orders
+        } else {
+            Vec::new()
         }
-        let entry = ReadMessage::new(0, mid, Value::Null).with_part_orders(
-            keys.iter()
-                .zip(orders)
-                .map(|(&part, order)| PartOrder::new(part, order))
-                .collect(),
-        );
-        entry.check_part_orders("assistant", keys)?;
-        Ok(entry.part_orders)
     }
 }

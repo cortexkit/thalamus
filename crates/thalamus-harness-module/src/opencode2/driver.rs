@@ -2498,7 +2498,11 @@ mod live {
                 ),
             );
             // The slimmed events the live queue holds keep every member the start reads.
-            assert!(frames(&mut replies, &slim(&input_started)).is_empty());
+            assert_eq!(
+                frames(&mut replies, &slim(&input_started)),
+                vec![json!({"kind": "block_started", "mid": "msg_c", "part": "0",
+                    "block": "tool_call", "tool_call_id": "call_1", "name": "bash"})]
+            );
             assert_eq!(
                 frames(&mut replies, &slim(&called("msg_c"))),
                 vec![start.clone()]
@@ -2521,7 +2525,7 @@ mod live {
             );
             assert_eq!(text[0]["event"]["part"], "1");
             let mut unseen = HashMap::new();
-            frames(&mut unseen, &input_started);
+            assert!(frames(&mut unseen, &input_started).is_empty());
             assert!(frames(&mut unseen, &called("msg_c")).is_empty());
             assert!(relevant(&called("msg_c")));
         }

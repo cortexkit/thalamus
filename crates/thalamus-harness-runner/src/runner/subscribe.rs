@@ -987,6 +987,7 @@ pub struct DisplayState {
     sender: tokio::sync::broadcast::Sender<Value>,
     ordered_sender: tokio::sync::broadcast::Sender<Value>,
     ordered: Ordered,
+    block_order: bool,
     /// Each live text or reasoning part's frame, its `delta` holding the whole text
     /// readers have been shown so far.
     parts: BTreeMap<(String, PartKey), Value>,
@@ -1012,6 +1013,7 @@ impl Default for DisplayState {
             sender: tokio::sync::broadcast::channel(256).0,
             ordered_sender: tokio::sync::broadcast::channel(256).0,
             ordered: Ordered::default(),
+            block_order: false,
             parts: BTreeMap::new(),
             raw: BTreeMap::new(),
             clean_text: false,
@@ -1060,7 +1062,9 @@ impl DisplayState {
         let order = self.next_order();
         match event["type"].as_str().unwrap_or("") {
             "display_reset" => {
-                self.ordered_reset(order);
+                if self.block_order {
+                    self.ordered_reset(order);
+                }
                 let live = !self.parts.is_empty() || !self.active.is_empty();
                 self.parts.clear();
                 self.raw.clear();
@@ -1160,7 +1164,9 @@ impl DisplayState {
     /// A subscriber that asked for live ids already has those words and rekeys them on
     /// the `message_started` naming both; one that didn't gets them now, under `mid`.
     pub(super) fn rekey(&mut self, live_id: &str, mid: &str, order: u64) {
-        self.ordered_rekey(live_id, mid, order);
+        if self.block_order {
+            self.ordered_rekey(live_id, mid, order);
+        }
         let mut moved: Vec<_> = self
             .parts
             .keys()
@@ -1259,7 +1265,11 @@ impl DisplayState {
                 }
                 let _ = self.sender.send(chunk);
             }
-            let frames = self.ordered_replay(true);
+            let frames = if self.block_order {
+                self.ordered_replay(true)
+            } else {
+                Vec::new()
+            };
             if !frames.is_empty() {
                 self.send_ordered(ordered::ordered_reset_frame(), order);
                 for frame in frames {
@@ -2399,6 +2409,13 @@ impl Runner {
         if record.expired_at.is_some() {
             return Err("expired");
         }
+        let block_order = self.block_order_on(&record.harness);
+        if !block_order && !batch.batch.is_empty() {
+            batch.batch.retain(|frame| frame["kind"] != "block_started");
+            if batch.batch.is_empty() && !batch.gap {
+                return Ok(());
+            }
+        }
         if let Some(excluded) = record
             .excluded_message_ids
             .as_ref()
@@ -2419,10 +2436,7 @@ impl Runner {
         if !batch.batch.is_empty() || batch.gap {
             self.host_activity(session);
         }
-        // Every host sends canonical frames (`{kind, event}`): Pi's extension, and the
-        // OpenCode 2 driver and the Claude Code host from their own streams. OpenCode 1's
-        // plugin was the only one that sent its own events in its own shape.
-        self.ingest_canonical(session, &record, tags_moved, batch)
+        self.ingest_canonical(session, &record, tags_moved, block_order, batch)
     }
 
     /// Take a batch of canonical frames (`{kind, event}`) from an extension that reports
@@ -2474,6 +2488,7 @@ impl Runner {
         session: &str,
         record: &IntakeMembers,
         tags_moved: bool,
+        block_order: bool,
         batch: crate::bridge::shim_v4::EventBatch,
     ) -> Result<(), &'static str> {
         if batch.gap {
@@ -2519,6 +2534,9 @@ impl Runner {
                                 *order,
                             )?;
                         }
+                        if !block_order {
+                            return Ok(());
+                        }
                         let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
                         let state = states.get(session).expect("session display state");
                         let plans = run
@@ -2526,16 +2544,16 @@ impl Runner {
                             .map(|frame| {
                                 let event = &frame["event"];
                                 let Some(mid) = event["mid"].as_str() else {
-                                    return Ok((None, false));
+                                    return (None, false);
                                 };
-                                let seal = (event["type"] == "message_started")
+                                let mut seal = (event["type"] == "message_started")
                                     .then(|| {
                                         canonical_live_id(event)
                                             .and_then(|live| state.plan_rekey_seal(live, mid))
                                     })
                                     .flatten();
-                                if let Some(seal) = &seal {
-                                    seal.write(tx)?;
+                                if let Some(seal) = &mut seal {
+                                    seal.write(tx);
                                 }
                                 let unstored_assistant = matches!(
                                     event["type"].as_str(),
@@ -2543,19 +2561,27 @@ impl Runner {
                                 ) && frame["role"]
                                     .as_str()
                                     .is_none_or(|role| role == "assistant")
-                                    && tx.message_assignment(mid)?.is_none();
-                                Ok((seal, unstored_assistant))
+                                    && tx
+                                        .message_assignment(mid)
+                                        .is_ok_and(|assignment| assignment.is_none());
+                                (seal, unstored_assistant)
                             })
-                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                            .collect::<Vec<_>>();
                         display_commit = Some((states, plans));
                         Ok(())
                     })
                     .map_err(super::window::unreadable!())?;
-                let (mut states, plans) = display_commit.expect("committed display plan");
+                let (mut states, plans) = display_commit.unwrap_or_else(|| {
+                    (
+                        self.live_events.lock().unwrap_or_else(|p| p.into_inner()),
+                        Vec::new(),
+                    )
+                });
                 let state = states.entry(session.to_owned()).or_default();
-                for ((frame, (_, moved)), (seal, unstored_assistant)) in
-                    run.iter().zip(&orders).zip(plans)
-                {
+                state.block_order = block_order;
+                let mut plans = plans.into_iter();
+                for (frame, (_, moved)) in run.iter().zip(&orders) {
+                    let (seal, unstored_assistant) = plans.next().unwrap_or_default();
                     let event = &frame["event"];
                     let Some(mid) = event["mid"].as_str() else {
                         continue;
@@ -2568,11 +2594,15 @@ impl Runner {
                                 if let Some(seal) = seal {
                                     state.seal(self, session, &record.harness, seal, *order);
                                 }
-                                state.release_unmatched_seals(self, session, &record.harness);
+                                if block_order {
+                                    state.release_unmatched_seals(self, session, &record.harness);
+                                }
                             }
                         }
                         Some("message_finished") => {
-                            state.hold_ordered_finish(mid);
+                            if block_order {
+                                state.hold_ordered_finish(mid);
+                            }
                             state.finish_legacy(mid);
                         }
                         _ => {}
@@ -2608,12 +2638,13 @@ impl Runner {
             let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
             let state = states.entry(session.to_owned()).or_default();
             state.clean_text = cleans_model_text(record, tags_moved);
+            state.block_order = block_order;
             for frame in shown {
                 if frame["kind"] == "block_started" {
                     state.ordered_start(frame);
                 } else {
                     state.canonical(&frame["event"]);
-                    if frame["event"]["type"] == "display_reset" {
+                    if block_order && frame["event"]["type"] == "display_reset" {
                         state.release_unmatched_seals(self, session, &record.harness);
                     }
                 }

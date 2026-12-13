@@ -1536,6 +1536,36 @@ impl Runner {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal = index, problem, "session.read page refused");
             Refusal::transient("a transcript entry cannot be read right now")
         };
+        let start = match mode {
+            ReadMode::Tail => None,
+            ReadMode::Range { from_ordinal } => Some(from_ordinal.min(catalog.end) as usize),
+            ReadMode::After { mid, .. } => match self
+                .store
+                .read(session_ref, |tx| tx.entry_ordinal(&session.lineage, mid))?
+            {
+                Some(index) => Some(index as usize + 1),
+                None => {
+                    return Err(Refusal::new(
+                        errors::UNKNOWN_MID,
+                        "no such message in the lineage",
+                        None,
+                    ))
+                }
+            },
+        };
+        let ordinals = self.store.snapshot(session_ref, |tx| {
+            tx.page_ordinals(
+                &session.lineage,
+                start.map(|start| start as u64),
+                limit.saturating_add(1),
+            )
+        })?;
+        let block_orders = self.read_block_order_page(
+            session_ref,
+            session,
+            &ordinals[..ordinals.len().min(limit)],
+            options.display_facts,
+        );
         let mut encode = |stored: &super::store::entries::Entry| -> Result<String, Refusal> {
             let index = stored.ordinal as usize;
             let mut parsed = parse_indexed(vec![(
@@ -1697,8 +1727,8 @@ impl Runner {
                     &row.id,
                     &row.role,
                     &message,
-                    options.display_facts,
-                )?,
+                    block_orders.as_ref(),
+                ),
                 host_frame: beside.host_frame,
                 host_frames: beside.host_frames,
                 runner_entry: (options.display_facts || options.display_rows)
@@ -1724,34 +1754,10 @@ impl Runner {
             }
             serde_json::to_string(&entry).map_err(|_| unreadable(index, "entry_not_json"))
         };
-        let start = match mode {
-            ReadMode::Tail => None,
-            ReadMode::Range { from_ordinal } => Some(from_ordinal.min(catalog.end) as usize),
-            ReadMode::After { mid, .. } => match self
-                .store
-                .read(session_ref, |tx| tx.entry_ordinal(&session.lineage, mid))?
-            {
-                Some(index) => Some(index as usize + 1),
-                None => {
-                    return Err(Refusal::new(
-                        errors::UNKNOWN_MID,
-                        "no such message in the lineage",
-                        None,
-                    ))
-                }
-            },
-        };
         let mut picked: Vec<(usize, String)> = Vec::new();
         let mut bytes = 0;
         let fits =
             |bytes: usize, entry: &String, count: usize| count == 0 || bytes + entry.len() < cap;
-        let ordinals = self.store.snapshot(session_ref, |tx| {
-            tx.page_ordinals(
-                &session.lineage,
-                start.map(|start| start as u64),
-                limit.saturating_add(1),
-            )
-        })?;
         let sizes = self.store.snapshot(session_ref, |tx| {
             ordinals
                 .iter()
@@ -1825,6 +1831,7 @@ impl Runner {
                             &final_of,
                             &entry_stamp,
                             options,
+                            block_orders.as_ref(),
                         ),
                         None => Err(unreadable(index, "entry_missing")),
                     }
@@ -2347,6 +2354,7 @@ impl Runner {
         final_of: &dyn Fn(&str) -> Result<Option<u64>, Refusal>,
         entry_stamp: &EntryStamp<'_>,
         options: ReadOptions,
+        block_orders: Option<&super::block_order::ReadOrders>,
     ) -> Result<String, Refusal> {
         let ordinal = stored.ordinal;
         let display_facts = options.display_facts;
@@ -2449,14 +2457,7 @@ impl Runner {
             notices: beside.notices,
             tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
             host_parts: beside.host_parts,
-            part_orders: self.read_part_orders(
-                session_ref,
-                session,
-                mid,
-                role,
-                base,
-                display_facts,
-            )?,
+            part_orders: self.read_part_orders(session_ref, session, mid, role, base, block_orders),
             host_frame: beside.host_frame,
             host_frames: beside.host_frames,
             runner_entry: (display_facts || options.display_rows)

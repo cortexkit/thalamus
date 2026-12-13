@@ -906,8 +906,8 @@ async fn every_session_keyed_table_is_classified() {
         "classified tables no store has: {unknown:?}"
     );
     // Session content is moved, or the command refuses the session. Routing grants,
-    // held-step facts under the source's budget holds, and session-ref stream offsets
-    // and discards belong to the source and stay there.
+    // held-step facts under the source's budget holds, session-ref stream offsets
+    // and discards, and live block-order holes belong to the source and stay there.
     for (table, columns) in &tables {
         if columns.iter().any(|column| column == "session_ref") {
             if matches!(
@@ -918,6 +918,7 @@ async fn every_session_keyed_table_is_classified() {
                     | "harness_runner_move_stream"
                     | "harness_runner_move_stream_id"
                     | "harness_runner_stream_discard"
+                    | "thalamus_block_order"
             ) {
                 assert!(matches!(treatment(table), Some(Treatment::NotMoved(_))));
                 continue;

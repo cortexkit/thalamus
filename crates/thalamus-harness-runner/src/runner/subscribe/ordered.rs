@@ -3,7 +3,7 @@
 
 use super::{take_order, DisplayState, Error, Runner};
 use crate::runner::{
-    block_order::{self, Block, Stored},
+    block_order::{self, Block, Stored, WindowBlocks},
     store,
 };
 use serde_json::{json, Value};
@@ -38,9 +38,10 @@ pub(in crate::runner) struct Seal {
     orders: Vec<u32>,
     mismatch: bool,
     pending: bool,
+    error: Option<String>,
 }
 
-type WindowSeals = Vec<(String, Stored)>;
+type WindowSeals = Vec<(String, WindowBlocks)>;
 
 impl Ordered {
     pub fn waiting_for_storage(&self, mid: &str) -> bool {
@@ -76,16 +77,20 @@ impl Ordered {
             orders,
             mismatch,
             pending,
+            error: None,
         }
     }
 }
 
 impl Seal {
-    pub(in crate::runner) fn write(&self, tx: &store::Tx<'_>) -> rusqlite::Result<()> {
-        if !self.pending {
-            tx.put_block_orders(&self.mid, &self.orders)?;
+    pub(super) fn write(&mut self, tx: &store::Tx<'_>) {
+        if self.pending {
+            return;
         }
-        Ok(())
+        if let Err(error) = tx.put_block_orders(&self.mid, &self.orders) {
+            self.orders = block_order::identity(self.parts.len()).collect();
+            self.error.get_or_insert_with(|| error.to_string());
+        }
     }
 }
 
@@ -97,9 +102,14 @@ impl Runner {
         &self,
         session: &str,
         harness: &str,
-        at: u64,
+        at: Option<u64>,
         write: impl FnOnce(&mut store::Tx<'_>) -> rusqlite::Result<(T, WindowSeals)>,
     ) -> Result<T, Error> {
+        let Some(at) = at else {
+            return self
+                .store
+                .write(session, |tx| write(tx).map(|(value, _)| value));
+        };
         let mut publish = None;
         let written = self.store.write(session, |tx| {
             let (written, messages) = write(tx)?;
@@ -107,9 +117,20 @@ impl Runner {
                 let mut display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
                 let state = display.entry(session.to_owned()).or_default();
                 let mut seals = Vec::new();
-                for (mid, parts) in messages {
-                    let seal = state.ordered.plan(&mid, parts);
-                    seal.write(tx)?;
+                for (mid, WindowBlocks { parts, error }) in messages {
+                    let mut seal = if let Some(error) = error {
+                        Seal {
+                            mid,
+                            orders: block_order::identity(parts.len()).collect(),
+                            parts,
+                            pending: false,
+                            mismatch: false,
+                            error: Some(error.to_string()),
+                        }
+                    } else {
+                        state.ordered.plan(&mid, parts)
+                    };
+                    seal.write(tx);
                     seals.push(seal);
                 }
                 publish = Some((display, seals));
@@ -197,6 +218,10 @@ impl DisplayState {
     /// ordered lane gets it now only if the dense prefix already includes it. If
     /// not, the coalesced part is replayed when the prefix reaches it.
     pub(super) fn send_delta(&mut self, mut chunk: Value) {
+        if !self.block_order {
+            let _ = self.sender.send(chunk);
+            return;
+        }
         let _ = self.sender.send(chunk.clone());
         let (Some((id, live)), Some(position)) = (message_id(&chunk), part_order(&chunk)) else {
             return;
@@ -288,6 +313,7 @@ impl DisplayState {
             orders,
             mismatch,
             pending: false,
+            error: None,
         })
     }
 
@@ -305,6 +331,7 @@ impl DisplayState {
             orders,
             mismatch,
             pending,
+            error,
         } = seal;
         if pending {
             self.ordered.pending.insert(mid, parts);
@@ -313,6 +340,9 @@ impl DisplayState {
         self.ordered.pending.remove(&mid);
         if mismatch {
             runner.block_order_mismatch(session, &mid, harness);
+        } else if let Some(error) = error {
+            tracing::warn!(target: "thalamus-harness.display", session, mid, %error,
+                "could not record block order; serving stored order");
         }
         let sent = self
             .ordered

@@ -667,7 +667,9 @@ impl Runner {
         // Claude Code's, whose answers stream through the module's gateway
         // (`subscribe::record_anthropic`).
         let claude_code = session.harness == crate::runner::host::CLAUDE_CODE;
-        let block_order_at = self.next_display_order(session_ref);
+        let block_order_at = self
+            .block_order_on(&session.harness)
+            .then(|| self.next_display_order(session_ref));
         let stored_order =
             (session.harness == crate::runner::host::OPENCODE2 || claude_code).then(|| {
                 self.live_events
@@ -984,11 +986,15 @@ impl Runner {
                     )?;
                 }
                 let mut ordered_parts = Vec::new();
-                for ((message, decoded), fresh) in batch.messages.iter().zip(&decoded).zip(&fresh) {
-                    if *fresh && decoded.role == Some("assistant") {
-                        let parts = super::block_order::stored(codec.profile(), &message.message)
-                            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                        ordered_parts.push((message.mid.clone(), parts));
+                if block_order_at.is_some() {
+                    for ((message, entry), fresh) in batch.messages.iter().zip(&decoded).zip(&fresh)
+                    {
+                        if *fresh && entry.role == Some("assistant") {
+                            ordered_parts.push((
+                                message.mid.clone(),
+                                super::block_order::WindowBlocks::from_entry(entry),
+                            ));
+                        }
                     }
                 }
                 Ok((

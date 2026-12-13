@@ -50,10 +50,14 @@ async fn store_native(f: &stand_in::Fixture, owner: &Binding, body: Value) {
     assert!(ack.assigned.iter().any(|entry| entry.mid == mid), "{ack:?}");
 }
 
-async fn ordered(f: &stand_in::Fixture, owner: &Binding, params: Value) -> Subscription {
+fn enable_block_order(f: &stand_in::Fixture) {
     f.runner
         .block_order_for_test
         .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+async fn ordered(f: &stand_in::Fixture, owner: &Binding, params: Value) -> Subscription {
+    enable_block_order(f);
     f.runner.subscribe(owner, &params).await.unwrap()
 }
 
@@ -182,6 +186,7 @@ async fn block_order_holds_a_later_part_and_preserves_legacy_bytes() {
 #[tokio::test]
 async fn block_order_attach_announces_zero_delta_blocks_and_replays_numeric_parts() {
     let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    enable_block_order(&f);
     let mut batch = (0..=10)
         .map(|pos| block_started(BlockMessage::Mid(REPLY), pos, "text", None))
         .collect::<Vec<_>>();
@@ -584,5 +589,153 @@ fn block_order_ambiguous_deletion_and_reordering_use_identity() {
     assert_eq!(
         reconcile(&observed, &vec![("0".into(), call_b)]),
         (vec![1], false)
+    );
+}
+
+fn assistant(mid: &str, content: Value) -> Value {
+    json!({"id":mid, "type":"assistant", "time":{"created":1230,"completed":1240},
+        "finish":"stop", "content":content})
+}
+
+#[tokio::test]
+async fn block_order_off_ignores_starts_and_never_projects_at_intake() {
+    use crate::runner::block_order::{stored, PROJECTIONS};
+    let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    let reference = owner.session_ref().unwrap();
+    let malformed = assistant("bad_reply", Value::Null);
+    let profile = crate::compaction::OPENCODE2_SERIALIZER_PROFILE;
+    assert!(stored(profile, &malformed).is_err());
+    let before = PROJECTIONS.get();
+
+    ingest(
+        &f,
+        &owner,
+        vec![
+            control(json!({"type":"message_started", "mid":REPLY})),
+            block_started(BlockMessage::Mid(REPLY), 0, "reasoning", None),
+            block_started(BlockMessage::Mid(REPLY), 1, "text", None),
+            text(1, "surviving text"),
+        ],
+    )
+    .await;
+    let assert_no_ordered_state = || {
+        let states = f.runner.live_events.lock().unwrap();
+        let state = states.get(&reference).unwrap();
+        assert!(!state.ordered.waiting_for_storage(REPLY));
+    };
+    assert_no_ordered_state();
+    store_native(
+        &f,
+        &owner,
+        assistant(REPLY, json!([{"type":"text", "text":"surviving text"}])),
+    )
+    .await;
+    store_native(&f, &owner, malformed).await;
+    assert_no_ordered_state();
+    assert_eq!(PROJECTIONS.get(), before);
+    assert_eq!(f.runner.block_order_mismatches(), 0);
+    let rows = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            tx.tx.query_row(
+                "SELECT count(*) FROM thalamus_block_order WHERE session_ref=?1",
+                [&reference],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn block_order_projection_failure_does_not_block_storage_or_reads() {
+    use crate::runner::block_order::{stored, PROJECTIONS};
+    let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    let reference = owner.session_ref().unwrap();
+    let mut follow = ordered(&f, &owner, json!({"block_order":true})).await;
+    let body = assistant(REPLY, Value::Null);
+    assert!(stored(crate::compaction::OPENCODE2_SERIALIZER_PROFILE, &body).is_err());
+    let before = PROJECTIONS.get();
+    ingest(
+        &f,
+        &owner,
+        vec![block_started(
+            BlockMessage::Mid(REPLY),
+            0,
+            "reasoning",
+            None,
+        )],
+    )
+    .await;
+    store_native(&f, &owner, body).await;
+    assert_eq!(PROJECTIONS.get(), before + 1);
+    assert_eq!(
+        f.runner
+            .store
+            .snapshot(&reference, |tx| tx.block_orders(REPLY))
+            .unwrap(),
+        None
+    );
+    assert!(events(&f, &mut follow)
+        .iter()
+        .any(|e| e["type"] == "message_finished" && e["mid"] == REPLY));
+    let page = f
+        .call(
+            &owner,
+            "session.read",
+            json!({"include_display_facts":true}),
+        )
+        .await
+        .unwrap();
+    let reply = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["mid"] == REPLY)
+        .unwrap();
+    assert!(reply.get("part_orders").is_none());
+    assert_eq!(reply["message"]["content"], Value::Null);
+}
+
+#[tokio::test]
+async fn block_order_read_ignores_a_stale_row_after_an_edit() {
+    let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    let reference = owner.session_ref().unwrap();
+    let _follow = ordered(&f, &owner, json!({"block_order":true})).await;
+    store_native(
+        &f,
+        &owner,
+        assistant(REPLY, json!([{"type":"text", "text":"edited"}])),
+    )
+    .await;
+    // The edit left one part but did not change the sparse row recorded for the
+    // earlier body, which had two parts.
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_block_orders(REPLY, &[0, 2]))
+        .unwrap();
+    let page = f
+        .call(
+            &owner,
+            "session.read",
+            json!({"include_display_facts":true}),
+        )
+        .await
+        .unwrap();
+    let reply = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["mid"] == REPLY)
+        .unwrap();
+    assert_eq!(reply["part_orders"], json!([{"part":"0", "order":0}]));
+    assert_eq!(f.runner.block_order_mismatches(), 1);
+    assert_eq!(
+        f.runner
+            .store
+            .snapshot(&reference, |tx| tx.block_orders(REPLY))
+            .unwrap(),
+        Some(vec![0, 2])
     );
 }
