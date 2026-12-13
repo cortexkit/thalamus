@@ -49,6 +49,10 @@ const PAYER_PENDING_RUN_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/payer_pending_run.sql"),
 }];
+const BLOCK_ORDER_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/block_order.sql"),
+}];
 const STOPPED_STEPS_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/stopped_steps.sql"),
@@ -71,7 +75,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 16] = [
+pub const CHAINS: [(&str, &[Migration]); 17] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -96,6 +100,7 @@ pub const CHAINS: [(&str, &[Migration]); 16] = [
     ("thalamus_budget_release", BUDGET_RELEASE_MIGRATIONS),
     ("thalamus_held_steps", HELD_STEP_MIGRATIONS),
     ("thalamus_payer_pending_run", PAYER_PENDING_RUN_MIGRATIONS),
+    ("thalamus_block_order", BLOCK_ORDER_MIGRATIONS),
     ("thalamus_stopped_steps", STOPPED_STEPS_MIGRATIONS),
 ];
 

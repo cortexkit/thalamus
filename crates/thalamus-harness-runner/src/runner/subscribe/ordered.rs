@@ -1,0 +1,364 @@
+//! Opted-in display has its own queue: starts and held chunks must not change the
+//! legacy queue's ordering or make a reader on it lag.
+
+use super::{take_order, DisplayState, Error, Runner};
+use crate::runner::{
+    block_order::{self, Block, Stored},
+    store,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct PartKey(Option<u32>, pub String);
+
+impl PartKey {
+    pub fn new(part: &str) -> Self {
+        Self(part.parse().ok(), part.to_owned())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Ordered {
+    messages: BTreeMap<String, Message>,
+    pub pending: BTreeMap<String, Stored>,
+}
+
+#[derive(Default)]
+struct Message {
+    live: bool,
+    blocks: BTreeMap<u32, Block>,
+    sent: u32,
+    closing_parts: BTreeMap<u32, Value>,
+}
+
+pub(in crate::runner) struct Seal {
+    mid: String,
+    parts: Stored,
+    orders: Vec<u32>,
+    mismatch: bool,
+    pending: bool,
+}
+
+type WindowSeals = Vec<(String, Stored)>;
+
+impl Ordered {
+    pub fn waiting_for_storage(&self, mid: &str) -> bool {
+        self.messages.contains_key(mid) || self.pending.contains_key(mid)
+    }
+
+    pub fn tool_order(&self, mid: &str, call: &str) -> Option<u32> {
+        let message = self.messages.get(mid)?;
+        message
+            .blocks
+            .range(..message.sent)
+            .find_map(|(&order, block)| (block.call.as_deref() == Some(call)).then_some(order))
+    }
+
+    pub fn forget(&mut self, mid: &str) {
+        self.messages.remove(mid);
+    }
+
+    fn unnamed(&self) -> bool {
+        self.messages.values().any(|message| message.live)
+    }
+
+    pub(in crate::runner) fn plan(&self, mid: &str, parts: Stored) -> Seal {
+        let message = self.messages.get(mid);
+        let pending = message.is_none() && self.unnamed();
+        let (orders, mismatch) = message.map_or_else(
+            || (block_order::identity(parts.len()).collect(), false),
+            |message| block_order::reconcile(&message.blocks, &parts),
+        );
+        Seal {
+            mid: mid.to_owned(),
+            parts,
+            orders,
+            mismatch,
+            pending,
+        }
+    }
+}
+
+impl Seal {
+    pub(in crate::runner) fn write(&self, tx: &store::Tx<'_>) -> rusqlite::Result<()> {
+        if !self.pending {
+            tx.put_block_orders(&self.mid, &self.orders)?;
+        }
+        Ok(())
+    }
+}
+
+impl Runner {
+    /// Keep a poll from passing a committed finish before its announcements reach the
+    /// display queue. Hold the display lock only from the last writes through publish.
+    #[track_caller]
+    pub(in crate::runner) fn write_sealed_window<T>(
+        &self,
+        session: &str,
+        harness: &str,
+        at: u64,
+        write: impl FnOnce(&mut store::Tx<'_>) -> rusqlite::Result<(T, WindowSeals)>,
+    ) -> Result<T, Error> {
+        let mut publish = None;
+        let written = self.store.write(session, |tx| {
+            let (written, messages) = write(tx)?;
+            if !messages.is_empty() {
+                let mut display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                let state = display.entry(session.to_owned()).or_default();
+                let mut seals = Vec::new();
+                for (mid, parts) in messages {
+                    let seal = state.ordered.plan(&mid, parts);
+                    seal.write(tx)?;
+                    seals.push(seal);
+                }
+                publish = Some((display, seals));
+            }
+            Ok(written)
+        })?;
+        if let Some((mut display, seals)) = publish {
+            let state = display.get_mut(session).expect("session display state");
+            for seal in seals {
+                state.seal(self, session, harness, seal, at);
+            }
+        }
+        Ok(written)
+    }
+}
+
+impl DisplayState {
+    pub(super) fn release_unmatched_seals(
+        &mut self,
+        runner: &Runner,
+        session: &str,
+        harness: &str,
+    ) {
+        if self.ordered.unnamed() {
+            return;
+        }
+        for (mid, parts) in std::mem::take(&mut self.ordered.pending) {
+            let seal = self.ordered.plan(&mid, parts);
+            let at = self.next_order();
+            self.seal(runner, session, harness, seal, at);
+        }
+    }
+
+    pub(super) fn note_message(&mut self, mid: &str) {
+        self.ordered.messages.entry(mid.to_owned()).or_default();
+    }
+
+    pub(super) fn ordered_start(&mut self, start: &Value) {
+        let (Some((id, live)), Some(order)) = (message_id(start), part_order(start)) else {
+            return;
+        };
+        let message = self.ordered.messages.entry(id.to_owned()).or_default();
+        message.live = live;
+        if message.blocks.contains_key(&order) {
+            return;
+        }
+        message.blocks.insert(order, Block::from_start(start));
+        let from = message.sent;
+        while message.blocks.contains_key(&message.sent) {
+            let Some(next) = message.sent.checked_add(1) else {
+                break;
+            };
+            message.sent = next;
+        }
+        let through = message.sent;
+        for position in from..through {
+            let at = self.next_order();
+            let block = &self.ordered.messages[id].blocks[&position];
+            self.send_ordered(block.frame(id, live, position), Some(at));
+            if let Some(whole) = self.whole_at(id, position) {
+                self.send_ordered(delta_at(whole, position), Some(at));
+            }
+        }
+    }
+
+    fn whole_at(&self, id: &str, position: u32) -> Option<Value> {
+        self.parts
+            .get(&(id.to_owned(), PartKey::new(&position.to_string())))
+            .or_else(|| self.ordered.messages.get(id)?.closing_parts.get(&position))
+            .filter(|part| has_delta(part))
+            .cloned()
+    }
+
+    pub(super) fn hold_ordered_finish(&mut self, mid: &str) {
+        if let Some(message) = self.ordered.messages.get_mut(mid) {
+            for ((_, key), part) in self.parts.iter().filter(|((id, _), _)| id == mid) {
+                if let Some(order) = key.0.filter(|_| has_delta(part)) {
+                    message.closing_parts.insert(order, part.clone());
+                }
+            }
+        }
+    }
+
+    /// Keep a delta on the legacy lane whether or not its start has arrived. The
+    /// ordered lane gets it now only if the dense prefix already includes it. If
+    /// not, the coalesced part is replayed when the prefix reaches it.
+    pub(super) fn send_delta(&mut self, mut chunk: Value) {
+        let _ = self.sender.send(chunk.clone());
+        let (Some((id, live)), Some(position)) = (message_id(&chunk), part_order(&chunk)) else {
+            return;
+        };
+        let message = self.ordered.messages.entry(id.to_owned()).or_default();
+        message.live = live;
+        if position < message.sent {
+            let at = take_order(&mut chunk);
+            self.send_ordered(delta_at(chunk, position), at);
+        }
+    }
+
+    pub(super) fn send_ordered(&self, mut frame: Value, at: Option<u64>) {
+        if let Some(at) = at {
+            frame["_order"] = json!(at);
+        }
+        let _ = self.ordered_sender.send(frame);
+    }
+
+    pub(super) fn send_both(&self, frame: Value) {
+        let _ = self.sender.send(frame.clone());
+        let _ = self.ordered_sender.send(frame);
+    }
+
+    pub(super) fn ordered_reset(&mut self, at: u64) {
+        if std::mem::take(&mut self.ordered.messages)
+            .values()
+            .any(|message| message.sent != 0)
+        {
+            self.send_ordered(ordered_reset_frame(), Some(at));
+        }
+    }
+
+    pub(super) fn ordered_replay(&self, live_ids: bool) -> Vec<Value> {
+        let mut frames = Vec::new();
+        for (mid, message) in &self.ordered.messages {
+            if !message.live || live_ids {
+                frames.extend(
+                    message
+                        .blocks
+                        .range(..message.sent)
+                        .map(|(&position, block)| block.frame(mid, message.live, position)),
+                );
+            }
+        }
+        for (mid, message) in &self.ordered.messages {
+            if !message.live || live_ids {
+                frames.extend((0..message.sent).filter_map(|position| {
+                    self.whole_at(mid, position)
+                        .map(|part| delta_at(part, position))
+                }));
+            }
+        }
+        frames
+    }
+
+    pub(super) fn ordered_rekey(&mut self, live: &str, mid: &str, at: u64) {
+        let Some(mut message) = self.ordered.messages.remove(live) else {
+            return;
+        };
+        message.live = false;
+        for (&position, block) in message.blocks.range(..message.sent) {
+            let mut start = block.frame(mid, false, position);
+            start["_plain"] = json!(true);
+            self.send_ordered(start, Some(at));
+        }
+        for position in 0..message.sent {
+            if let Some(mut part) = self.whole_at(live, position) {
+                part.as_object_mut()
+                    .expect("display frame")
+                    .remove("live_id");
+                part["mid"] = json!(mid);
+                part["_plain"] = json!(true);
+                self.send_ordered(delta_at(part, position), Some(at));
+            }
+        }
+        self.ordered.messages.insert(mid.to_owned(), message);
+    }
+
+    pub(super) fn plan_rekey_seal(&self, live: &str, mid: &str) -> Option<Seal> {
+        let parts = self.ordered.pending.get(mid)?.clone();
+        let (orders, mismatch) = self.ordered.messages.get(live).map_or_else(
+            || (block_order::identity(parts.len()).collect(), false),
+            |message| block_order::reconcile(&message.blocks, &parts),
+        );
+        Some(Seal {
+            mid: mid.to_owned(),
+            parts,
+            orders,
+            mismatch,
+            pending: false,
+        })
+    }
+
+    pub(in crate::runner) fn seal(
+        &mut self,
+        runner: &Runner,
+        session: &str,
+        harness: &str,
+        seal: Seal,
+        at: u64,
+    ) {
+        let Seal {
+            mid,
+            parts,
+            orders,
+            mismatch,
+            pending,
+        } = seal;
+        if pending {
+            self.ordered.pending.insert(mid, parts);
+            return;
+        }
+        self.ordered.pending.remove(&mid);
+        if mismatch {
+            runner.block_order_mismatch(session, &mid, harness);
+        }
+        let sent = self
+            .ordered
+            .messages
+            .get(&mid)
+            .map_or(0, |message| message.sent);
+        for ((_, block), position) in parts.iter().zip(orders) {
+            if position >= sent {
+                self.send_ordered(block.frame(&mid, false, position), Some(at));
+                if let Some(whole) = self.whole_at(&mid, position) {
+                    self.send_ordered(delta_at(whole, position), Some(at));
+                }
+            }
+        }
+        self.ordered.messages.remove(&mid);
+        self.send_ordered(json!({"type":"_block_order_sealed", "mid":mid}), Some(at));
+    }
+}
+
+pub(super) fn ordered_reset_frame() -> Value {
+    json!({"type":"display_reset", "_stored_blocks":true})
+}
+
+fn has_delta(part: &Value) -> bool {
+    part["delta"]
+        .as_str()
+        .is_some_and(|delta| !delta.is_empty())
+}
+
+fn message_id(frame: &Value) -> Option<(&str, bool)> {
+    match (frame["mid"].as_str(), frame["live_id"].as_str()) {
+        (Some(mid), None) => Some((mid, false)),
+        (None, Some(live)) if cortexkit_role_llm_runner::live::validate_live_id(live).is_ok() => {
+            Some((live, true))
+        }
+        _ => None,
+    }
+}
+
+fn part_order(frame: &Value) -> Option<u32> {
+    let part = frame["part"].as_str()?;
+    let order: u32 = part.parse().ok()?;
+    (order.to_string() == part).then_some(order)
+}
+
+fn delta_at(mut part: Value, position: u32) -> Value {
+    part["order"] = json!(position);
+    part
+}

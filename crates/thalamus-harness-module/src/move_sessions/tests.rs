@@ -362,6 +362,38 @@ async fn offline_move_leaves_the_session_ref_stream_at_the_source() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn block_order_move_keeps_holes_only_on_the_source_runner() {
+    let stores = stores("thalamus-pi");
+    let source = Connection::open(&stores.from).unwrap();
+    source
+        .execute(
+            "INSERT INTO thalamus_block_order VALUES (?1,'reply','[0,2]')",
+            [&stores.from_ref],
+        )
+        .unwrap();
+    drop(source);
+    let report = move_sessions(&args(&stores, false)).unwrap();
+    assert_eq!(report.sessions.len(), 1);
+    let source_count: u32 = read(&stores.from)
+        .query_row(
+            "SELECT count(*) FROM thalamus_block_order WHERE session_ref=?1",
+            [&stores.from_ref],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let target_count: u32 = read(&stores.to)
+        .query_row("SELECT count(*) FROM thalamus_block_order", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!((source_count, target_count), (1, 0));
+    assert_eq!(
+        thalamus_harness_runner::runner_snapshot::snapshot_treatment("thalamus_block_order"),
+        Some(thalamus_harness_runner::move_sessions::SnapshotTreatment::Local)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
     let stores = stores("thalamus-pi");
     let source_bytes = std::fs::read(&stores.from).unwrap();

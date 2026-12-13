@@ -148,6 +148,7 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_entry_media",
     "harness_runner_entry_part",
     "harness_runner_entry_fact",
+    "thalamus_block_order",
     "harness_runner_imported_display",
     "harness_runner_imported_media",
     "harness_runner_window",

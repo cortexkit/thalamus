@@ -922,6 +922,8 @@ pub(super) struct Entry<'a> {
     /// display facts and the runner's switch is on (`runner::host_parts`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub part_orders: Vec<cortexkit_role_llm_runner::read::PartOrder>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1689,6 +1691,14 @@ impl Runner {
                 notices: beside.notices,
                 tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
                 host_parts: beside.host_parts,
+                part_orders: self.read_part_orders(
+                    session_ref,
+                    session,
+                    &row.id,
+                    &row.role,
+                    &message,
+                    options.display_facts,
+                )?,
                 host_frame: beside.host_frame,
                 host_frames: beside.host_frames,
                 runner_entry: (options.display_facts || options.display_rows)
@@ -2439,6 +2449,14 @@ impl Runner {
             notices: beside.notices,
             tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
             host_parts: beside.host_parts,
+            part_orders: self.read_part_orders(
+                session_ref,
+                session,
+                mid,
+                role,
+                base,
+                display_facts,
+            )?,
             host_frame: beside.host_frame,
             host_frames: beside.host_frames,
             runner_entry: (display_facts || options.display_rows)

@@ -159,6 +159,7 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_budget_release", 1_u32),
                 ("thalamus_held_steps", 1_u32),
                 ("thalamus_payer_pending_run", 1_u32),
+                ("thalamus_block_order", 1_u32),
                 ("thalamus_stopped_steps", 1_u32),
             ]
             .into_iter()
@@ -233,6 +234,7 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
         [
             ("thalamus".into(), 1),
             ("thalamus_agent_data".into(), 1),
+            ("thalamus_block_order".into(), 1),
             ("thalamus_budget_release".into(), 1),
             ("thalamus_delivery_session_index".into(), 1),
             ("thalamus_held_steps".into(), 1),

@@ -97,6 +97,7 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_entry", SessionRef, Entry),
         ("harness_runner_entry_part", SessionRef, Keep),
         ("harness_runner_entry_fact", SessionRef, Local),
+        ("thalamus_block_order", NotMoved("live display order on the source runner"), Local),
         ("harness_runner_entry_media", SessionRef, Keep),
         ("harness_runner_transition", SessionRef, Keep),
         ("harness_runner_history_rewrite", SessionRef, Keep),

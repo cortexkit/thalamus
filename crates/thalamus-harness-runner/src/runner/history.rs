@@ -500,16 +500,7 @@ impl Runner {
         entry: &HistoryEntry,
         limits: Option<&display::Limits>,
     ) -> Result<display::DisplayRow, Refusal> {
-        let projected = match profile {
-            crate::compaction::PI_SERIALIZER_PROFILE => display::pi(&entry.message, limits),
-            crate::compaction::OPENCODE2_SERIALIZER_PROFILE => {
-                display::opencode_v2(&entry.message, limits)
-            }
-            crate::compaction::ANTHROPIC_SERIALIZER_PROFILE => {
-                display::anthropic_messages(&entry.message, limits)
-            }
-            _ => display::opencode_aisdk(&entry.message, limits),
-        };
+        let projected = super::block_order::project(profile, &entry.message, limits);
         // In a session whose requests show the model a number before each message part,
         // a model sometimes starts its reply by echoing one. The served body already has
         // that number removed (`harness_content::served_message`), so the row needs no

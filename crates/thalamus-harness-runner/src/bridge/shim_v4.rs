@@ -455,6 +455,34 @@ pub struct EventBatch {
     pub gap: bool,
 }
 
+/// A block start in the shared event batch. Send it before the part's first delta,
+/// using the same message identity and host position as the delta.
+pub fn block_started(
+    message: BlockMessage<'_>,
+    position: u32,
+    block: &str,
+    tool: Option<(&str, &str)>,
+) -> Value {
+    let mut event = serde_json::json!({
+        "kind": "block_started", "part": position.to_string(), "block": block,
+    });
+    let (key, id) = match message {
+        BlockMessage::Mid(id) => ("mid", id),
+        BlockMessage::LiveId(id) => ("live_id", id),
+    };
+    event[key] = Value::String(id.to_owned());
+    if let Some((id, name)) = tool.filter(|_| block == "tool_call") {
+        event["tool_call_id"] = Value::String(id.to_owned());
+        event["name"] = Value::String(name.to_owned());
+    }
+    event
+}
+
+pub enum BlockMessage<'a> {
+    Mid(&'a str),
+    LiveId(&'a str),
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct RewriteRide {
     pub cause: HostRideCause,

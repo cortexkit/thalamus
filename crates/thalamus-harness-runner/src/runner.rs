@@ -118,6 +118,7 @@ mod stop_all;
 pub mod store;
 mod tag_read;
 pub use store::session_parts::Shared;
+mod block_order;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod length_refusal_support;
 #[cfg(any(test, feature = "test-seams"))]
@@ -1092,6 +1093,9 @@ pub fn groups_for_harness(harness: &str) -> &'static [&'static str] {
 
 /// Whether the runner serving `harness` declares `group`.
 pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
+    if group == groups::BLOCK_ORDER {
+        return block_order_declared(harness, DECLARE_BLOCK_ORDER);
+    }
     if group == groups::FORK_EFFORT {
         return fork::effort::declared(harness);
     }
@@ -1110,9 +1114,24 @@ fn as_declared(list: &[&'static str]) -> Vec<String> {
 }
 
 pub fn declared_host_groups(harness: &str) -> Vec<&'static str> {
+    declared_host_groups_with_block_order(harness, DECLARE_BLOCK_ORDER)
+}
+
+// Every host must report block starts before ordered streams are advertised.
+const DECLARE_BLOCK_ORDER: bool = false;
+
+fn block_order_declared(harness: &str, enabled: bool) -> bool {
+    let groups = groups_for_harness(harness);
+    enabled && groups.contains(&groups::LIVE_EVENTS) && groups.contains(&groups::READ_DISPLAY_FACTS)
+}
+
+fn declared_host_groups_with_block_order(harness: &str, enabled: bool) -> Vec<&'static str> {
     let mut capabilities = declared(groups_for_harness(harness));
     if fork::effort::declared(harness) {
         capabilities.push(groups::FORK_EFFORT);
+    }
+    if block_order_declared(harness, enabled) {
+        capabilities.push(groups::BLOCK_ORDER);
     }
     capabilities
 }
@@ -2013,6 +2032,9 @@ pub struct Runner {
     intakes: Mutex<BTreeMap<String, Intake>>,
     host_drains: host_drain::Drains,
     pub live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
+    block_order_mismatches: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    block_order_for_test: std::sync::atomic::AtomicBool,
     run_waits: Mutex<host_retry::RunWaits>,
     /// Per session on a held host, what this instance still has to settle of the
     /// deliveries it found handed but unproven when it reattached to that host after a
@@ -2416,6 +2438,9 @@ impl Runner {
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
+            block_order_mismatches: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            block_order_for_test: std::sync::atomic::AtomicBool::new(false),
             run_waits: Mutex::new(BTreeMap::new()),
             reattach_evidence: Default::default(),
             restart_display_gaps,

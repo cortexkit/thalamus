@@ -6,6 +6,10 @@ use cortexkit_role_llm_runner::subscribe::{kinds, SubscribeFrom};
 use std::collections::HashMap;
 
 pub(super) mod call_times;
+mod ordered;
+#[cfg(test)]
+mod ordered_tests;
+use ordered::{Ordered, PartKey};
 
 /// Emit the two measured controls from a real-host test, without run-specific IDs or arguments.
 #[cfg(any(test, feature = "test-seams"))]
@@ -81,6 +85,12 @@ fn just_before(cursor: &Cursor) -> Cursor {
 /// flight until the results of all of them are stored. A reply whose calls belong to a run
 /// no longer active is left from an earlier run, not a step of this one.
 pub(super) fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
+    Ok(flight(tx)?.map(|(start, _)| start))
+}
+
+type Flight = ((u64, u64), String);
+
+fn flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<Flight>> {
     let active: Vec<String> = tx
         .live_runs::<RunRecord>()?
         .into_iter()
@@ -116,7 +126,10 @@ pub(super) fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64
         }
     }
     for (mid, calls) in open {
-        newest = newest.max(tx.controls_start(mid, true, &calls)?);
+        newest = newest.max(
+            tx.controls_start(mid, true, &calls)?
+                .map(|start| (start, mid.to_owned())),
+        );
     }
     let Some(controls) = state["canonical_controls"].as_object() else {
         return Ok(newest);
@@ -147,7 +160,10 @@ pub(super) fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64
         }
         let calls: Vec<String> = started.iter().map(|(call, _)| (*call).clone()).collect();
         // Of two replies in flight, the newer one's start is where this step began.
-        newest = newest.max(tx.controls_start(mid, announced, &calls)?);
+        newest = newest.max(
+            tx.controls_start(mid, announced, &calls)?
+                .map(|start| (start, mid.clone())),
+        );
     }
     Ok(newest)
 }
@@ -219,6 +235,7 @@ pub struct Subscription {
     /// Whether the subscriber asked for live text of messages not stored yet, keyed by
     /// `live_id` (runner contract `live_ids`).
     live_ids: bool,
+    block_order: bool,
     /// Where the attach snapshot falls among ordered frames: it shows the live text as
     /// of subscribing, so ordered events before this point come before it.
     attach_order: u64,
@@ -245,7 +262,7 @@ impl Runner {
         self.admit_session(binding, ops::SESSION_SUBSCRIBE)?;
         if let Some(name) = params.as_object().and_then(|p| {
             p.keys()
-                .find(|k| !matches!(k.as_str(), "from" | "limits" | "live_ids"))
+                .find(|k| !matches!(k.as_str(), "from" | "limits" | "live_ids" | "block_order"))
         }) {
             return Err(Refusal::invalid(name.clone()));
         }
@@ -274,6 +291,11 @@ impl Runner {
         if live_ids && !super::declares_group(binding.harness(), groups::LIVE_IDS) {
             return Err(Refusal::invalid("live_ids"));
         }
+        let block_order = match params.get("block_order") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if self.block_order_on(binding.harness()) => true,
+            _ => return Err(Refusal::invalid("block_order")),
+        };
         let session_ref = binding.session_ref()?;
         let limits = params
             .get("limits")
@@ -304,10 +326,15 @@ impl Runner {
         // Register before reading the position so an intervening commit still wakes us.
         let changes = self.store.changes(&session_ref);
         // Read before the head, so the head is at or past every control of the step.
-        let step = if matches!(from, SubscribeFrom::Live) {
-            self.store.snapshot(&session_ref, step_in_flight)?
+        let flight = if matches!(from, SubscribeFrom::Live) {
+            self.store.snapshot(&session_ref, flight)?
         } else {
             None
+        };
+        let step = flight.as_ref().map(|(start, _)| *start);
+        let stored_snapshot = match flight.as_ref().filter(|_| block_order) {
+            Some((_, mid)) => self.stored_block_snapshot(&session_ref, mid)?,
+            None => Vec::new(),
         };
         let last = self.store.last_cursor(&session_ref)?;
         let requested_after = matches!(&from, SubscribeFrom::After(_));
@@ -355,8 +382,21 @@ impl Runner {
         };
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.entry(session_ref.clone()).or_default();
-        let display = state.sender.subscribe();
-        let mut attach = state.replay(live_ids);
+        let display = if block_order {
+            state.ordered_sender.subscribe()
+        } else {
+            state.sender.subscribe()
+        };
+        let mut attach = if block_order {
+            let mut frames = stored_snapshot;
+            frames.extend(state.ordered_replay(live_ids));
+            if !frames.is_empty() {
+                frames.insert(0, json!({"type":"display_reset"}));
+            }
+            frames
+        } else {
+            state.replay(live_ids)
+        };
         // The step in flight as it stands follows its replayed controls, opened by a
         // reset even when it has no live words yet (a reply whose calls are running, say).
         if step.is_some() && attach.is_empty() {
@@ -384,6 +424,7 @@ impl Runner {
             history_version,
             invalidated: false,
             live_ids,
+            block_order,
             attach_order,
         })
     }
@@ -420,9 +461,20 @@ impl Runner {
             let (live, stored) = self
                 .store
                 .entries_unlocked(&subscription.session_ref, |tx| {
-                    tool_index(tx, &subscription.lineage, &page.events)
+                    tool_index(
+                        tx,
+                        &subscription.lineage,
+                        &page.events,
+                        subscription.block_order,
+                    )
                 })?;
-            tool_sources(&page.harness, &page.events, live, stored)?
+            tool_sources(
+                &page.harness,
+                &page.events,
+                live,
+                stored,
+                subscription.block_order,
+            )?
         };
         self.poll_page(subscription, page, tools)
     }
@@ -440,10 +492,21 @@ impl Runner {
             let (live, stored) = self
                 .store
                 .entries_runs_later(&subscription.session_ref, &subscription.lineage, |tx| {
-                    tool_index(tx, &subscription.lineage, &page.events)
+                    tool_index(
+                        tx,
+                        &subscription.lineage,
+                        &page.events,
+                        subscription.block_order,
+                    )
                 })
                 .await?;
-            tool_sources(&page.harness, &page.events, live, stored)?
+            tool_sources(
+                &page.harness,
+                &page.events,
+                live,
+                stored,
+                subscription.block_order,
+            )?
         };
         self.poll_page(subscription, page, tools)
     }
@@ -546,7 +609,22 @@ impl Runner {
             {
                 break;
             }
-            subscription.after = Some(cursor.clone());
+            if subscription.block_order && event["event"]["type"] == "message_finished" {
+                if let Some(mid) = event["event"]["mid"].as_str() {
+                    let stored = self
+                        .store
+                        .snapshot(&subscription.session_ref, |tx| tx.message_assignment(mid))?
+                        .is_some();
+                    let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                    if states.get(&subscription.session_ref).is_some_and(|state| {
+                        state.ordered.pending.contains_key(mid)
+                            || (!stored && state.ordered.waiting_for_storage(mid))
+                    }) {
+                        break;
+                    }
+                }
+            }
+            let before = subscription.after.replace(cursor.clone());
             if !tool_versions && event["event"]["type"] == "tool_changed" {
                 continue;
             }
@@ -609,7 +687,7 @@ impl Runner {
                         .flatten();
                 }
                 if event["event"].get("call_key").is_none() {
-                    if let Some((_, _, Some(key))) = &tool_source {
+                    if let Some((_, _, Some(key), _)) = &tool_source {
                         event["event"]["call_key"] = json!(key);
                     }
                 }
@@ -664,12 +742,29 @@ impl Runner {
                 }
             }
             if event["event"]["type"] == "tool_started" {
-                let Some((name, arguments, _)) = tool_source else {
+                let Some((name, arguments, _, stored_order)) = tool_source else {
                     subscription.invalidated = true;
                     result
                         .push(json!({"kind":"display","event":{"type":"display_gap","dropped":1}}));
                     break;
                 };
+                if subscription.block_order {
+                    let mid = event["event"]["mid"].as_str().unwrap_or_default();
+                    let call = event["event"]["tool_call_id"].as_str().unwrap_or_default();
+                    let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                    let state = states.get(&subscription.session_ref);
+                    let order = state
+                        .and_then(|s| s.ordered.tool_order(mid, call))
+                        .or(stored_order);
+                    if let Some(order) = order {
+                        event["event"]["order"] = json!(order);
+                    } else if state.is_some_and(|s| s.ordered.waiting_for_storage(mid)) {
+                        // Keep the durable cursor before the call. A missing start can
+                        // arrive in a later batch or be supplied by storage.
+                        subscription.after = before;
+                        break;
+                    }
+                }
                 let arguments = serde_json::to_string(&arguments)?;
                 let (text, truncated) = subscription.limits.as_ref().map_or_else(
                     || (arguments.clone(), false),
@@ -709,6 +804,8 @@ impl Runner {
             })
             .collect();
         let mut displays: Vec<(u64, Value)> = Vec::new();
+        let mut block_frames = BTreeMap::new();
+        let mut block_seals = BTreeMap::new();
         // The control page may have been read before a stamp change committed. Check
         // under the same lock as the drain so new words cannot slip past that control.
         let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
@@ -733,7 +830,9 @@ impl Runner {
             displays.extend(
                 std::mem::take(&mut subscription.attach)
                     .into_iter()
-                    .filter(|event| event["mid"].as_str().is_none_or(&active))
+                    .filter(|event| {
+                        subscription.block_order || event["mid"].as_str().is_none_or(&active)
+                    })
                     .map(|event| {
                         (
                             subscription.attach_order,
@@ -756,6 +855,15 @@ impl Runner {
                         {
                             continue;
                         }
+                        if let Some((mid, at)) = event["mid"].as_str().zip(order) {
+                            if event["type"] == "_block_order_sealed" {
+                                block_seals.insert(mid.to_owned(), at);
+                                continue;
+                            }
+                            if event["type"] == "block_started" {
+                                block_frames.insert((mid.to_owned(), event["order"].as_u64()), at);
+                            }
+                        }
                         // An ordered frame can't arrive after the control that ended its
                         // message, so only unordered text needs the live-message check.
                         if order.is_none() && !event["mid"].as_str().is_none_or(&active)
@@ -770,10 +878,53 @@ impl Runner {
             }
         }
         drop(states);
+        if subscription.block_order
+            && displays
+                .iter()
+                .any(|(_, frame)| frame["event"]["_stored_blocks"] == true)
+        {
+            let stored = self
+                .store
+                .snapshot(&subscription.session_ref, flight)?
+                .map(|(_, mid)| self.stored_block_snapshot(&subscription.session_ref, &mid))
+                .transpose()?
+                .unwrap_or_default();
+            let mut rebuilt = Vec::new();
+            for (at, mut frame) in displays {
+                let replay = frame["event"]
+                    .as_object_mut()
+                    .and_then(|event| event.remove("_stored_blocks"))
+                    .is_some();
+                rebuilt.push((at, frame));
+                if replay {
+                    rebuilt.extend(
+                        stored
+                            .iter()
+                            .map(|event| (at, json!({"kind":"display", "event":event}))),
+                    );
+                }
+            }
+            displays = rebuilt;
+        }
         displays.sort_by_key(|(order, _)| *order);
         let mut displays = displays.into_iter().peekable();
         let mut result: Vec<Value> = Vec::new();
-        for (order, control) in controls {
+        for (mut order, control) in controls {
+            if subscription.block_order && !replaying {
+                let event = &control["event"];
+                if let Some(mid) = event["mid"].as_str() {
+                    let after_display = match event["type"].as_str() {
+                        Some("tool_started") => {
+                            block_frames.get(&(mid.to_owned(), event["order"].as_u64()))
+                        }
+                        Some("message_finished") => block_seals.get(mid),
+                        _ => None,
+                    };
+                    if let Some(at) = after_display {
+                        order = order.max(Some(at.saturating_add(1)));
+                    }
+                }
+            }
             if let Some(order) = order {
                 while let Some((_, display)) = displays.next_if(|(made, _)| *made < order) {
                     result.push(display);
@@ -834,11 +985,13 @@ const SLOW_EVENT_INTAKE_MS: u64 = 500;
 /// Only unfinished display parts live here; finished bodies belong to history.
 pub struct DisplayState {
     sender: tokio::sync::broadcast::Sender<Value>,
+    ordered_sender: tokio::sync::broadcast::Sender<Value>,
+    ordered: Ordered,
     /// Each live text or reasoning part's frame, its `delta` holding the whole text
     /// readers have been shown so far.
-    parts: BTreeMap<(String, String), Value>,
+    parts: BTreeMap<(String, PartKey), Value>,
     /// Each live part's text as the host reported it, before cleaning.
-    raw: BTreeMap<(String, String), String>,
+    raw: BTreeMap<(String, PartKey), String>,
     /// Whether the model's text is cleaned of tag markers before readers see it, as
     /// the transcript cleans it: the session renders tags and does not answer its
     /// structured output as final text.
@@ -857,6 +1010,8 @@ impl Default for DisplayState {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_micros() as u64),
             sender: tokio::sync::broadcast::channel(256).0,
+            ordered_sender: tokio::sync::broadcast::channel(256).0,
+            ordered: Ordered::default(),
             parts: BTreeMap::new(),
             raw: BTreeMap::new(),
             clean_text: false,
@@ -879,9 +1034,12 @@ impl DisplayState {
             return Vec::new();
         }
         let mut replay = vec![json!({"type":"display_reset"})];
+        let mut parts: Vec<_> = self.parts.iter().collect();
+        parts.sort_by_key(|((mid, key), _)| (mid, &key.1));
         replay.extend(
-            self.parts
-                .values()
+            parts
+                .into_iter()
+                .map(|(_, part)| part)
                 .filter(|part| part["delta"].as_str().is_some_and(|s| !s.is_empty()))
                 .filter(|part| live_ids || part.get("live_id").is_none())
                 .cloned(),
@@ -902,6 +1060,7 @@ impl DisplayState {
         let order = self.next_order();
         match event["type"].as_str().unwrap_or("") {
             "display_reset" => {
+                self.ordered_reset(order);
                 let live = !self.parts.is_empty() || !self.active.is_empty();
                 self.parts.clear();
                 self.raw.clear();
@@ -927,7 +1086,7 @@ impl DisplayState {
                 let raw = format!(
                     "{}{delta}",
                     self.raw
-                        .get(&(key.to_owned(), part.to_owned()))
+                        .get(&(key.to_owned(), PartKey::new(part)))
                         .map_or("", String::as_str)
                 );
                 let key = key.to_owned();
@@ -959,7 +1118,7 @@ impl DisplayState {
             return;
         };
         let live = event["mid"].is_null();
-        let slot = (key.to_owned(), part.to_owned());
+        let slot = (key.to_owned(), PartKey::new(part));
         let mut chunk = match self.parts.get_mut(&slot) {
             Some(whole) if whole["tool_call_id"] == call && whole["tool_name"].is_string() => {
                 let joined = format!("{}{delta}", whole["delta"].as_str().unwrap_or(""));
@@ -994,19 +1153,21 @@ impl DisplayState {
         }
         chunk["delta"] = json!(delta);
         chunk["_order"] = json!(order);
-        let _ = self.sender.send(chunk);
+        self.send_delta(chunk);
     }
 
     /// Move a message's live parts from its `live_id` to the `mid` it was stored under.
     /// A subscriber that asked for live ids already has those words and rekeys them on
     /// the `message_started` naming both; one that didn't gets them now, under `mid`.
     pub(super) fn rekey(&mut self, live_id: &str, mid: &str, order: u64) {
-        let moved: Vec<(String, String)> = self
+        self.ordered_rekey(live_id, mid, order);
+        let mut moved: Vec<_> = self
             .parts
             .keys()
             .filter(|(key, _)| key == live_id)
             .cloned()
             .collect();
+        moved.sort_by(|(_, a), (_, b)| a.1.cmp(&b.1));
         for (key, part) in moved {
             let Some(mut whole) = self.parts.remove(&(key.clone(), part.clone())) else {
                 continue;
@@ -1033,6 +1194,11 @@ impl DisplayState {
 
     /// A stored message's live parts are done: readers take its text from history.
     pub(super) fn finish(&mut self, mid: &str) {
+        self.ordered.forget(mid);
+        self.finish_legacy(mid);
+    }
+
+    fn finish_legacy(&mut self, mid: &str) {
         self.active.remove(mid);
         self.parts.retain(|(message, _), _| message != mid);
         self.raw.retain(|(message, _), _| message != mid);
@@ -1051,7 +1217,7 @@ impl DisplayState {
         raw: String,
         order: Option<u64>,
     ) {
-        let key = (mid.to_owned(), id.to_owned());
+        let key = (mid.to_owned(), PartKey::new(id));
         let shown = showable(&raw, kind, self.clean_text);
         let before = self
             .parts
@@ -1059,7 +1225,8 @@ impl DisplayState {
             .and_then(|whole| whole["delta"].as_str())
             .unwrap_or("");
         let suffix = shown.strip_prefix(before).map(str::to_owned);
-        if suffix.is_none() {
+        let rewrite = suffix.is_none();
+        if rewrite {
             let mut reset = json!({"type":"display_reset"});
             if let Some(order) = order {
                 reset["_order"] = json!(order);
@@ -1076,13 +1243,29 @@ impl DisplayState {
         let whole = Value::Object(fields);
         self.parts.insert(key.clone(), whole.clone());
         self.raw.insert(key, raw);
-        if !delta.is_empty() {
+        if !delta.is_empty() && !rewrite {
             let mut chunk = whole;
             chunk["delta"] = json!(delta);
             if let Some(order) = order {
                 chunk["_order"] = json!(order);
             }
-            let _ = self.sender.send(chunk);
+            self.send_delta(chunk);
+        } else if rewrite {
+            if !delta.is_empty() {
+                let mut chunk = whole;
+                chunk["delta"] = json!(delta);
+                if let Some(order) = order {
+                    chunk["_order"] = json!(order);
+                }
+                let _ = self.sender.send(chunk);
+            }
+            let frames = self.ordered_replay(true);
+            if !frames.is_empty() {
+                self.send_ordered(ordered::ordered_reset_frame(), order);
+                for frame in frames {
+                    self.send_ordered(frame, order);
+                }
+            }
         }
     }
 }
@@ -1343,10 +1526,11 @@ impl OpenCodeToolSession {
 
 /// One tool event's call name, input and call key ([`tool_sources`]). `None` for a call
 /// whose message no longer holds it.
-type ToolSource = Option<(String, Value, Option<String>)>;
+type ToolSource = Option<(String, Value, Option<String>, Option<u32>)>;
 
 /// The calls of a page's tool events, by `(mid, tool_call_id)`.
 type ToolSources = HashMap<(String, String), ToolSource>;
+type IndexedTools = (ToolSources, BTreeMap<String, Vec<u32>>);
 
 /// The `(mid, tool_call_id)` of each tool event in `events` that needs its call's name,
 /// input and call key ([`tool_sources`]).
@@ -1378,19 +1562,26 @@ fn tool_index(
     tx: &store::Tx<'_>,
     lineage: &str,
     events: &[(Cursor, Value)],
-) -> rusqlite::Result<(ToolSources, Vec<store::entries::Entry>)> {
+    ordered: bool,
+) -> rusqlite::Result<(IndexedTools, Vec<store::entries::Entry>)> {
     let wanted = wanted_tools(events);
     let mut live = HashMap::new();
     let mut stored = Vec::new();
+    let mut holes = BTreeMap::new();
     for &(mid, call) in &wanted {
         if tx.message_assignment(mid)?.is_some() {
             if !stored.contains(&mid) {
                 stored.push(mid);
+                if ordered {
+                    if let Some(orders) = tx.block_orders(mid)? {
+                        holes.insert(mid.to_owned(), orders);
+                    }
+                }
             }
         } else {
             let found = tx
                 .live_tool(mid, call)?
-                .map(|call| (call.name, call.args, call.call_key));
+                .map(|call| (call.name, call.args, call.call_key, None));
             live.insert((mid.to_owned(), call.to_owned()), found);
         }
     }
@@ -1399,7 +1590,7 @@ fn tool_index(
     } else {
         tx.entry_indexes_by_mid(lineage, &stored)?
     };
-    Ok((live, entries))
+    Ok(((live, holes), entries))
 }
 
 /// Each tool event's name, input and call key, by `(mid, tool_call_id)`, for the tool
@@ -1409,8 +1600,9 @@ fn tool_index(
 fn tool_sources(
     harness: &str,
     events: &[(Cursor, Value)],
-    mut live: ToolSources,
+    (mut live, holes): IndexedTools,
     stored: Vec<store::entries::Entry>,
+    ordered: bool,
 ) -> Result<ToolSources, Error> {
     if stored.is_empty() {
         return Ok(live);
@@ -1420,11 +1612,31 @@ fn tool_sources(
         .into_iter()
         .map(|entry| serde_json::from_str(&entry.raw).map(|message| (entry.mid, message)))
         .collect::<Result<_, _>>()?;
+    let mut orders = HashMap::new();
+    if ordered {
+        for (mid, message) in &messages {
+            let parts = super::block_order::stored(codec.profile(), message)?;
+            let positions = holes
+                .get(mid)
+                .cloned()
+                .unwrap_or_else(|| super::block_order::identity(parts.len()).collect());
+            for ((_, part), order) in parts.into_iter().zip(positions) {
+                if let Some(call) = part.call {
+                    orders.insert((mid.as_str(), call), order);
+                }
+            }
+        }
+    }
     for (mid, call) in wanted_tools(events) {
         if let Some(message) = messages.get(mid) {
-            let source = codec
-                .tool_call(message, call)
-                .map(|found| (found.name, found.input, found.call_key));
+            let source = codec.tool_call(message, call).map(|found| {
+                (
+                    found.name,
+                    found.input,
+                    found.call_key,
+                    orders.get(&(mid, call.to_owned())).copied(),
+                )
+            });
             live.insert((mid.to_owned(), call.to_owned()), source);
         }
     }
@@ -2003,6 +2215,32 @@ fn anthropic_result_content_bytes(content: &Value) -> u64 {
 }
 
 impl Runner {
+    fn stored_block_snapshot(&self, session: &str, mid: &str) -> Result<Vec<Value>, Error> {
+        let ((harness, orders), rows) = self.store.entries_unlocked(session, |tx| {
+            let Some(session) = tx.session::<SessionGlance>()? else {
+                return Ok(((String::new(), None), Vec::new()));
+            };
+            let rows = tx.entry_indexes_by_mid(&session.lineage, &[mid])?;
+            let orders = if rows.is_empty() {
+                None
+            } else {
+                tx.block_orders(mid)?
+            };
+            Ok(((session.harness, orders), rows))
+        })?;
+        let Some(row) = rows.first().filter(|row| row.role == "assistant") else {
+            return Ok(Vec::new());
+        };
+        let codec = store::entry_codec::for_harness(&harness)?;
+        let parts = super::block_order::stored(codec.profile(), &serde_json::from_str(&row.raw)?)?;
+        let orders = orders.unwrap_or_else(|| super::block_order::identity(parts.len()).collect());
+        Ok(parts
+            .into_iter()
+            .zip(orders)
+            .map(|((_, block), order)| block.frame(mid, false, order))
+            .collect())
+    }
+
     pub(super) fn next_display_order(&self, session: &str) -> u64 {
         self.live_events
             .lock()
@@ -2049,7 +2287,7 @@ impl Runner {
             )
             .expect("a live run status is JSON");
             event["_order"] = json!(order);
-            let _ = state.sender.send(event);
+            state.send_both(event);
         }
     }
 
@@ -2075,7 +2313,7 @@ impl Runner {
             // over, so readers that showed it must drop it. Late deltas for a finished or
             // removed message are dropped, since a delta needs its live part.
             if was_live && message.is_null() {
-                let _ = state.sender.send(json!({"type":"display_reset"}));
+                state.send_both(json!({"type":"display_reset"}));
             }
         }
     }
@@ -2167,7 +2405,7 @@ impl Runner {
             .filter(|_| self.resume_after_restart())
         {
             batch.batch.retain(|frame| {
-                !frame["event"]["mid"]
+                !canonical_event(frame)["mid"]
                     .as_str()
                     .is_some_and(|id| excluded.contains(id))
             });
@@ -2241,7 +2479,7 @@ impl Runner {
         if batch.gap {
             let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
             let state = states.entry(session.to_owned()).or_default();
-            let _ = state.sender.send(json!({"type":"display_gap","dropped":1}));
+            state.send_both(json!({"type":"display_gap","dropped":1}));
         }
         let mut late_text: BTreeMap<String, usize> = BTreeMap::new();
         for run in batch
@@ -2264,6 +2502,7 @@ impl Runner {
                         })
                         .collect()
                 };
+                let mut display_commit = None;
                 self.store
                     .write(session, |tx| {
                         let (_, mut transport) = tx.transport()?;
@@ -2280,12 +2519,43 @@ impl Runner {
                                 *order,
                             )?;
                         }
+                        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                        let state = states.get(session).expect("session display state");
+                        let plans = run
+                            .iter()
+                            .map(|frame| {
+                                let event = &frame["event"];
+                                let Some(mid) = event["mid"].as_str() else {
+                                    return Ok((None, false));
+                                };
+                                let seal = (event["type"] == "message_started")
+                                    .then(|| {
+                                        canonical_live_id(event)
+                                            .and_then(|live| state.plan_rekey_seal(live, mid))
+                                    })
+                                    .flatten();
+                                if let Some(seal) = &seal {
+                                    seal.write(tx)?;
+                                }
+                                let unstored_assistant = matches!(
+                                    event["type"].as_str(),
+                                    Some("message_started" | "tool_started")
+                                ) && frame["role"]
+                                    .as_str()
+                                    .is_none_or(|role| role == "assistant")
+                                    && tx.message_assignment(mid)?.is_none();
+                                Ok((seal, unstored_assistant))
+                            })
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        display_commit = Some((states, plans));
                         Ok(())
                     })
                     .map_err(super::window::unreadable!())?;
-                let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                let (mut states, plans) = display_commit.expect("committed display plan");
                 let state = states.entry(session.to_owned()).or_default();
-                for (frame, (_, moved)) in run.iter().zip(&orders) {
+                for ((frame, (_, moved)), (seal, unstored_assistant)) in
+                    run.iter().zip(&orders).zip(plans)
+                {
                     let event = &frame["event"];
                     let Some(mid) = event["mid"].as_str() else {
                         continue;
@@ -2295,10 +2565,20 @@ impl Runner {
                             if let (Some(live_id), Some(order)) = (canonical_live_id(event), moved)
                             {
                                 state.rekey(live_id, mid, *order);
+                                if let Some(seal) = seal {
+                                    state.seal(self, session, &record.harness, seal, *order);
+                                }
+                                state.release_unmatched_seals(self, session, &record.harness);
                             }
                         }
-                        Some("message_finished") => state.finish(mid),
+                        Some("message_finished") => {
+                            state.hold_ordered_finish(mid);
+                            state.finish_legacy(mid);
+                        }
                         _ => {}
+                    }
+                    if unstored_assistant {
+                        state.note_message(mid);
                     }
                 }
                 continue;
@@ -2307,8 +2587,11 @@ impl Runner {
                 .store
                 .snapshot(session, |tx| {
                     let mut shown = Vec::new();
-                    for frame in run.iter().filter(|frame| frame["kind"] == "display") {
-                        if let Some(mid) = frame["event"]["mid"].as_str() {
+                    for frame in run.iter().filter(|frame| {
+                        matches!(frame["kind"].as_str(), Some("display" | "block_started"))
+                    }) {
+                        let event = canonical_event(frame);
+                        if let Some(mid) = event["mid"].as_str() {
                             let in_history = tx.message_assignment(mid)?.is_some();
                             if in_history {
                                 *late_text.entry(mid.to_owned()).or_default() += 1;
@@ -2317,7 +2600,7 @@ impl Runner {
                                 continue;
                             }
                         }
-                        shown.push(&frame["event"]);
+                        shown.push(frame);
                     }
                     Ok(shown)
                 })
@@ -2325,8 +2608,15 @@ impl Runner {
             let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
             let state = states.entry(session.to_owned()).or_default();
             state.clean_text = cleans_model_text(record, tags_moved);
-            for event in shown {
-                state.canonical(event);
+            for frame in shown {
+                if frame["kind"] == "block_started" {
+                    state.ordered_start(frame);
+                } else {
+                    state.canonical(&frame["event"]);
+                    if frame["event"]["type"] == "display_reset" {
+                        state.release_unmatched_seals(self, session, &record.harness);
+                    }
+                }
             }
         }
         for (mid, events) in late_text.into_iter().filter(|(_, events)| *events > 1) {
@@ -2335,6 +2625,14 @@ impl Runner {
         }
         self.store.window_changed(session);
         Ok(())
+    }
+}
+
+fn canonical_event(frame: &Value) -> &Value {
+    if frame["kind"] == "block_started" {
+        frame
+    } else {
+        &frame["event"]
     }
 }
 

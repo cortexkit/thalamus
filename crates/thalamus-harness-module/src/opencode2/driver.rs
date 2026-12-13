@@ -2246,13 +2246,13 @@ mod live {
     /// text and reasoning fragments each from 0 within the reply. A stored row's parts are
     /// its content items by position, so a fragment's part is the position of the item its
     /// start added. A tool call's name comes only with its input's start, so the reply
-    /// keeps each call's name, by call id, for the call's start once OpenCode runs it.
+    /// keeps each call's position and name, by call id, when its input starts.
     #[derive(Default)]
     pub(super) struct Reply {
         next: u32,
         text: HashMap<u64, u32>,
         reasoning: HashMap<u64, u32>,
-        tools: HashMap<String, String>,
+        tools: HashMap<String, (u32, String)>,
     }
 
     /// The live frames `event` makes, given the reply whose start this stream saw. A
@@ -2260,6 +2260,8 @@ mod live {
     /// its text isn't streamed: readers get it once it's stored. A session writes one
     /// reply at a time, so a reply's start forgets the ones before it.
     pub(super) fn frames(replies: &mut HashMap<String, Reply>, event: &Value) -> Vec<Value> {
+        use crate::bridge::shim_v4::{block_started, BlockMessage};
+
         let data = &event["data"];
         let Some(mid) = data["assistantMessageID"].as_str() else {
             return Vec::new();
@@ -2276,21 +2278,36 @@ mod live {
                 if let (Some(reply), Some(ordinal)) = (replies.get_mut(mid), ordinal) {
                     let at = reply.next;
                     reply.next += 1;
-                    let fragments = if kind == "session.text.started" {
-                        &mut reply.text
+                    let (fragments, block) = if kind == "session.text.started" {
+                        (&mut reply.text, "text")
                     } else {
-                        &mut reply.reasoning
+                        (&mut reply.reasoning, "reasoning")
                     };
                     fragments.insert(ordinal, at);
+                    return vec![block_started(BlockMessage::Mid(mid), at, block, None)];
                 }
                 Vec::new()
             }
             "session.tool.input.started" => {
                 if let Some(reply) = replies.get_mut(mid) {
+                    let at = reply.next;
                     reply.next += 1;
-                    if let (Some(call), Some(name)) = (data["id"].as_str(), data["name"].as_str()) {
-                        reply.tools.insert(call.to_owned(), name.to_owned());
+                    let call = data["id"].as_str();
+                    let name = data["name"].as_str();
+                    let tool = call.zip(name);
+                    if let Some((call, name)) = tool {
+                        reply.tools.insert(call.to_owned(), (at, name.to_owned()));
                     }
+                    let mut start = block_started(BlockMessage::Mid(mid), at, "tool_call", tool);
+                    if tool.is_none() {
+                        if let Some(call) = call {
+                            start["tool_call_id"] = json!(call);
+                        }
+                        if let Some(name) = name {
+                            start["name"] = json!(name);
+                        }
+                    }
+                    return vec![start];
                 }
                 Vec::new()
             }
@@ -2306,7 +2323,8 @@ mod live {
                 let Some(call) = data["id"].as_str().filter(|call| !call.is_empty()) else {
                     return Vec::new();
                 };
-                let Some(name) = replies.get(mid).and_then(|reply| reply.tools.get(call)) else {
+                let Some((_, name)) = replies.get(mid).and_then(|reply| reply.tools.get(call))
+                else {
                     return Vec::new();
                 };
                 let mut started = json!({"type": "tool_started", "mid": mid,
@@ -2999,6 +3017,38 @@ mod tests {
             assert!(frames.is_empty() && lost, "{events:?}");
             assert!(replies.is_empty());
         }
+    }
+
+    #[test]
+    fn block_order_driver_announces_text_reasoning_and_tools_in_one_sequence() {
+        let native = |kind, data: Value| {
+            let mut event = json!({"type":kind, "data":data});
+            event["data"]["assistantMessageID"] = json!("msg_a");
+            event
+        };
+        let (frames, lost) = live::batch(
+            &mut HashMap::new(),
+            &[
+                native("session.step.started", json!({})),
+                native("session.reasoning.started", json!({"ordinal":0})),
+                native(
+                    "session.tool.input.started",
+                    json!({"id":"call", "name":"read"}),
+                ),
+                native("session.text.started", json!({"ordinal":0})),
+                native("session.text.delta", json!({"ordinal":0, "delta":"done"})),
+            ],
+        );
+        assert!(!lost);
+        assert_eq!(
+            &frames[1..4],
+            &[
+                json!({"kind":"block_started", "mid":"msg_a", "part":"0", "block":"reasoning"}),
+                json!({"kind":"block_started", "mid":"msg_a", "part":"1", "block":"tool_call", "tool_call_id":"call", "name":"read"}),
+                json!({"kind":"block_started", "mid":"msg_a", "part":"2", "block":"text"}),
+            ]
+        );
+        assert_eq!(frames[4]["event"]["part"], "2");
     }
 
     /// A loopback server that answers every request with `reply`, a whole HTTP response,

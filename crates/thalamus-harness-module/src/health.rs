@@ -538,6 +538,7 @@ impl Health {
             metrics["host_drains"] = runner.host_drain_health();
             metrics["carry_containment"] = json!(runner.carry_containment());
             metrics["message_numbers_differ"] = json!(runner.message_numbers_differ());
+            metrics["block_order_mismatches"] = json!(runner.block_order_mismatches());
             metrics["hook_times"] = runner.hook_times();
             metrics["numbers_unfillable"] = json!(runner.numbers_unfillable());
             metrics["number_fill_page_fallbacks"] = json!(runner.number_fill_page_fallbacks());
