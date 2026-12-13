@@ -275,8 +275,10 @@ for the receiving folder). Astrocyte skips any line whose starting byte offset i
 smaller than this value. Later turns are billable as usual. Ordinary sessions omit
 the cutoff; an exact return that reuses the local history keeps the existing cutoff,
 if any. Before replacing a closed Pi or Claude Code journal on a return, Thalamus
-publishes the new byte cutoff in the existing entry and waits at least 10 seconds
-for Astrocyte to see it. The published cutoff never decreases for that journal.
+publishes the new byte cutoff in the existing entry, then replaces the file.
+Astrocyte re-reads an entry's cutoff when it finds that a listed journal's file
+identity changed, so it never reads the longer journal with the old cutoff.
+The published cutoff never decreases for that journal.
 If the replacement fails, Thalamus logs the failure and leaves the larger cutoff
 in place; it is safe against the old, shorter journal. For an OpenCode 2 return
 that rebuilds the native history, Thalamus verifies that Astrocyte has read past

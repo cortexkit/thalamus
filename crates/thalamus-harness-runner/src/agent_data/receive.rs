@@ -30,7 +30,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 pub mod folder;
@@ -46,8 +45,6 @@ pub(crate) use folder::Registry;
 pub use host::Host;
 pub use host::{Connected, Server};
 pub use journal::{FileHost, JournalHost};
-
-const RETURN_BILLING_VISIBILITY: Duration = Duration::from_secs(10);
 
 /// Download a sealed cut and replay it exactly as `import` stages it, returning the
 /// runner state that activation would install.
@@ -568,10 +565,9 @@ impl Receiver {
                                     .map_err(|why| failed("return_billing_unavailable", why))
                             })
                             .await?;
-                            // Astrocyte may still be reading the old roots file. Wait without
-                            // holding the store or runner session lock, even on a retry that
-                            // finds the cutoff left by a previous activation attempt.
-                            tokio::time::sleep(RETURN_BILLING_VISIBILITY).await;
+                            // No wait before the replacement: when Astrocyte finds a listed
+                            // journal with a new file identity, it re-reads the entry's
+                            // cutoff before reading the file, so it sees the raised value.
                             Some(bytes)
                         }
                         _ => None,
