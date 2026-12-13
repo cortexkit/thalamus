@@ -110,11 +110,11 @@ fn new_chains() -> BTreeMap<String, u32> {
     ])
 }
 
-#[test]
-fn stopped_steps_chain_opens_on_a_fresh_store() {
+#[tokio::test]
+async fn stopped_steps_chain_opens_on_a_fresh_store() {
     let dir = tempfile::tempdir().unwrap();
-    // The deployment probe can use the actual migrated fixture rather than a list
-    // of simulated store versions. Refuse to open any existing store here.
+    // `probes/rollback_floor_check.py` can read this migrated fixture rather than
+    // a list of simulated store versions. Never open an existing store here.
     let store = std::env::var_os("THALAMUS_TEST_ROLLBACK_STORE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| dir.path().join("store.db"));
@@ -234,7 +234,11 @@ fn payer_pending_run_chain_allows_the_previous_main_store_open_and_delete() {
     }
     store.with_conn_fenced(|_| Ok(())).unwrap();
     let schema = store.with_read(|conn| Ok(stored_schema(conn))).unwrap();
-    crate::store_schema::migrate(&store).unwrap();
+    let (name, chain) = crate::store_schema::CHAINS
+        .iter()
+        .find(|(name, _)| *name == "thalamus_payer_pending_run")
+        .unwrap();
+    thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
     store
         .with_conn_fenced(|tx| {
             tx.execute_batch(

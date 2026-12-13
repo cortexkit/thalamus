@@ -390,6 +390,17 @@ class Mock(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if "HOLD_ANTHROPIC_REPLY" in newest_user:
+            # Deliver message_start usage and the first block, but no final counters.
+            try:
+                for name, data in events[:-2]:
+                    self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(data))).encode())
+                self.wfile.flush()
+                Mock.turn_released.wait(timeout=30)
+                Mock.turn_released.clear()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         payload = "".join("event: %s\ndata: %s\n\n" % (name, json.dumps(data)) for name, data in events)
         try:
             self.wfile.write(payload.encode())

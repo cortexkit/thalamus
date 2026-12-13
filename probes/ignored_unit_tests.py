@@ -317,6 +317,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_streams_live_after_a_template_send",
     # Real Pi and its loopback model: record tool input while it streams and on mid-call attach.
     "thalamus-harness-module pi_hosted::tests::real::tool_input_delta::real_pi_records_tool_input_delta",
+    "thalamus-harness-module pi_hosted::tests::real::stopped_usage::real_pi_stopped_usage_keeps_anthropic_message_start_counts",
     "thalamus-harness-module pi_hosted::tests::real::say_live::real_pi_say_live_and_read",
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_tool_session_read",
     # real_pi_read_png_tool_media_refs: test-support only (the test-only sample helper);
@@ -613,6 +614,7 @@ LOCAL_HOST_BINARY = {
     # The same server: a turn of two model steps queues one step hint per step, with the
     # token counts OpenCode stored, ahead of the turn's end.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step",
+    "thalamus-harness-module runner::tests_opencode2_real::stopped_usage::real_opencode2_stopped_usage_distinguishes_the_first_token_boundary",
     # The same server: rides are served as notices on their carrying message and
     # announced live, and a send's display marks are kept, served and refused before any
     # write.
@@ -995,6 +997,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::mid_run_apply::real_claude_code_resumes_the_same_compacted_request_without_a_plan_change",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_senders_message_names_it_when_it_starts",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answer",
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_stopped_usage_keeps_reported_input_and_estimates_output",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_running_calls_start_reaches_subscribers_while_it_runs",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_writes_an_answer_after_running_its_call_and_before_it_returns",
     # Requests rendered from the plan: the plan-text block a launch and a resume send, where

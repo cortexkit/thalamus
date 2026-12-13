@@ -12,14 +12,30 @@ pub(super) struct HeldStream {
     shared: Shared,
     model: String,
     released: bool,
+    report_prefix: bool,
 }
 impl HeldStream {
-    pub(super) fn new(payload: String, shared: Shared, model: String) -> Self {
-        let end = payload
-            .rmatch_indices("data: ")
-            .nth(1)
-            .expect("scripted OpenAI terminal chunk")
-            .0;
+    pub(super) fn new(
+        mut payload: String,
+        shared: Shared,
+        model: String,
+        prefix_end: Option<usize>,
+    ) -> Self {
+        let end = prefix_end
+            .map(|end| {
+                // Pad with an SSE comment so tiny_http flushes the short prefix before
+                // reading the held suffix. The model client ignores the padding.
+                let comment = ":\n\n".repeat(8192);
+                payload.insert_str(end, &comment);
+                end + comment.len()
+            })
+            .unwrap_or_else(|| {
+                payload
+                    .rmatch_indices("data: ")
+                    .nth(1)
+                    .expect("scripted OpenAI terminal chunk")
+                    .0
+            });
         let mut prefix = payload.as_bytes()[..end].to_vec();
         // Make the partial body larger than the HTTP writer's buffer, so its real
         // text delta is flushed before the next read waits for release.
@@ -30,6 +46,7 @@ impl HeldStream {
             shared,
             model,
             released: false,
+            report_prefix: prefix_end.is_some(),
         }
     }
 }
@@ -45,6 +62,10 @@ impl Read for HeldStream {
         if !self.released {
             let deadline = Instant::now() + Duration::from_secs(120);
             let mut state = self.shared.0.lock().unwrap();
+            if self.report_prefix {
+                state.held_prefixes.insert(self.model.clone());
+                self.shared.1.notify_all();
+            }
             while state.model_holds.get(&self.model) == Some(&ModelHold::Received) {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(

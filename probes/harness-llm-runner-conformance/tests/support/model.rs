@@ -32,6 +32,9 @@ pub struct State {
     pub tool_route_calls: Vec<(String, Value)>,
     pub stop_all: BTreeMap<String, stop_all::Fixture>,
     pub midstream_models: std::collections::BTreeSet<String>,
+    /// Conformance stops wait for the requested prefix, not merely for the sent request.
+    pub stopped_streams: std::collections::BTreeMap<String, usize>,
+    pub held_prefixes: std::collections::BTreeSet<String>,
     pub dispatch_keys: BTreeMap<String, Vec<String>>,
     pub dispatch_pins: BTreeMap<String, Option<String>>,
     pub changed_tool_definition: bool,
@@ -976,6 +979,8 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let mut midstream = None;
+    let mut stopped_part = None;
+    let mut prefix_end = None;
     let answer = if request.url() == "/stop-all" {
         match stop_all::answer(&mut shared.0.lock().unwrap(), &body) {
             Ok((failed, answer)) => {
@@ -1196,7 +1201,8 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         {
             state.model_holds.insert(model.clone(), ModelHold::Received);
             shared.1.notify_all();
-            if state.midstream_models.remove(&model) {
+            stopped_part = state.stopped_streams.get(&model).copied();
+            if stopped_part.is_some() || state.midstream_models.remove(&model) {
                 midstream = Some(model.clone());
             } else {
                 let deadline = std::time::Instant::now() + Duration::from_secs(120);
@@ -1245,7 +1251,18 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                     if event == "message_start" && claude_code {
                         claude_code_answer(&mut data["message"], &model);
                     }
+                    if event == "message_start" && stopped_part.is_some() {
+                        if let Some(usage) = data["message"]["usage"].as_object_mut() {
+                            // The held reply reports input but leaves output for its final delta.
+                            usage.remove("output_tokens");
+                        }
+                    }
                     payload.push_str(&format!("event: {event}\ndata: {data}\n\n"));
+                    if event == "content_block_stop"
+                        && data["index"].as_u64().map(|index| index as usize + 1) == stopped_part
+                    {
+                        prefix_end = Some(payload.len());
+                    }
                 }
                 return (payload, "text/event-stream");
             }
@@ -1257,11 +1274,14 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                     .iter()
                     .any(|(session, id)| session.starts_with("cf-step-events-") && id == &model))
             .then(|| format!("chatcmpl-conformance-{}", state.requests.len()));
-            for mut chunk in chunks(turn, cut) {
+            for (index, mut chunk) in chunks(turn, cut).into_iter().enumerate() {
                 if let Some(id) = &step_response_id {
                     chunk["id"] = json!(id);
                 }
                 payload.push_str(&format!("data: {chunk}\n\n"));
+                if Some(index + 1) == stopped_part {
+                    prefix_end = Some(payload.len());
+                }
             }
             payload.push_str("data: [DONE]\n\n");
             (payload, "text/event-stream")
@@ -1276,7 +1296,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         ),
     };
     if let Some(model) = midstream {
-        let reader = midstream::HeldStream::new(payload, shared, model);
+        let reader = midstream::HeldStream::new(payload, shared, model, prefix_end);
         let response = tiny_http::Response::new(
             tiny_http::StatusCode(status),
             vec![tiny_http::Header::from_bytes("Content-Type", content_type).unwrap()],

@@ -3042,23 +3042,51 @@ impl LlmRunnerSubject for Subject {
             .insert(model, model::ModelHold::Armed);
         Ok(())
     }
+    async fn hold_next_model_stream(
+        &self,
+        session: &str,
+        parts: usize,
+    ) -> Result<(), HarnessError> {
+        if !matches!(
+            self.current_case.lock().unwrap().as_str(),
+            "step_events_stopped_step_estimated" | "run_usage_stopped_step_consistent"
+        ) {
+            return Err(error(
+                "the adapter's partial reply fixture is only configured for stopped usage",
+            ));
+        }
+        if parts == 0 {
+            return Err(error("the held stream must send at least one part"));
+        }
+        let model = self.model(session);
+        let mut state = self.model.shared.0.lock().unwrap();
+        state
+            .model_holds
+            .insert(model.clone(), model::ModelHold::Armed);
+        state.held_prefixes.remove(&model);
+        state.stopped_streams.insert(model, parts);
+        Ok(())
+    }
     async fn await_model_step(&self, session: &str) -> Result<(), HarnessError> {
         let model = self.model(session);
         let shared = self.model.shared.clone();
         tokio::task::spawn_blocking(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
             let mut state = shared.0.lock().unwrap();
-            while state.model_holds.get(&model) == Some(&model::ModelHold::Armed)
-                && std::time::Instant::now() < deadline
-            {
+            let waiting = |state: &model::State| {
+                state.model_holds.get(&model) == Some(&model::ModelHold::Armed)
+                    || (state.stopped_streams.contains_key(&model)
+                        && !state.held_prefixes.contains(&model))
+            };
+            while waiting(&state) && std::time::Instant::now() < deadline {
                 state = shared
                     .1
                     .wait_timeout(state, Duration::from_millis(100))
                     .unwrap()
                     .0;
             }
-            if state.model_holds.get(&model) == Some(&model::ModelHold::Armed) {
-                Err("the held model step's request never reached the scripted model")
+            if waiting(&state) {
+                Err("the scripted model did not reach the requested hold")
             } else {
                 Ok(())
             }
@@ -3118,6 +3146,8 @@ impl LlmRunnerSubject for Subject {
     async fn release_model_step(&self, session: &str) -> Result<(), HarnessError> {
         let model = self.model(session);
         let mut state = self.model.shared.0.lock().unwrap();
+        state.stopped_streams.remove(&model);
+        state.held_prefixes.remove(&model);
         match state.model_holds.get(&model) {
             Some(model::ModelHold::Received) => {
                 state.model_holds.insert(model, model::ModelHold::Released);

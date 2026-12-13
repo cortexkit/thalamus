@@ -50,6 +50,8 @@ use {
 };
 
 #[cfg(test)]
+pub(crate) mod stopped_usage_samples;
+#[cfg(test)]
 pub(crate) mod test_tool_versions_real;
 #[cfg(test)]
 mod tests_claude_code;

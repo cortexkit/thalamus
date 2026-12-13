@@ -52,7 +52,7 @@ fn stopped(
     gateway: Option<crate::payer::report::Usage>,
 ) -> rusqlite::Result<()> {
     let row = json!({"role":"assistant","content":[{"type":"text","text":"abcdefgh"}]});
-    tx.count_step_facts(&RecordedStep {
+    let step = RecordedStep {
         lineage: "line",
         ordinal: 1,
         run_id: "run",
@@ -75,7 +75,22 @@ fn stopped(
             }),
             ..EntryFacts::none()
         },
-    })
+    };
+    tx.count_step_facts(&step)?;
+    let facts = tx.with_stopped_facts(step.mid, step.facts.clone())?;
+    assert_eq!(
+        crate::runner::step_events::step_key(
+            "claude-code",
+            &RecordedStep {
+                facts: &facts,
+                ..step
+            },
+            true
+        )
+        .unwrap(),
+        request_id.unwrap_or(response_id)
+    );
+    Ok(())
 }
 
 fn outbox(store: &super::super::Store) -> Vec<Row> {
@@ -141,6 +156,15 @@ fn stopped_usage_claude_cut_matches_the_immutable_payer_row_in_both_arrival_orde
             (0, Some(1), Some(2))
         );
         assert!(totals.consistent());
+        let label = if report_first {
+            "report-first"
+        } else {
+            "entry-first"
+        };
+        println!(
+            "STOPPED_RECONCILIATION_SAMPLE {label} {}",
+            json!({"payer_row":rows[0], "session_usage":totals})
+        );
     }
 }
 
@@ -169,6 +193,10 @@ fn stopped_usage_claude_cut_without_a_native_entry_flushes_reported_usage_only()
         json!({"input_tokens":13,"cache_write_tokens":7})
     );
     assert!(payer.get("estimated").is_none());
+    println!(
+        "STOPPED_RECONCILIATION_SAMPLE unmatched {}",
+        json!({"payer_row":rows[0]})
+    );
     assert!(store
         .read("session", |tx| tx.session_usage())
         .unwrap()

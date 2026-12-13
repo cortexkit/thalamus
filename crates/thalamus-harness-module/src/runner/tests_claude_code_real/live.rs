@@ -1195,6 +1195,75 @@ async fn real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answ
     watch.each_once_and_ended_last(&run);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_stopped_usage_keeps_reported_input_and_estimates_output() {
+    let rig = Rig::start("real-claude-code-stopped-usage").await;
+    let routed = rig.route_through_gateway().await;
+    let publisher = crate::session_events::Publisher::open(
+        rig.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    let payer =
+        crate::payer::Payer::open_declaring(&rig.root, None, [crate::payer::CLAUDE_CODE].into())
+            .unwrap();
+    rig.runner.enable_payer(payer.clone()).unwrap();
+    let binding = rig.binding("cc-stopped-usage");
+    *routed.upstream.pace.lock().unwrap() = Some(PACE);
+    let mut cut = answer_opening("msg_stopped_usage", "Interrupted response ready to count.");
+    cut[0]["message"]["usage"] = json!({"input_tokens": 13, "cache_read_input_tokens": 19,
+        "cache_creation_input_tokens": 7, "cache_creation": {
+            "ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 5}});
+    cut.push(json!({"type":"error", "error":{"type":"overloaded_error", "message":"Overloaded"}}));
+    routed.answer([streamed(&cut), answer("msg_after_stop", "All done.", None)]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt":"Try the loopback model", "send_id":"stop-and-retry",
+        "model":model(), "plan":plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let queued = step_notices(&publisher).await;
+    let hints = step_hints(&queued);
+    let stored = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 0, "limit": 30}),
+        )
+        .await;
+    let hint = hints
+        .iter()
+        .find(|hint| hint.step_id == "msg_stopped_usage")
+        .unwrap_or_else(|| {
+            panic!("the cut provider reply had no stored step: hints={hints:?}, session={stored}")
+        });
+    assert_eq!(hint.input_tokens, Some(13));
+    assert_eq!(
+        (hint.cache_write_5m_tokens, hint.cache_write_1h_tokens),
+        (Some(2), Some(5))
+    );
+    assert!(
+        hint.estimated
+            .as_ref()
+            .is_some_and(|names| names.contains(&"output_tokens".to_owned())),
+        "{hint:?}"
+    );
+    let row =
+        crate::runner::stopped_usage_samples::payer_row(&payer, "msg_stopped_usage", "main").await;
+    let usage: Value = serde_json::from_str(row["usage_json"].as_str().unwrap()).unwrap();
+    assert_eq!(usage["usage"]["output_tokens"].as_u64(), hint.output_tokens);
+    assert_eq!(usage["estimated"], json!(hint.estimated));
+    println!(
+        "STOPPED_USAGE_SAMPLE claude-code {}",
+        json!({"step_finished":hint,
+        "payer_row":row, "run_usage":status["usage"]})
+    );
+}
+
 /// What the host's early storing of an answer rests on, measured on Claude Code 2.1.318 so
 /// a version that changes it shows up here: Claude Code runs a call as soon as the model
 /// has written it, then writes the answer's rows (about 100 ms later), and writes them

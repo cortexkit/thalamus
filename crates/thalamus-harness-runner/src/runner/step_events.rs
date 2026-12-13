@@ -254,8 +254,8 @@ pub fn notice_with_switches(
 /// The key a step event names its host record by. A Claude Code reply that used tokens is
 /// keyed by the request id Claude Code wrote beside it, or by the provider's message id
 /// when the upstream sent no request id, both through the usage feed's own function, so
-/// the live row joins the row the feed records from the session file. Every other step
-/// keeps [`harness_step_ref`]'s key.
+/// the live row joins the row the feed records from the session file. A priced stopped
+/// reply uses that same key to join its payer row. Other steps keep [`harness_step_ref`]'s key.
 pub(super) fn step_key(
     harness: &str,
     step: &RecordedStep<'_>,
@@ -272,23 +272,29 @@ pub(super) fn step_key(
     .into_iter()
     .flatten()
     .any(|count| count > 0);
-    if claude_code_step_key
-        && harness == crate::runner::host::CLAUDE_CODE
-        && !step.facts.errored
-        && has_usage
-    {
+    let priced_stop = super::usage::stopped::EMIT_ESTIMATES
+        && step
+            .facts
+            .stopped
+            .as_ref()
+            .is_some_and(|stopped| stopped.reply_began);
+    if claude_code_step_key && harness == crate::runner::host::CLAUDE_CODE {
         // An upstream may send neither id. There is then no host key and no durable
         // provider-attempt identity to use instead; guessing one would create a row
-        // the transcript feed cannot replace. Failed and zero-usage steps keep their
-        // existing key, since they are not transcript usage rows.
+        // the transcript feed cannot replace. Failed and zero-usage steps default to
+        // the stored entry's key unless the stopped payer row can join by provider id.
         let id = step
             .facts
             .host_request_id
             .as_deref()
             .or(step.facts.host_message_id.as_deref());
-        return id
-            .and_then(cortexkit_usage_steps::claude_code_step_ref)
-            .ok_or("host_step_id");
+        let host_step_ref = id.and_then(cortexkit_usage_steps::claude_code_step_ref);
+        if !step.facts.errored && has_usage {
+            return host_step_ref.ok_or("host_step_id");
+        }
+        if let Some(host_step_ref) = host_step_ref.filter(|_| priced_stop) {
+            return Ok(host_step_ref);
+        }
     }
     harness_step_ref(harness, step.row, step.mid)
 }
