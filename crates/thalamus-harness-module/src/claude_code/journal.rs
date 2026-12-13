@@ -54,6 +54,8 @@ type Hash = [u8; 32];
 /// Identifies the synthetic request that seeds the open segment of a translated head.
 pub(crate) const MOVE_IN_REQUEST_SOURCE: &str = "thalamus-harness-move";
 
+const CUT_RETRY_NOTE: &str = "Your response above was cut off mid-stream. Resume directly from where it stops — no apology, no recap. If none of it survived, answer the request from the start.";
+
 /// Why the journal can't give a session's entries or a message's body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalError {
@@ -528,6 +530,8 @@ pub struct Journal {
     continuation_rows: std::collections::HashSet<u64>,
     /// Candidate wrapped safety notes, stored as request blobs instead of bare rows.
     wrapped_safety_blobs: std::collections::HashSet<Hash>,
+    /// The wrapped cut-retry note, only after its own main-thread row proves its origin.
+    wrapped_cut_retry: Option<Hash>,
     /// The session's history before its newest compaction boundary, frozen as each
     /// boundary is read ([`Self::settle`]): what the requests after it no longer carry.
     settled: Result<Vec<Settled>, JournalError>,
@@ -929,6 +933,7 @@ impl Journal {
             last_main_refusal: None,
             continuation_rows: Default::default(),
             wrapped_safety_blobs: Default::default(),
+            wrapped_cut_retry: None,
             settled: Ok(Vec::new()),
             settled_index: SettledIndex::default(),
             #[cfg(test)]
@@ -1435,6 +1440,13 @@ impl Journal {
                 {
                     self.continuation_rows.insert(span.offset);
                 }
+                (Some("user"), Some("user")) if self.is_cut_retry_note(entry) => {
+                    // This is a continuation of the live turn, not a new unowned prompt.
+                    // Claude Code stores it bare but puts a wrapped blob in the request.
+                    self.continuation_rows.insert(span.offset);
+                    let wrapped = json!({"role":"user", "content": format!("<system-reminder>\n{CUT_RETRY_NOTE}\n</system-reminder>")});
+                    self.wrapped_cut_retry = unhex(&message_hash(&wrapped));
+                }
                 _ => {}
             }
         } else if entry["isSidechain"] != true {
@@ -1616,6 +1628,34 @@ impl Journal {
                 }
             }
         }
+    }
+
+    fn is_cut_retry_note(&self, entry: &Value) -> bool {
+        if entry["isMeta"] != true
+            || entry["turnCompanion"] != true
+            || entry["ownNote"] != true
+            || entry.get("promptSource").is_some()
+            || entry["message"]["content"] != CUT_RETRY_NOTE
+        {
+            return false;
+        }
+        let Some(span) = self
+            .run
+            .as_ref()
+            .filter(|run| run.role == "assistant")
+            .and_then(|run| run.rows.last())
+            .copied()
+        else {
+            return false;
+        };
+        self.open()
+            .and_then(|mut file| self.read_line(&mut file, span))
+            .is_ok_and(|parent| {
+                parent["isSidechain"] == false
+                    && parent["uuid"]
+                        .as_str()
+                        .is_some_and(|id| entry["parentUuid"] == id)
+            })
     }
 
     fn name_assistant(&mut self, hash: Hash, mid: String) {
@@ -3035,6 +3075,10 @@ impl Journal {
                 // Since 2.1.331 the retry request names a blob with the wrapped note,
                 // not the bare companion row. Its content alone does not prove that
                 // it continues the turn: the block must trace back to that native row.
+                let cut_retry = self.hash_for_mid(mid).is_some_and(|hash| {
+                    self.wrapped_cut_retry.as_ref() == Some(&hash)
+                        && !self.ambiguous.contains(&hash)
+                });
                 let continues_turn = if self
                     .hash_for_mid(mid)
                     .is_some_and(|hash| self.wrapped_safety_blobs.contains(&hash))
@@ -3050,7 +3094,7 @@ impl Journal {
                 };
                 Ok(crate::bridge::shim_v4::StepFacts {
                     mid: mid.into(),
-                    continues_turn,
+                    continues_turn: cut_retry || continues_turn,
                     ..Default::default()
                 })
             }

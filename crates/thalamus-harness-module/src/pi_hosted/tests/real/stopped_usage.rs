@@ -83,6 +83,8 @@ async fn real_pi_stopped_usage_keeps_anthropic_message_start_counts() {
     .await
     .expect("the stopped Pi step did not publish its hint");
     assert_eq!(hint["input_tokens"], 11, "{hint}");
+    assert_eq!(hint["output_tokens"], 3, "{hint}");
+    assert_eq!(hint["estimated"], json!(["output_tokens"]), "{hint}");
     assert_eq!(hint["terminal_status"], "cancelled", "{hint}");
     let row = crate::runner::stopped_usage_samples::payer_row(&payer, "pi-cut", "main").await;
     let payer_usage: Value = serde_json::from_str(row["usage_json"].as_str().unwrap()).unwrap();

@@ -152,13 +152,27 @@ pub(crate) fn finalize(
     attempt: Option<&Reported>,
     request: impl FnOnce() -> rusqlite::Result<Option<Request>>,
 ) -> rusqlite::Result<Usage> {
+    use crate::runner::host::{CLAUDE_CODE, PI};
+    // Pi stores Anthropic's provisional message_start output in the same slot as
+    // message_delta output. For a stopped reply the journal cannot distinguish them.
+    let provisional_pi = harness == PI && row["message"]["api"] == "anthropic-messages";
+    // An observed Claude cut without a delta reading can still have the provisional
+    // value in its transcript. It isn't a second source for the missing output.
+    let provisional_claude = harness == CLAUDE_CODE
+        && facts
+            .gateway_usage
+            .as_ref()
+            .is_some_and(|report| report.output.is_none());
     let native = Reported {
         input: facts.usage.input_tokens.filter(|n| *n != 0),
         cache_read: facts.usage.cached_input_tokens.filter(|n| *n != 0),
         cache_write: facts.usage.cache_write_tokens.filter(|n| *n != 0),
         cache_write_5m: facts.cache_write_split.0.filter(|n| *n != 0),
         cache_write_1h: facts.cache_write_split.1.filter(|n| *n != 0),
-        output: facts.usage.output_tokens.filter(|n| *n != 0),
+        output: facts
+            .usage
+            .output_tokens
+            .filter(|n| *n != 0 && !provisional_pi && !provisional_claude),
         reasoning: facts.usage.reasoning_tokens.filter(|n| *n != 0),
         reasoning_included_in_output: Some(true),
     };
@@ -200,9 +214,16 @@ pub(crate) fn finalize(
     }
 
     let tokenizer = Tokenizer::new(&facts.model);
+    let reasoning = content.count(&tokenizer, true).and_then(|count| {
+        // The estimated breakdown cannot exceed the provider's inclusive total.
+        let output = reported
+            .output
+            .filter(|_| reported.reasoning_included_in_output != Some(false));
+        nonzero(output.map_or(count, |total| count.min(total)))
+    });
     let mut estimates = Reported {
         output: content.count(&tokenizer, false),
-        reasoning: content.count(&tokenizer, true),
+        reasoning,
         reasoning_included_in_output: Some(true),
         ..Reported::default()
     };
@@ -231,6 +252,15 @@ pub(crate) fn finalize(
         }
     }
     stopped.estimate(&estimates);
+    if harness == CLAUDE_CODE
+        && stopped.counts.output.is_some()
+        && stopped.counts.reasoning.is_some()
+    {
+        stopped
+            .counts
+            .reasoning_included_in_output
+            .get_or_insert(true);
+    }
     Ok(stopped)
 }
 

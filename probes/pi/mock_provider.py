@@ -391,7 +391,8 @@ class Mock(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         if "HOLD_ANTHROPIC_REPLY" in newest_user:
-            # Deliver message_start usage and the first block, but no final counters.
+            # Deliver message_start's provisional output and the first block, but no final counters.
+            events[0][1]["message"]["usage"]["output_tokens"] = 1
             try:
                 for name, data in events[:-2]:
                     self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(data))).encode())

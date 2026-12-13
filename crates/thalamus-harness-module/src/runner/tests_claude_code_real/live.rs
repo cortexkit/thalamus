@@ -1137,6 +1137,10 @@ async fn real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answ
     let asked = routed.upstream.received.lock().unwrap().len() - asked;
     assert_eq!(status["state"], "completed", "{status}; {asked} requests");
     assert_eq!(asked, 2, "the cut response was followed by another request");
+    let result = rig
+        .call(&binding, "run.result", json!({"run_id": run}))
+        .await;
+    assert_eq!(result["final_message"]["mid"], "msg_cut_whole", "{result}");
     let read = entries(
         &rig.call(
             &binding,
@@ -1213,7 +1217,7 @@ async fn real_claude_code_stopped_usage_keeps_reported_input_and_estimates_outpu
     let binding = rig.binding("cc-stopped-usage");
     *routed.upstream.pace.lock().unwrap() = Some(PACE);
     let mut cut = answer_opening("msg_stopped_usage", "Interrupted response ready to count.");
-    cut[0]["message"]["usage"] = json!({"input_tokens": 13, "cache_read_input_tokens": 19,
+    cut[0]["message"]["usage"] = json!({"input_tokens": 13, "output_tokens": 1, "cache_read_input_tokens": 19,
         "cache_creation_input_tokens": 7, "cache_creation": {
             "ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 5}});
     cut.push(json!({"type":"error", "error":{"type":"overloaded_error", "message":"Overloaded"}}));
@@ -1257,6 +1261,8 @@ async fn real_claude_code_stopped_usage_keeps_reported_input_and_estimates_outpu
     let usage: Value = serde_json::from_str(row["usage_json"].as_str().unwrap()).unwrap();
     assert_eq!(usage["usage"]["output_tokens"].as_u64(), hint.output_tokens);
     assert_eq!(usage["estimated"], json!(hint.estimated));
+    assert_eq!(status["usage"]["steps"], 1, "{status}");
+    assert_eq!(status["usage"]["stopped_steps"], 1, "{status}");
     println!(
         "STOPPED_USAGE_SAMPLE claude-code {}",
         json!({"step_finished":hint,

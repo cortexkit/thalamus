@@ -7,7 +7,7 @@ live provider or installation was used.
 
 | File | What happened |
 |---|---|
-| `claude-code.json` | Claude Code 2.1.346 kept the partial reply. The gateway kept reported input and both cache-write lifetimes; only the output and reasoning were estimated. |
+| `claude-code.json` | Claude Code 2.1.346 kept the partial reply. The gateway kept reported input and both cache-write lifetimes; output and reasoning were estimated. Run usage also includes the completed retry, which didn't report a cache-write split. |
 | `opencode2.json` | OpenCode 2.5.1 stored an aborted reply with no reported counts. The runner estimated input from the preceding completed step and appended entries, and output from the stored reply. |
 | `pi.json` | Pi 1.10.0 cancelled a native Anthropic reply. Pi kept the input count from `message_start`; only output was estimated. |
 | `before-reply.json` | OpenCode 2.5.1 stored the cancellation before the provider began its reply. There were no reported counters or estimates. The test did not submit a payer report. |

@@ -152,6 +152,60 @@ fn stopped_usage_pi_codec() {
 }
 
 #[test]
+fn stopped_usage_pi_discards_only_anthropic_native_provisional_output() {
+    let (mut row, _) = pi("unknown", "abcdefgh", true, 11);
+    row["message"]["usage"]["output"] = json!(1);
+    for (api, output, estimated) in [
+        ("anthropic-messages", 2, true),
+        ("openai-responses", 1, false),
+    ] {
+        row["message"]["api"] = json!(api);
+        let facts = entry_codec::for_harness(host::PI)
+            .unwrap()
+            .decode(&row)
+            .run_facts;
+        let usage = finalize(host::PI, &row, &facts, None, || Ok(None)).unwrap();
+        assert_eq!(
+            (usage.visible().input, usage.visible().output),
+            (Some(11), Some(output)),
+            "{api}"
+        );
+        assert_eq!(
+            usage.estimated(),
+            estimated.then(|| vec!["output_tokens".into()]),
+            "{api}"
+        );
+    }
+}
+
+#[test]
+fn stopped_usage_claude_prefers_delta_output_and_bounds_estimated_reasoning() {
+    let (mut row, mut facts) = claude("unknown", "abcdefgh", true, 11);
+    row["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"thinking","thinking":"abcdefgh"}));
+    facts.usage.output_tokens = Some(1);
+    for (output, expected_output, expected_reasoning, estimated) in [
+        (None, 4, Some(2), vec!["output_tokens", "reasoning_tokens"]),
+        (Some(1), 1, Some(1), vec!["reasoning_tokens"]),
+        (Some(0), 0, None, vec![]),
+    ] {
+        facts.gateway_usage = Some(Reported {
+            input: Some(11),
+            output,
+            ..Reported::default()
+        });
+        let usage = finalize(host::CLAUDE_CODE, &row, &facts, None, || Ok(None)).unwrap();
+        assert_eq!(
+            (usage.visible().output, usage.visible().reasoning),
+            (Some(expected_output), expected_reasoning)
+        );
+        assert_eq!(usage.estimated().as_deref().unwrap_or(&[]), &estimated);
+    }
+}
+
+#[test]
 fn stopped_usage_claude_code_codec() {
     stopped_branches(host::CLAUDE_CODE, claude);
 }

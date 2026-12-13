@@ -188,6 +188,10 @@ pub(super) struct Tee<B> {
     live: Option<Live>,
     /// The provider message id from the stream's `message_start`.
     message_id: Option<String>,
+    /// Only a later delta reports output on a cut stream; `message_start` values are provisional.
+    streamed: bool,
+    delta_output: bool,
+    delta_reasoning: bool,
     /// How many content blocks the stream has started so far.
     blocks: usize,
     /// The tool calls the stream has started, by content block index: their id and the
@@ -220,6 +224,7 @@ impl<B> Tee<B> {
         };
         Self {
             inner,
+            streamed: matches!(mode, Mode::Events { .. }),
             mode,
             offered,
             outcome: ResponseOutcome {
@@ -232,6 +237,8 @@ impl<B> Tee<B> {
             completed: None,
             live: None,
             message_id: None,
+            delta_output: false,
+            delta_reasoning: false,
             blocks: 0,
             calls_by_block: Default::default(),
             kept: None,
@@ -452,6 +459,10 @@ impl<B> Tee<B> {
             }
             "message_delta" => {
                 if let Some(usage) = value.get("usage") {
+                    self.delta_output |= usage["output_tokens"].is_u64();
+                    self.delta_reasoning |= usage
+                        .pointer("/output_tokens_details/thinking_tokens")
+                        .is_some_and(Value::is_u64);
                     self.outcome.usage.update(usage);
                 }
                 if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
@@ -539,6 +550,14 @@ impl<B> Tee<B> {
         }
         if let Some(finish) = self.finish.take() {
             self.outcome.message_id.clone_from(&self.message_id);
+            if !self.outcome.complete && self.streamed {
+                if !self.delta_output {
+                    self.outcome.usage.output_tokens = None;
+                }
+                if !self.delta_reasoning {
+                    self.outcome.usage.reasoning_tokens = None;
+                }
+            }
             if let Some(message) = self.message_id.clone() {
                 self.tell(LiveFrame::Ended {
                     message,
@@ -729,13 +748,18 @@ mod tests {
         );
         assert!(!outcome.complete);
         assert_eq!(outcome.message_id.as_deref(), Some("msg_1"));
+        assert_eq!(
+            outcome.usage.output_tokens,
+            Some(50),
+            "message_delta reported output before the cut"
+        );
     }
 
     #[tokio::test]
     async fn stopped_usage_keeps_zero_and_both_cache_lifetimes_when_the_stream_is_cut() {
         let body = concat!(
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cut\",",
-            "\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":55,\"cache_creation_input_tokens\":7,",
+            "\"usage\":{\"input_tokens\":0,\"output_tokens\":1,\"cache_read_input_tokens\":55,\"cache_creation_input_tokens\":7,",
             "\"cache_creation\":{\"ephemeral_5m_input_tokens\":2,\"ephemeral_1h_input_tokens\":5}}}}\n\n",
             "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens_details\":{\"thinking_tokens\":3}}}\n\n"
         );
