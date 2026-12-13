@@ -338,7 +338,7 @@ pub(super) async fn observe(
             subject.release_tool_call(&arguments).await?;
             // Claude Code can rewrite the reply in its session file when it
             // sends the next request, closing the original subscription. Wait
-            // for completion with run.status before reading the reply again.
+            // for completion before reading the reply again.
             match completed_read(&route, &frames).await {
                 Ok(read) => {
                     sample["read_after_completion"] = read;
