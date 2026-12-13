@@ -22,6 +22,7 @@ use tokio::task::{JoinHandle, JoinSet};
 mod deferred;
 mod forward;
 mod generate;
+mod native;
 mod payer;
 mod provider_error;
 mod request;
