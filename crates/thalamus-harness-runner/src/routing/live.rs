@@ -361,7 +361,7 @@ impl Provider for Live {
                 .scoped
                 .acquire(self.connector.as_ref(), scope)
                 .await
-                .map_err(|_| CallFailure::Unreachable)?;
+                .map_err(|_| CallFailure::ScopeUnavailable)?;
             let result = self
                 .request(lease.connection(), Some(scope), module, method, params)
                 .await;

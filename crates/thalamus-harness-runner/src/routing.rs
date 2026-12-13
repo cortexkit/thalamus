@@ -152,6 +152,9 @@ fn daemon_refusal(code: &str) -> DaemonRefusal {
 const AWAY_BACKOFF_FIRST: Duration = Duration::from_millis(250);
 const AWAY_BACKOFF_MAX: Duration = Duration::from_secs(4);
 
+/// The outbox size above which observations are sent paced, one every 10 ms.
+const PACE_ABOVE: u64 = 1_000;
+
 /// The longest a module's stop waits for the observations not yet sent to routing
 /// ([`Relay::drain`]). The stop takes it from its own budget and never adds to that
 /// budget.
@@ -249,6 +252,9 @@ pub enum CallFailure {
     /// reached or named no module to take the call, or the runner has no launch identity
     /// to call with.
     Unreachable,
+    /// No connection could be opened under the call's session scope: the daemon carries
+    /// no route for that scope any more (a provider's child session freed after its run).
+    ScopeUnavailable,
     /// An answer came back but couldn't be read as a result.
     Unreadable,
 }
@@ -267,7 +273,9 @@ impl CallFailure {
             Self::Daemon(body) => {
                 AccountForError::Away(body["code"].as_str().unwrap_or("unknown").to_owned())
             }
-            Self::Unreachable | Self::Unreadable => AccountForError::Refused(Value::Null),
+            Self::Unreachable | Self::ScopeUnavailable | Self::Unreadable => {
+                AccountForError::Refused(Value::Null)
+            }
         }
     }
 }
@@ -3262,6 +3270,7 @@ impl Sent {
                 None => Self::Away("unreachable".to_owned()),
             },
             Ok(Err(CallFailure::Unreachable)) => Self::Away("unreachable".to_owned()),
+            Ok(Err(CallFailure::ScopeUnavailable)) => Self::Away("scope_unavailable".to_owned()),
             Ok(Err(CallFailure::Unreadable)) => {
                 Self::Park(parked_for::UNREADABLE_ANSWER.to_owned())
             }
@@ -3295,6 +3304,11 @@ async fn send_observations(
     // The routing module found by the last such discovery, which every row goes to from
     // then on; until one, each row goes to the module that admitted it.
     let mut target: Option<String> = None;
+    // While a backlog of more than [`PACE_ABOVE`] waits, at most one observation every
+    // 10 ms: routing applies each through its account writer, and a backlog sent at once
+    // would queue every account question behind it.
+    let mut pace = tokio::time::interval(Duration::from_millis(10));
+    pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if stopping
             .borrow()
@@ -3406,6 +3420,9 @@ async fn send_observations(
             }
         }
         let module = target.as_deref().unwrap_or(&observation.module);
+        if outbox.held() > PACE_ABOVE && stopping.borrow().is_none() {
+            pace.tick().await;
+        }
         if stopping
             .borrow()
             .is_some_and(|deadline| deadline <= tokio::time::Instant::now())
@@ -3423,7 +3440,38 @@ async fn send_observations(
             ) => result,
             () = drain_deadline(&mut stopping) => return,
         };
-        let sent = Sent::of(result);
+        // The scope is what failed when no connection opens under it, or the daemon refuses
+        // the call for a reason that names the scope.
+        let scope_gone = row.scope.is_some()
+            && match &result {
+                Ok(Err(CallFailure::ScopeUnavailable)) => true,
+                Ok(Err(CallFailure::Daemon(body))) => body["code"]
+                    .as_str()
+                    .is_some_and(|code| code.starts_with("scope")),
+                _ => false,
+            };
+        let mut sent = Sent::of(result);
+        // An observation needs no run scope: routing matches it to its admission by id.
+        // The run's scope can be gone by the time it is sent (a provider's child session
+        // freed after its run), and a scoped send that can't be carried would then hold
+        // every observation behind it. Such a row goes out without the scope; if routing
+        // is away for that send too, the row waits as any other.
+        if scope_gone {
+            let unscoped = tokio::select! {
+                biased;
+                result = tokio::time::timeout(
+                    TIMEOUT,
+                    call(transport.as_ref(), None, module, "route.account_observe", observation.params.clone()),
+                ) => result,
+                () = drain_deadline(&mut stopping) => return,
+            };
+            let retried = Sent::of(unscoped);
+            if !matches!(retried, Sent::Away(_)) {
+                tracing::warn!(target: "routing", event_id = %observation.event_id, kind = %observation.kind,
+                    "an account observation couldn't be sent under its run's scope; sent without it");
+            }
+            sent = retried;
+        }
         if !matches!(sent, Sent::Away(_)) {
             backoff = None;
         }
