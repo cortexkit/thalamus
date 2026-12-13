@@ -711,6 +711,7 @@ impl Endpoint {
                     session,
                     entries,
                     &absent,
+                    &previously_stored,
                     step && !batch.more,
                     request,
                     replace.take(),
@@ -927,6 +928,7 @@ impl Endpoint {
         session: &str,
         entries: Vec<Found>,
         absent: &BTreeSet<String>,
+        previously_stored: &BTreeSet<String>,
         step: bool,
         request: Option<&str>,
         replace: Option<usize>,
@@ -1046,6 +1048,7 @@ impl Endpoint {
                         publish: &publish,
                         replay,
                         promotion,
+                        cut_mids: previously_stored,
                     },
                 )
                 .await?;

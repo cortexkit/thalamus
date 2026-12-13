@@ -352,6 +352,8 @@ impl Tx<'_> {
             params![self.session_ref, sql_i64(keep_end)?],
         )?;
         // What is keyed by the removed messages' ids.
+        // Keep block order signatures: a host can bring a message back under the
+        // same id on a later page. Signatures are erased with the session.
         for entry in &removed {
             let mid = entry.mid.as_str();
             let at_mid = params![self.session_ref, lineage, mid];

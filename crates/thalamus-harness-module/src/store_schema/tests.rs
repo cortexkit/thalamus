@@ -468,7 +468,7 @@ fn block_order_chain_allows_the_previous_main_store_to_open() {
     store
         .with_conn_fenced(|tx| {
             tx.execute(
-                "INSERT INTO thalamus_block_order VALUES ('session','reply','[0,2]')",
+                "INSERT INTO thalamus_block_order VALUES ('session','reply','[0,2]','[]')",
                 [],
             )?;
             Ok(())

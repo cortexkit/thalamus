@@ -367,7 +367,7 @@ async fn block_order_move_keeps_holes_only_on_the_source_runner() {
     let source = Connection::open(&stores.from).unwrap();
     source
         .execute(
-            "INSERT INTO thalamus_block_order VALUES (?1,'reply','[0,2]')",
+            "INSERT INTO thalamus_block_order VALUES (?1,'reply','[0,2]','[]')",
             [&stores.from_ref],
         )
         .unwrap();

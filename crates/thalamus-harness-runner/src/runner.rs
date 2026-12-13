@@ -2040,7 +2040,6 @@ pub struct Runner {
     intakes: Mutex<BTreeMap<String, Intake>>,
     host_drains: host_drain::Drains,
     pub live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
-    block_order_mismatches: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     block_order_for_test: std::sync::atomic::AtomicBool,
     run_waits: Mutex<host_retry::RunWaits>,
@@ -2446,7 +2445,6 @@ impl Runner {
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
-            block_order_mismatches: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             block_order_for_test: std::sync::atomic::AtomicBool::new(false),
             run_waits: Mutex::new(BTreeMap::new()),

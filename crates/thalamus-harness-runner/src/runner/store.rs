@@ -491,6 +491,7 @@ pub struct Store {
     /// How many times the event log was read, so tests can prove an idle subscription
     /// costs nothing.
     event_reads: Arc<AtomicU64>,
+    pub(super) block_order_mismatches: Arc<AtomicU64>,
     /// Sessions whose current history line changed, for the task that deletes the lines
     /// they left ([`dead_lines`]).
     pub(crate) lines_changed: Arc<dead_lines::Changed>,
@@ -534,6 +535,7 @@ pub struct Tx<'a> {
     /// Host message bodies this transaction stored, so its own later reads of them
     /// don't go back to the harness.
     fresh: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    block_order_mismatches: std::cell::RefCell<std::collections::BTreeMap<String, &'static str>>,
     /// Set when this transaction ended or retired the session's lifetime. The writer
     /// signals the session's watchers after the commit even when no event was appended,
     /// so a waiting window watch can publish the tool gate's denial without delay.
@@ -624,12 +626,26 @@ impl<'a> Tx<'a> {
             session_record_changes: Default::default(),
             content: None,
             fresh: Default::default(),
+            block_order_mismatches: Default::default(),
             payer: None,
         }
     }
 }
 
 impl Tx<'_> {
+    pub(super) fn note_block_order_mismatch(&self, mid: &str, profile: &'static str) {
+        use crate::compaction::*;
+        let harness = match profile {
+            PI_SERIALIZER_PROFILE => super::host::PI,
+            OPENCODE2_SERIALIZER_PROFILE => super::host::OPENCODE2,
+            ANTHROPIC_SERIALIZER_PROFILE => super::host::CLAUDE_CODE,
+            _ => profile,
+        };
+        self.block_order_mismatches
+            .borrow_mut()
+            .insert(mid.to_owned(), harness);
+    }
+
     /// Read only the stored owner, senders, and provider for admission, without
     /// deserializing transcript history.
     pub fn admission(&self) -> rusqlite::Result<Option<Admission>> {
@@ -1599,6 +1615,7 @@ impl Store {
                     session_record_changes: Default::default(),
                     content: Some(&content),
                     fresh: Default::default(),
+                    block_order_mismatches: Default::default(),
                     payer: None,
                 }
                 .rebuild_projections(&lineage, count)
@@ -1647,6 +1664,7 @@ impl Store {
                 super::step_events::CACHE_CHAIN,
             )),
             event_reads: Arc::default(),
+            block_order_mismatches: Arc::default(),
             lines_changed: Arc::default(),
             event_prune: Arc::default(),
             written: Arc::default(),
@@ -1819,6 +1837,7 @@ impl Store {
         let line_changed = std::cell::Cell::new(false);
         let event_anchor = std::cell::Cell::new(false);
         let budget_release_added = std::cell::Cell::new(false);
+        let block_order_mismatches = std::cell::RefCell::new(Default::default());
         let timing = WriterTiming::new(session_ref);
         let launch_commits = std::cell::RefCell::new(Vec::new());
         let mut frozen = None;
@@ -1876,6 +1895,7 @@ impl Store {
                     session_record_changes: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
+                    block_order_mismatches: Default::default(),
                     payer: payer.as_deref(),
                 };
                 let result = if harness_release {
@@ -1884,6 +1904,7 @@ impl Store {
                     f(&mut handle)
                 };
                 let value = served_change(&changed, result)?;
+                block_order_mismatches.replace(handle.block_order_mismatches.take());
                 line_changed.set(handle.line_changed.get());
                 event_anchor.set(handle.has_event_anchor());
                 let lifetime = handle.lifetime_changed.get();
@@ -1952,6 +1973,9 @@ impl Store {
             refusal,
             session_records,
         ) = result?;
+        for (mid, harness) in block_order_mismatches.into_inner() {
+            self.block_order_mismatch(session_ref, &mid, harness);
+        }
         if budget_release_added.get() {
             self.budget_release_wake.notify_one();
         }
@@ -2063,6 +2087,7 @@ impl Store {
                     session_record_changes: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
+                    block_order_mismatches: Default::default(),
                     payer: payer.as_deref(),
                 };
                 let value = f(&mut handle)?;
@@ -2424,8 +2449,15 @@ impl Store {
             session_record_changes: Default::default(),
             content: Some(&self.content),
             fresh: Default::default(),
+            block_order_mismatches: Default::default(),
             payer: None,
         }
+    }
+
+    pub(super) fn block_order_mismatch(&self, session: &str, mid: &str, harness: &str) {
+        self.block_order_mismatches.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(target: "thalamus-harness.display", session, mid, harness,
+            "recorded block order does not match stored parts; serving stored order");
     }
     fn finish_routing(
         &self,

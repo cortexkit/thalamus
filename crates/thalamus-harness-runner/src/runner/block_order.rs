@@ -2,13 +2,16 @@
 
 use super::{store, Runner, SessionRecord};
 use crate::sqlite_integer::sql_i64;
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use cortexkit_role_llm_runner::{
     display::{self, DisplayPart},
     live::block_kinds,
     read::{PartOrder, ReadMessage},
 };
 use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +20,24 @@ pub(super) struct Block {
     pub call: Option<String>,
     pub name: Option<String>,
     words: Option<String>,
+}
+
+/// Kind, call id and a digest of the exact display text, in stored part order.
+/// The tuple keeps the row small and does not retain the message's words.
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct PartSignature(String, Option<String>, Option<String>);
+
+impl PartSignature {
+    fn of(block: &Block) -> Self {
+        Self(
+            block.kind.to_owned(),
+            block.call.clone(),
+            block
+                .words
+                .as_ref()
+                .map(|text| STANDARD_NO_PAD.encode(Sha256::digest(text))),
+        )
+    }
 }
 
 impl Block {
@@ -45,7 +66,11 @@ impl Block {
     pub fn frame(&self, id: &str, live: bool, order: u32) -> Value {
         let mut frame = json!({"type":"block_started", "kind":self.kind, "order":order});
         frame[if live { "live_id" } else { "mid" }] = json!(id);
-        if let Some(call) = &self.call {
+        if let Some(call) = self
+            .call
+            .as_ref()
+            .filter(|_| self.kind == block_kinds::TOOL_CALL)
+        {
             frame["tool_call_id"] = json!(call);
         }
         if let Some(name) = &self.name {
@@ -109,7 +134,12 @@ pub(super) fn stored(profile: &str, message: &Value) -> Result<Stored, display::
                 Some(call.name),
                 None,
             ),
-            DisplayPart::ToolResult(_) => (block_kinds::TOOL_RESULT, None, None, None),
+            DisplayPart::ToolResult(result) => (
+                block_kinds::TOOL_RESULT,
+                Some(result.tool_call_id),
+                None,
+                None,
+            ),
             DisplayPart::File(_) => (block_kinds::FILE, None, None, None),
             _ => (block_kinds::OTHER, None, None, None),
         };
@@ -132,8 +162,8 @@ pub(super) struct WindowBlocks {
 }
 
 impl WindowBlocks {
-    pub fn from_entry(entry: &store::entry_codec::DecodedEntry<'_>) -> Self {
-        match stored(entry.codec.profile(), entry.value) {
+    pub fn from_entry(entry: &store::entry_codec::DecodedEntry<'_>, served: &Value) -> Self {
+        match stored(entry.codec.profile(), served) {
             Ok(parts) => Self { parts, error: None },
             Err(error) => Self {
                 parts: entry
@@ -276,19 +306,89 @@ impl store::Tx<'_> {
             .transpose()
     }
 
-    pub(super) fn put_block_orders(&self, mid: &str, orders: &[u32]) -> rusqlite::Result<()> {
-        if orders.iter().copied().eq(identity(orders.len())) {
-            self.tx.execute(
-                "DELETE FROM thalamus_block_order WHERE session_ref=?1 AND mid=?2",
-                params![self.session_ref, mid],
-            )?;
-        } else {
-            let orders =
-                serde_json::to_string(orders).map_err(|_| rusqlite::Error::InvalidQuery)?;
-            self.tx.execute("INSERT OR REPLACE INTO thalamus_block_order(session_ref,mid,orders) VALUES (?1,?2,?3)", params![self.session_ref, mid, orders])?;
-        }
+    pub(super) fn seal_block_orders(
+        &self,
+        mid: &str,
+        orders: &[u32],
+        parts: &Stored,
+    ) -> rusqlite::Result<()> {
+        self.put_block_orders(mid, orders, &signature(parts))
+    }
+
+    fn put_block_orders(
+        &self,
+        mid: &str,
+        orders: &[u32],
+        parts: &[PartSignature],
+    ) -> rusqlite::Result<()> {
+        let orders = serde_json::to_string(orders).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let parts = serde_json::to_string(parts).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        self.tx.execute(
+            "INSERT INTO thalamus_block_order(session_ref,mid,orders,signature)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(session_ref,mid) DO UPDATE SET orders=excluded.orders,signature=excluded.signature
+             WHERE orders IS NOT excluded.orders OR signature IS NOT excluded.signature",
+            params![self.session_ref, mid, orders, parts],
+        )?;
         Ok(())
     }
+
+    /// Reconcile against the previously sealed body, not the live display cache.
+    /// A cut can leave the row without an entry until the host sends the same id again.
+    pub(super) fn rewrite_block_orders(
+        &self,
+        mid: &str,
+        profile: &'static str,
+        body: &Value,
+    ) -> rusqlite::Result<()> {
+        let Some((orders, prior)) = self.tx.prepare_cached(
+            "SELECT orders, signature FROM thalamus_block_order WHERE session_ref=?1 AND mid=?2",
+        )?.query_row(params![self.session_ref, mid], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }).optional()? else {
+            return Ok(());
+        };
+        let parts = stored(profile, body);
+        let next = parts.as_ref().map(signature).unwrap_or_default();
+        let kept = parts
+            .is_ok()
+            .then(|| {
+                let orders: Vec<u32> = serde_json::from_str(&orders).ok()?;
+                let prior: Vec<PartSignature> = serde_json::from_str(&prior).ok()?;
+                if orders.len() != prior.len() || !orders.windows(2).all(|pair| pair[0] < pair[1]) {
+                    return None;
+                }
+                // Match in order, picking the first identical part still available.
+                // Anything skipped is a hole; a moved or changed part cannot match.
+                let mut candidates = prior.iter().zip(orders);
+                next.iter()
+                    .map(|part| {
+                        candidates.find_map(|(known, order)| (known == part).then_some(order))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
+        let orders = kept.unwrap_or_else(|| {
+            self.note_block_order_mismatch(mid, profile);
+            identity(next.len()).collect()
+        });
+        self.put_block_orders(mid, &orders, &next)
+    }
+
+    pub(super) fn has_block_orders(&self, mid: &str) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM thalamus_block_order WHERE session_ref=?1 AND mid=?2)",
+            )?
+            .query_row(params![self.session_ref, mid], |row| row.get(0))
+    }
+}
+
+fn signature(parts: &Stored) -> Vec<PartSignature> {
+    parts
+        .iter()
+        .map(|(_, block)| PartSignature::of(block))
+        .collect()
 }
 
 impl Runner {
@@ -301,13 +401,11 @@ impl Runner {
     }
 
     pub fn block_order_mismatches(&self) -> u64 {
-        self.block_order_mismatches.load(Ordering::Relaxed)
+        self.store.block_order_mismatches.load(Ordering::Relaxed)
     }
 
     pub(super) fn block_order_mismatch(&self, session: &str, mid: &str, harness: &str) {
-        self.block_order_mismatches.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!(target: "thalamus-harness.display", session, mid, harness,
-            "live block order does not match stored parts; serving stored order");
+        self.store.block_order_mismatch(session, mid, harness);
     }
 
     pub(super) fn read_block_order_page(
@@ -381,8 +479,8 @@ impl Runner {
                     }
                 }
             }
-            // An edit can change the stored parts after the original stream. Leave the
-            // sparse row alone on a read, but never let it describe the edited entry.
+            // A stale or invalid row must never describe this body. Reads do not
+            // repair the row; only a write that seals the body can do that.
             self.block_order_mismatch(reference, mid, &session.harness);
         }
         let entry = facts(identity(keys.len()).collect());

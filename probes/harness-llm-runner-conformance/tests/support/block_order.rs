@@ -339,25 +339,27 @@ pub(super) async fn observe(
             // Claude Code can rewrite the reply in its session file when it
             // sends the next request, closing the original subscription. Wait
             // for completion before reading the reply again.
-            match completed_read(&route, &frames).await {
-                Ok(read) => {
-                    sample["read_after_completion"] = read;
-                    std::fs::write(&output, serde_json::to_vec_pretty(&sample).map_err(error)?)
-                        .map_err(error)?;
-                    if let Err(error) =
-                        cursor_sample(subject, handle, session, &opts, live_call).await
-                    {
-                        eprintln!(
-                            "KIT_BLOCK_ORDER_LATE_CURSOR_UNAVAILABLE {host}: {}",
-                            error.message
-                        );
-                    }
-                }
-                Err(error) => eprintln!(
-                    "KIT_BLOCK_ORDER_LATE_READ_UNAVAILABLE {host}: {}",
-                    error.message
-                ),
+            let read = completed_read(&route, &frames).await?;
+            let rewritten = read["messages"]
+                .as_array()
+                .and_then(|messages| messages.iter().find(|message| message["mid"] == mid));
+            let expected = json!([{"part":"0", "order":1}, {"part":"1", "order":2}]);
+            if read["history_version"].as_u64() <= sample["read"]["history_version"].as_u64()
+                || !rewritten.is_some_and(|message| message["part_orders"] == expected)
+                || live_call["order"] != 2
+            {
+                return Err(error(format!(
+                    "expected a rewritten two-part reply with orders 1 and 2: {read}"
+                )));
             }
+            let (cursor, replay) =
+                cursor_sample(subject, handle, session, &opts, live_call).await?;
+            let after = json!({"read":read, "cursor_from":cursor, "cursor_replay":replay});
+            std::fs::write(
+                dir.join(format!("{host}-after-rewrite.json")),
+                serde_json::to_vec_pretty(&after).map_err(error)?,
+            )
+            .map_err(error)?;
         }
         match storage_after_gap(subject, handle, &opts).await {
             Ok(gap) => std::fs::write(

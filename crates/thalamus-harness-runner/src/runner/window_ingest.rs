@@ -989,12 +989,35 @@ impl Runner {
                 if block_order_at.is_some() {
                     for ((message, entry), fresh) in batch.messages.iter().zip(&decoded).zip(&fresh)
                     {
-                        if *fresh && entry.role == Some("assistant") {
-                            ordered_parts.push((
-                                message.mid.clone(),
-                                super::block_order::WindowBlocks::from_entry(entry),
-                            ));
+                        if !*fresh || entry.role != Some("assistant") {
+                            continue;
                         }
+                        // Intake has already reconciled any existing row against the
+                        // new seal. A known old message without a row stays unordered.
+                        let pi_cut = matches!(observe, Some(Observe::Publish(facts))
+                            if facts.cut_mids.contains(&message.mid));
+                        let replaced = moving
+                            .as_ref()
+                            .is_some_and(|(plan, _)| plan.removed(&message.mid).is_some())
+                            || replayed.contains_key(&message.mid)
+                            || pi_cut;
+                        if replaced || tx.has_block_orders(&message.mid)? {
+                            continue;
+                        }
+                        let served = store::harness_content::served_message(
+                            codec.profile(),
+                            session.cleans_replies(),
+                            entry.value,
+                        )
+                        .map_err(|error| {
+                            store::entries::refusal(store::entries::EntryError::ContentUnreadable(
+                                error,
+                            ))
+                        })?;
+                        ordered_parts.push((
+                            message.mid.clone(),
+                            super::block_order::WindowBlocks::from_entry(entry, &served),
+                        ));
                     }
                 }
                 Ok((

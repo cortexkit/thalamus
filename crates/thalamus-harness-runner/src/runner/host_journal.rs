@@ -39,6 +39,8 @@ pub struct PiHostFacts<'a> {
     pub publish: &'a (dyn Fn() + Send + Sync),
     pub replay: &'a Mutex<PiReplay>,
     pub promotion: Option<&'a PiPromotionEntries>,
+    /// Ids removed by the preceding journal cut, even if they had no block orders.
+    pub cut_mids: &'a BTreeSet<String>,
 }
 
 /// Where a journal entry stands on a session's current history line.

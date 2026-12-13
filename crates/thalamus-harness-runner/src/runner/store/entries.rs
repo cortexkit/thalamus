@@ -948,6 +948,7 @@ impl Tx<'_> {
                 &mid,
                 codec.describe(&cleaned, tag_rendered),
             );
+            self.rewrite_block_orders(&mid, profile, &cleaned)?;
             released += 1;
         }
         if retexted > 0 {
@@ -1447,6 +1448,13 @@ impl Tx<'_> {
                 }
                 None => std::borrow::Cow::Borrowed(input.entry_digest),
             };
+            if input.role == "assistant" {
+                self.rewrite_block_orders(
+                    input.mid,
+                    codec.profile(),
+                    stripped.as_ref().unwrap_or(decoded[offset].value),
+                )?;
+            }
             let stored_raw = if readable && decoded[offset].native {
                 self.fresh
                     .borrow_mut()
@@ -1920,6 +1928,9 @@ impl Tx<'_> {
             params![self.session_ref, lineage, mid],
         )?;
         self.describe_entry(lineage, entry.ordinal, mid, &raw, entry.tag_rendered);
+        if entry.role == "assistant" {
+            self.rewrite_block_orders(mid, profile, &served)?;
+        }
         Ok(Some(entry.ordinal))
     }
 

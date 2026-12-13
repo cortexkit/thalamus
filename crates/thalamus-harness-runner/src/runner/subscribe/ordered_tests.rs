@@ -370,7 +370,7 @@ async fn block_order_storage_announces_unseen_parts_and_reports_a_mismatch_once(
             .store
             .snapshot(&reference, |tx| tx.block_orders(REPLY))
             .unwrap(),
-        None
+        Some(vec![0, 1])
     );
     let facts = f
         .call(
@@ -425,7 +425,7 @@ async fn block_order_rekeys_before_or_after_storage_without_announcing_twice() {
                     .store
                     .snapshot(&reference, |tx| tx.block_orders(REPLY))
                     .unwrap(),
-                None
+                Some(vec![0])
             );
             assert!(events(&f, &mut live).iter().all(|e| e["mid"] != REPLY));
         }
@@ -648,6 +648,252 @@ async fn block_order_empty_text_hole_claude_code() {
     .await;
 }
 
+fn claude_reply() -> Value {
+    json!({"id":REPLY, "role":"assistant", "content":[
+        {"type":"text", "text":""}, {"type":"text", "text":"Calling echo now."},
+        {"type":"tool_use", "name":"echo", "id":"call_1", "input":{}}]})
+}
+
+fn reply_orders(f: &stand_in::Fixture, owner: &Binding) -> Value {
+    let reference = owner.session_ref().unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    // Test the read projection of the committed seal without asking the stand-in
+    // to observe its OpenCode-shaped prompt as native Claude Code or Pi history.
+    let row = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.entry_by_mid(&session.lineage, REPLY))
+        .unwrap()
+        .unwrap();
+    let page = f
+        .runner
+        .read_block_order_page(&reference, &session, &[row.ordinal], true);
+    json!(f.runner.read_part_orders(
+        &reference,
+        &session,
+        REPLY,
+        &row.role,
+        &serde_json::from_str(&row.raw).unwrap(),
+        page.as_ref(),
+    ))
+}
+
+async fn replace_claude_reply(f: &stand_in::Fixture, owner: &Binding, body: Value) {
+    let reference = owner.session_ref().unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let (_, ordinal) = f
+        .runner
+        .first_on_line(&reference, &[REPLY.into()])
+        .unwrap()
+        .unwrap();
+    let first = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            Ok(tx.entry_catalog(&session.lineage)?.first_ordinal)
+        })
+        .unwrap();
+    let count = usize::try_from(ordinal - first).unwrap();
+    let batch = serde_json::from_value(json!({"lineage":session.lineage, "steps":[], "messages":[
+        {"mid":REPLY, "digest":store::transcript::digest(&body), "message":body, "tags":[]}
+    ]}))
+    .unwrap();
+    f.runner
+        .replace_after_prefix(
+            &reference,
+            count,
+            batch,
+            BTreeMap::new(),
+            f.runner.dispatch_mark(),
+        )
+        .await
+        .unwrap();
+    let after = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        after.lineage, session.lineage,
+        "must exercise the in-place cut"
+    );
+    assert_eq!(after.history_version, session.history_version + 1);
+}
+
+#[tokio::test]
+async fn block_order_claude_rewrite_keeps_sealed_orders() {
+    let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
+    enable_block_order(&f);
+    let mut body = claude_reply();
+    for (order, kind, call) in [
+        (0, "text", None),
+        (1, "text", None),
+        (2, "tool_call", Some(("call_1", "echo"))),
+    ] {
+        ingest(
+            &f,
+            &owner,
+            vec![block_started(BlockMessage::Mid(REPLY), order, kind, call)],
+        )
+        .await;
+    }
+    store_native(&f, &owner, body.clone()).await;
+    assert_eq!(
+        reply_orders(&f, &owner),
+        json!([
+            {"part":"0", "order":0}, {"part":"1", "order":1}, {"part":"2", "order":2}
+        ])
+    );
+
+    body["content"].as_array_mut().unwrap().remove(0);
+    replace_claude_reply(&f, &owner, body.clone()).await;
+    assert_eq!(
+        reply_orders(&f, &owner),
+        json!([
+            {"part":"0", "order":1}, {"part":"1", "order":2}
+        ])
+    );
+    assert_eq!(f.runner.block_order_mismatches(), 0);
+
+    body["content"].as_array_mut().unwrap().remove(0);
+    replace_claude_reply(&f, &owner, body).await;
+    assert_eq!(reply_orders(&f, &owner), json!([{"part":"0", "order":2}]));
+    assert_eq!(f.runner.block_order_mismatches(), 0);
+}
+
+#[tokio::test]
+async fn block_order_rewrite_adding_a_part_falls_back_and_counts_once() {
+    let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
+    enable_block_order(&f);
+    let mut body = claude_reply();
+    store_native(&f, &owner, body.clone()).await;
+
+    let content = body["content"].as_array_mut().unwrap();
+    content.remove(0);
+    content.push(json!({"type":"text", "text":"new"}));
+    replace_claude_reply(&f, &owner, body).await;
+    assert_eq!(f.runner.block_order_mismatches(), 1);
+    for _ in 0..2 {
+        assert_eq!(
+            reply_orders(&f, &owner),
+            json!([
+                {"part":"0", "order":0}, {"part":"1", "order":1}, {"part":"2", "order":2}
+            ])
+        );
+    }
+    assert_eq!(f.runner.block_order_mismatches(), 1);
+}
+
+#[tokio::test]
+async fn block_order_rewrite_leaves_a_message_without_a_row_unordered() {
+    let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
+    let reference = owner.session_ref().unwrap();
+    let mut body = claude_reply();
+    store_native(&f, &owner, body.clone()).await;
+
+    enable_block_order(&f);
+    body["content"].as_array_mut().unwrap().remove(0);
+    replace_claude_reply(&f, &owner, body).await;
+    assert!(!f
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.has_block_orders(REPLY))
+        .unwrap());
+    assert_eq!(
+        reply_orders(&f, &owner),
+        json!([
+            {"part":"0", "order":0}, {"part":"1", "order":1}
+        ])
+    );
+    assert_eq!(f.runner.block_order_mismatches(), 0);
+}
+
+#[tokio::test]
+async fn block_order_opencode2_content_updated_keeps_sealed_orders() {
+    let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    enable_block_order(&f);
+    let reference = owner.session_ref().unwrap();
+    let mut body = assistant(
+        REPLY,
+        json!([
+            {"type":"text", "text":""}, {"type":"text", "text":"kept words"},
+            {"type":"tool", "name":"echo", "id":"call_1", "state":{"status":"completed",
+                "input":{}, "content":[{"type":"text", "text":"ok"}]}}
+        ]),
+    );
+    store_native(&f, &owner, body.clone()).await;
+    body["content"].as_array_mut().unwrap().remove(0);
+    assert!(f
+        .runner
+        .refresh_opencode2_edits(&reference, &[(REPLY.into(), Some(body))], false)
+        .await
+        .unwrap());
+    assert_eq!(
+        reply_orders(&f, &owner),
+        json!([
+            {"part":"0", "order":1}, {"part":"1", "order":2}
+        ])
+    );
+    assert_eq!(f.runner.block_order_mismatches(), 0);
+}
+
+#[tokio::test]
+async fn block_order_pi_context_edit_keeps_sealed_orders_across_cut() {
+    use crate::runner::host_journal::{LineCutDone, PiHostFacts, PiReplay};
+
+    let (f, owner) = ready(crate::runner::host::PI).await;
+    enable_block_order(&f);
+    let reference = owner.session_ref().unwrap();
+    let mut native = json!({"id":REPLY, "type":"message", "timestamp":"2026-03-19T13:22:13.025Z",
+        "message":{"role":"assistant", "timestamp":1230, "stopReason":"stop", "content":[
+            {"type":"text", "text":""}, {"type":"text", "text":"kept words"},
+            {"type":"toolCall", "name":"echo", "id":"call_1", "arguments":{}}]}});
+    store_native(&f, &owner, native.clone()).await;
+    let (_, at) = f
+        .runner
+        .first_on_line(&reference, &[REPLY.into()])
+        .unwrap()
+        .unwrap();
+    let LineCutDone::Cut(removed) = f.runner.cut_line_from(&reference, at).await.unwrap() else {
+        panic!("must exercise Pi's separate cut and append writes");
+    };
+    assert_eq!(removed, [REPLY]);
+    let raw = native.clone();
+    native["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let edit = json!({"type":"context_edit", "id":"edit", "parentId":REPLY,
+        "targetId":REPLY, "replacement":{"content":native["message"]["content"]}});
+    let lineage = f.runner.session(&reference).unwrap().unwrap().lineage;
+    let batch = serde_json::from_value(json!({"lineage":lineage, "steps":[], "messages":[
+        {"mid":REPLY, "digest":store::transcript::digest(&raw), "message":raw, "edit":edit, "tags":[]}
+    ]})).unwrap();
+    let ack = f
+        .runner
+        .batch_with_host_facts(
+            &reference,
+            batch,
+            None,
+            f.runner.dispatch_mark(),
+            PiHostFacts {
+                publish: &|| {},
+                replay: &Mutex::new(PiReplay::default()),
+                promotion: None,
+                cut_mids: &removed.into_iter().collect(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        ack.assigned.iter().any(|entry| entry.mid == REPLY),
+        "{ack:?}"
+    );
+    assert_eq!(
+        reply_orders(&f, &owner),
+        json!([
+            {"part":"0", "order":1}, {"part":"1", "order":2}
+        ])
+    );
+    assert_eq!(f.runner.block_order_mismatches(), 0);
+}
+
 #[tokio::test]
 async fn block_order_empty_text_hole_pi() {
     assert_empty_text_hole(
@@ -776,7 +1022,7 @@ async fn block_order_projection_failure_does_not_block_storage_or_reads() {
             .store
             .snapshot(&reference, |tx| tx.block_orders(REPLY))
             .unwrap(),
-        None
+        Some(vec![])
     );
     assert!(events(&f, &mut follow)
         .iter()
@@ -814,7 +1060,13 @@ async fn block_order_read_ignores_a_stale_row_after_an_edit() {
     // earlier body, which had two parts.
     f.runner
         .store
-        .write(&reference, |tx| tx.put_block_orders(REPLY, &[0, 2]))
+        .write(&reference, |tx| {
+            tx.tx.execute(
+                "UPDATE thalamus_block_order SET orders='[0,2]' WHERE session_ref=?1 AND mid=?2",
+                [&reference, REPLY],
+            )?;
+            Ok(())
+        })
         .unwrap();
     let page = f
         .call(
