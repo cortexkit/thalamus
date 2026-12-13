@@ -7,6 +7,11 @@ a budget hold. The OpenCode 2 worker has two billed sends in one matched request
 only the second has a transcript reply, but both belong to the same run and turn.
 The worker's native payer session ID differs from its runner session ID.
 
+Both completed reports include input, output, cached input and cache-write usage.
+Their `main` payer rows carry the cache-write lifetime split; the host transcript,
+not the payer row, is the source for the other counts. The worker's failed send has
+no reply, so its payer row carries the full usage envelope.
+
 Join `payer_record.turn_id` to the event body's `turn_id`. Use `payer_record.run_id`
 with the runner session to open the run; do not use the turn token as a run ID.
 The fixture does not contain real account, session or provider IDs.
