@@ -67,9 +67,9 @@ impl Ordered {
 
 impl Seal {
     pub(super) fn write(&mut self, tx: &store::Tx<'_>) {
-        // Keep the body signature even before Pi names the stored message in
-        // `message_started`. That event links its live id to the message id, so
-        // the cached block starts can refine these provisional orders.
+        // Pi's `message_started` links a provisional live id to the stored
+        // message id. Save the signature even before that link arrives: the
+        // cached block starts refine the orders once the two ids are linked.
         if let Err(error) = tx.seal_block_orders(&self.mid, &self.orders, &self.parts) {
             self.orders = block_order::identity(self.parts.len()).collect();
             self.error.get_or_insert_with(|| error.to_string());
