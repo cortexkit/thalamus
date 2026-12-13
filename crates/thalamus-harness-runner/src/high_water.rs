@@ -72,7 +72,23 @@ fn retired(tx: &Transaction<'_>, session: &str) -> rusqlite::Result<bool> {
     )
 }
 
-fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
+pub(crate) fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
+    // The repair raises every session's counters, a session frozen for a move included:
+    // otherwise numbers handed out before the restore could be handed out again once it
+    // thaws. The move's write fences would refuse that and fail the whole open, so they
+    // are dropped for this transaction only and put back before it commits.
+    let fenced = exists(tx, "runner_move_freeze")?;
+    if fenced {
+        crate::agent_data::fences::lift_all(tx)?;
+    }
+    repair_counters(tx, scrub)?;
+    if fenced {
+        crate::agent_data::fences::restore(tx)?;
+    }
+    Ok(())
+}
+
+fn repair_counters(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
     runner::repair(tx, scrub)?;
     thalamus_harness::high_water::repair(tx, scrub)?;
     let mut highest = 0;

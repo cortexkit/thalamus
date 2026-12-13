@@ -143,7 +143,9 @@ impl Runner {
                     .host_for(session)
                     .is_ok_and(|host| host.may_be_held(session.content.as_ref()))
         });
-        if held {
+        // A session frozen for a move refuses every write until the move ends, so its repair
+        // waits for its recovery after the thaw, as a held session's waits for its host.
+        if held || self.store.cuts.gate.check(&lost.session).is_err() {
             self.restore_pending.lock().unwrap().insert(
                 lost.session.clone(),
                 Pending {

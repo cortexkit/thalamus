@@ -21,7 +21,7 @@ const REF_KEYS: &[(&str, &str)] = &[
     ("runner_tag_part", "session_id"),
 ];
 
-pub(super) fn restore(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn restore(conn: &Connection) -> rusqlite::Result<()> {
     let ids = conn
         .prepare("SELECT DISTINCT cut_id FROM runner_move_freeze")?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -109,6 +109,20 @@ pub(crate) fn install(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
                  WHEN {predicate} BEGIN SELECT RAISE(ABORT, '{code}'); END;",
             ))?;
         }
+    }
+    Ok(())
+}
+
+/// Drops every move fence's triggers, whatever cut they belong to. A writer that must
+/// reach frozen sessions calls this inside its transaction and [`restore`] before that
+/// transaction commits, so no other writer ever runs without the fences.
+pub(crate) fn lift_all(conn: &Connection) -> rusqlite::Result<()> {
+    let triggers = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB ?1")?
+        .query_map([format!("{PREFIX}*")], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for trigger in triggers {
+        conn.execute_batch(&format!("DROP TRIGGER {}", quote(&trigger)))?;
     }
     Ok(())
 }
