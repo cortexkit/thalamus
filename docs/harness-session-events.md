@@ -335,7 +335,7 @@ timings.
 
 ## Module publication and retrieval
 
-The module takes `cortexkit-bus-client =0.2.1`, `cortexkit-bus-naming =0.4.7` and
+The module takes `cortexkit-bus-client =0.5.2`, `cortexkit-bus-naming =0.5.22` and
 `cortexkit-bus-nats =0.5.9` from crates.io. Unscoped routing facts eligible for the bus
 use the bus client's acknowledged `publish_event`, which sends the body inline with its
 `Ck-Content-Digest`. Run-scoped routing observations are sent only by direct
@@ -406,11 +406,16 @@ digest.
 while that acknowledgement is pending. The returned digest is identical to the published
 header. The retained original body is never re-serialized on retrieval.
 
-Visibility is **per agent, not per scope ref**. All identity comes from the daemon's route
-stamp and principal, never request arguments. Direct, unverified and unstamped callers are
-refused. The stamp must be owned by `reserved:prefrontal-core` or `reserved:prefrontal`
-with `owner_authorized: true`. Both names are accepted during the module rename;
-stored identities keep their original spelling.
+A module may fetch an event by key when the shared bus naming table lists that module as
+a reader of the stored event's subject. For example, `reserved:astrocyte` can fetch
+`turn_started` and `turn_ended` without a session binding or scope stamp. The caller must
+be a daemon-stamped `reserved:<module>` route principal. Neither the request arguments nor
+the route's bind identity grant module-level access.
+
+Session-scoped visibility is still **per agent, not per scope ref**. It requires a reserved
+principal and a stamp owned by `reserved:prefrontal-core` or `reserved:prefrontal` with
+`owner_authorized: true`. Both names are accepted during the module rename; stored identities
+keep their original spelling. All identity comes from the daemon, never request arguments.
 A non-flow caller may read when its agent equals the stored session agent or its selector
 exactly matches the stored session scope. A flow additionally requires a nonempty `flow_id`
 and a present matching agent; its own scope ref may differ from the session's. Global-audience
@@ -435,3 +440,5 @@ The harness crate's `session_events_v1` test pins the encoded bodies. The module
 fake-bus tests run the same vectors through the publisher and check the subjects,
 headers and body bytes. Module tests also check that `events_get` returns those same
 bytes and enforces visibility using the caller's scope stamp and principal.
+[Turn event fetch samples](../crates/thalamus-harness-module/test-vectors/thalamus-turn-event-fetch-v1/)
+capture replies from the module control loop with synthetic routes and events.

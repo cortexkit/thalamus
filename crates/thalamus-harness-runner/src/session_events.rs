@@ -1,4 +1,4 @@
-//! Best-effort session notices and scope-gated retrieval of their canonical bodies.
+//! Best-effort session notices and authorized retrieval of their canonical bodies.
 pub mod live;
 pub mod store;
 

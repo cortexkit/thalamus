@@ -5,6 +5,9 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "turn_event_fetch_tests.rs"]
+mod turn_event_fetch_tests;
+
 #[test]
 fn snapshot_and_health_do_not_wait_for_an_enqueue_blocked_on_the_writer() {
     let (_root, store, publisher) = fixture();

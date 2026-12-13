@@ -1,6 +1,7 @@
 use super::{not_visible, Get, Notice, Refusal, Viewer};
 use crate::sqlite_integer::{read_optional_u64, sql_i64};
 use crate::{management::SessionScope, Error};
+use cortexkit_bus_naming::may_fetch_event_body;
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -131,7 +132,7 @@ impl Bodies {
             .load(&request.event_key, now.saturating_sub(MAX_AGE_MS))
             .map_err(|_| not_visible())?
             .ok_or_else(not_visible)?;
-        if !visible_to(&notice, caller) {
+        if !visible_to(&notice, caller) && !visible_to_module(&notice, caller.principal) {
             return Err(not_visible());
         }
         if request.event_name != notice.event_name {
@@ -147,6 +148,20 @@ impl Bodies {
             json!({"body":notice.body,"digest":notice.digest,"event_key":notice.event_key,"event_name":notice.event_name,"published_at":published_at}),
         )
     }
+}
+
+fn visible_to_module(notice: &Notice, principal: Option<&Principal>) -> bool {
+    let Some(Principal::Reserved { module_id }) = principal else {
+        return false;
+    };
+    // The bus qualifies subjects with an account at publish time. The reader table is
+    // account-relative, so any valid account lets us reuse the same subject builder.
+    notice.subject("event_fetch").is_ok_and(|subject| {
+        subject
+            .splitn(3, '.')
+            .nth(2)
+            .is_some_and(|relative| may_fetch_event_body(module_id, relative))
+    })
 }
 
 /// Visibility follows the core-authorized agent, not a flow's separate scope ref.
