@@ -12,6 +12,9 @@ on:
   # happens to follow it.
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -19,47 +22,34 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-# Jobs run on GitHub-hosted runners pinned to Ubuntu 24.04, so a runner image rollout
-# can't change the toolchain under a gate.
-jobs:
-  # Linux-only. The Windows build check is in scripts/gate.sh, and the tests that drive
-  # a real OpenCode, Pi or Claude Code need their host binaries and run separately.
-  test:
-    name: Test (ubuntu)
-    runs-on: ubuntu-24.04
-    # A stalled step otherwise runs until the platform's own six-hour default, burning
-    # runner time and leaving a red mark that says nothing about what stopped. The
-    # integration slice carries its own per-test cap, but the unit and binary tests run
-    # under libtest, which has none, so nothing bounds them without this. The value is far
-    # above the observed range (a run takes about eighty seconds) so it trips only on
-    # something that has genuinely stopped, never on a slow runner.
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: thalamus
-    steps:
-      - name: Checkout thalamus
-        uses: actions/checkout@v5
-        with:
-          path: thalamus
+defaults:
+  run:
+    shell: bash
 
-      # The E2E harness builds this exact sibling source tree directly. Keep the checkout
-      # at the revision in Cargo.toml's [workspace.metadata.subc-test-daemon], a commit
-      # on the production daemon line that is at least as new as every subc crate the
-      # workspace links. subconscious is public, so the checkout needs no token.
-      - name: Checkout subconscious
-        uses: actions/checkout@v5
+# Jobs are independent so a failure in one does not hide the results of the others.
+# Within each job, !cancelled() lets checks report failures independently once setup
+# has run. Timeouts must leave room for a cold build on a four-core runner.
+# The Windows check and the tests that drive real OpenCode, Pi or Claude Code run
+# separately; they are not part of this Linux workflow.
+jobs:
+  lint:
+    name: Rust lint (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
         with:
-          repository: cortexkit/subconscious
-          ref: 818f7ff6c9a225494efa50147fcc51f14417ae2f
-          path: subconscious
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
-      - name: Install nextest
-        uses: taiki-e/install-action@nextest
+      # The action keys each job's cache on its Cargo files and Rust toolchain.
+      # Pull requests can restore the default branch's cache but do not save to it.
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
 
       - name: Format check
         # Probe workspaces have their own manifests, which the root check doesn't reach.
@@ -69,45 +59,55 @@ jobs:
             cargo fmt --all --manifest-path "$manifest" -- --check
           done
 
-      - name: Linux live-suite resource watchdog
-        run: python3 -m unittest discover -s probes -p test_linux_resource_watchdog.py -v
-
-      - name: Check release scripts
-        if: ${{ !cancelled() }}
-        run: shellcheck -x scripts/release/*.sh
-
-      - name: Check offline release assets
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest scripts.tests.release_assets -v
-
-      # Nothing internal may be tracked under .cortexkit/. The script first proves the
-      # ignore block works, so it can't pass vacuously when the block is missing.
-      - name: CortexKit layout allowlist
-        run: scripts/check-cortexkit-layout.sh
-
-      # Every cargo step below passes --locked so the dependency graph is the one in
-      # Cargo.lock rather than whatever resolves freshest here. Without it a patch
-      # release can change a verdict: a type gaining Copy turns a previously required
-      # .clone() into a denied lint, so identical source passes locally and fails here.
       - name: Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # Unit + binary tests stay on libtest; only the integration slice moves to
-      # nextest (process-per-test isolation for the daemon-spawning e2es).
-      #
-      # `if: !cancelled()` on every check step is load-bearing, not cosmetic. Steps skip
-      # by default once an earlier one fails, so without it a formatting slip means the
-      # lints never run and a lint failure means the tests never run. The job still
-      # reports one red mark either way, and a reader cannot tell "style problem, code
-      # fine" from "nothing was verified at all" -- the second being the one worth
-      # knowing about. Each check is a separate question that happens to share an exit
-      # code with the others, so each one answers regardless of how the cheaper ones
-      # went. The cost is that a formatting slip now also pays for the full suite; that
-      # is the intended trade.
+  unit:
+    name: Unit and binary tests (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: |
+            . -> target
+            probes/harness-llm-runner-conformance -> target
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
+
       - name: Unit + binary tests
         if: ${{ !cancelled() }}
         run: cargo test --workspace --lib --bins --locked
+
+      # Reuse the unit and binary executables to check that skipped tests are registered.
+      # Nextest's kind(test) filter in the integration job only runs tests/ targets.
+      - name: Ignored unit tests have somewhere to run
+        if: ${{ !cancelled() }}
+        run: python3 probes/ignored_unit_tests.py
+
+  holder:
+    name: Holder start-gap test (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
 
       # One holder case needs a hold point that is compiled into the keeper only for
       # tests (the `keeper-test-seams` feature builds it into the module image the test
@@ -117,14 +117,108 @@ jobs:
       # a renamed test can't make this step pass by running nothing.
       - name: Holder start-gap case (keeper test seams)
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           cargo test --locked -p thalamus-harness-module --features keeper-test-seams --test host_supervisor -- \
             holders::a_keeper_lost_before_its_start_acknowledgement_leaves_no_host_running | tee seam.log
           grep -q '^test result: ok. 1 passed' seam.log
 
-      - name: Set up Node for bridge unit tests
+  integration:
+    name: Integration and real-daemon tests (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      # Use the same small debug build for the daemon pre-build and in-test builds.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    defaults:
+      run:
+        working-directory: thalamus
+    steps:
+      - name: Checkout thalamus
+        uses: actions/checkout@v5
+        with:
+          path: thalamus
+          persist-credentials: false
+
+      # The E2E harness builds this exact sibling source tree directly. Keep the checkout
+      # at the revision in Cargo.toml's [workspace.metadata.subc-test-daemon]. The source
+      # is public, so it needs no credential beyond the read-only checkout token.
+      - name: Checkout subconscious
+        uses: actions/checkout@v5
+        with:
+          repository: cortexkit/subconscious
+          ref: d9356efa43fb58bc63e8c8ccf60ae4a2094066a4
+          path: subconscious
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: |
+            thalamus -> target
+            subconscious -> target
+          save-if: ${{ github.event_name == 'push' && github.ref_name == github.event.repository.default_branch }}
+
+      # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
+      # e2es (--run-ignored=all). Each e2e builds the sibling checkout's `ck-subc` binary
+      # and binds loopback ports.
+      # Each real-daemon test shells out to `cargo build --locked --bin ck-subc` in the sibling
+      # checkout. On a cold cache that compiles the entire dependency tree from inside
+      # a test, and since several of those tests run concurrently the rest then queue
+      # on the cargo package-cache lock, so a test can spend its whole budget waiting
+      # rather than testing. Building it once here turns every in-test build into a
+      # cache hit. The command deliberately matches the one the test runs, so both
+      # resolve identically and share the same artifacts.
+      # The subc daemon refuses to publish its connection file under a directory another
+      # user could write to. Some runner images ship ~/.local/share group-writable (0775),
+      # which a real home never is, and the real-daemon tests keep their runs below it.
+      - name: Make the runner's data home owner-writable only
+        run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
+      - name: Pre-build the supervisor the daemon tests spawn
         if: ${{ !cancelled() }}
+        run: cargo build --locked --bin ck-subc
+        working-directory: subconscious
+
+      # The upgrade cases build separate daemon and CLI binaries with test seams.
+      # Warm those artifacts too so a cold compile doesn't consume their test timeout.
+      - name: Pre-build the daemon upgrade binaries
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo build --locked -p subc-core --features test-support
+          --bin ck-subc-under-test --bin ck
+        working-directory: subconscious
+
+      - name: Integration + real-daemon e2e (nextest)
+        if: ${{ !cancelled() }}
+        env:
+          THALAMUS_SUBCONSCIOUS_ROOT: ${{ github.workspace }}/subconscious
+        run: cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked
+
+      - name: Real-daemon in-place upgrade (test-support)
+        if: ${{ !cancelled() }}
+        env:
+          THALAMUS_SUBCONSCIOUS_ROOT: ${{ github.workspace }}/subconscious
+        run: >-
+          cargo nextest run --locked -p thalamus-harness-module --features test-support
+          --test real_daemon_e2e --run-ignored only
+          -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session)
+          | test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_with_containment_carry)'
+
+  plugins-and-probes:
+    name: Plugins and repository probes (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Node for bridge unit tests
         uses: actions/setup-node@v4
         with:
           # The host plugins' tests run their TypeScript sources directly, which needs
@@ -150,41 +244,23 @@ jobs:
         run: |
           node --test claude-code-plugin/thalamus/test/*.test.mjs
 
-      # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
-      # e2es (--run-ignored=all). Each e2e builds the sibling checkout's `ck-subc` binary
-      # and binds loopback ports.
-      # Each real-daemon test shells out to `cargo build --locked --bin ck-subc` in the sibling
-      # checkout. On a cold cache that compiles the entire dependency tree from inside
-      # a test, and since several of those tests run concurrently the rest then queue
-      # on the cargo package-cache lock, so a test can spend its whole budget waiting
-      # rather than testing. Building it once here turns every in-test build into a
-      # cache hit. The command deliberately matches the one the test runs, so both
-      # resolve identically and share the same artifacts.
-      # The subc daemon refuses to publish its connection file under a directory another
-      # user could write to. Some runner images ship ~/.local/share group-writable (0775),
-      # which a real home never is, and the real-daemon tests keep their runs below it.
-      - name: Make the runner's data home owner-writable only
-        run: mkdir -p "$HOME/.local/share" && chmod go-w "$HOME" "$HOME/.local" "$HOME/.local/share"
-      - name: Pre-build the supervisor the daemon tests spawn
+      - name: Linux live-suite resource watchdog
         if: ${{ !cancelled() }}
-        run: cargo build --locked --bin ck-subc
-        working-directory: subconscious
+        run: python3 -m unittest discover -s probes -p test_linux_resource_watchdog.py -v
 
-      - name: Integration + real-daemon e2e (nextest)
+      - name: Check release scripts
         if: ${{ !cancelled() }}
-        env:
-          THALAMUS_SUBCONSCIOUS_ROOT: ${{ github.workspace }}/subconscious
-        run: cargo nextest run --workspace -E 'kind(test)' --run-ignored=all --locked
+        run: shellcheck -x scripts/release/*.sh
 
-      - name: Real-daemon in-place upgrade (test-support)
+      - name: Check offline release assets
         if: ${{ !cancelled() }}
-        env:
-          THALAMUS_SUBCONSCIOUS_ROOT: ${{ github.workspace }}/subconscious
-        run: >-
-          cargo nextest run --locked -p thalamus-harness-module --features test-support
-          --test real_daemon_e2e --run-ignored only
-          -E 'test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_process_and_session)
-          | test(=live_upgrade::real_daemon_in_place_upgrade_resumes_runner_with_containment_carry)'
+        run: python3 -m unittest scripts.tests.release_assets -v
+
+      # Refuse private artifacts and tool state tracked under .cortexkit/. The script
+      # first proves the ignore rules separate a private path from an allowed path.
+      - name: CortexKit layout allowlist
+        if: ${{ !cancelled() }}
+        run: scripts/check-cortexkit-layout.sh
 
       # A revision pin resolves for as long as the object exists upstream, and an upstream
       # that rewrites history takes it away without anything here going red: every machine
@@ -229,16 +305,6 @@ jobs:
       - name: Runner host boundary rule tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest probes/test_runner_host_boundary.py
-
-      # The two test steps above have a gap between them exactly one thing wide: the
-      # first skips ignored tests, the second runs them but only under tests/. A test
-      # marked ignored inside lib or bins therefore runs in neither, and the
-      # --run-ignored=all above makes it look otherwise. The probe refuses one that is
-      # not a known corpus replay, so a test parked as ignored for an ordinary reason
-      # has to be moved or declared instead of quietly reporting nothing forever.
-      - name: Ignored unit tests have somewhere to run
-        if: ${{ !cancelled() }}
-        run: python3 probes/ignored_unit_tests.py
 
       - name: Hand-written source files stay below the line limit
         if: ${{ !cancelled() }}

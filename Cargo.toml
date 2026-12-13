@@ -165,7 +165,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # where the workflow disagrees with this table, or where the daemon source at this
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 #
-# The daemon at this commit is subc-daemon 0.57.6. Since 0.41.0 it carries a module's
+# The daemon at this commit is subc-daemon 0.58.6. Since 0.41.0 it carries a module's
 # containment (its process group and the hosted processes in it)
 # across a restart when `subc.jsonc` sets `carry_containment` for it, and sends
 # `module.draining {reason, deadline_ms}` before every stop. The module's own
@@ -182,8 +182,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "818f7ff6c9a225494efa50147fcc51f14417ae2f"
-subc-daemon = "0.57.6"
+rev = "d9356efa43fb58bc63e8c8ccf60ae4a2094066a4"
+subc-daemon = "0.58.6"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,
