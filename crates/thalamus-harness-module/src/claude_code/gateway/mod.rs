@@ -1111,16 +1111,11 @@ async fn serve(
     spent.parse = Spent::lap(&mut mark);
     request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
     let run = require_run(&*state.sessions, &hosted.session_ref)?;
-    let media_run_id = run.media_request_run_id();
     // The spending limits check each main-thread step by its run and by the messages
     // Claude Code sent, hashed before anything is rendered or put in: a resend of the
     // same step hashes the same.
     let messages_digest =
         spend_gate::messages_digest(value.get("messages").unwrap_or(&Value::Null));
-    let main_step = media_run_id.map(|run_id| credential::MainStep {
-        run_id,
-        messages_digest: &messages_digest,
-    });
     // Claude Code's repairs can change its optional betas and stop offering deferred
     // tools. This is still the main loop, and it must get the original refusal before
     // the gateway checks its tools or runs any more admission work.
@@ -1167,6 +1162,15 @@ async fn serve(
         )
         .await;
     spent.plan = Spent::lap(&mut mark);
+    // Rendering waited for Claude Code's request to land in its journal, and landing it can
+    // start the run a queued send was waiting for. The step belongs to the run current
+    // now, not the one current when the request arrived.
+    let run = require_run(&*state.sessions, &hosted.session_ref)?;
+    let media_run_id = run.media_request_run_id();
+    let main_step = media_run_id.map(|run_id| credential::MainStep {
+        run_id,
+        messages_digest: &messages_digest,
+    });
     // Kept only for the tests' record of what each request would have been sent as.
     #[cfg(test)]
     let written = request.body.clone();

@@ -174,6 +174,8 @@ struct Sessions {
     main_steps: Mutex<Vec<(String, String)>>,
     /// Every session the gateway told the host a spending limit paused.
     spend_pauses: Mutex<Vec<String>>,
+    /// The run rendering a request starts, as landing a queued send's request does.
+    run_after_render: Mutex<Option<u64>>,
 }
 
 impl Sessions {
@@ -375,6 +377,9 @@ impl GatewaySessions for Sessions {
     }
 
     async fn render_plan(&self, _session_ref: &str, _request: &MainRequest<'_>) -> RenderPlan {
+        if let Some(run) = self.run_after_render.lock().unwrap().take() {
+            self.run.store(run, Ordering::SeqCst);
+        }
         match self.rendering.lock().unwrap().clone() {
             Some(rendering) => RenderPlan::Render(rendering),
             None => RenderPlan::AsWritten,
@@ -3044,6 +3049,37 @@ async fn a_step_the_spending_limits_allow_goes_out_with_its_token_on_the_billing
     assert_eq!(*rig.sessions.billed_runs.lock().unwrap(), [Some(run)]);
     assert!(billed.get("run_id").is_none());
     assert!(rig.sessions.spend_pauses.lock().unwrap().is_empty());
+}
+
+/// A request that lands a queued send starts that send's run while it is rendered. Its
+/// account question and spend check name the run it belongs to, not the one that was
+/// current when it arrived, which has ended.
+#[tokio::test]
+async fn a_request_that_starts_a_queued_run_is_checked_under_that_run() {
+    let rig = rig().await;
+    let main = &main_requests()[0];
+    rig.sessions.answer([chosen("acct-1", ONE)]);
+    let arrived = rig.sessions.run.load(Ordering::SeqCst);
+    let started = arrived + 1;
+    *rig.sessions.run_after_render.lock().unwrap() = Some(started);
+    assert_eq!(rig.send_captured(main, |_| {}).await.status, StatusCode::OK);
+    assert_eq!(rig.received(), 1);
+    let runs = |checks: &[(String, String)]| -> Vec<String> {
+        checks.iter().map(|(run, _)| run.clone()).collect()
+    };
+    assert_eq!(
+        runs(&rig.sessions.main_steps.lock().unwrap()),
+        [started.to_string()]
+    );
+    let checked: Vec<String> = rig
+        .sessions
+        .spend_checks
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(run, _, _)| run.clone())
+        .collect();
+    assert_eq!(checked, [started.to_string()]);
 }
 
 /// A step a spending limit pauses, or whose run already ended, is neither sent nor billed,
