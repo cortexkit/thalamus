@@ -3,12 +3,12 @@
 
 use super::{take_order, DisplayState, Error, Runner};
 use crate::runner::{
-    block_order::{self, Block, Stored, WindowBlocks},
+    block_order::{self, Block, PendingDisplay, Stored, WindowBlocks},
     store,
 };
 use cortexkit_role_llm_runner::live::block_kinds;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct PartKey(Option<u32>, pub String);
@@ -22,9 +22,8 @@ impl PartKey {
 #[derive(Default)]
 pub(super) struct Ordered {
     messages: BTreeMap<String, Message>,
-    /// Pi replies stored before `message_started` linked their live id, with the orders
-    /// already written for them when the one live reply matched every stored part.
-    pub pending: BTreeMap<String, (Stored, Option<Vec<u32>>)>,
+    /// Replies already stored by intake; late deltas only belong on the ordered lane.
+    pub pending: BTreeSet<String>,
     /// The block announcements of the stored step in flight, read when the display run
     /// that may reset the display was taken in. A reset made in that run re-announces
     /// these, the step as it stood then, not as it stands when a reader polls.
@@ -36,6 +35,7 @@ pub(super) struct Ordered {
 #[derive(Default)]
 struct Message {
     live: bool,
+    ended: bool,
     blocks: BTreeMap<u32, Block>,
     sent: u32,
     closing_parts: BTreeMap<u32, Value>,
@@ -47,17 +47,14 @@ pub(in crate::runner) struct Seal {
     orders: Vec<u32>,
     mismatch: bool,
     pending: bool,
-    /// Whether `orders` go in the row now: false for a pending seal no live reply
-    /// matched, and for a link whose orders were written at first storage.
-    write: bool,
     error: Option<String>,
 }
 
-type WindowSeals = Vec<(String, WindowBlocks)>;
+type WindowSeals = Vec<(String, Option<String>, WindowBlocks)>;
 
 impl Ordered {
     pub fn waiting_for_storage(&self, mid: &str) -> bool {
-        self.messages.contains_key(mid) || self.pending.contains_key(mid)
+        self.messages.contains_key(mid) || self.pending.contains(mid)
     }
 
     pub fn tool_order(&self, mid: &str, call: &str) -> Option<u32> {
@@ -69,36 +66,177 @@ impl Ordered {
     }
 
     pub fn forget(&mut self, mid: &str) {
-        self.messages.remove(mid);
-    }
-
-    /// Stored replies whose orders wait for their live id's link: no row is written for
-    /// them yet, so nothing may serve or announce an order for them.
-    pub fn unlinked(&self) -> impl Iterator<Item = &String> {
-        self.pending
-            .iter()
-            .filter(|(_, (_, written))| written.is_none())
-            .map(|(mid, _)| mid)
-    }
-
-    fn unnamed(&self) -> bool {
-        self.messages.values().any(|message| message.live)
+        if !self.pending.contains(mid) {
+            self.messages.remove(mid);
+        }
     }
 }
 
 impl Seal {
-    pub(super) fn write(&mut self, tx: &store::Tx<'_>) {
-        if !self.write {
-            return;
+    fn write(&self, tx: &store::Tx<'_>) -> rusqlite::Result<()> {
+        if self.pending {
+            return Ok(());
         }
-        if let Err(error) = tx.seal_block_orders(&self.mid, &self.orders, &self.parts) {
-            self.orders = block_order::identity(self.parts.len()).collect();
-            self.error.get_or_insert_with(|| error.to_string());
-        }
+        tx.seal_block_orders(&self.mid, &self.orders, &self.parts)
     }
 }
 
 impl Runner {
+    /// A journal-driven run end can beat its queued display. Allow the live lane to
+    /// finish, but do not hold a reader's cursor forever if its barrier was lost.
+    pub(in crate::runner) fn expire_ordered_display(
+        &self,
+        session: &str,
+        now: u64,
+    ) -> Result<Option<u64>, Error> {
+        let (expired, next) = self.store.snapshot(session, |tx| {
+            let mut expired = BTreeSet::new();
+            let mut next = None;
+            for (mid, evidence) in tx.pending_displays()? {
+                let owner = tx.mid_owner(&mid)?.map(|(run, _)| run).or(evidence.run);
+                let Some(run) = owner else { continue };
+                let Some(ended) = tx
+                    .run_state::<super::RunRecord>(&run)?
+                    .and_then(|run| run.ended_at)
+                else {
+                    continue;
+                };
+                let due = ended.saturating_add(60_000);
+                if now >= due {
+                    expired.insert(mid);
+                } else {
+                    next = Some(next.map_or(due, |next: u64| next.min(due)));
+                }
+            }
+            Ok((expired, next))
+        })?;
+        if !expired.is_empty() {
+            let count = self.abandon_ordered_display(session, |mid, _| expired.contains(mid))?;
+            self.store
+                .block_order_display_end_timeouts
+                .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(target: "thalamus-harness.display", session, count,
+                "the run ended without a display-end confirmation");
+        }
+        Ok(next)
+    }
+
+    /// The caller holds the session lock, so the display lane cannot seal one of these
+    /// entries between the decision to abandon it and recording it as unordered.
+    pub(in crate::runner) fn abandon_ordered_display(
+        &self,
+        session: &str,
+        select: impl Fn(&str, &PendingDisplay) -> bool,
+    ) -> Result<u64, Error> {
+        let any = self.store.snapshot(session, |tx| {
+            Ok(tx
+                .pending_displays()?
+                .iter()
+                .any(|(mid, evidence)| select(mid, evidence)))
+        })?;
+        if !any {
+            return Ok(0);
+        }
+        let mut publish = None;
+        let abandoned = self.store.write(session, |tx| {
+            let mut pending = tx.pending_displays()?;
+            let abandoned: Vec<_> = pending
+                .iter()
+                .filter(|(mid, evidence)| select(mid, evidence))
+                .map(|(mid, _)| mid.clone())
+                .collect();
+            for mid in &abandoned {
+                if let Some(evidence) = pending.remove(mid) {
+                    evidence.abandon(tx, mid)?;
+                }
+            }
+            tx.put_pending_displays(pending)?;
+            publish = Some(self.live_events.lock().unwrap_or_else(|p| p.into_inner()));
+            Ok(abandoned)
+        })?;
+        if let Some(state) = publish.as_mut().and_then(|states| states.get_mut(session)) {
+            state.withdraw_ordered(&abandoned);
+            for mid in &abandoned {
+                state.ordered.pending.remove(mid);
+                state.finish_legacy(mid);
+            }
+        }
+        drop(publish);
+        self.store.window_changed(session);
+        Ok(abandoned.len() as u64)
+    }
+
+    /// Accept the host's barrier after the last block start. It can arrive before or
+    /// after the journal write; the second of the two seals the message.
+    pub(super) fn finish_ordered_display(
+        &self,
+        session: &str,
+        harness: &str,
+        lineage: &str,
+        mid: &str,
+    ) -> Result<(), &'static str> {
+        use super::super::window::unreadable;
+        let ((eligible, clean), rows) = self
+            .store
+            .entries_unlocked(session, |tx| {
+                let stored = tx.message_assignment(mid)?.is_some();
+                let eligible = !tx.source_retired(mid)?
+                    && (!stored || tx.pending_displays()?.contains_key(mid));
+                let rows = if eligible && stored {
+                    tx.entry_indexes_by_mid(lineage, &[mid])?
+                } else {
+                    Vec::new()
+                };
+                Ok(((eligible, stored && eligible && tx.cleans_replies()?), rows))
+            })
+            .map_err(unreadable!())?;
+        if !eligible {
+            return Ok(());
+        }
+        let codec = store::entry_codec::for_harness(harness).map_err(unreadable!())?;
+        let projected = rows.first().filter(|row| row.role == "assistant").map(
+            |row| -> Result<Stored, Error> {
+                let raw = serde_json::from_str::<Value>(&row.raw)?;
+                let served = store::harness_content::served_message(codec.profile(), clean, &raw)?;
+                Ok(block_order::stored(codec.profile(), &served)?)
+            },
+        );
+        let mut publish = None;
+        self.store
+            .write(session, |tx| {
+                let mut pending = tx.pending_displays()?;
+                let evidence = pending.entry(mid.to_owned()).or_default();
+                evidence.ended = true;
+                let mut display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                let state = display.get_mut(session).expect("session display state");
+                state
+                    .ordered
+                    .messages
+                    .entry(mid.to_owned())
+                    .or_default()
+                    .ended = true;
+                if let Some(projected) = projected {
+                    let (parts, error) = match projected {
+                        Ok(parts) => (parts, None),
+                        Err(error) => (Vec::new(), Some(error.to_string())),
+                    };
+                    let seal = state.plan_seal(mid, parts, evidence, error);
+                    seal.write(tx)?;
+                    pending.remove(mid);
+                    publish = Some((display, seal));
+                }
+                tx.put_pending_displays(pending)
+            })
+            .map_err(unreadable!())?;
+        if let Some((mut display, seal)) = publish {
+            let state = display.get_mut(session).expect("session display state");
+            let at = state.next_order();
+            state.seal(self, session, harness, seal, at);
+            state.finish_legacy(mid);
+        }
+        Ok(())
+    }
+
     /// Keep a poll from passing a committed finish before its announcements reach the
     /// display queue. Hold the display lock only from the last writes through publish.
     #[track_caller]
@@ -120,24 +258,30 @@ impl Runner {
             if !messages.is_empty() {
                 let mut display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
                 let state = display.entry(session.to_owned()).or_default();
+                let mut pending = tx.pending_displays()?;
+                // A reply with no transcript owner can still belong to the display
+                // lane of the active turn. Remember it for the drain backstop only.
+                let active = if messages.iter().any(|(_, run, _)| run.is_none()) {
+                    tx.live_runs::<super::RunRecord>()?
+                        .into_iter()
+                        .rev()
+                        .find(|run| run.state == "active")
+                        .map(|run| run.run_id)
+                } else {
+                    None
+                };
                 let mut seals = Vec::new();
-                for (mid, WindowBlocks { parts, error }) in messages {
-                    let mut seal = if let Some(error) = error {
-                        Seal {
-                            mid,
-                            orders: block_order::identity(parts.len()).collect(),
-                            parts,
-                            pending: false,
-                            mismatch: false,
-                            write: true,
-                            error: Some(error.to_string()),
-                        }
-                    } else {
-                        state.plan_seal(&mid, parts)
-                    };
-                    seal.write(tx);
+                for (mid, run, WindowBlocks { parts, error }) in messages {
+                    let evidence = pending.entry(mid.clone()).or_default();
+                    evidence.note_stored(&parts, run.or_else(|| active.clone()));
+                    let seal = state.plan_seal(&mid, parts, evidence, error.map(|e| e.to_string()));
+                    seal.write(tx)?;
+                    if !seal.pending {
+                        pending.remove(&mid);
+                    }
                     seals.push(seal);
                 }
+                tx.put_pending_displays(pending)?;
                 publish = Some((display, seals));
             }
             Ok(written)
@@ -153,38 +297,39 @@ impl Runner {
 }
 
 impl DisplayState {
-    fn plan_seal(&self, mid: &str, parts: Stored) -> Seal {
-        if self.ordered.messages.contains_key(mid) || !self.ordered.unnamed() {
-            let (orders, mismatch) = self.reconcile_orders(mid, &parts);
-            return Seal {
-                mid: mid.to_owned(),
-                parts,
-                orders,
-                mismatch,
-                pending: false,
-                write: true,
-                error: None,
-            };
-        }
-        // Stored before Pi linked its live id. Pi streams one reply at a time, so when
-        // exactly one live reply accounts for every stored part, those orders are final
-        // now. Otherwise nothing is written until the link names the reply.
-        let mut live = self.ordered.messages.iter().filter(|(_, m)| m.live);
-        let matched = match (live.next(), live.next()) {
-            (Some((id, _)), None) => {
-                let (orders, mismatch) = self.reconcile_orders(id, &parts);
-                (!mismatch).then_some(orders)
-            }
-            _ => None,
+    pub(super) fn plan_seal(
+        &self,
+        mid: &str,
+        parts: Stored,
+        evidence: &PendingDisplay,
+        error: Option<String>,
+    ) -> Seal {
+        let display = self.ordered.messages.get(mid);
+        let ended = evidence.ended && display.is_some_and(|display| display.ended);
+        let announced = display.map(|message| &message.blocks);
+        // A restart may keep the finish but lose the live display. Do not reconcile
+        // against a partial replay or make up an identity when the starts are missing.
+        let complete = !evidence.lost
+            && announced.is_some_and(|blocks| {
+                !blocks.is_empty()
+                    && evidence.blocks.iter().all(|(order, (kind, call))| {
+                        blocks
+                            .get(order)
+                            .is_some_and(|block| block.kind == kind && &block.call == call)
+                    })
+            });
+        let (orders, mismatch) = if ended && complete && error.is_none() {
+            self.reconcile_orders(mid, &parts)
+        } else {
+            (Vec::new(), false)
         };
         Seal {
             mid: mid.to_owned(),
             parts,
-            write: matched.is_some(),
-            orders: matched.unwrap_or_default(),
-            mismatch: false,
-            pending: true,
-            error: None,
+            orders,
+            mismatch,
+            pending: !ended,
+            error,
         }
     }
 
@@ -197,33 +342,6 @@ impl DisplayState {
                 })
             },
         )
-    }
-
-    pub(super) fn release_unmatched_seals(
-        &mut self,
-        runner: &Runner,
-        session: &str,
-        harness: &str,
-    ) {
-        if self.ordered.unnamed() {
-            return;
-        }
-        for (mid, (parts, written)) in std::mem::take(&mut self.ordered.pending) {
-            let seal = match written {
-                Some(orders) => Seal {
-                    mid,
-                    parts,
-                    orders,
-                    mismatch: false,
-                    pending: false,
-                    write: false,
-                    error: None,
-                },
-                None => self.plan_seal(&mid, parts),
-            };
-            let at = self.next_order();
-            self.seal(runner, session, harness, seal, at);
-        }
     }
 
     pub(super) fn note_message(&mut self, mid: &str) {
@@ -288,10 +406,13 @@ impl DisplayState {
             let _ = self.sender.send(chunk);
             return;
         }
-        let _ = self.sender.send(chunk.clone());
         let (Some((id, live)), Some(position)) = (message_id(&chunk), part_order(&chunk)) else {
+            let _ = self.sender.send(chunk);
             return;
         };
+        if live || !self.ordered.pending.contains(id) {
+            let _ = self.sender.send(chunk.clone());
+        }
         let message = self.ordered.messages.entry(id.to_owned()).or_default();
         message.live = live;
         if position < message.sent {
@@ -321,10 +442,10 @@ impl DisplayState {
         }
     }
 
-    pub(super) fn ordered_replay(&self, live_ids: bool) -> Vec<Value> {
+    pub(super) fn ordered_replay(&self, live_ids: bool, omit: &BTreeSet<String>) -> Vec<Value> {
         let mut frames = Vec::new();
         for (mid, message) in &self.ordered.messages {
-            if !message.live || live_ids {
+            if !omit.contains(mid) && (!message.live || live_ids) {
                 frames.extend(
                     message
                         .blocks
@@ -334,7 +455,7 @@ impl DisplayState {
             }
         }
         for (mid, message) in &self.ordered.messages {
-            if !message.live || live_ids {
+            if !omit.contains(mid) && (!message.live || live_ids) {
                 frames.extend((0..message.sent).filter_map(|position| {
                     self.whole_at(mid, position)
                         .map(|part| delta_at(part, position))
@@ -367,27 +488,6 @@ impl DisplayState {
         self.ordered.messages.insert(mid.to_owned(), message);
     }
 
-    pub(super) fn plan_rekey_seal(&self, live: &str, mid: &str) -> Option<Seal> {
-        let (parts, written) = self.ordered.pending.get(mid)?.clone();
-        // Orders written at first storage are final; the link only announces them.
-        let (orders, mismatch, write) = match written {
-            Some(orders) => (orders, false, false),
-            None => {
-                let (orders, mismatch) = self.reconcile_orders(live, &parts);
-                (orders, mismatch, true)
-            }
-        };
-        Some(Seal {
-            mid: mid.to_owned(),
-            parts,
-            orders,
-            mismatch,
-            pending: false,
-            write,
-            error: None,
-        })
-    }
-
     pub(in crate::runner) fn seal(
         &mut self,
         runner: &Runner,
@@ -402,13 +502,11 @@ impl DisplayState {
             orders,
             mismatch,
             pending,
-            write,
             error,
         } = seal;
         if pending {
-            self.ordered
-                .pending
-                .insert(mid, (parts, write.then_some(orders)));
+            self.hold_ordered_finish(&mid);
+            self.ordered.pending.insert(mid);
             return;
         }
         self.ordered.pending.remove(&mid);
@@ -416,7 +514,7 @@ impl DisplayState {
             runner.block_order_mismatch(session, &mid, harness);
         } else if let Some(error) = error {
             tracing::warn!(target: "thalamus-harness.display", session, mid, %error,
-                "could not record block order; serving stored order");
+                "could not project the stored blocks; omitting part_orders");
         }
         let (sent, announced) = self
             .ordered
@@ -514,6 +612,12 @@ fn part_order(frame: &Value) -> Option<u32> {
     let part = frame["part"].as_str()?;
     let order: u32 = part.parse().ok()?;
     (order.to_string() == part).then_some(order)
+}
+
+pub(super) fn descriptor(frame: &Value) -> Option<(&str, u32, String, Option<String>)> {
+    let (id, _) = message_id(frame)?;
+    let block = Block::from_start(frame);
+    Some((id, part_order(frame)?, block.kind.to_owned(), block.call))
 }
 
 fn delta_at(mut part: Value, position: u32) -> Value {

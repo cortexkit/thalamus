@@ -194,7 +194,81 @@ impl WindowBlocks {
 pub(super) struct ReadOrders {
     profile: &'static str,
     rows: BTreeMap<String, OrderRow>,
-    unlinked: BTreeSet<String>,
+    pending: BTreeSet<String>,
+}
+
+const PENDING_DISPLAY: &str = "block_order_pending";
+
+/// What the host has announced but the runner has not sealed. Keep the descriptors
+/// across restart so a finish alone cannot seal against a truncated display replay.
+/// Streamed words stay in the display cache, not in the store.
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct PendingDisplay {
+    pub blocks: BTreeMap<u32, (String, Option<String>)>,
+    pub ended: bool,
+    #[serde(default)]
+    pub lost: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stored: Option<Vec<PartSignature>>,
+}
+
+pub(super) type PendingDisplays = BTreeMap<String, PendingDisplay>;
+
+impl PendingDisplay {
+    pub(super) fn is_stored(&self) -> bool {
+        self.stored.is_some()
+    }
+
+    pub(super) fn for_run(run: Option<String>) -> Self {
+        Self {
+            run,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn note_stored(&mut self, parts: &Stored, run: Option<String>) {
+        self.stored = Some(signature(parts));
+        self.run = run.or_else(|| self.run.take());
+    }
+
+    pub(super) fn abandon(&self, tx: &store::Tx<'_>, mid: &str) -> rusqlite::Result<()> {
+        if let Some(parts) = &self.stored {
+            if tx.message_assignment(mid)?.is_some() {
+                tx.put_block_orders(mid, &[], parts)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl store::Tx<'_> {
+    pub(super) fn pending_displays(&self) -> rusqlite::Result<PendingDisplays> {
+        let (_, mut transport) = self.transport()?;
+        let Some(pending) = transport
+            .as_object_mut()
+            .and_then(|state| state.remove(PENDING_DISPLAY))
+        else {
+            return Ok(BTreeMap::new());
+        };
+        serde_json::from_value(pending)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+    }
+
+    pub(super) fn put_pending_displays(&self, pending: PendingDisplays) -> rusqlite::Result<()> {
+        let (_, mut transport) = self.transport()?;
+        if pending.is_empty() {
+            if let Some(state) = transport.as_object_mut() {
+                state.remove(PENDING_DISPLAY);
+            }
+        } else {
+            transport[PENDING_DISPLAY] = serde_json::to_value(pending)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        }
+        self.put_transport(&transport)?;
+        Ok(())
+    }
 }
 
 pub(super) fn identity(len: usize) -> impl Iterator<Item = u32> {
@@ -340,8 +414,8 @@ fn match_signature(prior: &[(PartSignature, u32)], next: &[PartSignature]) -> (V
 }
 
 /// A stored row as written: orders paired with the signature of the body they were
-/// given for; a message that could not be given orders (an empty order list over a
-/// non-empty body); or a row no reader can trust.
+/// given for; a message with no orders (an empty order list); or a row no reader
+/// can trust.
 enum Row {
     Paired(Vec<(PartSignature, u32)>),
     Unordered(Vec<PartSignature>),
@@ -355,7 +429,7 @@ fn parse_row(orders: &str, signature: &str) -> Row {
     ) else {
         return Row::Untrusted;
     };
-    if orders.is_empty() && !parts.is_empty() {
+    if orders.is_empty() {
         return Row::Unordered(parts);
     }
     if orders.len() != parts.len() || !orders.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -514,7 +588,7 @@ fn signature(parts: &Stored) -> Vec<PartSignature> {
 }
 
 impl Runner {
-    pub(super) fn block_order_on(&self, harness: &str) -> bool {
+    pub fn block_order_on(&self, harness: &str) -> bool {
         #[cfg(test)]
         if self.block_order_for_test.load(Ordering::Relaxed) {
             return super::block_order_declared(harness, true);
@@ -524,6 +598,12 @@ impl Runner {
 
     pub fn block_order_mismatches(&self) -> u64 {
         self.store.block_order_mismatches.load(Ordering::Relaxed)
+    }
+
+    pub fn block_order_display_end_timeouts(&self) -> u64 {
+        self.store
+            .block_order_display_end_timeouts
+            .load(Ordering::Relaxed)
     }
 
     pub(super) fn block_order_mismatch(&self, session: &str, mid: &str, harness: &str) {
@@ -550,17 +630,21 @@ impl Runner {
             }
         };
         let rows = self.store.snapshot(reference, |tx| {
-            tx.block_orders_in_page(&session.lineage, first, last)
+            Ok((
+                tx.block_orders_in_page(&session.lineage, first, last)?,
+                tx.pending_displays()?.into_keys().collect(),
+            ))
         });
-        let rows = rows.unwrap_or_else(|error| {
-            tracing::warn!(target: "thalamus-harness.display", session = reference, %error,
-                "could not load block order rows; serving stored order");
-            BTreeMap::new()
-        });
+        let (rows, pending) = rows
+            .map_err(|error| {
+                tracing::warn!(target: "thalamus-harness.display", session = reference, %error,
+                "could not load block order rows; omitting part_orders");
+            })
+            .ok()?;
         Some(ReadOrders {
             profile: codec.profile(),
             rows,
-            unlinked: self.unlinked_seals(reference),
+            pending,
         })
     }
 
@@ -586,9 +670,7 @@ impl Runner {
         };
         let keys: Vec<_> = parts.iter().map(|(key, _)| key.as_str()).collect();
         let row = page.rows.get(mid);
-        if row.is_none() && page.unlinked.contains(mid) {
-            // Stored before its live id was linked, with no unique match yet: an order
-            // served now could still change.
+        if page.pending.contains(mid) {
             return Vec::new();
         }
         let (orders, stale) = resolve(row, &parts);

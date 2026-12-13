@@ -26,8 +26,9 @@ function rig(options: Partial<Parameters<typeof createEvents>[0]> = {}) {
     ...options,
   }) as TestEvents;
   return { events, posts, ids,
-    // Controls and display; block starts have their own view (`blocks`).
-    frames: () => posts.flatMap((post) => post.batch).filter((item) => item.kind !== "block_started"),
+    // Reader controls and display; use `all` to inspect the private drain and starts.
+    frames: () => posts.flatMap((post) => post.batch).filter((item) =>
+      item.kind !== "block_started" && item.event.type !== "display_drained"),
     blocks: () => posts.flatMap((post) => post.batch).filter((item) => item.kind === "block_started"),
     all: () => posts.flatMap((post) => post.batch),
     async drain() {
@@ -242,7 +243,7 @@ test("a_reply_streams_under_a_live_id_until_stored_across_pis_start_and_end_obje
   const controls = r.frames().filter((item) => item.kind === "control").map(({ event }) => event);
   assert.deepEqual(controls.slice(0, 2), [
     { type: "message_started", mid: "reply-entry", live_id: live },
-    { type: "message_finished", mid: "reply-entry" },
+    { type: "message_finished", mid: "reply-entry", display_ended: true },
   ]);
   assert.equal(controls[2].type, "tool_started");
   assert.equal(controls[2].mid, "reply-entry");
@@ -471,6 +472,31 @@ function start(events: TestEvents, message: AgentMessage, type: string, contentI
 }
 // A block start as the runner reads it: flat, without the stream's sequence fields.
 const starts = (frames: Observed[]) => frames.map(({ seq: _seq, _source: _s, _snapshot: _n, ...item }) => item);
+
+test("the_ordered_display_end_follows_every_block_and_replays_with_the_finish", async () => {
+  for (const enabled of [false, true]) {
+    const r = rig({ blockOrder: () => enabled }), message = assistant();
+    r.events.agentStart();
+    r.events.messageStart({ message });
+    start(r.events, message, "text_start", 0);
+    start(r.events, message, "thinking_start", 1);
+    r.events.messageEnd({ message });
+    r.events.turnEnd({ message, messageEntryId: "reply" });
+    r.events.agentSettled({ aborted: false });
+    await r.drain();
+    assert.deepEqual(types(r.all()), enabled
+      ? ["block_started", "block_started", "message_started", "message_finished", "display_drained"]
+      : ["message_started", "message_finished"]);
+    const finish = { type: "message_finished", mid: "reply", ...(enabled ? { display_ended: true } : {}) };
+    assert.deepEqual(r.frames().at(-1)?.event, finish);
+    if (enabled) assert.deepEqual(r.all().at(-1)?.event, { type: "display_drained", mids: ["reply"] });
+    r.posts.length = 0;
+    r.events.attach();
+    await r.drain();
+    assert.deepEqual(r.frames().find(({ event }) => event.type === "message_finished")?.event, finish);
+    r.events.close();
+  }
+});
 
 test("block_starts_announce_each_slot_once_in_pis_order_before_its_text", async () => {
   const r = rig(), message = assistant();

@@ -478,6 +478,16 @@ pub fn block_started(
     event
 }
 
+/// A private barrier after the last block announcement, not a reader event.
+pub fn display_ended(mid: &str) -> Value {
+    serde_json::json!({"kind": "control", "event": {"type": "display_ended", "mid": mid}})
+}
+
+/// A host's live queue has passed its run boundary for these messages.
+pub fn display_drained(mids: Vec<&str>) -> Value {
+    serde_json::json!({"kind": "control", "event": {"type": "display_drained", "mids": mids}})
+}
+
 pub enum BlockMessage<'a> {
     Mid(&'a str),
     LiveId(&'a str),

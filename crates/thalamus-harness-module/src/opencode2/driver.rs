@@ -298,7 +298,13 @@ impl Driver {
             self.note_row(native, event);
             self.wake(native);
         }
-        if live::relevant(event) {
+        if live::relevant(event)
+            || ((live::ends_display(kind) || live::drains_display(kind))
+                && self
+                    .runner
+                    .upgrade()
+                    .is_some_and(|runner| runner.block_order_on(crate::runner::host::OPENCODE2)))
+        {
             self.live(native, event);
         }
         // Each durable event carries its place in the session's own sequence.
@@ -2109,6 +2115,19 @@ mod live {
             .is_some_and(|kind| TYPES.contains(&kind))
     }
 
+    pub(super) fn ends_display(kind: &str) -> bool {
+        matches!(kind, "session.step.ended" | "session.step.failed")
+    }
+
+    pub(super) fn drains_display(kind: &str) -> bool {
+        matches!(
+            kind,
+            "session.execution.succeeded"
+                | "session.execution.failed"
+                | "session.execution.interrupted"
+        )
+    }
+
     /// The members of `event` the live lane reads: a tool call's id, name and input besides
     /// a fragment's place and text, and when the event was made, which OpenCode keeps on a
     /// call as when it ran. A content replacement carries the reply's whole content, which
@@ -2262,12 +2281,22 @@ mod live {
     pub(super) fn frames(replies: &mut HashMap<String, Reply>, event: &Value) -> Vec<Value> {
         use crate::bridge::shim_v4::{block_started, BlockMessage};
 
+        let kind = event["type"].as_str().unwrap_or_default();
+        if drains_display(kind) {
+            let mut mids: Vec<_> = replies.keys().map(String::as_str).collect();
+            mids.sort_unstable();
+            return if mids.is_empty() {
+                Vec::new()
+            } else {
+                vec![crate::bridge::shim_v4::display_drained(mids)]
+            };
+        }
         let data = &event["data"];
         let Some(mid) = data["assistantMessageID"].as_str() else {
             return Vec::new();
         };
         let ordinal = data["ordinal"].as_u64();
-        match event["type"].as_str().unwrap_or_default() {
+        match kind {
             "session.step.started" => {
                 replies.clear();
                 replies.insert(mid.to_owned(), Reply::default());
@@ -2354,6 +2383,9 @@ mod live {
                 replies.remove(mid);
                 Vec::new()
             }
+            kind if ends_display(kind) => {
+                vec![crate::bridge::shim_v4::display_ended(mid)]
+            }
             _ => Vec::new(),
         }
     }
@@ -2394,6 +2426,25 @@ mod live {
 
         fn event(kind: &str, data: Value) -> Value {
             json!({"type": kind, "data": data})
+        }
+
+        #[test]
+        fn a_step_end_marks_the_last_display_without_forgetting_its_live_calls() {
+            let mut replies = HashMap::new();
+            let mid = json!({"assistantMessageID": "msg_a"});
+            frames(&mut replies, &event("session.step.started", mid.clone()));
+            let tool =
+                json!({"assistantMessageID": "msg_a", "id": "call_a", "name": "echo", "input": {}});
+            frames(
+                &mut replies,
+                &event("session.tool.input.started", tool.clone()),
+            );
+            assert_eq!(
+                frames(&mut replies, &event("session.step.ended", mid)),
+                vec![crate::bridge::shim_v4::display_ended("msg_a")]
+            );
+            let called = frames(&mut replies, &event("session.tool.called", tool));
+            assert_eq!(called[0]["event"]["type"], "tool_started");
         }
 
         /// A fragment's part is the position of the content item its start added, counted

@@ -999,6 +999,9 @@ impl Runner {
                     Ok(Err(error)) => return Err(error),
                     Err(_) => return Err("private host stop panicked".into()),
                 }
+                if runner.block_order_on(&stopping.harness) {
+                    runner.abandon_ordered_display(&reference_owned, |_, _| true)?;
+                }
                 if !runner.quiescent(&reference_owned) {
                     return Err(
                         super::recovery::Failure::transient("host_cleanup_unavailable").into(),

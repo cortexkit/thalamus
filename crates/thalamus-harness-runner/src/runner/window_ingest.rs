@@ -989,7 +989,8 @@ impl Runner {
                 // Moved or imported rows are stored history, not live activity: they get
                 // no seal, no row and no announcement.
                 if block_order_at.is_some() && !batch.historical {
-                    for ((message, entry), fresh) in batch.messages.iter().zip(&decoded).zip(&fresh)
+                    for (((message, entry), fresh), run) in
+                        batch.messages.iter().zip(&decoded).zip(&fresh).zip(&owners)
                     {
                         if !*fresh || entry.role != Some("assistant") {
                             continue;
@@ -1018,6 +1019,7 @@ impl Runner {
                         })?;
                         ordered_parts.push((
                             message.mid.clone(),
+                            run.clone(),
                             super::block_order::WindowBlocks::from_entry(entry, &served),
                         ));
                     }

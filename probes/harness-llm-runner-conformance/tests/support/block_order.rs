@@ -554,22 +554,20 @@ async fn storage_after_gap(
         },
     )
     .await?;
-    let mid = live_frames
-        .iter()
-        .find(|frame| frame["event"]["type"] == "block_started")
-        .and_then(|frame| frame["event"]["mid"].as_str())
-        .ok_or_else(|| {
-            error(format!(
-                "no at-storage block after the gap: {live_frames:?}"
-            ))
-        })?;
-    let (observed, read) = stored(&route, mid).await?;
-    // The kit's loss-free checker excludes the separate gap notification; the
-    // reader sample below retains the original recording including that notification.
-    let mut uninterrupted = live_events(&live_frames);
-    uninterrupted.retain(|frame| frame["event"]["type"] != "display_gap");
-    cortexkit_role_llm_runner_conformance::block_order::check_storage(&uninterrupted, &observed)
-        .map_err(error)?;
+    let read = completed_read(&route, &live_frames).await?;
+    let reply = read["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|message| message["role"] == "assistant")
+        .ok_or_else(|| error("no stored assistant reply after the gap"))?;
+    if reply.get("part_orders").is_some()
+        || live_frames
+            .iter()
+            .any(|frame| frame["event"]["type"] == "block_started")
+    {
+        return Err(error("the lost display was replaced with invented orders"));
+    }
     Ok(json!({"live":live_frames,"read":read}))
 }
 

@@ -351,6 +351,9 @@ impl Runner {
         if !current() {
             return Ok(());
         }
+        if self.block_order_on(super::host::CLAUDE_CODE) {
+            self.abandon_ordered_display(reference, |_, _| true)?;
+        }
         self.seal_session_restart_locked(reference, reason)
     }
 

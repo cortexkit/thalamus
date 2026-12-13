@@ -118,6 +118,9 @@ pub(super) async fn forward_live(
                     }
                 }
                 LiveFrame::Ended { message, complete } => {
+                    if runner.block_order_on(crate::runner::host::CLAUDE_CODE) {
+                        batch.push(crate::bridge::shim_v4::display_ended(&message));
+                    }
                     if shown.remove(&message) && !complete {
                         // Claude Code may still store what it got of the response, with the
                         // next request; until it does, or if it never does, its words stay

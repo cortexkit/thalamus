@@ -348,6 +348,19 @@ impl Runner {
             Some((_, mid)) => self.stored_block_snapshot(&session_ref, mid)?,
             None => Vec::new(),
         };
+        let pending_attach = if block_order {
+            self.store.snapshot(&session_ref, |tx| {
+                let mut stored = std::collections::BTreeSet::new();
+                for mid in tx.pending_displays()?.into_keys() {
+                    if tx.message_assignment(&mid)?.is_some() {
+                        stored.insert(mid);
+                    }
+                }
+                Ok(stored)
+            })?
+        } else {
+            Default::default()
+        };
         let last = self.store.last_cursor(&session_ref)?;
         let requested_after = matches!(&from, SubscribeFrom::After(_));
         let after = match (from, resume) {
@@ -401,7 +414,7 @@ impl Runner {
         };
         let mut attach = if block_order {
             let mut frames = stored_snapshot;
-            frames.extend(state.ordered_replay(live_ids));
+            frames.extend(state.ordered_replay(live_ids, &pending_attach));
             if !frames.is_empty() {
                 frames.insert(0, json!({"type":"display_reset"}));
             }
@@ -770,23 +783,20 @@ impl Runner {
                         .as_str()
                         .unwrap_or_default()
                         .to_owned();
-                    let (live_order, unlinked, waiting) = {
+                    let (live_order, waiting) = {
                         let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
                         states
                             .get(&subscription.session_ref)
-                            .map_or((None, false, false), |s| {
+                            .map_or((None, false), |s| {
                                 (
                                     s.ordered.tool_order(&mid, &call),
-                                    s.ordered.unlinked().any(|known| *known == mid),
                                     s.ordered.waiting_for_storage(&mid),
                                 )
                             })
                     };
                     let found = match (live_order, stored_order) {
+                        (_, CallOrder::Pending) => CallOrder::Unknown,
                         (Some(order), _) => CallOrder::Known(order),
-                        // A stored reply whose live id isn't linked yet has no row: the
-                        // order its stored position suggests could still change.
-                        (None, CallOrder::Known(_)) if unlinked => CallOrder::Unknown,
                         (None, found) => found,
                     };
                     let found = match found {
@@ -808,7 +818,7 @@ impl Runner {
                             break;
                         }
                         // Its order can no longer be known: the reader must reattach.
-                        Some(CallOrder::Unknown) => {
+                        Some(CallOrder::Unknown | CallOrder::Pending) => {
                             subscription.invalidated = true;
                             result.push(
                                 json!({"kind":"display","event":{"type":"display_gap","dropped":1}}),
@@ -1379,7 +1389,7 @@ impl DisplayState {
                 let _ = self.sender.send(chunk);
             }
             let frames = if self.block_order {
-                self.ordered_replay(true)
+                self.ordered_replay(true, &self.ordered.pending)
             } else {
                 Vec::new()
             };
@@ -1655,6 +1665,8 @@ type ToolSource = Option<(String, Value, Option<String>, CallOrder)>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CallOrder {
     Known(u32),
+    /// Storage won the race with display. A live order is not a stored seal.
+    Pending,
     /// The call's message is stored with no orders: it could not be given orders that
     /// agree with what was announced, so its reads carry no `part_orders` either.
     Unordered,
@@ -1664,7 +1676,11 @@ enum CallOrder {
 
 /// The calls of a page's tool events, by `(mid, tool_call_id)`.
 type ToolSources = HashMap<(String, String), ToolSource>;
-type IndexedTools = (ToolSources, BTreeMap<String, block_order::OrderRow>);
+type IndexedTools = (
+    ToolSources,
+    BTreeMap<String, block_order::OrderRow>,
+    block_order::PendingDisplays,
+);
 
 /// The `(mid, tool_call_id)` of each tool event in `events` that needs its call's name,
 /// input and call key ([`tool_sources`]).
@@ -1724,7 +1740,12 @@ fn tool_index(
     } else {
         tx.entry_indexes_by_mid(lineage, &stored)?
     };
-    Ok(((live, holes), entries))
+    let pending = if ordered && !entries.is_empty() {
+        tx.pending_displays()?
+    } else {
+        Default::default()
+    };
+    Ok(((live, holes, pending), entries))
 }
 
 /// Each tool event's name, input and call key, by `(mid, tool_call_id)`, for the tool
@@ -1734,7 +1755,7 @@ fn tool_index(
 fn tool_sources(
     harness: &str,
     events: &[(Cursor, Value)],
-    (mut live, holes): IndexedTools,
+    (mut live, holes, pending): IndexedTools,
     stored: Vec<store::entries::Entry>,
     ordered: bool,
 ) -> Result<ToolSources, Error> {
@@ -1750,6 +1771,9 @@ fn tool_sources(
     let mut unordered = std::collections::HashSet::new();
     if ordered {
         for (mid, message) in &messages {
+            if pending.contains_key(mid) {
+                continue;
+            }
             let parts = super::block_order::stored(codec.profile(), message)?;
             let Some(positions) = super::block_order::resolve(holes.get(mid), &parts).0 else {
                 unordered.insert(mid.as_str());
@@ -1767,6 +1791,7 @@ fn tool_sources(
             let source = codec.tool_call(message, call).map(|found| {
                 let order = match orders.get(&(mid, call.to_owned())) {
                     Some(order) => CallOrder::Known(*order),
+                    None if pending.contains_key(mid) => CallOrder::Pending,
                     None if unordered.contains(mid) => CallOrder::Unordered,
                     None => CallOrder::Unknown,
                 };
@@ -2357,21 +2382,22 @@ impl Runner {
     /// storage announcements haven't been published yet. A message whose run ended
     /// without storing it never will be, so it is withdrawn instead of waited for.
     fn finish_waits(&self, session: &str, mid: &str) -> Result<bool, Error> {
-        let (stored, active) = self.store.snapshot(session, |tx| {
+        let (stored, active, pending) = self.store.snapshot(session, |tx| {
             Ok((
                 tx.message_assignment(mid)?.is_some(),
                 tx.live_runs::<RunRecord>()?
                     .iter()
                     .any(|run| run.state == "active"),
+                tx.pending_displays()?.contains_key(mid),
             ))
         })?;
+        if pending && stored {
+            return Ok(true);
+        }
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let Some(state) = states.get_mut(session) else {
             return Ok(false);
         };
-        if state.ordered.pending.contains_key(mid) {
-            return Ok(true);
-        }
         if stored || !state.ordered.waiting_for_storage(mid) {
             return Ok(false);
         }
@@ -2391,7 +2417,7 @@ impl Runner {
         mid: &str,
         call: &str,
     ) -> Result<Option<CallOrder>, Error> {
-        let ((harness, row, stored, active), rows) =
+        let ((harness, row, stored, active, pending), rows) =
             self.store.entries_unlocked(session, |tx| {
                 let harness = tx
                     .session::<SessionGlance>()?
@@ -2402,11 +2428,20 @@ impl Runner {
                     .any(|run| run.state == "active");
                 let stored = tx.message_assignment(mid)?.is_some();
                 let Some((harness, lineage)) = harness.filter(|_| stored) else {
-                    return Ok(((String::new(), None, stored, active), Vec::new()));
+                    return Ok(((String::new(), None, stored, active, false), Vec::new()));
                 };
+                if tx.pending_displays()?.contains_key(mid) {
+                    return Ok(((harness, None, stored, active, true), Vec::new()));
+                }
                 let rows = tx.entry_indexes_by_mid(&lineage, &[mid])?;
-                Ok(((harness, tx.block_order_row(mid)?, stored, active), rows))
+                Ok((
+                    (harness, tx.block_order_row(mid)?, stored, active, false),
+                    rows,
+                ))
             })?;
+        if pending {
+            return Ok(None);
+        }
         if !stored {
             return Ok(if active {
                 None
@@ -2457,7 +2492,12 @@ impl Runner {
                 .filter(|key| recorded.is_none_or(|recorded| !recorded.contains(key)))
                 .collect()
         };
-        if fresh.is_empty() {
+        let starts: Vec<_> = shown
+            .iter()
+            .copied()
+            .filter(|frame| frame["kind"] == "block_started")
+            .collect();
+        if fresh.is_empty() && starts.is_empty() {
             return Ok(());
         }
         self.store
@@ -2475,6 +2515,35 @@ impl Runner {
                 }
                 if changed {
                     tx.put_transport(&state)?;
+                }
+                if !starts.is_empty() {
+                    let mut pending = tx.pending_displays()?;
+                    let active = tx
+                        .live_runs::<RunRecord>()?
+                        .into_iter()
+                        .rev()
+                        .find(|run| run.state == "active")
+                        .map(|run| run.run_id);
+                    let mut changed = false;
+                    for start in &starts {
+                        if let Some((id, order, kind, call)) = ordered::descriptor(start) {
+                            let blocks = &mut pending
+                                .entry(id.to_owned())
+                                .or_insert_with(|| {
+                                    block_order::PendingDisplay::for_run(active.clone())
+                                })
+                                .blocks;
+                            if let std::collections::btree_map::Entry::Vacant(slot) =
+                                blocks.entry(order)
+                            {
+                                slot.insert((kind, call));
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        tx.put_pending_displays(pending)?;
+                    }
                 }
                 Ok(())
             })
@@ -2516,20 +2585,14 @@ impl Runner {
             })
     }
 
-    /// Stored replies whose orders wait for their live id's link (`Ordered::unlinked`).
-    pub(super) fn unlinked_seals(&self, session: &str) -> std::collections::BTreeSet<String> {
-        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-        states
-            .get(session)
-            .map(|state| state.ordered.unlinked().cloned().collect())
-            .unwrap_or_default()
-    }
-
     fn stored_block_snapshot(&self, session: &str, mid: &str) -> Result<Vec<Value>, Error> {
         let ((harness, row), rows) = self.store.entries_unlocked(session, |tx| {
             let Some(session) = tx.session::<SessionGlance>()? else {
                 return Ok(((String::new(), None), Vec::new()));
             };
+            if tx.pending_displays()?.contains_key(mid) {
+                return Ok(((session.harness, None), Vec::new()));
+            }
             let rows = tx.entry_indexes_by_mid(&session.lineage, &[mid])?;
             let row = if rows.is_empty() {
                 None
@@ -2541,9 +2604,6 @@ impl Runner {
         let Some(entry) = rows.first().filter(|row| row.role == "assistant") else {
             return Ok(Vec::new());
         };
-        if row.is_none() && self.unlinked_seals(session).contains(mid) {
-            return Ok(Vec::new());
-        }
         let codec = store::entry_codec::for_harness(&harness)?;
         let parts =
             super::block_order::stored(codec.profile(), &serde_json::from_str(&entry.raw)?)?;
@@ -2762,7 +2822,13 @@ impl Runner {
             }
         }
         if !block_order && !batch.batch.is_empty() {
-            batch.batch.retain(|frame| frame["kind"] != "block_started");
+            batch.batch.retain(|frame| {
+                frame["kind"] != "block_started"
+                    && !matches!(
+                        frame["event"]["type"].as_str(),
+                        Some("display_ended" | "display_drained")
+                    )
+            });
             if batch.batch.is_empty() && !batch.gap {
                 return Ok(());
             }
@@ -2843,6 +2909,24 @@ impl Runner {
         batch: crate::bridge::shim_v4::EventBatch,
     ) -> Result<(), &'static str> {
         if batch.gap {
+            if block_order {
+                self.store
+                    .write(session, |tx| {
+                        let mut pending = tx.pending_displays()?;
+                        let mut changed = false;
+                        for evidence in pending
+                            .values_mut()
+                            .filter(|evidence| !evidence.ended && !evidence.blocks.is_empty())
+                        {
+                            changed |= !std::mem::replace(&mut evidence.lost, true);
+                        }
+                        if changed {
+                            tx.put_pending_displays(pending)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(super::window::unreadable!())?;
+            }
             let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
             let state = states.entry(session.to_owned()).or_default();
             state.send_both(json!({"type":"display_gap","dropped":1}));
@@ -2888,25 +2972,38 @@ impl Runner {
                         if !block_order {
                             return Ok(());
                         }
-                        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-                        let state = states.get(session).expect("session display state");
+                        let mut pending = tx.pending_displays()?;
+                        let mut rekeyed = false;
                         let plans = run
                             .iter()
                             .map(|frame| {
                                 let event = &frame["event"];
                                 let Some(mid) = event["mid"].as_str() else {
-                                    return (None, false);
+                                    return false;
                                 };
-                                let mut seal = (event["type"] == "message_started")
-                                    .then(|| {
-                                        canonical_live_id(event)
-                                            .and_then(|live| state.plan_rekey_seal(live, mid))
-                                    })
-                                    .flatten();
-                                if let Some(seal) = &mut seal {
-                                    seal.write(tx);
+                                if event["type"] == "message_started" {
+                                    if let Some(live) = canonical_live_id(event) {
+                                        if let Some(provisional) = pending.remove(live) {
+                                            // A replay of an old link may follow an already sealed
+                                            // reply. Do not put that reply back into the pending set.
+                                            if tx
+                                                .message_assignment(mid)
+                                                .is_ok_and(|stored| stored.is_none())
+                                                || pending.contains_key(mid)
+                                            {
+                                                let evidence =
+                                                    pending.entry(mid.to_owned()).or_default();
+                                                evidence.blocks.extend(provisional.blocks);
+                                                evidence.lost |= provisional.lost;
+                                                if evidence.run.is_none() {
+                                                    evidence.run = provisional.run;
+                                                }
+                                            }
+                                            rekeyed = true;
+                                        }
+                                    }
                                 }
-                                let unstored_assistant = matches!(
+                                matches!(
                                     event["type"].as_str(),
                                     Some("message_started" | "tool_started")
                                 ) && frame["role"]
@@ -2914,10 +3011,13 @@ impl Runner {
                                     .is_none_or(|role| role == "assistant")
                                     && tx
                                         .message_assignment(mid)
-                                        .is_ok_and(|assignment| assignment.is_none());
-                                (seal, unstored_assistant)
+                                        .is_ok_and(|assignment| assignment.is_none())
                             })
                             .collect::<Vec<_>>();
+                        if rekeyed {
+                            tx.put_pending_displays(pending)?;
+                        }
+                        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
                         display_commit = Some((states, plans));
                         Ok(())
                     })
@@ -2931,9 +3031,20 @@ impl Runner {
                 let state = states.entry(session.to_owned()).or_default();
                 state.block_order = block_order;
                 let mut plans = plans.into_iter();
+                let mut ended = Vec::new();
+                let mut drained = std::collections::BTreeSet::new();
                 for (frame, (_, moved)) in run.iter().zip(&orders) {
-                    let (seal, unstored_assistant) = plans.next().unwrap_or_default();
+                    let unstored_assistant = plans.next().unwrap_or_default();
                     let event = &frame["event"];
+                    if block_order && event["type"] == "display_drained" {
+                        drained.extend(
+                            event["mids"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str),
+                        );
+                    }
                     let Some(mid) = event["mid"].as_str() else {
                         continue;
                     };
@@ -2942,12 +3053,6 @@ impl Runner {
                             if let (Some(live_id), Some(order)) = (canonical_live_id(event), moved)
                             {
                                 state.rekey(live_id, mid, *order);
-                                if let Some(seal) = seal {
-                                    state.seal(self, session, &record.harness, seal, *order);
-                                }
-                                if block_order {
-                                    state.release_unmatched_seals(self, session, &record.harness);
-                                }
                             }
                         }
                         Some("message_finished") => {
@@ -2958,16 +3063,39 @@ impl Runner {
                         }
                         _ => {}
                     }
+                    if block_order
+                        && (event["type"] == "display_ended"
+                            || (event["type"] == "message_finished"
+                                && event["display_ended"] == true))
+                    {
+                        ended.push(mid);
+                    }
                     if unstored_assistant {
                         state.note_message(mid);
                     }
                 }
+                drop(states);
+                for mid in ended {
+                    self.finish_ordered_display(session, &record.harness, &record.lineage, mid)?;
+                }
+                if !drained.is_empty() {
+                    self.abandon_ordered_display(session, |mid, evidence| {
+                        evidence.is_stored() && drained.contains(mid)
+                    })
+                    .map_err(super::window::unreadable!())?;
+                }
                 continue;
             }
-            let shown: Vec<&Value> = self
+            let (shown, stored_pending) = self
                 .store
                 .snapshot(session, |tx| {
                     let mut shown = Vec::new();
+                    let mut stored_pending = std::collections::BTreeSet::new();
+                    let pending = if block_order {
+                        tx.pending_displays()?
+                    } else {
+                        Default::default()
+                    };
                     for frame in run.iter().filter(|frame| {
                         matches!(frame["kind"].as_str(), Some("display" | "block_started"))
                     }) {
@@ -2975,15 +3103,19 @@ impl Runner {
                         if let Some(mid) = event["mid"].as_str() {
                             let in_history = tx.message_assignment(mid)?.is_some();
                             if in_history {
-                                *late_text.entry(mid.to_owned()).or_default() += 1;
+                                if !block_order || !pending.contains_key(mid) {
+                                    *late_text.entry(mid.to_owned()).or_default() += 1;
+                                    continue;
+                                }
+                                stored_pending.insert(mid.to_owned());
                             }
-                            if in_history || tx.source_retired(mid)? {
+                            if tx.source_retired(mid)? {
                                 continue;
                             }
                         }
                         shown.push(frame);
                     }
-                    Ok(shown)
+                    Ok((shown, stored_pending))
                 })
                 .map_err(super::window::unreadable!())?;
             let clean_text = cleans_model_text(record, tags_moved);
@@ -2998,15 +3130,13 @@ impl Runner {
             let state = states.entry(session.to_owned()).or_default();
             state.clean_text = clean_text;
             state.block_order = block_order;
+            state.ordered.pending.extend(stored_pending);
             state.ordered.reset_blocks = reset_blocks;
             for frame in shown {
                 if frame["kind"] == "block_started" {
                     state.ordered_start(frame);
                 } else {
                     state.canonical(&frame["event"]);
-                    if block_order && frame["event"]["type"] == "display_reset" {
-                        state.release_unmatched_seals(self, session, &record.harness);
-                    }
                 }
             }
         }
