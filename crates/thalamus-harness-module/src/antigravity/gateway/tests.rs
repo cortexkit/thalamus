@@ -1,0 +1,766 @@
+use std::collections::{HashSet, VecDeque};
+
+use async_trait::async_trait;
+use futures_util::stream::StreamExt;
+use hyper::body::Frame;
+use hyper::HeaderMap;
+use thalamus_harness_runner::payer::report::Row;
+
+use super::*;
+
+const KEY: &str = "synthetic-session-key";
+const MODELS: &str = "/v1beta/models?pageSize=1000";
+const GENERATE: &str = "/v1beta/models/test-route:streamGenerateContent?alt=sse";
+
+#[derive(Default)]
+struct Services {
+    choices: Mutex<Vec<(String, String, String)>>,
+    route_reports: Mutex<Vec<(Account, AccountReport)>>,
+    reads: Mutex<Vec<(Account, ReceiptRead)>>,
+    vault_reports: Mutex<Vec<(u64, VaultReport)>>,
+    spend_checks: Mutex<Vec<(String, String, String)>>,
+    spend_refusal: AtomicBool,
+    rows: Mutex<Vec<Row>>,
+}
+
+#[async_trait]
+impl Routing for Services {
+    async fn account_for(
+        &self,
+        session: &Session,
+        provider: &str,
+        plane: &str,
+    ) -> Result<Account, Refusal> {
+        let mut choices = self.choices.lock().unwrap();
+        choices.push((session.run.run_id.clone(), provider.into(), plane.into()));
+        Ok(Account {
+            account_id: format!("account-{}", choices.len()),
+            credential_id: format!("credential-{}", choices.len()),
+        })
+    }
+
+    async fn report(&self, _session: &Session, account: &Account, observation: AccountReport) {
+        self.route_reports
+            .lock()
+            .unwrap()
+            .push((account.clone(), observation));
+    }
+}
+
+#[async_trait]
+impl Vault for Services {
+    async fn receipt(&self, account: &Account, read: ReceiptRead) -> Result<Receipt, Refusal> {
+        self.reads.lock().unwrap().push((account.clone(), read));
+        let (version, project) = match read {
+            ReceiptRead::Current => (3, "project-from-vault"),
+            ReceiptRead::Fresh => (4, "different-project-from-renewed-receipt"),
+        };
+        Ok(Receipt {
+            account: account.clone(),
+            record_version: version,
+            project: project.into(),
+        })
+    }
+
+    async fn report(&self, receipt: &Receipt, observation: VaultReport) {
+        self.vault_reports
+            .lock()
+            .unwrap()
+            .push((receipt.record_version, observation));
+    }
+}
+
+#[async_trait]
+impl SpendGate for Services {
+    async fn check(
+        &self,
+        session: &Session,
+        digest: &str,
+        account: &Account,
+    ) -> Result<Option<String>, Refusal> {
+        self.spend_checks.lock().unwrap().push((
+            session.run.run_id.clone(),
+            digest.into(),
+            account.credential_id.clone(),
+        ));
+        if self.spend_refusal.load(Ordering::Acquire) {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "SPEND_LIMIT_REACHED",
+                "the run is paused at its spending limit",
+            ));
+        }
+        Ok(Some("verified-spend-admission".into()))
+    }
+}
+
+impl PayerSink for Services {
+    fn record(&self, row: Row) {
+        self.rows.lock().unwrap().push(row);
+    }
+}
+
+enum Reply {
+    Stream {
+        chunks: Vec<&'static str>,
+        stays_open: bool,
+    },
+    Error(StatusCode, Value),
+}
+
+fn success() -> Reply {
+    Reply::Stream {
+        chunks: vec!["data: {\"response\":{\"candidates\":[{\"finishReason\":\"STOP\"}]}}\n\n"],
+        stays_open: false,
+    }
+}
+
+fn error(status: StatusCode, reason: &str) -> Reply {
+    Reply::Error(
+        status,
+        json!({"error": {"message": "synthetic refusal", "details": [{
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason,
+            "metadata": {"quotaResetTimeStamp": "2030-01-01T00:00:00Z"}
+        }]}}),
+    )
+}
+
+#[derive(Default)]
+struct Upstream {
+    replies: Mutex<VecDeque<Reply>>,
+    seen: Mutex<Vec<(HeaderMap, Value)>>,
+}
+
+impl Upstream {
+    async fn respond(&self, request: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+        assert_eq!(request.uri().path_and_query().unwrap(), "/stream");
+        assert_eq!(request.method(), Method::POST);
+        let (parts, body) = request.into_parts();
+        let data = body.collect().await.unwrap().to_bytes();
+        self.seen
+            .lock()
+            .unwrap()
+            .push((parts.headers, serde_json::from_slice(&data).unwrap()));
+        let reply = self.replies.lock().unwrap().pop_front();
+        Ok(match reply {
+            Some(Reply::Stream { chunks, stays_open }) => {
+                let frames = futures_util::stream::iter(
+                    chunks
+                        .into_iter()
+                        .map(|chunk| Ok(Frame::data(Bytes::from_static(chunk.as_bytes())))),
+                );
+                let tail = futures_util::stream::poll_fn(move |_| {
+                    if stays_open {
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(None)
+                    }
+                });
+                Response::builder()
+                    .header(CONTENT_TYPE, "text/event-stream")
+                    .body(http_body_util::StreamBody::new(frames.chain(tail)).boxed_unsync())
+                    .unwrap()
+            }
+            Some(Reply::Error(status, body)) => {
+                let mut reply = json_response(status, body);
+                reply
+                    .headers_mut()
+                    .insert("retry-after", "0".parse().unwrap());
+                reply
+            }
+            None => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "unexpected request"}),
+            ),
+        })
+    }
+}
+
+struct Fixture {
+    gateway: GatewayHandle,
+    services: Arc<Services>,
+    upstream: Arc<Upstream>,
+    upstream_task: JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.upstream_task.abort();
+    }
+}
+
+impl Fixture {
+    async fn new(replies: Vec<Reply>, render: impl Render + 'static) -> Self {
+        let services = Arc::new(Services::default());
+        let upstream = Arc::new(Upstream {
+            replies: Mutex::new(replies.into()),
+            ..Upstream::default()
+        });
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let gateway = start(deps(tcp.local_addr().unwrap(), services.clone(), render))
+            .await
+            .unwrap();
+        gateway.register_session("session", KEY.into(), binding("run"));
+        let stand_in = upstream.clone();
+        let upstream_task = tokio::spawn(async move {
+            let mut children = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = children.join_next(), if !children.is_empty() => {},
+                    accepted = tcp.accept() => {
+                        let stand_in = stand_in.clone();
+                        let (socket, _) = accepted.unwrap();
+                        children.spawn(async move {
+                            let service = hyper::service::service_fn(move |request| {
+                                let stand_in = stand_in.clone();
+                                async move { stand_in.respond(request).await }
+                            });
+                            hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(socket), service).await.ok();
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            gateway,
+            services,
+            upstream,
+            upstream_task,
+        }
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        key: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Bytes) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.gateway.url()));
+        if let Some(key) = key {
+            request = request.header(SESSION_HEADER, key);
+        }
+        let response = generate::client()
+            .request(
+                request
+                    .body(Full::new(Bytes::from(body.to_string())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect())
+            .await
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        (status, body)
+    }
+
+    async fn generate(&self, body: Value) -> (StatusCode, Bytes) {
+        self.call(Method::POST, GENERATE, Some(KEY), body).await
+    }
+}
+
+fn deps(
+    upstream: SocketAddr,
+    services: Arc<Services>,
+    render: impl Render + 'static,
+) -> GatewayDeps {
+    GatewayDeps {
+        upstream,
+        render: Arc::new(render),
+        routing: services.clone(),
+        vault: services.clone(),
+        spend: services.clone(),
+        payer: services,
+    }
+}
+
+fn binding(run: &str) -> RunBinding {
+    RunBinding {
+        run_id: run.into(),
+        turn_id: format!("turn-for-{run}"),
+        model: "google/test-model".into(),
+        route_id: "test-route".into(),
+        input_token_limit: 524_288,
+        output_token_limit: 1_024,
+        spend_admission_id: Some("run-spend-admission".into()),
+    }
+}
+
+fn planner() -> Value {
+    json!({"contents": [{"role": "user", "parts": [{"text": "synthetic prompt"}]}], "project": "not-the-receipt-project"})
+}
+
+#[tokio::test]
+async fn listener_checks_launch_key_and_only_serves_the_bound_model() {
+    let fixture = Fixture::new(vec![], IdentityRender).await;
+    for key in [None, Some("wrong-key")] {
+        assert_eq!(
+            fixture.call(Method::GET, MODELS, key, Value::Null).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let (status, body) = fixture
+        .call(Method::GET, MODELS, Some(KEY), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"models": [{
+            "name": "models/test-route", "displayName": "test-route", "version": "001",
+            "inputTokenLimit": 524_288, "outputTokenLimit": 1_024, "supportedGenerationMethods": ["generateContent"],
+        }]})
+    );
+    for (method, path) in [
+        (
+            Method::POST,
+            "/v1beta/models/wrong:streamGenerateContent?alt=sse",
+        ),
+        (
+            Method::POST,
+            "/v1beta/models/test-route:streamGenerateContent",
+        ),
+        (Method::GET, "/v1beta/models?pageSize=1"),
+    ] {
+        assert_eq!(
+            fixture.call(method, path, Some(KEY), planner()).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    fixture
+        .gateway
+        .register_session("session", "replacement-key".into(), binding("run"));
+    assert_eq!(
+        fixture
+            .call(Method::POST, GENERATE, Some(KEY), planner())
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        fixture
+            .call(Method::GET, MODELS, Some("replacement-key"), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    fixture.gateway.forget_session("session");
+    assert_eq!(
+        fixture
+            .call(Method::GET, MODELS, Some("replacement-key"), Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(fixture.services.choices.lock().unwrap().is_empty());
+    assert!(fixture.upstream.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn non_loopback_upstream_is_refused_before_listening() {
+    let address = "192.0.2.1:8080".parse().unwrap();
+    let error = start(deps(address, Arc::default(), IdentityRender))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[tokio::test]
+async fn sse_relay_unwraps_fragmented_events_and_stops_before_the_upstream_closes() {
+    let fixture = Fixture::new(vec![Reply::Stream { stays_open: true, chunks: vec![
+        ": keepalive\r\nda",
+        "ta: {\"discard\":true,\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"thoughtSignature\":\"opaque\",\"text\":\"first\"}]}}],\"usageMetadata\":{\"promptTokenCount\":10,\"cachedContentTokenCount\":3}}}\r\n\r\n",
+        "data: {\"response\":{\"responseId\":\"do-not-use-after-finish\",\"candidates\":[{}, {\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"candidatesTokenCount\":2,\"thoughtsTokenCount\":4}}}\n\ndata: {\"response\":{\"responseId\":\"too-late\",\"usageMetadata\":{\"promptTokenCount\":999}}}\n\n",
+    ]}], IdentityRender).await;
+    let incoming = planner();
+    let (status, body) = fixture.generate(incoming.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let events: Vec<Value> = std::str::from_utf8(&body)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            json!({"candidates": [{"content": {"parts": [{"thoughtSignature": "opaque", "text": "first"}]}}],
+        "usageMetadata": {"promptTokenCount": 10, "cachedContentTokenCount": 3}}),
+            json!({"responseId": "do-not-use-after-finish", "candidates": [{}, {"finishReason": "STOP"}],
+        "usageMetadata": {"candidatesTokenCount": 2, "thoughtsTokenCount": 4}})
+        ]
+    );
+    let seen = fixture.upstream.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].0.contains_key(SESSION_HEADER));
+    assert!(!seen[0].0.contains_key("authorization"));
+    assert_eq!(
+        seen[0].1,
+        json!({"project": "project-from-vault", "model": "test-route", "input": incoming})
+    );
+    let rows = fixture.services.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        row.admission_id.as_deref(),
+        Some("verified-spend-admission")
+    );
+    assert_eq!(row.run_id.as_deref(), Some("run"));
+    assert_eq!(row.turn_id.as_deref(), Some("turn-for-run"));
+    assert_eq!(row.account_ref.as_deref(), Some("account-1"));
+    assert_eq!(row.request_kind, "main");
+    assert_eq!(row.outcome.as_deref(), Some("completed"));
+    assert_eq!(
+        row.provider_response_id.as_deref(),
+        Some("do-not-use-after-finish")
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(row.usage_json.as_deref().unwrap()).unwrap(),
+        json!({
+            "usage": {"input_tokens": 7, "cached_input_tokens": 3, "output_tokens": 2, "reasoning_tokens": 4},
+            "reasoning_included_in_output": false,
+        })
+    );
+}
+
+#[tokio::test]
+async fn malformed_sse_after_usage_records_one_cut_attempt() {
+    let fixture = Fixture::new(
+        vec![Reply::Stream {
+            chunks: vec![
+                "data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":9}}}\n\n",
+                "data: []\n\n",
+            ],
+            stays_open: false,
+        }],
+        IdentityRender,
+    )
+    .await;
+    let request = Request::post(format!("{}{GENERATE}", fixture.gateway.url()))
+        .header(SESSION_HEADER, KEY)
+        .body(Full::new(Bytes::from(planner().to_string())))
+        .unwrap();
+    let response = generate::client().request(request).await;
+    if let Ok(response) = response {
+        assert!(response.into_body().collect().await.is_err());
+    }
+    let rows = fixture.services.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome.as_deref(), Some("cut"));
+    assert_eq!(
+        serde_json::from_str::<Value>(rows[0].usage_json.as_deref().unwrap()).unwrap(),
+        json!({"usage": {"input_tokens": 9}})
+    );
+}
+
+#[tokio::test]
+async fn terminal_account_errors_report_once_and_never_lease_or_send_again_for_that_run() {
+    for (status, reason, code, routing, vault) in [
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "QUOTA_EXHAUSTED",
+            "ACCOUNT_LIMIT_EXHAUSTED",
+            AccountReport::Exhausted {
+                resets_at_ms: Some(1_893_456_000_000),
+            },
+            None,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "TOS_VIOLATION",
+            "ACCOUNT_SIGNED_OUT",
+            AccountReport::SignedOut,
+            Some("provider_suspended"),
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "VALIDATION_REQUIRED",
+            "ACCOUNT_SIGNED_OUT",
+            AccountReport::SignedOut,
+            Some("provider_verification_required"),
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            "ACCOUNT_INELIGIBLE",
+            "ACCOUNT_SIGNED_OUT",
+            AccountReport::SignedOut,
+            Some("provider_ineligible"),
+        ),
+    ] {
+        let fixture = Fixture::new(vec![error(status, reason)], IdentityRender).await;
+        for _ in 0..2 {
+            let (actual, body) = fixture.generate(planner()).await;
+            assert_eq!(actual, status, "{reason}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["error"]["status"],
+                code
+            );
+        }
+        assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 1, "{reason}");
+        assert_eq!(fixture.services.reads.lock().unwrap().len(), 1, "{reason}");
+        assert_eq!(
+            fixture.services.route_reports.lock().unwrap()[0].1,
+            routing,
+            "{reason}"
+        );
+        assert_eq!(
+            fixture.services.route_reports.lock().unwrap().len(),
+            1,
+            "{reason}"
+        );
+        let expected: Vec<_> = vault
+            .into_iter()
+            .map(|reason| {
+                (
+                    3,
+                    VaultReport::Condition {
+                        reason,
+                        status: 403,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(*fixture.services.vault_reports.lock().unwrap(), expected);
+        let rows = fixture.services.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1, "{reason}");
+        assert_eq!(rows[0].outcome.as_deref(), Some("failed"));
+    }
+}
+
+#[tokio::test]
+async fn plain_forbidden_does_not_report_a_condition_or_retry() {
+    let fixture = Fixture::new(
+        vec![Reply::Error(
+            StatusCode::FORBIDDEN,
+            json!({"error": {"message": "TOS_VIOLATION VALIDATION_REQUIRED ACCOUNT_INELIGIBLE"}}),
+        )],
+        IdentityRender,
+    )
+    .await;
+    let (status, body) = fixture.generate(planner()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["status"],
+        "UPSTREAM_REFUSAL"
+    );
+    assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 1);
+    assert!(fixture.services.route_reports.lock().unwrap().is_empty());
+    assert!(fixture.services.vault_reports.lock().unwrap().is_empty());
+    assert_eq!(fixture.services.rows.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn transient_429_retries_at_most_twice_on_the_same_account_with_a_row_per_attempt() {
+    let fixture = Fixture::new(
+        (0..3)
+            .map(|_| error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMIT_EXCEEDED"))
+            .collect(),
+        IdentityRender,
+    )
+    .await;
+    assert_eq!(
+        fixture.generate(planner()).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(fixture.upstream.seen.lock().unwrap().len(), 3);
+    assert_eq!(fixture.services.reads.lock().unwrap().len(), 1);
+    assert_eq!(
+        fixture.services.choices.lock().unwrap().as_slice(),
+        &[("run".into(), "google".into(), "antigravity".into())]
+    );
+    assert_eq!(fixture.services.spend_checks.lock().unwrap().len(), 3);
+    let routing = fixture.services.route_reports.lock().unwrap();
+    assert_eq!(routing.len(), 3);
+    assert!(routing.iter().all(|(account, observed)| account.account_id == "account-1" && matches!(observed, AccountReport::TransientBackoff { retry_at_ms } if *retry_at_ms > 0)));
+    let rows = fixture.services.rows.lock().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows.iter()
+            .map(|row| &row.attempt_id)
+            .collect::<HashSet<_>>()
+            .len(),
+        3
+    );
+    assert!(rows.iter().all(
+        |row| row.auth_selection == "credential-1" && row.outcome.as_deref() == Some("failed")
+    ));
+    assert!(fixture.services.vault_reports.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unauthorized_refreshes_once_and_only_reports_a_second_401() {
+    for denied_twice in [false, true] {
+        let denied = || error(StatusCode::UNAUTHORIZED, "INVALID_TOKEN");
+        let fixture = Fixture::new(
+            vec![denied(), if denied_twice { denied() } else { success() }],
+            IdentityRender,
+        )
+        .await;
+        let expected = if denied_twice {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(fixture.generate(planner()).await.0, expected);
+        if denied_twice {
+            assert_eq!(fixture.generate(planner()).await.0, expected);
+        }
+        let reads = fixture.services.reads.lock().unwrap();
+        assert_eq!(
+            reads.iter().map(|(_, kind)| *kind).collect::<Vec<_>>(),
+            [ReceiptRead::Current, ReceiptRead::Fresh]
+        );
+        assert_eq!(reads[0].0, reads[1].0);
+        let attempts = fixture.upstream.seen.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].1["project"], "project-from-vault");
+        assert_eq!(
+            attempts[1].1["project"],
+            "different-project-from-renewed-receipt"
+        );
+        let reports = fixture.services.vault_reports.lock().unwrap();
+        if denied_twice {
+            assert_eq!(
+                reports.as_slice(),
+                &[(4, VaultReport::AuthFailure { status: 401 })]
+            );
+        } else {
+            assert!(reports.is_empty());
+        }
+        let rows = fixture.services.rows.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].outcome.as_deref(), Some("failed"));
+        assert_eq!(
+            rows[1].outcome.as_deref(),
+            Some(if denied_twice { "failed" } else { "completed" })
+        );
+    }
+}
+
+#[tokio::test]
+async fn routing_choice_is_reused_within_a_run_but_not_across_runs() {
+    let fixture = Fixture::new(vec![success(), success(), success()], IdentityRender).await;
+    assert_eq!(fixture.generate(planner()).await.0, StatusCode::OK);
+    fixture
+        .gateway
+        .register_session("session", KEY.into(), binding("run"));
+    assert_eq!(fixture.generate(planner()).await.0, StatusCode::OK);
+    fixture
+        .gateway
+        .register_session("session", KEY.into(), binding("next"));
+    assert_eq!(fixture.generate(planner()).await.0, StatusCode::OK);
+    let choices = fixture.services.choices.lock().unwrap();
+    assert_eq!(
+        choices
+            .iter()
+            .map(|(run, _, _)| run.as_str())
+            .collect::<Vec<_>>(),
+        ["run", "next"]
+    );
+    let reads = fixture.services.reads.lock().unwrap();
+    assert_eq!(
+        reads
+            .iter()
+            .map(|(account, _)| account.account_id.as_str())
+            .collect::<Vec<_>>(),
+        ["account-1", "account-1", "account-2"]
+    );
+    let rows = fixture.services.rows.lock().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.run_id.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["run", "run", "next"]
+    );
+}
+
+struct RecordingRender(Arc<Mutex<Vec<(RequestClass, String)>>>);
+
+impl Render for RecordingRender {
+    fn render(
+        &self,
+        mut request: ModelRequest,
+        class: RequestClass,
+        session: &Session,
+    ) -> Result<ModelRequest, Refusal> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((class, session.session_ref.clone()));
+        if request.body["refuse"] == true {
+            return Err(Refusal::new(
+                StatusCode::BAD_REQUEST,
+                "RENDER_REFUSED",
+                "render declined this request",
+            ));
+        }
+        request.body["syntheticRender"] = true.into();
+        Ok(request)
+    }
+}
+
+#[tokio::test]
+async fn render_sees_all_classes_and_a_spend_pause_stops_only_planner_attempts() {
+    let classified = Arc::new(Mutex::new(Vec::new()));
+    let fixture = Fixture::new(
+        vec![success(), success()],
+        RecordingRender(classified.clone()),
+    )
+    .await;
+    assert_eq!(
+        fixture.generate(json!({"refuse": true})).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(fixture.services.choices.lock().unwrap().is_empty());
+
+    fixture
+        .services
+        .spend_refusal
+        .store(true, Ordering::Release);
+    let (status, body) = fixture.generate(planner()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["status"],
+        "SPEND_LIMIT_REACHED"
+    );
+    assert!(fixture.upstream.seen.lock().unwrap().is_empty());
+    assert!(fixture.services.rows.lock().unwrap().is_empty());
+
+    let title = json!({"systemInstruction": {"parts": [{"text": "You are a conversation title generator. Name this chat."}]}});
+    let checkpoint = json!({"contents": [{"role": "user", "parts": [{"text": "You have been working on the task described above but have not yet completed it. Summarize progress."}]}]});
+    assert_eq!(fixture.generate(title).await.0, StatusCode::OK);
+    assert_eq!(fixture.generate(checkpoint).await.0, StatusCode::OK);
+    assert_eq!(
+        classified.lock().unwrap().as_slice(),
+        &[
+            (RequestClass::Planner, "session".into()),
+            (RequestClass::Planner, "session".into()),
+            (RequestClass::Title, "session".into()),
+            (RequestClass::Checkpoint, "session".into()),
+        ]
+    );
+    assert_eq!(fixture.services.spend_checks.lock().unwrap().len(), 1);
+    let sent = fixture.upstream.seen.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent
+        .iter()
+        .all(|(_, body)| body["input"]["syntheticRender"] == true));
+    let rows = fixture.services.rows.lock().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.request_kind.as_str())
+            .collect::<Vec<_>>(),
+        ["title", "compaction_hook"]
+    );
+    assert!(rows
+        .iter()
+        .all(|row| row.admission_id.as_deref() == Some("run-spend-admission")));
+}
