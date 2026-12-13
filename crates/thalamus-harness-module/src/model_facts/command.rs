@@ -18,16 +18,13 @@ struct Render {
 }
 
 pub fn run(args: Vec<OsString>) -> i32 {
-    if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
-        print!("{}", crate::cli::command_usage(SUBCOMMAND).unwrap());
-        return 0;
-    }
-    if matches!(args.as_slice(), [name, flag] if name == "render" && (flag == "--help" || flag == "-h"))
-    {
-        print!(
-            "{}",
-            crate::cli::subcommand_usage(SUBCOMMAND, "render").unwrap()
-        );
+    // Help wins over every other argument, as for the other operator commands.
+    if crate::cli::contains_help(&args) {
+        let usage = match args.first() {
+            Some(name) if name == "render" => crate::cli::subcommand_usage(SUBCOMMAND, "render"),
+            _ => crate::cli::command_usage(SUBCOMMAND),
+        };
+        print!("{}", usage.unwrap());
         return 0;
     }
     match parse(args).and_then(|args| render(&args)) {
