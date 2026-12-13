@@ -118,6 +118,10 @@ pub(crate) fn expected(
     root: &Path,
     config: std::sync::Arc<crate::config::LaunchConfig>,
 ) -> BTreeMap<String, Digests> {
+    let config = config
+        .cached_model_paths(root)
+        .map(|paths| std::sync::Arc::new(config.with_model_paths(&paths)))
+        .unwrap_or(config);
     measured(expectations(&source(root, config)))
 }
 

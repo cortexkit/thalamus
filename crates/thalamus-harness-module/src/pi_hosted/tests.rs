@@ -688,6 +688,45 @@ fn plugin_loader_pi_launch_and_digests_use_the_fixed_folder_not_the_version() {
     );
 }
 
+#[test]
+#[cfg(unix)]
+fn hosted_pi_model_facts_paths_change_the_launch_and_idle_parking_revision() {
+    let layout = Layout::new("demo");
+    let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
+    let head = check(&layout.data, "demo", &layout.session_file).unwrap();
+    let extension = layout.data.join("pi-extension-012345678");
+    std::fs::create_dir_all(&extension).unwrap();
+    std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
+    std::fs::create_dir_all(layout.root.join("bin")).unwrap();
+    std::fs::write(layout.root.join("bin/pi"), "pi").unwrap();
+    let settings = settings(&layout, &home, Some("012345678"));
+    let before = supervise::hosted_for(&settings);
+    let before_revision = supervise::program_revision(&before, &home).unwrap();
+    let config = std::sync::Arc::new(crate::config::LaunchConfig::default());
+    let paths = crate::model_facts::Paths {
+        facts: layout.data.join("model-facts-42-sample.json"),
+        models: Some(layout.data.join("models-dev-42-sample.json")),
+    };
+    settings
+        .compat
+        .update_model_paths(&layout.data, config, paths.clone());
+    let after = supervise::hosted_for(&settings);
+    assert_ne!(
+        before_revision,
+        supervise::program_revision(&after, &home).unwrap()
+    );
+    let env: std::collections::BTreeMap<_, _> = launch_for(&head, &settings, "token")
+        .unwrap()
+        .env
+        .into_iter()
+        .collect();
+    assert_eq!(env[crate::model_facts::MARKER], paths.facts.as_os_str());
+    assert_eq!(
+        env[crate::model_facts::MODELS_PATH],
+        paths.models.unwrap().as_os_str()
+    );
+}
+
 /// A hosted head drops vault connection settings before preparation. Its holder launch
 /// installs the relay address and a freshly minted capability later.
 #[test]

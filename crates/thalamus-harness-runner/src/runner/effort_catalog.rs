@@ -38,6 +38,12 @@ pub struct Catalog {
     outage: crate::remote_outage::Outage,
 }
 
+#[async_trait::async_trait]
+pub trait VersionObserver: Send {
+    /// Called once at startup without a version, then after each successful status poll.
+    async fn check(&mut self, catalog: &Catalog, version: Option<i64>);
+}
+
 #[derive(Clone, Default)]
 struct ModelFacts {
     effort_change_cache: bool,
@@ -339,6 +345,10 @@ impl Catalog {
         })
     }
 
+    pub async fn get(&self, arguments: Value) -> Option<CatalogGetResponse> {
+        self.call("catalog.get", arguments).await
+    }
+
     async fn call<T: DeserializeOwned>(&self, name: &str, arguments: Value) -> Option<T> {
         let body = tool_call_body(name, arguments);
         self.catalog_answer(self.transport.request(body, READ_BUDGET).await.ok())
@@ -448,27 +458,35 @@ impl Catalog {
         ModelRead::Answered(facts)
     }
 
-    async fn poll(&self) {
+    async fn poll(&self) -> Option<i64> {
         let status = self
             .call::<StatusResponse>("catalog.status", json!({"polls":1}))
             .await;
         let mut state = self.state.lock().unwrap();
         // Without current status, new runs must try a fresh read rather than reuse true.
-        state.invalidate(status.map(|status| status.catalog_version));
+        let version = status.map(|status| status.catalog_version);
+        state.invalidate(version);
+        version
     }
 
-    pub fn start(self: &Arc<Self>) {
+    pub fn start(self: &Arc<Self>, mut observer: Option<Box<dyn VersionObserver>>) {
         // The catalog_changed event reader will also invalidate this cache once
         // ck-bus provisions its consumer from cortexkit-bus-naming's EVENT_CONSUMERS.
         // Until then, status is the only way to learn that a cached answer changed.
         let catalog = Arc::downgrade(self);
         tokio::spawn(async move {
+            if let (Some(observer), Some(catalog)) = (&mut observer, catalog.upgrade()) {
+                observer.check(&catalog, None).await;
+            }
             loop {
                 tokio::time::sleep(POLL).await;
                 let Some(catalog) = catalog.upgrade() else {
                     break;
                 };
-                catalog.poll().await;
+                let version = catalog.poll().await;
+                if let (Some(observer), Some(version)) = (&mut observer, version) {
+                    observer.check(&catalog, Some(version)).await;
+                }
             }
         });
     }

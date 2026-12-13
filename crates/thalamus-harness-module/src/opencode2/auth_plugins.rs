@@ -267,8 +267,17 @@ impl Opencode2Host {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn record_launch_facts(&self, record: &HolderRecord) -> std::io::Result<()> {
-        let facts = launch_facts(&self.config, self.module.vault_relay.get().is_some())?;
+        self.record_config_launch_facts(record, &self.config)
+    }
+
+    pub(super) fn record_config_launch_facts(
+        &self,
+        record: &HolderRecord,
+        config: &Config,
+    ) -> std::io::Result<()> {
+        let facts = launch_facts(config, self.module.vault_relay.get().is_some())?;
         self.write_launch_facts(record, facts, State::Applied)
     }
 
@@ -292,7 +301,8 @@ impl Opencode2Host {
     // Called with the server lock held, so only one trial starts for a holder even
     // if its attachment closes and the module adopts it again.
     pub(super) fn update_auth_plugins(&self, record: &HolderRecord) {
-        let Ok(facts) = launch_facts(&self.config, self.module.vault_relay.get().is_some()) else {
+        let config = self.config_with_model_paths(self.compat().model_paths().as_ref());
+        let Ok(facts) = launch_facts(&config, self.module.vault_relay.get().is_some()) else {
             return;
         };
         let Some(old) = read(&self.data_root, record) else {
@@ -447,9 +457,10 @@ impl Opencode2Host {
             .data_root
             .join(format!("{}{}", abandoned::PREFIX, message_id()));
         thalamus_holder::record::private_dir(&root).map_err(|e| e.to_string())?;
+        let config = self.config_with_model_paths(self.compat().model_paths().as_ref());
         let test = Arc::new(Self::new_server(
             self.ledger.clone(),
-            self.config.clone(),
+            config,
             &root,
             ServerRole::Heads,
             Arc::new(Module::new(&root)),

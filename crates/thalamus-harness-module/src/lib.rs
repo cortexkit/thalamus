@@ -61,6 +61,7 @@ pub use thalamus_harness_runner::high_water;
 pub mod holder_launch;
 pub(crate) use thalamus_harness_runner::host_db;
 mod journal_hosts;
+pub mod model_facts;
 pub mod module_secrets;
 pub mod move_sessions;
 pub mod moved_rows;

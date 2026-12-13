@@ -1,0 +1,11 @@
+{
+  "source": "models.dev",
+  "catalog_version": 42,
+  "resolved_at_ms": 1786532400000,
+  "plane": {"provider_id": "openai", "auth_method": "chatgpt", "kind": "quota_proxy"},
+  "models": {
+    "openai/gpt-example": {"model.name": "GPT Example", "limit.context": 500000, "limit.input": 400000, "limit.output": 128000, "capability.persistent_reasoning": false},
+    "openai/gpt-example-mini": {"model.name": "GPT Example Mini", "limit.context": 128000, "limit.output": 16000, "capability.reasoning": false},
+    "openai/api-only": {"limit.context": 123}
+  }
+}

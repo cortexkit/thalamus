@@ -201,7 +201,8 @@ impl Supervisor {
                     generation.reopen = Some(tokio::sync::Mutex::new(()));
                     generation.recorded.send_replace(Some(true));
                     let _ = generation.holder.set(attached.record.clone());
-                    let revision = super::program_revision(settings).ok();
+                    let hosted = super::hosted_for(settings);
+                    let revision = super::program_revision(&hosted, &settings.home).ok();
                     if let Some(revision) = revision {
                         // Only mark the running program current if the launch digest
                         // also matches today's inputs. Idle maintenance then parks an
@@ -217,7 +218,7 @@ impl Supervisor {
                             crate::holder_launch::compat::Verdict::Drain(_)
                         ) && supervise::head_digests(
                             &record,
-                            &settings.hosted,
+                            &hosted,
                             &settings.home,
                             settings.vault_relay.is_some(),
                             &settings.data,

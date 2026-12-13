@@ -1,8 +1,8 @@
 //! Drain one hosted Pi head without holding other heads.
 
 use super::{
-    end_runs, host_id, pause, ran_on, stop_held, AttachState, Attached, End, Halt, HeadRecord,
-    HolderRecord, PiRpc, RunEnd, STOP_BOUND,
+    end_runs, host_id, pause, ran_on, stop_held, Attached, End, Halt, HeadRecord, HolderRecord,
+    PiRpc, RunEnd, STOP_BOUND,
 };
 use crate::{
     holder_launch::compat::Verdict,
@@ -78,7 +78,7 @@ pub(super) fn begin(settings: &super::Settings, listed: &HeadRecord, found: &Hol
 
 pub(super) struct Watch<'a> {
     pub settings: &'a super::Settings,
-    pub name: &'a str,
+    pub listed: &'a HeadRecord,
     pub launched: bool,
 }
 
@@ -88,25 +88,57 @@ impl Watch<'_> {
             .update
             .runner
             .upgrade()?
-            .host_drain_deadline(&host_id(self.name))
+            .host_drain_deadline(&host_id(&self.listed.name))
     }
 
-    pub(super) fn ready(&self, attach: &AttachState) {
-        if self.launched && matches!(attach, AttachState::Attached) {
+    pub(super) fn ready(&self) {
+        if self.launched {
             if let Some(runner) = self.settings.update.runner.upgrade() {
-                runner.finish_host_drain(&host_id(self.name));
+                runner.finish_host_drain(&host_id(&self.listed.name));
+            }
+        }
+    }
+
+    pub(super) fn check_model_update(
+        &self,
+        found: &HolderRecord,
+        checked: &mut Option<crate::model_facts::Paths>,
+    ) {
+        let Some(paths) = self.settings.compat.model_paths() else {
+            return;
+        };
+        if checked.as_ref() == Some(&paths) {
+            return;
+        }
+        let listed = self.listed;
+        let mut hosted = self.settings.hosted.clone();
+        paths.apply(&mut hosted.env);
+        let Ok(facts) = super::launch_facts(
+            listed,
+            &hosted,
+            &self.settings.home,
+            self.settings.vault_relay.is_some(),
+        ) else {
+            return;
+        };
+        *checked = Some(paths);
+        if crate::holder_launch::digest::launch_digest(&facts) != found.launch_digest {
+            if let Some(runner) = self.settings.update.runner.upgrade() {
+                runner.begin_host_drain(
+                    &found.host_id,
+                    HeldHost::PiHead(ran_on(found, listed)),
+                    format!("{}: model facts launch changed", found.host_id),
+                    self.settings.update.max,
+                );
             }
         }
     }
 
     pub(super) fn outcome(&self, rpc: &Arc<PiRpc>) -> Option<RunEnd> {
-        if self.launched {
-            return None;
-        }
         let runner = self.settings.update.runner.upgrade()?;
-        let deadline = runner.host_drain_deadline(&host_id(self.name))?;
-        if self.settings.host.quiet_for_update(rpc)
-            && runner.host_drain_idle(&host_id(self.name)).unwrap_or(false)
+        let id = host_id(&self.listed.name);
+        let deadline = runner.host_drain_deadline(&id)?;
+        if self.settings.host.quiet_for_update(rpc) && runner.host_drain_idle(&id).unwrap_or(false)
         {
             Some(RunEnd::Replace { bound: false })
         } else if Instant::now() >= deadline {

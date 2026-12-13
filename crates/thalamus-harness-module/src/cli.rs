@@ -57,6 +57,9 @@ fn make_move_sessions(args: Vec<OsString>) -> Command {
 fn make_launch_digests(args: Vec<OsString>) -> Command {
     Command::LaunchDigests(args)
 }
+fn make_model_facts(args: Vec<OsString>) -> Command {
+    Command::ModelFacts(args)
+}
 fn make_stage_compatibility(args: Vec<OsString>) -> Command {
     Command::StageCompatibility(args)
 }
@@ -213,6 +216,25 @@ pub const COMMANDS: &[HelpCommand] = &[
         make: make_launch_digests,
     },
     HelpCommand {
+        name: crate::model_facts::SUBCOMMAND,
+        summary: "Render model facts and an OpenCode model list from saved catalog replies (offline).",
+        synopsis: &["model-facts <subcommand> [options]"],
+        options: &[],
+        subcommands: &[HelpSubcommand {
+            name: "render",
+            summary: "Render both files without contacting Fusiform.",
+            synopsis: "model-facts render --catalog <dir> --base <file> --out <dir> [--diff]",
+            options: &[
+                HelpOption { spec: "--catalog <dir>", description: "Saved catalog.get JSON replies, with ordinary pages in filename order." },
+                HelpOption { spec: "--base <file>", description: "The models.dev JSON file to use as the OpenCode base." },
+                HelpOption { spec: "--out <dir>", description: "Output directory for the two content-addressed files." },
+                HelpOption { spec: "--diff", description: "Print changed facts model by model before the output filenames." },
+                HELP_FLAG,
+            ],
+        }],
+        make: make_model_facts,
+    },
+    HelpCommand {
         name: crate::staging::SUBCOMMAND,
         summary: "Judge held hosts against a candidate configuration (prints JSON).",
         synopsis: &["stage-compatibility --holders <folder> --data <candidate configuration folder>"],
@@ -333,6 +355,7 @@ pub enum Command {
     /// `launch-digests` and the arguments after it: the launch and plugin digests this
     /// build gives each held host of a module data folder, printed without launching.
     LaunchDigests(Vec<OsString>),
+    ModelFacts(Vec<OsString>),
     /// Read-only placement decision from holder records and candidate configuration.
     StageCompatibility(Vec<OsString>),
     /// `restore-agents` and the arguments after it, which its own parser reads.

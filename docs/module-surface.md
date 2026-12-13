@@ -18,6 +18,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness --subc <connection-file>` | Run as `thalamus-harness`. |
 | `ck-thalamus-harness --version`, `-V` | Print `ck-thalamus-harness <version> (commit <sha>)` and exit. A build from a modified tree prints `(dirty)`; one whose commit could not be read prints `(commit unknown)`. |
 | `ck-thalamus-harness --migration-chains` | Print the main store's migration chains as `{"<namespace>": <highest version>}`, and exit without opening a store. It does not list the separate payer store's chain. See [data model](data-model.md). |
+| `ck-thalamus-harness model-facts render --catalog <dir> --base <file> --out <dir> [--diff]` | Render the [model facts and OpenCode model list](model-facts.md) from saved catalog replies, without starting hosts or contacting Fusiform. |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
 | `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place a restored copy over the stopped module's store. Use `--from-backup` for an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
 | `ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]` | Refused: holder secrets live in the module's private vault space, which an offline command cannot read. Use the saved-rows source with rows from a private copy of the server's store instead. |
@@ -202,6 +203,7 @@ layer. A missing file means no host is installed. The format-2 file has only the
 | `opencode2.hosts.logins` | Unattended logins run before a fresh server first starts. |
 | `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
 | `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
+| `model_facts.enabled` | Off by default. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. |
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
 | `pi.hosted_heads.cache_policy`, `pi.hosted_heads.env` | Cache policy providers and deployment variables for hosted heads. |
 | `claude_code.executable`, `claude_code.version` | The Claude Code executable and version. Required in the `claude_code` section. |

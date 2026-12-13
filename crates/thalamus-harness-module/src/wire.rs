@@ -720,7 +720,12 @@ pub(crate) fn open_runner(
     let effort_catalog = crate::runner::effort_catalog::Catalog::new(
         routes.shared_tool_transport(crate::runner::effort_catalog::MODULE),
     );
-    effort_catalog.start();
+    let refresh = crate::model_facts::Refresh::new(
+        root.to_path_buf(),
+        Arc::new(config.clone()),
+        compat.clone(),
+    );
+    effort_catalog.start(refresh.map(|refresh| Box::new(refresh) as _));
     runner.set_effort_catalog(effort_catalog);
     runner.enable_billing(
         root,
@@ -893,6 +898,9 @@ pub(crate) fn start_compat(
         return compat;
     }
     let mut compat = crate::holder_launch::compat::Compat::this_build();
+    if let Some(paths) = config.cached_model_paths(root) {
+        compat.update_model_paths(root, config.clone(), paths);
+    }
     compat.opencode2_launch =
         crate::opencode2::auth_plugins::expectation(root, config.opencode2.as_ref());
     let source = crate::holder_launch::digest::source(root, config);

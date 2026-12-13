@@ -455,6 +455,7 @@ enum Adoption {
 }
 
 struct Server {
+    checked_model_paths: Option<crate::model_facts::Paths>,
     held: held::Held,
     ready: bool,
 }
@@ -706,6 +707,7 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
         };
         let watch = host.watch();
         let now = tokio::time::Instant::now();
+        host.maybe_begin_model_drain().await;
         host.maybe_replace_drained().await;
         host.maybe_stop_idle().await;
         let client = match host.seen().await {
@@ -2673,6 +2675,7 @@ impl Opencode2Host {
         *server = Some(Server {
             held,
             ready: !ending,
+            checked_model_paths: None,
         });
         self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
         self.reset_idle();
@@ -2755,6 +2758,11 @@ impl Opencode2Host {
         // the database inside it after that.
         let resume = self.state_dir.exists();
         let mut host = self.host_config();
+        let paths = self.compat().model_paths();
+        let config = self.config_with_model_paths(paths.as_ref());
+        if let Some(paths) = paths {
+            paths.apply(&mut host.env);
+        }
         let vault = self.module.vault_relay.get();
         let families = vault
             .and_then(crate::vault_relay::HostVault::relay)
@@ -2814,7 +2822,7 @@ impl Opencode2Host {
             prepared.env.remove(crate::vault_relay::TOKEN_ENV);
         }
         // What a later build compares before it keeps this server across a restart.
-        let digests = launch_digests(&self.config, self.module.vault_relay.get().is_some())
+        let digests = launch_digests(&config, self.module.vault_relay.get().is_some())
             .map_err(|error| unavailable(&format!("the server's digests: {error}")))?;
         let spec = thalamus_holder::LaunchSpec {
             host_id: self.role.holder_id().into(),
@@ -2963,7 +2971,7 @@ impl Opencode2Host {
             return Err(failed(error));
         }
         attached.note_version(&prepared.version);
-        if let Err(error) = self.record_launch_facts(&record) {
+        if let Err(error) = self.record_config_launch_facts(&record, &config) {
             tracing::warn!(target: "opencode2", %error, "could not record the OpenCode 2 launch facts");
         }
         let client = self.attached(server, attached);

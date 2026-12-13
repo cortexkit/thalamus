@@ -49,6 +49,9 @@ fn main() -> Result<(), Error> {
                 &thalamus_harness_module::user_path(),
             ))
         }
+        Command::ModelFacts(args) => {
+            std::process::exit(thalamus_harness_module::model_facts::run(args))
+        }
         Command::StageCompatibility(args) => std::process::exit(
             thalamus_harness_module::staging::run(args, &thalamus_harness_module::user_path()),
         ),

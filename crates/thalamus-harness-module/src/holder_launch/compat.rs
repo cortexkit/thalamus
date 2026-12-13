@@ -221,6 +221,7 @@ pub struct Compat {
     pub source: Option<Source>,
     /// The shared OpenCode server's current launch facts and module-owned sidecar folder.
     pub opencode2_launch: Option<(std::path::PathBuf, serde_json::Value)>,
+    model_launch: Arc<std::sync::RwLock<Option<Arc<ModelLaunch>>>>,
     /// The holders the start's preflight found silent, shared with that preflight.
     pub silent: SilentHolders,
     /// The verdicts the start's preflight reached, shared with that preflight.
@@ -229,6 +230,14 @@ pub struct Compat {
     relay_missing: Arc<Mutex<BTreeSet<String>>>,
     /// Set when this start's vault relay didn't open ([`Self::relay_unavailable`]).
     relay_unavailable: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Debug)]
+struct ModelLaunch {
+    paths: crate::model_facts::Paths,
+    source: Source,
+    digests: BTreeMap<String, Expectation>,
+    opencode2_launch: Option<(std::path::PathBuf, serde_json::Value)>,
 }
 
 impl Default for Compat {
@@ -310,11 +319,49 @@ impl Compat {
             digests: BTreeMap::new(),
             source: None,
             opencode2_launch: None,
+            model_launch: Arc::default(),
             silent: SilentHolders::default(),
             judged: JudgedHosts::default(),
             relay_missing: Arc::default(),
             relay_unavailable: Arc::default(),
         }
+    }
+
+    fn model_launch(&self) -> Option<Arc<ModelLaunch>> {
+        self.model_launch.read().unwrap().clone()
+    }
+
+    pub(crate) fn model_paths(&self) -> Option<crate::model_facts::Paths> {
+        self.model_launch
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|launch| launch.paths.clone())
+    }
+
+    pub(crate) fn model_facts_enabled(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.config.model_facts_enabled)
+    }
+
+    pub(crate) fn update_model_paths(
+        &self,
+        root: &std::path::Path,
+        config: Arc<crate::config::LaunchConfig>,
+        paths: crate::model_facts::Paths,
+    ) {
+        let config = Arc::new(config.with_model_paths(&paths));
+        let opencode2_launch =
+            crate::opencode2::auth_plugins::expectation(root, config.opencode2.as_ref());
+        let source = super::digest::source(root, config);
+        let digests = super::digest::expectations(&source);
+        *self.model_launch.write().unwrap() = Some(Arc::new(ModelLaunch {
+            paths,
+            source,
+            digests,
+            opencode2_launch,
+        }));
     }
 
     /// This start's vault relay didn't open, so a host launched now gets no relay
@@ -414,7 +461,25 @@ impl Compat {
     /// ([`Verdict`]).
     pub fn verdict(&self, record: &HolderRecord) -> Verdict {
         let host = &record.host_id;
-        let Some(expected) = self.digests.get(host) else {
+        let model_launch = self.model_launch();
+        let digests = model_launch
+            .as_ref()
+            .map_or(&self.digests, |launch| &launch.digests);
+        let opencode2_launch = model_launch
+            .as_ref()
+            .map_or(&self.opencode2_launch, |launch| &launch.opencode2_launch)
+            .as_ref()
+            .map(|(root, facts)| {
+                // Offline staging measures the candidate's launch but reads the
+                // auth sidecar from the held hosts' data folder.
+                (
+                    self.opencode2_launch
+                        .as_ref()
+                        .map_or(root, |(held_root, _)| held_root),
+                    facts,
+                )
+            });
+        let Some(expected) = digests.get(host) else {
             return self.relay_drain(record).unwrap_or(Verdict::NotConfigured);
         };
         let algorithm = record.digest_algorithm.clone().unwrap_or_default();
@@ -441,16 +506,14 @@ impl Compat {
         if let Some(drain) = self.relay_drain(record) {
             return drain;
         }
-        let sidecar = self
-            .opencode2_launch
-            .as_ref()
+        let sidecar = opencode2_launch
             .and_then(|(root, _)| crate::opencode2::auth_plugins::read(root, record));
         let held_launch = sidecar
             .as_ref()
             .map_or(record.launch_digest.as_str(), |s| s.held_digest());
         match &expected.launch {
             Ok(launch) if launch == held_launch && sidecar.as_ref().is_none_or(|s| s.state == crate::opencode2::auth_plugins::State::Applied) => Verdict::Adopt,
-            Ok(_) if sidecar.as_ref().zip(self.opencode2_launch.as_ref()).is_some_and(|(s, (_, facts))| {
+            Ok(_) if sidecar.as_ref().zip(opencode2_launch).is_some_and(|(s, (_, facts))| {
                 s.needs_update(facts)
             }) => Verdict::Adopt,
             Ok(launch) if expected.replace_changed_launch => Verdict::Drain(format!(
@@ -492,7 +555,11 @@ impl Compat {
     /// otherwise, so every host judged adopted keeps the expectation its start judged. The
     /// measurement hashes files, so it runs on the blocking pool.
     pub async fn measured_again(&self, record: &HolderRecord) -> Option<Compat> {
-        let source = self.source.clone()?;
+        let model_launch = self.model_launch();
+        let source = model_launch
+            .as_ref()
+            .map(|launch| launch.source.clone())
+            .or_else(|| self.source.clone())?;
         if !matches!(self.verdict(record), Verdict::Leave(_)) {
             return None;
         }
@@ -504,9 +571,26 @@ impl Compat {
                 .ok()?
         };
         let mut again = self.clone();
-        match measured {
-            Some(expectation) => again.digests.insert(host, expectation),
-            None => again.digests.remove(&host),
+        fn replace(
+            digests: &mut BTreeMap<String, Expectation>,
+            host: String,
+            measured: Option<Expectation>,
+        ) {
+            match measured {
+                Some(expectation) => {
+                    digests.insert(host, expectation);
+                }
+                None => {
+                    digests.remove(&host);
+                }
+            }
+        }
+        if let Some(model_launch) = model_launch {
+            let mut launch = (*model_launch).clone();
+            replace(&mut launch.digests, host, measured);
+            again.model_launch = Arc::new(std::sync::RwLock::new(Some(Arc::new(launch))));
+        } else {
+            replace(&mut again.digests, host, measured);
         };
         Some(again)
     }

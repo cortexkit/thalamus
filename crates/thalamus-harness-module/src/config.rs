@@ -115,12 +115,21 @@ impl HostedHeadsConfig {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Deployment {
     format: u32,
+    #[serde(default)]
+    model_facts: ModelFactsDeployment,
     #[serde(default, deserialize_with = "present")]
     opencode2: Option<OpenCodeDeployment>,
     #[serde(default, deserialize_with = "present")]
     pi: Option<PiDeployment>,
     #[serde(default, deserialize_with = "present")]
     claude_code: Option<ClaudeDeployment>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelFactsDeployment {
+    #[serde(default)]
+    enabled: bool,
 }
 
 fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -263,6 +272,7 @@ fn deployment_objects(json: &serde_json::Value) -> Result<(), Problem> {
         "/pi",
         "/pi/hosted_heads",
         "/claude_code",
+        "/model_facts",
     ] {
         let Some(value) = json.pointer(at) else {
             continue;
@@ -290,6 +300,7 @@ fn deployment_objects(json: &serde_json::Value) -> Result<(), Problem> {
 #[derive(Clone, Default)]
 pub(crate) struct LaunchConfig {
     pub settings: Settings,
+    pub model_facts_enabled: bool,
     pub opencode2: Option<crate::opencode2::Config>,
     pub pi: Option<PiConfig>,
     pub claude_code: Option<crate::claude_code::Config>,
@@ -303,6 +314,7 @@ impl LaunchConfig {
             && self.opencode2 == other.opencode2
             && self.pi == other.pi
             && self.claude_code == other.claude_code
+            && self.model_facts_enabled == other.model_facts_enabled
     }
 
     pub(crate) fn read(deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
@@ -396,11 +408,29 @@ impl LaunchConfig {
             .filter(|_| settings.claude_code.enabled);
         Self {
             settings,
+            model_facts_enabled: deployment.model_facts.enabled,
             opencode2,
             pi,
             claude_code,
             warnings,
         }
+    }
+
+    pub(crate) fn with_model_paths(&self, paths: &crate::model_facts::Paths) -> Self {
+        let mut applied = self.clone();
+        if let Some(opencode) = applied.opencode2.as_mut() {
+            paths.apply(&mut opencode.hosts.env);
+        }
+        if let Some(pi) = applied.pi.as_mut().and_then(|pi| pi.hosted_heads.as_mut()) {
+            paths.apply(&mut pi.env);
+        }
+        applied
+    }
+
+    pub(crate) fn cached_model_paths(&self, root: &Path) -> Option<crate::model_facts::Paths> {
+        self.model_facts_enabled
+            .then(|| crate::model_facts::cached(root))
+            .flatten()
     }
 }
 
@@ -417,6 +447,7 @@ fn join_env(at: &str, user: &Env, mut card: Env, warnings: &mut Vec<Problem>) ->
         }
     }
     card.retain(|name, _| !crate::vault_relay::is_vault_connection(name));
+    card.remove(crate::model_facts::MARKER);
     card
 }
 

@@ -1,0 +1,72 @@
+{
+  "schema": 1,
+  "catalog_version": 42,
+  "resolved_at_ms": 1786532400000,
+  "models": {
+    "anthropic/claude-example": {
+      "limit": {
+        "context": 200000
+      },
+      "name": "Claude Example"
+    },
+    "openai/api-only": {
+      "limit": {
+        "context": 8000,
+        "output": 1000
+      },
+      "name": "API only"
+    },
+    "openai/gpt-example": {
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "limit": {
+        "context": 1000000,
+        "input": 872000,
+        "output": 128000
+      },
+      "name": "GPT Example",
+      "persistent_reasoning": true,
+      "reasoning_default": {
+        "type": "effort",
+        "value": "medium"
+      },
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      ]
+    },
+    "openai/gpt-example-mini": {
+      "limit": {
+        "context": 128000,
+        "output": 16000
+      },
+      "name": "GPT Example Mini"
+    },
+    "unconfigured/model": {
+      "name": "No base provider"
+    }
+  },
+  "sign_ins": {
+    "chatgpt": {
+      "openai/gpt-example": {
+        "limit": {
+          "context": 500000,
+          "input": 400000
+        },
+        "persistent_reasoning": false
+      },
+      "openai/gpt-example-mini": {}
+    },
+    "oauth": {
+      "anthropic/claude-example": {}
+    }
+  }
+}

@@ -1,0 +1,365 @@
+//! Project the catalog's served facts into the files used by hosted plugins and OpenCode.
+
+use fusiform_protocol::CatalogGetResponse;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod cache;
+mod command;
+mod refresh;
+pub(crate) use cache::{cached, Paths, MARKER, MODELS_PATH};
+pub use command::{run, SUBCOMMAND};
+pub(crate) use refresh::Refresh;
+
+#[cfg(test)]
+mod tests;
+
+// These two served keys are newer than the pinned protocol's SERVED_FACTS list.
+const INPUT_LIMIT: &str = "limit.input";
+const PERSISTENT_REASONING: &str = "capability.persistent_reasoning";
+
+struct Fact {
+    catalog: &'static str,
+    plugin: Option<&'static str>,
+    opencode: Option<&'static str>,
+    valid: fn(&Value) -> bool,
+}
+
+const FACTS: &[Fact] = &[
+    Fact {
+        catalog: "model.name",
+        plugin: Some("name"),
+        opencode: Some("name"),
+        valid: Value::is_string,
+    },
+    Fact {
+        catalog: "limit.context",
+        plugin: Some("limit.context"),
+        opencode: Some("limit.context"),
+        valid: Value::is_u64,
+    },
+    Fact {
+        catalog: "limit.output",
+        plugin: Some("limit.output"),
+        opencode: Some("limit.output"),
+        valid: Value::is_u64,
+    },
+    Fact {
+        catalog: INPUT_LIMIT,
+        plugin: Some("limit.input"),
+        opencode: Some("limit.input"),
+        valid: Value::is_u64,
+    },
+    Fact {
+        catalog: "capability.input_modalities",
+        plugin: Some("input_modalities"),
+        opencode: Some("modalities.input"),
+        valid: |v| {
+            v.as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string))
+        },
+    },
+    Fact {
+        catalog: "capability.reasoning_options",
+        plugin: Some("reasoning_options"),
+        opencode: None,
+        valid: Value::is_array,
+    },
+    Fact {
+        catalog: "capability.reasoning_default",
+        plugin: Some("reasoning_default"),
+        opencode: None,
+        valid: Value::is_object,
+    },
+    Fact {
+        catalog: PERSISTENT_REASONING,
+        plugin: Some("persistent_reasoning"),
+        opencode: None,
+        valid: Value::is_boolean,
+    },
+    Fact {
+        catalog: "capability.reasoning",
+        plugin: None,
+        opencode: Some("reasoning"),
+        valid: Value::is_boolean,
+    },
+];
+
+type Row = BTreeMap<String, Value>;
+type Planes = BTreeMap<(String, String), BTreeSet<String>>;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FactsFile {
+    schema: u32,
+    catalog_version: i64,
+    resolved_at_ms: i64,
+    models: BTreeMap<String, Map<String, Value>>,
+    sign_ins: BTreeMap<String, BTreeMap<String, Map<String, Value>>>,
+}
+
+impl FactsFile {
+    fn same_facts(&self, other: &Self) -> bool {
+        self.schema == other.schema
+            && self.models == other.models
+            && self.sign_ins == other.sign_ins
+    }
+}
+
+fn split_model(id: &str) -> Option<(&str, &str)> {
+    id.split_once('/')
+        .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
+}
+
+fn put(row: &mut Map<String, Value>, key: &str, value: Value) {
+    match key.split_once('.') {
+        Some((group, field)) => {
+            let group = row
+                .entry(group)
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !group.is_object() {
+                *group = Value::Object(Map::new());
+            }
+            group
+                .as_object_mut()
+                .unwrap()
+                .insert(field.to_string(), value);
+        }
+        None => {
+            row.insert(key.to_string(), value);
+        }
+    }
+}
+
+fn project(
+    row: &Row,
+    ordinary: Option<&Row>,
+    output: impl Fn(&Fact) -> Option<&'static str>,
+) -> Map<String, Value> {
+    let mut result = Map::new();
+    for fact in FACTS {
+        if let (Some(key), Some(value)) = (output(fact), row.get(fact.catalog)) {
+            if (fact.valid)(value) && ordinary.and_then(|row| row.get(fact.catalog)) != Some(value)
+            {
+                put(&mut result, key, value.clone());
+            }
+        }
+    }
+    result
+}
+
+struct Snapshot {
+    ordinary: CatalogGetResponse,
+    planes: Planes,
+    facts: FactsFile,
+}
+
+impl Snapshot {
+    fn new(ordinary: CatalogGetResponse) -> Self {
+        let mut planes = Planes::new();
+        let disclosures = ordinary
+            .login_methods
+            .iter()
+            .map(|row| (&row.model, &row.auth_methods))
+            .chain(
+                ordinary
+                    .curated
+                    .iter()
+                    .map(|row| (&row.model, &row.auth_methods)),
+            );
+        for (id, methods) in disclosures {
+            if let Some((provider, _)) = split_model(id) {
+                for method in methods {
+                    planes
+                        .entry((provider.to_string(), method.clone()))
+                        .or_default()
+                        .insert(id.clone());
+                }
+            }
+        }
+        let facts = FactsFile {
+            schema: 1,
+            catalog_version: ordinary.catalog_version,
+            resolved_at_ms: ordinary.resolved_at_ms,
+            models: ordinary
+                .models
+                .iter()
+                .map(|(id, row)| (id.clone(), project(row, None, |fact| fact.plugin)))
+                .collect(),
+            sign_ins: Default::default(),
+        };
+        Self {
+            ordinary,
+            planes,
+            facts,
+        }
+    }
+
+    fn add_plane(
+        &mut self,
+        provider: &str,
+        method: &str,
+        reply: CatalogGetResponse,
+    ) -> Result<(), &'static str> {
+        let Some(plane) = &reply.plane else {
+            return Err("missing catalog plane");
+        };
+        if plane.provider_id != provider || plane.auth_method != method {
+            return Err("unexpected catalog plane");
+        }
+        if self.facts.catalog_version != reply.catalog_version {
+            return Err("catalog version changed between reads");
+        }
+        let rows = self
+            .planes
+            .remove(&(provider.to_string(), method.to_string()))
+            .ok_or("unexpected or repeated catalog plane")?;
+        let sign_in = self.facts.sign_ins.entry(method.to_string()).or_default();
+        for id in rows {
+            let changed = reply.models.get(&id).map_or_else(Map::new, |row| {
+                project(row, self.ordinary.models.get(&id), |fact| fact.plugin)
+            });
+            sign_in.insert(id, changed);
+        }
+        Ok(())
+    }
+
+    fn render_models(&self, mut base: Value) -> Result<Value, &'static str> {
+        let providers = base
+            .as_object_mut()
+            .ok_or("models.dev base must be an object")?;
+        for (id, row) in &self.ordinary.models {
+            let Some((provider_id, model_id)) = split_model(id) else {
+                continue;
+            };
+            let Some(provider) = providers
+                .get_mut(provider_id)
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            let projection = project(row, None, |fact| fact.opencode);
+            if projection.is_empty() {
+                continue;
+            }
+            let wiring: Map<String, Value> = ["npm", "api", "env"]
+                .into_iter()
+                .filter_map(|key| {
+                    provider
+                        .get(key)
+                        .map(|value| (key.to_string(), value.clone()))
+                })
+                .collect();
+            let models = provider
+                .entry("models")
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or("models.dev provider's models must be an object")?;
+            let model = models
+                .entry(model_id)
+                .or_insert_with(|| {
+                    let mut model = wiring;
+                    model.insert("id".into(), model_id.into());
+                    Value::Object(model)
+                })
+                .as_object_mut()
+                .ok_or("models.dev model must be an object")?;
+            for (key, value) in projection {
+                if matches!(key.as_str(), "limit" | "modalities") {
+                    for (field, value) in value.as_object().unwrap() {
+                        put(model, &format!("{key}.{field}"), value.clone());
+                    }
+                } else {
+                    model.insert(key, value);
+                }
+            }
+        }
+        Ok(base)
+    }
+}
+
+impl Snapshot {
+    fn changes(&self, base: &Value, rendered: &Value) -> Vec<String> {
+        let mut lines = Vec::new();
+        let display =
+            |value: Option<&Value>| value.map_or_else(|| "(absent)".into(), Value::to_string);
+        for id in self.ordinary.models.keys() {
+            let Some((provider, model)) = split_model(id) else {
+                continue;
+            };
+            let model_at = |key: &str, doc: &Value| {
+                let row = &doc[provider]["models"][model];
+                key.split_once('.')
+                    .map_or_else(|| row.get(key), |(group, field)| row.get(group)?.get(field))
+                    .cloned()
+            };
+            for fact in FACTS {
+                let Some(key) = fact.opencode.or(fact.plugin) else {
+                    continue;
+                };
+                let before = model_at(key, base);
+                let after = fact
+                    .opencode
+                    .and_then(|key| model_at(key, rendered))
+                    .or_else(|| {
+                        fact.plugin?;
+                        self.ordinary.models[id]
+                            .get(fact.catalog)
+                            .filter(|v| (fact.valid)(v))
+                            .cloned()
+                    });
+                if before != after {
+                    lines.push(format!(
+                        "{id} {key}: {} -> {}",
+                        display(before.as_ref()),
+                        display(after.as_ref())
+                    ));
+                }
+            }
+        }
+        for (method, rows) in &self.facts.sign_ins {
+            for (id, row) in rows {
+                for fact in FACTS {
+                    let Some(key) = fact.plugin else { continue };
+                    let at = |row: &Map<String, Value>| {
+                        key.split_once('.')
+                            .map_or_else(
+                                || row.get(key),
+                                |(group, field)| row.get(group)?.get(field),
+                            )
+                            .cloned()
+                    };
+                    if let Some(after) = at(row) {
+                        let before = self.facts.models.get(id).and_then(at);
+                        lines.push(format!(
+                            "{id} [{method}] {key}: {} -> {after}",
+                            display(before.as_ref())
+                        ));
+                    }
+                }
+            }
+        }
+        lines
+    }
+}
+
+fn append_page(
+    first: &mut CatalogGetResponse,
+    page: CatalogGetResponse,
+) -> Result<(), &'static str> {
+    if first.catalog_version != page.catalog_version || first.source != page.source {
+        return Err("catalog version or source changed between pages");
+    }
+    if first.next_page_token.is_none() || page.plane.is_some() {
+        return Err("expected a continuation of the ordinary catalog read");
+    }
+    for (id, row) in page.models {
+        if first.models.insert(id, row).is_some() {
+            return Err("duplicate catalog model across pages");
+        }
+    }
+    first.login_methods.extend(page.login_methods);
+    first.curated.extend(page.curated);
+    first.next_page_token = page.next_page_token;
+    Ok(())
+}

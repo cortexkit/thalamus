@@ -1,0 +1,88 @@
+{
+  "anthropic": {
+    "id": "anthropic",
+    "models": {
+      "claude-example": {
+        "id": "claude-example",
+        "limit": {
+          "context": 200000,
+          "input": 168000,
+          "output": 32000
+        },
+        "name": "Claude Example"
+      }
+    },
+    "name": "Anthropic",
+    "npm": "@ai-sdk/anthropic"
+  },
+  "openai": {
+    "api": "https://api.openai.com/v1",
+    "env": [
+      "OPENAI_API_KEY"
+    ],
+    "id": "openai",
+    "models": {
+      "api-only": {
+        "api": "https://api.openai.com/v1",
+        "env": [
+          "OPENAI_API_KEY"
+        ],
+        "id": "api-only",
+        "limit": {
+          "context": 8000,
+          "output": 1000
+        },
+        "name": "API only",
+        "npm": "@ai-sdk/openai"
+      },
+      "base-only": {
+        "id": "base-only",
+        "limit": {
+          "context": 8000,
+          "output": 1000
+        },
+        "name": "Uncataloged example"
+      },
+      "gpt-example": {
+        "cost": {
+          "input": 1,
+          "output": 2
+        },
+        "id": "gpt-example",
+        "limit": {
+          "context": 1000000,
+          "input": 872000,
+          "output": 128000
+        },
+        "modalities": {
+          "input": [
+            "text",
+            "image"
+          ],
+          "output": [
+            "text"
+          ]
+        },
+        "name": "GPT Example",
+        "reasoning": true,
+        "tool_call": true
+      },
+      "gpt-example-mini": {
+        "api": "https://api.openai.com/v1",
+        "env": [
+          "OPENAI_API_KEY"
+        ],
+        "id": "gpt-example-mini",
+        "limit": {
+          "context": 128000,
+          "output": 16000
+        },
+        "name": "GPT Example Mini",
+        "npm": "@ai-sdk/openai",
+        "reasoning": false
+      }
+    },
+    "name": "OpenAI",
+    "npm": "@ai-sdk/openai"
+  }
+}

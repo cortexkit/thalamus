@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use super::{program_revision, record, Attached, Halt, HolderRecord, Settings};
+use super::{hosted_for, program_revision, record, Attached, Halt, HolderRecord, Settings};
 use crate::pi_hosted::billing::Billing;
 use crate::pi_hosted::rpc::PiRpc;
 use crate::pi_hosted::sessions::SessionPaths;
@@ -1026,10 +1026,12 @@ impl Supervisor {
         // Both inputs are shared by every launch. Measure once per pass, not
         // once per session, and keep the listed heads' drain independent.
         let settings = self.settings.clone();
-        let revision = tokio::task::spawn_blocking(move || program_revision(&settings))
-            .await
-            .ok()
-            .and_then(Result::ok);
+        let revision = tokio::task::spawn_blocking(move || {
+            program_revision(&hosted_for(&settings), &settings.home)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
         let due = runner.now().saturating_sub(idle.as_millis() as u64);
         for candidate in candidates {
             let request = &candidate.request;
@@ -1360,8 +1362,12 @@ impl Supervisor {
             request.paths.launch_dir.parent().expect("launch tree"),
         )
         .map_err(|error| error.to_string())?;
-        let _ = generation.program_revision.set(program_revision(settings)?);
-        let input = super::session_launch_for(&request.paths.session_file, settings, token)?;
+        let hosted = hosted_for(settings);
+        let _ = generation
+            .program_revision
+            .set(program_revision(&hosted, &settings.home)?);
+        let input =
+            super::session_launch_for(&request.paths.session_file, settings, &hosted, token)?;
         let held = thalamus_harness_pi::host::prepare_held_session(
             input,
             generation.working_dir.clone(),
@@ -1377,7 +1383,7 @@ impl Supervisor {
         };
         let digests = super::head_digests(
             &record,
-            &settings.hosted,
+            &hosted,
             &settings.home,
             settings.vault_relay.is_some(),
             &settings.data,

@@ -452,12 +452,22 @@ fn launch_token() -> String {
 /// Everything one start of `record` needs, resolved now: the extension placed for this
 /// build, anthropic-auth from the person's settings, and the environment, which gives
 /// Pi `token`, the launch token its extension attaches with.
+#[cfg(test)]
 pub(crate) fn launch_for(
     record: &HeadRecord,
     settings: &Settings,
     token: &str,
 ) -> Result<HeadLaunch, String> {
-    let launch = session_launch_for(&record.session_file, settings, token)?;
+    launch_with(record, settings, &hosted_for(settings), token)
+}
+
+fn launch_with(
+    record: &HeadRecord,
+    settings: &Settings,
+    hosted: &HostedHeadsConfig,
+    token: &str,
+) -> Result<HeadLaunch, String> {
+    let launch = session_launch_for(&record.session_file, settings, hosted, token)?;
     let head_dir = record
         .agent_dir
         .parent()
@@ -478,14 +488,14 @@ pub(crate) fn launch_for(
 fn session_launch_for(
     session_file: &Path,
     settings: &Settings,
+    hosted: &HostedHeadsConfig,
     token: &str,
 ) -> Result<host::SessionLaunch, String> {
     let commit = settings.commit.as_deref().ok_or(
         "this build names no commit (it isn't a clean build), so no extension folder belongs to it",
     )?;
     let extension_folder = settings.data.join(format!("pi-extension-{commit}"));
-    let extension = settings
-        .hosted
+    let extension = hosted
         .loader
         .as_ref()
         .unwrap_or(&extension_folder)
@@ -506,13 +516,13 @@ fn session_launch_for(
         ),
     ];
     env.extend(
-        crate::vault_relay::host_environment(&settings.hosted.env, settings.vault_relay.as_ref())
+        crate::vault_relay::host_environment(&hosted.env, settings.vault_relay.as_ref())
             .into_iter()
             .map(|(name, value)| (name, OsString::from(value))),
     );
     Ok(host::SessionLaunch {
-        executable: settings.hosted.pi.clone(),
-        node_dir: settings.hosted.node.clone(),
+        executable: hosted.pi.clone(),
+        node_dir: hosted.node.clone(),
         home: settings.home.clone(),
         session_file: session_file.to_path_buf(),
         extensions: vec![extension, auth],
@@ -530,11 +540,22 @@ pub(crate) const STOP_BOUND: Duration = Duration::from_secs(20);
 /// own digest), the launch token, the holder's endpoint and the relay's address and token.
 /// Pi's executable is covered by its content and the `package.json` of the package it
 /// belongs to, so a Pi release whose entry point didn't change still counts as a change.
-fn program_revision(settings: &Settings) -> Result<String, String> {
-    Ok(crate::holder_launch::digest::launch_digest(&program_facts(
-        &settings.hosted,
-        &settings.home,
-    )?))
+pub(super) fn hosted_for(settings: &Settings) -> HostedHeadsConfig {
+    let mut hosted = settings.hosted.clone();
+    if let Some(paths) = settings.compat.model_paths() {
+        paths.apply(&mut hosted.env);
+    }
+    hosted
+}
+
+pub(super) fn program_revision(hosted: &HostedHeadsConfig, home: &Path) -> Result<String, String> {
+    let mut facts = program_facts(hosted, home)?;
+    for key in [crate::model_facts::MARKER, crate::model_facts::MODELS_PATH] {
+        if let Some(value) = hosted.env.get(key) {
+            facts[key] = value.as_str().into();
+        }
+    }
+    Ok(crate::holder_launch::digest::launch_digest(&facts))
 }
 
 fn program_facts(hosted: &HostedHeadsConfig, home: &Path) -> Result<Value, String> {
@@ -1017,24 +1038,46 @@ async fn watch_run(
     // At most one question is out at a time: a Pi that doesn't answer isn't asked again
     // until the last question's own deadline has passed.
     let mut asking: Option<tokio::task::JoinHandle<()>> = None;
+    let mut checked_model_paths = None;
+    let mut ready = false;
     loop {
         if let Some(why) = broken.borrow_and_update().clone() {
             return RunEnd::StdinBroken(why);
         }
-        nudge.update.ready(&attach.borrow());
-        if attached.ended().is_none() && *stop.borrow() == Halt::Run {
+        if !ready && matches!(*attach.borrow(), AttachState::Attached) {
+            nudge.update.ready();
+            ready = true;
+        }
+        if attached.ended().is_none()
+            && *stop.borrow() == Halt::Run
+            && (ready || !nudge.update.launched)
+        {
+            nudge
+                .update
+                .check_model_update(&attached.record, &mut checked_model_paths);
             if let Some(outcome) = nudge.update.outcome(nudge.rpc) {
                 return outcome;
             }
         }
-        let update_poll = nudge.update.deadline().map(|deadline| {
-            let now = tokio::time::Instant::now();
-            if nudge.update.launched {
-                now + nudge.every
-            } else {
-                deadline.min(now + nudge.every)
-            }
-        });
+        let update_poll = nudge
+            .update
+            .deadline()
+            .map(|deadline| {
+                let now = tokio::time::Instant::now();
+                if nudge.update.launched && !ready {
+                    now + nudge.every
+                } else {
+                    deadline.min(now + nudge.every)
+                }
+            })
+            .or_else(|| {
+                nudge
+                    .update
+                    .settings
+                    .compat
+                    .model_facts_enabled()
+                    .then(|| tokio::time::Instant::now() + nudge.every)
+            });
         tokio::select! {
             _ = tokio::time::sleep_until(update_poll.unwrap_or_else(tokio::time::Instant::now)),
                 if update_poll.is_some() => {}
@@ -1164,7 +1207,8 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         hook(HookPoint::Launch(record.name.clone()))?;
     }
     let token = launch_token();
-    let launch = launch_for(record, settings, &token)?;
+    let hosted = hosted_for(settings);
+    let launch = launch_with(record, settings, &hosted, &token)?;
     let held = host::prepare_held_head(launch)
         .await
         .map_err(|error| error.to_string())?;
@@ -1172,7 +1216,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
     // What a later build compares before it keeps this head across a restart.
     let digests = head_digests(
         record,
-        &settings.hosted,
+        &hosted,
         &settings.home,
         settings.vault_relay.is_some(),
         &settings.data,
@@ -1863,7 +1907,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 every: settings.poll,
                 update: drain::Watch {
                     settings: &settings,
-                    name: &name,
+                    listed: &record,
                     launched,
                 },
             },
