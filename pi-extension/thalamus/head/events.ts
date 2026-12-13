@@ -361,7 +361,12 @@ export function createEvents({ post, identify = () => undefined, blockOrder = ()
       if (state.ended) return;
       finalText(state);
       state.ended = true;
-      emit("control", { type: "message_finished" }, state);
+      // The runner can seal the stored reply only after every block start above
+      // has passed through the queue. The private flag is replayed with the finish.
+      const finish = blockOrder() && state.message.role === "assistant"
+        ? { type: "message_finished", display_ended: true }
+        : { type: "message_finished" };
+      emit("control", finish, state);
     },
     toolStart,
     toolUpdate(event: ToolEvent, ctx: ExtensionContext) {
@@ -398,6 +403,11 @@ export function createEvents({ post, identify = () => undefined, blockOrder = ()
         if (lost.some((state) => state.liveUsed)) emit("display", { type: "display_reset" });
       }
       release();
+      if (blockOrder()) {
+        const mids = [...states()].filter((state) => state.message.role === "assistant")
+          .flatMap((state) => state.mid ? [state.mid] : []);
+        if (mids.length) emit("control", { type: "display_drained", mids });
+      }
       run = undefined;
     },
     attach() {

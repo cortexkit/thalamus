@@ -313,6 +313,15 @@ impl Runner {
         shared: Option<&HeldHost>,
         mut structured: std::collections::BTreeMap<String, Vec<super::structured::JournalSubmit>>,
     ) -> Result<Vec<String>, Error> {
+        if self.block_order_on(&read.harness)
+            && self.store.snapshot(session_ref, |tx| {
+                Ok(tx
+                    .session::<SessionRecord>()?
+                    .is_some_and(|session| shared.is_none_or(|host| host.runs(&session))))
+            })?
+        {
+            self.abandon_ordered_display(session_ref, |_, _| true)?;
+        }
         let stopping_for_update =
             self.host_drain_phase(read) == Some(super::host_drain::Phase::Stopping);
         let unknown = self.settle_handed(session_ref, withdrawn)?;

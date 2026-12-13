@@ -5,6 +5,19 @@ use std::{fs, path::PathBuf, time::Duration};
 const PROVIDER: &str = "prefrontal-core";
 pub(crate) const CLOSING_TEXT: &str = "Done.";
 
+/// With block order undeclared, display facts may describe the parts but may not
+/// add orders or change the ordinary transcript.
+pub(crate) fn check_off_switch_read(plain: &Value, facts: &Value) {
+    let plain = plain["messages"].as_array().unwrap();
+    let facts = facts["messages"].as_array().unwrap();
+    assert_eq!(facts.len(), plain.len());
+    for (with, without) in facts.iter().zip(plain) {
+        assert_eq!(with["mid"], without["mid"]);
+        assert_eq!(with["message"], without["message"]);
+        assert!(with.get("part_orders").is_none(), "{with}");
+    }
+}
+
 pub(crate) fn input() -> Value {
     json!({"text": "The build passed.", "reply_to": "handoff_1"})
 }

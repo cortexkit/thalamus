@@ -354,6 +354,7 @@ impl Runner {
             );
             fields.remove("last_step");
             fields.remove("render_seq");
+            fields.remove(super::block_order::PENDING_DISPLAY);
             if view_after == Some(None) {
                 fields.insert("seq".into(), json!(seq));
             }

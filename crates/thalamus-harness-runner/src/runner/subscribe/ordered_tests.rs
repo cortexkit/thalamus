@@ -31,6 +31,10 @@ async fn ingest(f: &stand_in::Fixture, owner: &Binding, batch: Vec<Value>) {
         .unwrap();
 }
 
+async fn end_display(f: &stand_in::Fixture, owner: &Binding) {
+    ingest(f, owner, vec![crate::bridge::shim_v4::display_ended(REPLY)]).await;
+}
+
 async fn store_native(f: &stand_in::Fixture, owner: &Binding, body: Value) {
     let mid = body["id"].as_str().unwrap().to_owned();
     let reference = owner.session_ref().unwrap();
@@ -266,6 +270,7 @@ async fn block_order_stores_a_hole_and_replays_the_same_tool_order() {
         {"type":"tool", "id":"call_1", "name":"read", "time":{"created":1231,"ran":1234,"completed":1239},
             "state":{"status":"completed", "input":{}, "content":[{"type":"text", "text":"ok"}]}}
     ]}));
+    end_display(&f, &owner).await;
     f.observe(&reference).await;
     assert_eq!(f.runner.block_order_mismatches(), 0);
     assert_eq!(
@@ -350,6 +355,7 @@ async fn block_order_storage_announces_unseen_parts_and_reports_a_mismatch_once(
     );
     f.host.push(json!({"id":REPLY,"type":"assistant", "time":{"created":1230,"completed":1240},
         "finish":"stop", "content":[{"type":"text", "text":""},{"type":"text","text":"held until storage"}]}));
+    end_display(&f, &owner).await;
     f.observe(&reference).await;
     let seen = events(&f, &mut follow);
     let relevant: Vec<_> = seen
@@ -423,16 +429,15 @@ async fn block_order_rekeys_before_or_after_storage_without_announcing_twice() {
         if store_first {
             store_native(&f, &owner, stored.clone()).await;
             assert!(f.runner.message_stored(&reference, REPLY).unwrap());
-            // Pi has one reply in flight, so the stored text is matched to the live text
-            // block before the two ids are linked: its order is final at first storage.
+            // Even a unique match is provisional until the last announcement arrives.
             assert_eq!(
                 f.runner
                     .store
                     .snapshot(&reference, |tx| tx.block_orders(REPLY))
                     .unwrap(),
-                Some(vec![1])
+                None
             );
-            assert_eq!(reply_orders(&f, &owner), json!([{"part":"0", "order":1}]));
+            assert_eq!(reply_orders(&f, &owner), json!([]));
             assert!(events(&f, &mut live).iter().all(|e| e["mid"] != REPLY));
         }
         ingest(
@@ -449,7 +454,9 @@ async fn block_order_rekeys_before_or_after_storage_without_announcing_twice() {
         ingest(
             &f,
             &owner,
-            vec![control(json!({"type":"message_finished", "mid":REPLY}))],
+            vec![control(
+                json!({"type":"message_finished", "mid":REPLY, "display_ended":true}),
+            )],
         )
         .await;
         let reply = |sub: &mut Subscription| {
@@ -511,6 +518,7 @@ async fn block_order_attach_and_reset_reannounce_only_stored_survivors() {
             ("tool_input_delta", Some(1))
         ]
     );
+    end_display(&f, &owner).await;
     store_native(
         &f,
         &owner,
@@ -655,6 +663,7 @@ async fn assert_empty_text_hole(harness: &'static str, native: Value) {
             ("block_started", Some(2)),
         ]
     );
+    end_display(&f, &owner).await;
     store_native(&f, &owner, native).await;
     let orders = f
         .runner
@@ -684,6 +693,25 @@ fn claude_reply() -> Value {
     json!({"id":REPLY, "role":"assistant", "content":[
         {"type":"text", "text":""}, {"type":"text", "text":"Calling echo now."},
         {"type":"tool_use", "name":"echo", "id":"call_1", "input":{}}]})
+}
+
+async fn announce_two_texts_and_call(f: &stand_in::Fixture, owner: &Binding) {
+    ingest(
+        f,
+        owner,
+        vec![
+            block_started(BlockMessage::Mid(REPLY), 0, "text", None),
+            block_started(BlockMessage::Mid(REPLY), 1, "text", None),
+            block_started(
+                BlockMessage::Mid(REPLY),
+                2,
+                "tool_call",
+                Some(("call_1", "echo")),
+            ),
+        ],
+    )
+    .await;
+    end_display(f, owner).await;
 }
 
 fn reply_orders(f: &stand_in::Fixture, owner: &Binding) -> Value {
@@ -753,18 +781,7 @@ async fn block_order_claude_rewrite_keeps_sealed_orders() {
     let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
     enable_block_order(&f);
     let mut body = claude_reply();
-    for (order, kind, call) in [
-        (0, "text", None),
-        (1, "text", None),
-        (2, "tool_call", Some(("call_1", "echo"))),
-    ] {
-        ingest(
-            &f,
-            &owner,
-            vec![block_started(BlockMessage::Mid(REPLY), order, kind, call)],
-        )
-        .await;
-    }
+    announce_two_texts_and_call(&f, &owner).await;
     store_native(&f, &owner, body.clone()).await;
     assert_eq!(
         reply_orders(&f, &owner),
@@ -794,6 +811,7 @@ async fn block_order_rewrite_adding_a_part_gives_it_a_fresh_order_and_counts_onc
     let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
     enable_block_order(&f);
     let mut body = claude_reply();
+    announce_two_texts_and_call(&f, &owner).await;
     store_native(&f, &owner, body.clone()).await;
 
     let content = body["content"].as_array_mut().unwrap();
@@ -818,6 +836,7 @@ async fn block_order_rewrite_inserting_before_survivors_serves_no_orders() {
     let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
     enable_block_order(&f);
     let mut body = claude_reply();
+    announce_two_texts_and_call(&f, &owner).await;
     store_native(&f, &owner, body.clone()).await;
 
     // A changed first text has no match and sits before the surviving text and call.
@@ -871,6 +890,7 @@ async fn block_order_opencode2_content_updated_keeps_sealed_orders() {
                 "input":{}, "content":[{"type":"text", "text":"ok"}]}}
         ]),
     );
+    announce_two_texts_and_call(&f, &owner).await;
     store_native(&f, &owner, body.clone()).await;
     body["content"].as_array_mut().unwrap().remove(0);
     assert!(f
@@ -898,6 +918,7 @@ async fn block_order_pi_context_edit_keeps_sealed_orders_across_cut() {
         "message":{"role":"assistant", "timestamp":1230, "stopReason":"stop", "content":[
             {"type":"text", "text":""}, {"type":"text", "text":"kept words"},
             {"type":"toolCall", "name":"echo", "id":"call_1", "arguments":{}}]}});
+    announce_two_texts_and_call(&f, &owner).await;
     store_native(&f, &owner, native.clone()).await;
     let (_, at) = f
         .runner
@@ -1052,6 +1073,67 @@ async fn block_order_off_ignores_starts_and_never_projects_at_intake() {
 }
 
 #[tokio::test]
+async fn block_order_private_barriers_do_not_change_open_code_or_claude_reads_when_off() {
+    for (harness, native) in [
+        (
+            crate::runner::host::OPENCODE2,
+            assistant(REPLY, json!([{"type":"text", "text":"stored"}])),
+        ),
+        (crate::runner::host::CLAUDE_CODE, claude_reply()),
+    ] {
+        let (f, owner) = ready(harness).await;
+        let reference = owner.session_ref().unwrap();
+        store_native(&f, &owner, native).await;
+        let read = || {
+            f.call(
+                &owner,
+                "session.read",
+                json!({"include_display_facts":true}),
+            )
+        };
+        // The stand-in's prompt is OpenCode-shaped. Only OpenCode can observe
+        // this whole journal for a wire read; both hosts use the read projection.
+        let before = if harness == crate::runner::host::OPENCODE2 {
+            let page = read().await.unwrap();
+            let reply = page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["mid"] == REPLY)
+                .unwrap();
+            assert!(reply.get("part_orders").is_none());
+            Some(page)
+        } else {
+            None
+        };
+        assert_eq!(reply_orders(&f, &owner), json!([]));
+        ingest(
+            &f,
+            &owner,
+            vec![
+                block_started(BlockMessage::Mid(REPLY), 0, "reasoning", None),
+                crate::bridge::shim_v4::display_ended(REPLY),
+            ],
+        )
+        .await;
+        assert_eq!(reply_orders(&f, &owner), json!([]));
+        if let Some(before) = before {
+            assert_eq!(
+                serde_json::to_string(&read().await.unwrap()["messages"]).unwrap(),
+                serde_json::to_string(&before["messages"]).unwrap()
+            );
+        }
+        assert!(f
+            .runner
+            .store
+            .snapshot(&reference, |tx| Ok(
+                tx.pending_displays()?.is_empty() && tx.block_orders(REPLY)?.is_none()
+            ))
+            .unwrap());
+    }
+}
+
+#[tokio::test]
 async fn block_order_projection_failure_does_not_block_storage_or_reads() {
     use crate::runner::block_order::{stored, PROJECTIONS};
     let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
@@ -1071,6 +1153,7 @@ async fn block_order_projection_failure_does_not_block_storage_or_reads() {
         )],
     )
     .await;
+    end_display(&f, &owner).await;
     store_native(&f, &owner, body).await;
     assert_eq!(PROJECTIONS.get(), before + 1);
     assert_eq!(
@@ -1106,6 +1189,13 @@ async fn block_order_read_ignores_a_stale_row_after_an_edit() {
     let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
     let reference = owner.session_ref().unwrap();
     let _follow = ordered(&f, &owner, json!({"block_order":true})).await;
+    ingest(
+        &f,
+        &owner,
+        vec![block_started(BlockMessage::Mid(REPLY), 0, "text", None)],
+    )
+    .await;
+    end_display(&f, &owner).await;
     store_native(
         &f,
         &owner,
@@ -1187,6 +1277,250 @@ fn hold_claude_call_in_flight(f: &stand_in::Fixture, reference: &str, call: &str
 }
 
 #[tokio::test]
+async fn block_order_pi_store_before_any_announcement_does_not_invent_identity() {
+    let (f, owner) = ready(crate::runner::host::PI).await;
+    let reference = owner.session_ref().unwrap();
+    let mut follow = ordered(&f, &owner, json!({"block_order":true})).await;
+    // Await the journal write before delivering the extension's first display batch.
+    store_native(
+        &f,
+        &owner,
+        json!({"id":REPLY, "type":"message", "timestamp":"2026-03-19T13:22:13.025Z",
+            "message":{"role":"assistant", "timestamp":1230, "stopReason":"stop", "content":[
+                {"type":"thinking", "thinking":"kept"}, {"type":"text", "text":"mislabelled"},
+                {"type":"toolCall", "id":"call_1", "name":"echo", "arguments":{}}]}}),
+    )
+    .await;
+    let row = || {
+        f.runner
+            .store
+            .snapshot(&reference, |tx| tx.block_orders(REPLY))
+            .unwrap()
+    };
+    assert_eq!(row(), None, "no orders before the first block announcement");
+    assert_eq!(reply_orders(&f, &owner), json!([]));
+    assert!(f
+        .runner
+        .stored_block_snapshot(&reference, REPLY)
+        .unwrap()
+        .is_empty());
+    assert!(reply_events(&f, &mut follow).is_empty());
+
+    ingest(
+        &f,
+        &owner,
+        vec![block_started(
+            BlockMessage::LiveId("live-1"),
+            0,
+            "reasoning",
+            None,
+        )],
+    )
+    .await;
+    assert_eq!(row(), None, "a partial batch cannot seal");
+    ingest(
+        &f,
+        &owner,
+        vec![
+            block_started(BlockMessage::LiveId("live-1"), 1, "reasoning", None),
+            block_started(
+                BlockMessage::LiveId("live-1"),
+                2,
+                "tool_call",
+                Some(("call_1", "echo")),
+            ),
+            control(json!({"type":"message_started", "mid":REPLY, "live_id":"live-1"})),
+        ],
+    )
+    .await;
+    assert_eq!(row(), None, "a link without the display end cannot seal");
+    end_display(&f, &owner).await;
+    // The unmatched text precedes a matched call and cannot be ordered.
+    assert_eq!(row(), Some(vec![]));
+    assert_eq!(reply_orders(&f, &owner), json!([]));
+    assert_eq!(f.runner.block_order_mismatches(), 1);
+}
+
+#[tokio::test]
+async fn block_order_late_words_complete_the_same_kind_match_after_storage() {
+    let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    let mut follow = ordered(&f, &owner, json!({"block_order":true})).await;
+    let mut plain = f
+        .runner
+        .subscribe(&owner, &json!({"block_order":false}))
+        .await
+        .unwrap();
+    ingest(
+        &f,
+        &owner,
+        vec![
+            block_started(BlockMessage::Mid(REPLY), 0, "text", None),
+            text(0, "omitted"),
+            block_started(BlockMessage::Mid(REPLY), 1, "text", None),
+            text(1, "sur"),
+            block_started(
+                BlockMessage::Mid(REPLY),
+                2,
+                "tool_call",
+                Some(("call_1", "echo")),
+            ),
+        ],
+    )
+    .await;
+    events(&f, &mut follow);
+    events(&f, &mut plain);
+    store_native(
+        &f,
+        &owner,
+        assistant(
+            REPLY,
+            json!([
+                {"type":"text", "text":"survivor"},
+                {"type":"tool", "name":"echo", "id":"call_1", "state":{"status":"completed",
+                    "input":{}, "content":[{"type":"text", "text":"ok"}]}}
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(reply_orders(&f, &owner), json!([]));
+
+    ingest(&f, &owner, vec![text(1, "vivor")]).await;
+    assert!(reply_events(&f, &mut follow)
+        .iter()
+        .any(|frame| frame["type"] == "text_delta" && frame["delta"] == "vivor"));
+    assert!(reply_events(&f, &mut plain)
+        .iter()
+        .all(|frame| frame["type"] != "text_delta"));
+    end_display(&f, &owner).await;
+    assert_eq!(
+        reply_orders(&f, &owner),
+        json!([{"part":"0", "order":1}, {"part":"1", "order":2}])
+    );
+}
+
+#[tokio::test]
+async fn block_order_stored_reply_waits_across_restart_and_needs_complete_replay() {
+    for (replayed, stopped) in [(true, false), (false, false), (false, true)] {
+        let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
+        let reference = owner.session_ref().unwrap();
+        let _follow = ordered(&f, &owner, json!({"block_order":true})).await;
+        let announced = || {
+            vec![
+                block_started(BlockMessage::Mid(REPLY), 0, "reasoning", None),
+                block_started(BlockMessage::Mid(REPLY), 1, "text", None),
+            ]
+        };
+        store_native(
+            &f,
+            &owner,
+            json!({"id":REPLY, "role":"assistant", "content":[
+                {"type":"text", "text":"kept"}
+            ]}),
+        )
+        .await;
+        ingest(&f, &owner, announced()).await;
+        // A new module opens the same store without its old in-memory display cache.
+        f.runner.forget_display(&reference);
+        assert_eq!(reply_orders(&f, &owner), json!([]));
+        assert!(f
+            .runner
+            .stored_block_snapshot(&reference, REPLY)
+            .unwrap()
+            .is_empty());
+        let row = || {
+            f.runner
+                .store
+                .snapshot(&reference, |tx| tx.block_orders(REPLY))
+                .unwrap()
+        };
+        assert_eq!(row(), None);
+
+        if stopped {
+            let _guard = f.runner.lock(&reference).await;
+            f.runner
+                .abandon_ordered_display(&reference, |_, _| true)
+                .unwrap();
+        } else {
+            if replayed {
+                ingest(&f, &owner, announced()).await;
+            }
+            end_display(&f, &owner).await;
+        }
+        assert_eq!(row(), Some(if replayed { vec![1] } else { vec![] }));
+        assert_eq!(
+            reply_orders(&f, &owner),
+            if replayed {
+                json!([{"part":"0", "order":1}])
+            } else {
+                json!([])
+            }
+        );
+        assert!(f
+            .runner
+            .store
+            .snapshot(&reference, |tx| Ok(tx.pending_displays()?.is_empty()))
+            .unwrap());
+        // Replaying the same finish cannot change an abandoned or sealed message.
+        end_display(&f, &owner).await;
+        assert_eq!(row(), Some(if replayed { vec![1] } else { vec![] }));
+    }
+}
+
+#[tokio::test]
+async fn block_order_terminal_run_waits_for_display_or_the_backstop() {
+    let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    let reference = owner.session_ref().unwrap();
+    enable_block_order(&f);
+    activate_run(&f, &reference);
+    store_native(
+        &f,
+        &owner,
+        assistant(REPLY, json!([{"type":"text","text":"stored"}])),
+    )
+    .await;
+    let ended = f.runner.now();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let owner = tx
+                .live_runs::<RunRecord>()?
+                .pop()
+                .expect("the active run")
+                .run_id;
+            let mut run = tx.run_state::<RunRecord>(&owner)?.unwrap();
+            run.state = "completed".into();
+            run.ended_at = Some(ended);
+            tx.put_run_state(&owner, &run)?;
+            Ok(())
+        })
+        .unwrap();
+    let _guard = f.runner.lock(&reference).await;
+    assert_eq!(
+        f.runner
+            .expire_ordered_display(&reference, ended + 59_999)
+            .unwrap(),
+        Some(ended + 60_000)
+    );
+    assert_eq!(reply_orders(&f, &owner), json!([]));
+    assert_eq!(f.runner.block_order_display_end_timeouts(), 0);
+    assert_eq!(
+        f.runner
+            .expire_ordered_display(&reference, ended + 60_000)
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.runner.block_order_display_end_timeouts(), 1);
+    assert_eq!(reply_orders(&f, &owner), json!([]));
+    assert_eq!(
+        f.runner
+            .store
+            .snapshot(&reference, |tx| tx.block_orders(REPLY))
+            .unwrap(),
+        Some(vec![])
+    );
+}
+
+#[tokio::test]
 async fn block_order_pi_store_first_without_a_unique_match_waits_for_the_link() {
     let (f, owner) = ready(crate::runner::host::PI).await;
     let reference = owner.session_ref().unwrap();
@@ -1225,7 +1559,9 @@ async fn block_order_pi_store_first_without_a_unique_match_waits_for_the_link() 
         )],
     )
     .await;
-    // Linked: the text keeps its announced order and the unseen text goes above every
+    assert_eq!(reply_orders(&f, &owner), json!([]));
+    end_display(&f, &owner).await;
+    // At display end the text keeps its announced order and the unseen text goes above every
     // announced block, once.
     assert_eq!(
         f.runner
@@ -1261,6 +1597,7 @@ async fn block_order_an_unseen_call_after_a_hole_is_announced_above_the_live_blo
         live.iter().all(|(kind, _)| kind != "tool_started"),
         "{live:?}"
     );
+    end_display(&f, &owner).await;
     f.host.push(assistant(
         REPLY,
         json!([
@@ -1342,6 +1679,7 @@ async fn block_order_a_stale_row_is_resolved_the_same_way_everywhere() {
         .await;
     }
     let call = json!({"type":"tool_use", "name":"read", "id":"call_1", "input":{}});
+    end_display(&f, &owner).await;
     store_native(
         &f,
         &owner,
@@ -1397,6 +1735,7 @@ async fn block_order_a_reset_reannounces_the_step_it_was_made_in() {
         )],
     )
     .await;
+    end_display(&f, &owner).await;
     store_native(
         &f,
         &owner,
@@ -1525,6 +1864,21 @@ async fn block_order_a_tool_start_without_an_order_waits_for_the_seal() {
             "input":{}, "content":[{"type":"text", "text":"ok"}]}}]),
     ));
     f.observe(&reference).await;
+    assert!(events(&f, &mut replay)
+        .iter()
+        .all(|e| e["type"] != "tool_started"));
+    ingest(
+        &f,
+        &owner,
+        vec![block_started(
+            BlockMessage::Mid(REPLY),
+            0,
+            "tool_call",
+            Some(("call_1", "read")),
+        )],
+    )
+    .await;
+    end_display(&f, &owner).await;
     let sealed = events(&f, &mut replay);
     let sealed = stamps(&sealed);
     // The step's replayed controls may precede the snapshot, but the call now carries

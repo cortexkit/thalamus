@@ -1,0 +1,608 @@
+{
+  "live": [
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 0,
+        "wal_seq": 1
+      },
+      "kind": "control",
+      "lineage_id": "lin_414d584374aa34d6eadf46c6",
+      "runner_event": "admitted",
+      "seq": 1
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 1,
+        "wal_seq": 1
+      },
+      "delivery": "",
+      "kind": "control",
+      "run_id": "run_be23eb7e4e9c2817f58b6421",
+      "runner_event": "send_accepted",
+      "send_id": "[\"conformance-owner\",\"storage-unrepairable\"]",
+      "seq": 2
+    },
+    {
+      "as": "turn",
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 0,
+        "wal_seq": 2
+      },
+      "kind": "control",
+      "ref": "run_be23eb7e4e9c2817f58b6421",
+      "runner_event": "delivered",
+      "send_id": "[\"conformance-owner\",\"storage-unrepairable\"]",
+      "seq": 3
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 1,
+        "wal_seq": 2
+      },
+      "event": {
+        "run_id": "run_be23eb7e4e9c2817f58b6421",
+        "type": "run_started"
+      },
+      "kind": "control",
+      "run_id": "run_be23eb7e4e9c2817f58b6421",
+      "runner_event": "run_started",
+      "seq": 4
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 0,
+        "wal_seq": 3
+      },
+      "event": {
+        "mid": "0eac8eec",
+        "type": "message_started"
+      },
+      "kind": "control",
+      "seq": 5
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 1,
+        "wal_seq": 3
+      },
+      "event": {
+        "mid": "0eac8eec",
+        "type": "message_finished"
+      },
+      "kind": "control",
+      "mid": "0eac8eec",
+      "ordinal": 1,
+      "runner_event": "message",
+      "seq": 6
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 0,
+        "wal_seq": 4
+      },
+      "event": {
+        "mid": "87315977",
+        "type": "message_started"
+      },
+      "kind": "control",
+      "seq": 7
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 1,
+        "wal_seq": 4
+      },
+      "event": {
+        "mid": "87315977",
+        "type": "message_finished"
+      },
+      "kind": "control",
+      "mid": "87315977",
+      "ordinal": 2,
+      "runner_event": "message",
+      "seq": 8
+    },
+    {
+      "event": {
+        "kind": "reasoning",
+        "live_id": "live-f35e7e33-0330-4a6e-b327-08ee019eeeaf",
+        "order": 0,
+        "type": "block_started"
+      },
+      "kind": "display",
+      "seq": 9
+    },
+    {
+      "event": {
+        "kind": "text",
+        "live_id": "live-f35e7e33-0330-4a6e-b327-08ee019eeeaf",
+        "order": 1,
+        "type": "block_started"
+      },
+      "kind": "display",
+      "seq": 10
+    },
+    {
+      "event": {
+        "delta": "Mislabelled reply",
+        "live_id": "live-f35e7e33-0330-4a6e-b327-08ee019eeeaf",
+        "message_id": "",
+        "order": 1,
+        "part": "1",
+        "type": "text_delta"
+      },
+      "kind": "display",
+      "seq": 11
+    },
+    {
+      "event": {
+        "kind": "tool_call",
+        "live_id": "live-f35e7e33-0330-4a6e-b327-08ee019eeeaf",
+        "name": "conformance_echo",
+        "order": 2,
+        "tool_call_id": "call_unrepairable",
+        "type": "block_started"
+      },
+      "kind": "display",
+      "seq": 12
+    },
+    {
+      "event": {
+        "delta": "{\"marker\":\"unrepairable-tool\"}",
+        "live_id": "live-f35e7e33-0330-4a6e-b327-08ee019eeeaf",
+        "order": 2,
+        "part": "2",
+        "tool_call_id": "call_unrepairable",
+        "tool_name": "conformance_echo",
+        "type": "tool_input_delta"
+      },
+      "kind": "display",
+      "seq": 13
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 0,
+        "wal_seq": 5
+      },
+      "event": {
+        "live_id": "live-f35e7e33-0330-4a6e-b327-08ee019eeeaf",
+        "mid": "3fed4b53",
+        "type": "message_started"
+      },
+      "kind": "control",
+      "seq": 14
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 1,
+        "wal_seq": 5
+      },
+      "event": {
+        "mid": "3fed4b53",
+        "type": "message_finished"
+      },
+      "kind": "control",
+      "mid": "3fed4b53",
+      "ordinal": 3,
+      "runner_event": "message",
+      "seq": 15
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 0,
+        "wal_seq": 6
+      },
+      "event": {
+        "arguments": "{\"marker\":\"unrepairable-tool\"}",
+        "arguments_truncated": false,
+        "call_key": "cf-block-order-unrepairable/3fed4b53/call_unrepairable",
+        "mid": "3fed4b53",
+        "name": "conformance_echo",
+        "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
+        "started_at": 1797168327888,
+        "tool_call_id": "call_unrepairable",
+        "type": "tool_started"
+      },
+      "kind": "control",
+      "seq": 16
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 0,
+        "wal_seq": 7
+      },
+      "event": {
+        "call_key": "cf-block-order-unrepairable/3fed4b53/call_unrepairable",
+        "finished_at": 1797168327896,
+        "mid": "3fed4b53",
+        "outcome": "ok",
+        "output_bytes": 32,
+        "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
+        "tool_call_id": "call_unrepairable",
+        "type": "tool_finished"
+      },
+      "kind": "control",
+      "seq": 17
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 0,
+        "wal_seq": 8
+      },
+      "event": {
+        "mid": "b21d8159",
+        "type": "message_started"
+      },
+      "kind": "control",
+      "seq": 18
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 1,
+        "wal_seq": 8
+      },
+      "event": {
+        "mid": "b21d8159",
+        "type": "message_finished"
+      },
+      "kind": "control",
+      "mid": "b21d8159",
+      "ordinal": 4,
+      "runner_event": "message",
+      "seq": 19
+    },
+    {
+      "event": {
+        "kind": "text",
+        "live_id": "live-df33ce9f-cc3f-4c34-81e3-ecc6556687db",
+        "order": 0,
+        "type": "block_started"
+      },
+      "kind": "display",
+      "seq": 20
+    },
+    {
+      "event": {
+        "delta": "All done",
+        "live_id": "live-df33ce9f-cc3f-4c34-81e3-ecc6556687db",
+        "message_id": "",
+        "order": 0,
+        "part": "0",
+        "type": "text_delta"
+      },
+      "kind": "display",
+      "seq": 21
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 0,
+        "wal_seq": 9
+      },
+      "event": {
+        "live_id": "live-df33ce9f-cc3f-4c34-81e3-ecc6556687db",
+        "mid": "1f625131",
+        "type": "message_started"
+      },
+      "kind": "control",
+      "seq": 22
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 1,
+        "wal_seq": 9
+      },
+      "event": {
+        "mid": "1f625131",
+        "type": "message_finished"
+      },
+      "kind": "control",
+      "mid": "1f625131",
+      "ordinal": 5,
+      "runner_event": "message",
+      "seq": 23
+    },
+    {
+      "cursor": {
+        "session": "78775e5617825d9f",
+        "sub_index": 0,
+        "wal_seq": 10
+      },
+      "event": {
+        "reason": "completed",
+        "run_id": "run_be23eb7e4e9c2817f58b6421",
+        "type": "run_finished"
+      },
+      "kind": "control",
+      "run_id": "run_be23eb7e4e9c2817f58b6421",
+      "runner_event": "run_ended",
+      "seq": 24,
+      "state": "completed"
+    }
+  ],
+  "read": {
+    "head": {
+      "session": "78775e5617825d9f",
+      "sub_index": 0,
+      "wal_seq": 10
+    },
+    "history_version": 0,
+    "incarnation": "inc_005c078980214184bff0eb03ae79c5dd",
+    "messages": [
+      {
+        "created_at": 1797168327649,
+        "delivered_as": {
+          "mode": "idle_start"
+        },
+        "digest": "46626ddd7143644af5a943210b9a091e90522936f35c85ee64e9ac6e1323811c",
+        "message": {
+          "id": "87315977",
+          "message": {
+            "content": [
+              {
+                "text": "Write a short reply and call the echo tool.",
+                "type": "text"
+              }
+            ],
+            "role": "user",
+            "timestamp": 1797168327649
+          },
+          "parentId": "0eac8eec",
+          "timestamp": "2026-12-13T13:25:27.655Z",
+          "type": "message"
+        },
+        "mid": "87315977",
+        "ordinal": 2,
+        "part_digests": [
+          {
+            "digest": "9ad4fe3f9f6fb54cf7cbbbe57e4bdb16c127ca4887b57769a72fed57c9234927",
+            "part": "0"
+          }
+        ],
+        "role": "user",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_be23eb7e4e9c2817f58b6421"
+        },
+        "send_id": "storage-unrepairable",
+        "sender": "conformance-owner",
+        "time": {
+          "created": 1797168327655
+        },
+        "tool_calls": [],
+        "written_at": 1797168327655
+      },
+      {
+        "completed_at": 1797168327812,
+        "created_at": 1797168327785,
+        "digest": "65be443bc4a3a097dd83140cace262fb8e5edc73cc8d845e7cb3dad5e306eeea",
+        "message": {
+          "id": "3fed4b53",
+          "message": {
+            "api": "anthropic-messages",
+            "content": [
+              {
+                "text": "",
+                "type": "text"
+              },
+              {
+                "text": "Mislabelled reply",
+                "type": "text"
+              },
+              {
+                "arguments": {
+                  "marker": "unrepairable-tool"
+                },
+                "id": "call_unrepairable",
+                "name": "conformance_echo",
+                "type": "toolCall"
+              }
+            ],
+            "durationMs": 25,
+            "model": "script-4",
+            "provider": "conformance-messages",
+            "rawStopReason": "tool_use",
+            "responseId": "msg_conformance",
+            "responseModel": "conformance",
+            "role": "assistant",
+            "stopReason": "toolUse",
+            "thinkingLevel": "off",
+            "timestamp": 1797168327785,
+            "usage": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "cacheWrite1h": 0,
+              "cost": {
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "input": 0,
+                "output": 0,
+                "total": 0,
+                "totalFromProvider": false
+              },
+              "input": 0,
+              "output": 0,
+              "totalTokens": 0
+            }
+          },
+          "parentId": "87315977",
+          "timestamp": "2026-12-13T13:25:27.812Z",
+          "type": "message"
+        },
+        "mid": "3fed4b53",
+        "ordinal": 3,
+        "part_digests": [
+          {
+            "digest": "0673994cadb723a47b53fb7caf92b759f14bb62d64d35b280c8164674bf57ca5",
+            "part": "0"
+          },
+          {
+            "digest": "aff5c8831683f478db15400fc6c9af2234b1281c4a56a9d21a80a3bdfb14fbfd",
+            "part": "1"
+          },
+          {
+            "digest": "c9ba075efd0d7527cbfa459fd2dea8878e87d6cd8a20ad63cf693c231c2e00a1",
+            "part": "2"
+          }
+        ],
+        "role": "assistant",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_be23eb7e4e9c2817f58b6421"
+        },
+        "time": {
+          "created": 1797168327812
+        },
+        "tool_calls": [
+          {
+            "call_key": "cf-block-order-unrepairable/3fed4b53/call_unrepairable",
+            "dispatched_to": "conformance-tools",
+            "indeterminate": false,
+            "tool_call_id": "call_unrepairable"
+          }
+        ],
+        "tool_times": [
+          {
+            "call_key": "cf-block-order-unrepairable/3fed4b53/call_unrepairable",
+            "finished_at": 1797168327896,
+            "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
+            "started_at": 1797168327888,
+            "tool_call_id": "call_unrepairable"
+          }
+        ],
+        "written_at": 1797168327812
+      },
+      {
+        "created_at": 1797168327902,
+        "digest": "3d25bbccfb7fd374bbb9a846cfad92e9397a9be721dff55975bbe43fb1e5d717",
+        "message": {
+          "id": "b21d8159",
+          "message": {
+            "content": [
+              {
+                "text": "{\"marker\":\"unrepairable-result\"}",
+                "type": "text"
+              }
+            ],
+            "durationMs": 84,
+            "isError": false,
+            "role": "toolResult",
+            "timestamp": 1797168327902,
+            "toolCallId": "call_unrepairable",
+            "toolName": "conformance_echo"
+          },
+          "parentId": "3fed4b53",
+          "timestamp": "2026-12-13T13:25:27.902Z",
+          "type": "message"
+        },
+        "mid": "b21d8159",
+        "ordinal": 4,
+        "part_digests": [
+          {
+            "digest": "ba47ca2cc2c04841daeed45b4929e1bbfa4032f6d292bd82cb05b178c4f22999",
+            "part": "0"
+          }
+        ],
+        "role": "toolResult",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_be23eb7e4e9c2817f58b6421"
+        },
+        "time": {
+          "created": 1797168327902
+        },
+        "tool_calls": [],
+        "written_at": 1797168327902
+      },
+      {
+        "completed_at": 1797168327995,
+        "created_at": 1797168327988,
+        "digest": "3e45f297d9f8ee71117ba34e4749d249e05c02778f423aea0985275da44b481e",
+        "message": {
+          "id": "1f625131",
+          "message": {
+            "api": "anthropic-messages",
+            "content": [
+              {
+                "text": "All done",
+                "type": "text"
+              }
+            ],
+            "durationMs": 6,
+            "model": "script-4",
+            "provider": "conformance-messages",
+            "rawStopReason": "end_turn",
+            "responseId": "msg_conformance",
+            "responseModel": "conformance",
+            "role": "assistant",
+            "stopReason": "stop",
+            "thinkingLevel": "off",
+            "timestamp": 1797168327988,
+            "usage": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "cacheWrite1h": 0,
+              "cost": {
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "input": 0,
+                "output": 0,
+                "total": 0,
+                "totalFromProvider": false
+              },
+              "input": 0,
+              "output": 0,
+              "totalTokens": 0
+            }
+          },
+          "parentId": "b21d8159",
+          "timestamp": "2026-12-13T13:25:27.995Z",
+          "type": "message"
+        },
+        "mid": "1f625131",
+        "ordinal": 5,
+        "part_digests": [
+          {
+            "digest": "81a407c17463e6d5033c7b3f46664f7fe9442e6c8289b052cb403732b92193db",
+            "part": "0"
+          }
+        ],
+        "part_orders": [
+          {
+            "order": 0,
+            "part": "0"
+          }
+        ],
+        "role": "assistant",
+        "run": {
+          "episode": "1",
+          "final": true,
+          "run_id": "run_be23eb7e4e9c2817f58b6421"
+        },
+        "time": {
+          "created": 1797168327995
+        },
+        "tool_calls": [],
+        "written_at": 1797168327995
+      }
+    ]
+  }
+}

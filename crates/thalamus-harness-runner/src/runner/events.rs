@@ -4018,6 +4018,18 @@ impl Runner {
         if !listed && !session.eligible {
             return (Next::Gone, false);
         }
+        let display = if self.block_order_on(&session.harness) {
+            match self.expire_ordered_display(session_ref, self.now()) {
+                Ok(at) => Next::At(at),
+                Err(error) => {
+                    tracing::warn!(target: "thalamus-harness.display", session_ref, %error,
+                        "could not retire expired pending block orders");
+                    Next::Now
+                }
+            }
+        } else {
+            Next::At(None)
+        };
         let upload_now = self.now();
         let uploads_due = self
             .store
@@ -4218,6 +4230,7 @@ impl Runner {
         let reseal = self.reseal_next(session_ref, now);
         let change = self.change_visit(&session);
         let mut next = backfill
+            .and(display)
             .and(reseal)
             .and(change)
             .and(Next::At(work.send_expiry));

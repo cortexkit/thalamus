@@ -492,6 +492,7 @@ pub struct Store {
     /// costs nothing.
     event_reads: Arc<AtomicU64>,
     pub(super) block_order_mismatches: Arc<AtomicU64>,
+    pub(super) block_order_display_end_timeouts: Arc<AtomicU64>,
     /// Sessions whose current history line changed, for the task that deletes the lines
     /// they left ([`dead_lines`]).
     pub(crate) lines_changed: Arc<dead_lines::Changed>,
@@ -1665,6 +1666,7 @@ impl Store {
             )),
             event_reads: Arc::default(),
             block_order_mismatches: Arc::default(),
+            block_order_display_end_timeouts: Arc::default(),
             lines_changed: Arc::default(),
             event_prune: Arc::default(),
             written: Arc::default(),
@@ -2457,7 +2459,7 @@ impl Store {
     pub(super) fn block_order_mismatch(&self, session: &str, mid: &str, harness: &str) {
         self.block_order_mismatches.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(target: "thalamus-harness.display", session, mid, harness,
-            "recorded block order does not match stored parts; serving stored order");
+            "recorded block order does not match stored parts");
     }
     fn finish_routing(
         &self,
