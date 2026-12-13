@@ -59,6 +59,17 @@ async fn real_claude_code_say_live_and_read() {
     );
     say_live::check_closing(&messages[result_at + 1..]);
 
+    if !rig.runner.block_order_on(crate::runner::host::CLAUDE_CODE) {
+        let facts = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": 1, "include_display_facts": true}),
+            )
+            .await;
+        say_live::check_off_switch_read(&read, &facts);
+    }
+
     call.record("claude-code", &read);
     call.check_output_bytes();
 }
