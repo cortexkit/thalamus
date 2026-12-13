@@ -21,10 +21,17 @@ async fn settled(rig: &stand_in::Fixture, n: usize) -> String {
         .await
         .unwrap();
     let reference = owner.session_ref().unwrap();
-    rig.observe(&reference).await;
-    rig.host.answer(&rig.host.only(), "done");
-    rig.observe(&reference).await;
+    finish_turn(rig, &reference).await;
     reference
+}
+
+async fn finish_turn(rig: &stand_in::Fixture, reference: &str) {
+    // Admission returns before the host receives the prompt. An answer written
+    // first cannot end that turn, and the sweep will keep visiting the live run.
+    rig.handover_finished(reference).await;
+    rig.observe(reference).await;
+    rig.host.answer(&rig.host.only(), "done");
+    rig.observe(reference).await;
 }
 
 /// Session `n` with a turn the host is still running.
@@ -317,6 +324,37 @@ async fn parked(rig: &stand_in::Fixture) -> String {
     sweep_until_settled(rig, &[&reference]).await;
     assert!(rig.runner.session(&reference).unwrap().unwrap().parked);
     reference
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_parked_session_setup_waits_for_the_initial_handover() {
+    let rig = stand_in::fixture();
+    let owner = owner_of(1);
+    let reference = owner.session_ref().unwrap();
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *rig.host.pause_next_delivery.lock().unwrap() = Some((entered, resume));
+    rig.call(&owner, "session.send", tests::send("hello", "first"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut finishing = Box::pin(finish_turn(&rig, &reference));
+    let pending = futures_util::poll!(&mut finishing).is_pending();
+    assert!(
+        rig.host.session(|host| host.rows.is_empty()),
+        "the stand-in wrote an answer before the prompt"
+    );
+    assert!(pending, "finishing must wait for hand-over");
+    release.send(()).unwrap();
+    finishing.await;
+
+    rig.clock.fetch_add(61_000, Ordering::SeqCst);
+    sweep_until_settled(&rig, &[&reference]).await;
+    assert!(rig.runner.session(&reference).unwrap().unwrap().parked);
 }
 
 fn waiting_send(rig: &stand_in::Fixture, session: &str, modes: &[Mode]) -> SendRecord {
