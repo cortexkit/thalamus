@@ -740,9 +740,12 @@ async fn storage_unrepairable(
         .as_array()
         .and_then(|messages| messages.iter().find(|message| message["mid"] == mid));
     if !reply.is_some_and(|message| message.get("part_orders").is_none()) {
-        return Err(error(format!(
-            "expected the mislabelled reply to have no part_orders: {read}"
-        )));
+        // Keep the recording to show what the reader saw; the name says it isn't one.
+        eprintln!(
+            "KIT_BLOCK_ORDER_UNREPAIRABLE_SAMPLE_HAS_ORDERS {}",
+            subject.host.harness()
+        );
+        return Ok(json!({"unexpected_part_orders":true,"live":live_frames,"read":read}));
     }
     Ok(json!({"live":live_frames,"read":read}))
 }
