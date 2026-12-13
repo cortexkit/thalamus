@@ -223,7 +223,15 @@ impl Store {
                     // Fork children are declared from their own records (`runner::fork`).
                     let forks = super::forks::billing_forks(tx)?;
                     let copies = super::scenario_copies::all(tx)?;
-                    Ok((sessions, forks, copies))
+                    let mut query = tx.prepare(
+                        "SELECT r.session_ref, r.native_session, json_extract(r.metadata,'$.billing_cut.seq')
+                         FROM runner_move_receive r JOIN harness_runner_session s USING(session_ref)
+                         WHERE json_extract(r.metadata,'$.billing_cut.seq') IS NOT NULL",
+                    )?;
+                    let received = query.query_map([], |row| {
+                        Ok((row.get(0)?, (row.get(1)?, super::read_u64(row, 2)?)))
+                    })?.collect::<rusqlite::Result<_>>()?;
+                    Ok((sessions, forks, copies, received))
                 })?)
             },
             |temporary| {

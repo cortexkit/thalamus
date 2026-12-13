@@ -684,13 +684,21 @@ impl Supervisor {
         paths: &crate::runner::host::PrivateHostPaths,
         launch: &crate::runner::host::Launch,
     ) -> Result<(), crate::pi_hosted::billing::DeclareError> {
-        if self.runner().is_some_and(|runner| {
-            runner.pending_pi_move_at(launch, paths) || runner.pending_pi_import_at(launch, paths)
-        }) {
-            self.billing.declare_imported(paths, launch)
-        } else {
-            self.billing.declare(paths, launch)
+        if let Some(runner) = self.runner() {
+            let (pending, imported_through_bytes) =
+                runner.pi_move_billing_at(launch, paths).map_err(|why| {
+                    crate::pi_hosted::billing::DeclareError::Unavailable(why.to_string())
+                })?;
+            if pending
+                || imported_through_bytes.is_some()
+                || runner.pending_pi_import_at(launch, paths)
+            {
+                return self
+                    .billing
+                    .declare_imported(paths, launch, imported_through_bytes);
+            }
         }
+        self.billing.declare(paths, launch)
     }
 
     /// Request a one-shot launch. The caller passes the current settings reader

@@ -126,25 +126,63 @@ impl Runner {
     }
 
     #[cfg(any(unix, windows))]
-    pub fn pending_pi_move_at(
+    pub fn pi_move_billing_at(
         &self,
         launch: &super::host::Launch,
         paths: &super::host::PrivateHostPaths,
-    ) -> bool {
-        use data::receive::{self, Kind};
+    ) -> Result<(bool, Option<u64>), crate::Error> {
+        use data::receive::{self, BillingCut, Kind};
         let key = &launch.session_ref;
-        self.move_receiver.get().is_some_and(|receiver| {
-            self.store.snapshot(key, |tx| {
-                    let Some((true, pending)) = receive::admission(tx.tx, key)? else { return Ok(false); };
-                    Ok(pending.kind == Kind::Pi
-                         && receiver.pi_paths(key, &pending).is_ok_and(|expected| &expected == paths)
-                        && pending.folder.path == launch.project_root
-                        && launch.native_id.as_ref().is_some_and(|id| id.0 == pending.native)
-                        && tx.tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
-                            [key], |row| row.get::<_, bool>(0),
-                        )?)
-                }).unwrap_or(false)
+        let Some(receiver) = self.move_receiver.get() else {
+            return Ok((false, None));
+        };
+        self.store.snapshot(key, |tx| {
+            let Some((true, receipt)) = receive::admission(tx.tx, key)? else {
+                return Ok((false, None));
+            };
+            if receipt.kind != Kind::Pi
+                || !receiver
+                    .pi_paths(key, &receipt)
+                    .is_ok_and(|expected| &expected == paths)
+                || receipt.folder.path != launch.project_root
+                || !launch
+                    .native_id
+                    .as_ref()
+                    .is_some_and(|id| id.0 == receipt.native)
+            {
+                return Ok((false, None));
+            }
+            let pending = tx.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
+                [key],
+                |row| row.get(0),
+            )?;
+            let bytes = match receipt.billing_cut {
+                Some(BillingCut::Bytes(bytes)) => Some(bytes),
+                _ => None,
+            };
+            Ok((pending, bytes))
+        })
+    }
+
+    pub fn claude_move_billing_bytes(
+        &self,
+        reference: &str,
+        native: uuid::Uuid,
+    ) -> Result<Option<u64>, crate::Error> {
+        use data::receive::{self, BillingCut, Kind};
+        self.store.snapshot(reference, |tx| {
+            let Some((true, receipt)) = receive::admission(tx.tx, reference)? else {
+                return Ok(None);
+            };
+            Ok(match receipt.billing_cut {
+                Some(BillingCut::Bytes(bytes))
+                    if receipt.kind == Kind::ClaudeCode && receipt.native == native.to_string() =>
+                {
+                    Some(bytes)
+                }
+                _ => None,
+            })
         })
     }
 

@@ -247,6 +247,7 @@ pub(crate) type BillingSnapshot = (
     Vec<(String, SessionRecord)>,
     Vec<ForkItem>,
     Vec<super::store::scenario_copies::Copy>,
+    BTreeMap<String, (String, u64)>,
 );
 
 impl Billing {
@@ -312,7 +313,7 @@ impl Billing {
         clock: &dyn Fn() -> u64,
     ) -> Result<Option<u64>, Error> {
         let _publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
-        let (sessions, forks, copies) = read()?;
+        let (sessions, forks, copies, received) = read()?;
         #[cfg(any(test, feature = "test-seams"))]
         if let Some(hook) = self.after_read.lock().unwrap().take() {
             hook();
@@ -382,6 +383,13 @@ impl Billing {
                     continue;
                 };
                 let previous = previous.filter(|item| item.session == native);
+                let imported_through_seq = received
+                    .get(reference)
+                    .filter(|(id, _)| id == &native)
+                    .filter(|_| path == self.heads.path)
+                    .map(|(_, seq)| *seq)
+                    .or_else(|| copy.map(|copy| copy.imported_through_seq))
+                    .or_else(|| previous.and_then(|item| item.imported_through_seq));
                 // An agent's long-lived head stays active on the default keep-forever policy.
                 let timestamp = previous
                     .filter(|_| !session.head)
@@ -399,7 +407,7 @@ impl Billing {
                     }
                     .into(),
                     done_at_ms: timestamp,
-                    imported_through_seq: copy.map(|copy| copy.imported_through_seq),
+                    imported_through_seq,
                 });
                 continue;
             }

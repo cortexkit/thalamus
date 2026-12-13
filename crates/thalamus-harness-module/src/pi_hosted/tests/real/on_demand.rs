@@ -428,6 +428,14 @@ async fn pi_move_and_return(rebuild: bool, named: bool) {
     assert_eq!(after.lineage, before.lineage);
     assert_eq!(after.project_root, new_folder.to_str().unwrap());
     assert_eq!(journal(&after), target);
+    assert!(std::fs::metadata(&target).unwrap().len() > received.len() as u64);
+    crate::agent_streams::round_trip::check_move_billing_root(
+        &b.data.join("pi/roots.json"),
+        "pi",
+        &reference,
+        received.len() as u64,
+        named,
+    );
     assert_eq!(
         after.host.unwrap().native_id,
         before.host.unwrap().native_id

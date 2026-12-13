@@ -67,14 +67,14 @@ fn pi_billing_declares_a_pending_move_only_for_its_matching_existing_journal() {
         "another".into(),
     ));
     assert!(matches!(
-        rig.billing.declare_imported(&paths, &launch),
+        rig.billing.declare_imported(&paths, &launch, None),
         Err(DeclareError::Taken)
     ));
     launch.native_id = Some(thalamus_harness::contract::NativeSessionId(
         "incoming".into(),
     ));
     assert!(matches!(rig.declare(&launch), Err(DeclareError::Taken)));
-    rig.billing.declare_imported(&paths, &launch).unwrap();
+    rig.billing.declare_imported(&paths, &launch, None).unwrap();
     rig.billing.bind(&launch, "incoming", false).unwrap();
     assert_eq!(rig.file()["roots"][0]["session"], "incoming");
     assert_eq!(fs::read(journal).unwrap(), original);

@@ -1675,6 +1675,10 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   in one atomic rewrite, without restarting sessions; a second start leaves an unchanged
   file alone. New declarations also supply the name before a process starts. Rolling
   back the step-key switch omits the member on writes as well as restoring the old key.
+  An entry for a session received by `agent-data/v1` may also carry the new optional
+  `imported_through_bytes`, the byte length of the copied journal. Billing skips lines
+  starting before that offset. A journal translated from OpenCode 2 by `harness_move`
+  does not copy model usage, so that translation needs no billing cutoff.
 - **An answer of reasoning alone.** Claude Code leaves it out of its next request and asks
   the model again (`[Your previous response had no visible output. …]`); the model's
   answer to that is the run's final message. The module leaves Claude Code's retry alone,

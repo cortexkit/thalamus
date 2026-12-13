@@ -248,7 +248,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `logs/` | The module's log files. |
 | `opencode2-server/`, `opencode2-worker-server/`, `hosts/` | Private state for the heads and optional workers servers, and their process records, which name their holders as owners. |
 | `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the heads server, `opencode2-workers` for the workers server, and `pi-<name>` for a hosted Pi head): `<host id>.json`, the holder record (identities of the holder, the host and the keeper that launches and reaps the host; the holder's control endpoint; the generation it was last attached at; and how the host ended); `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log` (the OpenCode 2 server's output, with launch secrets masked, up to 1 MiB of output plus a truncation marker per launch). The logs rotate to `.prev` on launch; if rotation fails, the launch can append instead. Control secrets live only in Claustrum as `holder.<host id>`, not in this folder. For each OpenCode 2 server, `<host id>.ending` records the ended holder's identity and the reason its runs end with. It is written before replacing that holder's record and removed once its runs have ended; it has no `.json` ending, so no reader takes it for a holder record. It lives outside the store and changes nothing in it. |
-| `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing. |
+| `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing, including the copied-history sequence cutoff for a received OpenCode 2 session. |
 | `vault-relay/` | On Unix, the owner-only directory for `relay.sock`; Windows uses a named pipe instead. The relay issues per-launch tokens. Claustrum keeps a held host's token hash and plugin allowlist so the host can keep using the relay after a module restart. |
 | `claude-code/roots.json` | Claude Code billing roots, including the runner's `owner_session` name from the build that sends request-id step keys; see [Claude Code notes](harness-llm-runner.md#claude-code-notes). |
 | `payer/payer.db`, `payer/store.high-water` | The payer store Astrocyte reads who paid for each request from, and its restore detection; see [data model](data-model.md#6-the-payer-store). |
@@ -259,9 +259,20 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `pi-heads/<name>/agent/` | A listed head's Pi agent folder. Pi's stdout is read as RPC, and its stderr goes to `pi-heads/<name>/pi.stderr` instead of the holder's `.host.log`. |
 | `pi-sessions-agent/` | Shared agent folder prepared on demand for Pi processes started by a send, separate from listed heads' agent folders. |
 | `pi-sessions/<key>/session.jsonl` | Journal for an on-demand Pi session. Pi writes it for a new session; for an imported chat Thalamus first places an unchanged copy of the source journal here. The holder uses the same path after a park or idle stop. |
-| `pi/roots.json` | Billing folder declarations for send-started sessions, never listed heads. A declaration gets its native session id at attach. |
+| `pi/roots.json` | Billing folder declarations for send-started sessions, never listed heads. A declaration gets its native session id at attach and includes the byte cutoff for a received journal. |
 | `hosted-heads-processes/` | Process records of running hosted heads. |
 | `pi-extension-<commit>/` | The Pi extension placed for a build, named by the first nine hex digits of its commit. |
+
+After an `agent-data/v1` move, a received OpenCode 2 session's item in the shared
+store's `sessions` array has the optional `imported_through_seq`: the largest native
+message sequence copied into the destination store. Astrocyte counts only assistant
+rows with a greater sequence. Received Pi and Claude Code sessions instead carry the
+new optional `imported_through_bytes` on their folder entries. It is the non-negative
+byte length of the journal installed at the move's cut (after adjusting the Pi header
+for the receiving folder). Astrocyte skips any line whose starting byte offset is
+smaller than this value. Later turns are billable as usual. Ordinary sessions omit
+the cutoff; an exact return that reuses the local history keeps the existing cutoff,
+if any. All three roots documents remain version 1.
 
 Deployment across the vault-only secret boundary is terminal: stop and replace every
 holder before placing the build. The module waits for Claustrum before preflight and

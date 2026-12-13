@@ -115,6 +115,21 @@ fn lines(bytes: &[u8]) -> Vec<Value> {
 }
 
 #[test]
+fn harness_move_claude_journal_does_not_copy_usage() {
+    let mut reply = assistant("anthropic", json!([{"type":"text","text":"reply"}]));
+    reply["usage"] = json!({"input_tokens":13,"output_tokens":7});
+    reply["cost"] = json!(0.01);
+    let (_, bytes) = map(&[user("question"), reply]);
+    let rows = lines(&bytes);
+    assert!(rows.iter().any(|row| row["type"] == "assistant"));
+    for row in rows {
+        assert!(row.get("usage").is_none());
+        assert!(row["message"].get("usage").is_none());
+        assert!(row.get("requestId").is_none());
+    }
+}
+
+#[test]
 fn harness_move_maps_merged_and_added_rows_in_source_order() {
     let call = assistant("anthropic", json!([tool()]));
     let (mapped, bytes) = map(&[

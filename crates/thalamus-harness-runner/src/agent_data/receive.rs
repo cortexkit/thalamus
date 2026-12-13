@@ -121,6 +121,15 @@ pub struct Pending {
     pub closed: Option<Closed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_paths: Option<crate::runner::host::PrivateHostPaths>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_cut: Option<BillingCut>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BillingCut {
+    Seq(u64),
+    Bytes(u64),
 }
 
 impl Receiver {
@@ -303,6 +312,7 @@ impl Receiver {
                             digest: cut,
                             closed: Some(closed.clone()),
                             pi_paths,
+                            billing_cut: None,
                         };
                         if !host.target(key, &pending)?.present().await? {
                             return Err(held(raw));
@@ -344,6 +354,7 @@ impl Receiver {
                     digest,
                     closed,
                     pi_paths,
+                    billing_cut: None,
                 };
                 let target = host.target(key, &pending)?;
                 let present = target.present().await?;
@@ -382,10 +393,19 @@ impl Receiver {
             }
             cuts::finish(tx, request, Step::Imported, &reply)?;
             for (key, _, pending) in &staged {
+                // While a return is staged, billing still describes the local copy.
+                let mut metadata = value(pending);
+                if let Some((true, previous)) = admission(tx, key)? {
+                    if previous.native == pending.native && previous.kind == pending.kind {
+                        if let Some(cut) = previous.billing_cut {
+                            metadata["billing_cut"] = value(cut);
+                        }
+                    }
+                }
                 tx.execute(
                     "INSERT INTO runner_move_receive(session_ref,cut_id,native_session,metadata) VALUES (?1,?2,?3,?4)
                      ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id, native_session=excluded.native_session, metadata=excluded.metadata, started=0",
-                    params![key, id, pending.native, value(pending).to_string()],
+                    params![key, id, pending.native, metadata.to_string()],
                 )?;
             }
             Ok(Ok(()))
@@ -412,7 +432,7 @@ impl Receiver {
             for (entry, raw) in entries {
                 let Staged {
                     key,
-                    pending,
+                    mut pending,
                     started,
                 } = entry;
                 let kind = pending.kind;
@@ -538,8 +558,27 @@ impl Receiver {
                     }).map_err(cuts::store_error)?).await?;
                 }
                 target.verify(&loaded, &pending).await?;
+                let billing_cut = match &target {
+                    host::Target::File(..) => Some(BillingCut::Bytes(loaded.journal().len())),
+                    host::Target::OpenCode(_, _) => {
+                        let database = receiver_host.stream_database().ok_or_else(|| {
+                            failed(
+                                "stream_source_missing",
+                                "the OpenCode database path is unavailable",
+                            )
+                        })?;
+                        let native = pending.native.clone();
+                        stage::blocking(move || {
+                            crate::agent_streams::records::copied_rows(&database, &native)
+                                .map(|(count, seq)| (count != 0).then_some(BillingCut::Seq(seq)))
+                                .map_err(|why| failed("stream_source_mismatch", why))
+                        })
+                        .await?
+                    }
+                };
                 let seed =
                     handoff::prepare(&key, &pending, &loaded, &target, receiver_host).await?;
+                pending.billing_cut = billing_cut;
                 snapshots.push((key, raw, loaded.stream.state, pending, mode, Some(seed)));
             }
         }
@@ -576,7 +615,13 @@ impl Receiver {
                 drop(bytes);
                 match (mode, seed) {
                     (Some(Return::Reopen), None) => handoff::reuse_exact(tx, key, pending)?,
-                    (Some(Return::Rebuild) | None, Some(seed)) => seed.write(tx)?,
+                    (Some(Return::Rebuild) | None, Some(seed)) => {
+                        seed.write(tx)?;
+                        tx.execute(
+                            "UPDATE runner_move_receive SET metadata=?1 WHERE session_ref=?2 AND cut_id=?3",
+                            params![value(pending).to_string(), key, id],
+                        )?;
+                    }
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 }
             }

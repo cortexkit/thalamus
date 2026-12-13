@@ -1146,10 +1146,33 @@ impl ClaudeCodeHost {
         owner_session: &str,
         start: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        self.billing
-            .declare(session.id, &session.reference, owner, owner_session)
+        self.declare_billing(session.id, &session.reference, owner, owner_session)
             .map_err(|error| format!("the session couldn't be declared to Astrocyte: {error}"))?;
         start()
+    }
+
+    fn declare_billing(
+        &self,
+        id: uuid::Uuid,
+        reference: &str,
+        owner: &str,
+        owner_session: &str,
+    ) -> Result<(), String> {
+        if let Some(runner) = self.runner() {
+            if let Some(bytes) = runner
+                .claude_move_billing_bytes(reference, id)
+                .map_err(|why| why.to_string())?
+            {
+                return self.billing.declare_with_cut(
+                    id,
+                    reference,
+                    owner,
+                    owner_session,
+                    Some(bytes),
+                );
+            }
+        }
+        self.billing.declare(id, reference, owner, owner_session)
     }
 
     /// Whether the runner records the session `key` names as a head, whose folder is never
@@ -1178,8 +1201,7 @@ impl ClaudeCodeHost {
                 .map_err(|refusal| refusal.message)?
                 .ok_or("the runner holds no record of the session")?;
             let owner = super::billing::owner_principal(&record.owner.principal)?;
-            self.billing
-                .declare(id, reference, &owner, &record.session)?;
+            self.declare_billing(id, reference, &owner, &record.session)?;
             self.billing.retire(id, now)?;
         }
         Ok(())
@@ -4860,8 +4882,7 @@ impl Host for ClaudeCodeHost {
             .matching(key, session)
             .ok_or("the session isn't hosted here")?;
         let owner = super::billing::owner_principal(owner)?;
-        self.billing
-            .declare(found.id, session_ref, &owner, owner_session)
+        self.declare_billing(found.id, session_ref, &owner, owner_session)
     }
 
     /// Retire the session for good: its process stops, and its roots entry becomes done.

@@ -73,6 +73,10 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
 
     let source = rig("opencode-move-source").await;
     let receiver = rig("opencode-move-receiver").await;
+    receiver
+        .runner
+        .enable_billing(&receiver.root, None)
+        .unwrap();
     let astrocyte = Arc::new(super::Astrocyte {
         response: std::sync::Mutex::new(Ok(json!({"watermark_ms":null}))),
     });
@@ -212,6 +216,18 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
         "staging touched OpenCode"
     );
     cut.receive_step(&receiver.runner, "activate").await;
+    let database = crate::opencode2::stored_media::database(&destination_host.server_key());
+    let newest_seq = || {
+        rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT MAX(seq) FROM session_message WHERE session_id=?1",
+                [&native],
+                |row| crate::sqlite_integer::read_u64(row, 0),
+            )
+            .unwrap()
+    };
+    let cutoff = newest_seq();
     assert!(
         receiver.runner.session(&reference).unwrap().is_none(),
         "activation admitted a runner session"
@@ -252,6 +268,13 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
     assert_eq!(render_seq(&receiver), render_seq(&source));
     assert_eq!(adopted.project_root, folder.to_str().unwrap());
     assert_eq!(self::native(&receiver, &reference), native);
+    crate::agent_streams::round_trip::check_move_billing_root(
+        &receiver.root.join("opencode-sessions/roots.json"),
+        "opencode2",
+        &reference,
+        cutoff,
+        named,
+    );
     if with_rides {
         let read = json!({"from_ordinal":1,"limit":30,"include_display_facts":true});
         let before = source.call(&from, "session.read", read.clone()).await;
@@ -487,6 +510,14 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
     let turn = || json!({"prompt":next, "send_id":"after-move"});
     let received = receiver.turn(&to, turn()).await;
     assert_eq!(received["state"], "completed", "{received}");
+    assert!(newest_seq() > cutoff);
+    crate::agent_streams::round_trip::check_move_billing_root(
+        &receiver.root.join("opencode-sessions/roots.json"),
+        "opencode2",
+        &reference,
+        cutoff,
+        false,
+    );
 
     let comparison = source.turn(&from, turn()).await;
     assert_eq!(comparison["state"], "completed", "{comparison}");

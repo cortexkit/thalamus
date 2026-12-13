@@ -62,6 +62,8 @@ pub struct Root {
     pub owner_principal: String,
     pub state: State,
     pub done_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_through_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -207,9 +209,20 @@ impl Billing {
         owner_principal: &str,
         owner_session: &str,
     ) -> Result<(), String> {
+        self.declare_with_cut(session, session_ref, owner_principal, owner_session, None)
+    }
+
+    pub(crate) fn declare_with_cut(
+        &self,
+        session: uuid::Uuid,
+        session_ref: &str,
+        owner_principal: &str,
+        owner_session: &str,
+        imported_through_bytes: Option<u64>,
+    ) -> Result<(), String> {
         let mut document = self.lock();
         let current = self.loaded(&mut document)?;
-        let entry = Root {
+        let mut entry = Root {
             session: session.to_string(),
             session_ref: session_ref.to_owned(),
             owner_session: self
@@ -220,6 +233,7 @@ impl Billing {
             owner_principal: owner_principal.to_owned(),
             state: State::Active,
             done_at_ms: None,
+            imported_through_bytes,
         };
         let mut next = current.clone();
         match next
@@ -232,8 +246,16 @@ impl Billing {
                     "Claude Code session {session} was retired and never runs again"
                 ));
             }
-            Some(root) if *root == entry && self.roots_file().exists() => return Ok(()),
-            Some(root) => *root = entry,
+            Some(root) => {
+                if root.session_ref == entry.session_ref && root.path == entry.path {
+                    entry.imported_through_bytes =
+                        entry.imported_through_bytes.or(root.imported_through_bytes);
+                }
+                if *root == entry && self.roots_file().exists() {
+                    return Ok(());
+                }
+                *root = entry;
+            }
             None => next.roots.push(entry),
         }
         self.write(&next)?;

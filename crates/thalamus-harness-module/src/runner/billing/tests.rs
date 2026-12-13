@@ -13,6 +13,7 @@ use crate::runner::{
 use crate::sqlite_integer::sql_i64;
 use serde_json::json;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -334,7 +335,7 @@ async fn roots_bytes_are_pinned_in_both_session_orders() {
         assert_eq!(
             billing
                 .publish(
-                    || Ok((sessions, forks, copies)),
+                    || Ok((sessions, forks, copies, BTreeMap::new())),
                     |temporary| {
                         std::fs::rename(temporary, billing.directory.join("roots.json"))?;
                         Ok(())
@@ -386,7 +387,7 @@ async fn two_shared_stores_match_the_astrocyte_sample() {
     assert_eq!(
         billing
             .publish(
-                || Ok((sessions, vec![], vec![])),
+                || Ok((sessions, vec![], vec![], BTreeMap::new())),
                 |temporary| {
                     std::fs::rename(temporary, billing.directory.join("roots.json"))?;
                     Ok(())

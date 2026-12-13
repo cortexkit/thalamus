@@ -239,6 +239,14 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
             .await;
         assert_eq!(done["state"], "completed", "{done}");
     }
+    assert!(std::fs::metadata(&target).unwrap().len() > original.len() as u64);
+    crate::agent_streams::round_trip::check_move_billing_root(
+        &b.host.billing().roots_file(),
+        "claude-code",
+        &reference,
+        original.len() as u64,
+        named,
+    );
     let actual = sent_with(&b, next);
     if with_ride {
         assert_eq!(actual.matches(MOVE_RIDE).count(), 1, "{actual}");

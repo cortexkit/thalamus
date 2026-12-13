@@ -32,6 +32,8 @@ struct Root {
     owner_principal: String,
     state: State,
     done_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imported_through_bytes: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -111,15 +113,16 @@ impl Billing {
         paths: &PrivateHostPaths,
         launch: &Launch,
     ) -> Result<(), DeclareError> {
-        self.declare_inner(paths, launch, false)
+        self.declare_inner(paths, launch, false, None)
     }
 
     pub(super) fn declare_imported(
         &self,
         paths: &PrivateHostPaths,
         launch: &Launch,
+        imported_through_bytes: Option<u64>,
     ) -> Result<(), DeclareError> {
-        self.declare_inner(paths, launch, true)
+        self.declare_inner(paths, launch, true, imported_through_bytes)
     }
 
     fn declare_inner(
@@ -127,6 +130,7 @@ impl Billing {
         paths: &PrivateHostPaths,
         launch: &Launch,
         pending_move: bool,
+        imported_through_bytes: Option<u64>,
     ) -> Result<(), DeclareError> {
         let path = &paths.session_dir;
         let (Some(owner), Some(principal)) = (&launch.owner_session, &launch.owner_principal)
@@ -138,8 +142,9 @@ impl Billing {
         let mut slot = self.source.lock();
         let current = self.loaded(&mut slot).map_err(DeclareError::Unavailable)?;
         let folder = self.check_path(path).map_err(|_| DeclareError::Taken)?;
-        let existing = current.roots.iter().find(|root| &root.path == path);
-        if let Some(root) = existing {
+        let existing = current.roots.iter().position(|root| &root.path == path);
+        if let Some(at) = existing {
+            let root = &current.roots[at];
             if root.state == State::Done || !root.owned_by(launch) {
                 return Err(DeclareError::Taken);
             }
@@ -163,6 +168,9 @@ impl Billing {
         if (existing.is_none() || launch.native_id.is_none()) && !missing(&journal) && !imported {
             return Err(DeclareError::Taken);
         }
+        if imported_through_bytes.is_some() && !imported {
+            return Err(DeclareError::Taken);
+        }
         if !folder {
             let tree = path.parent().expect("checked session tree");
             private_dir(tree)
@@ -177,7 +185,16 @@ impl Billing {
                 return Err(DeclareError::Taken);
             }
         }
-        if existing.is_some() {
+        if let Some(at) = existing {
+            if imported_through_bytes.is_some()
+                && current.roots[at].imported_through_bytes != imported_through_bytes
+            {
+                let mut next = current.clone();
+                next.roots[at].imported_through_bytes = imported_through_bytes;
+                return self
+                    .replace(current, next)
+                    .map_err(DeclareError::Unavailable);
+            }
             if !self.source.file().exists() {
                 self.write(current).map_err(DeclareError::Unavailable)?;
             }
@@ -192,6 +209,7 @@ impl Billing {
             owner_principal: principal.clone(),
             state: State::Active,
             done_at_ms: None,
+            imported_through_bytes,
         });
         self.replace(current, next)
             .map_err(DeclareError::Unavailable)?;

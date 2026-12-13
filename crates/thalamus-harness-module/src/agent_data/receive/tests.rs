@@ -401,6 +401,29 @@ async fn a_cut_in_a_format_this_build_does_not_read_is_refused_at_import() {
 }
 
 #[tokio::test]
+async fn moved_opencode_billing_cut_is_the_last_copied_sequence() {
+    let rig = Fixture::new(VERSION, false).await;
+    rig.call("import").await.unwrap();
+    assert!(billing_cut(&rig.local, &rig.reference).is_null());
+    rig.call("activate").await.unwrap();
+    assert_eq!(billing_cut(&rig.local, &rig.reference), json!({"seq":49}));
+}
+
+fn billing_cut(local: &crate::runner::stand_in::Fixture, reference: &str) -> Value {
+    let metadata: String = local
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT metadata FROM runner_move_receive WHERE session_ref=?1",
+                [reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    serde_json::from_str::<Value>(&metadata).unwrap()["billing_cut"].clone()
+}
+
+#[tokio::test]
 async fn a_restore_on_a_computer_without_a_closed_copy_imports_the_cut() {
     const ARCHIVE_CUT: &str = "00000000000000000000000000000041";
     let rig = Fixture::new(VERSION, false).await;

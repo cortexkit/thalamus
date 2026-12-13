@@ -51,6 +51,21 @@ struct Row {
     data: String,
 }
 
+/// Count a copied session's rows and read their last sequence from the destination.
+pub fn copied_rows(database: &Path, session: &str) -> Result<(u64, u64), String> {
+    use crate::sqlite_integer::read_u64;
+    let reader = crate::host_db::open_readonly(database).map_err(|error| error.to_string())?;
+    reader
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM session_message WHERE session_id=?1",
+                [session],
+                |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
+            )?)
+        })
+        .map_err(|error| error.to_string())
+}
+
 /// The frames a pass sends, in order: the session info when it changed, then each edited
 /// or new finished message (its blobs first), then any removals. When the bytes since the
 /// last snapshot exceed `snapshot_ratio` times the estimated snapshot size, try to send a

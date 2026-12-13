@@ -194,6 +194,28 @@ const CASES: [(crate::agent_data::receive::Kind, &str, &str); 2] = [
 ];
 
 #[tokio::test]
+async fn moved_file_billing_cut_is_the_installed_journal_length() {
+    use crate::agent_data::receive::Kind::{ClaudeCode, Pi};
+    for (kind, version) in [(Pi, "1.7.0"), (ClaudeCode, "2.1.346")] {
+        let rig = FileCut::new(kind, version, Some(version), false).await;
+        rig.call("import").await.unwrap();
+        assert!(billing_cut(&rig.local, &rig.reference).is_null());
+        rig.call("activate").await.unwrap();
+        let cut = json!({"bytes": rig.bytes.len()});
+        assert_eq!(billing_cut(&rig.local, &rig.reference), cut, "{kind:?}");
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&rig.target)
+            .unwrap()
+            .write_all(b"{}\n")
+            .unwrap();
+        rig.call("activate").await.unwrap();
+        assert_eq!(billing_cut(&rig.local, &rig.reference), cut, "{kind:?}");
+    }
+}
+
+#[tokio::test]
 async fn file_move_activates_several_refs_with_exact_pending_state_bytes() {
     let kind = crate::agent_data::receive::Kind::ClaudeCode;
     let rig = FileCut::new(kind, "2.1.346", Some("2.1.346"), false).await;

@@ -23,6 +23,85 @@ const FILE_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad97";
 
 pub(crate) const MOVE_RIDE: &str = "Clock note that moved with its tool result.";
 
+pub(crate) fn check_move_billing_root(
+    manifest: &std::path::Path,
+    harness: &str,
+    reference: &str,
+    cutoff: u64,
+    record: bool,
+) {
+    let document: Value = serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+    assert_eq!(document["version"], 1);
+    let root = document["roots"].as_array().unwrap();
+    let shared = harness == "opencode2";
+    let (mut root, mut entry) = if shared {
+        root.iter()
+            .find_map(|root| {
+                let entry = root
+                    .get("sessions")?
+                    .as_array()?
+                    .iter()
+                    .find(|entry| entry["session_ref"] == reference)?;
+                Some((root.clone(), entry.clone()))
+            })
+            .expect("the moved session has a shared-store billing entry")
+    } else {
+        (
+            Value::Null,
+            root.iter()
+                .find(|entry| entry["session_ref"] == reference)
+                .expect("the moved session has a billing root")
+                .clone(),
+        )
+    };
+    let field = if shared {
+        "imported_through_seq"
+    } else {
+        "imported_through_bytes"
+    };
+    assert_eq!(
+        entry[field], cutoff,
+        "{harness} roots must skip only the copied history"
+    );
+    let Some(directory) =
+        std::env::var_os("THALAMUS_TEST_MOVE_BILLING_SAMPLES_DIR").filter(|_| record)
+    else {
+        return;
+    };
+    entry["session_ref"] = json!(crate::move_sessions::session_ref(
+        crate::MODULE_ID,
+        harness,
+        "moved-example"
+    ));
+    entry["session"] = json!(match harness {
+        "opencode2" => "ses_example_moved",
+        "pi" => "11111111-2222-4333-8444-555555555555",
+        "claude-code" => "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        _ => unreachable!(),
+    });
+    if let Some(name) = entry.get_mut("owner_session") {
+        *name = json!("moved-example");
+    }
+    if shared {
+        root["path"] = json!("/example/thalamus/opencode2-server/data/opencode");
+        root["sessions"] = json!([entry]);
+    } else {
+        entry["path"] = json!(match harness {
+            "pi" => "/example/thalamus/pi-sessions/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            _ => "/example/thalamus/claude-code/sessions/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee/config",
+        });
+        root = entry;
+    }
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let sample = json!({"version": document["version"], "roots": [root]});
+    std::fs::write(
+        directory.join(format!("{harness}-roots.json")),
+        format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()),
+    )
+    .unwrap();
+}
+
 pub(crate) async fn queue_move_ride(
     runner: &Runner,
     owner: &crate::runner::Binding,
