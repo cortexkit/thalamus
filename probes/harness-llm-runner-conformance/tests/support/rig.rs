@@ -997,6 +997,9 @@ impl Subject {
             if std::env::var_os("KIT_BLOCK_ORDER_CAPTURE").is_some() {
                 harness_env["THALAMUS_TEST_BLOCK_ORDER_GAP_SESSION"] =
                     json!(native::session_reference(block_order::GAP_SESSION)?);
+                harness_env["THALAMUS_TEST_BLOCK_ORDER_MISLABEL_SESSION"] = json!(
+                    native::session_reference(block_order::UNREPAIRABLE_SESSION)?
+                );
             }
         }
         if self.host == Host::Pi {

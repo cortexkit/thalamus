@@ -17,6 +17,9 @@ const WORDS: &str = "Ordered reply";
 const FINAL: &str = "All done";
 const WITHDRAWN: &str = "Draft before cancellation";
 pub(super) const GAP_SESSION: &str = "cf-block-order-display-gap";
+/// A session whose first announced block a test-support fixture mislabels, so its stored
+/// reply can't be given orders that agree with what was announced.
+pub(super) const UNREPAIRABLE_SESSION: &str = "cf-block-order-unrepairable";
 
 struct ModelGate {
     shared: model::Shared,
@@ -372,6 +375,17 @@ pub(super) async fn observe(
                 error.message
             ),
         }
+        match storage_unrepairable(subject, handle, &opts).await {
+            Ok(sample) => std::fs::write(
+                dir.join(format!("{host}-unrepairable.json")),
+                serde_json::to_vec_pretty(&sample).map_err(error)?,
+            )
+            .map_err(error)?,
+            Err(error) => eprintln!(
+                "KIT_BLOCK_ORDER_UNREPAIRABLE_SAMPLE_UNAVAILABLE {host}: {}",
+                error.message
+            ),
+        }
     }
     Ok(Observation::new(live_events(&frames), observed, replays))
 }
@@ -658,4 +672,77 @@ async fn cancellation_reset(
             words_withdrawn: true,
         },
     ))
+}
+
+/// A reply whose first block the fixture announces as reasoning while the host stores
+/// empty text there: the stored text, empty text and call can't all keep announced
+/// orders in ascending order, so the read serves that reply with no `part_orders`.
+async fn storage_unrepairable(
+    subject: &Subject,
+    handle: &Instance,
+    opts: &LiveSubscribeRequest,
+) -> Result<Value, HarnessError> {
+    let session = UNREPAIRABLE_SESSION;
+    let stamp = subject.owner_stamp();
+    let route = subject.session_route(handle, session, &stamp).await?;
+    subject
+        .install_script(
+            session,
+            Script {
+                turns: vec![
+                    ScriptedTurn::new(vec![
+                        ScriptedPart::Text(String::new()),
+                        ScriptedPart::Text("Mislabelled reply".into()),
+                        ScriptedPart::ToolCall(ScriptedToolCall {
+                            tool_call_id: "call_unrepairable".into(),
+                            tool: "conformance_echo".into(),
+                            arguments: json!({"marker":"unrepairable-tool"}),
+                            result: json!({"marker":"unrepairable-result"}),
+                            hold: false,
+                        }),
+                    ]),
+                    ScriptedTurn::new(vec![ScriptedPart::Text(FINAL.into())]),
+                ],
+            },
+        )
+        .await?;
+    let mut from_start = opts.clone();
+    from_start.from = Some(SubscribeFrom::Start);
+    let mut live = subject
+        .session_route(handle, session, &stamp)
+        .await?
+        .record(serde_json::to_value(from_start).map_err(error)?)
+        .await?;
+    let mut params = Value::Object(subject.send_fields(session, true));
+    params["send_id"] = json!("storage-unrepairable");
+    params["prompt"] = json!("Write a short reply and call the echo tool.");
+    request(&route, "session.send", params).await?;
+    let mut live_frames = Vec::new();
+    through(
+        &mut live,
+        &mut live_frames,
+        "the completed run with the mislabelled block",
+        |frames| {
+            frames
+                .iter()
+                .any(|frame| frame["event"]["type"] == "run_finished")
+        },
+    )
+    .await?;
+    let mid = live_frames
+        .iter()
+        .find(|frame| frame["event"]["type"] == "tool_started")
+        .and_then(|frame| frame["event"]["mid"].as_str())
+        .ok_or_else(|| error("no tool start in the unrepairable reply"))?
+        .to_owned();
+    let read = completed_read(&route, &live_frames).await?;
+    let reply = read["messages"]
+        .as_array()
+        .and_then(|messages| messages.iter().find(|message| message["mid"] == mid));
+    if !reply.is_some_and(|message| message.get("part_orders").is_none()) {
+        return Err(error(format!(
+            "expected the mislabelled reply to have no part_orders: {read}"
+        )));
+    }
+    Ok(json!({"live":live_frames,"read":read}))
 }

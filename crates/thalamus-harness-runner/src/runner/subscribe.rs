@@ -247,8 +247,9 @@ pub struct Subscription {
     /// Where the attach snapshot falls among ordered frames: it shows the live text as
     /// of subscribing, so ordered events before this point come before it.
     attach_order: u64,
-    /// The newest durable event when the subscription opened, while its attach snapshot
-    /// hasn't gone out: a control after it comes after the snapshot.
+    /// For an ordered subscriber, the newest durable event when the subscription opened,
+    /// while its attach snapshot hasn't gone out: a control after it comes after the
+    /// snapshot. Other subscribers keep the production-order merge unchanged.
     attach_through: Option<Cursor>,
 }
 
@@ -414,7 +415,7 @@ impl Runner {
             attach.push(json!({"type":"display_reset"}));
         }
         let attach_order = state.order;
-        let attach_through = last.clone().filter(|_| !attach.is_empty());
+        let attach_through = last.clone().filter(|_| block_order && !attach.is_empty());
         let restart_gap = requested_after
             && after.as_ref().is_some_and(|after| {
                 self.restart_display_gaps
@@ -2737,6 +2738,20 @@ impl Runner {
                 .iter()
                 .any(|frame| frame["kind"] == "block_started");
             batch.batch.retain(|frame| frame["kind"] == "control");
+        }
+        #[cfg(feature = "test-support")]
+        if block_order
+            && std::env::var_os("THALAMUS_TEST_BLOCK_ORDER_MISLABEL_SESSION").as_deref()
+                == Some(std::ffi::OsStr::new(session))
+        {
+            // Model a host that announces a reply's first block with the wrong kind, for
+            // one private session: the stored reply can't then be given orders that agree
+            // with what was announced, and reads serve it with no part_orders.
+            for frame in &mut batch.batch {
+                if frame["kind"] == "block_started" && frame["part"] == "0" {
+                    frame["block"] = json!("reasoning");
+                }
+            }
         }
         if !block_order && !batch.batch.is_empty() {
             batch.batch.retain(|frame| frame["kind"] != "block_started");
