@@ -374,7 +374,7 @@ pub(super) type OrderRow = (String, String);
 /// the row didn't describe this body.
 pub(super) fn resolve(row: Option<&OrderRow>, parts: &Stored) -> (Option<Vec<u32>>, bool) {
     let Some((orders, recorded)) = row else {
-        // Never announced: stored before the switch, moved here, or on an unordered
+        // Never announced: stored before block order was declared, moved here, or on an unordered
         // path. Its stored order is the only order a reader could have seen.
         return (Some(identity(parts.len()).collect()), false);
     };

@@ -249,7 +249,7 @@ pub struct Subscription {
     attach_order: u64,
     /// For an ordered subscriber, the newest durable event when the subscription opened,
     /// while its attach snapshot hasn't gone out: a control after it comes after the
-    /// snapshot. Other subscribers keep the production-order merge unchanged.
+    /// snapshot. Other subscribers keep the existing merge behaviour.
     attach_through: Option<Cursor>,
 }
 
