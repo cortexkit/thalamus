@@ -10,7 +10,9 @@ mod tests;
 
 /// Older step-event decoders reject `estimated`, and older payer readers don't
 /// use the stopped-step override. Enable both only after Astrocyte and Striatum
-/// pass the `thalamus-stopped-steps-v1` samples.
+/// pass the `thalamus-stopped-steps-v1` samples. The switch also keeps the spend hold
+/// of a run whose last step stopped mid-reply, which only pays off once that step's
+/// counters reach the billing row.
 const READERS_READY: bool = false;
 pub(crate) const EMIT_ESTIMATES: bool =
     READERS_READY || cfg!(any(test, feature = "test-seams", feature = "test-support"));

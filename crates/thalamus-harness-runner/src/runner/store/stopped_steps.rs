@@ -209,11 +209,18 @@ impl Tx<'_> {
             .transpose()
     }
 
+    /// Whether the run's last step stopped after its provider began the reply, so its spend
+    /// hold must not be released as unspent. Off until the stopped counters are emitted:
+    /// until then the Spending Tracker can't price such a step from the billing row, and a
+    /// hold kept unmatched would count at its full estimate when it expires.
     pub(in crate::runner) fn last_step_stopped_after_reply(
         &self,
         lineage: &str,
         run_id: &str,
     ) -> rusqlite::Result<bool> {
+        if !crate::runner::usage::stopped::EMIT_ESTIMATES {
+            return Ok(false);
+        }
         let newest = self.tx.query_row(
             "SELECT MAX(entry.ordinal) FROM harness_runner_entry AS entry
              JOIN harness_runner_stopped_step AS stopped USING(session_ref, mid)
