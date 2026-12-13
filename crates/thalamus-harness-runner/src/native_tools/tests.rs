@@ -666,7 +666,7 @@ fn cached_catalog_drops_schemas_and_reads_the_same() {
 }
 
 #[test]
-fn cached_catalog_excludes_non_running_providers() {
+fn cached_catalog_keeps_draining_providers_and_excludes_gone_ones() {
     let entry = |module_id: &str| {
         json!({
             "module_id": module_id,
@@ -685,15 +685,30 @@ fn cached_catalog_excludes_non_running_providers() {
     let mut running = entry("running-provider");
     running["state"] = json!("running");
     let legacy = entry("legacy-provider");
+    // A restart drain or a replacement lists the module as restarting or starting; it is
+    // still there, and its tools must not look gone.
+    let mut restarting = entry("restarting-provider");
+    restarting["state"] = json!("restarting");
+    let mut starting = entry("starting-provider");
+    starting["state"] = json!("starting");
     let mut stopped = entry("stopped-provider");
     stopped["state"] = json!("stopped");
+    let mut failed = entry("failed-provider");
+    failed["state"] = json!("failed");
+    let mut unknown = entry("paused-provider");
+    unknown["state"] = json!("paused");
     let catalog: subc_client_rs::CatalogList = serde_json::from_value(json!({
         "generation": 1,
-        "modules": [running, legacy, stopped],
+        "modules": [running, legacy, restarting, starting, stopped, failed, unknown],
     }))
     .unwrap();
     let kept = subc_route::kept_catalog(catalog.modules);
-    let expected = ["running-provider", "legacy-provider"];
+    let expected = [
+        "running-provider",
+        "legacy-provider",
+        "restarting-provider",
+        "starting-provider",
+    ];
 
     assert_eq!(subc_route::provider_modules(&kept).unwrap(), expected);
     assert_eq!(

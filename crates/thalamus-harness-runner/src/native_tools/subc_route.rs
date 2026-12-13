@@ -4,7 +4,7 @@
 use super::*;
 use cortexkit_role_tool_provider::{CALL_YIELD_V1, HELD_REPLY_V1, TOOL_RESULT_V1_CAPABILITY};
 use std::{path::Path, sync::atomic::Ordering};
-use subc_client_rs::CatalogEntry;
+use subc_client_rs::{CatalogEntry, CatalogState};
 use subc_protocol::{BindIdentity, ErrorBody, RouteTarget};
 use tokio::time::timeout;
 
@@ -51,8 +51,17 @@ type CatalogSnapshot = Option<Result<Value, Outcome>>;
 
 pub(super) fn kept_catalog(modules: Vec<CatalogEntry>) -> Value {
     // Newer daemons also list installed modules that aren't running; older ones omit
-    // state and list only running modules.
-    project_catalog(modules.into_iter().filter(CatalogEntry::is_running))
+    // state and list only running modules. A module that is starting or restarting (its
+    // drain during a restart or a replacement) is still present: dropping it would make
+    // its tools and roles look gone for the seconds of every restart.
+    project_catalog(modules.into_iter().filter(present))
+}
+
+fn present(module: &CatalogEntry) -> bool {
+    matches!(
+        &module.state,
+        None | Some(CatalogState::Running | CatalogState::Starting | CatalogState::Restarting)
+    )
 }
 
 /// The part of the daemon catalog the module reads: each module's id, the capabilities it
