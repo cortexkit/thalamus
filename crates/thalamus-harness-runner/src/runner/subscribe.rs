@@ -2745,10 +2745,18 @@ impl Runner {
                 == Some(std::ffi::OsStr::new(session))
         {
             // Model a host that announces a reply's first block with the wrong kind, for
-            // one private session: the stored reply can't then be given orders that agree
-            // with what was announced, and reads serve it with no part_orders.
+            // the first reply of one private session: the stored reply can't then be given
+            // orders that agree with what was announced, and reads serve it with no
+            // part_orders. Later replies of the session are announced as sent.
+            static MISLABELLED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            let mut first = MISLABELLED.lock().unwrap_or_else(|p| p.into_inner());
             for frame in &mut batch.batch {
-                if frame["kind"] == "block_started" && frame["part"] == "0" {
+                if frame["kind"] != "block_started" || frame["part"] != "0" {
+                    continue;
+                }
+                let id = frame["mid"].as_str().or(frame["live_id"].as_str());
+                let id = id.unwrap_or_default().to_owned();
+                if *first.get_or_insert_with(|| id.clone()) == id {
                     frame["block"] = json!("reasoning");
                 }
             }
