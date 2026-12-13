@@ -7,8 +7,9 @@ under a private daemon with a scripted loopback model and echo tool. It uses no
 installed login. The test-support build advertises `block_order` when
 `THALAMUS_TEST_BLOCK_ORDER=1`; the shipped declaration remains off.
 
-This set re-records every host after the runner's block-order audit fixes and
-adds one reply per host that cannot be given orders (`*-unrepairable.json`).
+This set re-records every host after the runner stopped falling back to identity
+orders, withheld orders for Pi replies stored before their link, and stopped
+ordering moved history. It adds one reply per host that cannot be given orders (`*-unrepairable.json`).
 v1 and v1.1 are unchanged.
 
 ## Reading the recordings
