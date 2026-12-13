@@ -180,8 +180,10 @@ impl Runner {
             .store
             .entries_unlocked(session, |tx| {
                 let stored = tx.message_assignment(mid)?.is_some();
-                let eligible = !tx.source_retired(mid)?
-                    && (!stored || tx.pending_displays()?.contains_key(mid));
+                let pending = tx.pending_displays()?.contains_key(mid);
+                let eligible = !tx.source_retired(mid)? && (!stored || pending);
+                tracing::trace!(target: "thalamus-harness.display", session, mid, stored, pending, eligible,
+                    "received the host display end");
                 let rows = if eligible && stored {
                     tx.entry_indexes_by_mid(lineage, &[mid])?
                 } else {
@@ -504,8 +506,9 @@ impl DisplayState {
             pending,
             error,
         } = seal;
+        tracing::trace!(target: "thalamus-harness.display", session, mid, pending, mismatch,
+            blocks = parts.len(), ?orders, "resolved the reply's block order");
         if pending {
-            self.hold_ordered_finish(&mid);
             self.ordered.pending.insert(mid);
             return;
         }

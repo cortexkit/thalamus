@@ -1114,7 +1114,11 @@ impl DisplayState {
     /// The live parts a new subscriber starts from. Parts of a message not stored yet,
     /// keyed by `live_id`, go only to a subscriber that asked for them.
     fn replay(&self, live_ids: bool) -> Vec<Value> {
-        if self.active.is_empty() {
+        if self
+            .active
+            .iter()
+            .all(|mid| self.ordered.pending.contains(mid))
+        {
             return Vec::new();
         }
         let mut replay = vec![json!({"type":"display_reset"})];
@@ -1123,6 +1127,7 @@ impl DisplayState {
         replay.extend(
             parts
                 .into_iter()
+                .filter(|((mid, _), _)| !self.ordered.pending.contains(mid))
                 .map(|(_, part)| part)
                 .filter(|part| part["delta"].as_str().is_some_and(|s| !s.is_empty()))
                 .filter(|part| live_ids || part.get("live_id").is_none())
@@ -1282,6 +1287,10 @@ impl DisplayState {
 
     /// A stored message's live parts are done: readers take its text from history.
     pub(super) fn finish(&mut self, mid: &str) {
+        if self.ordered.pending.contains(mid) {
+            self.active.remove(mid);
+            return;
+        }
         self.ordered.forget(mid);
         self.finish_legacy(mid);
     }
@@ -2687,6 +2696,12 @@ impl Runner {
     pub(super) fn finish_display(&self, session: &str, mid: &str, message: &Value) {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
+            if !message.is_null() && state.ordered.pending.contains(mid) {
+                // A late delta still extends the words used to match same-kind
+                // blocks at sealing. Legacy readers already have the stored body.
+                state.active.remove(mid);
+                return;
+            }
             let parts = state.parts.len();
             let was_live = state.active.remove(mid);
             state.parts.retain(|(message, _), _| message != mid);

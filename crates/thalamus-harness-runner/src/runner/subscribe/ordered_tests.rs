@@ -1342,6 +1342,63 @@ async fn block_order_pi_store_before_any_announcement_does_not_invent_identity()
 }
 
 #[tokio::test]
+async fn block_order_late_words_complete_the_same_kind_match_after_storage() {
+    let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    let mut follow = ordered(&f, &owner, json!({"block_order":true})).await;
+    let mut plain = f
+        .runner
+        .subscribe(&owner, &json!({"block_order":false}))
+        .await
+        .unwrap();
+    ingest(
+        &f,
+        &owner,
+        vec![
+            block_started(BlockMessage::Mid(REPLY), 0, "text", None),
+            text(0, "omitted"),
+            block_started(BlockMessage::Mid(REPLY), 1, "text", None),
+            text(1, "sur"),
+            block_started(
+                BlockMessage::Mid(REPLY),
+                2,
+                "tool_call",
+                Some(("call_1", "echo")),
+            ),
+        ],
+    )
+    .await;
+    events(&f, &mut follow);
+    events(&f, &mut plain);
+    store_native(
+        &f,
+        &owner,
+        assistant(
+            REPLY,
+            json!([
+                {"type":"text", "text":"survivor"},
+                {"type":"tool", "name":"echo", "id":"call_1", "state":{"status":"completed",
+                    "input":{}, "content":[{"type":"text", "text":"ok"}]}}
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(reply_orders(&f, &owner), json!([]));
+
+    ingest(&f, &owner, vec![text(1, "vivor")]).await;
+    assert!(reply_events(&f, &mut follow)
+        .iter()
+        .any(|frame| frame["type"] == "text_delta" && frame["delta"] == "vivor"));
+    assert!(reply_events(&f, &mut plain)
+        .iter()
+        .all(|frame| frame["type"] != "text_delta"));
+    end_display(&f, &owner).await;
+    assert_eq!(
+        reply_orders(&f, &owner),
+        json!([{"part":"0", "order":1}, {"part":"1", "order":2}])
+    );
+}
+
+#[tokio::test]
 async fn block_order_stored_reply_waits_across_restart_and_needs_complete_replay() {
     for (replayed, stopped) in [(true, false), (false, false), (false, true)] {
         let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;

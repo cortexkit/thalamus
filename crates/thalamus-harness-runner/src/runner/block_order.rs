@@ -197,7 +197,7 @@ pub(super) struct ReadOrders {
     pending: BTreeSet<String>,
 }
 
-const PENDING_DISPLAY: &str = "block_order_pending";
+pub(super) const PENDING_DISPLAY: &str = "block_order_pending";
 
 /// What the host has announced but the runner has not sealed. Keep the descriptors
 /// across restart so a finish alone cannot seal against a truncated display replay.

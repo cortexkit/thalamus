@@ -992,7 +992,7 @@ impl Runner {
                     for (((message, entry), fresh), run) in
                         batch.messages.iter().zip(&decoded).zip(&fresh).zip(&owners)
                     {
-                        if !*fresh || entry.role != Some("assistant") {
+                        if entry.role != Some("assistant") {
                             continue;
                         }
                         // Intake has already reconciled any existing row against the
@@ -1004,7 +1004,9 @@ impl Runner {
                             .is_some_and(|(plan, _)| plan.removed(&message.mid).is_some())
                             || replayed.contains_key(&message.mid)
                             || pi_cut;
-                        if replaced || tx.has_block_orders(&message.mid)? {
+                        tracing::trace!(target: "thalamus-harness.display", session_ref, mid = %message.mid,
+                            fresh, replaced, "classifying the stored reply for block order");
+                        if !*fresh || replaced || tx.has_block_orders(&message.mid)? {
                             continue;
                         }
                         let served = store::harness_content::served_message(
