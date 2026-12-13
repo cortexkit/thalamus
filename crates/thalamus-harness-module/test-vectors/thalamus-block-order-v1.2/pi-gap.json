@@ -1,0 +1,305 @@
+{
+  "live": [
+    {
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 0,
+        "wal_seq": 1
+      },
+      "kind": "control",
+      "lineage_id": "lin_41fe43ff6bb9db1f5fc6ed7d",
+      "runner_event": "admitted",
+      "seq": 1
+    },
+    {
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 1,
+        "wal_seq": 1
+      },
+      "delivery": "",
+      "kind": "control",
+      "run_id": "run_f487eaec24bf2085bc95ae40",
+      "runner_event": "send_accepted",
+      "send_id": "[\"conformance-owner\",\"storage-after-gap\"]",
+      "seq": 2
+    },
+    {
+      "as": "turn",
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 0,
+        "wal_seq": 2
+      },
+      "kind": "control",
+      "ref": "run_f487eaec24bf2085bc95ae40",
+      "runner_event": "delivered",
+      "send_id": "[\"conformance-owner\",\"storage-after-gap\"]",
+      "seq": 3
+    },
+    {
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 1,
+        "wal_seq": 2
+      },
+      "event": {
+        "run_id": "run_f487eaec24bf2085bc95ae40",
+        "type": "run_started"
+      },
+      "kind": "control",
+      "run_id": "run_f487eaec24bf2085bc95ae40",
+      "runner_event": "run_started",
+      "seq": 4
+    },
+    {
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 0,
+        "wal_seq": 3
+      },
+      "event": {
+        "mid": "2c416265",
+        "type": "message_started"
+      },
+      "kind": "control",
+      "seq": 5
+    },
+    {
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 1,
+        "wal_seq": 3
+      },
+      "event": {
+        "mid": "2c416265",
+        "type": "message_finished"
+      },
+      "kind": "control",
+      "mid": "2c416265",
+      "ordinal": 1,
+      "runner_event": "message",
+      "seq": 6
+    },
+    {
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 0,
+        "wal_seq": 4
+      },
+      "event": {
+        "mid": "c7b9d06d",
+        "type": "message_started"
+      },
+      "kind": "control",
+      "seq": 7
+    },
+    {
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 1,
+        "wal_seq": 4
+      },
+      "event": {
+        "mid": "c7b9d06d",
+        "type": "message_finished"
+      },
+      "kind": "control",
+      "mid": "c7b9d06d",
+      "ordinal": 2,
+      "runner_event": "message",
+      "seq": 8
+    },
+    {
+      "event": {
+        "dropped": 1,
+        "type": "display_gap"
+      },
+      "kind": "display",
+      "seq": 9
+    },
+    {
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 0,
+        "wal_seq": 5
+      },
+      "event": {
+        "live_id": "live-a53da24b-3fc5-4db7-ab8b-0b5f344d64be",
+        "mid": "9ad8b956",
+        "type": "message_started"
+      },
+      "kind": "control",
+      "seq": 10
+    },
+    {
+      "event": {
+        "kind": "text",
+        "mid": "9ad8b956",
+        "order": 0,
+        "type": "block_started"
+      },
+      "kind": "display",
+      "seq": 11
+    },
+    {
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 1,
+        "wal_seq": 5
+      },
+      "event": {
+        "mid": "9ad8b956",
+        "type": "message_finished"
+      },
+      "kind": "control",
+      "mid": "9ad8b956",
+      "ordinal": 3,
+      "runner_event": "message",
+      "seq": 12
+    },
+    {
+      "cursor": {
+        "session": "64e34cc4a21177ea",
+        "sub_index": 0,
+        "wal_seq": 6
+      },
+      "event": {
+        "reason": "completed",
+        "run_id": "run_f487eaec24bf2085bc95ae40",
+        "type": "run_finished"
+      },
+      "kind": "control",
+      "run_id": "run_f487eaec24bf2085bc95ae40",
+      "runner_event": "run_ended",
+      "seq": 13,
+      "state": "completed"
+    }
+  ],
+  "read": {
+    "head": {
+      "session": "64e34cc4a21177ea",
+      "sub_index": 0,
+      "wal_seq": 6
+    },
+    "history_version": 0,
+    "incarnation": "inc_d2ca8d49b8fe46c5a582462c8d660161",
+    "messages": [
+      {
+        "created_at": 1797162630113,
+        "delivered_as": {
+          "mode": "idle_start"
+        },
+        "digest": "ef3727b520775048a37faf06e9c83fc3b8821eb6864098333fa0139457bf77f1",
+        "message": {
+          "id": "c7b9d06d",
+          "message": {
+            "content": [
+              {
+                "text": "Write a reply during an event-stream gap.",
+                "type": "text"
+              }
+            ],
+            "role": "user",
+            "timestamp": 1797162630113
+          },
+          "parentId": "2c416265",
+          "timestamp": "2026-12-13T11:50:30.116Z",
+          "type": "message"
+        },
+        "mid": "c7b9d06d",
+        "ordinal": 2,
+        "part_digests": [
+          {
+            "digest": "4cfc958d2e3d435ffff9caf785c1edd928f9cecbb7f35c2dcebddc1769be8cc7",
+            "part": "0"
+          }
+        ],
+        "role": "user",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_f487eaec24bf2085bc95ae40"
+        },
+        "send_id": "storage-after-gap",
+        "sender": "conformance-owner",
+        "time": {
+          "created": 1797162630116
+        },
+        "tool_calls": [],
+        "written_at": 1797162630116
+      },
+      {
+        "completed_at": 1797162630240,
+        "created_at": 1797162630166,
+        "digest": "de6baf385fe22e6d63b4fe4aad4a38b49e85dbdc01942ab2415443b9a205d94f",
+        "message": {
+          "id": "9ad8b956",
+          "message": {
+            "api": "anthropic-messages",
+            "content": [
+              {
+                "text": "Recovered at storage",
+                "type": "text"
+              }
+            ],
+            "durationMs": 73,
+            "model": "script-3",
+            "provider": "conformance-messages",
+            "rawStopReason": "end_turn",
+            "responseId": "msg_conformance",
+            "responseModel": "conformance",
+            "role": "assistant",
+            "stopReason": "stop",
+            "thinkingLevel": "off",
+            "timestamp": 1797162630166,
+            "usage": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "cacheWrite1h": 0,
+              "cost": {
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "input": 0,
+                "output": 0,
+                "total": 0,
+                "totalFromProvider": false
+              },
+              "input": 0,
+              "output": 0,
+              "totalTokens": 0
+            }
+          },
+          "parentId": "c7b9d06d",
+          "timestamp": "2026-12-13T11:50:30.240Z",
+          "type": "message"
+        },
+        "mid": "9ad8b956",
+        "ordinal": 3,
+        "part_digests": [
+          {
+            "digest": "05d29dbe7e798beabb20505e5b8c283098f62d82b49c11f1f1a6d890fbaf8aa3",
+            "part": "0"
+          }
+        ],
+        "part_orders": [
+          {
+            "order": 0,
+            "part": "0"
+          }
+        ],
+        "role": "assistant",
+        "run": {
+          "episode": "1",
+          "final": true,
+          "run_id": "run_f487eaec24bf2085bc95ae40"
+        },
+        "time": {
+          "created": 1797162630240
+        },
+        "tool_calls": [],
+        "written_at": 1797162630240
+      }
+    ]
+  }
+}
