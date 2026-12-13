@@ -279,11 +279,9 @@ pub(super) async fn observe(
         },
     )
     .await?;
-    let (mut observed, mut read) = stored(&route, &mid).await?;
+    let (observed, mut read) = stored(&route, &mid).await?;
     if subject.host == Host::OpenCode2 {
-        // OpenCode's display row gives the tool call and its inline result the same
-        // native key. The kit's storage check accepts only one projected part per key,
-        // so check the follow-up text message there. Its read page includes both replies.
+        // Check the tool reply, but include OpenCode's follow-up text in the recording.
         through(
             &mut live,
             &mut frames,
@@ -297,7 +295,7 @@ pub(super) async fn observe(
             },
         )
         .await?;
-        (observed, read) = stored(&route, final_mid(&frames).unwrap()).await?;
+        (_, read) = stored(&route, final_mid(&frames).unwrap()).await?;
     }
 
     let mut replays = vec![Replay::new(
