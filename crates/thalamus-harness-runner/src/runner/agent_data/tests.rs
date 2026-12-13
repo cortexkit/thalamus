@@ -147,6 +147,78 @@ async fn recovery_of_a_session_a_move_freezes_waits_for_the_move() {
     assert_eq!(error.to_string(), "session_moving");
 }
 
+/// A store found after a machine crash is repaired at the open: every session's counters
+/// are raised, a session a move freezes included. The open neither fails on the move's
+/// write fences nor leaves them lifted, and the frozen session's own repair waits for its
+/// recovery after the move ends.
+#[tokio::test]
+async fn a_restore_repair_at_the_open_passes_a_frozen_session_and_keeps_its_fences() {
+    let (f, _, frozen) = idle().await;
+    freeze_opencode2_head(&f.runner, &frozen.r#ref);
+    crate::high_water::test_handle(&f.store);
+    let path: String = f
+        .store
+        .with_read(|c| {
+            c.query_row(
+                "SELECT file FROM pragma_database_list WHERE name='main'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    let path = std::path::PathBuf::from(path);
+    let render = || -> i64 {
+        f.store
+            .with_read(|c| {
+                c.query_row(
+                    "SELECT COALESCE(json_extract(record,'$.render_seq'),0) FROM harness_runner_session WHERE session_ref=?1",
+                    [&frozen.r#ref],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap()
+    };
+    let before = render();
+    let mut rebooted =
+        thalamus_high_water::Config::new(crate::MODULE_ID, &path, crate::high_water::FAMILIES);
+    rebooted.boot = Some("another-boot".into());
+    let handle = thalamus_high_water::check(&f.store, &rebooted)
+        .unwrap()
+        .finish(f.store.clone(), crate::high_water::repair)
+        .unwrap_or_else(|error| panic!("the open failed on the frozen session: {error}"));
+    assert!(handle.report().scrubbed, "{:?}", handle.report());
+    assert!(
+        render() > before,
+        "the frozen session's counters weren't raised"
+    );
+
+    let fenced = f
+        .store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE harness_runner_session SET record=record WHERE session_ref=?1",
+                [&frozen.r#ref],
+            )
+            .map(drop)
+        })
+        .unwrap_err();
+    assert!(
+        fenced.to_string().contains("session_moving"),
+        "the move's fence is gone after the repair: {fenced}"
+    );
+
+    crate::high_water::runner_state::settle_lost_sessions(
+        &f.store,
+        &handle,
+        &mut crate::high_water::Transition(&f.runner),
+    )
+    .unwrap_or_else(|error| panic!("settling the restored sessions failed: {error:?}"));
+    assert!(
+        f.runner.restore_waits(&frozen.r#ref),
+        "the frozen session's repair didn't wait for the move"
+    );
+}
+
 #[tokio::test]
 async fn an_idle_frozen_session_does_not_block_ending_the_shared_server() {
     use crate::runner::held_ends::{HeldHost, PLUGIN_REPLACED};
