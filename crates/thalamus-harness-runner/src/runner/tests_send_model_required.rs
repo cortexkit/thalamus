@@ -17,9 +17,9 @@ fn prompt(id: &str) -> Value {
 #[tokio::test]
 async fn unsupported_reasoning_modes_are_refused_without_writes_on_all_harnesses() {
     for harness in [
-        crate::opencode2::HARNESS,
-        crate::pi_head::HARNESS,
-        crate::claude_code::HARNESS,
+        crate::runner::host::OPENCODE2,
+        crate::runner::host::PI,
+        crate::runner::host::CLAUDE_CODE,
     ] {
         let (f, binding) = without_default(harness);
         let reference = binding.session_ref().unwrap();
