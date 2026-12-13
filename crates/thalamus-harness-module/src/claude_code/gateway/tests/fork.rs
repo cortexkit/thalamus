@@ -381,3 +381,45 @@ async fn a_stopped_request_fails_without_an_answer() {
     assert_eq!(sent.err().as_deref(), Some("the fork was stopped"));
     assert_eq!(rig.provider.received.lock().unwrap().len(), 1);
 }
+
+/// Only a 401 says the fork's token is bad: a 403 comes back with its status and no vault
+/// report.
+#[tokio::test]
+async fn a_forks_permission_refusal_fails_without_reporting_the_token() {
+    for (status, reports) in [(401, 1), (403, 0)] {
+        let rig = rig().await;
+        rig.send_captured(&main_requests()[0], |_| {}).await;
+        let lane = rig.gateway.forks();
+        let base = lane.base(SESSION_REF, now_ms()).unwrap();
+        rig.provider.replies.lock().unwrap().push_back(Reply {
+            status,
+            headers: vec![("content-type", "application/json".to_owned())],
+            body: br#"{"type":"error","error":{"type":"error","message":"refused"}}"#.to_vec(),
+        });
+        let stop = tokio::sync::watch::Sender::new(false);
+        let sent = lane
+            .ask(
+                &base,
+                ForkAsk {
+                    #[cfg(feature = "test-support")]
+                    test_fork_id: None,
+                    effort: None,
+                    branch: &[],
+                    question: "Q?",
+                    max_tokens: None,
+                    account: None,
+                    limit: Duration::from_secs(10),
+                    stop: &stop,
+                },
+            )
+            .await;
+        let sent = sent.expect("a refused fork comes back with its status");
+        assert_eq!(sent.status, Some(status));
+        assert_eq!(rig.provider.received.lock().unwrap().len(), 2);
+        assert_eq!(
+            rig.vault.failures.lock().unwrap().len(),
+            reports,
+            "status {status}"
+        );
+    }
+}

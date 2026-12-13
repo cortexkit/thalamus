@@ -2185,6 +2185,21 @@ async fn a_refused_token_the_vault_has_not_replaced_is_not_sent_again() {
 }
 
 #[tokio::test]
+async fn a_permission_refusal_is_passed_on_without_reporting_the_token() {
+    let rig = rig().await;
+    rig.provider.replies.lock().unwrap().push_back(Reply {
+        status: 403,
+        headers: vec![("content-type", "application/json".to_owned())],
+        body: br#"{"type":"error","error":{"type":"permission_error","message":"not allowed"}}"#
+            .to_vec(),
+    });
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::FORBIDDEN);
+    assert_eq!(rig.received(), 1);
+    assert!(rig.vault.failures.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_history_the_provider_would_refuse_is_refused_before_an_account_is_used() {
     let rig = rig().await;
     let captured = &main_requests()[1];

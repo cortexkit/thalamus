@@ -63,6 +63,20 @@ content metadata, the request ID, and retry hints are eligible to pass through.
 A gateway 429 uses `account_limit_exhausted`, including retry milliseconds, seconds or
 an HTTP-date when supplied. Other response bodies retain the usual stream handling.
 
+For a subscription, only a 401 (`authentication_error`) is reported to the vault as a
+refused token, and the request is sent once more only if the vault already holds a
+newer token. A 403 (`permission_error`) refuses the request, not the token: Claude Code
+receives it as sent, and the vault is not told. Anthropic rotates the refresh token on
+every exchange, so a needless report would make the vault refresh a token that works.
+
+Thalamus keeps no quota reserve of its own for subscription accounts. Routing chooses
+the account for every run, and a reserve is set in routing's settings (its per-account
+quota floors and the share kept free for sessions a person talks to directly). A floor
+set in a sign-in plugin such as anthropic-auth applies only to requests that plugin
+chooses an account for itself; under routing, routing's settings decide. Without a
+router, the gateway keeps the run's subscription or takes the first readable one and
+checks no quota before a send.
+
 The payer row uses the served catalog provider **`anthropic`**, the model id as sent,
 `charge_basis: metered_api`, and the gateway credential id as `auth_selection`. A plan
 stated on that exact credential retains `subscription_included` instead. Pricing

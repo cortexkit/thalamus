@@ -1607,9 +1607,13 @@ async fn serve(
         let received_at = std::time::SystemTime::now();
         vault_upstream::remove_reflected_headers(response.headers_mut(), &chosen.lease);
         let status = response.status().as_u16();
-        // Gateway refusals go to routing's key admission, never the subscription's
-        // refresh-and-retry path.
-        if matches!(status, 401 | 403) && !chosen.lease.upstream.gateway() {
+        // Only a 401 (`authentication_error`) says the subscription token is bad. A 403
+        // (`permission_error`) refuses the request, not the token, and reporting it would
+        // make the vault refresh a token that is fine: Anthropic rotates the refresh token
+        // on every exchange, so needless refreshes put the login at risk. A company
+        // gateway's 401 or 403 refuses a gateway key, not a subscription token: it is
+        // reported to routing (below), never through the vault's refresh.
+        if status == 401 && !chosen.lease.upstream.gateway() {
             state.vault.report_auth_failure(&chosen.lease, status).await;
         }
         // A token the provider refused may already have been replaced in the vault; the

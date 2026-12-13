@@ -457,9 +457,10 @@ impl ForkLane {
             .and_then(|value| value.to_str().ok())
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
-        // A refused token is reported so the vault stops serving it; the fork's request is
-        // not sent again, and the question fails.
-        if matches!(status, 401 | 403) && !lease.upstream.gateway() {
+        // A refused token (401) is reported so the vault stops serving it; the fork's
+        // request is not sent again, and the question fails. A 403 refuses the request,
+        // not the token, so it is not reported (see the main send path).
+        if status == 401 && !lease.upstream.gateway() {
             self.vault.report_auth_failure(&lease, status).await;
         }
         if status != 200 {
