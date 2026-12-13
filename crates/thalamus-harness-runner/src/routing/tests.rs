@@ -4853,6 +4853,8 @@ async fn an_observation_whose_run_scope_is_gone_is_sent_unscoped() {
             };
             row("a:end:run_finished", "run_finished",
                 json!({"admission_id":"a","event_id":"a:end:run_finished","kind":"run_finished","run_id":"r"}))?;
+            row("b:1:attempt", "attempt",
+                json!({"admission_id":"b","event_id":"b:1:attempt","kind":"attempt","run_id":"r"}))?;
             row("c:handed:admission_started", "admission_started",
                 json!({"admission_id":"c","event_id":"c:handed:admission_started","kind":"admission_started"}))
         })
@@ -4863,12 +4865,16 @@ async fn an_observation_whose_run_scope_is_gone_is_sent_unscoped() {
     holding(&relay, 0).await;
     assert_eq!(
         sent_event_ids(&fake),
-        ["a:end:run_finished", "c:handed:admission_started"],
-        "the scoped row went out without its scope, and the row behind it followed"
+        [
+            "a:end:run_finished",
+            "b:1:attempt",
+            "c:handed:admission_started"
+        ],
+        "the scoped rows went out without their scope, and the row behind them followed"
     );
     assert_eq!(
         fake.scoped_calls.lock().unwrap().len(),
         1,
-        "it was tried under its scope first"
+        "only the first row of the gone scope was tried under it"
     );
 }

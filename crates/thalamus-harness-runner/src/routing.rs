@@ -3309,6 +3309,10 @@ async fn send_observations(
     // would queue every account question behind it.
     let mut pace = tokio::time::interval(Duration::from_millis(10));
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Run scopes a scoped send reached nothing under while the same observation reached
+    // routing without it: later observations under those scopes go out unscoped at once,
+    // so a backlog of a freed session's observations costs one failed send, not one each.
+    let mut gone_scopes: Vec<Arc<thalamus_harness_support::management::SessionScope>> = Vec::new();
     loop {
         if stopping
             .borrow()
@@ -3429,6 +3433,10 @@ async fn send_observations(
         {
             return;
         }
+        let scope = row
+            .scope
+            .as_ref()
+            .filter(|scope| !gone_scopes.iter().any(|gone| gone == *scope));
         let result = tokio::select! {
             // A send that finished is taken as answered even when the deadline has just
             // passed. One the deadline cut short stays in the outbox: routing may have it,
@@ -3436,27 +3444,20 @@ async fn send_observations(
             biased;
             result = tokio::time::timeout(
                 TIMEOUT,
-                call(transport.as_ref(), row.scope.as_deref(), module, "route.account_observe", observation.params.clone()),
+                call(transport.as_ref(), scope.map(|scope| &**scope), module, "route.account_observe", observation.params.clone()),
             ) => result,
             () = drain_deadline(&mut stopping) => return,
         };
         // The scope is what failed when no connection opens under it, or the daemon refuses
         // the call for a reason that names the scope.
-        let scope_gone = row.scope.is_some()
-            && match &result {
-                Ok(Err(CallFailure::ScopeUnavailable)) => true,
-                Ok(Err(CallFailure::Daemon(body))) => body["code"]
-                    .as_str()
-                    .is_some_and(|code| code.starts_with("scope")),
-                _ => false,
-            };
         let mut sent = Sent::of(result);
         // An observation needs no run scope: routing matches it to its admission by id.
         // The run's scope can be gone by the time it is sent (a provider's child session
         // freed after its run), and a scoped send that can't be carried would then hold
-        // every observation behind it. Such a row goes out without the scope; if routing
-        // is away for that send too, the row waits as any other.
-        if scope_gone {
+        // every observation behind it. So a scoped send that reaches nothing is tried once
+        // more without the scope; if routing is away for that send too, the row waits as
+        // any other.
+        if let Some(scope) = scope.filter(|_| matches!(sent, Sent::Away(_))) {
             let unscoped = tokio::select! {
                 biased;
                 result = tokio::time::timeout(
@@ -3469,6 +3470,10 @@ async fn send_observations(
             if !matches!(retried, Sent::Away(_)) {
                 tracing::warn!(target: "routing", event_id = %observation.event_id, kind = %observation.kind,
                     "an account observation couldn't be sent under its run's scope; sent without it");
+                gone_scopes.push(scope.clone());
+                if gone_scopes.len() > 256 {
+                    gone_scopes.remove(0);
+                }
             }
             sent = retried;
         }
