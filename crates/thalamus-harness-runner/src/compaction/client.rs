@@ -15,8 +15,8 @@ pub enum Error {
     Malformed,
     Describe(Vec<String>),
     Invalid(String),
-    /// The provider refused the request itself as invalid (`invalid_params`). Sending
-    /// the same request again can't change that, so callers stop retrying it.
+    /// The provider refused the request with `invalid_params`, or with a code the
+    /// caller explicitly asked to interpret.
     Refused {
         code: String,
         message: String,
@@ -29,6 +29,17 @@ pub enum Error {
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn request(&self, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, Error>;
+
+    /// Keep a module refusal the caller handles, without logging it as a failure.
+    /// All other failures are handled as on a regular request.
+    async fn request_with_refusal(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
+        _code: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
+        self.request(body, budget).await
+    }
 }
 
 /// Which of a module's surfaces a route opens: a provider's role ops (compaction,
@@ -73,9 +84,18 @@ impl SubcTransport {
 #[async_trait]
 impl Transport for SubcTransport {
     async fn request(&self, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, Error> {
+        self.request_with_refusal(body, budget, None).await
+    }
+
+    async fn request_with_refusal(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
+        code: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
         self.attempt(body, budget)
             .await
-            .map_err(|error| self.failure(error))
+            .map_err(|error| failure(&self.provider, error, code))
     }
 }
 
@@ -107,27 +127,28 @@ impl SubcTransport {
         };
         self.consumer.call(target, binding, body, options).await
     }
+}
 
-    fn failure(&self, error: subc_client_rs::CallError) -> Error {
-        // A provider's own `invalid_params` is definitive. Everything else, the
-        // daemon's failures and any other provider code included, reads as
-        // unavailable and may be retried; the reason is kept in the log.
-        if let subc_client_rs::CallError::Module(body) = &error {
-            if body.code == "invalid_params" {
-                tracing::warn!(target: "compaction", reason = "provider_refused", provider = %self.provider, code = %body.code, refusal_message = %body.message, "compaction provider refused the request");
-                return Error::Refused {
-                    code: body.code.clone(),
-                    message: body.message.clone(),
-                };
+fn failure(provider: &str, error: subc_client_rs::CallError, code: Option<&str>) -> Error {
+    // Apart from refusals the caller handles, only `invalid_params` is definitive.
+    if let subc_client_rs::CallError::Module(body) = &error {
+        let handled = code == Some(body.code.as_str());
+        if handled || body.code == "invalid_params" {
+            if !handled {
+                tracing::warn!(target: "compaction", reason = "provider_refused", %provider, code = %body.code, refusal_message = %body.message, "compaction provider refused the request");
             }
+            return Error::Refused {
+                code: body.code.clone(),
+                message: body.message.clone(),
+            };
         }
-        if self.provider == "astrocyte" {
-            tracing::info!(target: "runner", reason = "provider_call_failed", provider = %self.provider, error = %error, "billing watermark provider call failed");
-        } else {
-            tracing::warn!(target: "compaction", reason = "provider_call_failed", provider = %self.provider, error = %error, "compaction provider call failed");
-        }
-        Error::Unavailable
     }
+    if provider == "astrocyte" {
+        tracing::info!(target: "runner", reason = "provider_call_failed", %provider, %error, "billing watermark provider call failed");
+    } else {
+        tracing::warn!(target: "compaction", reason = "provider_call_failed", %provider, %error, "compaction provider call failed");
+    }
+    Error::Unavailable
 }
 
 pub struct Client {
@@ -216,6 +237,15 @@ struct LazyTransport {
 #[async_trait]
 impl Transport for LazyTransport {
     async fn request(&self, body: Vec<u8>, budget: Duration) -> Result<Vec<u8>, Error> {
+        self.request_with_refusal(body, budget, None).await
+    }
+
+    async fn request_with_refusal(
+        &self,
+        body: Vec<u8>,
+        budget: Duration,
+        code: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
         use crate::runner::daemon_upgrade::Budget;
         self.routes
             .upgrade
@@ -231,8 +261,8 @@ impl Transport for LazyTransport {
             })
             .await
             .map_err(|error| {
-                if let Some(consumer) = self.routes.consumer.get() {
-                    self.for_consumer(consumer.clone()).failure(error)
+                if self.routes.consumer.get().is_some() {
+                    failure(&self.provider, error, code)
                 } else {
                     Error::Unavailable
                 }
@@ -306,10 +336,65 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn the_shared_route_binds_no_session() {
         let binding = shared_compaction_binding();
         assert_eq!(binding.harness, "runner");
         assert!(binding.session.is_empty());
+    }
+
+    #[test]
+    fn only_a_matching_opt_in_module_refusal_is_kept_without_warning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::{layer::Context, prelude::*, Layer};
+
+        struct Warnings(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> Layer<S> for Warnings {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                if event.metadata().level() == &tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(Warnings(warnings.clone()));
+        let refusal = |code| {
+            subc_client_rs::CallError::Module(subc_protocol::ErrorBody::new(code, "refused"))
+        };
+        let kept = |code: &str| Error::Refused {
+            code: code.into(),
+            message: "refused".into(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let handled = Some("no_coverage");
+            assert_eq!(
+                failure("provider", refusal("no_coverage"), handled),
+                kept("no_coverage")
+            );
+            assert_eq!(warnings.load(Ordering::Relaxed), 0);
+
+            assert_eq!(
+                failure("provider", refusal("no_coverage"), None),
+                Error::Unavailable
+            );
+            assert_eq!(
+                failure("provider", refusal("different_code"), handled),
+                Error::Unavailable
+            );
+            assert_eq!(
+                failure("provider", refusal("invalid_params"), handled),
+                kept("invalid_params")
+            );
+            let route_error = subc_client_rs::CallError::RouteDead(Box::new(
+                subc_protocol::ErrorBody::new("no_coverage", "route died"),
+            ));
+            assert_eq!(
+                failure("provider", route_error, handled),
+                Error::Unavailable
+            );
+            assert_eq!(warnings.load(Ordering::Relaxed), 4);
+        });
     }
 }

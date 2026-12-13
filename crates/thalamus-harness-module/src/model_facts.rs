@@ -215,6 +215,13 @@ impl Snapshot {
                 }
             }
         }
+        // The disclosures determine which models belong to each sign-in method,
+        // even when a plane has no overrides for them.
+        let mut sign_ins = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for ((_, method), ids) in &planes {
+            let rows = sign_ins.entry(method.clone()).or_default();
+            rows.extend(ids.iter().map(|id| (id.clone(), Map::new())));
+        }
         let facts = FactsFile {
             schema: 1,
             catalog_version: ordinary.catalog_version,
@@ -224,7 +231,7 @@ impl Snapshot {
                 .iter()
                 .map(|(id, row)| (id.clone(), project(row, None, |fact| fact.plugin)))
                 .collect(),
-            sign_ins: Default::default(),
+            sign_ins,
         };
         Self {
             ordinary,

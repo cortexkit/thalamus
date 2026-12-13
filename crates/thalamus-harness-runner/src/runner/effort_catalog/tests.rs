@@ -79,6 +79,67 @@ impl Transport for Fusiform {
 }
 
 #[tokio::test]
+async fn uncovered_plane_counts_as_a_catalog_answer_not_an_outage() {
+    use std::sync::atomic::AtomicUsize;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::{layer::Context, prelude::*, Layer};
+
+    struct Warnings(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> Layer<S> for Warnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if event.metadata().target() == "remote_availability"
+                && event.metadata().level() == &tracing::Level::WARN
+            {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    struct PlaneRefusal;
+    #[async_trait::async_trait]
+    impl Transport for PlaneRefusal {
+        async fn request(&self, _: Vec<u8>, _: Duration) -> Result<Vec<u8>, Error> {
+            Err(Error::Unavailable)
+        }
+
+        async fn request_with_refusal(
+            &self,
+            _: Vec<u8>,
+            _: Duration,
+            code: Option<&str>,
+        ) -> Result<Vec<u8>, Error> {
+            assert_eq!(code, Some("no_coverage"));
+            Err(Error::Refused {
+                code: "no_coverage".into(),
+                message: "no billing plane declared".into(),
+            })
+        }
+    }
+
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(Warnings(warnings.clone()));
+    let catalog = Catalog::new(Arc::new(PlaneRefusal));
+    async {
+        let plane = json!({"provider_id": "some-provider", "auth_method": "some-method"});
+        assert!(matches!(
+            catalog.get_plane(plane.clone()).await,
+            Some(PlaneRead::Uncovered)
+        ));
+        assert_eq!(warnings.load(Ordering::Relaxed), 0);
+        assert!(catalog.get(json!({})).await.is_none());
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            catalog.get_plane(plane).await,
+            Some(PlaneRead::Uncovered)
+        ));
+        assert!(catalog.get(json!({})).await.is_none());
+        assert_eq!(warnings.load(Ordering::Relaxed), 2);
+    }
+    .with_subscriber(subscriber)
+    .await;
+}
+
+#[tokio::test]
 async fn media_catalog_facts_freeze_for_the_route_and_absence_is_unknown() {
     let harness = stand_in::fixture();
     start(&harness).await;

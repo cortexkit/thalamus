@@ -2,6 +2,7 @@ use super::{append_page, cache, Snapshot};
 use crate::Error;
 use fusiform_protocol::CatalogGetResponse;
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -82,8 +83,8 @@ pub(super) fn read_snapshot(dir: &Path) -> Result<Snapshot, Error> {
     for path in paths {
         let reply: CatalogGetResponse = serde_json::from_slice(&fs::read(&path)?)
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        if reply.plane.is_some() {
-            planes.push(reply);
+        if let Some(plane) = reply.plane.clone() {
+            planes.push((path, plane, reply));
         } else if let Some(first) = &mut ordinary {
             append_page(first, reply)?;
         } else {
@@ -95,12 +96,22 @@ pub(super) fn read_snapshot(dir: &Path) -> Result<Snapshot, Error> {
         return Err("missing ordinary catalog.get page".into());
     }
     let mut snapshot = Snapshot::new(ordinary);
-    for reply in planes {
-        let plane = reply.plane.as_ref().unwrap().clone();
-        snapshot.add_plane(&plane.provider_id, &plane.auth_method, reply)?;
-    }
-    if !snapshot.planes.is_empty() {
-        return Err("missing catalog.get reply for a login plane".into());
+    let mut seen = BTreeSet::new();
+    for (path, plane, reply) in planes {
+        let key = (plane.provider_id, plane.auth_method);
+        if !seen.insert(key.clone()) {
+            return Err(format!("repeated catalog plane: {}/{}", key.0, key.1).into());
+        }
+        if !snapshot.planes.contains_key(&key) {
+            eprintln!(
+                "{SUBCOMMAND}: skipping undisclosed catalog plane {}/{} ({})",
+                key.0,
+                key.1,
+                path.display()
+            );
+            continue;
+        }
+        snapshot.add_plane(&key.0, &key.1, reply)?;
     }
     Ok(snapshot)
 }

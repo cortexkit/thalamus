@@ -20,6 +20,90 @@ fn base() -> Value {
     serde_json::from_slice(&fs::read(vectors().join("base.json")).unwrap()).unwrap()
 }
 
+pub(super) fn recorded_login_planes() -> (Value, Value, Value) {
+    // Selected rows from the catalog at version 1797123960252.
+    let response = |resolved_at_ms: i64, models| {
+        json!({
+            "source": "models.dev", "catalog_version": 1797123960252_i64,
+            "resolved_at_ms": resolved_at_ms, "models": models
+        })
+    };
+    let mut ordinary = response(
+        1797129490019,
+        json!({
+            "google/antigravity-gemini-4-neon": {"limit.context": 524288, "limit.output": 65536},
+            "openai/gpt-6.3-astra": {"limit.context": 1050000, "limit.output": 128000},
+            "openai/chat-latest": {"limit.context": 400000},
+            "anthropic/claude-opus-5-5": {"limit.context": 1000000}
+        }),
+    );
+    ordinary["login_methods"] = json!([
+        {"model": "google/antigravity-gemini-4-neon", "auth_methods": ["antigravity"],
+            "source_ref": "https://antigravity.google/docs/models#gemini-4-neon", "review_by_ms": 1800835200000_i64},
+        {"model": "openai/gpt-6.3-astra", "auth_methods": ["apikey", "chatgpt"],
+            "source_ref": "https://developers.openai.com/codex/models?surface=cli", "review_by_ms": 1802131200000_i64}
+    ]);
+    let mut chatgpt = response(
+        1797129490984,
+        json!({
+            "openai/gpt-6.3-astra": {"limit.context": 872000, "limit.output": 128000},
+            "openai/chat-latest": {"limit.context": 400000}
+        }),
+    );
+    chatgpt["plane"] =
+        json!({"provider_id": "openai", "auth_method": "chatgpt", "kind": "quota_proxy"});
+    let mut oauth = response(
+        1797129491028,
+        json!({"anthropic/claude-opus-5-5": {"limit.context": 1000000}}),
+    );
+    oauth["plane"] =
+        json!({"provider_id": "anthropic", "auth_method": "oauth", "kind": "quota_proxy"});
+    (ordinary, chatgpt, oauth)
+}
+
+fn write_reply(dir: &Path, name: &str, reply: &Value) {
+    fs::write(dir.join(name), serde_json::to_vec(reply).unwrap()).unwrap();
+}
+
+#[test]
+fn offline_render_uses_disclosed_planes_and_leaves_missing_ones_uncovered() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (ordinary, chatgpt, oauth) = recorded_login_planes();
+    write_reply(scratch.path(), "01-ordinary.json", &ordinary);
+    write_reply(scratch.path(), "chatgpt.json", &chatgpt);
+    write_reply(scratch.path(), "oauth.json", &oauth);
+
+    let facts =
+        serde_json::to_value(command::read_snapshot(scratch.path()).unwrap().facts).unwrap();
+    assert_eq!(
+        facts["sign_ins"],
+        json!({
+            "antigravity": {"google/antigravity-gemini-4-neon": {}},
+            "apikey": {"openai/gpt-6.3-astra": {}},
+            "chatgpt": {"openai/gpt-6.3-astra": {"limit": {"context": 872000}}}
+        })
+    );
+    assert_eq!(
+        facts["models"]["google/antigravity-gemini-4-neon"]["limit"],
+        json!({"context": 524288, "output": 65536})
+    );
+}
+
+#[test]
+fn offline_render_rejects_repeated_planes_even_if_undisclosed() {
+    let (ordinary, chatgpt, oauth) = recorded_login_planes();
+    for (name, reply) in [("openai/chatgpt", chatgpt), ("anthropic/oauth", oauth)] {
+        let scratch = tempfile::tempdir().unwrap();
+        write_reply(scratch.path(), "01-ordinary.json", &ordinary);
+        write_reply(scratch.path(), "first.json", &reply);
+        write_reply(scratch.path(), "second.json", &reply);
+        let Err(error) = command::read_snapshot(scratch.path()) else {
+            panic!("accepted repeated plane {name}");
+        };
+        assert_eq!(error.to_string(), format!("repeated catalog plane: {name}"));
+    }
+}
+
 #[test]
 fn pinned_protocol_fact_keys_match_the_exported_fields() {
     let pinned: BTreeSet<_> = fusiform_protocol::SERVED_FACTS

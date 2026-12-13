@@ -3,7 +3,7 @@
 use super::{
     plan_notes::RunStart, Refusal, RunRecord, Runner, SendRecord, SendState, SessionRecord,
 };
-use crate::compaction::client::Transport;
+use crate::compaction::client::{Error, Transport};
 use cortexkit_role_compaction::media::{MediaCount, MediaKind, MediaLimits, MediaLongEdge};
 use fusiform_protocol::{CatalogGetResponse, StatusResponse};
 use serde::de::DeserializeOwned;
@@ -31,11 +31,17 @@ pub const MODULE: &str = "fusiform";
 const POLL: Duration = Duration::from_secs(15 * 60);
 const READ_BUDGET: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
+const NO_COVERAGE: &str = "no_coverage";
 
 pub struct Catalog {
     transport: Arc<dyn Transport>,
     state: Mutex<State>,
     outage: crate::remote_outage::Outage,
+}
+
+pub enum PlaneRead {
+    Covered(Box<CatalogGetResponse>),
+    Uncovered,
 }
 
 #[async_trait::async_trait]
@@ -347,6 +353,21 @@ impl Catalog {
 
     pub async fn get(&self, arguments: Value) -> Option<CatalogGetResponse> {
         self.call("catalog.get", arguments).await
+    }
+
+    pub async fn get_plane(&self, arguments: Value) -> Option<PlaneRead> {
+        let body = tool_call_body("catalog.get", arguments);
+        let reply = self
+            .transport
+            .request_with_refusal(body, READ_BUDGET, Some(NO_COVERAGE))
+            .await;
+        if matches!(&reply, Err(Error::Refused { code, .. }) if code == NO_COVERAGE) {
+            // The catalog answered: it has no facts for this billing plane.
+            self.outage.observe("Fusiform", true);
+            return Some(PlaneRead::Uncovered);
+        }
+        self.catalog_answer(reply.ok())
+            .map(|reply| PlaneRead::Covered(Box::new(reply)))
     }
 
     async fn call<T: DeserializeOwned>(&self, name: &str, arguments: Value) -> Option<T> {

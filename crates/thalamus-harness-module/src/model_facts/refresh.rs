@@ -2,7 +2,7 @@ use super::{append_page, cache, Snapshot, FACTS};
 use crate::{config::LaunchConfig, holder_launch::compat::Compat, Error};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::SystemTime};
-use thalamus_harness_runner::runner::effort_catalog::{Catalog, VersionObserver};
+use thalamus_harness_runner::runner::effort_catalog::{Catalog, PlaneRead, VersionObserver};
 
 pub(crate) struct Refresh {
     root: PathBuf,
@@ -138,9 +138,13 @@ async fn read_snapshot(catalog: &Catalog) -> Option<Snapshot> {
             let mut arguments = args();
             arguments["provider_id"] = json!(provider);
             arguments["auth_method"] = json!(method);
-            let reply = catalog.get(arguments).await?;
-            if snapshot.add_plane(&provider, &method, reply).is_err() {
-                continue 'read;
+            match catalog.get_plane(arguments).await? {
+                PlaneRead::Covered(reply) => {
+                    if snapshot.add_plane(&provider, &method, *reply).is_err() {
+                        continue 'read;
+                    }
+                }
+                PlaneRead::Uncovered => {}
             }
         }
         return Some(snapshot);
@@ -154,7 +158,8 @@ mod tests {
     use crate::compaction::client::{Error as TransportError, Transport};
     use std::{collections::VecDeque, sync::Mutex, time::Duration};
 
-    struct Replies(Mutex<VecDeque<(Value, Value)>>);
+    type Reply = (Value, Result<Value, TransportError>);
+    struct Replies(Mutex<VecDeque<Reply>>);
     struct Unavailable;
 
     #[async_trait::async_trait]
@@ -177,7 +182,7 @@ mod tests {
                 serde_json::from_slice::<Value>(&body).unwrap(),
                 json!({"name":"catalog.get", "arguments":request})
             );
-            Ok(serde_json::to_vec(&reply).unwrap())
+            reply.map(|reply| serde_json::to_vec(&reply).unwrap())
         }
     }
 
@@ -196,9 +201,9 @@ mod tests {
         let mut old = page(42, "openai/older");
         old["next_page_token"] = json!("stale");
         let replies = Arc::new(Replies(Mutex::new(VecDeque::from([
-            (first.clone(), old),
-            (continuation, page(43, "openai/not-a-complete-answer")),
-            (first, page(43, "openai/current")),
+            (first.clone(), Ok(old)),
+            (continuation, Ok(page(43, "openai/not-a-complete-answer"))),
+            (first, Ok(page(43, "openai/current"))),
         ]))));
         let snapshot = read_snapshot(&Catalog::new(replies.clone())).await.unwrap();
         assert_eq!(snapshot.facts.catalog_version, 43);
@@ -207,6 +212,86 @@ mod tests {
             ["openai/current"]
         );
         assert!(replies.0.lock().unwrap().is_empty());
+    }
+
+    fn plane_request(provider: &str, method: &str) -> Value {
+        let mut request = args();
+        request["provider_id"] = json!(provider);
+        request["auth_method"] = json!(method);
+        request
+    }
+
+    #[tokio::test]
+    async fn uncovered_antigravity_plane_does_not_prevent_publishing_chatgpt_overrides() {
+        let (ordinary, chatgpt, _) = super::super::tests::recorded_login_planes();
+        let mut first = args();
+        first["paged"] = json!(true);
+        let apikey = json!({
+            "source": "models.dev", "catalog_version": ordinary["catalog_version"],
+            "resolved_at_ms": ordinary["resolved_at_ms"],
+            "plane": {"provider_id": "openai", "auth_method": "apikey", "kind": "upstream"},
+            "models": {"openai/gpt-6.3-astra": ordinary["models"]["openai/gpt-6.3-astra"]}
+        });
+        let replies = Arc::new(Replies(Mutex::new(VecDeque::from([
+            (first, Ok(ordinary)),
+            (
+                plane_request("google", "antigravity"),
+                Err(TransportError::Refused {
+                    code: "no_coverage".into(),
+                    message: "no billing plane declared for (google, antigravity)".into(),
+                }),
+            ),
+            (plane_request("openai", "apikey"), Ok(apikey)),
+            (plane_request("openai", "chatgpt"), Ok(chatgpt)),
+        ]))));
+        let root = tempfile::tempdir().unwrap();
+        let config = Arc::new(LaunchConfig {
+            model_facts_enabled: true,
+            ..Default::default()
+        });
+        let compat = Arc::new(crate::wire::start_compat(root.path(), config.clone()));
+        let mut refresh = Refresh::new(root.path().to_path_buf(), config, compat.clone()).unwrap();
+        refresh.check(&Catalog::new(replies.clone()), None).await;
+        let paths = compat
+            .model_paths()
+            .expect("model facts were not published");
+        let facts: Value = serde_json::from_slice(&std::fs::read(paths.facts).unwrap()).unwrap();
+        assert_eq!(
+            facts["sign_ins"],
+            json!({
+                "antigravity": {"google/antigravity-gemini-4-neon": {}},
+                "apikey": {"openai/gpt-6.3-astra": {}},
+                "chatgpt": {"openai/gpt-6.3-astra": {"limit": {"context": 872000}}}
+            })
+        );
+        assert_eq!(
+            facts["models"]["openai/gpt-6.3-astra"]["limit"]["context"],
+            1050000
+        );
+        assert!(replies.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn plane_failures_other_than_no_coverage_abort_the_snapshot() {
+        for error in [
+            TransportError::Unavailable,
+            TransportError::Refused {
+                code: "invalid_params".into(),
+                message: "invalid plane request".into(),
+            },
+        ] {
+            let (ordinary, _, _) = super::super::tests::recorded_login_planes();
+            let mut first = args();
+            first["paged"] = json!(true);
+            let replies = Arc::new(Replies(Mutex::new(VecDeque::from([
+                (first, Ok(ordinary)),
+                (plane_request("google", "antigravity"), Err(error)),
+            ]))));
+            assert!(read_snapshot(&Catalog::new(replies.clone()))
+                .await
+                .is_none());
+            assert!(replies.0.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
