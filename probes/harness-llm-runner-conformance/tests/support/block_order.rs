@@ -257,9 +257,14 @@ pub(super) async fn observe(
         .and_then(|frame| frame["event"]["mid"].as_str())
         .ok_or_else(|| error("tool start has no mid"))?
         .to_owned();
+    let capture =
+        std::env::var_os("KIT_BLOCK_ORDER_CAPTURE").filter(|_| name == "block_order_storage");
+    let hold_for_capture = subject.host == Host::ClaudeCode && capture.is_some();
     // OpenCode 2 stores its assistant and tool result together, after the tool
-    // returns. Pi and Claude Code can store the assistant while it is still running.
-    subject.release_tool_call(&arguments).await?;
+    // returns. Claude Code can replay the stored call while it is still running.
+    if !hold_for_capture {
+        subject.release_tool_call(&arguments).await?;
+    }
     through(
         &mut live,
         &mut frames,
@@ -307,9 +312,7 @@ pub(super) async fn observe(
             ),
         }
     }
-    if let Some(directory) =
-        std::env::var_os("KIT_BLOCK_ORDER_CAPTURE").filter(|_| name == "block_order_storage")
-    {
+    if let Some(directory) = capture {
         let dir = std::path::PathBuf::from(directory);
         std::fs::create_dir_all(&dir).map_err(error)?;
         let host = subject.host.harness();
@@ -328,16 +331,34 @@ pub(super) async fn observe(
                 error.message
             ),
         }
-        if subject.host == Host::ClaudeCode {
-            // Claude Code can finish writing its journal after the first read.
-            // Keep the facts from both reads so a replay can be compared with the
-            // message shape the runner serves after that write.
-            sample["read_after_replay"] = request(
+        if hold_for_capture {
+            subject.release_tool_call(&arguments).await?;
+            through(
+                &mut live,
+                &mut Vec::new(),
+                "the Claude Code run after tool release",
+                |frames| {
+                    frames
+                        .iter()
+                        .any(|frame| frame["event"]["type"] == "run_finished")
+                },
+            )
+            .await?;
+            // Claude Code may replace the reply it wrote in its session file.
+            // Keep the reads from both sides of tool release and check the same
+            // call after completion.
+            sample["read_after_completion"] = request(
                 &route,
                 "session.read",
                 json!({"include_display_facts":true,"media":"descriptors"}),
             )
             .await?;
+            if let Err(error) = cursor_sample(subject, handle, session, &opts, live_call).await {
+                eprintln!(
+                    "KIT_BLOCK_ORDER_LATE_CURSOR_UNAVAILABLE {host}: {}",
+                    error.message
+                );
+            }
         }
         std::fs::write(
             dir.join(format!("{host}-{name}.json")),
