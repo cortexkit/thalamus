@@ -203,7 +203,7 @@ test("a turn's lifecycle reaches the module named by the entries Pi stored", asy
   });
   assert.deepEqual(types(), ["message_started entry-1", "message_finished entry-1",
     "message_started entry-2", "message_finished entry-2"]);
-  assert.equal(pi.module.calls.events.some((frame) => /^run_/.test(frame.event.type)), false,
+  assert.equal(pi.module.calls.events.some((frame) => /^run_/.test(frame.event?.type ?? "")), false,
     "runs are the runner's to report");
   assert.deepEqual(pi.errors, []);
 });

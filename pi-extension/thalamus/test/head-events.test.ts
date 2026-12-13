@@ -24,7 +24,10 @@ function rig(options: Partial<Parameters<typeof createEvents>[0]> = {}) {
     ...options,
   }) as TestEvents;
   return { events, posts, ids,
-    frames: () => posts.flatMap((post) => post.batch),
+    // Controls and display; block starts have their own view (`blocks`).
+    frames: () => posts.flatMap((post) => post.batch).filter((item) => item.kind !== "block_started"),
+    blocks: () => posts.flatMap((post) => post.batch).filter((item) => item.kind === "block_started"),
+    all: () => posts.flatMap((post) => post.batch),
     async drain() {
       while (scheduled.length) { scheduled.shift()!(); await setImmediate(); }
       await events.queue.flush();
@@ -39,7 +42,7 @@ function update(events: TestEvents, message: AgentMessage, part: number, delta: 
     type: thinking ? "thinking_delta" : "text_delta", contentIndex: part, delta,
   } });
 }
-const types = (frames: Observed[]) => frames.map((frame) => frame.event.type);
+const types = (frames: Observed[]) => frames.map((frame) => frame.kind === "block_started" ? "block_started" : frame.event.type);
 
 test("attach_replay_orders_controls_before_display_reset_and_absolute_parts", async () => {
   const r = rig(), message = assistant();
@@ -108,9 +111,9 @@ test("one_seq_spans_control_and_display_lanes_and_attach", async () => {
   await r.drain();
   r.events.attach();
   await r.drain();
-  const frames = r.frames();
+  const frames = r.all();
   assert.deepEqual(frames.map((item) => item.seq), frames.map((_, index) => index + 1));
-  assert.deepEqual(new Set(frames.map((item) => item.kind)), new Set(["control", "display"]));
+  assert.deepEqual(new Set(frames.map((item) => item.kind)), new Set(["control", "display", "block_started"]));
   assert.equal(new Set(frames.map((item) => item._source.id)).size, 1);
   assert.deepEqual(frames.map((item) => item._source.seq), frames.map((item) => item.seq));
   r.events.close();
@@ -408,9 +411,9 @@ test("failed_posts_retry_controls_and_rebuild_display_through_shared_batching", 
   assert.equal(attempts, 3);
   assert.equal(accepted.length, 2);
   assert.deepEqual(types(accepted[0].batch), ["message_started"]);
-  assert.deepEqual(types(accepted[1].batch), ["display_reset", "text_delta"]);
+  assert.deepEqual(types(accepted[1].batch), ["display_reset", "block_started", "text_delta"]);
   assert.deepEqual(types(accepted.flatMap((batch) => batch.batch)),
-    ["message_started", "display_reset", "text_delta"]);
+    ["message_started", "display_reset", "block_started", "text_delta"]);
   r.events.close();
 });
 
@@ -458,4 +461,93 @@ test("registrar_leaves_unattached_sessions_alone_and_replaces_and_closes_streams
   assert.equal(registration.events("pi-session"), undefined);
   await created[1].drain();
   assert.equal(created[1].posts.length, 0, "shutdown closes the scheduled queue");
+});
+
+// Pi's start update for one slot: `partial` is the reply so far.
+function start(events: TestEvents, message: AgentMessage, type: string, contentIndex: number, partial?: AgentMessage) {
+  events.messageUpdate({ message, assistantMessageEvent: { type, contentIndex, partial } });
+}
+// A block start as the runner reads it: flat, without the stream's sequence fields.
+const starts = (frames: Observed[]) => frames.map(({ seq: _seq, _source: _s, _snapshot: _n, ...item }) => item);
+
+test("block_starts_announce_each_slot_once_in_pis_order_before_its_text", async () => {
+  const r = rig(), message = assistant();
+  r.events.agentStart();
+  r.events.messageStart({ message });
+  const partial = fake<AgentMessage>({ role: "assistant", stopReason: "stop", content: [
+    { type: "thinking", thinking: "" }, { type: "toolCall", id: "toolu_1", name: "read", arguments: {} },
+    { type: "text", text: "" }] });
+  start(r.events, message, "thinking_start", 0, partial);
+  update(r.events, message, 0, "hmm", true);
+  start(r.events, message, "toolcall_start", 1, partial);
+  start(r.events, message, "text_start", 2, partial);
+  start(r.events, message, "text_start", 2, partial);
+  update(r.events, message, 2, "done");
+  await r.drain();
+  // The message_started control waits for Pi's stored id; live frames go under the live id.
+  const live = r.frames()[0].event.live_id;
+  assert.deepEqual(types(r.all()), ["block_started", "reasoning_delta", "block_started", "block_started", "text_delta"]);
+  assert.deepEqual(starts(r.blocks()), [
+    { kind: "block_started", part: "0", block: "reasoning", live_id: live },
+    { kind: "block_started", part: "1", block: "tool_call", tool_call_id: "toolu_1", name: "read", live_id: live },
+    { kind: "block_started", part: "2", block: "text", live_id: live },
+  ]);
+  assert.ok(r.blocks().every((item) => item.event === undefined), "block starts leave in the runner's flat form");
+  r.events.close();
+});
+
+test("a_delta_whose_start_was_missed_announces_its_block_from_the_delta", async () => {
+  const r = rig(), message = assistant();
+  r.events.agentStart();
+  r.ids.set(message, "a");
+  r.events.messageStart({ message });
+  update(r.events, message, 0, "Hel");
+  update(r.events, message, 0, "lo");
+  const partial = fake<AgentMessage>({ role: "assistant", stopReason: "stop",
+    content: [{ type: "text", text: "Hello" }, { type: "toolCall", id: "toolu_1", name: "say", arguments: {} }] });
+  r.events.messageUpdate({ message, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 1, delta: "{}", partial } });
+  await r.drain();
+  assert.deepEqual(starts(r.blocks()), [
+    { kind: "block_started", part: "0", block: "text", mid: "a" },
+    { kind: "block_started", part: "1", block: "tool_call", tool_call_id: "toolu_1", name: "say", mid: "a" },
+  ]);
+  const order = r.all().map((item) => item.kind === "block_started" ? `start ${item.part}` : `${item.event.type} ${item.event.part ?? ""}`.trim());
+  assert.deepEqual(order, ["message_started", "start 0", "text_delta 0", "text_delta 0", "start 1", "tool_input_delta 1"]);
+  r.events.close();
+});
+
+test("attach_reannounces_every_block_in_order_after_the_reset_and_before_text", async () => {
+  const r = rig(), message = assistant();
+  r.events.agentStart();
+  r.ids.set(message, "a");
+  r.events.messageStart({ message });
+  const partial = fake<AgentMessage>({ role: "assistant", stopReason: "stop", content: [
+    { type: "text", text: "" }, { type: "toolCall", id: "toolu_1", name: "read", arguments: {} }, { type: "text", text: "" }] });
+  start(r.events, message, "text_start", 0, partial);
+  start(r.events, message, "toolcall_start", 1, partial);
+  start(r.events, message, "text_start", 2, partial);
+  update(r.events, message, 2, "after");
+  await r.drain();
+  r.posts.length = 0;
+  r.events.attach();
+  await r.drain();
+  const display = r.all().filter((item) => item.kind !== "control")
+    .map((item) => item.kind === "block_started" ? `start ${item.part}` : `${item.event.type} ${item.event.part ?? ""}`.trim());
+  // The empty first text and the tool call have no words, and are announced all the same.
+  assert.deepEqual(display, ["display_reset", "start 0", "start 1", "start 2", "text_delta 2"]);
+  r.events.close();
+});
+
+test("words_found_only_in_the_whole_reply_follow_its_earlier_blocks", async () => {
+  const r = rig();
+  const message = fake<AgentMessage>({ role: "assistant", stopReason: "stop", content: [
+    { type: "toolCall", id: "toolu_1", name: "read", arguments: {} }, { type: "text", text: "whole" }] });
+  r.events.agentStart();
+  r.ids.set(message, "a");
+  r.events.messageStart({ message });
+  await r.drain();
+  const order = r.all().map((item) => item.kind === "block_started" ? `start ${item.part} ${item.block}` : `${item.event.type}`);
+  assert.deepEqual(order, ["message_started", "start 0 tool_call", "start 1 text", "text_delta"]);
+  assert.equal(r.blocks()[0].tool_call_id, "toolu_1");
+  r.events.close();
 });

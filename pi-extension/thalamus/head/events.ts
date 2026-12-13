@@ -6,16 +6,21 @@ import type { HeadSession } from "./bootstrap.ts";
 import type { AgentMessage, AnyHook, ExtensionAPI, ExtensionContext } from "../host.ts";
 import type { EventsBody } from "../wire.ts";
 
-// One frame of the live stream: a durable lifecycle `control`, or `display` text, with
-// the event it carries and its place in the session's one sequence (`seq`).
+// One frame of the live stream: a durable lifecycle `control`, `display` text, or a
+// reply block's start (`block_started`), with the event it carries and its place in the
+// session's one sequence (`seq`). A block start leaves as the runner's flat form
+// (`prepare`); like display, it is rebuilt from the stream's state, never journaled.
 export type Frame = StreamEvent & {
-  kind: "control" | "display";
+  kind: "control" | "display" | "block_started";
   event: { type: string; mid?: string; live_id?: string; _arguments?: unknown; _result?: unknown; [field: string]: unknown };
   seq?: number;
   role?: string;
 };
+// A reply block the stream announced, by content index: its display kind and, for a
+// tool call, the call's id and tool.
+type BlockStart = { block: string; tool_call_id?: string; name?: string };
 // What the stream knows of one message: the entry id Pi stored it under once known, its
-// temporary live id, and its streamed text by content part.
+// temporary live id, its announced blocks, and its streamed text by content part.
 type MessageState = {
   message: AgentMessage;
   mid: string | undefined;
@@ -23,6 +28,7 @@ type MessageState = {
   liveUsed: boolean;
   startedSent: boolean;
   ended: boolean;
+  blocks: Map<string, BlockStart>;
   parts: Map<string, { type: string; text: string; call?: string; name?: string }>;
 };
 // Pi's message and tool events, as far as the stream reads them.
@@ -33,7 +39,14 @@ type TurnEvent = { message?: AgentMessage; messageEntryId?: string; toolResults?
 // The entry id Pi stored a message under, found from the session (compose.ts).
 type Identify = (message: AgentMessage, ctx: ExtensionContext) => string | undefined;
 
-const display = (frame: Frame) => frame.kind === "display";
+const display = (frame: Frame) => frame.kind !== "control";
+// Pi's per-block start updates and the display kind each opens. Pi puts each start
+// before any content of its slot, at the slot's own `contentIndex`.
+const STARTS: Record<string, string> = { text_start: "text", thinking_start: "reasoning", toolcall_start: "tool_call" };
+// The block a delta writes into, for a delta whose start the stream missed.
+const DELTA_BLOCKS: Record<string, string> = { text_delta: "text", reasoning_delta: "reasoning", tool_input_delta: "tool_call" };
+// The display kind of a stored content slot, as the runner's Pi projection shows it.
+const SLOT_BLOCKS: Record<string, string> = { text: "text", thinking: "reasoning", toolCall: "tool_call", image: "file" };
 
 // Pi stores the tool's content on the result message. Like the Pi display row,
 // count its text blocks concatenated in order, without separators or attachments.
@@ -70,6 +83,10 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
   const number = (item: Frame): Frame => ({ ...item, seq: ++sequence });
 
   function prepare(item: Frame): Frame {
+    if (item.kind === "block_started") {
+      const { event: { type: _type, ...start }, ...frame } = item;
+      return { ...frame, ...start } as unknown as Frame;
+    }
     const { _arguments, _result, ...event }: Frame["event"] = item.event;
     if (Object.hasOwn(item.event, "_arguments")) {
       event.arguments = JSON.stringify(_arguments);
@@ -92,11 +109,18 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
     const result = [frame("display", { type: "display_reset" })];
     for (const state of states()) {
       if (state.ended || state.message.role !== "assistant") continue;
+      result.push(...starts(state).map((item) => ({ ...item, event: { ...item.event, ...key(state) } })));
       for (const [part, value] of state.parts) {
         if (value.text) result.push(frame("display", { ...replayed(part, value), ...key(state) }));
       }
     }
     return result;
+  }
+  // A reset withdraws every announcement, so a replay announces the message's blocks
+  // again, in content order, before any of its text.
+  function starts(state: MessageState) {
+    return [...state.blocks].sort(([a], [b]) => Number(a) - Number(b))
+      .map(([part, start]) => frame("block_started", { type: "block_started", part, ...start }));
   }
 
   // The batcher carries this stream's frames as its events.
@@ -188,7 +212,7 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
     }
     if (!state) {
       state = { message, mid: undefined, liveId: `live-${randomUUID()}`, liveUsed: false,
-        startedSent: false, ended: false, parts: new Map() };
+        startedSent: false, ended: false, blocks: new Map(), parts: new Map() };
       messages.set(message, state);
       if (message.role === "assistant") assistant = state;
       // The frame names a user or custom message's role, beside the event: a send stores
@@ -204,11 +228,41 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
   function bindPending(ctx: ExtensionContext) {
     for (const state of states()) if (!state.mid) bind(state.message, identify(state.message, ctx));
   }
+  // Announce a block once, before anything of it is shown. A delta whose start the
+  // stream never saw (it attached mid-reply) announces its block from the delta's kind.
+  function announce(state: MessageState, index: string | number | undefined, block: string, call?: unknown, name?: unknown) {
+    const part = String(index);
+    if (!/^(0|[1-9][0-9]*)$/.test(part) || state.blocks.has(part)) return;
+    const start: BlockStart = { block };
+    if (block === "tool_call" && typeof call === "string") {
+      start.tool_call_id = call;
+      if (typeof name === "string") start.name = name;
+    }
+    state.blocks.set(part, start);
+    emit("block_started", { type: "block_started", part, ...start }, state);
+  }
+  function blockStart(state: MessageState, index: number | undefined, block: string, partial: AgentMessage | undefined) {
+    const slot = typeof index === "number"
+      ? ((partial ?? state.message) as { content?: unknown[] }).content?.[index] as { type?: string; id?: unknown; name?: unknown } | undefined
+      : undefined;
+    if (block === "tool_call" && slot?.type === "toolCall") announce(state, index, block, slot.id, slot.name);
+    else announce(state, index, block);
+  }
+  function announceThrough(state: MessageState, content: readonly { type?: string }[], through: number) {
+    for (const [index, slot] of content.slice(0, through + 1).entries()) {
+      const block = SLOT_BLOCKS[slot.type ?? ""] ?? "other";
+      const call = slot as { id?: unknown; name?: unknown };
+      announce(state, index, block, call.id, call.name);
+    }
+  }
   function delta(state: MessageState, part: string | number | undefined, type: string, text: string) {
     part = String(part);
     const previous = state.parts.get(part)?.text ?? "";
     state.parts.set(part, { type, text: previous + text });
-    if (text) emit("display", { type, part, delta: text }, state);
+    if (text) {
+      announce(state, part, DELTA_BLOCKS[type]);
+      emit("display", { type, part, delta: text }, state);
+    }
   }
   // A tool call's arguments as the model writes them (`toolcall_delta`), named by the
   // call's id and tool, which Pi's message so far holds at that content index. Every chunk
@@ -220,6 +274,7 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
     const part = String(index);
     const previous = state.parts.get(part)?.text ?? "";
     state.parts.set(part, { type: "tool_input_delta", text: previous + text, call: call.id, name: call.name });
+    announce(state, part, "tool_call", call.id, call.name);
     emit("display", { type: "tool_input_delta", part, tool_call_id: call.id, tool_name: call.name, delta: text }, state);
   }
   function replayed(part: string, value: { type: string; text: string; call?: string; name?: string }) {
@@ -229,17 +284,22 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
   }
   function finalText(state: MessageState) {
     if (state.message.role !== "assistant") return;
-    for (const [index, part] of (state.message.content ?? []).entries()) {
+    const content = state.message.content ?? [];
+    for (const [index, part] of content.entries()) {
       const type = part.type === "text" ? "text_delta" : part.type === "thinking" ? "reasoning_delta" : null;
       if (!type) continue;
       const text = part.type === "text" ? part.text : (part as { thinking?: string }).thinking;
       const before = state.parts.get(String(index))?.text ?? "";
       if (typeof text !== "string" || text === before) continue;
+      // Words found only in the whole message (no live start for them) show after every
+      // earlier block of the message is announced, in the message's own order.
+      announceThrough(state, content, index);
       if (!text.startsWith(before)) {
         state.parts.set(String(index), { type, text });
         emit("display", { type: "display_reset" });
         for (const current of states()) {
           if (current.ended) continue;
+          for (const item of starts(current)) emit(item.kind, item.event, current);
           for (const [part, value] of current.parts) {
             if (value.text) emit("display", replayed(part, value), current);
           }
@@ -277,7 +337,9 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
       const state = stateFor(event.message, ctx);
       if (state.message.role !== "assistant") return;
       const update = event.assistantMessageEvent;
-      if (update?.type === "text_delta" || update?.type === "thinking_delta") {
+      if (update?.type && STARTS[update.type]) {
+        blockStart(state, update.contentIndex, STARTS[update.type], update.partial);
+      } else if (update?.type === "text_delta" || update?.type === "thinking_delta") {
         delta(state, update.contentIndex, update.type === "text_delta" ? "text_delta" : "reasoning_delta", update.delta!);
       } else if (update?.type === "toolcall_delta") {
         toolInput(state, update.contentIndex, update.delta ?? "", update.partial);
