@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 
-SOURCE = Path("crates/thalamus-harness-module/src")
+SOURCE = Path("crates/thalamus-harness-runner/src")
 HOSTS = {"claude_code", "opencode2", "pi_head", "pi_hosted"}
 LEX = re.compile(
     r'\s+|//[^\n]*|/\*|(?:b|c)?r(?P<hash>#{0,255})".*?"(?P=hash)'
@@ -88,6 +88,10 @@ def arguments(words: list[str]) -> list[list[str]]:
 def possibilities(words: list[str]) -> set[bool]:
     """Possible cfg values in a non-test build, across features and platforms."""
     if words == ["test"]:
+        return {False}
+    # The runner crate's test-seams feature is turned on only by the module crate's
+    # dev-dependency, so no shipped build compiles code gated on it.
+    if words == ["feature", "=", '"test-seams"']:
         return {False}
     if len(words) >= 3 and words[1] == "(" and words[-1] == ")":
         parts = [possibilities(part) for part in arguments(words[2:-1])]

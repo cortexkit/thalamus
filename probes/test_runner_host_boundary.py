@@ -54,6 +54,16 @@ class RunnerHostBoundary(unittest.TestCase):
             use crate::opencode2;
         """), {"claude_code", "opencode2"})
 
+    def test_only_the_dev_dependency_feature_counts_as_test_code(self):
+        self.assertEqual(hosts("""
+            #[cfg(any(test, feature = "test-seams"))]
+            use crate::pi_head;
+            #[cfg(feature = "test-seams")]
+            mod seams { use super::super::opencode2; }
+            #[cfg(any(feature = "test-seams", feature = "test-support"))]
+            use crate::claude_code;
+        """), {"claude_code"})
+
     def test_external_test_modules_are_excluded_by_cfg_not_their_names(self):
         with tempfile.TemporaryDirectory() as worktree:
             root = Path(worktree)
