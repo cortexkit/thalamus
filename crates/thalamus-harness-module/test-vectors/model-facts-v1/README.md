@@ -4,6 +4,7 @@ This example records the output of the offline renderer for the synthetic
 `catalog/` replies and `base.json`. The replies show two ordinary pages and two
 login planes. ChatGPT changes some limits and the persistent-reasoning flag;
 the other allowed ChatGPT model and the allowed OAuth model have no overrides.
+The ordinary GPT Example facts list effort names and a default effort string.
 The OpenCode list keeps the base-only model, adds catalog models under the base's
 OpenAI provider, and doesn't add the catalog-only provider. `SHA256SUMS` pins the
 inputs and the rendered files for plugin tests.

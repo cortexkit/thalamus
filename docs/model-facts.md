@@ -22,8 +22,8 @@ directory is `0700` and the files are `0444`.
       "name": "GPT Example",
       "limit": {"context": 1000000, "output": 128000, "input": 872000},
       "input_modalities": ["text", "image"],
-      "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high"]}],
-      "reasoning_default": {"type": "effort", "value": "medium"},
+      "reasoning_options": ["low", "medium", "high"],
+      "reasoning_default": "medium",
       "persistent_reasoning": true
     }
   },
@@ -35,16 +35,20 @@ directory is `0700` and the files are `0444`.
 
 Model keys are `provider_id/model_id` (split at the first slash). `models` is
 the ordinary catalog read; no login method applies. Thalamus copies only the
-listed fields, omitting facts that are absent or unknown (`null`). It preserves
-the order and contents of `reasoning_options` and doesn't infer a default or
-equate persistent mode with resending earlier reasoning.
+listed fields, omitting facts that are absent or unknown (`null`). For reasoning,
+`reasoning_options` lists the effort names in catalog order, and
+`reasoning_default` is the catalog's default effort name if supplied. Toggle
+options aren't exported. Without an effort option, both fields are absent.
+Thalamus doesn't infer a default or equate persistent mode with resending
+earlier reasoning.
 
 `sign_ins` is keyed by the catalog's login method IDs, such as `chatgpt`,
 `antigravity`, and `oauth`. For each provider, it lists the models explicitly
 assigned to that method by the catalog's upstream or curated allowlist. Models
 are still listed with `{}` when their plane changes no exported facts. The plane
 entry overrides only the facts it names, including individual members of
-`limit`; absent members don't replace the ordinary facts. `apikey` is normally
+`limit`; absent members don't replace the ordinary facts. The same effort-only
+format applies to plane overrides. `apikey` is normally
 unrestricted and appears only if the catalog supplies explicit rows for it.
 
 ### Plugin fallbacks

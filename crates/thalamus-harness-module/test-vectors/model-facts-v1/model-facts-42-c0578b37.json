@@ -28,19 +28,11 @@
       },
       "name": "GPT Example",
       "persistent_reasoning": true,
-      "reasoning_default": {
-        "type": "effort",
-        "value": "medium"
-      },
+      "reasoning_default": "medium",
       "reasoning_options": [
-        {
-          "type": "effort",
-          "values": [
-            "low",
-            "medium",
-            "high"
-          ]
-        }
+        "low",
+        "medium",
+        "high"
       ]
     },
     "openai/gpt-example-mini": {

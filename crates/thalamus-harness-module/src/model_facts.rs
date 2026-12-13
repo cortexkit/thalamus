@@ -18,12 +18,51 @@ mod tests;
 // These two served keys are newer than the pinned protocol's SERVED_FACTS list.
 const INPUT_LIMIT: &str = "limit.input";
 const PERSISTENT_REASONING: &str = "capability.persistent_reasoning";
+const REASONING_OPTIONS: &str = "capability.reasoning_options";
 
 struct Fact {
     catalog: &'static str,
     plugin: Option<&'static str>,
     opencode: Option<&'static str>,
-    valid: fn(&Value) -> bool,
+    projection: Projection,
+}
+
+enum Projection {
+    CopyIf(fn(&Value) -> bool),
+    EffortOptions,
+    EffortDefault,
+}
+
+impl Fact {
+    fn value<'a>(&self, row: &'a Row) -> Option<&'a Value> {
+        let value = row.get(self.catalog)?;
+        match self.projection {
+            Projection::CopyIf(valid) => valid(value).then_some(value),
+            Projection::EffortOptions => effort_options(value),
+            Projection::EffortDefault => {
+                effort_options(row.get(REASONING_OPTIONS)?)?;
+                if value.get("type")?.as_str()? != "effort" {
+                    return None;
+                }
+                value.get("value").filter(|value| value.is_string())
+            }
+        }
+    }
+}
+
+fn effort_options(value: &Value) -> Option<&Value> {
+    value
+        .as_array()?
+        .iter()
+        .filter(|option| option.get("type").and_then(Value::as_str) == Some("effort"))
+        .find_map(|option| {
+            let values = option.get("values")?;
+            values
+                .as_array()?
+                .iter()
+                .all(Value::is_string)
+                .then_some(values)
+        })
 }
 
 const FACTS: &[Fact] = &[
@@ -31,58 +70,58 @@ const FACTS: &[Fact] = &[
         catalog: "model.name",
         plugin: Some("name"),
         opencode: Some("name"),
-        valid: Value::is_string,
+        projection: Projection::CopyIf(Value::is_string),
     },
     Fact {
         catalog: "limit.context",
         plugin: Some("limit.context"),
         opencode: Some("limit.context"),
-        valid: Value::is_u64,
+        projection: Projection::CopyIf(Value::is_u64),
     },
     Fact {
         catalog: "limit.output",
         plugin: Some("limit.output"),
         opencode: Some("limit.output"),
-        valid: Value::is_u64,
+        projection: Projection::CopyIf(Value::is_u64),
     },
     Fact {
         catalog: INPUT_LIMIT,
         plugin: Some("limit.input"),
         opencode: Some("limit.input"),
-        valid: Value::is_u64,
+        projection: Projection::CopyIf(Value::is_u64),
     },
     Fact {
         catalog: "capability.input_modalities",
         plugin: Some("input_modalities"),
         opencode: Some("modalities.input"),
-        valid: |v| {
+        projection: Projection::CopyIf(|v| {
             v.as_array()
                 .is_some_and(|items| items.iter().all(Value::is_string))
-        },
+        }),
     },
     Fact {
-        catalog: "capability.reasoning_options",
+        catalog: REASONING_OPTIONS,
         plugin: Some("reasoning_options"),
         opencode: None,
-        valid: Value::is_array,
+        projection: Projection::EffortOptions,
     },
     Fact {
         catalog: "capability.reasoning_default",
         plugin: Some("reasoning_default"),
         opencode: None,
-        valid: Value::is_object,
+        projection: Projection::EffortDefault,
     },
     Fact {
         catalog: PERSISTENT_REASONING,
         plugin: Some("persistent_reasoning"),
         opencode: None,
-        valid: Value::is_boolean,
+        projection: Projection::CopyIf(Value::is_boolean),
     },
     Fact {
         catalog: "capability.reasoning",
         plugin: None,
         opencode: Some("reasoning"),
-        valid: Value::is_boolean,
+        projection: Projection::CopyIf(Value::is_boolean),
     },
 ];
 
@@ -138,9 +177,8 @@ fn project(
 ) -> Map<String, Value> {
     let mut result = Map::new();
     for fact in FACTS {
-        if let (Some(key), Some(value)) = (output(fact), row.get(fact.catalog)) {
-            if (fact.valid)(value) && ordinary.and_then(|row| row.get(fact.catalog)) != Some(value)
-            {
+        if let (Some(key), Some(value)) = (output(fact), fact.value(row)) {
+            if ordinary.and_then(|row| fact.value(row)) != Some(value) {
                 put(&mut result, key, value.clone());
             }
         }
@@ -303,10 +341,7 @@ impl Snapshot {
                     .and_then(|key| model_at(key, rendered))
                     .or_else(|| {
                         fact.plugin?;
-                        self.ordinary.models[id]
-                            .get(fact.catalog)
-                            .filter(|v| (fact.valid)(v))
-                            .cloned()
+                        fact.value(&self.ordinary.models[id]).cloned()
                     });
                 if before != after {
                     lines.push(format!(

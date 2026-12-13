@@ -38,8 +38,8 @@ fn pinned_protocol_fact_keys_match_the_exported_fields() {
         facts["models"]["openai/gpt-example"],
         json!({
             "name": "GPT Example", "limit": {"context": 1000000, "input": 872000, "output": 128000},
-            "input_modalities": ["text", "image"], "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high"]}],
-            "reasoning_default": {"type": "effort", "value": "medium"}, "persistent_reasoning": true
+            "input_modalities": ["text", "image"], "reasoning_options": ["low", "medium", "high"],
+            "reasoning_default": "medium", "persistent_reasoning": true
         })
     );
     assert_eq!(
@@ -48,6 +48,55 @@ fn pinned_protocol_fact_keys_match_the_exported_fields() {
             "name": "Claude Example", "limit": {"context": 200000}
         }),
         "null limit.input and a distinct preserved-reasoning fact must stay absent"
+    );
+}
+
+#[test]
+fn reasoning_projection_exports_only_effort_and_compares_projected_plane_facts() {
+    let mut ordinary = fixture().ordinary;
+    ordinary
+        .models
+        .get_mut("openai/gpt-example-mini")
+        .unwrap()
+        .extend([
+            (
+                "capability.reasoning_options".into(),
+                json!([{"type": "toggle"}]),
+            ),
+            (
+                "capability.reasoning_default".into(),
+                json!({"type": "effort", "value": "low"}),
+            ),
+        ]);
+    let mut snapshot = Snapshot::new(ordinary);
+    let chatgpt: CatalogGetResponse = serde_json::from_value(json!({
+        "source": "models.dev", "catalog_version": 42, "resolved_at_ms": 1786532400000_i64,
+        "plane": {"provider_id": "openai", "auth_method": "chatgpt", "kind": "quota_proxy"},
+        "models": {
+            "openai/gpt-example": {
+                "capability.reasoning_options": [
+                    {"type": "toggle"}, {"type": "effort", "values": ["low", "medium", "high"]}
+                ],
+                "capability.reasoning_default": {"type": "effort", "value": "high"}
+            },
+            "openai/gpt-example-mini": {
+                "capability.reasoning_options": [{"type": "effort", "values": ["low", "medium"]}],
+                "capability.reasoning_default": {"type": "toggle", "value": true}
+            }
+        }
+    }))
+    .unwrap();
+    snapshot.add_plane("openai", "chatgpt", chatgpt).unwrap();
+    let facts = serde_json::to_value(snapshot.facts).unwrap();
+    let mini = &facts["models"]["openai/gpt-example-mini"];
+    assert!(mini.get("reasoning_options").is_none());
+    assert!(mini.get("reasoning_default").is_none());
+    assert_eq!(
+        facts["sign_ins"]["chatgpt"],
+        json!({
+            "openai/gpt-example": {"reasoning_default": "high"},
+            "openai/gpt-example-mini": {"reasoning_options": ["low", "medium"]}
+        })
     );
 }
 
@@ -125,6 +174,9 @@ fn render_keeps_base_model_fields_and_adds_models_only_under_known_providers() {
         changes.contains(&"openai/gpt-example [chatgpt] limit.context: 1000000 -> 500000".into())
     );
     assert!(changes.contains(&"openai/gpt-example persistent_reasoning: (absent) -> true".into()));
+    assert!(
+        changes.contains(&"openai/gpt-example reasoning_default: (absent) -> \"medium\"".into())
+    );
     assert!(changes.contains(&"unconfigured/model name: (absent) -> \"No base provider\"".into()));
 }
 
