@@ -19,6 +19,8 @@ pub const OPENCODE2_SERIALIZER_PROFILE: &str = "opencode-v2";
 /// sent them, the profile the contracts name `anthropic-messages`.
 pub const ANTHROPIC_SERIALIZER_PROFILE: &str =
     cortexkit_role_llm_runner::serializer_profile::ANTHROPIC_MESSAGES;
+/// A durable step presented as ordered Gemini content parts.
+pub const GEMINI_SERIALIZER_PROFILE: &str = "gemini-contents";
 
 /// The serializer profile a session's Setup declares, chosen by the native harness
 /// stored with the session. None for a harness this runner doesn't serve entries for.
@@ -27,6 +29,7 @@ pub fn serializer_profile(harness: &str) -> Option<&'static str> {
         "pi" => Some(PI_SERIALIZER_PROFILE),
         "opencode2" => Some(OPENCODE2_SERIALIZER_PROFILE),
         crate::runner::host::CLAUDE_CODE => Some(ANTHROPIC_SERIALIZER_PROFILE),
+        crate::runner::host::ANTIGRAVITY => Some(GEMINI_SERIALIZER_PROFILE),
         _ => None,
     }
 }

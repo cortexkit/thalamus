@@ -1,0 +1,331 @@
+//! NDJSON ACP over the owned agent's stdio. Only cancellation writes while a request
+//! is in flight: a second prompt would let the agent end the first RPC early.
+
+use crate::claude_code::{
+    mcp,
+    process::{ChildStdin, ChildStdout},
+};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Mutex;
+
+const STARTUP: Duration = Duration::from_secs(30);
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+pub(super) const STDOUT_CLOSED: &str = "Antigravity ACP stdout closed";
+
+pub(super) enum Auth<'a> {
+    Gateway {
+        url: &'a str,
+        header: &'a str,
+        secret: &'a str,
+    },
+    OauthPersonal,
+}
+
+pub(super) struct Mcp<'a> {
+    pub url: &'a str,
+    pub token: &'a str,
+}
+
+impl Mcp<'_> {
+    const NAME: &str = "thalamus";
+}
+
+struct Read {
+    stdout: BufReader<ChildStdout>,
+    id: u64,
+}
+
+pub(super) struct Connection {
+    read: Mutex<Read>,
+    stdin: Mutex<Option<ChildStdin>>,
+}
+
+impl Connection {
+    pub fn new(stdin: ChildStdin, stdout: ChildStdout) -> Self {
+        Self {
+            read: Mutex::new(Read {
+                stdout: BufReader::new(stdout),
+                id: 0,
+            }),
+            stdin: Mutex::new(Some(stdin)),
+        }
+    }
+
+    pub async fn close(&self) {
+        self.stdin.lock().await.take();
+    }
+
+    async fn send(&self, message: Value) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(&message).map_err(|error| error.to_string())?;
+        bytes.push(b'\n');
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard.as_mut().ok_or("Antigravity ACP input is closed")?;
+        stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|error| error.to_string())?;
+        stdin.flush().await.map_err(|error| error.to_string())
+    }
+
+    pub async fn open(
+        &self,
+        cwd: &Path,
+        auth: Auth<'_>,
+        mcp: Mcp<'_>,
+        native: Option<uuid::Uuid>,
+    ) -> Result<uuid::Uuid, String> {
+        tokio::time::timeout(STARTUP, self.open_inner(cwd, auth, mcp, native))
+            .await
+            .map_err(|_| "Antigravity ACP startup timed out".to_owned())?
+    }
+
+    async fn open_inner(
+        &self,
+        cwd: &Path,
+        auth: Auth<'_>,
+        mcp: Mcp<'_>,
+        native: Option<uuid::Uuid>,
+    ) -> Result<uuid::Uuid, String> {
+        let capabilities = match auth {
+            Auth::Gateway { .. } => json!({"auth":{"_meta":{"gateway":true}}}),
+            Auth::OauthPersonal => json!({}),
+        };
+        let hello = self
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion":1,
+                    "clientCapabilities":capabilities,
+                    "clientInfo":{"name":"ck-thalamus-harness","version":env!("CARGO_PKG_VERSION")},
+                }),
+                None,
+                |_| {},
+            )
+            .await?;
+        if hello["protocolVersion"] != 1 || hello["agentInfo"]["version"] != super::PINNED_VERSION {
+            return Err("Antigravity ACP version is not supported".into());
+        }
+        let credentials = match auth {
+            Auth::Gateway {
+                url,
+                header,
+                secret,
+            } => json!({
+                "methodId":"gateway", "_meta":{"gateway":{"baseUrl":url,"headers":{(header):secret}}},
+            }),
+            Auth::OauthPersonal => json!({"methodId":"oauth-personal"}),
+        };
+        if !hello["authMethods"].as_array().is_some_and(|methods| {
+            methods
+                .iter()
+                .any(|method| method["id"] == credentials["methodId"])
+        }) {
+            return Err("Antigravity ACP did not advertise the required sign-in method".into());
+        }
+        self.call("authenticate", credentials, None, |_| {}).await?;
+        let mut params = json!({
+            "cwd": cwd.to_str().ok_or("Antigravity ACP needs a UTF-8 working directory")?,
+            "mcpServers":[{
+                "name":Mcp::NAME,"type":"http","url":mcp.url,
+                "headers":[{"name":mcp::TOKEN_HEADER,"value":mcp.token}],
+            }],
+            "_meta":{"antigravity":{"eagerMcpServers":[Mcp::NAME]}},
+        });
+        let method = if let Some(native) = native {
+            params["sessionId"] = json!(native);
+            "session/resume"
+        } else {
+            "session/new"
+        };
+        let opened = self.call(method, params, None, |_| {}).await?;
+        let id = opened["sessionId"]
+            .as_str()
+            .and_then(|id| id.parse().ok())
+            .ok_or("Antigravity ACP returned an invalid session id")?;
+        if native.is_some_and(|native| native != id) {
+            return Err("Antigravity ACP resumed a different session".into());
+        }
+        Ok(id)
+    }
+
+    pub async fn prompt(
+        &self,
+        native: uuid::Uuid,
+        text: &str,
+        sent: &tokio::sync::Notify,
+        updates: impl FnMut(Value) + Send,
+    ) -> Result<Value, String> {
+        self.exchange(
+            "session/prompt",
+            json!({"sessionId":native,"prompt":[{"type":"text","text":text}]}),
+            Some(native),
+            Some(sent),
+            updates,
+        )
+        .await
+    }
+
+    pub async fn cancel(&self, native: uuid::Uuid) -> Result<(), String> {
+        self.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":native}}))
+            .await
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<uuid::Uuid>,
+        update: impl FnMut(Value) + Send,
+    ) -> Result<Value, String> {
+        self.exchange(method, params, session, None, update).await
+    }
+
+    async fn exchange(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<uuid::Uuid>,
+        sent: Option<&tokio::sync::Notify>,
+        mut update: impl FnMut(Value) + Send,
+    ) -> Result<Value, String> {
+        let mut read = self.read.lock().await;
+        read.id += 1;
+        let id = read.id;
+        self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        if let Some(sent) = sent {
+            sent.notify_one();
+        }
+        let mut bytes = Vec::new();
+        loop {
+            frame(&mut read.stdout, &mut bytes).await?;
+            let mut message: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "Antigravity ACP returned a malformed JSON frame")?;
+            if message["jsonrpc"] != "2.0" {
+                return Err("Antigravity ACP returned a non-JSON-RPC frame".into());
+            }
+            let matches_session = session.is_some_and(|id| {
+                message["params"]["sessionId"]
+                    .as_str()
+                    .and_then(|s| s.parse::<uuid::Uuid>().ok())
+                    == Some(id)
+            });
+            if let Some(callback) = message["method"].as_str() {
+                if let Some(callback_id) = message.get("id") {
+                    let reply = match callback {
+                        "session/request_permission" => json!({"jsonrpc":"2.0","id":callback_id,
+                            "result":permission(&message["params"], matches_session)}),
+                        _ => json!({"jsonrpc":"2.0","id":callback_id,
+                            "error":{"code":-32601,"message":"ACP client method is not supported"}}),
+                    };
+                    self.send(reply).await?;
+                } else if callback == "session/update" && matches_session {
+                    update(message["params"]["update"].take());
+                }
+                continue;
+            }
+            if message["id"].as_u64() != Some(id) {
+                return Err("Antigravity ACP response did not match its request".into());
+            }
+            if let Some(result) = message.get_mut("result") {
+                return Ok(result.take());
+            }
+            // Do not surface remote error text: some sign-in failures can include headers.
+            let code = message["error"]["code"].as_i64().unwrap_or(-32603);
+            return Err(format!("Antigravity ACP {method} failed (code {code})"));
+        }
+    }
+}
+
+fn permission(params: &Value, matches_session: bool) -> Value {
+    let name = params["toolCall"]["name"].as_str().unwrap_or_default();
+    // The pinned release names eager MCP tools mcp_<server>_<tool>. This is the
+    // private server; its token and the runner's selected tool list gate dispatch.
+    let approved = matches_session
+        && (name.starts_with("mcp_thalamus_")
+            || matches!(name, "list_resources" | "read_resource"));
+    let kind = if approved {
+        "allow_once"
+    } else {
+        "reject_once"
+    };
+    if let Some(id) = params["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|option| option["kind"] == kind)
+        .and_then(|option| option["optionId"].as_str())
+    {
+        json!({"outcome":{"outcome":"selected","optionId":id}})
+    } else {
+        json!({"outcome":{"outcome":"cancelled"}})
+    }
+}
+
+async fn frame(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    bytes: &mut Vec<u8>,
+) -> Result<(), String> {
+    bytes.clear();
+    loop {
+        let available = reader.fill_buf().await.map_err(|error| error.to_string())?;
+        if available.is_empty() {
+            return Err(STDOUT_CLOSED.into());
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |at| at + 1);
+        if bytes.len() + take > MAX_FRAME {
+            return Err("Antigravity ACP frame exceeds the size limit".into());
+        }
+        bytes.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn antigravity_fallback_authenticates_to_a_native_stand_in_without_gateway_metadata() {
+        // The stand-in asserts what reaches the native auth method. It has no network
+        // or credential code and deliberately does not advertise gateway auth.
+        let mut fake = tokio::process::Command::new("python3");
+        fake.args(["-c", r#"
+import json, sys
+def exchange(method, result):
+    request = json.loads(sys.stdin.readline())
+    assert request['method'] == method, request
+    print(json.dumps({'jsonrpc':'2.0', 'id':request['id'], 'result':result}), flush=True)
+    return request['params']
+assert exchange('initialize', {'protocolVersion':1, 'agentInfo':{'version':'1.5.29'}, 'authMethods':[{'id':'oauth-personal'}]})['clientCapabilities'] == {}
+assert exchange('authenticate', {}) == {'methodId':'oauth-personal'}
+session = exchange('session/new', {'sessionId':'11111111-1111-4111-8111-111111111111'})
+assert session['mcpServers'][0]['type'] == 'http'
+assert 'sessionId' not in session
+"#])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true);
+        let mut child = fake.spawn().unwrap();
+        let client = Connection::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let opened = client
+            .open(
+                Path::new("/private/workspace"),
+                Auth::OauthPersonal,
+                Mcp {
+                    url: "http://127.0.0.1:99/mcp",
+                    token: "test-only",
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened.to_string(), "11111111-1111-4111-8111-111111111111");
+        assert!(child.wait().await.unwrap().success());
+    }
+}

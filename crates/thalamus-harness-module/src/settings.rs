@@ -126,10 +126,15 @@ settings_object!(Settings {
         "Claude Code",
         "Configure how CortexKit runs Claude Code sessions.",
     ), "simple"),
+    antigravity: Antigravity = Antigravity::default() => |_| level(titled(
+        Antigravity::schema(),
+        "Antigravity",
+        "Configure how CortexKit runs Antigravity sessions.",
+    ), "simple"),
 });
 settings_object!(Payer {
     // No tag: this setting inherits the payer group's expert level.
-    declare: Vec<PayerHost> = PayerHost::ALL.to_vec() => |value| titled(json!({
+    declare: Vec<PayerHost> = PayerHost::DEFAULT.to_vec() => |value| titled(json!({
         "type": "array", "uniqueItems": true, "default": value,
         "items": optional(json!({"type": "string", "enum": PayerHost::ALL}), "Host whose sessions are declared."),
     }), "Declared billing hosts", "Choose which hosts send session declarations to the billing feed."),
@@ -174,19 +179,33 @@ settings_object!(ClaudeCode {
     fork_tools: bool = true => |value| level(fork_tools(value), "advanced"),
 });
 
+settings_object!(Antigravity {
+    enabled: bool = false => |value| level(boolean(value, "Run Antigravity", "Run Antigravity when the deployment enables it."), "simple"),
+    gateway: bool = true => |_| level(titled(json!({"type":"boolean", "const":true, "default":true}),
+        "Antigravity gateway", "Use the module gateway. Native sign-in is not available."), "expert"),
+});
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PayerHost {
+    Antigravity,
     ClaudeCode,
     Opencode,
     Pi,
 }
 
 impl PayerHost {
-    const ALL: [Self; 3] = [Self::ClaudeCode, Self::Opencode, Self::Pi];
+    const DEFAULT: [Self; 3] = [Self::ClaudeCode, Self::Opencode, Self::Pi];
+    const ALL: [Self; 4] = [
+        Self::Antigravity,
+        Self::ClaudeCode,
+        Self::Opencode,
+        Self::Pi,
+    ];
 
     pub(crate) fn feed(self) -> &'static str {
         match self {
+            Self::Antigravity => crate::payer::ANTIGRAVITY,
             Self::ClaudeCode => crate::payer::CLAUDE_CODE,
             Self::Opencode => "opencode",
             Self::Pi => "pi",
@@ -335,7 +354,7 @@ pub(crate) fn parse_layer(text: &str) -> Result<(Value, Settings), Problem> {
 }
 
 /// Approved views are already normalized; the module must not fill in defaults for
-/// keys the daemon did not deliver, except that older views may omit `worker_server`.
+/// keys the daemon did not deliver, except defaults introduced after a view was approved.
 pub(crate) fn from_effective(value: &Value) -> Result<Settings, Problem> {
     validate(value)?;
     let mut view = value.clone();
@@ -345,6 +364,11 @@ pub(crate) fn from_effective(value: &Value) -> Result<Settings, Problem> {
         if opencode2.get("worker_server") == Some(&Value::Bool(false)) {
             opencode2.remove("worker_server");
         }
+    }
+    if let Some(view) = view.as_object_mut() {
+        // An older approved view cannot enable a host it did not describe.
+        view.entry("antigravity")
+            .or_insert_with(|| json!(Antigravity::default()));
     }
     let settings = serde_json::from_value(view.clone())
         .map_err(|_| Problem::new("", "invalid effective settings"))?;
@@ -386,6 +410,12 @@ pub(crate) fn validate(value: &Value) -> Result<(), Problem> {
 
 /// Checks shared by every settings source. Values never appear in the diagnostics.
 pub(crate) fn check(settings: &Settings) -> Result<(), Problem> {
+    if !settings.antigravity.gateway {
+        return Err(Problem::new(
+            "/antigravity/gateway",
+            "Antigravity native sign-in is not available",
+        ));
+    }
     for (host, vars) in [
         ("opencode2", &settings.opencode2.env),
         ("pi", &settings.pi.env),

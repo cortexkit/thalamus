@@ -1,0 +1,768 @@
+//! One sealed ACP process and one agent-owned step journal per runner session.
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests_real;
+mod turns;
+
+use super::{acp, descriptor, gateway, history, process, tools, Config, HARNESS};
+use crate::claude_code::mcp;
+use crate::management::{OpenModel, SharedLedger};
+use crate::runner::{
+    host::{Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, TurnEnding},
+    store::harness_content::ContentLocator,
+    Runner,
+};
+use serde_json::{json, value::RawValue, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use thalamus_harness::{
+    contract::*,
+    ledger::{DeliveryRequest, Receipt, ReceiptState, RunModel},
+    read_surface::{ReadError, Usage},
+};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use uuid::Uuid;
+
+pub(crate) struct Tools {
+    pub server: Arc<mcp::Server>,
+    pub url: String,
+    pub lane: Arc<mcp::ModuleLane>,
+}
+
+struct Services {
+    gateway: Option<Arc<gateway::GatewayHandle>>,
+    tools: Tools,
+}
+
+pub(crate) struct AntigravityHost {
+    config: Config,
+    root: PathBuf,
+    ledger: SharedLedger,
+    me: Weak<Self>,
+    runner: OnceLock<Weak<Runner>>,
+    services: Mutex<Option<Arc<Services>>>,
+    descriptor: OnceCell<(String, Arc<descriptor::Decoder>)>,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    launching: AsyncMutex<()>,
+    closing: AtomicBool,
+}
+
+struct Session {
+    reference: String,
+    folder: PathBuf,
+    launch_id: Uuid,
+    native: Uuid,
+    journal: Arc<history::Journal>,
+    live: AsyncMutex<Option<Arc<Live>>>,
+    indexing: AsyncMutex<()>,
+    turn: Mutex<Option<Arc<turns::Turn>>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Surface {
+    system: String,
+    tools: Vec<Value>,
+}
+
+struct Live {
+    acp: acp::Connection,
+    process: AsyncMutex<Option<process::Process>>,
+    gateway: Mutex<Option<GatewaySession>>,
+    gate: Arc<tools::Gate>,
+    _mcp: tools::Registration,
+    surface: Surface,
+    model: RunModel,
+}
+
+struct GatewaySession {
+    handle: Arc<gateway::GatewayHandle>,
+    reference: String,
+    secret: String,
+}
+
+impl Drop for GatewaySession {
+    fn drop(&mut self) {
+        self.handle.forget_session(&self.reference);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Gateway,
+    Native,
+}
+
+fn mode(native_enabled: bool, has_compaction_provider: bool) -> Result<Mode, &'static str> {
+    if !native_enabled {
+        return Ok(Mode::Gateway);
+    }
+    if has_compaction_provider {
+        return Err("Antigravity native sign-in does not serve a compaction plan");
+    }
+    Ok(Mode::Native)
+}
+
+fn native_sign_in() -> Result<(), String> {
+    todo!("fallback native sign-in needs an antigravity-auth vault seam")
+}
+
+impl AntigravityHost {
+    pub const STARTS_SESSIONS: bool = true;
+
+    pub fn new(ledger: SharedLedger, config: Config, root: &Path) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            config,
+            root: root.join(HARNESS),
+            ledger,
+            me: me.clone(),
+            runner: OnceLock::new(),
+            services: Mutex::default(),
+            descriptor: OnceCell::new(),
+            sessions: Mutex::default(),
+            launching: AsyncMutex::new(()),
+            closing: AtomicBool::new(false),
+        })
+    }
+
+    pub fn attach_runner(&self, runner: &Arc<Runner>) {
+        let _ = self.runner.set(Arc::downgrade(runner));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_services(&self, gateway: Arc<gateway::GatewayHandle>, tools: Tools) {
+        *self.services.lock().unwrap() = Some(Arc::new(Services {
+            gateway: Some(gateway),
+            tools,
+        }));
+    }
+
+    fn runner(&self) -> Option<Arc<Runner>> {
+        self.runner.get()?.upgrade()
+    }
+
+    fn session(&self, key: &str, id: &SessionId) -> Option<Arc<Session>> {
+        let native: Uuid = id.0.parse().ok()?;
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|session| session.native == native)
+            .cloned()
+    }
+
+    async fn decoder(&self) -> Result<&(String, Arc<descriptor::Decoder>), String> {
+        self.descriptor
+            .get_or_try_init(|| async {
+                let config = self.config.clone();
+                tokio::task::spawn_blocking(move || {
+                    descriptor::load(&config.executable, &config.version, None)
+                })
+                .await
+                .map_err(|error| error.to_string())?
+            })
+            .await
+    }
+
+    async fn start_live(
+        &self,
+        reference: &str,
+        launch_id: Uuid,
+        native: Option<Uuid>,
+        surface: Surface,
+        model: &RunModel,
+    ) -> Result<(Uuid, Arc<history::Journal>, Arc<Live>), String> {
+        let services = self
+            .services
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("Antigravity services did not start")?;
+        let host = self.me.upgrade().ok_or("Antigravity host stopped")?;
+        let (_, decoder) = self.decoder().await?;
+        let folder = self.root.join(launch_id.to_string());
+        let gate = Arc::new(tools::Gate::new(surface.tools.clone()));
+        let token = services.tools.server.admit(reference, gate.clone());
+        let mcp = tools::Registration {
+            reference: reference.to_owned(),
+            server: services.tools.server.clone(),
+            token,
+        };
+        // Settings do not enable the native mode. Keep selection separate so a future
+        // native sign-in seam cannot accidentally admit a compaction plan.
+        let has_compaction_provider = self
+            .runner()
+            .and_then(|runner| runner.session(reference).ok().flatten())
+            .is_some_and(|record| record.compaction.is_some());
+        let selected = mode(!self.config.gateway, has_compaction_provider)?;
+        let registration = match selected {
+            Mode::Gateway => Some(GatewaySession {
+                handle: services
+                    .gateway
+                    .clone()
+                    .ok_or("Antigravity gateway did not start")?,
+                reference: reference.to_owned(),
+                secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            }),
+            Mode::Native => {
+                native_sign_in()?;
+                None
+            }
+        };
+        if let Some(registration) = &registration {
+            registration.bind("", model, None);
+        }
+        let module = std::env::current_exe().map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        let module = std::env::var_os("THALAMUS_TEST_HOLDER_IMAGE")
+            .map(PathBuf::from)
+            .unwrap_or(module);
+        let names = surface
+            .tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        let spec = process::Spec {
+            executable: &self.config.executable,
+            folder: &folder,
+            id: launch_id,
+            system: &surface.system,
+            tools: &names,
+            module: &module,
+            gateway: selected == Mode::Gateway,
+        };
+        let (process, stdin, stdout) = spec.start().await?;
+        let acp = acp::Connection::new(stdin, stdout);
+        let gateway_url = registration.as_ref().map(|session| session.handle.url());
+        let auth = match (&registration, gateway_url.as_deref()) {
+            (Some(session), Some(url)) => acp::Auth::Gateway {
+                url,
+                header: gateway::SESSION_HEADER,
+                secret: &session.secret,
+            },
+            _ => acp::Auth::OauthPersonal,
+        };
+        let url = format!("{}{}", services.tools.url, mcp::PATH);
+        let opened = acp
+            .open(
+                &process::cwd(&folder),
+                auth,
+                acp::Mcp {
+                    url: &url,
+                    token: &mcp.token,
+                },
+                native,
+            )
+            .await;
+        let native = match opened {
+            Ok(native) => native,
+            Err(error) => {
+                acp.close().await;
+                process.stop().await;
+                return Err(error);
+            }
+        };
+        let journal = Arc::new(history::Journal::new(
+            history::path(&process::home(&folder), native),
+            decoder.clone(),
+        ));
+        let plan = crate::runner::store::transcript::digest(&json!(surface.tools));
+        let lane = services.tools.lane.session(
+            reference,
+            &native.to_string(),
+            host,
+            &plan,
+            Arc::new(tools::Keys(Arc::downgrade(&gate))),
+        );
+        let _ = gate.ready.set(tools::Ready {
+            native: native.to_string(),
+            journal: journal.clone(),
+            lane,
+        });
+        Ok((
+            native,
+            journal,
+            Arc::new(Live {
+                acp,
+                process: AsyncMutex::new(Some(process)),
+                gateway: Mutex::new(registration),
+                gate,
+                _mcp: mcp,
+                surface,
+                model: model.clone(),
+            }),
+        ))
+    }
+
+    async fn ensure_live(&self, session: &Session, model: &RunModel) -> Result<Arc<Live>, String> {
+        let runner = self.runner().ok_or("the runner is not attached")?;
+        let record = runner
+            .session(&session.reference)
+            .map_err(|error| error.message)?
+            .ok_or("session is not recorded")?;
+        let surface = Surface::from_record(&runner, &session.reference, &record.launch)?;
+        let mut current = session.live.lock().await;
+        if let Some(live) = current.as_ref() {
+            if live.surface == surface
+                && live.model == *model
+                && live.process.lock().await.is_some()
+            {
+                return Ok(live.clone());
+            }
+        }
+        if let Some(live) = current.take() {
+            live.stop().await;
+            drop(live);
+        }
+        if self.closing.load(Ordering::Acquire) {
+            return Err("Antigravity host stopped".into());
+        }
+        let (_, _, live) = self
+            .start_live(
+                &session.reference,
+                session.launch_id,
+                Some(session.native),
+                surface,
+                model,
+            )
+            .await?;
+        *current = Some(live.clone());
+        Ok(live)
+    }
+
+    pub async fn shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
+        let _launching = self.launching.lock().await;
+        let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
+        futures_util::future::join_all(
+            sessions
+                .into_values()
+                .map(|session| async move { session.stop().await }),
+        )
+        .await;
+        self.services.lock().unwrap().take();
+    }
+}
+
+impl GatewaySession {
+    fn bind(&self, run: &str, model: &RunModel, spend_admission_id: Option<String>) {
+        self.handle.register_session(
+            &self.reference,
+            self.secret.clone(),
+            gateway::RunBinding {
+                run_id: run.to_owned(),
+                turn_id: run.to_owned(),
+                model: model.model.clone(),
+                route_id: model.model.clone(),
+                // The offline test catalog uses these limits. The native route
+                // connector will provide the selected route's advertised limits.
+                input_token_limit: 1_048_576,
+                output_token_limit: 65_536,
+                spend_admission_id,
+            },
+        );
+    }
+}
+
+impl Surface {
+    fn from_record(runner: &Runner, reference: &str, launch: &Launch) -> Result<Self, String> {
+        let surface = runner
+            .surface_on_record(reference)
+            .map_err(|error| error.message)?;
+        Ok(Self {
+            system: launch.bootstrap.system.clone().unwrap_or_default(),
+            tools: surface["tools"].as_array().cloned().unwrap_or_default(),
+        })
+    }
+}
+
+impl Live {
+    async fn stop(&self) {
+        self.gate.end();
+        self.gateway.lock().unwrap().take();
+        self.acp.close().await;
+        if let Some(process) = self.process.lock().await.take() {
+            process.stop().await;
+        }
+    }
+}
+
+impl Session {
+    async fn stop(&self) {
+        if let Some(live) = self.live.lock().await.take() {
+            live.stop().await;
+        }
+    }
+
+    fn handle(&self) -> SessionHandle {
+        let native = self.native.to_string();
+        SessionHandle {
+            id: SessionId(native.clone()),
+            native_id: NativeSessionId(native),
+            host: HostHandle {
+                id: HostId(HARNESS.into()),
+                harness: HarnessIdentity::Antigravity,
+            },
+        }
+    }
+}
+
+struct Lease {
+    host: Weak<AntigravityHost>,
+    key: String,
+    session: Option<Arc<Session>>,
+    created: bool,
+}
+
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("AntigravityLaunchLease")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LaunchLease for Lease {
+    fn committed(mut self: Box<Self>) {
+        self.session.take();
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let Some(host) = self.host.upgrade() else {
+            return;
+        };
+        let mut sessions = host.sessions.lock().unwrap();
+        if sessions
+            .get(&self.key)
+            .is_some_and(|held| Arc::ptr_eq(held, &session))
+        {
+            sessions.remove(&self.key);
+            let created = self.created;
+            tokio::spawn(async move {
+                session.stop().await;
+                if created {
+                    let _ = tokio::fs::remove_dir_all(&session.folder).await;
+                }
+            });
+        }
+    }
+}
+
+fn refused(error: impl std::fmt::Display) -> Value {
+    json!({"ok":false,"error":"antigravity_launch_refused","message":error.to_string()})
+}
+
+#[async_trait::async_trait]
+impl Host for AntigravityHost {
+    fn starts_sessions(&self) -> bool {
+        Self::STARTS_SESSIONS
+    }
+    fn reports_turn_endings(&self) -> bool {
+        true
+    }
+    fn turn_endings_local(&self) -> bool {
+        true
+    }
+    fn retries_failed_replies(&self) -> bool {
+        true
+    }
+    fn steer_joins_only_a_running_turn(&self) -> bool {
+        true
+    }
+    fn accepts_upload(&self, _mime: &str) -> bool {
+        false
+    }
+    fn serves_provider(&self, provider: &str) -> bool {
+        provider == "google"
+    }
+
+    async fn launch(
+        &self,
+        key: &str,
+        launch: &Launch,
+        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<Launched, Value> {
+        let _launching = self.launching.lock().await;
+        if self.closing.load(Ordering::Acquire) {
+            return Err(refused("Antigravity host stopped"));
+        }
+        let model = launch
+            .model
+            .as_ref()
+            .ok_or_else(|| refused("Antigravity needs a selected model"))?;
+        if !self.serves_provider(&model.provider) {
+            return Err(refused("Antigravity needs a Google run model"));
+        }
+        let selected = RunModel {
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            variant: launch.variant.clone(),
+        };
+        let native = launch
+            .native_id
+            .as_ref()
+            .map(|id| id.0.parse::<Uuid>())
+            .transpose()
+            .map_err(refused)?;
+        let reference = &launch.session_ref;
+        if reference.is_empty() {
+            return Err(refused("Antigravity needs a runner session reference"));
+        }
+        let (sha256, _) = self.decoder().await.map_err(refused)?;
+        if let Some(runner) = self.runner() {
+            if let Some(ContentLocator::Antigravity {
+                sha256: expected,
+                version,
+                ..
+            }) = runner
+                .recorded_content_locator(reference)
+                .map_err(refused)?
+            {
+                if expected != *sha256 || version != self.config.version {
+                    return Err(refused(
+                        "Antigravity's pinned executable differs from the recorded session",
+                    ));
+                }
+            }
+        }
+        let existing = self.sessions.lock().unwrap().get(key).cloned();
+        let (session, commit) = if let Some(session) = existing {
+            if session.reference != *reference || native.is_some_and(|id| id != session.native) {
+                return Err(refused("Antigravity session key is already in use"));
+            }
+            (session, LaunchCommit::default())
+        } else {
+            let surface = if let Some(surface) = &launch.open_surface {
+                Surface {
+                    system: surface.system_text.clone().unwrap_or_default(),
+                    tools: surface.tools.clone(),
+                }
+            } else if let Some(runner) = self.runner().filter(|_| native.is_some()) {
+                Surface::from_record(&runner, reference, launch).map_err(refused)?
+            } else {
+                Surface {
+                    system: launch.bootstrap.system.clone().unwrap_or_default(),
+                    tools: Vec::new(),
+                }
+            };
+            let (id, journal, live) = self
+                .start_live(reference, launch.open_id, native, surface, &selected)
+                .await
+                .map_err(refused)?;
+            let session = Arc::new(Session {
+                reference: reference.clone(),
+                folder: self.root.join(launch.open_id.to_string()),
+                launch_id: launch.open_id,
+                native: id,
+                journal,
+                live: AsyncMutex::new(Some(live)),
+                indexing: AsyncMutex::new(()),
+                turn: Mutex::default(),
+            });
+            self.sessions
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), session.clone());
+            let commit = LaunchCommit::new(Lease {
+                host: self.me.clone(),
+                key: key.to_owned(),
+                session: Some(session.clone()),
+                created: native.is_none(),
+            });
+            (session, commit)
+        };
+        let content = ContentLocator::Antigravity {
+            file: history::path(&process::home(&session.folder), session.native),
+            session: session.native.to_string(),
+            executable: self.config.executable.clone(),
+            version: self.config.version.clone(),
+            sha256: sha256.clone(),
+        };
+        Ok(Launched {
+            session: session.handle(),
+            registrations: Vec::new(),
+            model: Some(OpenModel {
+                id: model.id.clone(),
+                provider: model.provider.clone(),
+            }),
+            content: Some(content),
+            created: native.is_none(),
+            private_host_paths: None,
+            commit,
+        })
+    }
+
+    async fn prepare_ids(
+        &self,
+        key: &str,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, DeliverError> {
+        self.session(key, &request.session)
+            .ok_or(DeliverError::SessionGone)?;
+        self.ledger
+            .lock()
+            .map_err(|_| DeliverError::TransportUnavailable)?
+            .accept(request, crate::now())
+            .map(|accepted| accepted.receipt)
+            .map_err(|_| DeliverError::NotAdmitted)
+    }
+
+    async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        let session = self
+            .session(key, &request.session)
+            .ok_or(DeliverError::SessionGone)?;
+        self.deliver_idle(session, request).await
+    }
+
+    fn local_turn_ending(
+        &self,
+        key: &str,
+        session: &SessionId,
+        deliveries: &[DeliveryId],
+        _latest_user: Option<&str>,
+    ) -> Option<TurnEnding> {
+        let session = self.session(key, session)?;
+        let turn = session.turn.lock().unwrap().clone()?;
+        deliveries
+            .contains(&turn.id)
+            .then(|| turn.ending())
+            .flatten()
+    }
+
+    async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
+        let session = self
+            .session(key, session)
+            .ok_or(InterruptError::SessionGone)?;
+        let turn = session.turn.lock().unwrap().clone();
+        if let Some(turn) = turn.filter(|turn| turn.ending().is_none()) {
+            turn.interrupt().await?;
+        }
+        Ok(())
+    }
+
+    async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        if let Some(session) = self.session(key, session) {
+            self.sync(&session).await?;
+        }
+        Ok(())
+    }
+
+    async fn message(
+        &self,
+        key: &str,
+        session: &SessionId,
+        mid: &str,
+    ) -> Result<Option<Box<RawValue>>, ReadError> {
+        let session = self.session(key, session).ok_or(ReadError::SessionGone)?;
+        let Some(idx) = history::index(mid) else {
+            return Ok(None);
+        };
+        let runner = self.runner().ok_or(ReadError::TransportUnavailable)?;
+        let Some(known) = runner
+            .stored_entry_by_mid(&session.reference, mid)
+            .map_err(|_| ReadError::TransportUnavailable)?
+        else {
+            return Ok(None);
+        };
+        let value = session
+            .journal
+            .point(idx)
+            .map_err(|_| ReadError::TransportUnavailable)?
+            .filter(|value| turns::digest(value) == known.entry_digest)
+            .ok_or(ReadError::TransportUnavailable)?;
+        serde_json::value::to_raw_value(&value)
+            .map(Some)
+            .map_err(|_| ReadError::TransportUnavailable)
+    }
+
+    async fn newest(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<Vec<Box<RawValue>>, ReadError> {
+        let session = self.session(key, session).ok_or(ReadError::SessionGone)?;
+        let rows = session
+            .journal
+            .newest(history::PAGE)
+            .map_err(|_| ReadError::TransportUnavailable)?;
+        rows.iter()
+            .map(|(_, row)| {
+                serde_json::value::to_raw_value(row).map_err(|_| ReadError::TransportUnavailable)
+            })
+            .collect()
+    }
+
+    async fn state(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<(HostState, Option<Usage>), ReadError> {
+        let session = self.session(key, session).ok_or(ReadError::SessionGone)?;
+        let turn = session.turn.lock().unwrap().clone();
+        let state = if turn.as_ref().is_some_and(|turn| turn.ending().is_none()) {
+            HostState::Busy
+        } else {
+            HostState::Idle
+        };
+        Ok((state, turn.and_then(|turn| turn.usage())))
+    }
+
+    async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        if self.session(key, session).is_some() {
+            let session = self.sessions.lock().unwrap().remove(key);
+            if let Some(session) = session {
+                session.stop().await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, key: &str, session: &SessionId) -> bool {
+        let Some(held) = self.session(key, session) else {
+            return false;
+        };
+        if self.stop(key, session).await.is_err() {
+            return false;
+        }
+        remove(&held.folder).await
+    }
+
+    async fn delete_recorded(&self, key: &str, session: &SessionId, launch: &Launch) -> bool {
+        if self.stop(key, session).await.is_err() {
+            return false;
+        }
+        remove(&self.root.join(launch.open_id.to_string())).await
+    }
+}
+
+async fn remove(folder: &Path) -> bool {
+    match tokio::fs::remove_dir_all(folder).await {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_fallback_selection_requires_an_explicit_opt_in_and_no_compaction_provider() {
+        assert!(mode(false, false).is_ok_and(|mode| mode == Mode::Gateway));
+        assert!(mode(false, true).is_ok_and(|mode| mode == Mode::Gateway));
+        assert!(mode(true, false).is_ok_and(|mode| mode == Mode::Native));
+        assert!(mode(true, true).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an antigravity-auth vault-to-native sign-in seam; never runs against Google in CI"]
+    fn antigravity_fallback_real_native_sign_in() {
+        native_sign_in().unwrap();
+    }
+}

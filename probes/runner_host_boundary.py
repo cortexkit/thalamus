@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 
 SOURCE = Path("crates/thalamus-harness-runner/src")
-HOSTS = {"claude_code", "opencode2", "pi_head", "pi_hosted"}
+HOSTS = {"antigravity", "claude_code", "opencode2", "pi_head", "pi_hosted"}
 LEX = re.compile(
     r'\s+|//[^\n]*|/\*|(?:b|c)?r(?P<hash>#{0,255})".*?"(?P=hash)'
     r'|(?:b|c)?"(?:\\.|[^"\\])*"|b?\'(?:\\u\{[^}]*\}|\\x..|\\.|[^\'\\\n])\''

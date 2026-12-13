@@ -1076,6 +1076,38 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
 /// (`runner::plan_notes::note_form`), appending it to the result otherwise.
 const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 
+/// A session-scoped agent accepts only one prompt at a time.
+pub const GROUPS_ANTIGRAVITY: &[&str] = &[
+    groups::TOOL_ROUTES,
+    groups::SEND_IDS,
+    groups::PLANS,
+    groups::QUEUE,
+    groups::SEND_STATUS,
+    groups::RUN_STATUS,
+    groups::RUN_OPS,
+    groups::RUN_CANCEL,
+    groups::RUN_CANCEL_BY_INTERRUPT,
+    groups::DELIVERY_ORDER,
+    groups::TRANSCRIPT_READS,
+    groups::HOST_HISTORY,
+];
+
+pub const OPS_ANTIGRAVITY: &[&str] = &[
+    ops::ROLE_DESCRIBE,
+    ops::SESSION_BASELINE,
+    ops::SESSION_SEND,
+    ops::SESSION_SEND_STATUS,
+    ops::SEND_STATUS,
+    ops::SESSION_READ,
+    ops::SESSION_HISTORY,
+    ops::SESSION_HEAD,
+    ops::SESSION_RELEASE,
+    ops::SESSION_SUBSCRIBE,
+    ops::RUN_RESULT,
+    ops::RUN_STATUS,
+    ops::RUN_CANCEL,
+];
+
 /// The capability groups a session on `harness` is checked against: Pi's for Pi heads,
 /// OpenCode 2's and Claude Code's for their sessions, and the fallback list, [`GROUPS`],
 /// for any other harness name.
@@ -1086,6 +1118,8 @@ pub fn groups_for_harness(harness: &str) -> &'static [&'static str] {
         GROUPS_OPENCODE2
     } else if harness == crate::runner::host::CLAUDE_CODE {
         GROUPS_CLAUDE_CODE
+    } else if harness == crate::runner::host::ANTIGRAVITY {
+        GROUPS_ANTIGRAVITY
     } else {
         GROUPS
     }
@@ -1253,6 +1287,21 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
     description.with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
+fn describe_antigravity_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
+    cortexkit_role_llm_runner::describe::RoleDescribe::new(
+        vec![Major::new(
+            cortexkit_role_llm_runner::PROVIDES,
+            as_declared(OPS_ANTIGRAVITY),
+            "alpha",
+        )],
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_capabilities(host_groups(host::ANTIGRAVITY))
+    .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
+    .with_session_capabilities_from(groups::source::ADMISSION)
+    .with_delivery_order_modes(vec!["idle_start".to_owned()])
+}
+
 /// The description send admission checks a delivery list against for a session on
 /// `harness`: which delivery modes the runner takes, with turn notes named as `cleared`
 /// says ([`TURN_SYSTEM_CLEARED`], which [`Runner::delivery_describe`] passes).
@@ -1266,6 +1315,8 @@ pub fn delivery_describe_for(
         describe_opencode2_contract(cleared)
     } else if harness == crate::runner::host::CLAUDE_CODE {
         describe_claude_code_contract()
+    } else if harness == crate::runner::host::ANTIGRAVITY {
+        describe_antigravity_contract()
     } else {
         describe_contract(host::RunLimitSupport::default())
     }
@@ -1280,6 +1331,7 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
     OPS.contains(&method)
         || OPS_OPENCODE2.contains(&method)
         || OPS_CLAUDE_CODE.contains(&method)
+        || OPS_ANTIGRAVITY.contains(&method)
         || OPS_PI.contains(&method)
         || method == HOST_START_EXTENSION
         || method == export::SESSION_EXPORT
@@ -3317,6 +3369,19 @@ impl Runner {
                     self.serves.describe(&params, &mut description);
                     text(description)
                 };
+                if binding.harness() == host::ANTIGRAVITY {
+                    if !self.hosts.contains_key(host::ANTIGRAVITY) {
+                        return Err(Refusal::new(
+                            "harness_unavailable",
+                            "the Antigravity host is not enabled",
+                            None,
+                        ));
+                    }
+                    return describe(
+                        serde_json::to_value(describe_antigravity_contract())
+                            .expect("role.describe is JSON"),
+                    );
+                }
                 // A Pi head's caller is told what Pi heads get, whatever other harness this
                 // module also hosts.
                 if binding.harness() == crate::runner::host::PI

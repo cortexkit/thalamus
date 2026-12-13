@@ -2528,6 +2528,25 @@ impl Relay {
     }
 
     pub(crate) fn report(&self, session: &str, sequence: u64, report: &Value) {
+        self.report_inner(session, sequence, report, false);
+    }
+
+    pub(crate) fn report_gateway_signed_out(
+        &self,
+        session: &str,
+        sequence: u64,
+        account: &str,
+        credential: &str,
+    ) {
+        self.report_inner(
+            session,
+            sequence,
+            &json!({"outcome":"signed_out","account_id":account,"credential_id":credential}),
+            true,
+        );
+    }
+
+    fn report_inner(&self, session: &str, sequence: u64, report: &Value, owned_gateway: bool) {
         let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
@@ -2833,6 +2852,18 @@ impl Relay {
                     "credential_refused",
                     json!({"provider_code": code}),
                 );
+            }
+            "signed_out" if owned_gateway => {
+                if let Some(record) = self
+                    .admissions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_mut(&(session.to_owned(), admission.run.clone()))
+                {
+                    record.forget_credential(&admission.account.credential_id);
+                }
+                self.store_starts();
+                self.store_observation(&admission, &seq, "signed_out", json!({}), true, None);
             }
             "transient_backoff" if backoff => {
                 if !self

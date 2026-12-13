@@ -1,0 +1,501 @@
+use super::*;
+use crate::bridge::shim_v4::{Batch, EventBatch, Message};
+use std::time::Duration;
+use thalamus_harness::ledger::HostDeliveryMetadata;
+use tokio::sync::{mpsc, Notify};
+
+const JOURNAL_WAIT: Duration = Duration::from_secs(30);
+const JOURNAL_POLL: Duration = Duration::from_millis(50);
+const TURN_WAIT: Duration = Duration::from_secs(30 * 60);
+
+pub(super) struct Turn {
+    pub id: DeliveryId,
+    native: Uuid,
+    text: String,
+    floor: i64,
+    live: Arc<Live>,
+    sent: Notify,
+    interrupting: AtomicBool,
+    landed: AtomicBool,
+    outcome: Mutex<Option<(TurnEnding, Option<Usage>)>>,
+}
+
+impl Turn {
+    pub fn ending(&self) -> Option<TurnEnding> {
+        self.outcome
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(ending, _)| ending.clone())
+    }
+    pub fn usage(&self) -> Option<Usage> {
+        self.outcome
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, usage)| usage.clone())
+    }
+
+    pub async fn interrupt(&self) -> Result<(), InterruptError> {
+        if self.interrupting.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        // A caller can cancel immediately after hand-over. Order the notification
+        // after the prompt frame, not before the agent even knows of that turn.
+        if tokio::time::timeout(JOURNAL_WAIT, self.sent.notified())
+            .await
+            .is_err()
+        {
+            self.live.stop().await;
+            return Err(InterruptError::TransportUnavailable);
+        }
+        if self.ending().is_none() {
+            self.live
+                .acp
+                .cancel(self.native)
+                .await
+                .map_err(|_| InterruptError::TransportUnavailable)?;
+        }
+        Ok(())
+    }
+}
+
+impl AntigravityHost {
+    pub(super) async fn deliver_idle(
+        &self,
+        session: Arc<Session>,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, DeliverError> {
+        if request.class != DeliveryClass::Queue {
+            return Err(DeliverError::SteerUnsupported);
+        }
+        if request.origin != DeliveryOrigin::Person {
+            return Err(DeliverError::SystemNoticeUnsupported);
+        }
+        if let Some(turn) = session
+            .turn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|turn| turn.ending().is_none())
+        {
+            if turn.id != request.delivery_id {
+                return Err(DeliverError::HostBusy);
+            }
+            // Replay the receipt for the same delivery; do not write a second ACP prompt.
+            return self
+                .ledger
+                .lock()
+                .map_err(|_| DeliverError::TransportUnavailable)?
+                .accept(request, crate::now())
+                .map(|accepted| accepted.receipt)
+                .map_err(|_| DeliverError::DeliveryIdReuse);
+        }
+        let host = self
+            .me
+            .upgrade()
+            .ok_or(DeliverError::TransportUnavailable)?;
+        let runner = self.runner().ok_or(DeliverError::TransportUnavailable)?;
+        let model = if let Some(model) = &request.model {
+            model.clone()
+        } else {
+            session
+                .live
+                .lock()
+                .await
+                .as_ref()
+                .map(|live| live.model.clone())
+                .ok_or(DeliverError::NotAdmitted)?
+        };
+        if !self.serves_provider(&model.provider) {
+            return Err(DeliverError::NotAdmitted);
+        }
+        let live = self.ensure_live(&session, &model).await.map_err(|error| {
+            tracing::warn!(target:"antigravity", %error, "Antigravity could not start a delivery");
+            DeliverError::TransportUnavailable
+        })?;
+        let floor = session
+            .journal
+            .newest(1)
+            .map_err(|_| DeliverError::TransportUnavailable)?
+            .last()
+            .map_or(-1, |(idx, _)| *idx);
+        let mut current = session.turn.lock().unwrap();
+        if current.as_ref().is_some_and(|turn| turn.ending().is_none()) {
+            return Err(DeliverError::HostBusy);
+        }
+        let id = request.delivery_id.clone();
+        let text = request.text.clone();
+        let turn = Arc::new(Turn {
+            id: id.clone(),
+            native: session.native,
+            text,
+            floor,
+            live,
+            sent: Notify::new(),
+            interrupting: AtomicBool::new(false),
+            landed: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+        });
+        let receipt = {
+            let mut ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| DeliverError::TransportUnavailable)?;
+            let proposed = ledger
+                .accept(request, crate::now())
+                .map_err(|_| DeliverError::DeliveryIdReuse)?
+                .receipt;
+            if proposed.state != ReceiptState::Accepted {
+                return Ok(proposed);
+            }
+            ledger
+                .transition(&id, ReceiptState::HandedToHost, crate::now())
+                .map_err(|_| DeliverError::TransportUnavailable)?
+        };
+        *current = Some(turn.clone());
+        if let Some(gateway) = turn.live.gateway.lock().unwrap().as_ref() {
+            let run = runner.admitted_run(&session.reference).ok().flatten();
+            let hold = run
+                .as_ref()
+                .and_then(|run| run.budget_hold.as_ref())
+                .map(|hold| hold.admission_id.clone());
+            gateway.bind(
+                run.as_ref().map_or("", |run| run.run_id.as_str()),
+                &model,
+                hold,
+            );
+        }
+        turn.live.gate.start(floor);
+        drop(current);
+        tokio::spawn(host.drive(session, turn));
+        Ok(receipt)
+    }
+
+    async fn drive(self: Arc<Self>, session: Arc<Session>, turn: Arc<Turn>) {
+        let result = tokio::time::timeout(TURN_WAIT, self.watch_turn(&session, &turn)).await;
+        let (ending, usage) = match result {
+            Ok(Ok(reply)) if reply["stopReason"] == "cancelled" => {
+                (TurnEnding::Interrupted, reply_usage(&reply))
+            }
+            Ok(Ok(reply)) => (TurnEnding::Completed, reply_usage(&reply)),
+            Ok(Err(error)) if error == acp::STDOUT_CLOSED => (TurnEnding::HostExited, None),
+            Ok(Err(error)) => (failed(&error), None),
+            Err(_) => (
+                failed("Antigravity turn exceeded the host wait limit"),
+                None,
+            ),
+        };
+        if ending != TurnEnding::Completed {
+            // No later delivery may be written to a connection with a stopped or
+            // unproven turn. Retire it and resume its session on the next send.
+            turn.live.stop().await;
+        }
+        if let Err(error) = self.sync(&session).await {
+            tracing::warn!(target:"antigravity", %error, "Antigravity could not index the end of a turn");
+        }
+        if !turn.landed.load(Ordering::Acquire) {
+            if let Ok(mut ledger) = self.ledger.lock() {
+                // A failed or killed process may have sent a request before it
+                // committed the proof. Missing history doesn't prove non-delivery.
+                let _ = ledger.transition(&turn.id, ReceiptState::OutcomeUnknown, crate::now());
+            }
+        }
+        turn.live.gate.end();
+        *turn.outcome.lock().unwrap() = Some((ending, usage));
+        turn.sent.notify_one();
+        if let Some(runner) = self.runner() {
+            runner.host_reported(&session.reference).await;
+        }
+    }
+
+    async fn watch_turn(&self, session: &Arc<Session>, turn: &Turn) -> Result<Value, String> {
+        // Resume can rewrite the recorded tip before the next prompt. Reconcile it
+        // before the agent writes any newer steps.
+        self.sync(session)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (send, mut updates) = mpsc::channel(128);
+        let prompt = turn
+            .live
+            .acp
+            .prompt(turn.native, &turn.text, &turn.sent, move |update| {
+                let _ = send.try_send(update);
+            });
+        tokio::pin!(prompt);
+        let poll = tokio::time::interval(JOURNAL_POLL);
+        tokio::pin!(poll);
+        let reply = loop {
+            tokio::select! {
+                result = &mut prompt => break result?,
+                Some(update) = updates.recv() => self.publish_update(session, update).await,
+                _ = poll.tick() => {
+                    if let Err(error) = self.sync(session).await {
+                        tracing::debug!(target:"antigravity", %error, "Antigravity step journal is not ready");
+                    }
+                }
+            }
+        };
+        while let Ok(update) = updates.try_recv() {
+            self.publish_update(session, update).await;
+        }
+        match reply["stopReason"].as_str() {
+            Some("cancelled") if turn.interrupting.load(Ordering::Acquire) => return Ok(reply),
+            Some("end_turn") => (),
+            _ => return Err("Antigravity did not finish its turn".into()),
+        }
+        let deadline = tokio::time::Instant::now() + JOURNAL_WAIT;
+        loop {
+            let rows = session.journal.newest(1)?;
+            if rows
+                .last()
+                .is_some_and(|(idx, body)| *idx > turn.floor && history::finished_turn(body))
+            {
+                self.sync(session)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if turn.landed.load(Ordering::Acquire) {
+                    return Ok(reply);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("Antigravity did not persist a completed step for this turn".into());
+            }
+            tokio::time::sleep(JOURNAL_POLL).await;
+        }
+    }
+
+    pub(super) async fn sync(&self, session: &Session) -> Result<(), crate::Error> {
+        let Some(runner) = self.runner() else {
+            return Ok(());
+        };
+        let _indexing = session.indexing.lock().await;
+        let Some(record) = runner
+            .session(&session.reference)
+            .map_err(|error| error.message)?
+        else {
+            return Ok(());
+        };
+        let mark = runner.dispatch_mark();
+        let tip = runner.newest_stored_entry(&session.reference)?;
+        let mut after = match tip.as_ref() {
+            Some(tip) => history::index(&tip.mid).ok_or("Antigravity index has a non-step id")?,
+            None => -1,
+        };
+        let turn = session.turn.lock().unwrap().clone();
+        if let Some(turn) = turn
+            .as_ref()
+            .filter(|turn| !turn.landed.load(Ordering::Acquire))
+        {
+            self.prove_delivery(&session.journal, turn)?;
+        }
+        if let Some(tip) = tip {
+            let point = session
+                .journal
+                .point(after)?
+                .ok_or("Antigravity's recorded step is missing")?;
+            if digest(&point) != tip.entry_digest {
+                // Only the recorded tip can be rewritten. An older changed body
+                // fails the runner's stored digest on a point read instead.
+                let original = runner.stored_entry_index(&session.reference)?;
+                let first = original.first().map_or(tip.ordinal, |entry| entry.ordinal);
+                let count = usize::try_from(
+                    tip.ordinal
+                        .checked_sub(first)
+                        .ok_or("Antigravity index is unordered")?,
+                )?;
+                let replacement = batch(record.lineage.clone(), [point]);
+                runner
+                    .replace_after_prefix(
+                        &session.reference,
+                        count,
+                        replacement,
+                        Default::default(),
+                        mark,
+                    )
+                    .await?;
+                runner
+                    .record_transcript_change(&session.reference, tip.ordinal)
+                    .await;
+            }
+        }
+        loop {
+            let page = session.journal.page(after)?;
+            if page.is_empty() {
+                break;
+            }
+            let count = page.len();
+            let mut finished = Vec::new();
+            for (idx, body) in page {
+                if turn
+                    .as_ref()
+                    .is_some_and(|turn| idx > turn.floor && turn.ending().is_none())
+                {
+                    // While a turn still writes its current model/tool row, do not
+                    // claim that its transient digest has become history.
+                    if body["kind"] == "tool" && body["status"] != 3 {
+                        break;
+                    }
+                    if body["kind"] == "prompt"
+                        && turn
+                            .as_ref()
+                            .is_some_and(|turn| !turn.landed.load(Ordering::Acquire))
+                    {
+                        break;
+                    }
+                }
+                after = idx;
+                finished.push(body);
+            }
+            if finished.is_empty() {
+                break;
+            }
+            let took = finished.len();
+            // A rewrite establishes a new lineage; read that index name back once
+            // for the next page rather than handing it an old generation.
+            let Some(record) = runner
+                .session(&session.reference)
+                .map_err(|error| error.message)?
+            else {
+                break;
+            };
+            runner
+                .batch_read_at(&session.reference, batch(record.lineage, finished), mark)
+                .await?;
+            if took < history::PAGE || took < count {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn prove_delivery(&self, journal: &history::Journal, turn: &Turn) -> Result<(), crate::Error> {
+        let page = journal.page(turn.floor)?;
+        let Some((idx, row)) = page.first() else {
+            return Ok(());
+        };
+        if row["kind"] != "prompt"
+            || row["parts"][0]["text"] != turn.text
+            || !page.iter().skip(1).any(|(_, row)| row["kind"] == "model")
+        {
+            return Ok(());
+        }
+        self.ledger
+            .lock()
+            .map_err(|_| "receipt ledger unavailable")?
+            .land_named(
+                &turn.id,
+                HostDeliveryMetadata {
+                    encoding: crate::compaction::GEMINI_SERIALIZER_PROFILE.into(),
+                    message_id: MessageId(history::mid(*idx)),
+                    part_id: String::new(),
+                },
+                crate::now(),
+            )?;
+        turn.landed.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    async fn publish_update(&self, session: &Session, update: Value) {
+        let Some(runner) = self.runner() else { return };
+        let Some(event) = live_event(&session.journal, &update) else {
+            return;
+        };
+        let _ = runner
+            .ingest_events(
+                &session.reference,
+                EventBatch {
+                    batch: vec![json!({"kind":"display","event":event})],
+                    gap: false,
+                },
+            )
+            .await;
+    }
+}
+
+pub(super) fn digest(value: &Value) -> String {
+    crate::runner::store::harness_content::entry_digest(value)
+}
+
+fn batch(lineage: String, bodies: impl IntoIterator<Item = Value>) -> Batch {
+    Batch {
+        historical: false,
+        lineage,
+        base: None,
+        messages: bodies
+            .into_iter()
+            .map(|body| Message {
+                mid: body["id"].as_str().unwrap_or_default().into(),
+                live: false,
+                point_read: false,
+                tag_rendered: None,
+                digest: crate::runner::store::transcript::digest(&body),
+                edit: None,
+                tags: Vec::new(),
+                message: body,
+            })
+            .collect(),
+        steps: Vec::new(),
+        refusal: None,
+    }
+}
+
+fn reply_usage(reply: &Value) -> Option<Usage> {
+    let usage = &reply["usage"];
+    Some(Usage {
+        input: usage["inputTokens"].as_u64()?,
+        output: usage["outputTokens"].as_u64()?,
+        cache_read: usage["cachedReadTokens"].as_u64(),
+        cache_write: usage["cachedWriteTokens"].as_u64(),
+    })
+}
+
+fn failed(reason: &str) -> TurnEnding {
+    TurnEnding::Failed(Box::new(cortexkit_role_llm_runner::run::RunError::new(
+        "runner",
+        reason,
+        "antigravity_turn_unconfirmed",
+    )))
+}
+
+fn live_event(journal: &history::Journal, update: &Value) -> Option<Value> {
+    match update["sessionUpdate"].as_str()? {
+        kind @ ("agent_message_chunk" | "agent_thought_chunk") => {
+            let mid = update["messageId"].as_str()?;
+            history::index(mid)?;
+            let event_type = if kind == "agent_thought_chunk" {
+                "reasoning_delta"
+            } else {
+                "text_delta"
+            };
+            Some(
+                json!({"type":event_type,"mid":mid,"part":"0","delta":update["content"]["text"].as_str()?}),
+            )
+        }
+        kind @ ("tool_call" | "tool_call_update") => {
+            let id = update["toolCallId"].as_str()?;
+            let rows = journal.newest(history::PAGE).ok()?;
+            let (idx, _) = rows.iter().rev().find(|(_, row)| {
+                row["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|part| part["functionCall"]["id"] == id)
+            })?;
+            let mid = history::mid(*idx);
+            match (kind, update["status"].as_str()) {
+                ("tool_call", _) => Some(
+                    json!({"type":"tool_started","mid":mid,"tool_call_id":id,"tool_name":update["name"]}),
+                ),
+                (_, Some(state @ ("completed" | "failed"))) => {
+                    let output_bytes = update["rawOutput"].as_str().map_or(0, str::len);
+                    Some(
+                        json!({"type":"tool_finished","mid":mid,"tool_call_id":id,"outcome":state,"output_bytes":output_bytes}),
+                    )
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}

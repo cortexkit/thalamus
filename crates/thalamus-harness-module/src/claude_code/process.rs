@@ -22,7 +22,7 @@ pub use thalamus_harness::process_identity::OwnedAsyncChild as Child;
 #[cfg(unix)]
 pub use tokio::process::{ChildStdin, ChildStdout};
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(windows)]
 pub use windows::{Child, ChildStdin, ChildStdout};
 
@@ -117,7 +117,7 @@ pub fn write_run_selection(folder: &Path, selection: &Value) -> std::io::Result<
 }
 
 /// Write `bytes` to `path`, readable and writable by this user alone.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
     let mut options = std::fs::OpenOptions::new();

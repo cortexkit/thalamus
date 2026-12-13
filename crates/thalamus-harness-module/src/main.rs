@@ -67,6 +67,9 @@ fn main() -> Result<(), Error> {
         Command::ReclaimLines(args) => {
             std::process::exit(thalamus_harness_module::reclaim_lines::run(args))
         }
+        Command::AntigravityPreToolUse(args) => {
+            thalamus_harness_module::antigravity::hook::run(args)?
+        }
         Command::Run(path) => {
             // Keep the writer alive until the frame loop and all shutdown work finish.
             let _log = thalamus_harness_module::logging::install();

@@ -2,6 +2,7 @@
 //! ordinary reads; the decoded facts travel with each new entry through its writers.
 pub mod anthropic;
 pub mod anthropic_formats;
+mod gemini;
 pub mod opencode2;
 pub mod opencode2_protocol;
 pub mod pi;
@@ -246,6 +247,7 @@ pub fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryCodec> {
         crate::compaction::PI_SERIALIZER_PROFILE => Ok(&pi::Pi),
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE => Ok(&opencode2::OpenCode2),
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE => Ok(&anthropic::Anthropic),
+        crate::compaction::GEMINI_SERIALIZER_PROFILE => Ok(&gemini::Gemini),
         _ => Err(rusqlite::Error::InvalidParameterName(
             "unsupported_serializer_profile".into(),
         )),

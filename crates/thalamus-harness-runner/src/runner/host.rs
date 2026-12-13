@@ -14,6 +14,7 @@ use thalamus_harness::{
 };
 
 pub const CLAUDE_CODE: &str = "claude-code";
+pub const ANTIGRAVITY: &str = "antigravity";
 pub const OPENCODE2: &str = "opencode2";
 pub const PI: &str = "pi";
 

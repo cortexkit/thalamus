@@ -448,6 +448,42 @@ impl Runner {
             .snapshot(session_ref, |tx| tx.newest_host_mid(&session.lineage))
     }
 
+    /// The newest host entry's index row and seal, without reading any native body.
+    pub fn newest_stored_entry(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<super::store::entries::Entry>, crate::Error> {
+        let Some(session) = self
+            .session(session_ref)
+            .map_err(|refusal| refusal.message)?
+        else {
+            return Ok(None);
+        };
+        self.store.snapshot(session_ref, |tx| {
+            let Some(mid) = tx.newest_host_mid(&session.lineage)? else {
+                return Ok(None);
+            };
+            tx.entry_index_by_mid(&session.lineage, &mid)
+        })
+    }
+
+    /// An exact host message's stored index row, without hydrating its body.
+    pub fn stored_entry_by_mid(
+        &self,
+        session_ref: &str,
+        mid: &str,
+    ) -> Result<Option<super::store::entries::Entry>, crate::Error> {
+        let Some(session) = self
+            .session(session_ref)
+            .map_err(|refusal| refusal.message)?
+        else {
+            return Ok(None);
+        };
+        self.store.snapshot(session_ref, |tx| {
+            tx.entry_index_by_mid(&session.lineage, mid)
+        })
+    }
+
     /// The newest prompt of the run that the stored host message `mid` belongs to: the
     /// prompt whose turn `mid` is part of, as the runner reads a run's latest prompt when
     /// it decides how the run ended. `None` when `mid` isn't stored or belongs to no run

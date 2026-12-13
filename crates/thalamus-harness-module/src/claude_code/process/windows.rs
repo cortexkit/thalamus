@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 pub type ChildStdin = tokio::fs::File;
 pub type ChildStdout = tokio::fs::File;
 
-pub(super) fn set_system_environment(env: &mut BTreeMap<String, String>) {
+pub(crate) fn set_system_environment(env: &mut BTreeMap<String, String>) {
     // Keep Windows system commands available without searching the module's PATH
     // or passing any of the module user's profile, credentials or shell settings.
     if let Ok(root) = std::env::var("SystemRoot") {
@@ -112,7 +112,7 @@ impl Child {
     }
 }
 
-pub(super) fn spawn(
+pub(crate) fn spawn(
     executable: &Path,
     args: impl IntoIterator<Item = impl Into<OsString>>,
     working_dir: &Path,

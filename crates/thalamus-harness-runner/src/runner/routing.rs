@@ -230,6 +230,25 @@ impl Runner {
         }
     }
 
+    /// Only a module-owned gateway can attest that a provider suspended this login.
+    pub fn report_gateway_signed_out(
+        &self,
+        session: &str,
+        sequence: u64,
+        account: &str,
+        credential: &str,
+    ) {
+        if let Some(relay) = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            relay.report_gateway_signed_out(session, sequence, account, credential);
+        }
+    }
+
     /// Forward a typed company-gateway authentication refusal to the matching admission.
     pub fn gateway_credential_refused(
         &self,
@@ -316,6 +335,34 @@ impl Runner {
             SpendAsk::Legacy,
             crate::routing::TIMEOUT,
             Some(abort),
+            |_| true,
+        )
+        .await
+        .admission
+    }
+
+    /// A gateway using a separate spend port asks routing for the run's account
+    /// first. The spend port checks the rendered request once its digest is known.
+    pub async fn admit_gateway_account(
+        &self,
+        session: &str,
+        provider: &str,
+        model: &str,
+    ) -> Admission {
+        self.admit_selection(
+            session,
+            provider,
+            model,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            false,
+            SpendAsk::Legacy,
+            crate::routing::TIMEOUT,
+            None::<std::future::Pending<()>>,
             |_| true,
         )
         .await

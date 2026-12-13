@@ -1,0 +1,147 @@
+//! Gemini step history as neutral entries. A tool result is a separate step, but
+//! its output belongs to the part identified by the original function call.
+
+use std::borrow::Borrow;
+use std::collections::HashMap;
+
+use cortexkit_role_compaction::part::{OutputFormat, Part, PartBody, Seal, ToolPart, ToolStatus};
+use cortexkit_role_compaction::read::{Entry, Role};
+use serde_json::Value;
+
+use super::{Known, Unreadable};
+
+fn parts(value: &Value) -> impl Iterator<Item = &Value> {
+    value["parts"].as_array().into_iter().flatten()
+}
+
+pub(super) fn entries<R: Borrow<Value>>(
+    rows: &[R],
+    first: u64,
+    known: &Known,
+) -> Result<Vec<Entry>, Unreadable> {
+    let results: HashMap<_, _> = rows
+        .iter()
+        .flat_map(|row| parts(row.borrow()))
+        .filter_map(|part| {
+            let response = part.get("functionResponse")?;
+            Some((response["id"].as_str()?, &response["response"]["output"]))
+        })
+        .collect();
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let row = row.borrow();
+            let mid = row["id"].as_str().ok_or_else(|| Unreadable {
+                message: format!("#{index}"),
+                reason: "step has no id",
+            })?;
+            entry(
+                row,
+                mid,
+                row["createdAt"].as_u64().unwrap_or_default(),
+                first + index as u64,
+                known,
+                &results,
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn entry(
+    row: &Value,
+    mid: &str,
+    written_at: u64,
+    ordinal: u64,
+    known: &Known,
+    results: &HashMap<&str, &Value>,
+) -> Result<Entry, Unreadable> {
+    let role = match row["role"].as_str() {
+        Some("model") => Role::Assistant,
+        Some("user") => Role::User,
+        Some("system") => Role::System,
+        _ => {
+            return Err(Unreadable {
+                message: mid.into(),
+                reason: "step has an unknown role",
+            })
+        }
+    };
+    let parts = parts(row)
+        .enumerate()
+        .filter_map(|(index, part)| {
+            let position = index.to_string();
+            let (id, body) =
+                if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
+                    let body = if part["thought"] == true {
+                        PartBody::Reasoning {
+                            text: Some(text.into()),
+                            text_bytes: Some(text.len() as u64),
+                        }
+                    } else {
+                        PartBody::Text { text: text.into() }
+                    };
+                    (position.as_str(), body)
+                } else {
+                    let call = part.get("functionCall")?;
+                    let id = call["id"].as_str()?;
+                    let name = call["name"].as_str()?;
+                    let output = results.get(id).and_then(|output| output.as_str());
+                    let status = if output.is_some() {
+                        ToolStatus::Completed
+                    } else {
+                        ToolStatus::Running
+                    };
+                    let mut tool = ToolPart::new(id, name, call["args"].clone(), status)
+                        .with_output_format(OutputFormat::Text)
+                        .with_delivered(
+                            known
+                                .delivered
+                                .get(&format!("{mid}/{id}"))
+                                .cloned()
+                                .unwrap_or_default(),
+                        );
+                    if let Some(output) = output {
+                        tool = tool
+                            .with_output_bytes(output.len() as u64)
+                            .with_output(output);
+                    }
+                    (id, PartBody::Tool(tool))
+                };
+            let seal = if part["thoughtSignature"]
+                .as_str()
+                .is_some_and(|signature| !signature.is_empty())
+            {
+                Seal::Signed
+            } else {
+                Seal::None
+            };
+            Some(Part::new(id, body).with_seal(seal))
+        })
+        .collect();
+    Ok(Entry::new(ordinal, mid, role, written_at, parts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn antigravity_maps_a_checkpoint_and_joins_a_separate_tool_result() {
+        let rows = [
+            json!({"id":"step-2","role":"model","parts":[{"functionCall":{"id":"arrow","name":"echo","args":{"text":"hi"}}}]}),
+            json!({"id":"step-3","role":"user","parts":[{"functionResponse":{"id":"arrow","name":"echo","response":{"output":"echo: hi"}}}]}),
+            json!({"id":"step-4","role":"system","parts":[{"text":"checkpoint summary"}]}),
+        ];
+        let mapped = entries(&rows, 3, &Known::default()).unwrap();
+        assert_eq!(mapped.len(), 3);
+        let PartBody::Tool(tool) = &mapped[0].parts[0].body else {
+            panic!("expected a tool part")
+        };
+        assert_eq!(tool.output.as_deref(), Some("echo: hi"));
+        assert!(mapped[1].parts.is_empty());
+        assert!(
+            matches!(&mapped[2].parts[0].body, PartBody::Text { text } if text == "checkpoint summary")
+        );
+    }
+}

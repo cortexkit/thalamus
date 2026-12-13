@@ -1,0 +1,403 @@
+//! Read the raw protobuf descriptors in the installed executable. The decoder uses
+//! field names from those descriptors, never a compiled-in Google schema.
+
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const MAX_IMAGE: u64 = 896 * 1024 * 1024;
+const MAX_DESCRIPTOR: usize = 1024 * 1024;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const PINNED_IMAGE_SHA256: &str =
+    "1cb441ddb6f4dd38e8c3a1e1bf1e11b9509da7a2deac5d1e9bba9de27111a608";
+pub(super) const STEP: &str = ".gemini_coder.Step";
+
+#[derive(Clone, Copy)]
+enum Field<'a> {
+    Number(u64),
+    Bytes(&'a [u8]),
+    Fixed,
+}
+
+impl<'a> Field<'a> {
+    fn bytes(self) -> Option<&'a [u8]> {
+        match self {
+            Self::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn number(self) -> Option<u64> {
+        match self {
+            Self::Number(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn text(self) -> Option<&'a str> {
+        std::str::from_utf8(self.bytes()?).ok()
+    }
+}
+
+fn varint(bytes: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..=63).step_by(7) {
+        let (&byte, rest) = bytes.split_first()?;
+        *bytes = rest;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 128 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn next<'a>(bytes: &mut &'a [u8]) -> Option<(u32, u8, Field<'a>)> {
+    let tag = varint(bytes)?;
+    let number = u32::try_from(tag >> 3)
+        .ok()
+        .filter(|n| (1..=0x1fff_ffff).contains(n))?;
+    let wire = (tag & 7) as u8;
+    let value = match wire {
+        0 => Field::Number(varint(bytes)?),
+        2 => {
+            let len = usize::try_from(varint(bytes)?).ok()?;
+            let (field, rest) = bytes.split_at_checked(len)?;
+            *bytes = rest;
+            Field::Bytes(field)
+        }
+        1 | 5 => {
+            *bytes = bytes.get(if wire == 1 { 8 } else { 4 }..)?;
+            Field::Fixed
+        }
+        _ => return None,
+    };
+    Some((number, wire, value))
+}
+
+struct Fields<'a>(Vec<(u32, Field<'a>)>);
+
+impl<'a> Fields<'a> {
+    fn parse(mut bytes: &'a [u8]) -> Option<Self> {
+        let mut fields = Vec::new();
+        while !bytes.is_empty() {
+            let (tag, _, value) = next(&mut bytes)?;
+            fields.push((tag, value));
+        }
+        Some(Self(fields))
+    }
+
+    fn all(&self, tag: u32) -> impl Iterator<Item = Field<'a>> + '_ {
+        self.0
+            .iter()
+            .filter(move |(number, _)| *number == tag)
+            .map(|(_, f)| *f)
+    }
+
+    fn last(&self, tag: u32) -> Option<Field<'a>> {
+        self.all(tag).last()
+    }
+}
+
+struct Attribute {
+    number: u32,
+    message: Option<String>,
+}
+
+type Definition = HashMap<String, Attribute>;
+
+pub(super) struct Decoder(HashMap<String, Definition>);
+
+type Key = (String, String);
+static DECODERS: Mutex<Option<HashMap<Key, Arc<Decoder>>>> = Mutex::new(None);
+
+pub(super) fn load(
+    path: &Path,
+    version: &str,
+    expected: Option<&str>,
+) -> Result<(String, Arc<Decoder>), String> {
+    if version != super::PINNED_VERSION {
+        return Err(format!("Antigravity version {version} is not supported"));
+    }
+    if let Some(expected) = expected {
+        let key = (version.to_owned(), expected.to_owned());
+        if let Some(decoder) = DECODERS
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|cache| cache.get(&key))
+            .cloned()
+        {
+            return Ok((expected.to_owned(), decoder));
+        }
+    }
+    let mut binary = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut binary))
+        .map_err(|error| format!("Antigravity executable: {error}"))?;
+    if binary.len() as u64 > MAX_IMAGE {
+        return Err("Antigravity executable exceeds the size limit".into());
+    }
+    let hash = format!("{:x}", Sha256::digest(&binary));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if hash != PINNED_IMAGE_SHA256 {
+        return Err("Antigravity executable does not match the pinned Linux x64 release".into());
+    }
+    if expected.is_some_and(|expected| expected != hash) {
+        return Err("Antigravity executable has changed since the session was recorded".into());
+    }
+    let key = (version.to_owned(), hash.clone());
+    let mut cache = DECODERS.lock().unwrap();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(decoder) = cache.get(&key) {
+        return Ok((hash, decoder.clone()));
+    }
+    let decoder = Arc::new(Decoder::from_binary(&binary)?);
+    cache.insert(key, decoder.clone());
+    Ok((hash, decoder))
+}
+
+fn qualified(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+}
+
+fn proto_path(path: &[u8]) -> bool {
+    path.ends_with(b".proto")
+        && path
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(b))
+}
+
+impl Decoder {
+    fn from_binary(binary: &[u8]) -> Result<Self, String> {
+        let mut decoder = Self(HashMap::new());
+        // A raw FileDescriptorProto begins with its filename (field 1). Other binary
+        // data can contain the same string, so check the protobuf prefix as well.
+        for (start, _) in binary.iter().enumerate().filter(|(_, b)| **b == 0x0a) {
+            let Some(&size @ 5..=127) = binary.get(start + 1) else {
+                continue;
+            };
+            let end = start + 2 + usize::from(size);
+            if !matches!(binary.get(end), Some(0x12 | 0x1a | 0x22))
+                || !binary.get(start + 2..end).is_some_and(proto_path)
+            {
+                continue;
+            }
+            decoder.file_prefix(&binary[start..]);
+        }
+        let known = decoder
+            .0
+            .get(STEP)
+            .ok_or("Antigravity executable has no Step descriptor")?;
+        for member in [
+            "type",
+            "status",
+            "metadata",
+            "user_input",
+            "planner_response",
+            "generic",
+            "checkpoint",
+        ] {
+            if !known.contains_key(member) {
+                return Err(format!("Antigravity Step descriptor is missing {member}"));
+            }
+        }
+        Ok(decoder)
+    }
+
+    fn file_prefix(&mut self, data: &[u8]) {
+        let mut rest = &data[..data.len().min(MAX_DESCRIPTOR)];
+        let mut scope = None;
+        let mut messages = Vec::new();
+        let mut singletons = 0u16;
+        while let Some((tag, wire, value)) = next(&mut rest) {
+            if matches!(tag, 1 | 2 | 8 | 9 | 12 | 14) {
+                if singletons & (1 << tag) != 0 {
+                    break;
+                }
+                singletons |= 1 << tag;
+            }
+            match (tag, wire) {
+                (1, 2) => (),
+                (2, 2) => {
+                    scope = value.text().filter(|name| qualified(name));
+                    if scope.is_none() {
+                        break;
+                    }
+                }
+                (3, 2) if value.bytes().is_some_and(proto_path) => (),
+                (4..=7, 2) => {
+                    let Some(fields) = value.bytes().and_then(Fields::parse) else {
+                        break;
+                    };
+                    if !fields.last(1).and_then(Field::text).is_some_and(qualified) {
+                        break;
+                    }
+                    if tag == 4 {
+                        messages.push(fields);
+                    }
+                }
+                (8 | 9, 2) | (10, 0 | 2) | (11 | 14, 0) => (),
+                (12, 2) if value.text() == Some("editions") => (),
+                _ => break,
+            }
+        }
+        if let Some(scope) = scope {
+            let scope = format!(".{scope}");
+            for fields in messages {
+                self.describe(&scope, &fields, 0);
+            }
+        }
+    }
+
+    fn describe(&mut self, parent: &str, fields: &Fields<'_>, depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        let Some(name) = fields
+            .last(1)
+            .and_then(Field::text)
+            .filter(|name| qualified(name))
+        else {
+            return;
+        };
+        let name = format!("{parent}.{name}");
+        let mut definition = Definition::new();
+        for field in fields
+            .all(2)
+            .filter_map(|raw| raw.bytes().and_then(Fields::parse))
+        {
+            let Some(key) = field
+                .last(1)
+                .and_then(Field::text)
+                .filter(|name| qualified(name))
+            else {
+                continue;
+            };
+            let Some(number) = field
+                .last(3)
+                .and_then(Field::number)
+                .and_then(|n| u32::try_from(n).ok())
+            else {
+                continue;
+            };
+            let message = field.last(6).and_then(Field::text).map(str::to_owned);
+            definition.insert(key.to_owned(), Attribute { number, message });
+        }
+        self.0.insert(name.clone(), definition);
+        for child in fields
+            .all(3)
+            .filter_map(|raw| raw.bytes().and_then(Fields::parse))
+        {
+            self.describe(&name, &child, depth + 1);
+        }
+    }
+
+    pub fn step<'a>(&'a self, payload: &'a [u8]) -> Result<Message<'a>, String> {
+        self.message(STEP, payload)
+            .ok_or_else(|| "Antigravity Step protobuf is malformed".into())
+    }
+
+    fn message<'a>(&'a self, kind: &str, bytes: &'a [u8]) -> Option<Message<'a>> {
+        Some(Message {
+            decoder: self,
+            definition: self.0.get(kind),
+            fields: Fields::parse(bytes)?,
+        })
+    }
+}
+
+pub(super) struct Message<'a> {
+    decoder: &'a Decoder,
+    definition: Option<&'a Definition>,
+    fields: Fields<'a>,
+}
+
+impl<'a> Message<'a> {
+    fn attr(&self, name: &str) -> Option<&'a Attribute> {
+        self.definition?.get(name)
+    }
+    fn field(&self, name: &str) -> Option<Field<'a>> {
+        self.fields.last(self.attr(name)?.number)
+    }
+    pub fn number(&self, name: &str) -> Option<u64> {
+        self.field(name)?.number()
+    }
+    pub fn text(&self, name: &str) -> Option<&'a str> {
+        self.field(name)?.text()
+    }
+    pub fn named(&self, name: &str) -> Option<Self> {
+        self.repeated(name).next_back()
+    }
+    pub fn repeated(&self, name: &str) -> impl DoubleEndedIterator<Item = Self> + '_ {
+        let attr = self.attr(name);
+        let kind = attr.and_then(|attr| attr.message.as_deref());
+        self.fields.0.iter().filter_map(move |(tag, value)| {
+            (*tag == attr?.number).then_some(())?;
+            self.decoder.message(kind?, value.bytes()?)
+        })
+    }
+
+    /// Two of the pinned tool-call fields aren't in the executable's descriptor pool.
+    /// Resolve their tags only when the child descriptor itself couldn't be found.
+    pub fn call_text(&self, name: &str, unresolved_tag: u32) -> Option<&'a str> {
+        if self.definition.is_some() {
+            self.text(name)
+        } else {
+            self.fields.last(unresolved_tag)?.text()
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn synthetic_decoder() -> Decoder {
+    fn varint(mut n: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while n > 127 {
+            bytes.push((n as u8 & 127) | 128);
+            n >>= 7;
+        }
+        bytes.push(n as u8);
+        bytes
+    }
+    fn field(tag: usize, value: impl AsRef<[u8]>) -> Vec<u8> {
+        let value = value.as_ref();
+        [varint((tag << 3) | 2), varint(value.len()), value.to_vec()].concat()
+    }
+    fn attr(name: &str, number: usize, kind: Option<&str>) -> Vec<u8> {
+        let mut raw = field(1, name);
+        raw.extend(varint(24));
+        raw.extend(varint(number));
+        if let Some(kind) = kind {
+            raw.extend(field(6, kind));
+        }
+        field(2, raw)
+    }
+    let mut image = field(1, "synthetic.proto");
+    image.extend(field(2, "gemini_coder"));
+    let mut step = field(1, "Step");
+    for (name, number, kind) in [
+        ("type", 27, None),
+        ("status", 28, None),
+        ("metadata", 32, None),
+        ("user_input", 29, Some(".gemini_coder.Prompt")),
+        ("planner_response", 33, None),
+        ("generic", 34, None),
+        ("checkpoint", 35, None),
+    ] {
+        step.extend(attr(name, number, kind));
+    }
+    image.extend(field(4, step));
+    let mut prompt = field(1, "Prompt");
+    prompt.extend(attr("user_response", 14, None));
+    image.extend(field(4, prompt));
+    Decoder::from_binary(&image).unwrap()
+}

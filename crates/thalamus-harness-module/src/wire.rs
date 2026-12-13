@@ -281,6 +281,13 @@ const HARNESS_LIMITS: &[(&str, HarnessLimit)] = &[
             starts_tool_free_sessions: <crate::claude_code::host::ClaudeCodeHost as crate::runner::host::Host>::starts_tool_free_sessions,
         },
     ),
+    (
+        crate::antigravity::HARNESS,
+        HarnessLimit {
+            starts_sessions: crate::antigravity::host::AntigravityHost::STARTS_SESSIONS,
+            starts_tool_free_sessions: <crate::antigravity::host::AntigravityHost as crate::runner::host::Host>::starts_tool_free_sessions,
+        },
+    ),
 ];
 
 /// The harnesses routing may select this runner for: OpenCode 2, the default; Pi heads,
@@ -291,6 +298,7 @@ const ROUTED_HARNESSES: &[&str] = &[
     crate::opencode2::HARNESS,
     crate::pi_head::HARNESS,
     crate::claude_code::HARNESS,
+    crate::antigravity::HARNESS,
 ];
 
 /// This runner's entry in the manifest's `role_declarations["routing/v1"]` slot, which
@@ -601,6 +609,7 @@ pub(crate) struct OpenedRunner {
     pub events: Arc<crate::session_events::Publisher>,
     pub opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
     pub claude_code: Option<Arc<crate::claude_code::host::ClaudeCodeHost>>,
+    pub antigravity: Option<Arc<crate::antigravity::host::AntigravityHost>>,
     /// The Pi host and the configuration's `pi` section, when it has one.
     pub pi: Option<(Arc<crate::pi_head::PiHeadHost>, crate::config::PiConfig)>,
     /// The runner's routing relay, whose observation outbox the stop drains.
@@ -680,6 +689,13 @@ pub(crate) fn open_runner(
     if let Some(host) = &claude_code {
         hosts.insert(crate::claude_code::HARNESS.into(), host.clone());
         host.set_health(health.clone());
+    }
+    let antigravity = config
+        .antigravity
+        .clone()
+        .map(|config| crate::antigravity::host::AntigravityHost::new(ledger.clone(), config, root));
+    if let Some(host) = &antigravity {
+        hosts.insert(crate::antigravity::HARNESS.into(), host.clone());
     }
     // Pi heads, when the configuration has a `pi` section. Each head attaches through the
     // Pi attach endpoint, which starts with the hosted-head supervisor in `start_pi`.
@@ -787,11 +803,15 @@ pub(crate) fn open_runner(
     if let Some(host) = &claude_code {
         host.attach_runner(&runner);
     }
+    if let Some(host) = &antigravity {
+        host.attach_runner(&runner);
+    }
     Ok(OpenedRunner {
         runner,
         events,
         opencode2,
         claude_code,
+        antigravity,
         pi,
         routing,
     })
@@ -1342,157 +1362,168 @@ async fn run_inner(
     };
     let started = async {
         let mut carry_containment = false;
-        let (database, runner, events, opencode2, claude_code, pi, _vault_relay, routing) =
-            match opened {
-                Ok(CompatibleStart {
-                    store,
-                    ledger,
-                    root,
-                    compat,
-                }) => {
-                    secrets.prune_gone(&root).await?;
-                    let high_water = ledger
-                        .lock()
-                        .map_err(|_| "ledger mutex poisoned")?
-                        .high_water()
-                        .ok_or("high-water check missing")?;
-                    health.high_water(high_water.report().metrics());
-                    let restored = crate::agent_streams::restore_reported(high_water.report());
-                    crate::high_water::start_top_up(&high_water);
-                    health.storage(None);
-                    health.watch_lease(&store);
-                    // Now that this process holds the store lease, pin this build's executable
-                    // for host launches, so a deploy that replaces the installed file before the
-                    // next restart can't stop new hosts from starting.
-                    // Keep a pinned executable an earlier build's holder or its host's
-                    // parent process (the keeper) may still be running from.
-                    let in_use =
-                        thalamus_holder::record::pins_in_use(&thalamus_holder::holders_dir(&root));
-                    if let Err(error) = thalamus_host_supervisor::pin_self_executable(
-                        &root.join("host-supervisor"),
-                        &crate::supervisor_build_identity(),
-                        &|path| in_use.keeps(path),
-                    ) {
-                        tracing::warn!(
-                            target: "lifecycle",
-                            %error,
-                            "could not pin this build's executable; a deploy before the next restart will stop new hosts starting"
-                        );
-                    }
-                    // Declare this module's backup catalog before anything is served: Engram
-                    // reads the file beside `store.db` at capture time, and a module that never
-                    // wrote one is absent from every backup. The write is best effort, so its
-                    // failure is reported on health and the module keeps serving.
-                    health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
-                    // Whether the daemon keeps this module's containment, and its held hosts, across
-                    // a restart: it decides what the stop does on a drain `restart` (`crate::drain`).
-                    carry_containment = config.settings.carry_containment;
-                    if carry_containment {
-                        tracing::info!(target: "lifecycle", carry_containment,
+        let (
+            database,
+            runner,
+            events,
+            opencode2,
+            claude_code,
+            antigravity,
+            pi,
+            _vault_relay,
+            routing,
+        ) = match opened {
+            Ok(CompatibleStart {
+                store,
+                ledger,
+                root,
+                compat,
+            }) => {
+                secrets.prune_gone(&root).await?;
+                let high_water = ledger
+                    .lock()
+                    .map_err(|_| "ledger mutex poisoned")?
+                    .high_water()
+                    .ok_or("high-water check missing")?;
+                health.high_water(high_water.report().metrics());
+                let restored = crate::agent_streams::restore_reported(high_water.report());
+                crate::high_water::start_top_up(&high_water);
+                health.storage(None);
+                health.watch_lease(&store);
+                // Now that this process holds the store lease, pin this build's executable
+                // for host launches, so a deploy that replaces the installed file before the
+                // next restart can't stop new hosts from starting.
+                // Keep a pinned executable an earlier build's holder or its host's
+                // parent process (the keeper) may still be running from.
+                let in_use =
+                    thalamus_holder::record::pins_in_use(&thalamus_holder::holders_dir(&root));
+                if let Err(error) = thalamus_host_supervisor::pin_self_executable(
+                    &root.join("host-supervisor"),
+                    &crate::supervisor_build_identity(),
+                    &|path| in_use.keeps(path),
+                ) {
+                    tracing::warn!(
+                        target: "lifecycle",
+                        %error,
+                        "could not pin this build's executable; a deploy before the next restart will stop new hosts starting"
+                    );
+                }
+                // Declare this module's backup catalog before anything is served: Engram
+                // reads the file beside `store.db` at capture time, and a module that never
+                // wrote one is absent from every backup. The write is best effort, so its
+                // failure is reported on health and the module keeps serving.
+                health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
+                // Whether the daemon keeps this module's containment, and its held hosts, across
+                // a restart: it decides what the stop does on a drain `restart` (`crate::drain`).
+                carry_containment = config.settings.carry_containment;
+                if carry_containment {
+                    tracing::info!(target: "lifecycle", carry_containment,
                             "a restart keeps this module's hosts");
-                    } else {
-                        tracing::info!(target: "lifecycle", carry_containment,
+                } else {
+                    tracing::info!(target: "lifecycle", carry_containment,
                             "a restart stops this module's hosts");
-                    }
-                    // The Claude Code host (when configured) is registered with the runner here;
-                    // its gateway address and MCP server are wired in where those start, below.
-                    let OpenedRunner {
-                        runner,
-                        events,
-                        opencode2,
-                        claude_code,
-                        pi,
-                        routing,
-                    } = open_runner(
-                        &store,
-                        &ledger,
+                }
+                // The Claude Code host (when configured) is registered with the runner here;
+                // its gateway address and MCP server are wired in where those start, below.
+                let OpenedRunner {
+                    runner,
+                    events,
+                    opencode2,
+                    claude_code,
+                    antigravity,
+                    pi,
+                    routing,
+                } = open_runner(
+                    &store,
+                    &ledger,
+                    &root,
+                    high_water,
+                    &health,
+                    &connection_file_path,
+                    nonce.as_ref(),
+                    &compat,
+                    &secrets,
+                    &config,
+                    signal.clone(),
+                )?;
+                runner.set_carry_containment(carry_containment);
+                drain.set_runner(&runner);
+                observe(events.clone());
+                #[cfg(any(unix, windows))]
+                crate::pi_hosted::sessions::check_at_start(&root, &health);
+                disabled_hosts::stop(
+                    &root,
+                    &config,
+                    &compat,
+                    attach_generation(&root, store.epoch()),
+                    &secrets,
+                    &runner,
+                    &health,
+                )
+                .await;
+                // The plugins reach the vault only through the relay, even when it is unavailable.
+                let vault_relay = crate::vault_relay::open_for_hosts(
+                    &root,
+                    || {
+                        Arc::new(crate::vault_relay::Live::with_upgrade(
+                            connection_file_path.clone(),
+                            nonce.as_ref(),
+                            signal.clone(),
+                        ))
+                    },
+                    opencode2.as_deref(),
+                    &secrets,
+                    &health,
+                )
+                .await;
+                if vault_relay.relay.is_none() {
+                    compat.relay_unavailable();
+                }
+                // A configured Pi host's attach endpoint and the heads it starts, which reach
+                // the vault through the relay while it is on. If the endpoint can't start, only
+                // Pi heads are lost: every other host's sessions keep being served.
+                let pi = match pi {
+                    Some((host, config)) => match start_pi(
+                        &runner,
+                        host,
+                        config,
                         &root,
-                        high_water,
                         &health,
                         &connection_file_path,
                         nonce.as_ref(),
-                        &compat,
-                        &secrets,
-                        &config,
-                        signal.clone(),
-                    )?;
-                    runner.set_carry_containment(carry_containment);
-                    drain.set_runner(&runner);
-                    observe(events.clone());
-                    #[cfg(any(unix, windows))]
-                    crate::pi_hosted::sessions::check_at_start(&root, &health);
-                    disabled_hosts::stop(
-                        &root,
-                        &config,
-                        &compat,
+                        Some(vault_relay.hosts.clone()),
                         attach_generation(&root, store.epoch()),
-                        &secrets,
-                        &runner,
-                        &health,
+                        compat.clone(),
+                        secrets.clone(),
                     )
-                    .await;
-                    // The plugins reach the vault only through the relay, even when it is unavailable.
-                    let vault_relay = crate::vault_relay::open_for_hosts(
-                        &root,
-                        || {
-                            Arc::new(crate::vault_relay::Live::with_upgrade(
-                                connection_file_path.clone(),
-                                nonce.as_ref(),
-                                signal.clone(),
-                            ))
-                        },
-                        opencode2.as_deref(),
-                        &secrets,
-                        &health,
-                    )
-                    .await;
-                    if vault_relay.relay.is_none() {
-                        compat.relay_unavailable();
-                    }
-                    // A configured Pi host's attach endpoint and the heads it starts, which reach
-                    // the vault through the relay while it is on. If the endpoint can't start, only
-                    // Pi heads are lost: every other host's sessions keep being served.
-                    let pi = match pi {
-                        Some((host, config)) => match start_pi(
-                            &runner,
-                            host,
-                            config,
-                            &root,
-                            &health,
-                            &connection_file_path,
-                            nonce.as_ref(),
-                            Some(vault_relay.hosts.clone()),
-                            attach_generation(&root, store.epoch()),
-                            compat.clone(),
-                            secrets.clone(),
-                        )
-                        .await
-                        {
-                            Ok(started) => Some(started),
-                            Err(error) => {
-                                tracing::error!(target: "lifecycle", %error,
+                    .await
+                    {
+                        Ok(started) => Some(started),
+                        Err(error) => {
+                            tracing::error!(target: "lifecycle", %error,
                                 "the Pi attach endpoint didn't start; Pi heads can't attach");
-                                None
-                            }
-                        },
-                        None => None,
-                    };
-                    (
-                        Some((ledger, store, restored)),
-                        Some(runner),
-                        Some(events),
-                        opencode2,
-                        claude_code,
-                        pi,
-                        Some(vault_relay),
-                        Some(routing),
-                    )
-                }
-                Err(e) => {
-                    health.storage(Some(e.to_string()));
-                    (None, None, None, None, None, None, None, None)
-                }
-            };
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                (
+                    Some((ledger, store, restored)),
+                    Some(runner),
+                    Some(events),
+                    opencode2,
+                    claude_code,
+                    antigravity,
+                    pi,
+                    Some(vault_relay),
+                    Some(routing),
+                )
+            }
+            Err(e) => {
+                health.storage(Some(e.to_string()));
+                (None, None, None, None, None, None, None, None, None)
+            }
+        };
         let (ledger, stream_store) = match database {
             Some((ledger, store, restored)) => (Some(ledger), Some((store, restored))),
             None => (None, None),
@@ -1533,6 +1564,18 @@ async fn run_inner(
             }
             _ => None,
         };
+        let antigravity = match (&runner, &ledger, antigravity) {
+            (Some(runner), Some(ledger), Some(host)) if start_error.is_none() => {
+                match start_antigravity(runner, ledger, host).await {
+                    Ok(started) => Some(started),
+                    Err(error) => {
+                        tracing::error!(target:"lifecycle", %error, "Antigravity's MCP server or gateway didn't start; its sessions are refused");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         // Deliveries the last instance left in flight are swept only now: every held host has
         // been adopted or registered (OpenCode 2's server above, the hosted Pi heads in
         // `start_pi`), so a delivery handed to one stays in flight for its host to settle.
@@ -1557,6 +1600,7 @@ async fn run_inner(
             opencode2,
             opencode2_host,
             claude_code,
+            antigravity,
             pi,
             _vault_relay,
             watcher,
@@ -1580,6 +1624,7 @@ async fn run_inner(
         opencode2,
         opencode2_host,
         claude_code,
+        antigravity,
         pi,
         _vault_relay,
         watcher,
@@ -1597,7 +1642,8 @@ async fn run_inner(
     };
     let hosts_ready = runner.is_some()
         && (config.pi.is_none() || pi.is_some())
-        && (config.claude_code.is_none() || claude_code.is_some());
+        && (config.claude_code.is_none() || claude_code.is_some())
+        && (config.antigravity.is_none() || antigravity.is_some());
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     let producer = match (&runner, stream_store) {
         (Some(runner), Some((store, restored))) if ended.is_none() && start_error.is_none() => {
@@ -1776,6 +1822,12 @@ async fn run_inner(
             if let Some(claude_code) = &claude_code {
                 claude_code.host.shutdown().await;
             }
+            if let Some(antigravity) = &antigravity {
+                if let Some(runner) = &runner {
+                    let _ = runner.shutdown_harness(crate::antigravity::HARNESS).await;
+                }
+                antigravity.host.shutdown().await;
+            }
         },
     );
     if tokio::time::timeout_at(stop_deadline, stop).await.is_err() {
@@ -1836,6 +1888,64 @@ async fn run_inner(
     ledger_stop?;
     payer_stop?;
     registration::connection_result(result, registered_channel, end.restart || notice.is_some())
+}
+
+/// A configured Antigravity host and the loopback servers its sessions use.
+pub(crate) struct Antigravity {
+    host: Arc<crate::antigravity::host::AntigravityHost>,
+    _tools: crate::claude_code::mcp::Listener,
+    _gateway: Arc<crate::antigravity::gateway::GatewayHandle>,
+}
+
+async fn start_antigravity(
+    _runner: &Arc<crate::runner::Runner>,
+    _ledger: &SharedLedger,
+    _host: Arc<crate::antigravity::host::AntigravityHost>,
+) -> Result<Antigravity, Error> {
+    #[cfg(feature = "test-support")]
+    if let Some(upstream) = std::env::var_os("THALAMUS_TEST_ANTIGRAVITY_UPSTREAM") {
+        let upstream: std::net::SocketAddr = upstream
+            .to_str()
+            .ok_or("invalid Antigravity test address")?
+            .parse()?;
+        if !upstream.ip().is_loopback() || upstream.port() == 0 {
+            return Err("the Antigravity test upstream must be a loopback listener".into());
+        }
+        let deps = crate::antigravity::ports::deps(_runner, upstream, false);
+        return start_antigravity_with_deps(_runner, _ledger, _host, deps).await;
+    }
+    Err("Antigravity gateway unavailable: the native connector and project-only vault receipt are not installed".into())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn start_antigravity_with_deps(
+    runner: &Arc<crate::runner::Runner>,
+    ledger: &SharedLedger,
+    host: Arc<crate::antigravity::host::AntigravityHost>,
+    deps: crate::antigravity::gateway::GatewayDeps,
+) -> Result<Antigravity, Error> {
+    use crate::antigravity::{gateway, host::Tools, HARNESS};
+    use crate::claude_code::mcp;
+    let gateway = Arc::new(gateway::start(deps).await?);
+    let server = mcp::Server::new();
+    let listener = mcp::listen(server.clone()).await?;
+    host.set_services(
+        gateway.clone(),
+        Tools {
+            server,
+            url: listener.url.clone(),
+            lane: mcp::ModuleLane::with_host(
+                runner.clone(),
+                ledger.clone(),
+                runner.host_of_harness(HARNESS),
+            ),
+        },
+    );
+    Ok(Antigravity {
+        host,
+        _tools: listener,
+        _gateway: gateway,
+    })
 }
 
 /// A configured Claude Code host and the servers its sessions use, kept alive together:
