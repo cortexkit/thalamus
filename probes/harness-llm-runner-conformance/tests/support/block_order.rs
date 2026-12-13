@@ -154,7 +154,7 @@ pub(super) async fn observe(
     let session = &format!("cf-{name}-tool");
     let stamp = subject.owner_stamp();
     let route = subject.session_route(handle, session, &stamp).await?;
-    let arguments = json!({"marker":"ordered-tool"});
+    let arguments = json!({"marker":format!("ordered-tool-{name}")});
     subject
         .install_script(
             session,
@@ -211,14 +211,6 @@ pub(super) async fn observe(
         },
     )
     .await?;
-    // Take the cursor from a read after the host has landed the prompt, not the
-    // early admission record from before the host's session was established.
-    let before_tool = request(&route, "session.read", json!({})).await?;
-    let cursor = before_tool["head"]
-        .as_object()
-        .ok_or_else(|| error("session.read has no head before the tool call"))?
-        .clone();
-
     let mut attach = subject
         .session_route(handle, session, &stamp)
         .await?
@@ -259,6 +251,22 @@ pub(super) async fn observe(
             .any(|frame| frame["event"]["type"] == "tool_started")
     })
     .await?;
+    // The host can start the tool before the provider's final stream marker.
+    // Use a cursor from a message control before the observed tool start, not
+    // the current head (which could already include that start).
+    let cursor = frames
+        .iter()
+        .take_while(|frame| frame["event"]["type"] != "tool_started")
+        .filter(|frame| {
+            matches!(
+                frame["event"]["type"].as_str(),
+                Some("message_started" | "message_finished")
+            )
+        })
+        .filter_map(|frame| frame["cursor"].as_object())
+        .last()
+        .ok_or_else(|| error("no message cursor before the tool call"))?
+        .clone();
     let mid = frames
         .iter()
         .find(|frame| frame["event"]["type"] == "tool_started")
