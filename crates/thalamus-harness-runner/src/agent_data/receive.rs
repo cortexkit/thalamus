@@ -809,7 +809,18 @@ impl Receiver {
         let root = self.root.clone();
         let name = cut.to_owned();
         if let Err(error) = tokio::task::spawn_blocking(move || {
-            match fs::remove_dir_all(root.join(&name)) {
+            let path = root.join(&name);
+            let present = match crate::private_fs::directory_chain(&path) {
+                Ok(present) => present,
+                Err(error) => {
+                    tracing::warn!(cut = name, %error, "leaving unsafe move staging in place");
+                    return;
+                }
+            };
+            if !present {
+                return;
+            }
+            match fs::remove_dir_all(&path) {
                 Ok(()) => {
                     if let Err(error) = stage::sync_directory(&root) {
                         tracing::warn!(cut = name, reason = %error.message, "could not sync move staging cleanup");

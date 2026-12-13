@@ -498,7 +498,7 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
         let secrets = crate::module_secrets::snapshot_for(&[&launched]);
         tokio::spawn(async move {
             crate::wire::open_compatible_within(
-                &ack,
+                &crate::wire::ModuleStorage::from_ack(&ack).unwrap(),
                 &health,
                 &drain,
                 &serving,
@@ -571,7 +571,7 @@ async fn a_drain_while_refused_ends_the_start_without_opening_the_store() {
         let secrets = crate::module_secrets::snapshot_for(&[&launched]);
         tokio::spawn(async move {
             crate::wire::open_compatible_within(
-                &ack,
+                &crate::wire::ModuleStorage::from_ack(&ack).unwrap(),
                 &health,
                 &drain,
                 &serving,

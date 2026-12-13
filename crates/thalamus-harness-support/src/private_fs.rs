@@ -5,12 +5,107 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Resolve an operator-selected root, even before its directories have been created.
+/// Do not use this on descendants of a private root: their links must not be followed.
+pub fn resolve_root(path: &Path) -> io::Result<PathBuf> {
+    let mut existing = path;
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(existing) {
+            Ok(mut root) => {
+                root.extend(missing.into_iter().rev());
+                return Ok(root);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A dangling link is not a directory waiting to be created.
+                match fs::symlink_metadata(existing) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    _ => return Err(error),
+                }
+                missing.push(existing.file_name().ok_or(error)?);
+                existing = existing.parent().expect("a file name has a parent");
+                if existing.as_os_str().is_empty() {
+                    existing = Path::new(".");
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub fn regular(metadata: &fs::Metadata) -> bool {
     metadata.is_file() && not_reparse(metadata)
 }
 
 pub fn directory(metadata: &fs::Metadata) -> bool {
     metadata.is_dir() && not_reparse(metadata)
+}
+
+/// A cleanup path is absent, or its entire directory chain contains only real directories.
+/// Check from the top down so metadata lookups do not traverse a rejected component.
+pub fn directory_chain(path: &Path) -> io::Result<bool> {
+    let parents: Vec<_> = path.ancestors().collect();
+    for dir in parents
+        .into_iter()
+        .rev()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        if matches!(
+            dir.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) && dir.components().count() == 1
+        {
+            continue;
+        }
+        match fs::symlink_metadata(dir) {
+            Ok(metadata) if directory(&metadata) => (),
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "{} is not a real directory",
+                    dir.display()
+                )))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", dir.display()),
+                ))
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A private file is absent, or it is a regular file reached through real directories.
+pub fn regular_file_at(path: &Path) -> io::Result<bool> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("cleanup file has no parent"))?;
+    if !directory_chain(parent)? {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if regular(&metadata) => Ok(true),
+        Ok(_) => Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Unlink a private file only through real directories; leave links in place.
+pub fn remove_regular(path: &Path) -> io::Result<bool> {
+    if !regular_file_at(path)? {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn not_reparse(_metadata: &fs::Metadata) -> bool {
@@ -63,28 +158,46 @@ pub fn create_dir(path: &Path) -> io::Result<()> {
 }
 
 /// Create a random private directory without relying on its parent's permissions.
-pub fn temp_dir_in(directory: &Path) -> io::Result<TempDir> {
+pub fn temp_dir_in(directory: &Path, warn: fn(&Path, &io::Error)) -> io::Result<TempDir> {
+    if !directory_chain(directory)? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is missing", directory.display()),
+        ));
+    }
     loop {
         let path = directory.join(format!("spool-{}", uuid::Uuid::new_v4()));
         match create_dir(&path) {
-            Ok(()) => return Ok(TempDir(path)),
+            Ok(()) => return Ok(TempDir { path, warn }),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     }
 }
 
-pub struct TempDir(PathBuf);
+pub struct TempDir {
+    path: PathBuf,
+    warn: fn(&Path, &io::Error),
+}
 
 impl TempDir {
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let result = directory_chain(&self.path).and_then(|present| {
+            if present {
+                fs::remove_dir_all(&self.path)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = result {
+            (self.warn)(&self.path, &error);
+        }
     }
 }
 
@@ -121,6 +234,29 @@ pub fn temp_file_in(directory: &Path) -> io::Result<tempfile::NamedTempFile<File
                 .open(path)
         })
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn dropping_a_private_spool_directory_leaves_a_redirected_tree_alone() {
+    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let parent = temp.path().join("staging");
+    let outside = temp.path().join("outside");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let spool = temp_dir_in(&parent, |_, _| {}).unwrap();
+    let foreign = outside.join(spool.path().file_name().unwrap());
+    fs::create_dir(&foreign).unwrap();
+    let sentinel = foreign.join("keep");
+    fs::write(&sentinel, b"unrelated data").unwrap();
+    fs::rename(&parent, temp.path().join("original")).unwrap();
+    std::os::unix::fs::symlink(&outside, &parent).unwrap();
+
+    drop(spool);
+    assert_eq!(
+        fs::read(&sentinel).expect("foreign tree was removed"),
+        b"unrelated data"
+    );
 }
 
 #[cfg(all(test, windows))]

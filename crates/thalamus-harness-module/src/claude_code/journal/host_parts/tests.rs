@@ -872,7 +872,7 @@ fn the_image_notes_a_reader_keeps_are_marked() {
 /// request, and so does the receiving end of a move.
 #[test]
 fn a_tool_result_and_the_interrupt_after_its_request_read_as_one_message() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::module_data_dir();
     let call = json!({"type": "tool_use", "id": "toolu_1", "name": "submit", "input": {}});
     let result = json!({"type": "tool_result", "tool_use_id": "toolu_1",
         "content": [text("{\"answer\":\"done\"}")]});

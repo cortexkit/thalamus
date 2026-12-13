@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn move_refuses_oversized_state_from_its_declared_length() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = crate::tests::module_data_dir();
         let mut bytes = frame::encode(Kind::Header, b"{}");
         bytes.extend(frame::header(
             Kind::RunnerState,
@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn move_refuses_oversized_metadata_or_record_from_its_declared_length() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = crate::tests::module_data_dir();
         for kind in [
             Kind::Header,
             Kind::SessionInfo,

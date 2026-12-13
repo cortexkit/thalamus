@@ -10,8 +10,8 @@ pub(crate) mod model_failure;
 pub(crate) mod read_tool;
 pub(crate) mod say_live;
 pub(crate) use thalamus_harness_runner::tests::{
-    absolute_path, ack, assert_private_file, await_lease, payer_refusal, process_cpu_us, scratch,
-    symlink_dir,
+    absolute_path, ack, assert_private_file, await_lease, module_data_dir, payer_refusal,
+    process_cpu_us, scratch, symlink_dir,
 };
 #[cfg(feature = "test-support")]
 pub(crate) mod tool_media_refs;

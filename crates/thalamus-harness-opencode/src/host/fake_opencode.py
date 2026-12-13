@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import TCPServer
 import urllib.request
 
 options = json.loads(Path(__file__).with_name("options.json").read_text())
@@ -126,6 +127,17 @@ def plugin_listing():
 auth = "Basic " + base64.b64encode(("opencode:" + password).encode()).decode()
 
 
+class LoopbackServer(HTTPServer):
+    def server_bind(self):
+        # HTTPServer looks up its own hostname between bind and listen. Hosted
+        # macOS runners can take longer than the startup budget on this lookup.
+        # This fixture only needs the numeric loopback address and assigned port.
+        TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        assert isinstance(host, str)
+        self.server_name, self.server_port = host, port
+
+
 class Health(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -168,7 +180,7 @@ if options.get("bind_gate"):
         time.sleep(0.01)
 # The port is 0 unless a test passes another: the server then binds a free port of the
 # kernel's choosing and announces it on stdout, as OpenCode 2 does.
-server = HTTPServer(("127.0.0.1", port), Health)
+server = LoopbackServer(("127.0.0.1", port), Health)
 # `announce_port` makes the announcement name another listener's port instead, for a
 # test of what readiness does when the announced port isn't this server's.
 announced = options.get("announce_port", server.server_port)

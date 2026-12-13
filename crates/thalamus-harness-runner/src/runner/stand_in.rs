@@ -1237,7 +1237,7 @@ pub fn fixture_for_harness_move(harness: &'static str, target: &'static str) -> 
 }
 
 fn fixture_with_hosts(harness: &'static str, hosts: &[&str]) -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::module_data_dir();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
     let host = StandInHost::new(ledger.clone(), Some(provider.clone()));

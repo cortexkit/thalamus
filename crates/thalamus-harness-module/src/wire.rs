@@ -8,7 +8,7 @@ use cortexkit_role_routing::placement::HarnessCapability;
 use cortexkit_store::SqliteStore;
 use cortexkit_store_types::StorageDescriptor;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -508,26 +508,47 @@ fn storage_descriptor(ack: &ModuleHelloAckBody) -> Result<StorageDescriptor, Err
 
 fn module_data_root(descriptor: &StorageDescriptor) -> Result<PathBuf, Error> {
     match &descriptor.backend {
-        cortexkit_store_types::StorageBackend::Sqlite { path } => Ok(PathBuf::from(path)
-            .parent()
-            .ok_or("store path has no parent")?
-            .to_path_buf()),
+        cortexkit_store_types::StorageBackend::Sqlite { path } => {
+            let root = Path::new(path).parent().ok_or("store path has no parent")?;
+            let root = if root.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                root
+            };
+            crate::private_fs::resolve_root(root).map_err(|error| {
+                format!("resolving module data folder {}: {error}", root.display()).into()
+            })
+        }
         _ => Err("harness ledger requires sqlite storage".into()),
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ModuleStorage {
+    descriptor: StorageDescriptor,
+    root: PathBuf,
+}
+
+impl ModuleStorage {
+    pub(crate) fn from_ack(ack: &ModuleHelloAckBody) -> Result<Self, Error> {
+        let descriptor = storage_descriptor(ack)?;
+        // Keep the daemon's descriptor for store and lease operations. Resolve only the
+        // root used to find the module's private files, once for this start.
+        let root = module_data_root(&descriptor)?;
+        Ok(Self { descriptor, root })
     }
 }
 
 pub fn open_ledger(
     ack: &ModuleHelloAckBody,
 ) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
-    open_ledger_reporting(ack, |_| {})
+    open_ledger_reporting(ModuleStorage::from_ack(ack)?, |_| {})
 }
 
 fn open_ledger_reporting(
-    ack: &ModuleHelloAckBody,
+    ModuleStorage { descriptor, root }: ModuleStorage,
     restore_status: impl Fn(Option<String>),
 ) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
-    let descriptor = storage_descriptor(ack)?;
-    let root = module_data_root(&descriptor)?;
     // Opened with the removals journal, which replays every deletion the database has
     // not applied (a restored older copy) before anything reads it. A journal error
     // stops the start with its reason name on the storage health detail.
@@ -968,7 +989,7 @@ pub(crate) struct CompatibleStart {
 /// the holders it can't serve have ended. `None` when a drain notice came before the
 /// preflight passed: the instance then exits without opening the store.
 async fn open_once_compatible(
-    ack: &ModuleHelloAckBody,
+    storage: &ModuleStorage,
     health: &Arc<Health>,
     drain: &crate::drain::Drain,
     serving: &tokio::sync::watch::Sender<Serving>,
@@ -977,7 +998,7 @@ async fn open_once_compatible(
     config: Arc<crate::config::LaunchConfig>,
 ) -> Option<Result<CompatibleStart, Error>> {
     open_compatible_within(
-        ack,
+        storage,
         health,
         drain,
         serving,
@@ -995,7 +1016,7 @@ async fn open_once_compatible(
 /// answer the passing run are left in `silent` for the start's adoption.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_compatible_within(
-    ack: &ModuleHelloAckBody,
+    storage: &ModuleStorage,
     health: &Arc<Health>,
     drain: &crate::drain::Drain,
     serving: &tokio::sync::watch::Sender<Serving>,
@@ -1006,35 +1027,27 @@ pub(crate) async fn open_compatible_within(
     config: Arc<crate::config::LaunchConfig>,
 ) -> Option<Result<CompatibleStart, Error>> {
     let mut prepared: Option<Arc<crate::holder_launch::compat::Compat>> = None;
+    let ModuleStorage { descriptor, root } = storage;
     loop {
         if drain.notice().is_some() {
             return None;
         }
-        // A start whose descriptor names no store folder fails at the open, as a storage
-        // error; there is nothing for the preflight to judge.
-        let target = storage_descriptor(ack)
-            .and_then(|descriptor| Ok((module_data_root(&descriptor)?, descriptor)));
-        let checked = match &target {
-            Ok((root, descriptor)) => {
-                silent.clear();
-                let compat = match &prepared {
-                    Some(compat) => compat.clone(),
-                    None => match prepare_compat(root, silent, config.clone()).await {
-                        Ok(compat) => {
-                            let compat = Arc::new(compat);
-                            prepared = Some(compat.clone());
-                            compat
-                        }
-                        Err(error) => return Some(Err(error)),
-                    },
-                };
-                #[cfg(test)]
-                startup_compat_tests::received(root, "preflight", &compat);
-                compat.judged.clear();
-                crate::preflight::check(root, descriptor, &compat, secrets, wait).await
-            }
-            Err(_) => Ok(crate::preflight::StoreVersions::Missing),
+        silent.clear();
+        let compat = match &prepared {
+            Some(compat) => compat.clone(),
+            None => match prepare_compat(root, silent, config.clone()).await {
+                Ok(compat) => {
+                    let compat = Arc::new(compat);
+                    prepared = Some(compat.clone());
+                    compat
+                }
+                Err(error) => return Some(Err(error)),
+            },
         };
+        #[cfg(test)]
+        startup_compat_tests::received(root, "preflight", &compat);
+        compat.judged.clear();
+        let checked = crate::preflight::check(root, descriptor, &compat, secrets, wait).await;
         let refusal = match checked {
             Err(refusal) => refusal,
             Ok(_) => {
@@ -1042,14 +1055,12 @@ pub(crate) async fn open_compatible_within(
                     return None;
                 }
                 health.preflight(None);
-                if let Some(compat) = &prepared {
-                    flag_held_settings(health, &compat.judged.flagged());
-                }
+                flag_held_settings(health, &compat.judged.flagged());
                 serving.send_replace(Serving::Starting);
-                let ack = ack.clone();
+                let storage = storage.clone();
                 let start_health = health.clone();
                 let opened = tokio::task::spawn_blocking(move || {
-                    open_ledger_reporting(&ack, |reason| start_health.restore_retention(reason))
+                    open_ledger_reporting(storage, |reason| start_health.restore_retention(reason))
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.into()));
@@ -1059,11 +1070,6 @@ pub(crate) async fn open_compatible_within(
                         Err(error) => return Some(Err(error)),
                     },
                     Ok((store, ledger, root)) => {
-                        let Some(compat) = prepared else {
-                            return Some(Err(
-                                "the opened start has no compatibility snapshot".into()
-                            ));
-                        };
                         return Some(Ok(CompatibleStart {
                             store,
                             ledger,
@@ -1234,8 +1240,9 @@ async fn run_inner(
     let (serving, _) = tokio::sync::watch::channel(Serving::Starting);
     // The holders the start's preflight found silent, which its adoption doesn't wait on again.
     let silent = crate::holder_launch::compat::SilentHolders::default();
-    let root = module_data_root(&storage_descriptor(&ack)?)?;
-    let deployment = crate::config::config_path(&root);
+    let storage = ModuleStorage::from_ack(&ack)?;
+    let root = &storage.root;
+    let deployment = crate::config::config_path(root);
     let mut control = upgrade::Control::new(
         #[cfg(not(windows))]
         &connection_file_path,
@@ -1254,7 +1261,7 @@ async fn run_inner(
     )?;
     // Convert the legacy settings before declaring the new file, so the daemon can
     // capture the converted bytes on its first get.
-    let loaded = match crate::config::converter::convert(&root, &deployment, &user_path) {
+    let loaded = match crate::config::converter::convert(root, &deployment, &user_path) {
         Ok(_) => match control.initial_settings().await {
             Ok(loaded) => loaded,
             Err(end) => {
@@ -1296,10 +1303,10 @@ async fn run_inner(
     let opening = async {
         let (secrets, resolver) =
             crate::module_secrets::connect(&connection_file_path, &health, signal.clone()).await;
-        let snapshot = secrets.snapshot(&root, &health).await?;
-        crate::module_secrets::remove_legacy_files(&root)?;
+        let snapshot = secrets.snapshot(root, &health).await?;
+        crate::module_secrets::remove_legacy_files(root)?;
         let opened = open_once_compatible(
-            &ack,
+            &storage,
             &health,
             &drain,
             &serving,
@@ -1614,7 +1621,7 @@ async fn run_inner(
                 Ok((ready, mut producer)) => {
                     runner.set_move_receiver(
                         crate::agent_data::receive::Receiver::new(
-                            &root,
+                            root,
                             door.clone(),
                             door.clone(),
                             opencode2_host
@@ -1696,15 +1703,9 @@ async fn run_inner(
         crate::drain::Row::KeepHosts => {
             let bound = crate::holder_launch::digest::NEXT_BUILD_CHECK_BOUND
                 .min(stop_deadline.saturating_duration_since(tokio::time::Instant::now()) / 2);
-            let adopts = match storage_descriptor(&ack)
-                .and_then(|descriptor| module_data_root(&descriptor))
-            {
-                Ok(root) => {
-                    crate::holder_launch::digest::next_instance_adopts(&root, bound, config.clone())
-                        .await
-                }
-                Err(error) => Err(format!("the module data folder isn't known: {error}")),
-            };
+            let adopts =
+                crate::holder_launch::digest::next_instance_adopts(root, bound, config.clone())
+                    .await;
             crate::drain::row_checked(reason, carry_containment, || {
                 adopts.err().into_iter().collect()
             })

@@ -39,13 +39,11 @@ impl Record {
 
     fn discard(&self) -> Result<(), Refusal> {
         for path in [self.path(".json"), self.path(".source-map.json")] {
-            match std::fs::remove_file(path) {
-                Ok(()) => (),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(unavailable(error)),
-            }
+            files::remove_file(&path).map_err(unavailable)?;
         }
-        export::sync_folder(&self.folder);
+        if crate::private_fs::directory_chain(&self.folder).map_err(unavailable)? {
+            export::sync_folder(&self.folder);
+        }
         Ok(())
     }
 }

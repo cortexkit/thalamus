@@ -2032,11 +2032,12 @@ done
                 >= 2
         })
         .await;
-        for stop in [&stop_alpha, &stop_beta] {
-            let _ = stop.send(Halt::Stop);
-        }
-        alpha.await.unwrap();
+        // Stop the waiter while alpha still holds the file. Once alpha stops, beta
+        // can legitimately launch, which would not be two simultaneous launches.
+        let _ = stop_beta.send(Halt::Stop);
         beta.await.unwrap();
+        let _ = stop_alpha.send(Halt::Stop);
+        alpha.await.unwrap();
         let seen = seen.lock().unwrap().clone();
         assert!(
             !seen.contains(&HookPoint::Launch("beta".into())),

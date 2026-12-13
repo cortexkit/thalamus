@@ -14,6 +14,14 @@ use thalamus_harness::ledger::{HoldLimit, Ledger};
 #[path = "../../thalamus-harness-module/tests/support/scratch.rs"]
 pub mod scratch;
 
+/// A temporary stand-in for a data root already resolved by module startup.
+pub fn module_data_dir() -> tempfile::TempDir {
+    let temp = std::env::temp_dir();
+    #[cfg(unix)]
+    let temp = temp.canonicalize().expect("system temporary directory");
+    tempfile::tempdir_in(temp).unwrap()
+}
+
 // Reads the payer store through a runner test seam, so only a test-seams build has it.
 #[cfg(any(test, feature = "test-seams"))]
 pub mod payer_refusal;

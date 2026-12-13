@@ -55,13 +55,48 @@ fn rows(harness: &str, sends: &[SendRecord], gone: &str) -> Vec<Value> {
 
 #[test]
 fn the_import_folder_is_broca_s_under_the_data_home() {
-    let home = crate::tests::absolute_path("/data");
+    let temp = crate::tests::module_data_dir();
+    let root = temp.path().canonicalize().unwrap();
+    let home = temp.path().join("new-data-home");
     assert_eq!(
-        import_folder_in(home.to_str().unwrap()).unwrap(),
-        crate::tests::absolute_path("/data/cortexkit/broca/import-sources")
+        import_folder_in(&home).unwrap(),
+        root.join("new-data-home/cortexkit/broca/import-sources")
+    );
+    assert!(
+        !home.exists(),
+        "finding the import folder must not create it"
     );
     // A relative home would put the file where Broca never looks.
-    assert!(import_folder_in("relative/share").is_err());
+    assert!(import_folder_in(Path::new("relative/share")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_broca_move_spool_resolves_the_data_home_but_not_its_descendants() {
+    use crate::runner::harness_move::spool::Spool;
+    use std::{fs, os::unix::fs::symlink};
+
+    let temp = crate::tests::module_data_dir();
+    let volume = temp.path().join("volume");
+    fs::create_dir(&volume).unwrap();
+    let alias = temp.path().join("alias");
+    symlink(&volume, &alias).unwrap();
+    let home = alias.join("data");
+    let folder = import_folder_in(&home).unwrap();
+    assert_eq!(folder, volume.join("data/cortexkit/broca/import-sources"));
+    ensure_folder(&folder).unwrap();
+    assert_eq!(
+        Spool::temporary(&folder).unwrap().message_count().unwrap(),
+        0
+    );
+
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    symlink(&outside, &folder).unwrap();
+    assert_eq!(import_folder_in(&home).unwrap(), folder);
+    assert!(Spool::temporary(&folder).is_err());
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
 }
 
 #[test]
@@ -80,7 +115,7 @@ fn a_missing_import_folder_is_created_owner_only() {
 
 #[test]
 fn a_staged_file_is_owner_only_hashed_and_gone_unless_published() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::tests::module_data_dir();
     let entries = || std::fs::read_dir(dir.path()).unwrap().count();
     let mut dropped = ExportFile::stage(dir.path(), "dropped").unwrap();
     dropped.write_all(b"partial").unwrap();

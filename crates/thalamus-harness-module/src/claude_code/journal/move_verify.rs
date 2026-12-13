@@ -48,7 +48,9 @@ struct Index<'a> {
 
 impl<'a> Index<'a> {
     fn open(folder: &Path, newest: &'a str) -> Result<Self, Error> {
-        let dir = private_fs::temp_dir_in(folder)?;
+        let dir = private_fs::temp_dir_in(folder, |path, error| {
+            tracing::warn!(path = %path.display(), %error, "could not remove Claude move index");
+        })?;
         let path = dir.path().join("journal.sqlite");
         drop(private_fs::create_file(&path)?);
         let db = Connection::open_with_flags(
@@ -499,9 +501,44 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_claude_move_index_accepts_a_resolved_data_root_but_refuses_a_staging_link() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let temp = crate::tests::module_data_dir();
+        let volume = temp.path().join("volume");
+        let actual = volume.join("module");
+        fs::create_dir_all(&actual).unwrap();
+        let alias = temp.path().join("alias");
+        symlink(&volume, &alias).unwrap();
+        let (_store, _ledger, root) =
+            crate::wire::open_ledger(&crate::tests::ack(&alias.join("module/store.db"))).unwrap();
+        let message = json!({"role":"user","content":"hello"});
+        let mid = message_hash(&message);
+        let path = write_rows(
+            &root,
+            &[json!({"type":"api-request-blob","hash":mid,"message":message})],
+        );
+        let staging = root.join("agent-move-staging");
+        fs::create_dir(&staging).unwrap();
+        assert!(verify(File::open(&path).unwrap(), &staging, Some(&mid)).unwrap());
+
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::remove_dir(&staging).unwrap();
+        symlink(&outside, &staging).unwrap();
+        let error = verify(File::open(&path).unwrap(), &staging, Some(&mid)).unwrap_err();
+        assert!(
+            error.to_string().contains("is not a real directory"),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    }
+
     #[test]
     fn move_verification_reconstructs_the_host_prompt_after_a_reasoning_only_row() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tests::module_data_dir();
         let tool = json!({"type":"tool_result","tool_use_id":"toolu_fixture","content":"done"});
         let note = host_parts::NO_VISIBLE_OUTPUT;
         let mid =
@@ -524,7 +561,7 @@ mod tests {
 
     #[test]
     fn move_verification_refuses_a_selected_blob_with_a_wrong_hash() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::tests::module_data_dir();
         let path = write_rows(
             dir.path(),
             &[

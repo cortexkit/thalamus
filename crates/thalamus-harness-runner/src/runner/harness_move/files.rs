@@ -58,11 +58,7 @@ pub(super) fn clean_previews(root: &Path, startup: bool) -> io::Result<()> {
         if !metadata.is_dir()
             && (startup || metadata.modified()?.elapsed().is_ok_and(|age| age >= DAY))
         {
-            match fs::remove_file(path) {
-                Ok(()) => (),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
-            }
+            remove_file(&path)?;
         }
     }
     Ok(())
@@ -100,14 +96,12 @@ pub(super) fn clean_stale_spools(
 }
 
 fn children(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
-    match fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => Ok(Some(fs::read_dir(dir)?).into_iter().flatten()),
-        Ok(_) => Err(io::Error::other(
-            "harness move cleanup path is not a directory",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None.into_iter().flatten()),
-        Err(error) => Err(error),
-    }
+    let entries = if crate::private_fs::directory_chain(dir)? {
+        Some(fs::read_dir(dir)?)
+    } else {
+        None
+    };
+    Ok(entries.into_iter().flatten())
 }
 
 impl Files {
@@ -265,6 +259,10 @@ fn check_owned(path: &Path, expected: &Seal) -> Result<(), Refusal> {
 }
 
 fn remove_owned(path: &Path, expected: &Seal) -> Result<(), Refusal> {
+    let parent = path.parent().expect("move output has a parent");
+    if !crate::private_fs::directory_chain(parent).map_err(unavailable)? {
+        return Ok(());
+    }
     if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return Ok(());
     }
@@ -273,10 +271,41 @@ fn remove_owned(path: &Path, expected: &Seal) -> Result<(), Refusal> {
 }
 
 fn remove(path: &Path) -> Result<(), Refusal> {
-    match fs::remove_file(path) {
-        Ok(()) => sync_directory(path.parent().expect("move output has a parent"))
-            .map_err(|e| unavailable(e.message)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(unavailable(error)),
+    if remove_file(path).map_err(unavailable)? {
+        sync_directory(path.parent().expect("move output has a parent"))
+            .map_err(|e| unavailable(e.message))?;
     }
+    Ok(())
+}
+
+pub(crate) fn remove_file(path: &Path) -> io::Result<bool> {
+    crate::private_fs::remove_regular(path).inspect_err(|error| {
+        tracing::warn!(path = %path.display(), %error, "could not remove private move file");
+    })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn stale_move_spool_cleanup_refuses_a_linked_claude_root() {
+    let root = crate::tests::module_data_dir();
+    let outside = crate::tests::module_data_dir();
+    let session = outside
+        .path()
+        .join("sessions")
+        .join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir_all(&session).unwrap();
+    let spool = session.join(".harness-move-spool");
+    fs::write(&spool, b"unrelated data").unwrap();
+    let link = root.path().join("claude-code");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+    let refusal = clean_stale_spools(root.path(), |_| Ok(false)).unwrap_err();
+    assert!(refusal
+        .message
+        .contains("claude-code is not a real directory"));
+    assert!(link.is_symlink());
+    assert_eq!(
+        fs::read(&spool).expect("foreign spool was removed"),
+        b"unrelated data"
+    );
 }

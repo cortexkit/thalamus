@@ -60,12 +60,11 @@ pub(super) fn import_folder() -> Result<PathBuf, String> {
     if crate::test_seams::on() {
         return Ok(test_folder::shared());
     }
-    import_folder_in(&cortexkit_store_types::resolve_data_home())
+    import_folder_in(Path::new(&cortexkit_store_types::resolve_data_home()))
 }
 
 /// [`import_folder`] under the data home `home`.
-fn import_folder_in(home: &str) -> Result<PathBuf, String> {
-    let home = PathBuf::from(home);
+fn import_folder_in(home: &Path) -> Result<PathBuf, String> {
     // A relative data home would resolve against this process's working folder, which
     // Broca doesn't share: the file would land where Broca never looks.
     if !home.is_absolute() {
@@ -74,7 +73,9 @@ fn import_folder_in(home: &str) -> Result<PathBuf, String> {
             home.display()
         ));
     }
-    Ok(home.join("cortexkit").join("broca").join("import-sources"))
+    let root = crate::private_fs::resolve_root(home)
+        .map_err(|error| format!("resolving data home {}: {error}", home.display()))?;
+    Ok(root.join("cortexkit").join("broca").join("import-sources"))
 }
 
 /// The import folder, created owner-only when missing. A folder that exists is Broca's
@@ -119,7 +120,8 @@ pub mod test_folder {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get_or_insert_with(|| {
-                crate::tests::scratch::scratch("session-export").join("import-sources")
+                let home = crate::tests::scratch::scratch("session-export");
+                super::import_folder_in(&home).unwrap()
             })
             .clone()
     }
@@ -219,7 +221,7 @@ impl ExportFile {
 impl Drop for ExportFile {
     fn drop(&mut self) {
         if !self.staged.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&self.staged);
+            let _ = super::harness_move::files::remove_file(&self.staged);
         }
     }
 }
@@ -547,12 +549,12 @@ impl Runner {
         let calls_path = folder.join(format!("{name}.calls.json"));
         sends.publish(&sends_path).map_err(unavailable)?;
         if let Err(error) = calls.publish(&calls_path) {
-            let _ = std::fs::remove_file(&sends_path);
+            let _ = super::harness_move::files::remove_file(&sends_path);
             return Err(unavailable(error));
         }
         if let Err(error) = file.publish(&path) {
-            let _ = std::fs::remove_file(&sends_path);
-            let _ = std::fs::remove_file(&calls_path);
+            let _ = super::harness_move::files::remove_file(&sends_path);
+            let _ = super::harness_move::files::remove_file(&calls_path);
             return Err(unavailable(error));
         }
         sync_folder(&folder);

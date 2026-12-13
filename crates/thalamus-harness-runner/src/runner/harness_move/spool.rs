@@ -15,12 +15,61 @@ use std::{
 
 pub struct Spool {
     db: Connection,
-    _temporary: Option<tempfile::NamedTempFile>,
+    temporary: Option<tempfile::NamedTempFile>,
     deadline: Option<Instant>,
 }
 
 fn io_error(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
+}
+
+fn guard_temp_cleanup(file: &mut tempfile::NamedTempFile) {
+    match crate::private_fs::regular_file_at(file.path()) {
+        Ok(true) => (),
+        Ok(false) => file.disable_cleanup(true),
+        Err(error) => {
+            tracing::warn!(path = %file.path().display(), %error, "could not remove private move spool");
+            file.disable_cleanup(true);
+        }
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        if let Some(file) = &mut self.temporary {
+            guard_temp_cleanup(file);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn dropping_a_move_spool_does_not_unlink_through_a_replaced_parent() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let root = crate::tests::module_data_dir();
+    let folder = root.path().join("staging");
+    let outside = root.path().join("outside");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&outside).unwrap();
+    let spool = Spool::temporary(&folder).unwrap();
+    let name = spool
+        .temporary
+        .as_ref()
+        .unwrap()
+        .path()
+        .file_name()
+        .unwrap();
+    let foreign = outside.join(name);
+    fs::write(&foreign, b"unrelated data").unwrap();
+    fs::rename(&folder, root.path().join("original")).unwrap();
+    symlink(&outside, &folder).unwrap();
+
+    drop(spool);
+    assert_eq!(
+        fs::read(&foreign).expect("foreign spool was removed"),
+        b"unrelated data"
+    );
 }
 
 impl Spool {
@@ -34,7 +83,7 @@ impl Spool {
             .map_err(io_error)
     }
 
-    fn initialize(db: Connection, temporary: Option<tempfile::NamedTempFile>) -> io::Result<Self> {
+    fn initialize(db: Connection) -> io::Result<Self> {
         db.execute_batch("PRAGMA journal_mode=OFF; PRAGMA temp_store=FILE; PRAGMA cache_size=-2048;
             CREATE TABLE moves(seq INTEGER PRIMARY KEY, source_entry INTEGER, entry INTEGER, mid TEXT NOT NULL,
                 source_mid TEXT, merged_into INTEGER, added INTEGER NOT NULL);
@@ -49,14 +98,14 @@ impl Spool {
             BEGIN;").map_err(io_error)?;
         Ok(Self {
             db,
-            _temporary: temporary,
+            temporary: None,
             deadline: None,
         })
     }
 
     pub fn create(path: &Path, deadline: Instant) -> io::Result<Self> {
         drop(crate::private_fs::create_file(path)?);
-        let mut spool = Self::initialize(Self::open(path, true)?, None)?;
+        let mut spool = Self::initialize(Self::open(path, true)?)?;
         spool.deadline = Some(deadline);
         Ok(spool)
     }
@@ -64,19 +113,34 @@ impl Spool {
     pub fn read(path: &Path) -> io::Result<Self> {
         Ok(Self {
             db: Self::open(path, false)?,
-            _temporary: None,
+            temporary: None,
             deadline: None,
         })
     }
 
     pub fn temporary(folder: &Path) -> io::Result<Self> {
-        let file = crate::private_fs::temp_file_in(folder)?;
-        Self::initialize(Self::open(file.path(), true)?, Some(file))
+        if !crate::private_fs::directory_chain(folder)? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is missing", folder.display()),
+            ));
+        }
+        let mut file = crate::private_fs::temp_file_in(folder)?;
+        match Self::open(file.path(), true).and_then(Self::initialize) {
+            Ok(mut spool) => {
+                spool.temporary = Some(file);
+                Ok(spool)
+            }
+            Err(error) => {
+                guard_temp_cleanup(&mut file);
+                Err(error)
+            }
+        }
     }
 
     #[cfg(any(test, feature = "test-seams"))]
     pub fn memory() -> Self {
-        Self::initialize(Connection::open_in_memory().unwrap(), None).unwrap()
+        Self::initialize(Connection::open_in_memory().unwrap()).unwrap()
     }
 
     fn check_deadline(&self) -> io::Result<()> {

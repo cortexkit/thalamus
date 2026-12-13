@@ -232,9 +232,46 @@ async fn start_control(
 }
 
 fn format_two_fixture() -> tempfile::TempDir {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::tests::module_data_dir();
     std::fs::write(root.path().join("config.json"), br#"{"format":2,"pi":{}}"#).unwrap();
     root
+}
+
+#[cfg(unix)]
+#[test]
+fn the_resolved_module_data_root_allows_private_moves_but_not_inner_links() {
+    use crate::runner::harness_move::{files, spool::Spool};
+    use std::{fs, os::unix::fs::symlink};
+
+    let temp = crate::tests::module_data_dir();
+    let volume = temp.path().join("volume");
+    let alias = temp.path().join("alias");
+    fs::create_dir(&volume).unwrap();
+    symlink(&volume, &alias).unwrap();
+    let expected = volume.join("module");
+    let ack = crate::tests::ack(&alias.join("module/store.db"));
+    let storage = super::ModuleStorage::from_ack(&ack).unwrap();
+    assert!(
+        !expected.exists(),
+        "resolving a new root must not create it"
+    );
+    fs::create_dir(&expected).unwrap();
+    let (_store, _ledger, root) = super::open_ledger_reporting(storage, |_| {}).unwrap();
+
+    let staging = root.join("harness-moves");
+    files::write(&staging.join("move-list.json"), &"move list").unwrap();
+    assert!(expected.join("harness-moves/move-list.json").is_file());
+    let spool = Spool::temporary(&staging).unwrap();
+    assert_eq!(spool.message_count().unwrap(), 0);
+
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let redirect = staging.join("redirect");
+    symlink(&outside, &redirect).unwrap();
+    let refusal = files::write(&redirect.join("move-list.json"), &"move list").unwrap_err();
+    assert!(refusal.message.contains("is not a directory"));
+    assert!(Spool::temporary(&redirect).is_err());
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
 }
 
 #[test]
@@ -295,7 +332,7 @@ async fn module_starts_after_rollback_and_saves_the_new_legacy_deployment() {
     use crate::config::converter::{convert, BACKUP_NAME};
     use std::fs;
 
-    let data = tempfile::tempdir().unwrap();
+    let data = crate::tests::module_data_dir();
     let root = data.path();
     let deployment = root.join("config.json");
     let user = root.join("user.jsonc");

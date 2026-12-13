@@ -135,7 +135,10 @@ struct Id {
 
 impl Records {
     pub(super) fn create(folder: &Path) -> Result<Self, ErrorBody> {
-        let dir = crate::private_fs::temp_dir_in(folder).map_err(stage::io_error)?;
+        let dir = crate::private_fs::temp_dir_in(folder, |path, error| {
+            tracing::warn!(path = %path.display(), %error, "could not remove receive spool");
+        })
+        .map_err(stage::io_error)?;
         let path = dir.path().join("index.sqlite");
         drop(crate::private_fs::create_file(&path).map_err(stage::io_error)?);
         let db = Connection::open_with_flags(
@@ -492,7 +495,7 @@ impl<'de> Visitor<'de> for Messages<'_, '_> {
 #[test]
 fn move_record_spool_does_not_inherit_public_parent_permissions() {
     use std::os::unix::fs::PermissionsExt;
-    let parent = tempfile::tempdir().unwrap();
+    let parent = crate::tests::module_data_dir();
     fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let records = Records::create(parent.path()).unwrap();
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
@@ -504,7 +507,7 @@ fn move_record_spool_does_not_inherit_public_parent_permissions() {
 #[test]
 fn move_snapshot_bounds_each_raw_message_and_metadata_item_not_the_whole_frame() {
     use serde_json::json;
-    let parent = tempfile::tempdir().unwrap();
+    let parent = crate::tests::module_data_dir();
     let mut records = Records::create(parent.path()).unwrap();
     let rows = (0..20)
         .map(|id| json!({"id":id.to_string()}))

@@ -4,6 +4,8 @@ use thalamus_harness::process_identity::{proven_gone, read_identity};
 use thalamus_holder::record::{read_record, record_path};
 
 const WAIT: Duration = Duration::from_secs(8);
+const FAKE_OPENCODE: &[u8] =
+    include_bytes!("../../../../../thalamus-harness-opencode/src/host/fake_opencode.py");
 
 struct Rig {
     root: tempfile::TempDir,
@@ -17,11 +19,7 @@ impl Rig {
         let path = root.path();
         let (_, ledger) = crate::tests::open(&path.join("store.db"));
         let executable = path.join("opencode");
-        fs::write(
-            &executable,
-            include_bytes!("../../../../../thalamus-harness-opencode/src/host/fake_opencode.py"),
-        )
-        .unwrap();
+        fs::write(&executable, FAKE_OPENCODE).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         for plugin in ["bridge", "auth-old", "auth-new"] {
             fs::create_dir(path.join(plugin)).unwrap();
@@ -59,7 +57,16 @@ impl Rig {
                 json!({})
             },
         );
-        old.start_server().await.expect("start the original server");
+        if let Err(error) = old.start_server().await {
+            let log = thalamus_holder::record::host_log_path(
+                &thalamus_holder::holders_dir(path),
+                held::HOST_ID,
+            );
+            panic!(
+                "start the original server: {error}; host log: {:?}",
+                fs::read_to_string(log)
+            );
+        }
         let original = old.holder_record().unwrap().unwrap();
         old.release().await;
 
@@ -150,6 +157,51 @@ fn trial_record(root: &Path) -> Option<HolderRecord> {
         held::HOST_ID,
     ))
     .unwrap()
+}
+
+#[tokio::test]
+async fn the_fake_opencode_listener_does_not_need_reverse_dns() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    const WITHOUT_DNS: &str = r#"
+import runpy
+import socket
+import sys
+
+def forbidden(*args):
+    raise RuntimeError('the loopback fixture tried to resolve a hostname')
+
+socket.getfqdn = forbidden
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"#;
+    let root = tempfile::tempdir().unwrap();
+    let executable = root.path().join("opencode");
+    fs::write(&executable, FAKE_OPENCODE).unwrap();
+    options(root.path(), json!({}));
+    let home = root.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let mut child = tokio::process::Command::new("python3")
+        .args(["-c", WITHOUT_DNS])
+        .arg(executable)
+        .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
+        .env("HOME", home)
+        .env("OPENCODE_PASSWORD", "fixture")
+        .env_remove("THALAMUS_BRIDGE_TOKEN_FD")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = tokio::time::timeout(WAIT, lines.next_line())
+        .await
+        .expect("the loopback fixture took too long to announce its port")
+        .unwrap()
+        .expect("the loopback fixture exited before announcing its port");
+    assert!(
+        line.starts_with("server listening on http://127.0.0.1:"),
+        "{line}"
+    );
+    child.kill().await.unwrap();
 }
 
 #[tokio::test]

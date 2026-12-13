@@ -210,6 +210,10 @@ impl Fixture {
     }
 
     fn configure(&self) {
+        self.configure_at(self.local._dir.path());
+    }
+
+    fn configure_at(&self, root: &std::path::Path) {
         let database = self.local._dir.path().join("opencode.db");
         let conn = Connection::open(&database).unwrap();
         conn.execute_batch(
@@ -233,7 +237,7 @@ impl Fixture {
             .unwrap();
         }
         self.local.runner.set_move_receiver(Receiver::new(
-            self.local._dir.path(),
+            root,
             self.door.clone(),
             Arc::new(TestInventory {
                 roots: vec![test_root(&self.project, "bound")],
@@ -286,6 +290,65 @@ impl Fixture {
             .join(CUT)
             .exists()
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_receive_spool_accepts_a_resolved_data_root_but_refuses_a_staging_link() {
+    use std::os::unix::fs::symlink;
+
+    let temp = crate::tests::module_data_dir();
+    let volume = temp.path().join("volume");
+    let actual = volume.join("module");
+    fs::create_dir_all(&actual).unwrap();
+    let alias = temp.path().join("alias");
+    symlink(&volume, &alias).unwrap();
+    let (_store, _ledger, root) =
+        crate::wire::open_ledger(&crate::tests::ack(&alias.join("module/store.db"))).unwrap();
+    let mut rig = Fixture::new(VERSION, false).await;
+    rig.local.restart();
+    rig.configure_at(&root);
+
+    let staging = actual.join("agent-move-staging");
+    fs::create_dir(&staging).unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let cut = staging.join(CUT);
+    symlink(&outside, &cut).unwrap();
+    assert_eq!(
+        rig.call("import").await.unwrap_err().code,
+        RefusalCode::Unavailable
+    );
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert_eq!(rig.writes(), (false, false));
+
+    assert!(cut.is_symlink());
+    fs::remove_file(&cut).unwrap();
+    let imported = rig.call("import").await.unwrap();
+    assert_eq!(imported["items"][0]["sessionRef"], rig.reference);
+    assert!(cut.is_dir());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_import_leaves_a_linked_staging_root_and_its_foreign_cut_alone() {
+    let rig = Fixture::new(VERSION, false).await;
+    let outside = crate::tests::module_data_dir();
+    let foreign_cut = outside.path().join(CUT);
+    fs::create_dir(&foreign_cut).unwrap();
+    let sentinel = foreign_cut.join("keep");
+    fs::write(&sentinel, b"unrelated data").unwrap();
+    let staging = rig.local._dir.path().join("agent-move-staging");
+    std::os::unix::fs::symlink(outside.path(), &staging).unwrap();
+
+    let refusal = rig.call("import").await.unwrap_err();
+    assert_eq!(refusal.code, RefusalCode::Unavailable);
+    assert!(staging.is_symlink(), "the staging link was changed");
+    assert_eq!(
+        fs::read(&sentinel).expect("the foreign cut was removed"),
+        b"unrelated data"
+    );
+    assert_eq!(rig.writes(), (false, false));
 }
 
 #[tokio::test]
