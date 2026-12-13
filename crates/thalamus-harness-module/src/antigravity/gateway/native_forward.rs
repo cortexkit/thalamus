@@ -103,6 +103,27 @@ impl NativeForward {
     }
 }
 
+impl NativeForward<HttpConnector> {
+    /// Forwarding to a local stand-in for Cloud Code over plain HTTP, for the real-agent
+    /// test rig. Only a loopback listener is accepted.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn loopback(
+        tokens: std::sync::Arc<dyn TokenVault>,
+        upstream: std::net::SocketAddr,
+    ) -> std::io::Result<Self> {
+        if !upstream.ip().is_loopback() || upstream.port() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the stand-in upstream must have a loopback address and port",
+            ));
+        }
+        let host = format!("http://{upstream}")
+            .parse()
+            .map_err(std::io::Error::other)?;
+        Ok(Self::with(tokens, vec![host], HttpConnector::new()))
+    }
+}
+
 impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
     fn with(tokens: std::sync::Arc<dyn TokenVault>, hosts: Vec<Uri>, connector: C) -> Self {
         let client = Client::builder(TokioExecutor::new())

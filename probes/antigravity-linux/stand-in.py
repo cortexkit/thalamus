@@ -19,6 +19,10 @@ class StandIn(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        if self.path == '/v1internal:fetchAvailableModels':
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_models()
+            return
         if self.path != '/v1internal:streamGenerateContent?alt=sse':
             self.send_error(404)
             return
@@ -65,6 +69,17 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'text': 'Stand-in final response.'}, True)
         except (BrokenPipeError, ConnectionResetError):
             pass  # The host cancels or shuts down with the stream still held.
+
+    def send_models(self):
+        """Every route a test session runs on, each with a placeholder model enum, as
+        Cloud Code's model list names them."""
+        routes = ['gemini-4-neon-low', 'gemini-4-neon-high', 'gemini-2.5-pro']
+        body = json.dumps({'models': {route: {'model': 'MODEL_PLACEHOLDER_STAND_IN'} for route in routes}}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def send_part(self, part, finished):
         candidate = {'content': {'role': 'model', 'parts': [part]}, 'index': 0}

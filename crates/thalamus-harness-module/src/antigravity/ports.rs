@@ -1,10 +1,11 @@
 //! Connect the loopback transport to the runner's account, spend, and payer lanes.
-//! The vault port in this build only returns synthetic project metadata.
+//! The vault port in this build only returns synthetic project metadata, and the
+//! upstream is a local stand-in for Cloud Code, reached in the native request form.
 
 use super::gateway::{
+    native_forward::{AccessToken, NativeForward, TokenVault},
     services::{Account, AccountReport, Receipt, ReceiptRead, VaultReport},
-    GatewayDeps, IdentityRender, PayerSink, Refusal, Routing, Session, SpendGate, SyntheticForward,
-    Vault,
+    GatewayDeps, IdentityRender, PayerSink, Refusal, Routing, Session, SpendGate, Vault,
 };
 use crate::runner::Runner;
 use crate::Error;
@@ -22,7 +23,7 @@ pub(crate) fn deps(
 ) -> Result<GatewayDeps, Error> {
     let runner = Arc::downgrade(runner);
     Ok(GatewayDeps {
-        forward: Arc::new(SyntheticForward::new(upstream)?),
+        forward: Arc::new(NativeForward::loopback(Arc::new(StandInTokens), upstream)?),
         render: Arc::new(IdentityRender),
         routing: Arc::new(Accounts {
             runner: runner.clone(),
@@ -37,6 +38,16 @@ pub(crate) fn deps(
 }
 
 struct RunnerPort(Weak<Runner>);
+
+/// A token the stand-in upstream accepts; it never leaves the loopback rig.
+struct StandInTokens;
+
+#[async_trait::async_trait]
+impl TokenVault for StandInTokens {
+    async fn token(&self, _account: &Account, _fresh: bool) -> Result<AccessToken, Refusal> {
+        Ok(AccessToken::new("stand-in-token".to_owned()))
+    }
+}
 
 struct Accounts {
     runner: Weak<Runner>,
