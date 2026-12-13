@@ -1294,15 +1294,8 @@ WINDOWS_ONLY = {
     "thalamus-harness process_identity::owned_windows::tests::node_reads_the_inherited_token_from_descriptor_three",
 }
 
-# The Antigravity gateway currently has only a synthetic loopback upstream. These
-# checks name the unimplemented native transport pieces; none opens a connection.
-DEFERRED_ANTIGRAVITY_UPSTREAM = {
-    "thalamus-harness-module antigravity::gateway::deferred::route_ids_match_reference_table",
-}
-
-
 REGISTERED = (
-    CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | NATIVE_SIGN_IN | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS | DEFERRED_ANTIGRAVITY_UPSTREAM
+    CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | NATIVE_SIGN_IN | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
 )
 
 # These tests are compiled only on Linux, so their registered names are absent from

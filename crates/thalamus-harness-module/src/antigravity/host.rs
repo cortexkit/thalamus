@@ -4,7 +4,7 @@
 mod tests_real;
 mod turns;
 
-use super::{acp, descriptor, gateway, history, process, tools, Config, HARNESS};
+use super::{acp, descriptor, gateway, history, process, route, tools, Config, HARNESS};
 use crate::claude_code::mcp;
 use crate::management::{OpenModel, SharedLedger};
 use crate::runner::{
@@ -80,6 +80,7 @@ struct GatewaySession {
     handle: Arc<gateway::GatewayHandle>,
     reference: String,
     secret: String,
+    route_id: &'static str,
 }
 
 impl Drop for GatewaySession {
@@ -172,6 +173,7 @@ impl AntigravityHost {
         native: Option<Uuid>,
         surface: Surface,
         model: &RunModel,
+        route_id: &'static str,
     ) -> Result<(Uuid, Arc<history::Journal>, Arc<Live>), String> {
         let services = self
             .services
@@ -204,6 +206,7 @@ impl AntigravityHost {
                     .ok_or("Antigravity gateway did not start")?,
                 reference: reference.to_owned(),
                 secret: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+                route_id,
             }),
             Mode::Native => {
                 native_sign_in()?;
@@ -295,7 +298,12 @@ impl AntigravityHost {
         ))
     }
 
-    async fn ensure_live(&self, session: &Session, model: &RunModel) -> Result<Arc<Live>, String> {
+    async fn ensure_live(
+        &self,
+        session: &Session,
+        model: &RunModel,
+        route_id: &'static str,
+    ) -> Result<Arc<Live>, String> {
         let runner = self.runner().ok_or("the runner is not attached")?;
         let record = runner
             .session(&session.reference)
@@ -325,6 +333,7 @@ impl AntigravityHost {
                 Some(session.native),
                 surface,
                 model,
+                route_id,
             )
             .await?;
         *current = Some(live.clone());
@@ -354,7 +363,7 @@ impl GatewaySession {
                 run_id: run.to_owned(),
                 turn_id: run.to_owned(),
                 model: model.model.clone(),
-                route_id: model.model.clone(),
+                route_id: self.route_id.to_owned(),
                 // The offline test catalog uses these limits. The native route
                 // connector will provide the selected route's advertised limits.
                 input_token_limit: 1_048_576,
@@ -458,6 +467,13 @@ fn refused(error: impl std::fmt::Display) -> Value {
     json!({"ok":false,"error":"antigravity_launch_refused","message":error.to_string()})
 }
 
+fn selected_route(model: &RunModel) -> Result<&'static str, route::RouteError> {
+    route::resolve_native_route_id(
+        &format!("{}/{}", model.provider, model.model),
+        model.variant.as_deref(),
+    )
+}
+
 #[async_trait::async_trait]
 impl Host for AntigravityHost {
     fn starts_sessions(&self) -> bool {
@@ -504,6 +520,7 @@ impl Host for AntigravityHost {
             model: model.id.clone(),
             variant: launch.variant.clone(),
         };
+        let route_id = selected_route(&selected).map_err(refused)?;
         let native = launch
             .native_id
             .as_ref()
@@ -552,7 +569,14 @@ impl Host for AntigravityHost {
                 }
             };
             let (id, journal, live) = self
-                .start_live(reference, launch.open_id, native, surface, &selected)
+                .start_live(
+                    reference,
+                    launch.open_id,
+                    native,
+                    surface,
+                    &selected,
+                    route_id,
+                )
                 .await
                 .map_err(refused)?;
             let session = Arc::new(Session {

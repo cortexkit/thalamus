@@ -18,8 +18,6 @@ use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
 
-#[cfg(test)]
-mod deferred;
 mod forward;
 mod generate;
 mod native;

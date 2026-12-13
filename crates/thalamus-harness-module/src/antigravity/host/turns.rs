@@ -110,10 +110,17 @@ impl AntigravityHost {
         if !self.serves_provider(&model.provider) {
             return Err(DeliverError::NotAdmitted);
         }
-        let live = self.ensure_live(&session, &model).await.map_err(|error| {
-            tracing::warn!(target:"antigravity", %error, "Antigravity could not start a delivery");
-            DeliverError::TransportUnavailable
+        let route_id = selected_route(&model).map_err(|error| {
+            tracing::warn!(target:"antigravity", %error, "Antigravity refused the delivery model");
+            DeliverError::NotAdmitted
         })?;
+        let live = self
+            .ensure_live(&session, &model, route_id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(target:"antigravity", %error, "Antigravity could not start a delivery");
+                DeliverError::TransportUnavailable
+            })?;
         let floor = session
             .journal
             .newest(1)

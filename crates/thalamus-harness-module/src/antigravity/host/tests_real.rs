@@ -54,7 +54,7 @@ impl Module {
 
     async fn send(&self, binding: &crate::runner::Binding, id: &str, prompt: &str) -> Value {
         self.call(binding, "session.send", json!({
-            "send_id":id,"prompt":prompt,"model":{"provider":"google","model":"gemini-2.5-pro"},"plan":plan(),
+            "send_id":id,"prompt":prompt,"model":{"provider":"google","model":"antigravity-gemini-4-neon"},"plan":plan(),
         })).await
     }
 
