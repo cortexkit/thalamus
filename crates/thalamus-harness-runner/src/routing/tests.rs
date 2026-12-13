@@ -112,6 +112,8 @@ pub struct Fake {
     /// How the next observations are answered, one each, before `observation_answer`.
     observation_replies: Mutex<VecDeque<Result<Value, CallFailure>>>,
     observation_answer: Mutex<Result<Value, CallFailure>>,
+    /// A scoped observation can't be carried, as when its run's scope is gone.
+    pub scoped_unreachable: std::sync::atomic::AtomicBool,
     changed: tokio::sync::Notify,
 }
 impl Fake {
@@ -139,6 +141,7 @@ impl Fake {
             observation_pending: std::sync::atomic::AtomicBool::new(false),
             observation_replies: Mutex::new(VecDeque::new()),
             observation_answer: Mutex::new(Ok(json!({"observation":{"duplicate":false}}))),
+            scoped_unreachable: std::sync::atomic::AtomicBool::new(false),
             changed: tokio::sync::Notify::new(),
         })
     }
@@ -204,6 +207,9 @@ impl Provider for Fake {
             .lock()
             .unwrap()
             .push((scope.clone(), method.into(), params.clone()));
+        if method == "route.account_observe" && self.scoped_unreachable.load(Ordering::SeqCst) {
+            return Err(CallFailure::ScopeUnavailable);
+        }
         self.call(module, method, params).await
     }
 
@@ -4821,5 +4827,48 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
             status: Some(429),
             limit_window: Some("credit"),
         })
+    );
+}
+
+/// An observation of a run whose scope can no longer be carried (a provider's child
+/// session freed after its run) goes out without the scope, so it never holds the
+/// observations stored behind it.
+#[tokio::test]
+async fn an_observation_whose_run_scope_is_gone_is_sent_unscoped() {
+    let store = scratch_store("routing-scope-gone");
+    crate::store_schema::migrate_main(&store).unwrap();
+    let scope =
+        json!({"epoch":1,"owner":{"kind":"reserved","module_id":"magic-context"},"ref":"child"});
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary) VALUES ('s','r',1,'{}',?1)",
+                [json!({"state":"cancelled","scope":scope}).to_string()],
+            )?;
+            let row = |event: &str, kind: &str, params: Value| {
+                tx.execute(
+                    "INSERT INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms) VALUES (?1,'router',?2,?3,1)",
+                    rusqlite::params![event, kind, params.to_string()],
+                )
+            };
+            row("a:end:run_finished", "run_finished",
+                json!({"admission_id":"a","event_id":"a:end:run_finished","kind":"run_finished","run_id":"r"}))?;
+            row("c:handed:admission_started", "admission_started",
+                json!({"admission_id":"c","event_id":"c:handed:admission_started","kind":"admission_started"}))
+        })
+        .unwrap();
+    let fake = Fake::new();
+    fake.scoped_unreachable.store(true, Ordering::SeqCst);
+    let relay = Relay::open(fake.clone(), store, None).unwrap();
+    holding(&relay, 0).await;
+    assert_eq!(
+        sent_event_ids(&fake),
+        ["a:end:run_finished", "c:handed:admission_started"],
+        "the scoped row went out without its scope, and the row behind it followed"
+    );
+    assert_eq!(
+        fake.scoped_calls.lock().unwrap().len(),
+        1,
+        "it was tried under its scope first"
     );
 }

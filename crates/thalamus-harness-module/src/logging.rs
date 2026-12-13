@@ -54,13 +54,16 @@ pub fn install_for(module_id: &str) -> Option<cortexkit_log::Handle> {
 /// without one, instead of being labelled dependencies. `ck_thalamus_harness`
 /// is the binary's own crate (`main.rs`): without it the module's start and
 /// stop lines would count as a dependency's INFO and be dropped.
-const OWN_CRATE_NAMES: [&str; 7] = [
+const OWN_CRATE_NAMES: [&str; 10] = [
     "ck_thalamus_harness",
     "thalamus_harness",
     "thalamus_harness_module",
     "thalamus_harness_opencode",
     "thalamus_harness_pi",
+    "thalamus_harness_runner",
+    "thalamus_harness_support",
     "thalamus_high_water",
+    "thalamus_holder",
     "thalamus_host_supervisor",
 ];
 
