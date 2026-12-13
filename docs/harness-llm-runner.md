@@ -299,6 +299,14 @@ there is one, and otherwise places the note according to the provider's message-
   ignored: nothing stores, freezes or compares it, and a retry with another label is the
   same send. A malformed one (`null`, not a string, or outside `[a-z0-9_-]{1,32}`) is
   refused `invalid_params` naming `session_class` before anything is written.
+- **`reasoning_mode` (llm-runner §9.3.7).** OpenCode 2, Pi and Claude Code do not
+  declare `persistent_reasoning`. A top-level mode string on `session.send` is
+  refused as `reasoning_mode_unsupported` with `detail.class: "permanent"` and
+  `detail.reasoning_mode` equal to the string as sent. This applies with or without
+  `send_id`, before any store write. Routing's `<model>:persistent` pin becomes
+  `reasoning_mode: "persistent"` on the send, even if the model comes from a plan
+  or head selection. If that is the only choice, the send fails; Thalamus never
+  falls back to ordinary reasoning. Omitting the mode leaves ordinary sends unchanged.
 - **Delivery modes.** `queue` (the default) waits in the module until the running turn
   ends. `steer` joins the running turn as the host's own steer, or starts a turn when
   none is running. On OpenCode 2, `interrupt` stops the running turn and starts the

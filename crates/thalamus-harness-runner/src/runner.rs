@@ -3082,6 +3082,22 @@ impl Runner {
             method,
             (method == ops::SESSION_RETRACT).then_some(&params),
         )?;
+        // No harness serves a reasoning mode. Refuse before recovery or send replay
+        // can touch the store, even when the caller supplied no send_id.
+        if method == ops::SESSION_SEND {
+            if let Some(mode) = params.get("reasoning_mode") {
+                use cortexkit_role_llm_runner::send::ReasoningModeProblem;
+                let mode = mode
+                    .as_str()
+                    .ok_or_else(|| Refusal::invalid("reasoning_mode"))?;
+                let problem = ReasoningModeProblem::Unsupported(mode.to_owned().into());
+                return Err(Refusal::new(
+                    problem.code(),
+                    "this runner does not serve the requested reasoning mode",
+                    Some(problem.detail()),
+                ));
+            }
+        }
         // A send status is exactly the currently stored receipt and run records.
         // It needs neither adoption nor native catch-up, even on an attached host.
         if matches!(method, ops::SESSION_SEND_STATUS | ops::SEND_STATUS) {

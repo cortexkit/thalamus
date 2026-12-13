@@ -15,6 +15,63 @@ fn prompt(id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn unsupported_reasoning_modes_are_refused_without_writes_on_all_harnesses() {
+    for harness in [
+        crate::opencode2::HARNESS,
+        crate::pi_head::HARNESS,
+        crate::claude_code::HARNESS,
+    ] {
+        let (f, binding) = without_default(harness);
+        let reference = binding.session_ref().unwrap();
+        let before = f.store.with_conn(|conn| Ok(conn.total_changes())).unwrap();
+        for mode in ["persistent", " Future/Mode ", ""] {
+            for keyed in [true, false] {
+                let mut request = send("first", "first");
+                if !keyed {
+                    request.as_object_mut().unwrap().remove("send_id");
+                }
+                request["reasoning_mode"] = json!(mode);
+                let refusal = f.call(&binding, "session.send", request).await.unwrap_err();
+                assert_eq!(refusal.code, "reasoning_mode_unsupported", "{harness}");
+                assert_eq!(
+                    refusal.detail,
+                    Some(json!({"class":"permanent", "reasoning_mode":mode})),
+                    "{harness}"
+                );
+            }
+        }
+        assert!(f.runner.session(&reference).unwrap().is_none());
+        assert_no_send(&f, &reference, "first");
+        assert!(f.host.launches.lock().unwrap().is_empty(), "{harness}");
+        assert_eq!(
+            f.store.with_conn(|conn| Ok(conn.total_changes())).unwrap(),
+            before,
+            "{harness}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unsupported_reasoning_mode_cannot_replay_an_ordinary_send() {
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let mut request = send("first", "first");
+    f.call(&binding, "session.send", request.clone())
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let before = f.store.with_conn(|conn| Ok(conn.total_changes())).unwrap();
+    request["reasoning_mode"] = json!("persistent");
+    let refusal = f.call(&binding, "session.send", request).await.unwrap_err();
+    assert_eq!(refusal.code, "reasoning_mode_unsupported");
+    assert_eq!(
+        f.store.with_conn(|conn| Ok(conn.total_changes())).unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
 async fn opencode2_send_accepts_a_model_from_the_send_or_plan() {
     for from_plan in [false, true] {
         let (f, binding) = without_default(crate::runner::host::OPENCODE2);
