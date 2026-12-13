@@ -8,7 +8,8 @@
 )]
 //! The Thalamus harness runner: sessions and the runner store, and the areas that share the
 //! runner store's transactions with it (agent data and streams, routing, payers, session
-//! events, snapshots, removals, the store's migration chain and high-water wiring).
+//! events, snapshots, removals, the store's migration chain, and the high-water file that
+//! keeps the store's counters from reusing numbers after an older copy is restored).
 //!
 //! The runner reaches each host only through traits the harness module implements
 //! (`runner::host::Host`, `runner::move_hosts::MoveHosts`,
