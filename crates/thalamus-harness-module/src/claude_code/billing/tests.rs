@@ -53,6 +53,37 @@ impl Home {
     }
 }
 
+#[test]
+fn claude_billing_never_shrinks_an_advanced_return_cutoff() {
+    let home = Home::new();
+    let id = home.session();
+    let journal = home
+        .session_folder(id)
+        .canonicalize()
+        .unwrap()
+        .join("config/projects/session.jsonl");
+    home.billing
+        .declare(id, "session-ref", "prefrontal-core", "caller-session")
+        .unwrap();
+    home.billing
+        .advance_return_cut(&journal, "session-ref", &id.to_string(), 200)
+        .unwrap();
+    home.billing
+        .advance_return_cut(&journal, "session-ref", &id.to_string(), 100)
+        .unwrap();
+    assert_eq!(home.file()["roots"][0]["imported_through_bytes"], 200);
+    home.billing
+        .declare_with_cut(
+            id,
+            "session-ref",
+            "prefrontal-core",
+            "caller-session",
+            Some(100),
+        )
+        .unwrap();
+    assert_eq!(home.file()["roots"][0]["imported_through_bytes"], 200);
+}
+
 /// The entry names the session's config folder with symlinks resolved, exactly
 /// `<data home>/thalamus-harness/claude-code/sessions/<session>/config`, in the contract's
 /// shape. A session whose config folder a symlink takes elsewhere is refused, and nothing

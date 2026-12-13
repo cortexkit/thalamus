@@ -243,11 +243,14 @@ impl DeclaredPart {
     }
 }
 
+type MoveCuts = BTreeMap<String, (String, u64)>;
+
 pub(crate) type BillingSnapshot = (
     Vec<(String, SessionRecord)>,
     Vec<ForkItem>,
     Vec<super::store::scenario_copies::Copy>,
-    BTreeMap<String, (String, u64)>,
+    MoveCuts,
+    MoveCuts,
 );
 
 impl Billing {
@@ -310,10 +313,11 @@ impl Billing {
         read: impl FnOnce() -> Result<BillingSnapshot, Error>,
         install: impl FnOnce(&Path) -> Result<(), Error>,
         done: Option<&str>,
+        required_return: Option<(&str, &str, u64)>,
         clock: &dyn Fn() -> u64,
     ) -> Result<Option<u64>, Error> {
         let _publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
-        let (sessions, forks, copies, received) = read()?;
+        let (sessions, forks, copies, received, pending_returns) = read()?;
         #[cfg(any(test, feature = "test-seams"))]
         if let Some(hook) = self.after_read.lock().unwrap().take() {
             hook();
@@ -389,7 +393,7 @@ impl Billing {
                     .filter(|_| path == self.heads.path)
                     .map(|(_, seq)| *seq)
                     .or_else(|| copy.map(|copy| copy.imported_through_seq))
-                    .or_else(|| previous.and_then(|item| item.imported_through_seq));
+                    .max(previous.and_then(|item| item.imported_through_seq));
                 // An agent's long-lived head stays active on the default keep-forever policy.
                 let timestamp = previous
                     .filter(|_| !session.head)
@@ -496,6 +500,22 @@ impl Billing {
                 return Err("duplicate OpenCode billing folder".into());
             }
         }
+        // A rebuilt return removes the closed runner record at activation. Keep its
+        // already-published entry while the rebuilt copy waits for re-admission.
+        for (reference, (native, seq)) in pending_returns {
+            let Some(previous) =
+                previous_shared.get(&(self.heads.path.as_path(), reference.as_str()))
+            else {
+                continue;
+            };
+            if previous.session == native && previous.imported_through_seq == Some(seq) {
+                copies.remove(&reference);
+                shared
+                    .entry(&self.heads.path)
+                    .or_default()
+                    .push((**previous).clone());
+            }
+        }
         for (reference, copy) in copies {
             let Some(path) =
                 self.shared_path(copy.content.as_ref().and_then(ContentLocator::server))
@@ -563,6 +583,22 @@ impl Billing {
             version: 1,
             roots: entries,
         };
+        if let Some((reference, native, seq)) = required_return {
+            let same_entry = previous_shared
+                .get(&(self.heads.path.as_path(), reference))
+                .is_some_and(|item| item.session == native);
+            let present = next.shared_stores().any(|store| {
+                store.path == self.heads.path
+                    && store.sessions.iter().any(|item| {
+                        item.session_ref == reference
+                            && item.session == native
+                            && item.imported_through_seq == Some(seq)
+                    })
+            });
+            if !same_entry || !present {
+                return Err("the returning OpenCode session's cutoff cannot be published without changing its billing identity or decreasing its cutoff".into());
+            }
+        }
         // Take the timestamp only after collecting the snapshot and resolving paths,
         // immediately before the write that first publishes the finished session.
         let now = clock();
@@ -829,9 +865,30 @@ impl Runner {
         match billing {
             Some(billing) => self
                 .store
-                .publish_billing(&billing, done, self.clock.as_ref()),
+                .publish_billing(&billing, done, None, self.clock.as_ref()),
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn publish_return_billing_cut(
+        &self,
+        reference: &str,
+        native: &str,
+        seq: u64,
+    ) -> Result<(), Error> {
+        let billing = self
+            .billing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or("OpenCode billing is not configured")?;
+        self.store.publish_billing(
+            &billing,
+            None,
+            Some((reference, native, seq)),
+            self.clock.as_ref(),
+        )?;
+        Ok(())
     }
 
     /// Whether fork `fork_id`'s child session may be deleted: the fork has finished, its

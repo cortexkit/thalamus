@@ -30,6 +30,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 pub mod folder;
@@ -45,6 +46,8 @@ pub(crate) use folder::Registry;
 pub use host::Host;
 pub use host::{Connected, Server};
 pub use journal::{FileHost, JournalHost};
+
+const RETURN_BILLING_VISIBILITY: Duration = Duration::from_secs(10);
 
 /// Download a sealed cut and replay it exactly as `import` stages it, returning the
 /// runner state that activation would install.
@@ -544,18 +547,73 @@ impl Receiver {
                     None if present && !started => return Err(held(&raw)),
                     None => false,
                 };
+                let expected_seq = if kind == Kind::OpenCode && mode == Some(Return::Rebuild) {
+                    let records = loaded.records().clone();
+                    Some(stage::blocking(move || spool::lock(&records).return_import_seq()).await?)
+                } else {
+                    None
+                };
                 if replace || !present {
+                    let published_file_cut = match (replace, &target) {
+                        (true, host::Target::File(path, host)) => {
+                            let (path, host, key, native) = (
+                                path.clone(),
+                                host.clone(),
+                                key.clone(),
+                                pending.native.clone(),
+                            );
+                            let bytes = loaded.journal().len();
+                            stage::blocking(move || {
+                                host.advance_return_billing_cut(&path, &key, &native, bytes)
+                                    .map_err(|why| failed("return_billing_unavailable", why))
+                            })
+                            .await?;
+                            // Astrocyte may still be reading the old roots file. Wait without
+                            // holding the store or runner session lock, even on a retry that
+                            // finds the cutoff left by a previous activation attempt.
+                            tokio::time::sleep(RETURN_BILLING_VISIBILITY).await;
+                            Some(bytes)
+                        }
+                        _ => None,
+                    };
                     // This intent survives a lost reply. A repeat verifies an existing
                     // native copy instead of replacing it or importing it again.
-                    target.rebuild(&loaded, &pending, replace, || cuts.db.with_conn_fenced(|tx| {
-                        if !current_target(tx, &key, &pending)? {
-                            return Ok(Err(held(&raw)));
+                    let rebuilt = target.rebuild(&loaded, &pending, replace, || {
+                        cuts.db.with_conn_fenced(|tx| {
+                            if !current_target(tx, &key, &pending)? {
+                                return Ok(Err(held(&raw)));
+                            }
+                            let updated = if let Some(seq) = expected_seq {
+                                let seq = i64::try_from(seq).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                                tx.execute(
+                                    "UPDATE runner_move_receive SET started=1,
+                                        metadata=json_set(metadata,'$.billing_cut',json_object('seq',?3))
+                                        WHERE cut_id=?1 AND session_ref=?2",
+                                    params![id, key, seq],
+                                )?
+                            } else {
+                                tx.execute("UPDATE runner_move_receive SET started=1 WHERE cut_id=?1 AND session_ref=?2", params![id, key])?
+                            };
+                            if updated != 1 {
+                                return Err(rusqlite::Error::InvalidQuery);
+                            }
+                            Ok(Ok(()))
+                        }).map_err(cuts::store_error)??;
+                        if let Some(seq) = expected_seq {
+                            // The old copy's billing watermark was checked before stop.
+                            // Refuse to touch the rows until the new cutoff is on disk.
+                            runner.publish_return_billing_cut(&key, &pending.native, seq)
+                                .map_err(|why| failed("return_billing_unavailable", why.to_string()))?;
                         }
-                        if tx.execute("UPDATE runner_move_receive SET started=1 WHERE cut_id=?1 AND session_ref=?2", params![id, key])? != 1 {
-                            return Err(rusqlite::Error::InvalidQuery);
+                        Ok(())
+                    }).await;
+                    if let Err(error) = rebuilt {
+                        if let Some(bytes) = published_file_cut {
+                            tracing::warn!(session_ref = key, cut = id, imported_through_bytes = bytes,
+                                reason = %error.message, "returned journal replacement failed; keeping the published billing cutoff");
                         }
-                        Ok(Ok(()))
-                    }).map_err(cuts::store_error)?).await?;
+                        return Err(error);
+                    }
                 }
                 target.verify(&loaded, &pending).await?;
                 let billing_cut = match &target {
@@ -568,12 +626,21 @@ impl Receiver {
                             )
                         })?;
                         let native = pending.native.clone();
-                        stage::blocking(move || {
+                        let (count, actual) = stage::blocking(move || {
                             crate::agent_streams::records::copied_rows(&database, &native)
-                                .map(|(count, seq)| (count != 0).then_some(BillingCut::Seq(seq)))
                                 .map_err(|why| failed("stream_source_mismatch", why))
                         })
-                        .await?
+                        .await?;
+                        if let Some(expected) = expected_seq {
+                            if actual != expected {
+                                tracing::warn!(session_ref = key, cut = id, expected, actual,
+                                    "OpenCode returned a different sequence than the published billing cutoff");
+                                return Err(failed("return_billing_cut_mismatch", "the imported OpenCode history has a different sequence cutoff than was published"));
+                            }
+                            Some(BillingCut::Seq(expected))
+                        } else {
+                            (count != 0).then_some(BillingCut::Seq(actual))
+                        }
                     }
                 };
                 let seed =

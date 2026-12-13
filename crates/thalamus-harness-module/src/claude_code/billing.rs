@@ -248,8 +248,9 @@ impl Billing {
             }
             Some(root) => {
                 if root.session_ref == entry.session_ref && root.path == entry.path {
-                    entry.imported_through_bytes =
-                        entry.imported_through_bytes.or(root.imported_through_bytes);
+                    entry.imported_through_bytes = entry
+                        .imported_through_bytes
+                        .max(root.imported_through_bytes);
                 }
                 if *root == entry && self.roots_file().exists() {
                     return Ok(());
@@ -260,6 +261,36 @@ impl Billing {
         }
         self.write(&next)?;
         *current = next;
+        Ok(())
+    }
+
+    pub(crate) fn advance_return_cut(
+        &self,
+        journal: &Path,
+        key: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        let mut document = self.lock();
+        let current = self.loaded(&mut document)?;
+        let mut next = current.clone();
+        let root = next
+            .roots
+            .iter_mut()
+            .find(|root| {
+                root.session_ref == key
+                    && root.session == native
+                    && journal.starts_with(&root.path)
+                    && root.state == State::Active
+            })
+            .ok_or(
+                "no matching active Claude Code billing declaration for the returning journal",
+            )?;
+        root.imported_through_bytes = Some(bytes).max(root.imported_through_bytes);
+        if next != *current || !self.roots_file().exists() {
+            self.write(&next)?;
+            *current = next;
+        }
         Ok(())
     }
 

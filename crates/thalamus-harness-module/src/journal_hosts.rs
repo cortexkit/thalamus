@@ -36,6 +36,16 @@ impl JournalHost for crate::pi_hosted::on_demand::Supervisor {
         pi_paths(self.data(), key)
     }
 
+    fn advance_return_billing_cut(
+        &self,
+        journal: &Path,
+        key: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        self.advance_return_billing_cut(journal, key, native, bytes)
+    }
+
     fn verify(
         &self,
         path: &Path,
@@ -71,6 +81,17 @@ impl JournalHost for crate::claude_code::host::ClaudeCodeHost {
 
     fn pi_paths(&self, _key: &str) -> Result<PrivateHostPaths, ErrorBody> {
         unreachable!("Pi paths requested from Claude Code")
+    }
+
+    fn advance_return_billing_cut(
+        &self,
+        journal: &Path,
+        key: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        self.billing()
+            .advance_return_cut(journal, key, native, bytes)
     }
 
     fn verify(
@@ -200,6 +221,16 @@ impl JournalHost for FixtureHost {
 
     fn pi_paths(&self, key: &str) -> Result<PrivateHostPaths, ErrorBody> {
         pi_paths(&self.root, key)
+    }
+
+    fn advance_return_billing_cut(
+        &self,
+        _journal: &Path,
+        _key: &str,
+        _native: &str,
+        _bytes: u64,
+    ) -> Result<(), String> {
+        Err("the fixture host has no billing roots".into())
     }
 
     fn verify(

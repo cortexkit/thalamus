@@ -679,6 +679,16 @@ impl Supervisor {
         }
     }
 
+    pub(crate) fn advance_return_billing_cut(
+        &self,
+        journal: &Path,
+        key: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        self.billing.advance_return_cut(journal, key, native, bytes)
+    }
+
     fn declare_session_root(
         &self,
         paths: &crate::runner::host::PrivateHostPaths,

@@ -192,6 +192,7 @@ impl Store {
         &self,
         billing: &super::super::billing::Billing,
         done: Option<&str>,
+        required_return: Option<(&str, &str, u64)>,
         clock: &dyn Fn() -> u64,
     ) -> Result<Option<u64>, Error> {
         billing.publish(
@@ -231,7 +232,19 @@ impl Store {
                     let received = query.query_map([], |row| {
                         Ok((row.get(0)?, (row.get(1)?, super::read_u64(row, 2)?)))
                     })?.collect::<rusqlite::Result<_>>()?;
-                    Ok((sessions, forks, copies, received))
+                     let mut query = tx.prepare(
+                         "SELECT r.session_ref, r.native_session, json_extract(r.metadata,'$.billing_cut.seq')
+                          FROM runner_move_receive r JOIN runner_move_cut c USING(cut_id)
+                          JOIN harness_runner_pending_import p USING(session_ref)
+                          WHERE c.step='activated' AND r.started=1
+                            AND json_extract(r.metadata,'$.closed') IS NOT NULL
+                            AND json_extract(r.metadata,'$.billing_cut.seq') IS NOT NULL
+                            AND NOT EXISTS (SELECT 1 FROM harness_runner_session s WHERE s.session_ref=r.session_ref)",
+                     )?;
+                     let pending_returns = query.query_map([], |row| {
+                         Ok((row.get(0)?, (row.get(1)?, super::read_u64(row, 2)?)))
+                     })?.collect::<rusqlite::Result<_>>()?;
+                     Ok((sessions, forks, copies, received, pending_returns))
                 })?)
             },
             |temporary| {
@@ -255,6 +268,7 @@ impl Store {
                 })?)
             },
             done,
+            required_return,
             clock,
         )
     }

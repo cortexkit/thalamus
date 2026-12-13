@@ -3,13 +3,18 @@
 //! rebuilt from its stream through OpenCode's import; and a turn that completes while the
 //! door answers nothing.
 use super::{model, plan, Rig};
+use crate::agent_data::receive::{Connected, Host, Server};
 use crate::agent_streams::restore::ImportHost;
 use crate::agent_streams::round_trip::{Listed, Streaming};
 use crate::agent_streams::stand_in::StandInDoor;
 use crate::agent_streams::{note, Change, Pacing};
 use crate::opencode2::runner_hosts::LiveHosts;
 use crate::runner::store::harness_content::ContentLocator;
+use cortexkit_role_agent_data::errors::ErrorBody;
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -58,6 +63,77 @@ async fn real_opencode2_move_with_registered_name_preserves_next_request() {
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_rebuilds_after_return_and_renders_the_same_next_request() {
     opencode_move_and_return(true, false).await;
+}
+
+struct ReturnBilling {
+    roots: PathBuf,
+    reference: String,
+    expected: AtomicU64,
+}
+
+impl ReturnBilling {
+    fn check(&self) {
+        crate::agent_streams::round_trip::check_move_billing_root(
+            &self.roots,
+            "opencode2",
+            &self.reference,
+            self.expected.load(Ordering::Relaxed),
+            false,
+        );
+    }
+}
+
+struct WatchedReturnHost(Arc<crate::opencode2::Opencode2Host>, Arc<ReturnBilling>);
+struct WatchedReturnServer(Arc<dyn Server>, Arc<ReturnBilling>);
+
+#[async_trait::async_trait]
+impl Host for WatchedReturnHost {
+    async fn connect(&self) -> Result<Connected, ErrorBody> {
+        let Connected::OpenCode(server) = self.0.connect().await? else {
+            unreachable!()
+        };
+        Ok(Connected::OpenCode(Arc::new(WatchedReturnServer(
+            server,
+            self.1.clone(),
+        ))))
+    }
+
+    fn stream_database(&self) -> Option<PathBuf> {
+        self.0.stream_database()
+    }
+}
+
+#[async_trait::async_trait]
+impl Server for WatchedReturnServer {
+    async fn version(&self) -> Result<String, ErrorBody> {
+        self.0.version().await
+    }
+
+    async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody> {
+        self.0.session_info(native).await
+    }
+
+    async fn import(&self, body: std::fs::File, len: u64) -> Result<Value, ErrorBody> {
+        self.1.check();
+        self.0.import(body, len).await
+    }
+
+    async fn remove(&self, native: &str) -> Result<(), ErrorBody> {
+        self.1.check();
+        assert!(
+            self.0.session_info(native).await?.is_some(),
+            "the closed native copy is still present"
+        );
+        self.0.remove(native).await
+    }
+
+    async fn messages(
+        &self,
+        native: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Box<RawValue>>, Option<String>), ErrorBody> {
+        self.0.messages(native, cursor).await
+    }
 }
 
 async fn opencode_move_and_return(rebuild: bool, named: bool) {
@@ -303,6 +379,11 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
     let door = cut.door().clone();
     let restored_cut = "3ca04221932c46e1bddce3c22c15ad98";
     let archive = "3ca04221932c46e1bddce3c22c15ad99";
+    let return_billing = Arc::new(ReturnBilling {
+        roots: source.root.join("opencode-sessions/roots.json"),
+        reference: reference.clone(),
+        expected: AtomicU64::new(0),
+    });
     source.runner.set_move_receiver(Receiver::new(
         &source.root,
         door.clone(),
@@ -310,7 +391,10 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
             roots: vec![test_root(from.project_root().unwrap(), "bound")],
             resolves: "the-project",
         }),
-        Some(source_host.clone()),
+        Some(Arc::new(WatchedReturnHost(
+            source_host.clone(),
+            return_billing.clone(),
+        ))),
     ));
     assert_eq!(
         cut.release(&source.runner, (!rebuild).then_some(archive))
@@ -367,6 +451,9 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
             assert_ne!(cursor, next);
             cursor = next;
         }
+        return_billing
+            .expected
+            .store(messages.len() as u64, Ordering::Relaxed);
         #[derive(serde::Serialize)]
         struct History {
             info: Value,
@@ -377,7 +464,7 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
             &reference,
             Some(crate::runner_snapshot::Source {
                 harness: "opencode2".into(),
-                host_version: under_test,
+                host_version: under_test.clone(),
                 agent_id: "agent-1".into(),
             }),
         );
@@ -441,6 +528,28 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
         .unwrap();
     let returned_ids = record_ids(&returned_history);
     if rebuild {
+        let returned_database = crate::opencode2::stored_media::database(&source_host.server_key());
+        let cutoff = return_billing.expected.load(Ordering::Relaxed);
+        let db = rusqlite::Connection::open_with_flags(
+            returned_database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let sequence = db
+            .prepare("SELECT seq FROM session_message WHERE session_id=?1 ORDER BY seq")
+            .unwrap()
+            .query_map([&native], |row| crate::sqlite_integer::read_u64(row, 0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(db);
+        assert_eq!(
+            sequence,
+            (1..=cutoff).collect::<Vec<_>>(),
+            "OpenCode {under_test} must assign destination sequences consecutively from one"
+        );
+        source.runner.publish_billing(None).unwrap();
+        return_billing.check();
         assert!(closed_cursor.end < end);
         assert_eq!(returned_cursor.first_fill_end, Some(end));
         let expected = Door::new(door.clone())

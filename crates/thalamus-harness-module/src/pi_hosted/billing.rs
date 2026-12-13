@@ -186,9 +186,7 @@ impl Billing {
             }
         }
         if let Some(at) = existing {
-            if imported_through_bytes.is_some()
-                && current.roots[at].imported_through_bytes != imported_through_bytes
-            {
+            if imported_through_bytes > current.roots[at].imported_through_bytes {
                 let mut next = current.clone();
                 next.roots[at].imported_through_bytes = imported_through_bytes;
                 return self
@@ -213,6 +211,36 @@ impl Billing {
         });
         self.replace(current, next)
             .map_err(DeclareError::Unavailable)?;
+        Ok(())
+    }
+
+    pub(super) fn advance_return_cut(
+        &self,
+        journal: &Path,
+        key: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String> {
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        let at = current
+            .roots
+            .iter()
+            .position(|root| {
+                root.session_ref == key
+                    && root.session.as_deref() == Some(native)
+                    && root.path.join(JOURNAL) == journal
+                    && root.state == State::Active
+            })
+            .ok_or("no matching active Pi billing declaration for the returning journal")?;
+        let mut next = current.clone();
+        next.roots[at].imported_through_bytes =
+            Some(bytes).max(current.roots[at].imported_through_bytes);
+        if next.roots[at].imported_through_bytes != current.roots[at].imported_through_bytes
+            || !self.source.file().exists()
+        {
+            self.replace(current, next)?;
+        }
         Ok(())
     }
 

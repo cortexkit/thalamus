@@ -179,6 +179,15 @@ pub trait JournalHost: Send + Sync {
     /// The holder and session directory a newly moved-in session `key` gets.
     fn pi_paths(&self, key: &str) -> Result<crate::runner::host::PrivateHostPaths, ErrorBody>;
 
+    /// Publish at least `bytes` of imported history for the existing journal's billing root.
+    fn advance_return_billing_cut(
+        &self,
+        journal: &Path,
+        key: &str,
+        native: &str,
+        bytes: u64,
+    ) -> Result<(), String>;
+
     /// Whether the journal at `path`, open as `file` and already checked against the cut's
     /// bytes, holds native session `native` and the cut's newest indexed entry `newest`.
     /// `staging` is the folder the cut was staged in. A journal naming another session is

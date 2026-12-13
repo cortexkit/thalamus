@@ -265,6 +265,29 @@ impl Records {
         })
     }
 
+    pub(super) fn return_import_seq(&mut self) -> Result<u64, ErrorBody> {
+        // OpenCode's session import numbers the settled messages in payload order
+        // from 1. Reject a return it would filter rather than replacing the closed copy
+        // with a history that cannot pass the receiver's exact verification.
+        let count = self.visit(&mut 0, usize::MAX, |payload| {
+            let row: serde_json::Value =
+                serde_json::from_slice(payload).map_err(stage::io_error)?;
+            let settled = match row["type"].as_str() {
+                Some("assistant") => row["time"].get("completed").is_some(),
+                Some("shell" | "compaction") => row["status"] != "running",
+                _ => true,
+            };
+            if !settled {
+                return Err(super::failed(
+                    "unsettled_return_history",
+                    "OpenCode would omit an unsettled message from the returning history",
+                ));
+            }
+            Ok(())
+        })?;
+        Ok(count as u64)
+    }
+
     pub(super) fn has_after(&self, after: i64) -> rusqlite::Result<bool> {
         self.db
             .prepare_cached("SELECT 1 FROM record WHERE ord>?1 LIMIT 1")?

@@ -400,19 +400,21 @@ impl StreamMove {
             "agent_data.import",
             "agent_data.activate",
         ] {
+            if peer.is_some() && method == "agent_data.activate" {
+                self.check_return_billing(source, root, path, &bytes, RESTORE)
+                    .await;
+                #[cfg(unix)]
+                assert_ne!(std::fs::metadata(path).unwrap().ino(), old.ino());
+                assert_ne!(std::fs::read(path).unwrap(), bytes);
+                assert!(source.session(&self.reference).unwrap().is_none());
+                continue;
+            }
             let reply = self
                 .return_step(source, method, RESTORE)
                 .await
                 .unwrap_or_else(|error| panic!("{method} refused: {error:?}"));
             if method == "agent_data.diverged" {
                 assert_eq!(reply["refs"][0]["state"], "at_cut");
-            }
-            if peer.is_some() && method == "agent_data.activate" {
-                #[cfg(unix)]
-                assert_ne!(std::fs::metadata(path).unwrap().ino(), old.ino());
-                assert_ne!(std::fs::read(path).unwrap(), bytes);
-                assert!(source.session(&self.reference).unwrap().is_none());
-                continue;
             }
             #[cfg(unix)]
             assert_eq!(
@@ -433,6 +435,88 @@ impl StreamMove {
                 "an equal cut was downloaded"
             );
         }
+    }
+
+    async fn check_return_billing(
+        &self,
+        runner: &Arc<Runner>,
+        root: &std::path::Path,
+        journal: &std::path::Path,
+        old: &[u8],
+        cut: &str,
+    ) {
+        use std::{fs, io::Read, time::Duration};
+        let harness = self.format.split('/').next().unwrap();
+        let roots = root.join(harness).join("roots.json");
+        let mut closed_file = fs::File::open(journal).unwrap();
+        let activate = runner.agent_data(self.return_request("agent_data.activate", cut));
+        tokio::pin!(activate);
+        let start = tokio::time::Instant::now();
+        let cutoff = tokio::select! {
+            result = &mut activate => panic!("activation finished before the cutoff was visible: {result:?}"),
+            cutoff = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let document: Value = serde_json::from_slice(&fs::read(&roots).unwrap()).unwrap();
+                    let entry = document["roots"].as_array().unwrap().iter()
+                        .find(|entry| entry["session_ref"] == self.reference).unwrap();
+                    if let Some(bytes) = entry["imported_through_bytes"].as_u64() {
+                        break bytes;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => cutoff.expect("return did not publish its billing cutoff"),
+        };
+        // Claude Code may append shutdown bookkeeping to the closed file as it stops.
+        // Compare with the still-open original, not the pre-stop snapshot.
+        let mut closed = Vec::new();
+        closed_file.read_to_end(&mut closed).unwrap();
+        drop(closed_file);
+        assert!(closed.starts_with(old));
+        assert!(cutoff > closed.len() as u64);
+        assert_eq!(
+            fs::read(journal).unwrap(),
+            closed,
+            "the cutoff must precede replacement"
+        );
+        let store = runner.move_store_for_test();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || store.with_conn_fenced(|_| Ok(()))),
+        )
+        .await
+        .expect("billing wait held the store writer")
+        .unwrap()
+        .unwrap();
+
+        if harness == "pi" {
+            // Exercise the file hosts' common replacement failure path on Pi.
+            let saved = journal.with_extension("closed-for-test");
+            fs::rename(journal, &saved).unwrap();
+            fs::create_dir(journal).unwrap();
+            let error = activate.await.unwrap_err();
+            assert!(start.elapsed() >= Duration::from_secs(10));
+            assert!(
+                error.message.contains("journal path is occupied"),
+                "{error:?}"
+            );
+            assert_eq!(fs::read(&saved).unwrap(), closed);
+            check_move_billing_root(&roots, harness, &self.reference, cutoff, false);
+
+            fs::remove_dir(journal).unwrap();
+            fs::rename(&saved, journal).unwrap();
+            self.return_step(runner, "agent_data.activate", cut)
+                .await
+                .unwrap();
+        } else {
+            activate.await.unwrap();
+            assert!(start.elapsed() >= Duration::from_secs(10));
+            // Record the successful response when sample writing is enabled.
+            self.return_step(runner, "agent_data.activate", cut)
+                .await
+                .unwrap();
+        }
+        assert_eq!(fs::metadata(journal).unwrap().len(), cutoff);
+        check_move_billing_root(&roots, harness, &self.reference, cutoff, false);
     }
 
     async fn append_return(

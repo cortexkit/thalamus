@@ -81,6 +81,29 @@ fn pi_billing_declares_a_pending_move_only_for_its_matching_existing_journal() {
 }
 
 #[test]
+fn pi_billing_never_shrinks_an_advanced_return_cutoff() {
+    let rig = Rig::new();
+    let mut launch = rig.launch("incoming", OWNER);
+    let paths = launch.private_host_paths.clone().unwrap();
+    rig.declare(&launch).unwrap();
+    rig.billing.bind(&launch, "native", false).unwrap();
+    let journal = paths.session_dir.join(JOURNAL);
+    fs::write(&journal, b"{\"type\":\"session\",\"id\":\"native\"}\n").unwrap();
+    launch.native_id = Some(thalamus_harness::contract::NativeSessionId("native".into()));
+    rig.billing
+        .advance_return_cut(&journal, "incoming", "native", 200)
+        .unwrap();
+    rig.billing
+        .advance_return_cut(&journal, "incoming", "native", 100)
+        .unwrap();
+    assert_eq!(rig.file()["roots"][0]["imported_through_bytes"], 200);
+    rig.billing
+        .declare_imported(&paths, &launch, Some(100))
+        .unwrap();
+    assert_eq!(rig.file()["roots"][0]["imported_through_bytes"], 200);
+}
+
+#[test]
 fn pi_billing_accepts_the_astrocyte_ack_samples_and_logs_unknown_version() {
     assert_eq!(parse_acks(ACK), BTreeMap::from([(OWNER.into(), AT)]));
     assert_eq!(parse_acks(EMPTY), BTreeMap::new());
