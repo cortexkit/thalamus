@@ -45,7 +45,6 @@ pub mod agent_streams;
 pub mod antigravity;
 mod billing_roots;
 pub use thalamus_harness_runner::bridge;
-pub mod antigravity;
 pub mod claude_code;
 pub mod cli;
 pub use thalamus_harness_runner::compaction;

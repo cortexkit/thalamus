@@ -277,7 +277,7 @@ async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
         .any(|entry| entry.mid == "step-0" && entry.role == "user"));
     assert!(index.iter().any(|entry| entry.role == "assistant"));
     let payer = module.runner.payer().unwrap();
-    let attempts: usize = payer.store().with_read(|db| {
+    let attempts: i64 = payer.store().with_read(|db| {
         db.query_row("SELECT count(*) FROM payer_record WHERE harness=?1 AND run_id=?2 AND request_kind='main' AND usage_json IS NOT NULL",
             [HARNESS, run.as_str().unwrap()], |row| row.get(0))
     }).unwrap();

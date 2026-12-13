@@ -25,7 +25,7 @@ mod generate;
 mod payer;
 mod provider_error;
 mod request;
-mod services;
+pub mod services;
 mod stream;
 
 #[cfg(test)]
