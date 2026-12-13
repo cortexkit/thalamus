@@ -363,3 +363,28 @@ fn cached_paths_are_applied_at_start_only_when_enabled_and_available() {
         assert_eq!(Path::new(&env[MODELS_PATH]), paths.models.as_ref().unwrap());
     }
 }
+
+#[test]
+fn the_same_modalities_in_another_order_keep_the_bases_list() {
+    let ordinary: CatalogGetResponse = serde_json::from_value(json!({
+        "source": "models.dev", "catalog_version": 1, "resolved_at_ms": 1,
+        "models": {
+            "openai/same": {"capability.input_modalities": ["image", "pdf", "text"]},
+            "openai/more": {"capability.input_modalities": ["image", "text"]}
+        }
+    }))
+    .unwrap();
+    let base = json!({"openai": {"id": "openai", "models": {
+        "same": {"id": "same", "modalities": {"input": ["pdf", "image", "text"], "output": ["text"]}},
+        "more": {"id": "more", "modalities": {"input": ["text"], "output": ["text"]}}
+    }}});
+    let snapshot = Snapshot::new(ordinary);
+    let rendered = snapshot.render_models(base.clone()).unwrap();
+    let input = |id: &str| rendered["openai"]["models"][id]["modalities"]["input"].clone();
+    assert_eq!(input("same"), json!(["pdf", "image", "text"]));
+    assert_eq!(input("more"), json!(["image", "text"]));
+    assert_eq!(
+        snapshot.changes(&base, &rendered),
+        ["openai/more modalities.input: [\"text\"] -> [\"image\",\"text\"]"]
+    );
+}

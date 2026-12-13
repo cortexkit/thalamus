@@ -150,6 +150,18 @@ fn split_model(id: &str) -> Option<(&str, &str)> {
         .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
 }
 
+/// Whether two JSON arrays hold the same items, in any order.
+fn same_set(current: Option<&Value>, next: &Value) -> bool {
+    let items = |value: &Value| {
+        value
+            .as_array()
+            .map(|items| items.iter().map(Value::to_string).collect::<BTreeSet<_>>())
+    };
+    current
+        .and_then(items)
+        .is_some_and(|current| Some(current) == items(next))
+}
+
 fn put(row: &mut Map<String, Value>, key: &str, value: Value) {
     match key.split_once('.') {
         Some((group, field)) => {
@@ -312,6 +324,13 @@ impl Snapshot {
             for (key, value) in projection {
                 if matches!(key.as_str(), "limit" | "modalities") {
                     for (field, value) in value.as_object().unwrap() {
+                        // models.dev lists modalities in its own order and the catalog
+                        // sorts them: the same set keeps the base's list as it is.
+                        if key == "modalities"
+                            && same_set(model.get(&key).and_then(|group| group.get(field)), value)
+                        {
+                            continue;
+                        }
                         put(model, &format!("{key}.{field}"), value.clone());
                     }
                 } else {
