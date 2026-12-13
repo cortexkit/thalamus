@@ -76,6 +76,11 @@ fn missing_message(mid: &str) -> Refusal {
     )
 }
 
+/// A message id the runner minted for a send, never one a host stored.
+fn runner_minted(mid: &str) -> bool {
+    mid.starts_with("thalamus-send-")
+}
+
 pub(super) fn dropped_id(mid: &str) -> String {
     format!("msg_move_dropped_{:x}", Sha256::digest(mid.as_bytes()))
 }
@@ -546,24 +551,33 @@ fn native_projection(
     .map_err(unavailable)?;
     let indexed: std::collections::HashSet<_> = index.iter().map(|row| row.mid.as_str()).collect();
     let mut kept = Vec::with_capacity(index.len());
-    let mut matched = std::collections::HashSet::with_capacity(index.len());
-    let mut in_order = true;
+    let mut kept_mids = Vec::with_capacity(index.len());
     let mut dropped = 0;
     for row in messages {
         let fields: Message<'_> = serde_json::from_str(row.get()).map_err(unavailable)?;
         if let Some(mid) = fields.id.as_deref().and_then(|id| indexed.get(id)) {
-            let expected = index.get(kept.len()).map(|row| row.mid.as_str());
-            in_order &= Some(*mid) == expected;
-            matched.insert(*mid);
+            kept_mids.push(*mid);
             kept.push(row);
         } else {
             dropped += 1;
         }
     }
-    if let Some(first_missing) = index.iter().find(|row| !matched.contains(row.mid.as_str())) {
+    let matched: std::collections::HashSet<_> = kept_mids.iter().copied().collect();
+    // An indexed row the export lacks is refused, except one the runner minted for a send
+    // that rode a model request and was never stored by the host. Builds before the
+    // tool-result ride indexed such a send under its own id; no host message carries it.
+    // It is left out of the export and the source map alike.
+    if let Some(first_missing) = index
+        .iter()
+        .find(|row| !matched.contains(row.mid.as_str()) && !runner_minted(&row.mid))
+    {
         return Err(missing_message(&first_missing.mid));
     }
-    if !in_order {
+    let expected = index
+        .iter()
+        .map(|row| row.mid.as_str())
+        .filter(|mid| matched.contains(mid));
+    if !expected.eq(kept_mids.iter().copied()) {
         return Err(Refusal::new(
             "harness_move_export_order_changed",
             "the OpenCode 2 export does not follow the source entry order",
@@ -597,7 +611,13 @@ fn native_projection(
                 &mut *map,
                 &SourceMap {
                     source,
-                    rows: index.iter().map(MapRow::identity).collect(),
+                    // A runner-minted row the export leaves out is left out of the map
+                    // too. Source entries only have to rise, so its ordinal is just absent.
+                    rows: index
+                        .iter()
+                        .filter(|row| matched.contains(row.mid.as_str()))
+                        .map(MapRow::identity)
+                        .collect(),
                 },
             )
             .map_err(unavailable)?;
@@ -706,5 +726,76 @@ mod tests {
         let reasoning = r#"{"id":"b","type":"assistant","content":[{"type":"reasoning","text":"Not an answer"}]}"#;
         let refusal = project(&raw(&format!("{user},{reasoning}"))).unwrap_err();
         assert_eq!(refusal.code, "harness_move_newest_not_standalone");
+    }
+
+    #[test]
+    fn app_harness_move_broca_leaves_out_an_unstored_runner_minted_row() {
+        let index = [
+            Source {
+                mid: "a".into(),
+                ordinal: 9,
+            },
+            Source {
+                mid: "thalamus-send-0123456789abcdef01234567".into(),
+                ordinal: 10,
+            },
+            Source {
+                mid: "b".into(),
+                ordinal: 11,
+            },
+        ];
+        let user = r#"{"id":"a","type":"user","text":"look here"}"#;
+        let assistant =
+            r#"{"id":"b","type":"assistant","content":[{"type":"text","text":"Answer"}]}"#;
+        let raw = format!(r#"{{"info":{{"id":"s"}},"messages":[{user},{assistant}]}}"#);
+        let mut export = Vec::new();
+        let mut map = Vec::new();
+        native_projection(
+            raw.as_bytes(),
+            &index,
+            json!({"harness":"opencode2","session":"s"}),
+            &mut export,
+            &mut map,
+        )
+        .unwrap();
+        let map: Value = serde_json::from_slice(&map).unwrap();
+        assert_eq!(
+            map["rows"],
+            json!([
+                {"id":"a","source_entry":9,"source_mid":"a"},
+                {"id":"b","source_entry":11,"source_mid":"b"}
+            ]),
+            "the runner-minted row is absent and the source entries still rise"
+        );
+        assert!(!String::from_utf8(export)
+            .unwrap()
+            .contains("thalamus-send-"));
+
+        // A host message the export lacks is still refused, even beside a minted one.
+        let index = [
+            Source {
+                mid: "thalamus-send-0123456789abcdef01234567".into(),
+                ordinal: 9,
+            },
+            Source {
+                mid: "lost".into(),
+                ordinal: 10,
+            },
+            Source {
+                mid: "b".into(),
+                ordinal: 11,
+            },
+        ];
+        let raw = format!(r#"{{"info":{{"id":"s"}},"messages":[{user},{assistant}]}}"#);
+        let refusal = native_projection(
+            raw.as_bytes(),
+            &index,
+            json!({"harness":"opencode2","session":"s"}),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code, "harness_move_missing_export_message");
+        assert_eq!(refusal.detail, Some(json!({"mid":"lost"})));
     }
 }
