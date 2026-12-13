@@ -1532,6 +1532,7 @@ fn gateway_timing_joins_answers_by_id_and_api_errors_without_inventing_usage() {
         message: None,
         model: "claude-haiku-5-5".into(),
         timing: timing.clone(),
+        stopped_usage: None,
     }]));
     let error = super::super::journal::Response {
         model: "<synthetic>".into(),
@@ -1568,6 +1569,7 @@ fn gateway_timing_joins_answers_by_id_and_api_errors_without_inventing_usage() {
             ending: StepEnding::Completed,
             ..timing
         },
+        stopped_usage: None,
     }]));
     let facts = step_facts("answer", &answer, &Mutex::default(), &observed);
     assert_eq!(facts.input_tokens, Some(0));

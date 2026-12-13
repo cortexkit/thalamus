@@ -278,6 +278,14 @@ pub struct StepFacts {
     pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// Native cache-write lifetime counters beside a Claude Code message.
+    #[serde(skip)]
+    pub cache_write_split: (Option<u64>, Option<u64>),
+    /// In-process gateway evidence for a stopped reply, never read off the bridge.
+    #[serde(skip)]
+    pub stopped_gateway_usage: Option<crate::payer::report::Usage>,
+    #[serde(skip)]
+    pub reply_marker: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -10,10 +10,22 @@ pub struct Release {
 }
 
 impl Tx<'_> {
-    pub(super) fn owe_terminal_budget_release(&self, run: &Value) -> rusqlite::Result<()> {
+    pub(super) fn owe_terminal_budget_release(
+        &self,
+        run_id: &str,
+        run: &Value,
+    ) -> rusqlite::Result<()> {
         let Some(hold) = run.get("budget_hold").filter(|hold| !hold.is_null()) else {
             return Ok(());
         };
+        if run["lineage"]
+            .as_str()
+            .map(|lineage| self.last_step_stopped_after_reply(lineage, run_id))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         let parse_error = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
         let hold: PlacedHold = serde_json::from_value(hold.clone()).map_err(parse_error)?;
         let scope: Option<SessionScope> =

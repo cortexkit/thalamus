@@ -40,19 +40,12 @@ impl RunFacts {
         self.through = Some(ordinal);
         self.start.get_or_insert(ordinal);
         self.last_entry = Some(ordinal);
+        crate::runner::usage::stopped::record(&mut self.usage, &facts);
         if facts.assistant {
             if !facts.errored {
                 self.final_assistant = Some(ordinal);
             }
             self.final_finish = facts.finish;
-        }
-        if facts.step {
-            self.usage.record_step(
-                &facts.provider,
-                &facts.model,
-                facts.variant.as_deref(),
-                facts.usage,
-            );
         }
         if facts.completed_step {
             self.completed_steps += 1;
@@ -115,7 +108,7 @@ impl Tx<'_> {
             if let Some(facts) = reported.get(mid) {
                 crate::runner::window_ingest::fill_step_facts(&mut decoded.run_facts, facts);
             }
-            return Ok(decoded.run_facts);
+            return self.with_stopped_facts(mid, decoded.run_facts);
         }
         // Every other host's body holds its own run facts, read by the session's codec as
         // intake read them.
@@ -125,7 +118,10 @@ impl Tx<'_> {
             return Ok(EntryFacts::none());
         };
         let codec = super::entry_codec::for_harness(&harness)?;
-        Ok(super::entry_codec::decode_with_id(codec, value, mid).run_facts)
+        self.with_stopped_facts(
+            mid,
+            super::entry_codec::decode_with_id(codec, value, mid).run_facts,
+        )
     }
     /// The run's newest real host user message, not a synthetic tool-result receipt.
     /// A later run's input must not veto this run's final answer. "Newest" is by when the
@@ -387,9 +383,15 @@ impl Tx<'_> {
                 let stored = self.run_facts(lineage, run_id)?.unwrap_or_default();
                 runs.insert(run_id, stored);
             }
+            let facts = decoded[offset].run_facts.clone();
+            let facts = if facts.step && !facts.completed_step {
+                self.with_stopped_facts(input.mid, facts)?
+            } else {
+                facts
+            };
             runs.get_mut(run_id)
                 .expect("inserted above")
-                .fold(start + offset as u64, decoded[offset].run_facts.clone());
+                .fold(start + offset as u64, facts);
         }
         for (run_id, facts) in &runs {
             self.put_run_facts(lineage, run_id, facts)?;

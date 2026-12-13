@@ -147,6 +147,11 @@ impl EntryCodec for OpenCode2 {
         let completed = value["time"]["completed"].is_number();
         let error = value.get("error").is_some_and(|error| !error.is_null());
         let finish = value["finish"].as_str();
+        let mut usage = crate::runner::usage::step(value);
+        if error && value["tokens"]["output"].as_f64().is_none_or(|n| n < 1.0) {
+            // A reasoning count alone doesn't say how much other output was billed.
+            usage.output_tokens = None;
+        }
         let delivery = &value["metadata"][DELIVERY_KEY];
         let delivered_as = serde_json::from_value::<
             cortexkit_role_llm_runner::delivery_order::EntryDelivery,
@@ -192,8 +197,10 @@ impl EntryCodec for OpenCode2 {
                     .to_owned(),
                 model: value["model"]["id"].as_str().unwrap_or_default().to_owned(),
                 variant: value["model"]["variant"].as_str().map(str::to_owned),
-                usage: crate::runner::usage::step(value),
+                usage,
                 step_timing: None,
+                reply_marker: value["time"]["firstToken"].is_number(),
+                ..EntryFacts::none()
             },
             created: created.unwrap_or(0),
             finished_at: if assistant {

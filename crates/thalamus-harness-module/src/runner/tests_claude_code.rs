@@ -3102,6 +3102,7 @@ async fn claude_code_api_error_counts_only_an_observed_upstream_step() {
                     finished_at_ms: 1_767_225_600_900,
                     ending: StepEnding::Failed,
                 },
+                None,
             );
         }
         rig.catch_up().await;
@@ -3140,7 +3141,11 @@ async fn claude_code_api_error_counts_only_an_observed_upstream_step() {
                 let session_usage = tx.session_usage()?;
                 let facts = tx.run_facts(&lineage, "facts-run")?.unwrap();
                 assert_eq!(session_usage.is_some(), upstream, "{error}");
-                assert_eq!(facts.usage.steps, u64::from(upstream), "{error}");
+                assert_eq!(facts.usage.steps, 0, "{error}");
+                assert_eq!(
+                    facts.usage.stopped_steps, None,
+                    "no provider reply began: {error}"
+                );
                 assert_eq!(facts.completed_steps, 0, "{error}");
                 assert_eq!(
                     super::cut_steps::decision(tx, &lineage, "facts-run")?,

@@ -146,6 +146,7 @@ impl EntryCodec for Anthropic {
                 variant: None,
                 usage: StepUsage::unreported(),
                 step_timing: None,
+                ..EntryFacts::none()
             },
             // No time in the body. Zero also keeps a head's rule for typed turns (only
             // messages created after the head was hosted count) from taking one of

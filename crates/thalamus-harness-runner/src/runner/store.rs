@@ -275,6 +275,7 @@ pub(crate) mod provider_notice_keys;
 pub mod records;
 pub mod refusal_health;
 pub mod scenario_copies;
+mod stopped_steps;
 
 /// A message a send delivered: `(message id, the send's sender, its template, whether the
 /// send kept its notice, whether its notice mark counts)`. The keep mark is llm-runner

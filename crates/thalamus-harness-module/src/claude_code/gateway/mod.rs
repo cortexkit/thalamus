@@ -608,6 +608,7 @@ pub trait GatewaySessions: Send + Sync {
         _message: Option<&str>,
         _model: &str,
         _timing: crate::bridge::shim_v4::StepTiming,
+        _stopped_usage: Option<crate::payer::report::Usage>,
     ) {
     }
 
@@ -1836,6 +1837,7 @@ where
                                 StepEnding::Interrupted
                             },
                         },
+                        Some(outcome.usage.payer_usage()),
                     );
                 }
                 sessions.response_finished(&session_ref, &outcome);
@@ -1857,6 +1859,7 @@ where
                     finished_at_ms: step_now_ms(),
                     ending: StepEnding::Completed,
                 },
+                None,
             );
             steps_to.response_complete(&steps_of, message, blocks);
             steps_to.response_usage(&steps_of, message, usage);

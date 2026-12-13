@@ -26,6 +26,8 @@
 use cortexkit_role_llm_runner::run::StepUsage;
 use serde_json::Value;
 
+pub(crate) mod stopped;
+
 /// One stored count, if it is a reading (above zero).
 fn reading(value: &Value) -> Option<u64> {
     value
@@ -75,6 +77,14 @@ pub struct EntryFacts {
     pub usage: StepUsage,
     /// Host-reported timing beside a bare message, never stored in its body.
     pub step_timing: Option<crate::bridge::shim_v4::StepTiming>,
+    /// The host kept a first-token marker or provider response id.
+    pub(crate) reply_marker: bool,
+    /// Cache-write lifetime readings not representable in `StepUsage`.
+    pub(crate) cache_write_split: (Option<u64>, Option<u64>),
+    /// Counts read directly from the provider stream, not the host's native usage.
+    pub(crate) gateway_usage: Option<crate::payer::report::Usage>,
+    /// The finalized stopped record, loaded again when a run is reprojected.
+    pub(crate) stopped: Option<stopped::Usage>,
 }
 
 impl EntryFacts {
@@ -93,6 +103,10 @@ impl EntryFacts {
             variant: None,
             usage: StepUsage::unreported(),
             step_timing: None,
+            reply_marker: false,
+            cache_write_split: (None, None),
+            gateway_usage: None,
+            stopped: None,
         }
     }
 }

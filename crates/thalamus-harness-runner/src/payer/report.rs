@@ -208,6 +208,9 @@ pub struct Report {
     /// Kept as an optional outer member so an older runner can read a queued report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Fallback>,
+    /// Runner-owned attribution while an interrupted Claude Code response waits for its journal row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gateway_run: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +382,7 @@ impl Report {
                     .filter(|basis| CHARGE_BASES.contains(&basis.as_str())),
                 cache: None,
                 cache_chain: None,
+                gateway_run: None,
                 fallback: (host_request_id.is_some() || refused).then_some(Fallback {
                     host_request_id,
                     refused,

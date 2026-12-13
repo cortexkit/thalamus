@@ -1,0 +1,250 @@
+use super::{entries, params, OptionalExtension, Tx};
+use crate::payer::report::Report;
+use crate::runner::{
+    step_events::RecordedStep,
+    usage::{stopped, EntryFacts},
+};
+use crate::sqlite_integer::sql_i64;
+use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Serialize, Deserialize)]
+struct Finalized {
+    usage: stopped::Usage,
+    provider: String,
+    model: String,
+    timing: Option<crate::bridge::shim_v4::StepTiming>,
+}
+
+impl Tx<'_> {
+    pub(super) fn finalize_stopped_step(
+        &self,
+        step: &RecordedStep<'_>,
+    ) -> rusqlite::Result<EntryFacts> {
+        let mut facts = step.facts.clone();
+        if !facts.step || facts.completed_step {
+            return self.with_stopped_facts(step.mid, facts);
+        }
+        if let Some(record) = self.stopped_record(step.mid)? {
+            return Ok(Self::apply_stopped_facts(facts, record));
+        }
+        let Some(harness) = self.entry_harness()? else {
+            return Ok(facts);
+        };
+        let report = self
+            .stopped_step_report(&harness, step)
+            .unwrap_or_else(|error| {
+                tracing::warn!(target: "payer", session = %self.session_ref, %error,
+                "the stopped step could not read its queued attempt report");
+                None
+            });
+        let reported = if harness == crate::runner::host::CLAUDE_CODE {
+            if facts.gateway_usage.is_none() {
+                facts.gateway_usage = report.as_ref().and_then(Report::total);
+            }
+            None
+        } else {
+            report.as_ref().and_then(Report::total)
+        };
+        if let Some(report) = &report {
+            facts.model.clone_from(&report.model);
+            facts.reply_marker |= report
+                .provider_response_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty());
+        }
+        let usage = stopped::finalize(&harness, step.row, &facts, reported.as_ref(), || {
+            self.stopped_request(&harness, step.lineage, step.ordinal, &facts.model)
+                .or_else(|error| {
+                    tracing::warn!(target: "runner", session = %self.session_ref, %error,
+                    "the stopped step could not read the previous request's history");
+                    Ok(None)
+                })
+        })?;
+        let record = Finalized {
+            usage,
+            provider: facts.provider.clone(),
+            model: facts.model.clone(),
+            timing: facts.step_timing.clone(),
+        };
+        let response_id = match harness.as_str() {
+            crate::runner::host::PI => step.row["message"]["responseId"].as_str(),
+            _ => facts.host_message_id.as_deref(),
+        }
+        .filter(|id| !id.is_empty());
+        let step_ref = match harness.as_str() {
+            crate::runner::host::CLAUDE_CODE => facts
+                .host_request_id
+                .clone()
+                .or_else(|| response_id.map(str::to_owned)),
+            _ => crate::runner::step_events::harness_step_ref(&harness, step.row, step.mid).ok(),
+        };
+        self.tx.execute(
+            "INSERT INTO harness_runner_stopped_step(session_ref,mid,run_id,request_id,response_id,step_ref,facts)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![self.session_ref, step.mid, step.run_id, facts.host_request_id, response_id, step_ref, super::encode(&record)?],
+        )?;
+        Ok(Self::apply_stopped_facts(facts, record))
+    }
+
+    fn stopped_record(&self, mid: &str) -> rusqlite::Result<Option<Finalized>> {
+        self.tx
+            .query_row(
+                "SELECT facts FROM harness_runner_stopped_step WHERE session_ref=?1 AND mid=?2",
+                params![self.session_ref, mid],
+                |row| super::decode(&row.get::<_, String>(0)?),
+            )
+            .optional()
+    }
+
+    pub(super) fn stopped_usage_by_ref(
+        &self,
+        step_ref: &str,
+    ) -> rusqlite::Result<Option<stopped::Usage>> {
+        self.tx.query_row(
+            "SELECT facts FROM harness_runner_stopped_step WHERE session_ref=?1 AND step_ref=?2",
+            params![self.session_ref, step_ref], |row| super::decode::<Finalized>(&row.get::<_, String>(0)?),
+        ).optional().map(|record| record.map(|r| r.usage))
+    }
+
+    pub(super) fn with_stopped_facts(
+        &self,
+        mid: &str,
+        facts: EntryFacts,
+    ) -> rusqlite::Result<EntryFacts> {
+        // Only host assistant steps (including their error rows) can have a stopped record.
+        if !facts.assistant && !facts.errored && !facts.step {
+            return Ok(facts);
+        }
+        match self.stopped_record(mid)? {
+            Some(record) => Ok(Self::apply_stopped_facts(facts, record)),
+            None => Ok(facts),
+        }
+    }
+
+    fn apply_stopped_facts(mut facts: EntryFacts, record: Finalized) -> EntryFacts {
+        facts.step = true;
+        facts.completed_step = false;
+        facts.errored = true;
+        facts.step_timing = record.timing;
+        facts.usage = stopped::step_counts(&record.usage.visible());
+        facts.stopped = Some(record.usage);
+        facts.provider = record.provider;
+        facts.model = record.model;
+        facts
+    }
+
+    fn stopped_request(
+        &self,
+        harness: &str,
+        lineage: &str,
+        ordinal: u64,
+        model: &str,
+    ) -> rusqlite::Result<Option<stopped::Request>> {
+        let mut query = self.tx.prepare(&format!(
+            "SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 ORDER BY ordinal DESC",
+            entries::COLUMNS,
+        ))?;
+        let tokenizer = stopped::Tokenizer::new(model);
+        let mut appended = 0u64;
+        let rows = query.query_map(
+            params![self.session_ref, lineage, sql_i64(ordinal)?],
+            entries::extract,
+        )?;
+        for row in rows {
+            let Some(entry) = self.hydrate_one(Some(row?))? else {
+                continue;
+            };
+            let row = serde_json::from_str(&entry.raw)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            appended = appended.saturating_add(
+                stopped::Content::new(harness, &row, false)
+                    .count(&tokenizer, false)
+                    .unwrap_or(0),
+            );
+            if entry.role == "assistant" {
+                let facts = self.facts_from_body(&entry.mid, &row)?;
+                if facts.completed_step {
+                    let usage = facts.usage;
+                    return Ok(Some(stopped::Request {
+                        previous: usage
+                            .input_tokens
+                            .unwrap_or(0)
+                            .saturating_add(usage.cached_input_tokens.unwrap_or(0))
+                            .saturating_add(usage.cache_write_tokens.unwrap_or(0)),
+                        cache_read: usage.cached_input_tokens.unwrap_or(0) > 0,
+                        appended,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn claude_stopped_for_report(
+        &self,
+        report: &Report,
+    ) -> rusqlite::Result<Option<(String, String, stopped::Usage)>> {
+        let matched: Option<(String, String, String)> = self
+            .tx
+            .query_row(
+                "SELECT run_id, step_ref, facts FROM harness_runner_stopped_step
+             WHERE session_ref=?1 AND step_ref IS NOT NULL AND (request_id=?2 OR response_id=?3)
+             ORDER BY (request_id IS ?2) DESC LIMIT 1",
+                params![
+                    self.session_ref,
+                    report.provider_request_id,
+                    report.provider_response_id
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        matched
+            .map(|(run_id, step_ref, raw)| {
+                let record: Finalized = super::decode(&raw)?;
+                Ok((run_id, step_ref, record.usage))
+            })
+            .transpose()
+    }
+
+    pub(super) fn last_step_stopped_after_reply(
+        &self,
+        lineage: &str,
+        run_id: &str,
+    ) -> rusqlite::Result<bool> {
+        let newest = self.tx.query_row(
+            "SELECT MAX(entry.ordinal) FROM harness_runner_entry AS entry
+             JOIN harness_runner_stopped_step AS stopped USING(session_ref, mid)
+             WHERE entry.session_ref=?1 AND entry.lineage=?2 AND entry.run_id=?3 AND stopped.run_id=?3",
+            params![self.session_ref, lineage, run_id], |row| row.get::<_, Option<i64>>(0),
+        )?;
+        let Some(newest) = newest else {
+            return Ok(false);
+        };
+        let mut query = self.tx.prepare(&format!(
+            "SELECT {} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3
+             AND ordinal>=?4 AND role='assistant' ORDER BY ordinal DESC",
+            entries::COLUMNS,
+        ))?;
+        let rows = query.query_map(
+            params![self.session_ref, lineage, run_id, newest],
+            entries::extract,
+        )?;
+        for row in rows {
+            let row = row?;
+            if let Some(record) = self.stopped_record(&row.mid)? {
+                return Ok(record.usage.reply_began);
+            }
+            if let Some(row) = self.hydrate_one(Some(row))? {
+                let value = serde_json::from_str(&row.raw)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                if self.facts_from_body(&row.mid, &value)?.step {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(false)
+    }
+}

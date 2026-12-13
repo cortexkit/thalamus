@@ -207,9 +207,26 @@ impl Tx<'_> {
                 }
                 self.payer_out(&[row])
             }
-            // The gateway's own report: Claude Code stores a reply it got, whole or cut,
-            // under the response's `request-id`, so the row names it at once. A request
-            // the provider refused, or whose answer Claude Code never got, has no entry.
+            // Claude Code does not always write an interrupted reply to its journal.
+            // Wait to see whether it does before inserting the append-only payer row.
+            Class::Primary if harness == CLAUDE_CODE && report.outcome == names::CUT => {
+                let mut report = report.clone();
+                report.gateway_run = gateway_run.map(str::to_owned);
+                if self.claude_cut_match(&report, &session)? {
+                    return Ok(());
+                }
+                if self.payer_session_done()? {
+                    let mut row =
+                        Row::row_less(&report, harness, &session, kinds::FAILED_BEFORE_ROW);
+                    if let Some(run_id) = gateway_run {
+                        row.attribute_run(self.session_ref, run_id);
+                    }
+                    return self.payer_out(&[row]);
+                }
+                self.queue_report(&report, harness, &session, now)
+            }
+            // A completed reply is available under the response's `request-id`, so
+            // its payer row can go out immediately. Failed requests have no entry.
             //
             // An upstream that is not Anthropic itself (a company's LLM gateway) may not
             // pass `request-id` through. The stored reply then carries no request id
@@ -217,7 +234,7 @@ impl Tx<'_> {
             // still hold and which Astrocyte keys such an entry by. `provider_request_id`
             // stays empty: it only ever holds the header.
             Class::Primary if harness == CLAUDE_CODE => {
-                let stored = report.completed() || report.outcome == names::CUT;
+                let stored = report.completed();
                 let placement = match report.step_token.as_deref() {
                     Some(token) => self.claude_step_placement(token, &report.credential_id)?,
                     None => None,
@@ -400,7 +417,10 @@ impl Tx<'_> {
         };
         let mut rows = matching::group_rows(group, selected, end);
         rows[selected].admission_id = admission_id;
-        if let Some(run_id) = run_id {
+        if let End::Matched(step_ref) = end {
+            self.apply_stopped_payer_usage(&mut rows[selected], step_ref)?;
+        }
+        if let Some(run_id) = run_id.or(group[selected].report.gateway_run.as_deref()) {
             for row in &mut rows {
                 row.attribute_run(self.session_ref, run_id);
             }
@@ -411,6 +431,103 @@ impl Tx<'_> {
             params![self.session_ref, first.group],
         )?;
         Ok(())
+    }
+
+    fn apply_stopped_payer_usage(&self, row: &mut Row, step_ref: &str) -> rusqlite::Result<()> {
+        // Until Astrocyte uses the override, live main rows keep their existing format.
+        if crate::runner::usage::stopped::EMIT_ESTIMATES {
+            if let Some(usage) = self.stopped_usage_by_ref(step_ref)? {
+                row.usage_json = Some(usage.payer_json());
+            }
+        }
+        Ok(())
+    }
+
+    fn claude_cut_match(&self, report: &Report, session: &str) -> rusqlite::Result<bool> {
+        let Some((run, step_ref, usage)) = self.claude_stopped_for_report(report)? else {
+            return Ok(false);
+        };
+        let mut row = Row::main(report, CLAUDE_CODE, session, Some(step_ref));
+        if crate::runner::usage::stopped::EMIT_ESTIMATES {
+            row.usage_json = Some(usage.payer_json());
+        }
+        if let Some(token) = &report.step_token {
+            row.admission_id = self
+                .claude_step_placement(token, &report.credential_id)?
+                .map(|(_, admission)| admission);
+        }
+        row.attribute_run(
+            self.session_ref,
+            report.gateway_run.as_deref().unwrap_or(&run),
+        );
+        self.payer_out(&[row])?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_payer_report WHERE session_ref=?1 AND attempt_id=?2",
+            params![self.session_ref, report.attempt_id],
+        )?;
+        Ok(true)
+    }
+
+    /// Select the report for a stopped entry before finalizing its usage. Use the same
+    /// selection as the payer match, so an unrelated attempt can't supply counts.
+    pub(super) fn stopped_step_report(
+        &self,
+        harness: &str,
+        step: &crate::runner::step_events::RecordedStep<'_>,
+    ) -> rusqlite::Result<Option<Report>> {
+        if self.payer.is_none() {
+            return Ok(None);
+        }
+        let row = step.row;
+        let queued = self.payer_queued()?;
+        Ok(match crate::payer::feed_name(harness) {
+            Some(OPENCODE) => {
+                let groups = matching::groups(queued);
+                let (decision, _, _, _) = Self::opencode2_decision(&groups, row);
+                match decision {
+                    Decision::Matched { group, report, .. } => groups
+                        .into_iter()
+                        .find(|members| members[0].group == group)
+                        .map(|mut members| members.swap_remove(report).report),
+                    _ => None,
+                }
+            }
+            Some(PI) => row["message"]["responseId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .and_then(|response| {
+                    queued
+                        .into_iter()
+                        .find(|item| item.report.provider_response_id.as_deref() == Some(response))
+                        .map(|item| item.report)
+                }),
+            Some(CLAUDE_CODE) => Self::claude_report(queued, step.facts).map(|item| item.report),
+            _ => None,
+        })
+    }
+
+    fn claude_report(
+        queued: Vec<Queued>,
+        facts: &crate::runner::usage::EntryFacts,
+    ) -> Option<Queued> {
+        let same = |id: Option<&str>, other: Option<&str>| id.is_some() && id == other;
+        queued
+            .into_iter()
+            .filter(|item| item.report.outcome == names::CUT)
+            .filter_map(|item| {
+                let report = &item.report;
+                let request = same(
+                    facts.host_request_id.as_deref(),
+                    report.provider_request_id.as_deref(),
+                );
+                let message = same(
+                    facts.host_message_id.as_deref(),
+                    report.provider_response_id.as_deref(),
+                );
+                (request || message).then_some((!request, item.arrival, item))
+            })
+            .min_by_key(|(by_message, arrival, _)| (*by_message, *arrival))
+            .map(|(_, _, item)| item)
     }
 
     /// Match the queued Pi report carrying `response` to the row recorded as `step_ref`:
@@ -478,6 +595,21 @@ impl Tx<'_> {
             PI => self.pi_step(payer, mid, row, run_id),
             _ => Ok(StepCache::Uncovered),
         }
+    }
+
+    pub(super) fn payer_on_recorded_step(
+        &self,
+        step: &crate::runner::step_events::RecordedStep<'_>,
+    ) -> rusqlite::Result<StepCache> {
+        if self.payer.is_some() && step.facts.stopped.is_some() {
+            if let Some((CLAUDE_CODE, session)) = self.payer_host()? {
+                if let Some(item) = Self::claude_report(self.payer_queued()?, step.facts) {
+                    self.claude_cut_match(&item.report, &session)?;
+                }
+                return Ok(StepCache::Uncovered);
+            }
+        }
+        self.payer_on_step(step.mid, step.row, Some(step.run_id))
     }
 
     /// Fork answers live on the shared server, not in runner steps. The fork reader
@@ -593,6 +725,7 @@ impl Tx<'_> {
         // The step's hint is already built. Tie only this send to the existing reply;
         // other reports for the request can still be waiting for their own fate.
         let mut row = Row::main(report, OPENCODE, session, Some(mid.to_owned()));
+        self.apply_stopped_payer_usage(&mut row, mid)?;
         let (held_run, admission_id) = self.held_step_placement(mid)?.unzip();
         row.admission_id = admission_id;
         if let Some(run_id) = run_id.or(held_run) {
@@ -614,16 +747,42 @@ impl Tx<'_> {
         run_id: Option<&str>,
     ) -> rusqlite::Result<StepCache> {
         let groups = matching::groups(self.payer_queued()?);
+        let (decision, row, response_id, reply_errored) = Self::opencode2_decision(&groups, row);
+        if reply_errored && !row.is_zero() && !matches!(decision, Decision::Matched { .. }) {
+            self.opencode2_remember_error(mid, row, response_id, payer.now(), run_id)?;
+        }
+        self.settle_opencode2_step(payer, mid, run_id, groups, decision, row, response_id)
+    }
+
+    fn opencode2_decision<'a>(
+        groups: &[Vec<Queued>],
+        row: &'a Value,
+    ) -> (Decision, RowCounts, Option<&'a str>, bool) {
         let response_id = row["provider_response_id"]
             .as_str()
             .filter(|id| !id.is_empty());
         let reply_errored = !row["error"].is_null()
             || matches!(row["finish"].as_str(), Some("error" | "content-filter"));
         let row = RowCounts::opencode2(row);
-        let decision = matching::on_row(&groups, &row, response_id, reply_errored);
-        if reply_errored && !row.is_zero() && !matches!(decision, Decision::Matched { .. }) {
-            self.opencode2_remember_error(mid, row, response_id, payer.now(), run_id)?;
-        }
+        (
+            matching::on_row(groups, &row, response_id, reply_errored),
+            row,
+            response_id,
+            reply_errored,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_opencode2_step(
+        &self,
+        payer: &Payer,
+        mid: &str,
+        run_id: Option<&str>,
+        groups: Vec<Vec<Queued>>,
+        decision: Decision,
+        row: RowCounts,
+        response_id: Option<&str>,
+    ) -> rusqlite::Result<StepCache> {
         match decision {
             Decision::Nothing => Ok(StepCache::NoReport),
             Decision::Matched {

@@ -93,6 +93,7 @@ versions as JSON, without opening a store.
 | `thalamus_budget_release` | `thalamus-harness-module` | [Pending budget releases](../crates/thalamus-harness-module/src/runner/store/budget_release.sql). A release commits with a run ending or hold replacement and survives run and session erasure. |
 | `thalamus_held_steps` | `thalamus-harness-module` | [Held model steps](../crates/thalamus-harness-module/src/runner/store/held_steps.sql). A held run's step facts and placement admission commit with the step and are removed by session erasure. Older builds ignore the namespace. |
 | `thalamus_payer_pending_run` | `thalamus-harness-runner` | [Pending payer matches](../crates/thalamus-harness-runner/src/runner/store/payer_pending_run.sql). A reply's run ID is kept until its pending match is removed. Older builds can still open the main store. |
+| `thalamus_stopped_steps` | `thalamus-harness-runner` | [Finalized stopped-step facts](../crates/thalamus-harness-runner/src/runner/store/stopped_steps.sql). Holds the counters, their sources, and whether the reply began, so projection rebuilds and late payer reports use the same facts. The records stay with the source runner and are erased with the session. Older builds ignore the namespace. |
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
@@ -277,6 +278,15 @@ deletion rule below.
   are retained even if the report's own total disagrees, with a warning naming the
   session, attempt and counts. Claude Code `main` rows stay NULL because its session
   file already carries the split. Other kinds keep their existing full usage envelope.
+  Claude Code responses interrupted mid-stream wait in the same queue as plugin reports. A cut with a
+  stored reply matches by request id or provider message id in either arrival order.
+  A cut with no matching reply leaves the queue at the usual deadline as a
+  `failed_before_row` charge with only the gateway's reported counts.
+  Once the stopped-usage readers are ready, a matched stopped step on any of the three
+  hosts instead carries the full usage envelope in its `main` row, including any
+  reported cache-write lifetimes and an `estimated` list when estimates were needed.
+  Astrocyte must use that envelope rather than native usage. Completed steps keep
+  the old format.
   The end-of-request report may carry `cache`,
   the step's actual cache lifetime and warming (`ttl_ms`, an integer number of
   milliseconds, or `implicit: true`, never both, plus optional `warming` with boolean

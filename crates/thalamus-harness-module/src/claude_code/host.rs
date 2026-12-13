@@ -116,6 +116,7 @@ struct ObservedStep {
     message: Option<String>,
     model: String,
     timing: crate::bridge::shim_v4::StepTiming,
+    stopped_usage: Option<crate::payer::report::Usage>,
 }
 
 /// The accounting facts beside an answer: Claude Code's counts and request timing,
@@ -140,7 +141,13 @@ fn step_facts(
     let mut observed = observed.lock().unwrap_or_else(|p| p.into_inner());
     let index = observed
         .iter()
-        .rposition(|step| step.message.as_deref() == Some(mid))
+        .rposition(|step| {
+            step.message.as_deref() == Some(mid)
+                || step
+                    .message
+                    .as_ref()
+                    .is_some_and(|id| facts.host_message_id.as_ref() == Some(id))
+        })
         .or_else(|| {
             (facts.row_kind == Some(crate::bridge::shim_v4::RowKind::ApiError))
                 .then(|| observed.iter().rposition(|step| step.message.is_none()))
@@ -151,9 +158,10 @@ fn step_facts(
         if facts.model == "<synthetic>" || facts.model.is_empty() {
             facts.model.clone_from(&step.model);
         }
-        if facts.step_timing.is_none() {
+        if facts.step_timing.is_none() || step.stopped_usage.is_some() {
             facts.step_timing = Some(step.timing.clone());
         }
+        facts.stopped_gateway_usage.clone_from(&step.stopped_usage);
     }
     facts
 }
@@ -3710,6 +3718,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         message: Option<&str>,
         model: &str,
         timing: crate::bridge::shim_v4::StepTiming,
+        stopped_usage: Option<crate::payer::report::Usage>,
     ) {
         let Some(session) = self.by_reference(session_ref) else {
             return;
@@ -3722,6 +3731,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             message: message.map(str::to_owned),
             model: model.to_owned(),
             timing,
+            stopped_usage,
         });
         while kept.len() > REASONING_KEPT {
             kept.pop_front();

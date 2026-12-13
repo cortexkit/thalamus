@@ -45,8 +45,7 @@ impl Tx<'_> {
     /// Count `step`, if it is a finished model step, the first time it is stored under a
     /// run, and stage its live hint with this write.
     pub(super) fn count_step_facts(&self, step: &RecordedStep<'_>) -> rusqlite::Result<()> {
-        let facts = step.facts;
-        if !facts.step {
+        if !step.facts.step {
             return Ok(());
         }
         self.tx.execute(
@@ -56,7 +55,16 @@ impl Tx<'_> {
         if self.tx.changes() == 0 {
             return Ok(());
         }
-        self.record_held_step(step)?;
+        let facts = if step.facts.completed_step {
+            step.facts.clone()
+        } else {
+            self.finalize_stopped_step(step)?
+        };
+        let step = RecordedStep {
+            facts: &facts,
+            ..*step
+        };
+        self.record_held_step(&step)?;
         self.finished_steps.borrow_mut().insert((
             step.run_id.to_owned(),
             facts.provider.clone(),
@@ -69,7 +77,7 @@ impl Tx<'_> {
         // left queued (OpenCode 2) and is not put on the hint: the hint is not held for
         // the report, and not republished when the report arrives. A payer fault never
         // costs the step its record.
-        let cache = match self.payer_on_step(step.mid, step.row, Some(step.run_id)) {
+        let cache = match self.payer_on_recorded_step(&step) {
             Ok(cache) => cache,
             Err(error) => {
                 tracing::warn!(target: "payer", session = %self.session_ref, %error,
@@ -80,18 +88,13 @@ impl Tx<'_> {
         let mut usage = self
             .session_usage()?
             .unwrap_or_else(|| SessionUsage::new(step.run_id));
-        usage.record_step(
-            &facts.provider,
-            &facts.model,
-            facts.variant.as_deref(),
-            facts.usage,
-        );
+        crate::runner::usage::stopped::record(&mut usage.totals, &facts);
         self.tx.execute(
             "INSERT INTO harness_runner_session_usage(session_ref,usage) VALUES (?1,?2)
              ON CONFLICT(session_ref) DO UPDATE SET usage=excluded.usage",
             params![self.session_ref, super::encode(&usage)?],
         )?;
-        self.stage_step_hint(step, &cache);
+        self.stage_step_hint(&step, &cache);
         Ok(())
     }
 

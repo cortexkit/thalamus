@@ -47,6 +47,8 @@ pub struct Usage {
     pub output_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
+    pub cache_write_5m: Option<u64>,
+    pub cache_write_1h: Option<u64>,
     /// The output tokens the model spent thinking, when the response reported them
     /// (`output_tokens_details.thinking_tokens`). Claude Code writes that member beside
     /// every answer it stores, 0 when the response reported none, so only the response
@@ -55,6 +57,19 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub(super) fn payer_usage(&self) -> crate::payer::report::Usage {
+        crate::payer::report::Usage {
+            input: self.input_tokens,
+            output: self.output_tokens,
+            cache_write: self.cache_creation_input_tokens,
+            cache_read: self.cache_read_input_tokens,
+            cache_write_5m: self.cache_write_5m,
+            cache_write_1h: self.cache_write_1h,
+            reasoning: self.reasoning_tokens,
+            reasoning_included_in_output: self.reasoning_tokens.map(|_| true),
+        }
+    }
+
     /// Take every count `usage` reports. A later report (`message_delta`) carries the
     /// final output count, and repeats or omits the others.
     fn update(&mut self, usage: &Value) {
@@ -77,6 +92,14 @@ impl Usage {
             .and_then(Value::as_u64)
         {
             self.reasoning_tokens = Some(thinking);
+        }
+        for (slot, key) in [
+            (&mut self.cache_write_5m, "ephemeral_5m_input_tokens"),
+            (&mut self.cache_write_1h, "ephemeral_1h_input_tokens"),
+        ] {
+            if let Some(value) = usage["cache_creation"][key].as_u64() {
+                *slot = Some(value);
+            }
         }
     }
 }
@@ -685,6 +708,7 @@ mod tests {
                     cache_creation_input_tokens: Some(7),
                     cache_read_input_tokens: Some(900),
                     reasoning_tokens: None,
+                    ..Default::default()
                 }
             );
         }
@@ -705,6 +729,26 @@ mod tests {
         );
         assert!(!outcome.complete);
         assert_eq!(outcome.message_id.as_deref(), Some("msg_1"));
+    }
+
+    #[tokio::test]
+    async fn stopped_usage_keeps_zero_and_both_cache_lifetimes_when_the_stream_is_cut() {
+        let body = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cut\",",
+            "\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":55,\"cache_creation_input_tokens\":7,",
+            "\"cache_creation\":{\"ephemeral_5m_input_tokens\":2,\"ephemeral_1h_input_tokens\":5}}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens_details\":{\"thinking_tokens\":3}}}\n\n"
+        );
+        let (_, outcome) = through(vec![body.as_bytes().to_vec()], 200, "text/event-stream").await;
+        assert!(!outcome.complete);
+        assert_eq!(outcome.message_id.as_deref(), Some("msg_cut"));
+        assert_eq!(
+            serde_json::to_value(outcome.usage.payer_usage()).unwrap(),
+            serde_json::json!({
+                "input":0, "cache_read":55, "cache_write":7, "cache_write_5m":2, "cache_write_1h":5,
+                "reasoning":3, "reasoning_included_in_output":true,
+            })
+        );
     }
 
     #[tokio::test]

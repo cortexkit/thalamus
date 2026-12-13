@@ -63,7 +63,7 @@ cortexkit-length-refusal = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
 # The manifest and gateway share routing's auth spelling; declaration tests use its parser.
 cortexkit-role-routing = "=0.8.0"
-cortexkit-role-budget = "0.1.2"
+cortexkit-role-budget = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 # Validates structured output (llm-runner §9.4) with JSON Schema draft 2020-12. No

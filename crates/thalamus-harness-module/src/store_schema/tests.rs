@@ -34,7 +34,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_legacy_discard', 'thalamus_tool_call_prune',
                                   'thalamus_retirement_erase', 'thalamus_delivery_session_index',
                                   'thalamus_import', 'thalamus_budget_release', 'thalamus_held_steps',
-                                  'thalamus_payer_pending_run')
+                                  'thalamus_payer_pending_run', 'thalamus_stopped_steps')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -106,7 +106,27 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_budget_release".into(), 1),
         ("thalamus_held_steps".into(), 1),
         ("thalamus_payer_pending_run".into(), 1),
+        ("thalamus_stopped_steps".into(), 1),
     ])
+}
+
+#[test]
+fn stopped_steps_chain_opens_on_a_fresh_store() {
+    let dir = tempfile::tempdir().unwrap();
+    // The deployment probe can use the actual migrated fixture rather than a list
+    // of simulated store versions. Refuse to open any existing store here.
+    let store = std::env::var_os("THALAMUS_TEST_ROLLBACK_STORE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dir.path().join("store.db"));
+    assert!(
+        !store.exists(),
+        "rollback probe requires a fresh scratch store"
+    );
+    let schema = tests::started_schema(&store);
+    assert!(schema
+        .iter()
+        .any(|(kind, name, _)| kind == "table" && name == "harness_runner_stopped_step"));
+    assert_eq!(versions(&Connection::open(store).unwrap()), new_chains());
 }
 
 #[test]
@@ -272,6 +292,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_budget_release");
     previous.remove("thalamus_held_steps");
     previous.remove("thalamus_payer_pending_run");
+    previous.remove("thalamus_stopped_steps");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -342,6 +363,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                 || name.starts_with("harness_runner_legacy_discard")
                 || name.starts_with("harness_runner_stream_discard")
                 || name.starts_with("harness_runner_held_step")
+                || name.starts_with("harness_runner_stopped_step")
                 || name.starts_with("runner_move_")
                 || name.starts_with("thalamus_import_")
                 || matches!(
@@ -374,6 +396,10 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_held_step_ref",
             "harness_runner_legacy_discard_attempted",
             "harness_runner_routing_admissions_session",
+            "harness_runner_stopped_step_ref",
+            "harness_runner_stopped_step_request",
+            "harness_runner_stopped_step_response",
+            "harness_runner_stopped_step_run",
             "harness_runner_stream_discard_confirmed",
             "harness_runner_stream_discard_due",
             "harness_runner_stream_discard_warning",
@@ -392,6 +418,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_pending_import",
             "harness_runner_retirement_erase",
             "harness_runner_routing_admissions",
+            "harness_runner_stopped_step",
             "harness_runner_stream_discard",
             "runner_move_cut",
             "runner_move_freeze",

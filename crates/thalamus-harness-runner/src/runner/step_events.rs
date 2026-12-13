@@ -197,8 +197,23 @@ pub fn notice_with_switches(
         host.started_at_ms,
         host.finished_at_ms,
     )
-    .with_harness_step_ref(harness_step_ref)
-    .with_usage(host_counts(&session.harness, step.row, step.facts.usage));
+    .with_harness_step_ref(harness_step_ref);
+    if let Some(stopped) = &step.facts.stopped {
+        let counts = stopped.visible();
+        hint = hint.with_usage(super::usage::stopped::step_counts(&counts));
+        hint.cache_write_5m_tokens = counts.cache_write_5m;
+        hint.cache_write_1h_tokens = counts.cache_write_1h;
+        hint.estimated = stopped.estimated();
+        if hint.reasoning_tokens.is_some() {
+            hint.reasoning_included_in_output = counts.reasoning_included_in_output;
+        }
+    } else {
+        hint = hint.with_usage(host_counts(&session.harness, step.row, step.facts.usage));
+        // The runner's stored output count includes reasoning.
+        if hint.reasoning_tokens.is_some() {
+            hint = hint.with_reasoning_included_in_output(true);
+        }
+    }
     // An error placeholder is a recorded step, not the reply placed for a caller.
     // Use `step.mid`, the id session.read serves, never the usage-feed key (Pi's differs).
     if message_id
@@ -207,10 +222,6 @@ pub fn notice_with_switches(
         && cortexkit_role_llm_runner::step_events::valid_message_id(step.mid)
     {
         hint = hint.with_message_id(step.mid);
-    }
-    // The runner's output count includes reasoning (`runner::usage`, llm-runner §6.4).
-    if hint.reasoning_tokens.is_some() {
-        hint = hint.with_reasoning_included_in_output(true);
     }
     if let Some(finish) = finish_reason(&session.harness, step.facts) {
         hint = hint.with_finish_reason(finish);

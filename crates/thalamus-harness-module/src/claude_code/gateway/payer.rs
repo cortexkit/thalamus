@@ -189,21 +189,32 @@ impl Attempt {
             (true, false) => names::CUT,
             (false, _) => names::FAILED,
         };
-        self.send(ended);
+        if ended == names::CUT {
+            if let Some(message) = &outcome.message_id {
+                self.message(message);
+            }
+        }
+        self.send(
+            ended,
+            (ended == names::CUT).then(|| outcome.usage.payer_usage()),
+        );
     }
 
     /// The provider refused the request, and the gateway sends it again on a renewed
     /// token: the refused request's row goes to the runner now.
     pub(super) fn refused(&self) {
-        self.send(names::FAILED);
+        self.send(names::FAILED, None);
     }
 
-    fn send(&self, ended: &str) {
+    fn send(&self, ended: &str, usage: Option<crate::payer::report::Usage>) {
         if self.sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         let mut report = self.report.clone();
         report[names::OUTCOME] = ended.into();
+        if let Some(usage) = usage {
+            report[names::USAGE] = json!(usage);
+        }
         if let Some(message) = self
             .message
             .lock()
@@ -235,7 +246,7 @@ impl Attempt {
 /// out, as one that left no transcript entry.
 impl Drop for Attempt {
     fn drop(&mut self) {
-        self.send(names::FAILED);
+        self.send(names::FAILED, None);
     }
 }
 

@@ -1386,6 +1386,9 @@ pub fn fill_step_facts(
             entry.completed_step = timing.ending == crate::bridge::shim_v4::StepEnding::Completed;
             entry.errored = !entry.completed_step;
         }
+        entry.reply_marker = facts.reply_marker;
+        entry.cache_write_split = facts.cache_write_split;
+        entry.gateway_usage.clone_from(&facts.stopped_gateway_usage);
     }
 }
 

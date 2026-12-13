@@ -166,6 +166,11 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
             NotMoved("step facts under the source module's budget holds"),
             Local,
         ),
+        (
+            "harness_runner_stopped_step",
+            NotMoved("finalized facts for step events and payer rows owned by the source"),
+            Local,
+        ),
         // This Stop still names a live process in the source module's containment.
         // Moving its terminal run must not strand the outstanding native interrupt.
         (

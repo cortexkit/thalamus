@@ -1,0 +1,212 @@
+use super::*;
+use crate::bridge::shim_v4::{RowKind, StepEnding, StepFacts, StepTiming};
+use crate::runner::{host, store::entry_codec};
+
+fn open_code(model: &str, text: &str, marker: bool, input: u64) -> (Value, EntryFacts) {
+    let mut row = json!({
+        "type": "assistant", "id": "msg_a", "model": {"providerID": "test", "id": model},
+        "error": {"type": "aborted"}, "time": {"created": 1, "completed": 2},
+        "content": [{"type": "text", "text": text}],
+        "tokens": {"input": input, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    });
+    if marker {
+        row["time"]["firstToken"] = json!(1);
+    }
+    let facts = entry_codec::for_harness(host::OPENCODE2)
+        .unwrap()
+        .decode(&row)
+        .run_facts;
+    (row, facts)
+}
+
+fn pi(model: &str, text: &str, marker: bool, input: u64) -> (Value, EntryFacts) {
+    let mut row = json!({"type": "message", "id": "msg_a", "timestamp": "2026-01-01T00:00:00Z",
+        "message": {"role": "assistant", "provider": "test", "model": model, "timestamp": 1,
+        "stopReason": "aborted", "content": [{"type": "text", "text": text}],
+        "usage": {"input": input, "output": 0, "cacheRead": 0, "cacheWrite": 0}}});
+    if marker {
+        row["message"]["responseId"] = json!("response_a");
+    }
+    let facts = entry_codec::for_harness(host::PI)
+        .unwrap()
+        .decode(&row)
+        .run_facts;
+    (row, facts)
+}
+
+fn claude(model: &str, text: &str, marker: bool, input: u64) -> (Value, EntryFacts) {
+    let row = json!({"role": "assistant", "content": [{"type": "text", "text": text}]});
+    let mut facts = entry_codec::for_harness(host::CLAUDE_CODE)
+        .unwrap()
+        .decode(&row)
+        .run_facts;
+    crate::runner::window_ingest::fill_step_facts(
+        &mut facts,
+        &StepFacts {
+            mid: "msg_a".into(),
+            provider: "anthropic".into(),
+            model: model.into(),
+            step_timing: Some(StepTiming {
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                ending: StepEnding::Interrupted,
+            }),
+            input_tokens: Some(input),
+            output_tokens: Some(0),
+            reply_marker: marker,
+            row_kind: Some(RowKind::Normal),
+            ..Default::default()
+        },
+    );
+    (row, facts)
+}
+
+fn request() -> rusqlite::Result<Option<Request>> {
+    Ok(Some(Request {
+        previous: 12,
+        cache_read: true,
+        appended: 2,
+    }))
+}
+
+fn stopped_branches(harness: &str, codec: fn(&str, &str, bool, u64) -> (Value, EntryFacts)) {
+    let (row, facts) = codec("unknown", "", false, 0);
+    assert!(facts.step && !facts.completed_step);
+    let before = finalize(harness, &row, &facts, None, || {
+        panic!("a pre-reply stop has no estimate")
+    })
+    .unwrap();
+    assert!(!before.reply_began);
+    assert_eq!(before.estimated(), None);
+    assert_eq!(before.visible(), Reported::default());
+
+    let (row, facts) = codec("unknown", "", true, 0);
+    let marker = finalize(harness, &row, &facts, None, request).unwrap();
+    assert!(marker.reply_began);
+    assert_eq!(
+        (marker.visible().input, marker.visible().cache_read),
+        (Some(2), Some(12))
+    );
+    assert_eq!(marker.visible().output, None);
+
+    let (row, facts) = codec("unknown", "", false, 7);
+    let reported = finalize(harness, &row, &facts, None, || Ok(None)).unwrap();
+    assert!(reported.reply_began);
+    assert_eq!(reported.visible().input, Some(7));
+    assert_eq!(reported.visible().output, None);
+    assert_eq!(reported.estimated(), None);
+
+    let (row, facts) = codec("unknown", "é🙂é🙂é", false, 0);
+    let without_history = finalize(harness, &row, &facts, None, || Ok(None)).unwrap();
+    assert!(without_history.reply_began);
+    assert_eq!(without_history.visible().output, Some(2));
+    assert_eq!(without_history.visible().input, None);
+    assert_eq!(
+        without_history.estimated(),
+        Some(vec!["output_tokens".into()])
+    );
+    let with_history = finalize(harness, &row, &facts, None, || {
+        Ok(Some(Request {
+            previous: 12,
+            cache_read: false,
+            appended: 2,
+        }))
+    })
+    .unwrap();
+    assert_eq!(
+        (
+            with_history.visible().input,
+            with_history.visible().cache_read
+        ),
+        (Some(14), None)
+    );
+
+    let (row, facts) = codec("gpt-5.5", "hello world", false, 0);
+    let exact = finalize(harness, &row, &facts, None, || Ok(None)).unwrap();
+    let (row, facts) = codec("unknown", "hello world", false, 0);
+    let fallback = finalize(harness, &row, &facts, None, || Ok(None)).unwrap();
+    assert_eq!(exact.visible().output, Some(2));
+    assert_eq!(fallback.visible().output, Some(3));
+}
+
+#[test]
+fn stopped_usage_opencode2_codec() {
+    stopped_branches(host::OPENCODE2, open_code);
+    let (mut row, _) = open_code("unknown", "abcdefgh", true, 0);
+    row["tokens"]["reasoning"] = json!(1);
+    let facts = entry_codec::for_harness(host::OPENCODE2)
+        .unwrap()
+        .decode(&row)
+        .run_facts;
+    let stopped = finalize(host::OPENCODE2, &row, &facts, None, || Ok(None)).unwrap();
+    assert_eq!(
+        (stopped.visible().output, stopped.visible().reasoning),
+        (Some(2), Some(1))
+    );
+    assert_eq!(stopped.estimated(), Some(vec!["output_tokens".into()]));
+}
+
+#[test]
+fn stopped_usage_pi_codec() {
+    stopped_branches(host::PI, pi);
+}
+
+#[test]
+fn stopped_usage_claude_code_codec() {
+    stopped_branches(host::CLAUDE_CODE, claude);
+}
+
+#[test]
+fn stopped_usage_reports_take_precedence_per_counter() {
+    let (row, mut facts) = claude("unknown", "text", true, 77);
+    facts.gateway_usage = Some(Reported {
+        input: Some(11),
+        cache_write: Some(7),
+        cache_write_5m: Some(0),
+        cache_write_1h: Some(7),
+        ..Default::default()
+    });
+    let plugin = Reported {
+        input: Some(5),
+        output: Some(0),
+        ..Default::default()
+    };
+    let stopped = finalize(host::CLAUDE_CODE, &row, &facts, Some(&plugin), || Ok(None)).unwrap();
+    assert_eq!(stopped.visible().input, Some(5));
+    assert_eq!(stopped.visible().output, Some(0));
+    assert_eq!(stopped.visible().cache_write, Some(7));
+    assert_eq!(stopped.visible().cache_write_5m, Some(0));
+    assert_eq!(stopped.visible().cache_write_1h, Some(7));
+    assert_eq!(stopped.estimated(), None);
+    let decoded: Value = serde_json::from_str(&stopped.payer_json()).unwrap();
+    assert_eq!(
+        decoded,
+        json!({"usage": {"input_tokens": 5, "output_tokens": 0, "cache_write_tokens": 7},
+        "cache_write_5m_tokens": 0, "cache_write_1h_tokens": 7})
+    );
+}
+
+#[test]
+fn stopped_usage_ignores_hidden_reasoning_and_counts_visible_text_and_tool_input() {
+    let (_, mut facts) = claude("unknown", "", false, 0);
+    let row = json!({"role":"assistant", "content":[
+        {"type":"redacted_thinking","data":"must not count"},
+        {"type":"thinking","thinking":"1234","signature":"must not count"},
+        {"type":"text","text":"1234"},
+        {"type":"tool_use","id":"must not count","name":"must not count","input":{"a":1}}
+    ]});
+    let usage = finalize(host::CLAUDE_CODE, &row, &facts, None, || Ok(None)).unwrap();
+    assert_eq!(
+        (usage.visible().output, usage.visible().reasoning),
+        (Some(4), Some(1))
+    );
+    facts.stopped = Some(usage);
+    let mut totals = RunUsage::new();
+    record(&mut totals, &facts);
+    assert!(totals.consistent());
+    assert_eq!((totals.steps, totals.stopped_steps), (0, Some(1)));
+    assert_eq!(
+        totals.estimated,
+        Some(vec!["output_tokens".into(), "reasoning_tokens".into()])
+    );
+}

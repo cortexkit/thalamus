@@ -288,6 +288,13 @@ ck.{acct}.live.thalamus-harness.step.finished.v1
 - A step the host recorded as failed or stopped is announced too, with `terminal_status`
   `failed`, `cancelled` (a caller cancelled its run) or `interrupted`. A step the host never
   finished, such as a turn that ended before the host wrote a finished reply, has no hint.
+- A stored stop after the provider began its reply contributes to `stopped_steps`, not
+  `steps`, in run and session usage. Estimates are kept with the finalized step, but
+  shipping builds omit both the estimated values and their `estimated` labels until
+  Astrocyte and Striatum can read the new step body. Astrocyte also needs to read the
+  matching payer-row override before it is written. Without a recorded start of the
+  reply the hint can carry reported counters only, and the step is not counted in
+  `stopped_steps`.
 
 | Member | Value |
 |---|---|

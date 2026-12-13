@@ -79,14 +79,15 @@ cortexkit-role-step-transform-provider = "=0.5.2"
 cortexkit-role-agent-data = "0.4.2"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
-cortexkit-role-llm-runner = "=0.10.23"
+cortexkit-role-llm-runner = "=0.10.25"
+cortexkit-role-budget = "=0.1.4"
 fusiform-protocol = "=0.81.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"
 # The host step keys Astrocyte records (`pi_step_ref`, `claude_code_step_ref`). Step
 # hints carry these as `harness_step_ref`, so live and recorded rows join; both sides
 # must derive the keys with the same release.
-cortexkit-usage-steps = "=0.2.7"
+cortexkit-usage-steps = "=0.2.11"
 
 cortexkit-anthropic-policy = "=0.1.0"
 cortexkit-length-refusal = "=0.1.0"

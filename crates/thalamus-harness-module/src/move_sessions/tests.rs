@@ -882,6 +882,7 @@ async fn every_session_keyed_table_is_classified() {
                 table.as_str(),
                 "harness_runner_routing_admissions"
                     | "harness_runner_held_step"
+                    | "harness_runner_stopped_step"
                     | "harness_runner_move_stream"
                     | "harness_runner_move_stream_id"
                     | "harness_runner_stream_discard"

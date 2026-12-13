@@ -388,6 +388,21 @@ impl Response {
             cached_input_tokens: reading(counts[1]),
             cache_write_tokens: reading(counts[2]),
             output_tokens: reading(counts[3]),
+            cache_write_split: if reported {
+                let split = &self.usage["cache_creation"];
+                (
+                    split["ephemeral_5m_input_tokens"].as_u64(),
+                    split["ephemeral_1h_input_tokens"].as_u64(),
+                )
+            } else {
+                (None, None)
+            },
+            reply_marker: self.facts.row_kind == Some(crate::bridge::shim_v4::RowKind::Normal)
+                && self
+                    .facts
+                    .host_message_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty()),
             // Claude Code writes `output_tokens_details.thinking_tokens` beside every
             // answer, 0 when the response reported none, so its member says nothing of
             // what was reported; the host takes the count from the response the gateway

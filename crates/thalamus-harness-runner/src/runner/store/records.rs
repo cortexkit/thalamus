@@ -528,7 +528,7 @@ impl Tx<'_> {
                 .as_deref()
                 .is_none_or(|state| matches!(state, "pending" | "active"))
             {
-                self.owe_terminal_budget_release(&value)?;
+                self.owe_terminal_budget_release(id, &value)?;
                 let mut endings = self.new_endings.borrow_mut();
                 if !endings.iter().any(|ended| ended == id) {
                     endings.push(id.to_owned());

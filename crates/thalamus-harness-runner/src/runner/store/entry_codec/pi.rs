@@ -145,8 +145,22 @@ impl EntryCodec for Pi {
                 provider: message["provider"].as_str().unwrap_or_default().to_owned(),
                 model: message["model"].as_str().unwrap_or_default().to_owned(),
                 variant: None,
-                usage: step_usage(usage, message),
+                usage: if errored {
+                    stopped_usage(message)
+                } else {
+                    step_usage(usage, message)
+                },
                 step_timing: None,
+                reply_marker: message["responseId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()),
+                cache_write_split: (
+                    None,
+                    message["usage"]["cacheWrite1h"]
+                        .as_u64()
+                        .filter(|n| *n != 0),
+                ),
+                ..EntryFacts::none()
             },
             created: created.unwrap_or(0),
             // Pi writes an entry once, whole: a reply when its step has ended.
@@ -289,6 +303,18 @@ fn step_usage(counts: Option<(u64, u64, u64, u64)>, message: &Value) -> StepUsag
         usage.reasoning_tokens = message["usage"]["reasoning"].as_u64();
     }
     usage
+}
+
+fn stopped_usage(message: &Value) -> StepUsage {
+    let usage = &message["usage"];
+    let count = |key| usage[key].as_u64().filter(|n| *n != 0);
+    let mut result = StepUsage::unreported();
+    result.input_tokens = count("input");
+    result.cached_input_tokens = count("cacheRead");
+    result.cache_write_tokens = count("cacheWrite");
+    result.output_tokens = count("output");
+    result.reasoning_tokens = count("reasoning");
+    result
 }
 
 fn structural(key: &str) -> bool {

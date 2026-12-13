@@ -39,10 +39,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 
 [dev-dependencies]
 cortexkit-role-compaction = "=0.5.3"
-cortexkit-role-llm-runner-conformance = "=0.19.23"
-cortexkit-role-llm-runner = "=0.10.23"
+cortexkit-role-llm-runner-conformance = "=0.19.25"
+cortexkit-role-llm-runner = "=0.10.25"
+cortexkit-role-budget = "=0.1.4"
 cortexkit-role-harness = "=0.1.0"
-cortexkit-usage-steps = "=0.2.7"
+cortexkit-usage-steps = "=0.2.11"
 thalamus-harness-opencode = { path = "../../crates/thalamus-harness-opencode" }
 thalamus-holder = { path = "../../crates/thalamus-holder" }
 cortexkit-test-support = "0.1.6"

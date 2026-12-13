@@ -703,6 +703,7 @@ mod tests {
                     ("thalamus_budget_release", 1_u32),
                     ("thalamus_held_steps", 1_u32),
                     ("thalamus_payer_pending_run", 1_u32),
+                    ("thalamus_stopped_steps", 1_u32),
                     ("thalamus_import", 1_u32),
                 ]
                 .into_iter()
