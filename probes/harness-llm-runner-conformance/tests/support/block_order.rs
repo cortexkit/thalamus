@@ -718,7 +718,7 @@ async fn storage_unrepairable(
     params["prompt"] = json!("Write a short reply and call the echo tool.");
     request(&route, "session.send", params).await?;
     let mut live_frames = Vec::new();
-    through(
+    let finished = through(
         &mut live,
         &mut live_frames,
         "the completed run with the mislabelled block",
@@ -728,7 +728,16 @@ async fn storage_unrepairable(
                 .any(|frame| frame["event"]["type"] == "run_finished")
         },
     )
-    .await?;
+    .await;
+    // Claude Code rewrites the stored reply after the tool returns, which ends this
+    // subscription; the recording up to there and the completed read still stand.
+    if finished.is_err()
+        && !live_frames
+            .iter()
+            .any(|frame| frame["event"]["type"] == "tool_started")
+    {
+        finished?;
+    }
     let mid = live_frames
         .iter()
         .find(|frame| frame["event"]["type"] == "tool_started")

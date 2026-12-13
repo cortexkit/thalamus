@@ -28,19 +28,24 @@ impl HeldStream {
                 // reading the held suffix. The model client ignores the padding.
                 let comment = ":
 
-".repeat(8192);
+"
+                .repeat(8192);
                 payload.insert_str(end, &comment);
                 end + comment.len()
             })
             .unwrap_or_else(|| {
-                payload.rfind("event: message_delta
-").unwrap_or_else(|| {
-                    payload
-                        .rmatch_indices("data: ")
-                        .nth(1)
-                        .expect("scripted OpenAI terminal chunk")
-                        .0
-                })
+                payload
+                    .rfind(
+                        "event: message_delta
+",
+                    )
+                    .unwrap_or_else(|| {
+                        payload
+                            .rmatch_indices("data: ")
+                            .nth(1)
+                            .expect("scripted OpenAI terminal chunk")
+                            .0
+                    })
             });
         let mut prefix = payload.as_bytes()[..end].to_vec();
         // Make the partial body larger than the HTTP writer's buffer, so its real
