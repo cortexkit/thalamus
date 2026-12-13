@@ -388,3 +388,43 @@ fn the_same_modalities_in_another_order_keep_the_bases_list() {
         ["openai/more modalities.input: [\"text\"] -> [\"image\",\"text\"]"]
     );
 }
+
+#[test]
+fn an_alias_routes_own_default_wins_over_the_vendor_default() {
+    let mut ordinary = fixture().ordinary;
+    let options = json!([{"type": "effort", "values": ["low", "medium", "high"]}]);
+    ordinary
+        .models
+        .get_mut("openai/gpt-example-mini")
+        .unwrap()
+        .extend([
+            ("capability.reasoning_options".into(), options.clone()),
+            (
+                "capability.reasoning_default".into(),
+                json!({"type": "effort", "value": "low"}),
+            ),
+            ("route.reasoning_default".into(), json!("high")),
+        ]);
+    // An alias row with no vendor default still serves the route's own.
+    ordinary.models.insert(
+        "google/gemini-example-alias".into(),
+        [
+            ("capability.reasoning_options".into(), options),
+            ("route.reasoning_default".into(), json!("medium")),
+        ]
+        .into(),
+    );
+    let facts = serde_json::to_value(Snapshot::new(ordinary).facts).unwrap();
+    assert_eq!(
+        facts["models"]["openai/gpt-example-mini"]["reasoning_default"],
+        "high"
+    );
+    assert_eq!(
+        facts["models"]["google/gemini-example-alias"]["reasoning_default"],
+        "medium"
+    );
+    assert!(super::refresh::tests_args()["fact_prefixes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("route.reasoning_default")));
+}

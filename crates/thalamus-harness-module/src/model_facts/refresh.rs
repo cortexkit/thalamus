@@ -106,7 +106,16 @@ impl VersionObserver for Refresh {
 }
 
 fn args() -> Value {
-    json!({"fact_prefixes": FACTS.iter().map(|fact| fact.catalog).collect::<Vec<_>>()})
+    let prefixes = FACTS
+        .iter()
+        .map(|fact| fact.catalog)
+        .chain([super::ROUTE_REASONING_DEFAULT]);
+    json!({"fact_prefixes": prefixes.collect::<Vec<_>>()})
+}
+
+#[cfg(test)]
+pub(super) fn tests_args() -> Value {
+    args()
 }
 
 async fn read_snapshot(catalog: &Catalog) -> Option<Snapshot> {

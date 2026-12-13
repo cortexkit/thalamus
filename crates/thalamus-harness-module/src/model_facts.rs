@@ -19,6 +19,9 @@ mod tests;
 const INPUT_LIMIT: &str = "limit.input";
 const PERSISTENT_REASONING: &str = "capability.persistent_reasoning";
 const REASONING_OPTIONS: &str = "capability.reasoning_options";
+/// An alias route's own default effort, a bare string. Hand-kept alias rows carry it;
+/// vendor rows carry only the vendor's documented default.
+pub(super) const ROUTE_REASONING_DEFAULT: &str = "route.reasoning_default";
 
 struct Fact {
     catalog: &'static str,
@@ -35,17 +38,23 @@ enum Projection {
 
 impl Fact {
     fn value<'a>(&self, row: &'a Row) -> Option<&'a Value> {
+        if let Projection::EffortDefault = self.projection {
+            effort_options(row.get(REASONING_OPTIONS)?)?;
+            // The route's own default wins over the vendor's API default.
+            if let Some(route) = row.get(ROUTE_REASONING_DEFAULT).filter(|v| v.is_string()) {
+                return Some(route);
+            }
+            let value = row.get(self.catalog)?;
+            if value.get("type")?.as_str()? != "effort" {
+                return None;
+            }
+            return value.get("value").filter(|value| value.is_string());
+        }
         let value = row.get(self.catalog)?;
         match self.projection {
             Projection::CopyIf(valid) => valid(value).then_some(value),
             Projection::EffortOptions => effort_options(value),
-            Projection::EffortDefault => {
-                effort_options(row.get(REASONING_OPTIONS)?)?;
-                if value.get("type")?.as_str()? != "effort" {
-                    return None;
-                }
-                value.get("value").filter(|value| value.is_string())
-            }
+            Projection::EffortDefault => unreachable!("handled above"),
         }
     }
 }
