@@ -4,24 +4,23 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::header::{CONTENT_TYPE, RETRY_AFTER};
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Response, StatusCode};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::payer::Attempt;
 use super::provider_error::{self, Outcome};
 use super::{
-    request, stream, Account, AccountReport, Body, ModelRequest, Receipt, ReceiptRead, Refusal,
-    Registration, RequestClass, State, VaultReport,
+    request, stream, Account, AccountReport, Body, ForwardCall, ModelRequest, Receipt, ReceiptRead,
+    Refusal, Registration, RequestClass, State, VaultReport,
 };
 
 const PROVIDER: &str = "google";
 const PLANE: &str = "antigravity";
 const MAX_TRANSIENT_RETRIES: u8 = 2;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(5);
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 
 pub(super) type Client = hyper_util::client::legacy::Client<HttpConnector, Full<Bytes>>;
@@ -70,14 +69,6 @@ pub(super) async fn serve(
     let mut backed_off = 0;
     loop {
         check_live(registration)?;
-        let payload =
-            json!({"project": receipt.project, "model": rendered.model, "input": rendered.body});
-        let upstream = Request::builder()
-            .method(Method::POST)
-            .uri(format!("http://{}/stream", deps.upstream))
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(payload.to_string())))
-            .expect("a loopback socket address forms a valid HTTP URI");
         let admission_id = if class == RequestClass::Planner {
             deps.spend.check(session, &digest, &account).await?
         } else {
@@ -85,10 +76,15 @@ pub(super) async fn serve(
         };
         check_live(registration)?;
         let mut attempt = Attempt::new(deps.payer.clone(), session, &account, class, admission_id);
-        let response = tokio::time::timeout(UPSTREAM_TIMEOUT, state.client.request(upstream))
-            .await
-            .map_err(|_| upstream_unavailable())?
-            .map_err(|_| upstream_unavailable())?;
+        let response = deps
+            .forward
+            .send(ForwardCall {
+                project: &receipt.project,
+                route_id: &rendered.model,
+                body: &rendered.body,
+                account: &account,
+            })
+            .await?;
         let status = response.status();
         if status.is_success() {
             let is_sse = response
@@ -248,7 +244,7 @@ fn retry_wait(response: &Response<Incoming>) -> Duration {
         .map_or(Duration::from_secs(1), Duration::from_secs)
 }
 
-fn upstream_unavailable() -> Refusal {
+pub(super) fn upstream_unavailable() -> Refusal {
     Refusal::new(
         StatusCode::BAD_GATEWAY,
         "UNAVAILABLE",

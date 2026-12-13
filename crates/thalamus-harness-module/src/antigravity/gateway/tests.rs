@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::io;
 
 use async_trait::async_trait;
 use futures_util::stream::StreamExt;
@@ -270,7 +271,7 @@ fn deps(
     render: impl Render + 'static,
 ) -> GatewayDeps {
     GatewayDeps {
-        upstream,
+        forward: Arc::new(SyntheticForward::new(upstream).unwrap()),
         render: Arc::new(render),
         routing: services.clone(),
         vault: services.clone(),
@@ -360,17 +361,17 @@ async fn listener_checks_launch_key_and_only_serves_the_bound_model() {
     assert!(fixture.upstream.seen.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn non_loopback_upstream_is_refused_before_listening() {
-    let address = "192.0.2.1:8080".parse().unwrap();
-    let error = start(deps(address, Arc::default(), IdentityRender))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::InvalidInput
-    );
+#[test]
+fn synthetic_forward_rejects_non_loopback_and_zero_port() {
+    for address in ["192.0.2.1:8080", "127.0.0.1:0"] {
+        let error = SyntheticForward::new(address.parse().unwrap())
+            .err()
+            .unwrap_or_else(|| panic!("accepted invalid upstream {address}"));
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 }
 
 #[tokio::test]
@@ -400,6 +401,7 @@ async fn sse_relay_unwraps_fragmented_events_and_stops_before_the_upstream_close
     );
     let seen = fixture.upstream.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0[CONTENT_TYPE], "application/json");
     assert!(!seen[0].0.contains_key(SESSION_HEADER));
     assert!(!seen[0].0.contains_key("authorization"));
     assert_eq!(

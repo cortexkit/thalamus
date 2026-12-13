@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +20,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 #[cfg(test)]
 mod deferred;
+mod forward;
 mod generate;
 mod payer;
 mod provider_error;
@@ -31,6 +31,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
+pub use forward::{Forward, ForwardCall, SyntheticForward};
 pub use request::{IdentityRender, ModelRequest, Render, RequestClass};
 pub use services::{
     Account, AccountReport, PayerSink, Receipt, ReceiptRead, Routing, SpendGate, Vault, VaultReport,
@@ -69,9 +70,7 @@ pub struct Session {
 }
 
 pub struct GatewayDeps {
-    /// An explicit synthetic upstream on loopback. DNS, redirects and external endpoints
-    /// are not supported.
-    pub upstream: SocketAddr,
+    pub forward: Arc<dyn Forward>,
     pub render: Arc<dyn Render>,
     pub routing: Arc<dyn Routing>,
     pub vault: Arc<dyn Vault>,
@@ -145,18 +144,10 @@ impl Drop for GatewayHandle {
 
 /// Listen on an ephemeral loopback port. No traffic is sent until a live session requests it.
 pub async fn start(deps: GatewayDeps) -> Result<GatewayHandle, Error> {
-    if !deps.upstream.ip().is_loopback() || deps.upstream.port() == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the synthetic upstream must have a loopback address and port",
-        )
-        .into());
-    }
     let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = tcp.local_addr()?;
     let sessions = SessionTable::default();
     let state = Arc::new(State {
-        client: generate::client(),
         deps,
         sessions: sessions.clone(),
     });
@@ -169,7 +160,6 @@ pub async fn start(deps: GatewayDeps) -> Result<GatewayHandle, Error> {
 }
 
 struct State {
-    client: generate::Client,
     deps: GatewayDeps,
     sessions: SessionTable,
 }

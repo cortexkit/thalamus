@@ -3,9 +3,11 @@
 
 use super::gateway::{
     services::{Account, AccountReport, Receipt, ReceiptRead, VaultReport},
-    GatewayDeps, IdentityRender, PayerSink, Refusal, Routing, Session, SpendGate, Vault,
+    GatewayDeps, IdentityRender, PayerSink, Refusal, Routing, Session, SpendGate, SyntheticForward,
+    Vault,
 };
 use crate::runner::Runner;
+use crate::Error;
 use hyper::StatusCode;
 use serde_json::json;
 use std::collections::HashMap;
@@ -17,10 +19,10 @@ pub(crate) fn deps(
     runner: &Arc<Runner>,
     upstream: SocketAddr,
     synthetic_account: bool,
-) -> GatewayDeps {
+) -> Result<GatewayDeps, Error> {
     let runner = Arc::downgrade(runner);
-    GatewayDeps {
-        upstream,
+    Ok(GatewayDeps {
+        forward: Arc::new(SyntheticForward::new(upstream)?),
         render: Arc::new(IdentityRender),
         routing: Arc::new(Accounts {
             runner: runner.clone(),
@@ -31,7 +33,7 @@ pub(crate) fn deps(
         vault: Arc::new(SyntheticProjects),
         spend: Arc::new(RunnerPort(runner.clone())),
         payer: Arc::new(RunnerPort(runner)),
-    }
+    })
 }
 
 struct RunnerPort(Weak<Runner>);
