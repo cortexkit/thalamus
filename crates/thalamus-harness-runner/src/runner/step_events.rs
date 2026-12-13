@@ -199,7 +199,7 @@ pub fn notice_with_switches(
     )
     .with_harness_step_ref(harness_step_ref);
     if let Some(stopped) = &step.facts.stopped {
-        let counts = stopped.visible();
+        let counts = stopped.counts();
         hint = hint.with_usage(super::usage::stopped::step_counts(&counts));
         hint.cache_write_5m_tokens = counts.cache_write_5m;
         hint.cache_write_1h_tokens = counts.cache_write_1h;
@@ -272,12 +272,11 @@ pub(super) fn step_key(
     .into_iter()
     .flatten()
     .any(|count| count > 0);
-    let priced_stop = super::usage::stopped::EMIT_ESTIMATES
-        && step
-            .facts
-            .stopped
-            .as_ref()
-            .is_some_and(|stopped| stopped.reply_began);
+    let priced_stop = step
+        .facts
+        .stopped
+        .as_ref()
+        .is_some_and(|stopped| stopped.reply_began);
     if claude_code_step_key && harness == crate::runner::host::CLAUDE_CODE {
         // An upstream may send neither id. There is then no host key and no durable
         // provider-attempt identity to use instead; guessing one would create a row

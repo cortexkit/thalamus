@@ -434,11 +434,8 @@ impl Tx<'_> {
     }
 
     fn apply_stopped_payer_usage(&self, row: &mut Row, step_ref: &str) -> rusqlite::Result<()> {
-        // Until Astrocyte uses the override, live main rows keep their existing format.
-        if crate::runner::usage::stopped::EMIT_ESTIMATES {
-            if let Some(usage) = self.stopped_usage_by_ref(step_ref)? {
-                row.usage_json = Some(usage.payer_json());
-            }
+        if let Some(usage) = self.stopped_usage_by_ref(step_ref)? {
+            row.usage_json = Some(usage.payer_json());
         }
         Ok(())
     }
@@ -448,9 +445,7 @@ impl Tx<'_> {
             return Ok(false);
         };
         let mut row = Row::main(report, CLAUDE_CODE, session, Some(step_ref));
-        if crate::runner::usage::stopped::EMIT_ESTIMATES {
-            row.usage_json = Some(usage.payer_json());
-        }
+        row.usage_json = Some(usage.payer_json());
         if let Some(token) = &report.step_token {
             row.admission_id = self
                 .claude_step_placement(token, &report.credential_id)?

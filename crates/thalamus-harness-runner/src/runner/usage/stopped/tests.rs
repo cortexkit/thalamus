@@ -78,29 +78,29 @@ fn stopped_branches(harness: &str, codec: fn(&str, &str, bool, u64) -> (Value, E
     .unwrap();
     assert!(!before.reply_began);
     assert_eq!(before.estimated(), None);
-    assert_eq!(before.visible(), Reported::default());
+    assert_eq!(before.counts(), Reported::default());
 
     let (row, facts) = codec("unknown", "", true, 0);
     let marker = finalize(harness, &row, &facts, None, request).unwrap();
     assert!(marker.reply_began);
     assert_eq!(
-        (marker.visible().input, marker.visible().cache_read),
+        (marker.counts().input, marker.counts().cache_read),
         (Some(2), Some(12))
     );
-    assert_eq!(marker.visible().output, None);
+    assert_eq!(marker.counts().output, None);
 
     let (row, facts) = codec("unknown", "", false, 7);
     let reported = finalize(harness, &row, &facts, None, || Ok(None)).unwrap();
     assert!(reported.reply_began);
-    assert_eq!(reported.visible().input, Some(7));
-    assert_eq!(reported.visible().output, None);
+    assert_eq!(reported.counts().input, Some(7));
+    assert_eq!(reported.counts().output, None);
     assert_eq!(reported.estimated(), None);
 
     let (row, facts) = codec("unknown", "é🙂é🙂é", false, 0);
     let without_history = finalize(harness, &row, &facts, None, || Ok(None)).unwrap();
     assert!(without_history.reply_began);
-    assert_eq!(without_history.visible().output, Some(2));
-    assert_eq!(without_history.visible().input, None);
+    assert_eq!(without_history.counts().output, Some(2));
+    assert_eq!(without_history.counts().input, None);
     assert_eq!(
         without_history.estimated(),
         Some(vec!["output_tokens".into()])
@@ -115,8 +115,8 @@ fn stopped_branches(harness: &str, codec: fn(&str, &str, bool, u64) -> (Value, E
     .unwrap();
     assert_eq!(
         (
-            with_history.visible().input,
-            with_history.visible().cache_read
+            with_history.counts().input,
+            with_history.counts().cache_read
         ),
         (Some(14), None)
     );
@@ -125,8 +125,8 @@ fn stopped_branches(harness: &str, codec: fn(&str, &str, bool, u64) -> (Value, E
     let exact = finalize(harness, &row, &facts, None, || Ok(None)).unwrap();
     let (row, facts) = codec("unknown", "hello world", false, 0);
     let fallback = finalize(harness, &row, &facts, None, || Ok(None)).unwrap();
-    assert_eq!(exact.visible().output, Some(2));
-    assert_eq!(fallback.visible().output, Some(3));
+    assert_eq!(exact.counts().output, Some(2));
+    assert_eq!(fallback.counts().output, Some(3));
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn stopped_usage_opencode2_codec() {
         .run_facts;
     let stopped = finalize(host::OPENCODE2, &row, &facts, None, || Ok(None)).unwrap();
     assert_eq!(
-        (stopped.visible().output, stopped.visible().reasoning),
+        (stopped.counts().output, stopped.counts().reasoning),
         (Some(2), Some(1))
     );
     assert_eq!(stopped.estimated(), Some(vec!["output_tokens".into()]));
@@ -166,7 +166,7 @@ fn stopped_usage_pi_discards_only_anthropic_native_provisional_output() {
             .run_facts;
         let usage = finalize(host::PI, &row, &facts, None, || Ok(None)).unwrap();
         assert_eq!(
-            (usage.visible().input, usage.visible().output),
+            (usage.counts().input, usage.counts().output),
             (Some(11), Some(output)),
             "{api}"
         );
@@ -198,7 +198,7 @@ fn stopped_usage_claude_prefers_delta_output_and_bounds_estimated_reasoning() {
         });
         let usage = finalize(host::CLAUDE_CODE, &row, &facts, None, || Ok(None)).unwrap();
         assert_eq!(
-            (usage.visible().output, usage.visible().reasoning),
+            (usage.counts().output, usage.counts().reasoning),
             (Some(expected_output), expected_reasoning)
         );
         assert_eq!(usage.estimated().as_deref().unwrap_or(&[]), &estimated);
@@ -226,11 +226,11 @@ fn stopped_usage_reports_take_precedence_per_counter() {
         ..Default::default()
     };
     let stopped = finalize(host::CLAUDE_CODE, &row, &facts, Some(&plugin), || Ok(None)).unwrap();
-    assert_eq!(stopped.visible().input, Some(5));
-    assert_eq!(stopped.visible().output, Some(0));
-    assert_eq!(stopped.visible().cache_write, Some(7));
-    assert_eq!(stopped.visible().cache_write_5m, Some(0));
-    assert_eq!(stopped.visible().cache_write_1h, Some(7));
+    assert_eq!(stopped.counts().input, Some(5));
+    assert_eq!(stopped.counts().output, Some(0));
+    assert_eq!(stopped.counts().cache_write, Some(7));
+    assert_eq!(stopped.counts().cache_write_5m, Some(0));
+    assert_eq!(stopped.counts().cache_write_1h, Some(7));
     assert_eq!(stopped.estimated(), None);
     let decoded: Value = serde_json::from_str(&stopped.payer_json()).unwrap();
     assert_eq!(
@@ -251,7 +251,7 @@ fn stopped_usage_ignores_hidden_reasoning_and_counts_visible_text_and_tool_input
     ]});
     let usage = finalize(host::CLAUDE_CODE, &row, &facts, None, || Ok(None)).unwrap();
     assert_eq!(
-        (usage.visible().output, usage.visible().reasoning),
+        (usage.counts().output, usage.counts().reasoning),
         (Some(4), Some(1))
     );
     facts.stopped = Some(usage);

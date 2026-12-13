@@ -283,8 +283,7 @@ deletion rule below.
   stored reply matches by request id or provider message id in either arrival order.
   A cut with no matching reply leaves the queue at the usual deadline as a
   `failed_before_row` charge with only the gateway's reported counts.
-  Once Astrocyte can price stopped steps from `usage_json` and both Astrocyte and
-  Striatum can decode `estimated` in the step event, a matched stopped step carries the
+  A matched stopped step carries the
   full usage envelope in its `main` row, including any
   reported cache-write lifetimes and an `estimated` list when estimates were needed.
   Astrocyte must use that envelope rather than native usage. Completed steps keep

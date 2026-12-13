@@ -8,15 +8,6 @@ use serde_json::{json, Value};
 #[cfg(test)]
 mod tests;
 
-/// Older step-event decoders reject `estimated`, and older payer readers don't
-/// use the stopped-step override. Enable both only after Astrocyte and Striatum
-/// pass the `thalamus-stopped-steps-v1` samples. The switch also keeps the spend hold
-/// of a run whose last step stopped mid-reply, which only pays off once that step's
-/// counters reach the billing row.
-const READERS_READY: bool = false;
-pub(crate) const EMIT_ESTIMATES: bool =
-    READERS_READY || cfg!(any(test, feature = "test-seams", feature = "test-support"));
-
 macro_rules! counters {
     ($apply:ident) => {
         $apply! {
@@ -73,30 +64,16 @@ impl Usage {
     }
 
     pub(crate) fn estimated(&self) -> Option<Vec<String>> {
-        (EMIT_ESTIMATES && !self.estimated.is_empty()).then(|| self.estimated.clone())
+        (!self.estimated.is_empty()).then(|| self.estimated.clone())
     }
 
-    /// Do not present an estimate as a reported count to an old reader.
-    pub(crate) fn visible(&self) -> Reported {
-        let mut counts = self.counts.clone();
-        if !EMIT_ESTIMATES {
-            macro_rules! omit {
-                ($($field:ident => $name:ident,)*) => { $(
-                    if self.estimated.iter().any(|name| name == stringify!($name)) {
-                        counts.$field = None;
-                    }
-                )* };
-            }
-            counters!(omit);
-            if counts.output.is_none() {
-                counts.reasoning_included_in_output = None;
-            }
-        }
-        counts
+    /// The step's counts, estimated ones included; [`Self::estimated`] names those.
+    pub(crate) fn counts(&self) -> Reported {
+        self.counts.clone()
     }
 
     pub(crate) fn payer_json(&self) -> String {
-        let counts = self.visible();
+        let counts = self.counts();
         let mut usage = serde_json::Map::new();
         let mut object = serde_json::Map::new();
         for (name, value) in [
@@ -398,7 +375,7 @@ pub(crate) fn record(totals: &mut RunUsage, facts: &EntryFacts) {
     if !stopped.reply_began {
         return;
     }
-    let counts = stopped.visible();
+    let counts = stopped.counts();
     let usage = step_counts(&counts);
     let selection = |entry: &cortexkit_role_llm_runner::usage::ModelUsage| {
         entry.provider == facts.provider

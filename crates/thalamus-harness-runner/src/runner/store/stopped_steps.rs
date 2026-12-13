@@ -129,7 +129,7 @@ impl Tx<'_> {
         facts.completed_step = false;
         facts.errored = true;
         facts.step_timing = record.timing;
-        facts.usage = stopped::step_counts(&record.usage.visible());
+        facts.usage = stopped::step_counts(&record.usage.counts());
         facts.stopped = Some(record.usage);
         facts.provider = record.provider;
         facts.model = record.model;
@@ -210,17 +210,13 @@ impl Tx<'_> {
     }
 
     /// Whether the run's last step stopped after its provider began the reply, so its spend
-    /// hold must not be released as unspent. Off until the stopped counters are emitted:
-    /// until then the Spending Tracker can't price such a step from the billing row, and a
-    /// hold kept unmatched would count at its full estimate when it expires.
+    /// hold must not be released as unspent: the step's estimated counters reach the
+    /// billing row, where the Spending Tracker prices it against the hold.
     pub(in crate::runner) fn last_step_stopped_after_reply(
         &self,
         lineage: &str,
         run_id: &str,
     ) -> rusqlite::Result<bool> {
-        if !crate::runner::usage::stopped::EMIT_ESTIMATES {
-            return Ok(false);
-        }
         let newest = self.tx.query_row(
             "SELECT MAX(entry.ordinal) FROM harness_runner_entry AS entry
              JOIN harness_runner_stopped_step AS stopped USING(session_ref, mid)
