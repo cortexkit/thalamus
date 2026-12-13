@@ -580,15 +580,116 @@ fn block_order_ambiguous_deletion_and_reordering_use_identity() {
     let call_b = block("tool_call", Some("b"));
     let same_kind = BTreeMap::from([(0, text.clone()), (1, text.clone())]);
     assert_eq!(
-        reconcile(&same_kind, &vec![("0".into(), text)]),
+        reconcile(&same_kind, &vec![("0".into(), text)], |_| None),
         (vec![0], true)
     );
     let observed = BTreeMap::from([(0, call_a.clone()), (1, call_b.clone())]);
     let reordered = vec![("0".into(), call_b.clone()), ("1".into(), call_a)];
-    assert_eq!(reconcile(&observed, &reordered), (vec![0, 1], true));
     assert_eq!(
-        reconcile(&observed, &vec![("0".into(), call_b)]),
+        reconcile(&observed, &reordered, |_| None),
+        (vec![0, 1], true)
+    );
+    assert_eq!(
+        reconcile(&observed, &vec![("0".into(), call_b)], |_| None),
         (vec![1], false)
+    );
+}
+
+async fn assert_empty_text_hole(harness: &'static str, native: Value) {
+    let (f, owner) = ready(harness).await;
+    let mut follow = ordered(&f, &owner, json!({"block_order":true})).await;
+    ingest(
+        &f,
+        &owner,
+        vec![
+            block_started(BlockMessage::Mid(REPLY), 0, "text", None),
+            block_started(BlockMessage::Mid(REPLY), 1, "text", None),
+            text(1, "kept words"),
+            block_started(
+                BlockMessage::Mid(REPLY),
+                2,
+                "tool_call",
+                Some(("call_1", "echo")),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        stamps(&events(&f, &mut follow)),
+        vec![
+            ("block_started", Some(0)),
+            ("block_started", Some(1)),
+            ("text_delta", Some(1)),
+            ("block_started", Some(2)),
+        ]
+    );
+    store_native(&f, &owner, native).await;
+    let orders = f
+        .runner
+        .store
+        .snapshot(&owner.session_ref().unwrap(), |tx| tx.block_orders(REPLY))
+        .unwrap();
+    assert_eq!(
+        orders,
+        Some(vec![1, 2]),
+        "{harness} must keep the original orders after dropping the empty block"
+    );
+    assert_eq!(f.runner.block_order_mismatches(), 0);
+}
+
+#[tokio::test]
+async fn block_order_empty_text_hole_claude_code() {
+    assert_empty_text_hole(
+        crate::runner::host::CLAUDE_CODE,
+        json!({"id":REPLY,
+        "role":"assistant", "content":[{"type":"text", "text":"kept words"},
+        {"type":"tool_use", "name":"echo", "id":"call_1", "input":{}}]}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn block_order_empty_text_hole_pi() {
+    assert_empty_text_hole(
+        crate::runner::host::PI,
+        json!({"id":REPLY, "type":"message",
+        "timestamp":"2026-03-19T13:22:13.025Z", "message":{"role":"assistant",
+        "content":[{"type":"text", "text":"kept words"},
+        {"type":"toolCall", "name":"echo", "id":"call_1", "arguments":{}}]}}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn block_order_empty_text_hole_opencode2() {
+    assert_empty_text_hole(
+        crate::runner::host::OPENCODE2,
+        json!({"id":REPLY, "type":"assistant",
+        "time":{"created":1230,"completed":1240}, "finish":"stop", "content":[
+        {"type":"text", "text":"kept words"},
+        {"type":"tool", "name":"echo", "id":"call_1", "state":{"status":"completed",
+            "input":{}, "content":[{"type":"text", "text":"ok"}]}}]}),
+    )
+    .await;
+}
+
+#[test]
+fn block_order_partial_words_do_not_resolve_a_hole() {
+    use crate::runner::block_order::{reconcile, stored, Block};
+    let text = Block::from_start(&json!({"block":"text"}));
+    let tool = Block::from_start(&json!({"block":"tool_call", "tool_call_id":"call_1"}));
+    let live = BTreeMap::from([(0, text.clone()), (1, text), (2, tool)]);
+    let parts = stored(
+        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
+        &json!({
+            "role":"assistant", "content":[{"type":"text", "text":"kept words"},
+            {"type":"tool_use", "name":"echo", "id":"call_1", "input":{}}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        reconcile(&live, &parts, |order| (order == 1).then_some("kept")),
+        (vec![0, 1], true)
     );
 }
 

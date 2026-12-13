@@ -328,6 +328,17 @@ pub(super) async fn observe(
                 error.message
             ),
         }
+        if subject.host == Host::ClaudeCode {
+            // Claude Code can finish writing its journal after the first read.
+            // Keep the facts from both reads so a replay can be compared with the
+            // message shape the runner serves after that write.
+            sample["read_after_replay"] = request(
+                &route,
+                "session.read",
+                json!({"include_display_facts":true,"media":"descriptors"}),
+            )
+            .await?;
+        }
         std::fs::write(
             dir.join(format!("{host}-{name}.json")),
             serde_json::to_vec_pretty(&sample).map_err(error)?,
@@ -376,8 +387,8 @@ async fn cursor_sample(
         |frames| frames.iter().any(is_call),
     )
     .await?;
-    // Take the cursor from the step as served after storage. An earlier attachment
-    // can predate the host's current history line and supply an expired cursor.
+    // Take the cursor from the replay of the stored step, not from the original
+    // subscriber, which attached before the host wrote the reply.
     let cursor = history[..history.len() - 1]
         .iter()
         .rev()

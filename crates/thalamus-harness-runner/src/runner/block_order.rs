@@ -16,6 +16,7 @@ pub(super) struct Block {
     pub kind: &'static str,
     pub call: Option<String>,
     pub name: Option<String>,
+    words: Option<String>,
 }
 
 impl Block {
@@ -37,6 +38,7 @@ impl Block {
             kind,
             call: tool_field("tool_call_id"),
             name: tool_field("name"),
+            words: None,
         }
     }
 
@@ -97,19 +99,29 @@ pub(super) fn stored(profile: &str, message: &Value) -> Result<Stored, display::
         {
             continue;
         }
-        let (kind, call, name) = match &part {
-            DisplayPart::Text(_) => (block_kinds::TEXT, None, None),
-            DisplayPart::Reasoning(_) => (block_kinds::REASONING, None, None),
+        let key = key.to_owned();
+        let (kind, call, name, words) = match part {
+            DisplayPart::Text(part) => (block_kinds::TEXT, None, None, Some(part.text)),
+            DisplayPart::Reasoning(part) => (block_kinds::REASONING, None, None, Some(part.text)),
             DisplayPart::ToolCall(call) => (
                 block_kinds::TOOL_CALL,
-                Some(call.tool_call_id.clone()),
-                Some(call.name.clone()),
+                Some(call.tool_call_id),
+                Some(call.name),
+                None,
             ),
-            DisplayPart::ToolResult(_) => (block_kinds::TOOL_RESULT, None, None),
-            DisplayPart::File(_) => (block_kinds::FILE, None, None),
-            _ => (block_kinds::OTHER, None, None),
+            DisplayPart::ToolResult(_) => (block_kinds::TOOL_RESULT, None, None, None),
+            DisplayPart::File(_) => (block_kinds::FILE, None, None, None),
+            _ => (block_kinds::OTHER, None, None, None),
         };
-        parts.push((key.to_owned(), Block { kind, call, name }));
+        parts.push((
+            key,
+            Block {
+                kind,
+                call,
+                name,
+                words,
+            },
+        ));
     }
     Ok(parts)
 }
@@ -135,6 +147,7 @@ impl WindowBlocks {
                                 kind: block_kinds::OTHER,
                                 call: None,
                                 name: None,
+                                words: None,
                             },
                         )
                     })
@@ -155,9 +168,13 @@ pub(super) fn identity(len: usize) -> impl Iterator<Item = u32> {
 }
 
 /// A compacted array preserves a hole only when both the earliest and latest possible
-/// matches pick the same survivors. Ambiguous same-kind deletions fall back to identity:
-/// a canonical block start carries no stable block identity beyond a tool's call id.
-pub(super) fn reconcile(live: &BTreeMap<u32, Block>, stored: &Stored) -> (Vec<u32>, bool) {
+/// matches pick the same survivors. When kinds alone leave a tie, prefer an exact
+/// match to the words already streamed. An unresolved tie still falls back to identity.
+pub(super) fn reconcile<'a>(
+    live: &BTreeMap<u32, Block>,
+    stored: &Stored,
+    live_words: impl Fn(u32) -> Option<&'a str>,
+) -> (Vec<u32>, bool) {
     let len = stored.len();
     if live.len() <= len
         && stored
@@ -170,25 +187,61 @@ pub(super) fn reconcile(live: &BTreeMap<u32, Block>, stored: &Stored) -> (Vec<u3
     {
         return (identity(len).collect(), false);
     }
-    let mut left = live.iter();
-    let first: Option<Vec<_>> = stored
-        .iter()
-        .map(|(_, block)| left.find_map(|(&order, live)| live.matches(block).then_some(order)))
-        .collect();
-    if let Some(first) = first {
-        let mut right = live.iter().rev();
-        if stored
-            .iter()
-            .rev()
-            .zip(first.iter().rev())
-            .all(|((_, block), &first)| {
-                right.find_map(|(&order, live)| live.matches(block).then_some(order)) == Some(first)
-            })
-        {
+    if let Some((first, last)) = alignment_bounds(live, stored, |_, _| true) {
+        if first == last {
             return (first, false);
+        }
+        let preferred: Vec<_> = stored
+            .iter()
+            .zip(first.into_iter().zip(last))
+            .map(|((_, block), (first, last))| {
+                let Some(words) = block.words.as_deref().filter(|_| first != last) else {
+                    return Vec::new();
+                };
+                live.range(first..=last)
+                    .filter_map(|(&order, live)| {
+                        (live.matches(block) && live_words(order).unwrap_or("") == words)
+                            .then_some(order)
+                    })
+                    .collect()
+            })
+            .collect();
+        if preferred.iter().any(|orders| !orders.is_empty()) {
+            if let Some((first, last)) = alignment_bounds(live, stored, |index, order| {
+                preferred[index].is_empty() || preferred[index].binary_search(&order).is_ok()
+            }) {
+                if first == last {
+                    return (first, false);
+                }
+            }
         }
     }
     (identity(len).collect(), true)
+}
+
+fn alignment_bounds(
+    live: &BTreeMap<u32, Block>,
+    stored: &Stored,
+    eligible: impl Fn(usize, u32) -> bool,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let keep = |index, block: &Block, &order: &u32, live: &Block| {
+        (live.matches(block) && eligible(index, order)).then_some(order)
+    };
+    let mut left = live.iter();
+    let first = stored
+        .iter()
+        .enumerate()
+        .map(|(index, (_, block))| left.find_map(|(order, live)| keep(index, block, order, live)))
+        .collect::<Option<Vec<_>>>()?;
+    let mut right = live.iter().rev();
+    let mut last = stored
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(index, (_, block))| right.find_map(|(order, live)| keep(index, block, order, live)))
+        .collect::<Option<Vec<_>>>()?;
+    last.reverse();
+    Some((first, last))
 }
 
 impl store::Tx<'_> {

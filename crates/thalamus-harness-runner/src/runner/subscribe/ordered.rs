@@ -63,23 +63,6 @@ impl Ordered {
     fn unnamed(&self) -> bool {
         self.messages.values().any(|message| message.live)
     }
-
-    pub(in crate::runner) fn plan(&self, mid: &str, parts: Stored) -> Seal {
-        let message = self.messages.get(mid);
-        let pending = message.is_none() && self.unnamed();
-        let (orders, mismatch) = message.map_or_else(
-            || (block_order::identity(parts.len()).collect(), false),
-            |message| block_order::reconcile(&message.blocks, &parts),
-        );
-        Seal {
-            mid: mid.to_owned(),
-            parts,
-            orders,
-            mismatch,
-            pending,
-            error: None,
-        }
-    }
 }
 
 impl Seal {
@@ -128,7 +111,7 @@ impl Runner {
                             error: Some(error.to_string()),
                         }
                     } else {
-                        state.ordered.plan(&mid, parts)
+                        state.plan_seal(&mid, parts)
                     };
                     seal.write(tx);
                     seals.push(seal);
@@ -148,6 +131,30 @@ impl Runner {
 }
 
 impl DisplayState {
+    fn plan_seal(&self, mid: &str, parts: Stored) -> Seal {
+        let pending = !self.ordered.messages.contains_key(mid) && self.ordered.unnamed();
+        let (orders, mismatch) = self.reconcile_orders(mid, &parts);
+        Seal {
+            mid: mid.to_owned(),
+            parts,
+            orders,
+            mismatch,
+            pending,
+            error: None,
+        }
+    }
+
+    fn reconcile_orders(&self, id: &str, parts: &Stored) -> (Vec<u32>, bool) {
+        self.ordered.messages.get(id).map_or_else(
+            || (block_order::identity(parts.len()).collect(), false),
+            |message| {
+                block_order::reconcile(&message.blocks, parts, |order| {
+                    self.part_at(id, order)?.get("delta")?.as_str()
+                })
+            },
+        )
+    }
+
     pub(super) fn release_unmatched_seals(
         &mut self,
         runner: &Runner,
@@ -158,7 +165,7 @@ impl DisplayState {
             return;
         }
         for (mid, parts) in std::mem::take(&mut self.ordered.pending) {
-            let seal = self.ordered.plan(&mid, parts);
+            let seal = self.plan_seal(&mid, parts);
             let at = self.next_order();
             self.seal(runner, session, harness, seal, at);
         }
@@ -196,10 +203,14 @@ impl DisplayState {
         }
     }
 
-    fn whole_at(&self, id: &str, position: u32) -> Option<Value> {
+    fn part_at(&self, id: &str, position: u32) -> Option<&Value> {
         self.parts
             .get(&(id.to_owned(), PartKey::new(&position.to_string())))
             .or_else(|| self.ordered.messages.get(id)?.closing_parts.get(&position))
+    }
+
+    fn whole_at(&self, id: &str, position: u32) -> Option<Value> {
+        self.part_at(id, position)
             .filter(|part| has_delta(part))
             .cloned()
     }
@@ -303,10 +314,7 @@ impl DisplayState {
 
     pub(super) fn plan_rekey_seal(&self, live: &str, mid: &str) -> Option<Seal> {
         let parts = self.ordered.pending.get(mid)?.clone();
-        let (orders, mismatch) = self.ordered.messages.get(live).map_or_else(
-            || (block_order::identity(parts.len()).collect(), false),
-            |message| block_order::reconcile(&message.blocks, &parts),
-        );
+        let (orders, mismatch) = self.reconcile_orders(live, &parts);
         Some(Seal {
             mid: mid.to_owned(),
             parts,
