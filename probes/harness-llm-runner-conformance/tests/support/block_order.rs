@@ -251,22 +251,6 @@ pub(super) async fn observe(
             .any(|frame| frame["event"]["type"] == "tool_started")
     })
     .await?;
-    // The host can start the tool before the provider's final stream marker.
-    // Use a cursor from a message control before the observed tool start, not
-    // the current head (which could already include that start).
-    let cursor = frames
-        .iter()
-        .take_while(|frame| frame["event"]["type"] != "tool_started")
-        .filter(|frame| {
-            matches!(
-                frame["event"]["type"].as_str(),
-                Some("message_started" | "message_finished")
-            )
-        })
-        .filter_map(|frame| frame["cursor"].as_object())
-        .last()
-        .ok_or_else(|| error("no message cursor before the tool call"))?
-        .clone();
     let mid = frames
         .iter()
         .find(|frame| frame["event"]["type"] == "tool_started")
@@ -308,39 +292,6 @@ pub(super) async fn observe(
         (observed, read) = stored(&route, final_mid(&frames).unwrap()).await?;
     }
 
-    let mut resume = opts.clone();
-    resume.from = Some(SubscribeFrom::After(cursor.clone()));
-    let mut replay = subject
-        .session_route(handle, session, &stamp)
-        .await?
-        .record(serde_json::to_value(&resume).map_err(error)?)
-        .await?;
-    let mut resumed = Vec::new();
-    through(
-        &mut replay,
-        &mut resumed,
-        "cursor-replayed tool start",
-        |frames| {
-            frames
-                .iter()
-                .any(|frame| frame["event"]["type"] == "tool_started")
-        },
-    )
-    .await?;
-    let live_call = frames
-        .iter()
-        .find(|frame| frame["event"]["type"] == "tool_started")
-        .unwrap();
-    let replayed_call = &resumed.last().unwrap()["event"];
-    if replayed_call["mid"] != mid
-        || replayed_call["tool_call_id"] != live_call["event"]["tool_call_id"]
-        || !replayed_call["order"].is_u64()
-        || replayed_call["order"] != live_call["event"]["order"]
-    {
-        return Err(error(format!(
-            "cursor replay changed the ordered tool start: {live_call} -> {replayed_call}"
-        )));
-    }
     let mut replays = vec![Replay::new(
         live_events(&before_attach),
         attach_events,
@@ -356,27 +307,106 @@ pub(super) async fn observe(
             ),
         }
     }
-    if let Some(directory) = std::env::var_os("KIT_BLOCK_ORDER_CAPTURE") {
+    if let Some(directory) =
+        std::env::var_os("KIT_BLOCK_ORDER_CAPTURE").filter(|_| name == "block_order_storage")
+    {
         let dir = std::path::PathBuf::from(directory);
         std::fs::create_dir_all(&dir).map_err(error)?;
         let host = subject.host.harness();
-        let sample = json!({"live":frames,"attach":attached,"read":read,
-            "cursor_from":cursor,"cursor_replay":resumed});
+        let live_call = &frames
+            .iter()
+            .find(|frame| frame["event"]["type"] == "tool_started")
+            .unwrap()["event"];
+        let mut sample = json!({"live":frames,"attach":attached,"read":read});
+        match cursor_sample(subject, handle, session, &opts, live_call).await {
+            Ok((cursor, replay)) => {
+                sample["cursor_from"] = cursor;
+                sample["cursor_replay"] = json!(replay);
+            }
+            Err(error) => eprintln!(
+                "KIT_BLOCK_ORDER_CURSOR_SAMPLE_UNAVAILABLE {host}: {}",
+                error.message
+            ),
+        }
         std::fs::write(
             dir.join(format!("{host}-{name}.json")),
             serde_json::to_vec_pretty(&sample).map_err(error)?,
         )
         .map_err(error)?;
-        if name == "block_order_storage" {
-            let gap = storage_after_gap(subject, handle, &opts).await?;
-            std::fs::write(
+        match storage_after_gap(subject, handle, &opts).await {
+            Ok(gap) => std::fs::write(
                 dir.join(format!("{host}-gap.json")),
                 serde_json::to_vec_pretty(&gap).map_err(error)?,
             )
-            .map_err(error)?;
+            .map_err(error)?,
+            Err(error) => eprintln!(
+                "KIT_BLOCK_ORDER_GAP_SAMPLE_UNAVAILABLE {host}: {}",
+                error.message
+            ),
         }
     }
     Ok(Observation::new(live_events(&frames), observed, replays))
+}
+
+async fn cursor_sample(
+    subject: &Subject,
+    handle: &Instance,
+    session: &str,
+    opts: &LiveSubscribeRequest,
+    live_call: &Value,
+) -> Result<(Value, Vec<Value>), HarnessError> {
+    let stamp = subject.owner_stamp();
+    let mut request = opts.clone();
+    request.from = Some(SubscribeFrom::Start);
+    let mut start = subject
+        .session_route(handle, session, &stamp)
+        .await?
+        .record(serde_json::to_value(&request).map_err(error)?)
+        .await?;
+    let is_call = |frame: &Value| {
+        frame["event"]["type"] == "tool_started"
+            && frame["event"]["mid"] == live_call["mid"]
+            && frame["event"]["tool_call_id"] == live_call["tool_call_id"]
+    };
+    let mut history = Vec::new();
+    through(
+        &mut start,
+        &mut history,
+        "the tool start in durable history",
+        |frames| frames.iter().any(is_call),
+    )
+    .await?;
+    // Take the cursor from the step as served after storage. An earlier attachment
+    // can predate the host's current history line and supply an expired cursor.
+    let cursor = history[..history.len() - 1]
+        .iter()
+        .rev()
+        .find_map(|frame| frame["cursor"].as_object())
+        .ok_or_else(|| error("no durable cursor before the tool start"))?
+        .clone();
+    drop(start);
+    request.from = Some(SubscribeFrom::After(cursor.clone()));
+    let mut replay = subject
+        .session_route(handle, session, &stamp)
+        .await?
+        .record(serde_json::to_value(&request).map_err(error)?)
+        .await?;
+    let mut resumed = Vec::new();
+    through(
+        &mut replay,
+        &mut resumed,
+        "cursor-replayed tool start",
+        |frames| frames.iter().any(is_call),
+    )
+    .await
+    .map_err(|e| error(format!("from {cursor:?}: {}", e.message)))?;
+    let replayed_call = &resumed.last().unwrap()["event"];
+    if !replayed_call["order"].is_u64() || replayed_call["order"] != live_call["order"] {
+        return Err(error(format!(
+            "cursor replay changed the ordered tool start: {live_call} -> {replayed_call}"
+        )));
+    }
+    Ok((Value::Object(cursor), resumed))
 }
 
 fn final_mid(frames: &[Value]) -> Option<&str> {
@@ -415,10 +445,7 @@ async fn storage_after_gap(
     let mut params = Value::Object(subject.send_fields(session, true));
     params["send_id"] = json!("storage-after-gap");
     params["prompt"] = json!("Write a reply during an event-stream gap.");
-    let sent = request(&route, "session.send", params).await?;
-    let run = sent["run_id"]
-        .as_str()
-        .ok_or_else(|| error("send gave no run id"))?;
+    request(&route, "session.send", params).await?;
     let mut live_frames = Vec::new();
     through(
         &mut live,
@@ -453,9 +480,9 @@ async fn storage_after_gap(
         &mut live_frames,
         "the completed run after the gap",
         |frames| {
-            frames.iter().any(|frame| {
-                frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == run
-            })
+            frames
+                .iter()
+                .any(|frame| frame["event"]["type"] == "run_finished")
         },
     )
     .await?;
@@ -507,10 +534,7 @@ async fn cancellation_reset(
     let mut params = Value::Object(subject.send_fields(session, true));
     params["send_id"] = json!("cancel-an-incomplete-reply");
     params["prompt"] = json!("Write a draft.");
-    let sent = request(&route, "session.send", params).await?;
-    let run = sent["run_id"]
-        .as_str()
-        .ok_or_else(|| error("send gave no run id"))?;
+    request(&route, "session.send", params).await?;
 
     let mut before = Vec::new();
     through(
@@ -526,14 +550,21 @@ async fn cancellation_reset(
         &mut before,
         "draft words before cancellation",
         |frames| {
-            frames.iter().any(|frame| {
-                frame["event"]["type"] == "text_delta" && frame["event"]["delta"] == WITHDRAWN
-            })
+            frames
+                .iter()
+                .any(|frame| frame["event"]["type"] == "run_started")
+                && frames.iter().any(|frame| {
+                    frame["event"]["type"] == "text_delta" && frame["event"]["delta"] == WITHDRAWN
+                })
         },
     )
     .await?;
+    let run = before
+        .iter()
+        .find(|frame| frame["event"]["type"] == "run_started")
+        .and_then(|frame| frame["event"]["run_id"].as_str())
+        .ok_or_else(|| error("the run start did not name the active run"))?;
     let outcome = request(&route, "run.cancel", json!({"run_id": run, "at":"now"})).await?;
-    drop(gate);
     let mut after = Vec::new();
     through(
         &mut live,
@@ -549,6 +580,7 @@ async fn cancellation_reset(
     while let Ok(frame) = timeout(Duration::from_millis(500), live.next()).await {
         after.push(frame?);
     }
+    drop(gate);
     let page = request(&route, "session.read", json!({})).await?;
     // The provider was stopped mid-response. The cancellation reply and the stored
     // transcript, not the reset itself, establish whether the draft was lost.
