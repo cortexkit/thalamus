@@ -331,40 +331,34 @@ pub(super) async fn observe(
                 error.message
             ),
         }
+        let output = dir.join(format!("{host}-{name}.json"));
+        std::fs::write(&output, serde_json::to_vec_pretty(&sample).map_err(error)?)
+            .map_err(error)?;
         if hold_for_capture {
             subject.release_tool_call(&arguments).await?;
-            through(
-                &mut live,
-                &mut Vec::new(),
-                "the Claude Code run after tool release",
-                |frames| {
-                    frames
-                        .iter()
-                        .any(|frame| frame["event"]["type"] == "run_finished")
-                },
-            )
-            .await?;
-            // Claude Code may replace the reply it wrote in its session file.
-            // Keep the reads from both sides of tool release and check the same
-            // call after completion.
-            sample["read_after_completion"] = request(
-                &route,
-                "session.read",
-                json!({"include_display_facts":true,"media":"descriptors"}),
-            )
-            .await?;
-            if let Err(error) = cursor_sample(subject, handle, session, &opts, live_call).await {
-                eprintln!(
-                    "KIT_BLOCK_ORDER_LATE_CURSOR_UNAVAILABLE {host}: {}",
+            // Claude Code can rewrite the reply in its session file when it
+            // sends the next request, closing the original subscription. Wait
+            // for completion with run.status before reading the reply again.
+            match completed_read(&route, &frames).await {
+                Ok(read) => {
+                    sample["read_after_completion"] = read;
+                    std::fs::write(&output, serde_json::to_vec_pretty(&sample).map_err(error)?)
+                        .map_err(error)?;
+                    if let Err(error) =
+                        cursor_sample(subject, handle, session, &opts, live_call).await
+                    {
+                        eprintln!(
+                            "KIT_BLOCK_ORDER_LATE_CURSOR_UNAVAILABLE {host}: {}",
+                            error.message
+                        );
+                    }
+                }
+                Err(error) => eprintln!(
+                    "KIT_BLOCK_ORDER_LATE_READ_UNAVAILABLE {host}: {}",
                     error.message
-                );
+                ),
             }
         }
-        std::fs::write(
-            dir.join(format!("{host}-{name}.json")),
-            serde_json::to_vec_pretty(&sample).map_err(error)?,
-        )
-        .map_err(error)?;
         match storage_after_gap(subject, handle, &opts).await {
             Ok(gap) => std::fs::write(
                 dir.join(format!("{host}-gap.json")),
@@ -378,6 +372,32 @@ pub(super) async fn observe(
         }
     }
     Ok(Observation::new(live_events(&frames), observed, replays))
+}
+
+async fn completed_read(route: &Route, frames: &[Value]) -> Result<Value, HarnessError> {
+    let run = frames
+        .iter()
+        .find(|frame| frame["event"]["type"] == "run_started")
+        .and_then(|frame| frame["event"]["run_id"].as_str())
+        .ok_or_else(|| error("no run id in the live recording"))?;
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let status = request(route, "run.status", json!({"run_id": run})).await?;
+            match status["state"].as_str() {
+                Some("completed") => break,
+                Some("active" | "pending") => tokio::time::sleep(Duration::from_millis(50)).await,
+                _ => return Err(error(format!("run did not complete: {status}"))),
+            }
+        }
+        request(
+            route,
+            "session.read",
+            json!({"include_display_facts":true,"media":"descriptors"}),
+        )
+        .await
+    })
+    .await
+    .map_err(|_| error("timed out waiting for the run's completed read"))?
 }
 
 async fn cursor_sample(
