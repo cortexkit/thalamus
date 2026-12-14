@@ -46,6 +46,7 @@ impl Failure {
                     | "model_required"
                     | "project_root_not_allowed"
                     | "project_root_missing"
+                    | "invalid_working_directory"
                     | "project_root_not_applied"
                     | "project_root_mismatch"
                     | "bootstrap_invalid"

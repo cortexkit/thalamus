@@ -737,10 +737,22 @@ impl Supervisor {
             return Err(error("pi_session_path_taken"));
         }
         request.launch.private_host_paths = Some(paths);
-        let working_dir = std::fs::canonicalize(&request.launch.project_root)
-            .ok()
-            .filter(|cwd| cwd.is_dir())
-            .ok_or_else(|| error("invalid_working_directory"))?;
+        // Only a missing or non-directory path ends recovery. Other I/O failures
+        // do not establish that the working directory is gone.
+        let working_dir_error = |err: std::io::Error| match err.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                error("invalid_working_directory")
+            }
+            _ => error("pi_start_failed"),
+        };
+        let working_dir =
+            std::fs::canonicalize(&request.launch.project_root).map_err(working_dir_error)?;
+        if !std::fs::metadata(&working_dir)
+            .map_err(working_dir_error)?
+            .is_dir()
+        {
+            return Err(error("invalid_working_directory"));
+        }
         let agent_dir = crate::pi_hosted::sessions::prepare_agent(
             &self.settings.data,
             self.settings.health.as_deref(),

@@ -457,6 +457,55 @@ async fn pi_session_restart_without_hosted_heads_stops_busy_holders_and_parks_th
 }
 
 #[tokio::test]
+async fn pi_session_recovery_settles_a_run_when_its_working_directory_is_gone() {
+    for replace_with_file in [false, true] {
+        let rig = SessionRig::new();
+        let (first, pid, _) = rig.first_prompt().await;
+        rig.journal_prompt(&first, false).await;
+        let run = rig.status("first").await["run_id"].clone();
+        rig.runner.shutdown().await.unwrap();
+        rig.close().await;
+        assert!(!alive(pid));
+
+        let cwd = &first.working_dir;
+        std::fs::remove_dir_all(cwd).unwrap();
+        if replace_with_file {
+            std::fs::write(cwd, "not a directory").unwrap();
+        }
+        let next = Restarted::new(&rig).await;
+        next.runner.set_carry_containment(false);
+        let hosted = start_with(next.settings(&rig));
+        next.runner.recover().await.unwrap();
+
+        let parked = next.runner.session(&rig.reference).unwrap().unwrap();
+        assert_eq!(
+            parked.relaunch_failure.as_deref(),
+            Some("invalid_working_directory"),
+            "the failed relaunch must be recorded instead of deferred: {}",
+            next.runner.recovery_status(),
+        );
+        assert!(parked.parked && parked.ended_reason.is_none() && parked.expired_at.is_none());
+        assert_eq!(next.runner.recovery_status()["pending"], json!([]));
+        let end = open_tests::run_end(&next.runner, &rig.binding, &run).await;
+        assert_eq!(end["state"], "interrupted", "{end}");
+        assert_eq!(end["reason"], "runner_crash", "{end}");
+
+        // The watcher must not relaunch the session even if the directory returns.
+        if replace_with_file {
+            std::fs::remove_file(cwd).unwrap();
+        }
+        std::fs::create_dir(cwd).unwrap();
+        next.runner.sweep().await;
+        next.runner.recover().await.unwrap();
+        assert_eq!(next.runner.recovery_status()["pending"], json!([]));
+        let stored = next.runner.session(&rig.reference).unwrap().unwrap();
+        assert_eq!(stored.launches, parked.launches);
+        assert_eq!(stored.relaunch_failure, parked.relaunch_failure);
+        hosted.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn pi_session_restart_without_survival_resumes_the_run_on_the_same_file() {
     let mut rig = SessionRig::new();
     let (first, pid, _) = rig.first_prompt().await;

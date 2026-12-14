@@ -384,3 +384,36 @@ async fn a_relaunch_refused_for_an_operator_fault_parks_its_session_at_once() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn recovery_retries_a_transient_relaunch_failure_after_backoff() {
+    let mut f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    f.call(&binding, "session.send", send("work on it", "first"))
+        .await
+        .unwrap();
+    f.host.forget();
+    f.restart();
+
+    let refusal = json!({"error": "pi_start_failed"});
+    *f.host.refuse.lock().unwrap() = Some(refusal.clone());
+    f.runner.recover().await.unwrap();
+    let retry = &f.runner.recovery_status()["pending"][0];
+    assert_eq!(retry["session_ref"], reference);
+    assert_eq!(retry["last_error"], "pi_start_failed");
+    assert_eq!(retry["attempts"], 1);
+
+    *f.host.refuse.lock().unwrap() = Some(refusal);
+    f.runner.sweep().await;
+    assert!(f.host.refuse.lock().unwrap().is_some());
+    tokio::time::advance(Duration::from_secs(5)).await;
+    f.runner.sweep().await;
+    assert!(f.host.refuse.lock().unwrap().is_none());
+    assert_eq!(f.runner.recovery_status()["pending"][0]["attempts"], 2);
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    f.runner.sweep().await;
+    assert_eq!(f.runner.recovery_status()["pending"], json!([]));
+    assert!(f.runner.recovery_ready(&reference).is_ok());
+}
