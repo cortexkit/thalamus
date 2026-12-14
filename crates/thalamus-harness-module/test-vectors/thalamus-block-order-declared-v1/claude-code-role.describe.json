@@ -38,6 +38,7 @@
     "notice_with_speaks_for",
     "notice_keep",
     "tag_read",
+    "tag_read_history",
     "turn_directives",
     "rich_ui_stamp",
     "interrupt",

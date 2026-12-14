@@ -2,15 +2,15 @@
   "head": {
     "session": "a2581e1e50404485",
     "sub_index": 0,
-    "wal_seq": 10
+    "wal_seq": 9
   },
   "history_version": 0,
-  "incarnation": "inc_7602e7e3e150405c953e0debb0b656d0",
+  "incarnation": "inc_28e883820ae54e6791a7be7d7f9cfda4",
   "messages": [
     {
-      "completed_at": 1797240528184,
-      "created_at": 1797240527451,
-      "digest": "42ba0e54512ca27fd8b2b09d86ad7d82b42c0ee777b9f2e823ec4d56ce46c0af",
+      "completed_at": 1797256200202,
+      "created_at": 1797256199585,
+      "digest": "70d4811c9645b72212f951450c54fb958f706d39ac67cfd04de2ef1c54771399",
       "message": {
         "agent": "build",
         "content": [
@@ -42,16 +42,16 @@
               "status": "completed"
             },
             "time": {
-              "completed": 1797240528167,
-              "created": 1797240527526,
-              "ran": 1797240527531
+              "completed": 1797256200195,
+              "created": 1797256199621,
+              "ran": 1797256199623
             },
             "type": "tool"
           }
         ],
         "cost": 0,
         "finish": "tool-calls",
-        "id": "msg_273e219c5001NP5wkEvym6eKmy",
+        "id": "msg_274d13d64001GbtAgbkCaA7rni",
         "model": {
           "id": "script-1",
           "providerID": "conformance-anthropic",
@@ -64,10 +64,10 @@
           "start": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
         },
         "time": {
-          "completed": 1797240528184,
-          "created": 1797240527451,
-          "firstToken": 1797240527510,
-          "streamed": 1797240528157
+          "completed": 1797256200202,
+          "created": 1797256199585,
+          "firstToken": 1797256199613,
+          "streamed": 1797256200191
         },
         "tokens": {
           "cache": {
@@ -80,7 +80,7 @@
         },
         "type": "assistant"
       },
-      "mid": "msg_273e219c5001NP5wkEvym6eKmy",
+      "mid": "msg_274d13d64001GbtAgbkCaA7rni",
       "ordinal": 2,
       "part_digests": [
         {
@@ -92,7 +92,7 @@
           "part": "1"
         },
         {
-          "digest": "8644e09c4e7b94e182b836b4b1468f79254f68259dc34c7ff64120387ae23212",
+          "digest": "476fc9a8f8c1c433f4671fdf2be7108ed2a8d705afaf8ecdc38cdb929d7df8be",
           "part": "2"
         }
       ],
@@ -117,14 +117,14 @@
         "run_id": "run_73e1dce70a2e1dcde3a8e97c"
       },
       "time": {
-        "completed": 1797240528184,
-        "created": 1797240527451,
-        "firstToken": 1797240527510,
-        "streamed": 1797240528157
+        "completed": 1797256200202,
+        "created": 1797256199585,
+        "firstToken": 1797256199613,
+        "streamed": 1797256200191
       },
       "tool_calls": [
         {
-          "call_key": "msg_273e219c5001NP5wkEvym6eKmy/call_ordered",
+          "call_key": "msg_274d13d64001GbtAgbkCaA7rni/call_ordered",
           "dispatched_to": "conformance-tools",
           "indeterminate": false,
           "tool_call_id": "call_ordered"
@@ -132,14 +132,14 @@
       ],
       "tool_times": [
         {
-          "call_key": "msg_273e219c5001NP5wkEvym6eKmy/call_ordered",
-          "finished_at": 1797240528167,
+          "call_key": "msg_274d13d64001GbtAgbkCaA7rni/call_ordered",
+          "finished_at": 1797256200195,
           "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
-          "started_at": 1797240527531,
+          "started_at": 1797256199623,
           "tool_call_id": "call_ordered"
         }
       ],
-      "written_at": 1797240527451
+      "written_at": 1797256199585
     }
   ],
   "next_from_ordinal": 3

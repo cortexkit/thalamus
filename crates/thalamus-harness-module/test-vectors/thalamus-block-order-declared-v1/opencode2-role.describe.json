@@ -60,6 +60,7 @@
     "notice_with_speaks_for",
     "notice_keep",
     "tag_read",
+    "tag_read_history",
     "history_intake",
     "call_yield",
     "notice_yield",

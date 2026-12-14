@@ -5,10 +5,10 @@
     "wal_seq": 5
   },
   "history_version": 0,
-  "incarnation": "inc_d5d5c8b83611472c85ba5f5e0757a8d7",
+  "incarnation": "inc_0c7e2bf554334493b3d638d4e2492eea",
   "messages": [
     {
-      "completed_at": 1797240008909,
+      "completed_at": 1797257037174,
       "digest": "65ccd499f596875bdd739f85d5bd7014fbd6147285d83ee50f58e0663fb69d93",
       "message": {
         "content": [
@@ -79,11 +79,11 @@
         {
           "call_key": "msg_conformance_3/call_ordered",
           "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
-          "started_at": 1797240009602,
+          "started_at": 1797257037890,
           "tool_call_id": "call_ordered"
         }
       ],
-      "written_at": 1797240009589
+      "written_at": 1797257037864
     }
   ]
 }
