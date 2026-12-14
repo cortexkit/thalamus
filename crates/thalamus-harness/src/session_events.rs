@@ -6,17 +6,16 @@
 //! `crates/thalamus-harness/tests/vectors/session-events-v1.json`.
 //!
 //! The guarantees are carried by the types, not by convention:
-//! - free-form payloads are not part of the schema. String fields other than enum tags
-//!   have validated shapes (`SessionRef`, `TurnToken`, `ScopeOwner`, `ScopeRef`, `Detail`);
-//!   validation checks the shape, not whether a caller put sensitive data in a token;
+//! - free-form payloads are not part of the schema. Correlation keys, scope tokens and
+//!   `Detail` have validated shapes; the optional turn-end references are opaque ids;
 //! - a turn's ending is one enum (`Ending`), so a failed turn without an error class, or an
 //!   error class on a turn that did not fail, cannot be built, encoded or decoded;
 //! - decoding refuses unknown fields and unknown enum values, so a consumer never acts on a
 //!   value this version does not define.
 //!
-//! The bound session id is an input to `session_ref`. In the harness module's events the
-//! runner's run id is an input to `turn_id`. Neither id is a separate wire field, and
-//! the project root is not an input to either hash.
+//! The bound session id is an input to `session_ref` and can also appear on `turn_ended`.
+//! In the harness module's events the runner's run id is an input to `turn_id` but never
+//! appears directly. The project root is not an input to either hash.
 pub use crate::contract::ExitReason;
 use crate::contract::{
     AdapterEvent, AdapterEventKind, FactSource, HarnessIdentity, Quality as AdapterQuality,

@@ -242,16 +242,18 @@ who can guess a session id can compute the value for that session.
 ## Privacy
 
 Events never carry message text, tool names or arguments, credentials, error messages, or
-paths. In Thalamus's turn events, the runner's bound session id is an input to `session_ref`,
-never a separate field. The project root and native turn id are not inputs to either key. Every
-string field has a closed shape (the two hashes, the scope owner and ref, and `detail`),
-and a value outside its shape cannot be encoded or decoded.
+paths. A `turn_ended` can carry the runner's bound session id and two stored message ids as
+opaque references. These ids don't grant access to chat history; reading the messages still
+requires the same authorization. The project root is not an input to either correlation
+key. Neither event bodies nor their references carry the runner's private host session id
+when it differs from the bound id.
 
 ## Decoding
 
 Decoders refuse unknown fields, unknown enum values, a missing `scope` key, a failed turn
-without `error_class`, an `error_class` or `detail` on a turn that did not fail, and any
-string outside its shape. A consumer never has to guess what an unfamiliar value means.
+without `error_class`, an `error_class` or `detail` on a turn that did not fail, and a
+correlation key, scope token, or `detail` outside its shape. The optional chat references
+are strings as served by the runner, not hashes.
 
 ## Versioning
 
