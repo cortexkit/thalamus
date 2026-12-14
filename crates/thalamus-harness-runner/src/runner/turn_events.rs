@@ -87,7 +87,9 @@ fn notices_with_references(
                     ended.session = Some(session.session.clone());
                     if let Some(run) = run_record(run_id) {
                         ended.start_message = run.start_message;
-                        ended.first_reply = run.first_reply;
+                        ended.first_reply = run.first_reply.filter(|mid| {
+                            cortexkit_role_llm_runner::step_events::valid_message_id(mid)
+                        });
                     }
                 }
                 Notice::new(

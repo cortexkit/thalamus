@@ -348,6 +348,83 @@ async fn step_message_id_matches_the_claude_reply_served_by_session_read() {
     assert_eq!(hint.message_id.as_deref(), reply["mid"].as_str());
 }
 
+#[tokio::test]
+async fn turn_ended_names_the_provider_mid_after_a_claude_code_rekey() {
+    let user = says("user", "Please reply");
+    let mid = "msg_rekeyed";
+    let mut answer: Value = serde_json::from_str(&facts_row(
+        mid,
+        says("assistant", "Reply")["content"].clone(),
+        1,
+        "end_turn",
+        11,
+        7,
+    ))
+    .unwrap();
+    answer["requestRef"] = json!("rekey-request");
+    let text = format!(
+        "{}\n{}\n{answer}\n",
+        json!({"type":"user","message":user}),
+        request("rekey-request", None, 0, &[&user]),
+    );
+    let rig = Rig::named(&text, Some("rekey-turn-reference")).await;
+    let reference = rig.reference();
+    let run_id = "rekey-run";
+    own_fact_turn_as(&rig, &user, run_id);
+    crate::claude_code::host::HASH_IDS
+        .lock()
+        .unwrap()
+        .insert(reference.clone());
+    rig.catch_up().await;
+    crate::claude_code::host::HASH_IDS
+        .lock()
+        .unwrap()
+        .remove(&reference);
+
+    let entry = rig
+        .journal_entries()
+        .into_iter()
+        .find(|entry| entry.mid == mid)
+        .unwrap();
+    assert_ne!(entry.hash_mid, mid);
+    let first: RunRecord = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| Ok(tx.run_state(run_id)?.unwrap()))
+        .unwrap();
+    assert_eq!(first.first_reply.as_deref(), Some(entry.hash_mid.as_str()));
+
+    rig.catch_up().await;
+    let page = rig
+        .call("session.read", json!({"from_ordinal":0,"limit":20}))
+        .await;
+    let ids = mids(&page);
+    assert!(!ids.contains(&entry.hash_mid), "{page}");
+    let served = ids.iter().find(|id| id.as_str() == mid).unwrap();
+
+    let publisher = crate::session_events::Publisher::open(
+        rig._f.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    rig.runner
+        .store
+        .write(&reference, |tx| {
+            let mut run: RunRecord = tx.run_state(run_id)?.unwrap();
+            run.state = "completed".into();
+            tx.put_run_state(run_id, &run)?;
+            tx.event(json!({"event":"run_ended","run_id":run_id,"state":run.state}));
+            Ok(())
+        })
+        .unwrap();
+    let (notice, _) =
+        crate::runner::turn_reference_samples::turn_end(&publisher, &rig.binding, &json!(run_id))
+            .await;
+    let body: Value = serde_json::from_str(&notice.body).unwrap();
+    assert_eq!(body["first_reply"], served.as_str(), "{body}");
+}
+
 /// Window ingest, `session.read` and `session.history` (raw and display) name every
 /// entry by the id the host gave it, and serve the body read back from the file.
 #[tokio::test]

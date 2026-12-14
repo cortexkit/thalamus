@@ -699,8 +699,8 @@ impl Runner {
                     // A step counted under the id its message had before is the same
                     // step stored again: it isn't counted twice.
                     for (mid, earlier) in *earlier {
-                        if mid != earlier && moving.removed(earlier).is_some() {
-                            tx.count_step_as(earlier, mid)?;
+                        if let Some(removed) = moving.removed(earlier).filter(|_| mid != earlier) {
+                            tx.count_step_as(earlier, mid, removed.run_id.as_deref())?;
                         }
                     }
                     super::lineage::rewrite_step(

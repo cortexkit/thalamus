@@ -115,13 +115,29 @@ impl Tx<'_> {
     /// id (a Claude Code answer first stored under its content hash, now under its
     /// provider message id), so storing it again counts nothing. The mark under `earlier`
     /// stays, so a message stored later under that id doesn't count the step again
-    /// either. Whether `mid` was newly marked.
-    pub(crate) fn count_step_as(&self, earlier: &str, mid: &str) -> rusqlite::Result<bool> {
+    /// either. If this was the run's first reply, its reference follows the stored entry
+    /// to the id readers now see. Returns whether `mid` was newly marked.
+    pub(crate) fn count_step_as(
+        &self,
+        earlier: &str,
+        mid: &str,
+        run: Option<&str>,
+    ) -> rusqlite::Result<bool> {
         let marked = self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_usage_step(session_ref,mid)
              SELECT session_ref,?3 FROM harness_runner_usage_step WHERE session_ref=?1 AND mid=?2",
             params![self.session_ref, earlier, mid],
         )?;
+        if let Some(run) = run {
+            self.tx
+                .prepare_cached(
+                    "UPDATE harness_runner_run
+                 SET record=json_set(record,'$.first_reply',?3),
+                     summary=json_set(summary,'$.first_reply',?3)
+                 WHERE session_ref=?1 AND run_id=?4 AND json_extract(summary,'$.first_reply')=?2",
+                )?
+                .execute(params![self.session_ref, earlier, mid, run])?;
+        }
         Ok(marked > 0)
     }
 
