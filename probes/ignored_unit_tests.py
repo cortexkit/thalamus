@@ -134,6 +134,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::moved_script_marker::real_opencode2_a_moved_head_with_a_script_marker",
     # A marker OpenCode holds but the kept window missed must still answer its rows.
     "thalamus-harness-module runner::tests_opencode2_real::marker_after_cut_reply::real_opencode2_a_marker_after_a_killed_servers_reply_answers_its_rows",
+    "thalamus-harness-module runner::tests_opencode2_real::marker_interrupted::real_opencode2_an_interrupted_marker_is_replaced_under_a_new_id",
     "thalamus-harness-module runner::tests_opencode2_real::marker_unseen::real_opencode2_a_marker_the_kept_window_missed_still_answers_its_rows",
     # Private pinned hosts expose the effective bootstrap config/runtime; no operator state or quota.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",
