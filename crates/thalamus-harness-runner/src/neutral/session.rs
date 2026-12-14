@@ -1110,6 +1110,10 @@ impl Compaction {
     /// its text only when it writes it ([`Self::marker_to_write`]). `new_id` mints the id
     /// of the host's marker message.
     ///
+    /// `failed` are the ids of markers the host started and ended unwritten. A host keeps
+    /// such an id, and refuses a second marker under it, so an awaited marker whose id is
+    /// among them is asked for again at once under a new id.
+    ///
     /// A finished marker the runner didn't ask for may already stand for the cut:
     /// `standing` finds one for a cut and checkpoint among the host's messages (a move
     /// script writes one where a moved session's view cuts, so the session's first turn
@@ -1125,6 +1129,7 @@ impl Compaction {
         &self,
         session_ref: &str,
         markers: &[String],
+        failed: &[String],
         entries: &[Entry],
         window: Option<&WindowBase>,
         now_ms: u64,
@@ -1170,7 +1175,11 @@ impl Compaction {
                     pending.version = version;
                     pending.through = through;
                     pending.checkpoint = checkpoint;
-                    let retry = pending.asked_at_ms + MARKER_RETRY_MS <= now_ms;
+                    let refused = failed.contains(&pending.id);
+                    if refused {
+                        pending.id = new_id();
+                    }
+                    let retry = refused || pending.asked_at_ms + MARKER_RETRY_MS <= now_ms;
                     if retry {
                         pending.asked_at_ms = now_ms;
                     }

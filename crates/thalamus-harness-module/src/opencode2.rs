@@ -3698,6 +3698,15 @@ impl Host for Opencode2Host {
             .collect()
     }
 
+    /// OpenCode keeps a failed marker (one a server stop interrupted, say) under its id and
+    /// answers `409` to a second compaction asked for under that id.
+    fn failed_markers(&self, rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["type"] == "compaction" && row["status"] == "failed")
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect()
+    }
+
     /// A finished marker whose checkpoint (the metadata the plugin's compaction hook
     /// writes, and a move script writes the same way) names this cut and checkpoint.
     fn standing_marker(&self, rows: &[Row], through: &str, checkpoint: u64) -> Option<String> {

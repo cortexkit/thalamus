@@ -349,6 +349,7 @@ async fn large_views_notice_pass_cpu() {
             .marker_due(
                 "s1",
                 &[],
+                &[],
                 &entries,
                 None,
                 100,
@@ -2121,6 +2122,7 @@ async fn a_marker_whose_view_was_dropped_is_not_written_and_is_asked_for_again()
         .marker_due(
             "s1",
             &[],
+            &[],
             &entries,
             None,
             1_000,
@@ -2160,6 +2162,7 @@ async fn a_marker_whose_view_was_dropped_is_not_written_and_is_asked_for_again()
         .marker_due(
             "s1",
             &[],
+            &[],
             &entries,
             None,
             2_000,
@@ -2170,6 +2173,59 @@ async fn a_marker_whose_view_was_dropped_is_not_written_and_is_asked_for_again()
         .unwrap()
         .expect("a marker is asked for again");
     assert_eq!((again.id.as_str(), again.version), ("second", 2));
+}
+
+/// A marker the host started and ended unwritten (a server stop interrupted it) keeps its
+/// id in the host, which refuses a second marker under that id: the runner asks again at
+/// once under a new id, without waiting out the retry interval.
+#[tokio::test]
+async fn a_marker_the_host_failed_is_asked_for_again_under_a_new_id() {
+    let (_dir, compaction) = compaction();
+    let entries = entries();
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(cutting(1, "a1")),
+            ..Default::default()
+        },
+    );
+    let asked = |failed: Vec<String>, at: u64, id: &'static str| {
+        let compaction = &compaction;
+        let entries = &entries;
+        async move {
+            compaction
+                .marker_due(
+                    "s1",
+                    &[],
+                    &failed,
+                    entries,
+                    None,
+                    at,
+                    || id.into(),
+                    |_, _| None,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let first = asked(vec![], 1_000, "first")
+        .await
+        .expect("a marker is due");
+    assert_eq!(first.id, "first");
+    // Still awaited, and not failed: not asked again before the retry interval.
+    assert_eq!(asked(vec![], 2_000, "unused").await, None);
+    // The host shows it failed: asked again at once, under a new id.
+    let again = asked(vec!["first".into()], 3_000, "second")
+        .await
+        .expect("a failed marker is asked for again");
+    assert_eq!((again.id.as_str(), again.version), ("second", 1));
+    assert_eq!(
+        compaction.marker_to_write("s1").unwrap(),
+        super::MarkerWrite::Write(again)
+    );
+    // The failed id stays in the host's transcript; the new one isn't asked for again
+    // before its own retry interval.
+    assert_eq!(asked(vec!["first".into()], 4_000, "third").await, None);
 }
 
 /// A marker the host already holds for the applied view's cut and checkpoint (one a move
@@ -2191,6 +2247,7 @@ async fn a_marker_already_standing_for_the_cut_is_taken_and_none_is_asked_for() 
     let due = compaction
         .marker_due(
             "s1",
+            &[],
             &[],
             &entries,
             None,
@@ -2232,6 +2289,7 @@ async fn a_marker_already_standing_for_the_cut_is_taken_and_none_is_asked_for() 
         .marker_due(
             "s1",
             &[],
+            &[],
             &entries,
             None,
             2_000,
@@ -2255,6 +2313,7 @@ async fn a_marker_already_standing_for_the_cut_is_taken_and_none_is_asked_for() 
     let asked = fresh
         .marker_due(
             "s1",
+            &[],
             &[],
             &entries,
             None,
@@ -2292,6 +2351,7 @@ async fn no_marker_is_asked_for_at_a_cut_before_a_moved_sessions_own() {
             .marker_due(
                 "s1",
                 &[],
+                &[],
                 &entries,
                 None,
                 1_000,
@@ -2323,6 +2383,7 @@ async fn no_marker_is_asked_for_at_a_cut_before_a_moved_sessions_own() {
     compaction
         .marker_due(
             "s1",
+            &[],
             &[],
             &entries,
             None,

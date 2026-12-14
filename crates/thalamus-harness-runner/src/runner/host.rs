@@ -856,6 +856,12 @@ pub trait Host: std::any::Any + Send + Sync {
     fn written_markers(&self, _rows: &[crate::runner::store::harness_content::Row]) -> Vec<String> {
         Vec::new()
     }
+    /// The ids of the compaction markers among `rows` that the host started and that
+    /// ended without being written. A host that keeps such a marker's id refuses a second
+    /// marker under it, so the runner asks again under a new id.
+    fn failed_markers(&self, _rows: &[crate::runner::store::harness_content::Row]) -> Vec<String> {
+        Vec::new()
+    }
     /// The id of a finished compaction marker among `rows` that already stands for a cut
     /// through message `through` with numbering checkpoint `checkpoint`, though the
     /// runner never asked for it: the marker a move script writes when it places a moved

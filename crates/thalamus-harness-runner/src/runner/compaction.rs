@@ -1598,11 +1598,13 @@ impl Runner {
         // due.
         let host = self.host_for(&session)?;
         let markers = host.written_markers(&rows);
+        let failed = host.failed_markers(&rows);
         let due = compaction
             .sessions
             .marker_due(
                 session_ref,
                 &markers,
+                &failed,
                 &entries,
                 window.as_ref(),
                 self.now(),
