@@ -77,6 +77,9 @@ loader=''
 if [[ -n "${KIT_LOADER:-}" ]]; then
     loader='export KIT_LOADER=1'
 fi
+# KIT_HOST picks the host the shards run (OpenCode 2 when unset). To run several hosts at
+# once, give each its own KIT_SHARD_ROOT.
+printf -v host '%q' "${KIT_HOST:-opencode2}"
 # KIT_OPENCODE_VERSION picks the OpenCode 2 release the shards fetch (2.5.1 when unset).
 opencode=''
 if [[ -n "${KIT_OPENCODE_VERSION:-}" ]]; then
@@ -91,7 +94,7 @@ for ((index=1; index<=shards; index++)); do
     inner="$(printf '%s\n' \
         'set -euo pipefail' \
         "test \"\$(git rev-parse HEAD)\" = $quoted_sha" \
-        'export CARGO_NET_OFFLINE=false KIT_HOST=opencode2' \
+        "export CARGO_NET_OFFLINE=false KIT_HOST=$host" \
         "$loader" \
         "$opencode" \
         "KIT_SUBCONSCIOUS_SOURCE=\"\$(cd $sibling && pwd -P)\"; export KIT_SUBCONSCIOUS_SOURCE" \

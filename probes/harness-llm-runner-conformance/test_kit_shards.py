@@ -98,6 +98,16 @@ class Reports(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 kit.collect("evidence", "filtered.log", "0")
 
+    def test_one_deliberate_crash_per_case_is_not_counted(self):
+        crash = ("run-x/suite/{}/data/cortexkit/run/logs/subc.log: WARN subc: supervised "
+                 "module exited abnormally (crash) module_id=thalamus-harness")
+        deliberate = crash.format("plan_mid_run_apply_restart")
+        other = crash.format("main")
+        self.assertEqual(kit.abnormal_exits(deliberate), 0)
+        self.assertEqual(kit.abnormal_exits(deliberate + "\n" + deliberate), 1)
+        self.assertEqual(kit.abnormal_exits(deliberate + "\n" + other), 1)
+        self.assertEqual(kit.abnormal_exits(other), 1)
+
 
 class Arguments(unittest.TestCase):
     def test_malformed_sha_is_rejected_before_git_or_filesystem_access(self):

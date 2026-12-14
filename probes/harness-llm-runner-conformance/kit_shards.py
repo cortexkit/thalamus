@@ -13,6 +13,9 @@ import sys
 CASE = r"[A-Za-z_][A-Za-z_0-9]*"
 PACKET = "KIT_SHARD_EVIDENCE "
 OUTCOMES = ("PASS", "FAIL", "SKIP", "N/A")
+# Cases that replace the module with a crash on purpose (`RestartMode::Crash`, in
+# tests/support/plan_mid_run.rs), so the daemon logs one abnormal exit each run.
+DELIBERATE_CRASH_CASES = ("plan_mid_run_apply_restart",)
 
 
 def inventory(text):
@@ -188,6 +191,22 @@ def preflight(sha, shards, root, subconscious, gaps_path):
             raise ValueError(f"worktree has tracked changes: {path}")
 
 
+def abnormal_exits(trace):
+    """Count module exits the daemon logged as abnormal, leaving out the one kill each
+    deliberate-crash case makes itself. A second abnormal exit in such a case still counts."""
+    count = 0
+    allowed = dict.fromkeys(DELIBERATE_CRASH_CASES, 1)
+    for line in trace.splitlines():
+        if "exited abnormally" not in line:
+            continue
+        case = re.search(r"/suite/([^/]+)/", line)
+        if case and allowed.get(case.group(1), 0) > 0:
+            allowed[case.group(1)] -= 1
+            continue
+        count += 1
+    return count
+
+
 def collect(evidence, log, filtered_exit):
     root = Path(evidence)
     text = Path(log).read_text(errors="replace")
@@ -201,8 +220,7 @@ def collect(evidence, log, filtered_exit):
     packet = {
         "commit": git("rev-parse", "HEAD"),
         "report": (root / "kit-report.txt").read_text(),
-        "abnormal_exits": sum("exited abnormally" in line for line in
-                              (root / "cut-trace.log").read_text().splitlines()),
+        "abnormal_exits": abnormal_exits((root / "cut-trace.log").read_text()),
         "cases_executed": int(marker("FILTERED_KIT_CASES_EXECUTED")),
         "filtered_result": marker("FILTERED_KIT_RESULT"),
         "suite_exit": int(marker("FILTERED_KIT_SUITE_EXIT")),
