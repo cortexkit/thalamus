@@ -1382,7 +1382,7 @@ export function createThalamus({
     // Every request's output cap (runner contract §9.3.1): the run's, never above the
     // model's own limit, which OpenCode puts here first; the runner's default where
     // OpenCode puts none.
-    event.options = withOutputCap(event.options, surface.limits?.max_output_tokens);
+    event.options = withOutputCap(event.options, surface.limits?.max_output_tokens, surface.limits?.output_exact === true);
     event.tools = planned;
     lap("tools");
     // Images an earlier last resort replaced go out as their notes again, as they did
@@ -1439,7 +1439,7 @@ export function createThalamus({
     event.messages = asRequestMessages(messages);
     // A note whose message is among those already sent was placed when that one was.
     timing.missing = missing.filter((after) => !prepared.holds(after));
-    event.options = withOutputCap(event.options, surface.limits?.max_output_tokens);
+    event.options = withOutputCap(event.options, surface.limits?.max_output_tokens, surface.limits?.output_exact === true);
     // The media measure is the kept request's plus that of the messages appended to it.
     const limits = mediaLimits.get(event.sessionID);
     const joined = limits !== undefined && prepared.media?.key === limitsKey(limits)
@@ -1751,7 +1751,7 @@ export function createThalamus({
       if (!answer || !("managed" in answer) || answer.managed !== true) throw failure("fork_not_asking");
       if (typeof answer.refused === "string") throw failure(answer.refused);
     }
-    const options = withOutputCap(event.options, fork.limits?.max_output_tokens);
+    const options = withOutputCap(event.options, fork.limits?.max_output_tokens, fork.limits?.output_exact === true);
     event.system = base.head.system as SessionContext["system"];
     const asked = forkQuestionMessages(event.messages, new Set([...fork.branch, fork.question]), fork.question, surface.effort, surface.framing);
     if (!asked) throw failure("thalamus_fork_effort_unplaced");

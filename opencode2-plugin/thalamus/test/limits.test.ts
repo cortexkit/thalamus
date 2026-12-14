@@ -25,3 +25,14 @@ test("a value that isn't a positive integer counts as none", () => {
   assert.deepEqual(withOutputCap({ maxTokens: -1 }, 2.5), { maxTokens: DEFAULT_MAX_OUTPUT_TOKENS });
   assert.deepEqual(withOutputCap({ maxTokens: 0 }, 19), { maxTokens: 19 });
 });
+
+test("a cap routing resolved is the request's output exactly, above OpenCode's own too", () => {
+  assert.deepEqual(withOutputCap({ maxTokens: 32_000 }, 128_000, true), { maxTokens: 128_000 });
+  assert.deepEqual(withOutputCap({ maxTokens: 32_000 }, 16_000, true), { maxTokens: 16_000 });
+  const exact = { maxTokens: 64_000, temperature: 1 };
+  assert.equal(withOutputCap(exact, 64_000, true), exact);
+  assert.deepEqual(withOutputCap({}, 64_000, true), { maxTokens: 64_000 });
+  // Exact without a valid cap changes nothing: OpenCode's own cap, or the default.
+  assert.deepEqual(withOutputCap({ maxTokens: 1024 }, undefined, true), { maxTokens: 1024 });
+  assert.deepEqual(withOutputCap({}, 0, true), { maxTokens: DEFAULT_MAX_OUTPUT_TOKENS });
+});

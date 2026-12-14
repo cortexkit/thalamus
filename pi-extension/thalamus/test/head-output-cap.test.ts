@@ -65,3 +65,19 @@ test("an_openai_compatible_reasoning_budget_keeps_1024_answer_tokens", () => {
   assert.deepEqual(capPayload({ max_tokens: 32_000, thinking_token_budget: 1_000 }, 8_000),
     { max_tokens: 8_000, thinking_token_budget: 1_000 });
 });
+
+test("a_routed_cap_sets_each_carried_field_exactly_raising_too", () => {
+  const capped = capPayload({ max_tokens: 32_000, messages }, 128_000, true)!;
+  assert.equal(capped.max_tokens, 128_000);
+  assert.equal(capped.messages, messages);
+  assert.equal(capPayload({ max_tokens: 64_000 }, 32_000, true)!.max_tokens, 32_000, "it lowers too");
+  assert.equal(capPayload({ max_tokens: 64_000 }, 64_000, true), undefined, "already exact");
+  assert.equal(capPayload({ messages }, 64_000, true), undefined, "a field the payload leaves out stays out");
+  const google = { contents: [], generationConfig: { maxOutputTokens: 8_192 } };
+  assert.deepEqual(capPayload(google, 65_536, true)!.generationConfig, { maxOutputTokens: 65_536 });
+  assert.equal(capPayload({ max_output_tokens: 8_000 }, 100_000, true)!.max_output_tokens, 100_000);
+  // A manual thinking budget still fits under the raised ceiling, unchanged.
+  const thinking = { max_tokens: 32_000, thinking: { type: "enabled", budget_tokens: 16_000 } };
+  assert.deepEqual(capPayload(thinking, 64_000, true), { max_tokens: 64_000, thinking: { type: "enabled", budget_tokens: 16_000 } });
+  assert.equal(capPayload({ max_tokens: 32_000 }, 128_000), undefined, "a cap that isn't routed only lowers");
+});

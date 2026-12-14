@@ -102,12 +102,16 @@ export function registerManagedHead(pi: ExtensionAPI, {
   };
   // Each session's run output cap (llm-runner `max_output_tokens`), from the module's
   // answer at the run's start and to each request that asked, for the routing handle's
-  // `max_output_tokens()`. An answer naming none clears it.
+  // `max_output_tokens()`. An answer naming none clears it. `exactCaps` holds the sessions
+  // whose cap routing resolved (`output_exact`): their requests ask for exactly the cap.
   const outputCaps = new Map<string, number>();
+  const exactCaps = new Set<string>();
   const keepLimits = (id: string, limits: unknown) => {
     const cap = validOutputCap(limits);
     if (cap === null) outputCaps.delete(id);
     else outputCaps.set(id, cap);
+    if (cap !== null && (limits as { output_exact?: unknown }).output_exact === true) exactCaps.add(id);
+    else exactCaps.delete(id);
   };
   // Each session's media limits (head/media.ts), from the module's answer at the run's
   // start and to each request it answered in full. An answer naming none clears them.
@@ -212,7 +216,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   pi.on("before_provider_request", (event, ctx) => {
     const id = ctx?.sessionManager?.getSessionId?.();
     const cap = managed.session(id) ? outputCaps.get(id!) : undefined;
-    return cap === undefined ? undefined : capPayload(event.payload, cap);
+    return cap === undefined ? undefined : capPayload(event.payload, cap, exactCaps.has(id!));
   });
 
   function create(session: HeadSession & { sessionID: string }) {
@@ -403,6 +407,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     planNotes.delete(id);
     caches.delete(id);
     outputCaps.delete(id);
+    exactCaps.delete(id);
     mediaLimits.delete(id);
     asks.forget(id);
     kept.forget(id);

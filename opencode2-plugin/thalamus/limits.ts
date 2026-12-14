@@ -18,10 +18,14 @@ function positive(value: unknown): number | undefined {
 
 // The request's options with its output cap: the run's cap, never above what OpenCode put
 // there (the model's own limit); OpenCode's value when the run set none; the default when
-// neither did. Returns `options` itself when its cap is already that.
-export function withOutputCap(options: Options, runCap: unknown): Options {
+// neither did. A cap routing resolved for the run (`exact`) is the request's output
+// exactly: routing already holds it within the model's catalog limit, and OpenCode's own
+// figure is at most 32,000 whatever the model allows. Returns `options` itself when its
+// cap is already that.
+export function withOutputCap(options: Options, runCap: unknown, exact = false): Options {
   const own = positive(options?.maxTokens);
   const cap = positive(runCap);
-  const bound = cap === undefined ? own ?? DEFAULT_MAX_OUTPUT_TOKENS : own === undefined ? cap : Math.min(own, cap);
+  const bound =
+    cap === undefined ? own ?? DEFAULT_MAX_OUTPUT_TOKENS : exact || own === undefined ? cap : Math.min(own, cap);
   return bound === options?.maxTokens ? options : { ...options, maxTokens: bound };
 }

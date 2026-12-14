@@ -7,7 +7,8 @@
 // the cap in `before_provider_request`, the last point where an extension can change the
 // request, and keeps the rule Pi's own builders follow when given a smaller limit: an
 // Anthropic manual thinking budget leaves 1,024 tokens for the answer, and is left out
-// when less than Anthropic's 1,024-token minimum would remain.
+// when less than Anthropic's 1,024-token minimum would remain. A cap routing resolved for
+// the run is exact: the field is set to it, raised as well as lowered.
 //
 // The field is recognised by the request's shape, not by Pi's `api` name: a sign-in
 // plugin can register its own stream under a built-in api name and build a request of a
@@ -38,11 +39,13 @@ function count(value: unknown): number | undefined {
 }
 
 // `holder` with `field` lowered to `cap` (never below `floor`) when it is set and
-// higher, as a copy; `holder` itself when nothing changes.
-function lowered(holder: Json, field: string, cap: number, floor = 1): Json {
+// higher, as a copy; `holder` itself when nothing changes. With `exact`, a set field is
+// moved to `cap` whether that lowers or raises it.
+function lowered(holder: Json, field: string, cap: number, floor = 1, exact = false): Json {
   const current = count(holder[field]);
   const limit = Math.max(cap, floor);
-  return current !== undefined && limit < current ? { ...holder, [field]: limit } : holder;
+  const change = current !== undefined && (exact ? limit !== current : limit < current);
+  return change ? { ...holder, [field]: limit } : holder;
 }
 
 // `holder` with its Anthropic manual thinking budget fitted under `ceiling` as Pi's
@@ -70,13 +73,16 @@ function nested(request: Json, key: string, change: (holder: Json) => Json): Jso
 }
 
 // `payload` with every output field it carries lowered to `cap`, or `undefined` when
-// nothing needed lowering. The payload passed in is never changed.
-export function capPayload(payload: unknown, cap: number): Json | undefined {
+// nothing needed lowering. A cap routing resolved (`exact`) sets each field the payload
+// carries to the cap, raising it too: routing holds it within the model's catalog limit,
+// and the request asks for exactly that. A field the payload leaves out stays out. The
+// payload passed in is never changed.
+export function capPayload(payload: unknown, cap: number, exact = false): Json | undefined {
   const original = object(payload);
   if (original === undefined || count(cap) === undefined) return undefined;
   let request = original;
   // Anthropic Messages (and its manual thinking), OpenAI Chat Completions, Mistral.
-  for (const field of ["max_tokens", "max_completion_tokens", "maxTokens"]) request = lowered(request, field, cap);
+  for (const field of ["max_tokens", "max_completion_tokens", "maxTokens"]) request = lowered(request, field, cap, 1, exact);
   request = fitted(request, count(request.max_tokens));
   // An OpenAI-compatible server's separate reasoning budget shares the response ceiling.
   // As in Pi's builder, a budget with no room left beside the answer is not sent at all.
@@ -90,14 +96,14 @@ export function capPayload(payload: unknown, cap: number): Json | undefined {
     } else if (room < reasoning) request = { ...request, thinking_token_budget: room };
   }
   // OpenAI Responses, Azure and Codex.
-  request = lowered(request, "max_output_tokens", cap, RESPONSES_MIN_OUTPUT_TOKENS);
+  request = lowered(request, "max_output_tokens", cap, RESPONSES_MIN_OUTPUT_TOKENS, exact);
   // Google: the SDK's flattened `config`, the REST `generationConfig`, and the
   // Interactions API's `generation_config`.
-  request = nested(request, "config", (config) => lowered(config, "maxOutputTokens", cap));
-  request = nested(request, "generationConfig", (config) => lowered(config, "maxOutputTokens", cap));
-  request = nested(request, "generation_config", (config) => lowered(config, "max_output_tokens", cap));
+  request = nested(request, "config", (config) => lowered(config, "maxOutputTokens", cap, 1, exact));
+  request = nested(request, "generationConfig", (config) => lowered(config, "maxOutputTokens", cap, 1, exact));
+  request = nested(request, "generation_config", (config) => lowered(config, "max_output_tokens", cap, 1, exact));
   // Bedrock Converse, with a Claude model's manual thinking in its extra fields.
-  request = nested(request, "inferenceConfig", (config) => lowered(config, "maxTokens", cap));
+  request = nested(request, "inferenceConfig", (config) => lowered(config, "maxTokens", cap, 1, exact));
   const inference = count(object(request.inferenceConfig)?.maxTokens);
   request = nested(request, "additionalModelRequestFields", (extra) => fitted(extra, inference));
   return request === original ? undefined : request;

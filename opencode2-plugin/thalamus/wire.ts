@@ -157,8 +157,9 @@ export type Surface = {
   // it was first served under. Absent with no plan.
   render_epoch?: number;
   ride_plan?: RidePlan;
-  // `limits.max_output_tokens` is the run's output cap (`Endpoint::step_limits`).
-  limits?: { max_output_tokens?: number | null; final_step?: boolean };
+  // `limits.max_output_tokens` is the run's output cap (`Endpoint::step_limits`), and
+  // `output_exact` says routing resolved it, so the request asks for exactly that.
+  limits?: { max_output_tokens?: number | null; output_exact?: boolean; final_step?: boolean };
   turn_notes?: TurnNote[];
   plan_notes?: PlanNote[];
   // A fork's model request (`runner::fork`): which request of the head it is based on.
