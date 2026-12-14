@@ -57,6 +57,9 @@ HARNESS_BINARY_CALLERS = {
     # on converted settings with and without the daemon's config gate.
     Path("crates/thalamus-harness-module/tests/real_daemon_e2e/config_gate.rs"),
     Path("crates/thalamus-harness-module/tests/real_daemon_e2e/live_upgrade.rs"),
+    # The pinned daemon launches the internal-disk copy as the module, to prove a
+    # claim-bound reader module fetches a stored turn event through `events_get`.
+    Path("crates/thalamus-harness-module/tests/real_daemon_e2e/turn_event_fetch.rs"),
     # Copies the module binary ckdev_binary staged into the holder's image folder, so a
     # second test process can adopt and stop the host that the first test process's
     # holder kept.
