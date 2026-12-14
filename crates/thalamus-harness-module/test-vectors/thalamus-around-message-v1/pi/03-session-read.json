@@ -1,0 +1,359 @@
+{
+  "head": {
+    "session": "9233d7c88e67a0c9",
+    "sub_index": 0,
+    "wal_seq": 13
+  },
+  "history_version": 0,
+  "incarnation": "inc_fff8ff946c5c4ff1bc1d126a61e5ce37",
+  "messages": [
+    {
+      "created_at": 1797279549990,
+      "message": {
+        "id": "6f3619c4",
+        "message": {
+          "content": "",
+          "role": "system",
+          "sections": {
+            "cwd": "<cwd>\n/scratch/project\n</cwd>",
+            "docs": "<docs>\nPi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):\n- Main documentation: /w/acct-01KXJJHK4V6DB42W1YAN2XD9QN/cf59575c7ffe72b41e68483b7c1212c8980ece802c3dfe134d1c129146734713/thalamus/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/README.md\n- Additional docs: /w/acct-01KXJJHK4V6DB42W1YAN2XD9QN/cf59575c7ffe72b41e68483b7c1212c8980ece802c3dfe134d1c129146734713/thalamus/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/docs\n- Examples: /w/acct-01KXJJHK4V6DB42W1YAN2XD9QN/cf59575c7ffe72b41e68483b7c1212c8980ece802c3dfe134d1c129146734713/thalamus/pi-extension/thalamus/node_modules/@earendil-works/pi-coding-agent/examples (extensions, custom tools, SDK)\n- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\n- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)\n- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.\n</docs>",
+            "model": "<model>\nYou are powered by the model script-0 (provider: conformance).\n</model>",
+            "preamble": "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.",
+            "rules": "<rules>\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>",
+            "tools": "<tools>\n(none)\n\nAdditional tools may be available.\n</tools>"
+          },
+          "timestamp": 1797279549990,
+          "toolsAdded": [
+            {
+              "description": "Return the scripted conformance result",
+              "name": "conformance_echo",
+              "parameters": {
+                "description": "Echoes its marker.",
+                "properties": {
+                  "marker": {
+                    "description": "Returned as given.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "marker"
+                ],
+                "type": "object"
+              }
+            }
+          ]
+        },
+        "parentId": "86e37b68",
+        "timestamp": "2026-12-14T20:19:09.992Z",
+        "type": "message"
+      },
+      "mid": "6f3619c4",
+      "ordinal": 1,
+      "role": "system",
+      "time": {
+        "created": 1797279549992
+      },
+      "tool_calls": [],
+      "written_at": 1797279549992
+    },
+    {
+      "created_at": 1797279549989,
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "7e0331a7",
+        "message": {
+          "content": [
+            {
+              "text": "AROUND_MESSAGE_PERSON_ONE",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1797279549989
+        },
+        "parentId": "6f3619c4",
+        "timestamp": "2026-12-14T20:19:09.993Z",
+        "type": "message"
+      },
+      "mid": "7e0331a7",
+      "ordinal": 2,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_c68d9e110776254105247291"
+      },
+      "send_id": "around-message-one",
+      "sender": "conformance-owner",
+      "time": {
+        "created": 1797279549993
+      },
+      "tool_calls": [],
+      "written_at": 1797279549993
+    },
+    {
+      "completed_at": 1797279550101,
+      "created_at": 1797279550082,
+      "message": {
+        "id": "9bad3358",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "AROUND_MESSAGE_REPLY_ONE_CALL",
+              "type": "text"
+            },
+            {
+              "arguments": {
+                "marker": "AROUND_MESSAGE_TOOL_CALL"
+              },
+              "id": "around-message-call",
+              "name": "conformance_echo",
+              "type": "toolCall"
+            }
+          ],
+          "durationMs": 18,
+          "model": "script-0",
+          "provider": "conformance",
+          "rawStopReason": "tool_calls",
+          "responseId": "conformance",
+          "role": "assistant",
+          "stopReason": "toolUse",
+          "thinkingLevel": "off",
+          "timestamp": 1797279550082,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0
+            },
+            "input": 0,
+            "output": 0,
+            "totalTokens": 0
+          }
+        },
+        "parentId": "7e0331a7",
+        "timestamp": "2026-12-14T20:19:10.101Z",
+        "type": "message"
+      },
+      "mid": "9bad3358",
+      "ordinal": 3,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_c68d9e110776254105247291"
+      },
+      "time": {
+        "created": 1797279550101
+      },
+      "tool_calls": [
+        {
+          "call_key": "around-message/9bad3358/around-message-call",
+          "dispatched_to": "conformance-tools",
+          "indeterminate": false,
+          "tool_call_id": "around-message-call"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "around-message/9bad3358/around-message-call",
+          "finished_at": 1797279550144,
+          "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
+          "started_at": 1797279550139,
+          "tool_call_id": "around-message-call"
+        }
+      ],
+      "written_at": 1797279550101
+    },
+    {
+      "created_at": 1797279550148,
+      "message": {
+        "id": "abff239a",
+        "message": {
+          "content": [
+            {
+              "text": "{\"marker\":\"AROUND_MESSAGE_TOOL_RESULT\"}",
+              "type": "text"
+            }
+          ],
+          "durationMs": 43,
+          "isError": false,
+          "role": "toolResult",
+          "timestamp": 1797279550148,
+          "toolCallId": "around-message-call",
+          "toolName": "conformance_echo"
+        },
+        "parentId": "9bad3358",
+        "timestamp": "2026-12-14T20:19:10.148Z",
+        "type": "message"
+      },
+      "mid": "abff239a",
+      "ordinal": 4,
+      "role": "toolResult",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_c68d9e110776254105247291"
+      },
+      "time": {
+        "created": 1797279550148
+      },
+      "tool_calls": [],
+      "written_at": 1797279550148
+    },
+    {
+      "completed_at": 1797279550209,
+      "created_at": 1797279550203,
+      "message": {
+        "id": "c06e41c8",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "AROUND_MESSAGE_REPLY_ONE_DONE",
+              "type": "text"
+            }
+          ],
+          "durationMs": 5,
+          "model": "script-0",
+          "provider": "conformance",
+          "rawStopReason": "stop",
+          "responseId": "conformance",
+          "role": "assistant",
+          "stopReason": "stop",
+          "thinkingLevel": "off",
+          "timestamp": 1797279550203,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0
+            },
+            "input": 0,
+            "output": 0,
+            "totalTokens": 0
+          }
+        },
+        "parentId": "abff239a",
+        "timestamp": "2026-12-14T20:19:10.209Z",
+        "type": "message"
+      },
+      "mid": "c06e41c8",
+      "ordinal": 5,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_c68d9e110776254105247291"
+      },
+      "time": {
+        "created": 1797279550209
+      },
+      "tool_calls": [],
+      "written_at": 1797279550209
+    },
+    {
+      "created_at": 1797279551304,
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "id": "96923d71",
+        "message": {
+          "content": [
+            {
+              "text": "AROUND_MESSAGE_PERSON_TWO",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1797279551304
+        },
+        "parentId": "c06e41c8",
+        "timestamp": "2026-12-14T20:19:11.394Z",
+        "type": "message"
+      },
+      "mid": "96923d71",
+      "ordinal": 6,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_858e5d69bbbf9f27ef5e55d1"
+      },
+      "send_id": "around-message-two",
+      "sender": "conformance-owner",
+      "time": {
+        "created": 1797279551394
+      },
+      "tool_calls": [],
+      "written_at": 1797279551394
+    },
+    {
+      "completed_at": 1797279551450,
+      "created_at": 1797279551447,
+      "message": {
+        "id": "c8398b1c",
+        "message": {
+          "api": "openai-completions",
+          "content": [
+            {
+              "text": "AROUND_MESSAGE_REPLY_TWO",
+              "type": "text"
+            }
+          ],
+          "durationMs": 3,
+          "model": "script-0",
+          "provider": "conformance",
+          "rawStopReason": "stop",
+          "responseId": "conformance",
+          "role": "assistant",
+          "stopReason": "stop",
+          "thinkingLevel": "off",
+          "timestamp": 1797279551447,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0
+            },
+            "input": 0,
+            "output": 0,
+            "totalTokens": 0
+          }
+        },
+        "parentId": "96923d71",
+        "timestamp": "2026-12-14T20:19:11.450Z",
+        "type": "message"
+      },
+      "mid": "c8398b1c",
+      "ordinal": 7,
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_858e5d69bbbf9f27ef5e55d1"
+      },
+      "time": {
+        "created": 1797279551450
+      },
+      "tool_calls": [],
+      "written_at": 1797279551450
+    }
+  ]
+}
