@@ -59,6 +59,8 @@ mod tests_claude_code;
 mod tests_claude_code_real;
 #[cfg(test)]
 pub(crate) mod tests_opencode2_real;
+#[cfg(test)]
+pub(crate) mod turn_reference_samples;
 // Runner test modules that live in the module (src/runner_tests.rs), re-exported under
 // `crate::runner` so the module's other tests reach them by their old `runner::` names.
 #[cfg(test)]

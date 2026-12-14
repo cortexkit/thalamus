@@ -1542,6 +1542,13 @@ impl Tx<'_> {
             &self.events,
             u64::try_from(log_seq).unwrap_or(0),
             crate::now().0,
+            |id| match self.run_state(id) {
+                Ok(run) => run,
+                Err(error) => {
+                    tracing::warn!(target: "session_events", %error, "turn-end run references unavailable");
+                    None
+                }
+            },
         ))
     }
     /// Append the queued events. True when there were any, so the caller signals the

@@ -119,6 +119,17 @@ pub struct RecordedStep<'a> {
     pub facts: &'a EntryFacts,
 }
 
+impl<'a> RecordedStep<'a> {
+    pub(super) fn reply_mid(&self) -> Option<&'a str> {
+        // An error placeholder counted as a step isn't the reply placed for the caller.
+        // The stored mid is the one session.read serves, not the usage-feed key.
+        (self.facts.assistant
+            && !self.facts.errored
+            && cortexkit_role_llm_runner::step_events::valid_message_id(self.mid))
+        .then_some(self.mid)
+    }
+}
+
 /// A live hint and its missing-cache reason, counted only after the write commits.
 pub(super) struct StagedHint {
     pub notice: Notice,
@@ -214,14 +225,8 @@ pub fn notice_with_switches(
             hint = hint.with_reasoning_included_in_output(true);
         }
     }
-    // An error placeholder is a recorded step, not the reply placed for a caller.
-    // Use `step.mid`, the id session.read serves, never the usage-feed key (Pi's differs).
-    if message_id
-        && step.facts.assistant
-        && !step.facts.errored
-        && cortexkit_role_llm_runner::step_events::valid_message_id(step.mid)
-    {
-        hint = hint.with_message_id(step.mid);
+    if let Some(mid) = step.reply_mid().filter(|_| message_id) {
+        hint = hint.with_message_id(mid);
     }
     if let Some(finish) = finish_reason(&session.harness, step.facts) {
         hint = hint.with_finish_reason(finish);

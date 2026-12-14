@@ -2,13 +2,16 @@
 //! own run records: a run starting is a turn starting, and its end is the turn's end with
 //! the run's outcome. The runner's record is definite, so every event is published as a
 //! strong fact. A session whose harness has no v1 wire value publishes no turn events.
-use super::SessionRecord;
+use super::{RunRecord, SessionRecord};
 use crate::session_events::Notice;
 use serde_json::Value;
 use thalamus_harness::contract::{
     AdapterEvent, AdapterEventKind, FactSource, Quality, SessionId, TurnId, TurnOutcome,
 };
 use thalamus_harness::session_events::{self as contract, Observation, SessionBinding};
+
+/// Set to `false` while a reader still rejects the new turn-end references as unknown fields.
+const RUN_REFERENCES: bool = true;
 
 /// The notices for the run events among `events`, which the transaction queued for
 /// `session`. `log_seq` is where the transaction's events start in the session's event
@@ -18,6 +21,18 @@ pub fn notices(
     events: &[Value],
     log_seq: u64,
     now_ms: u64,
+    run_record: impl FnMut(&str) -> Option<RunRecord>,
+) -> Vec<Notice> {
+    notices_with_references(session, events, log_seq, now_ms, RUN_REFERENCES, run_record)
+}
+
+fn notices_with_references(
+    session: &SessionRecord,
+    events: &[Value],
+    log_seq: u64,
+    now_ms: u64,
+    references: bool,
+    mut run_record: impl FnMut(&str) -> Option<RunRecord>,
 ) -> Vec<Notice> {
     let Some(host) = &session.host else {
         return Vec::new();
@@ -67,7 +82,14 @@ pub fn notices(
                 reconciled_outcome: outcome,
                 ..Observation::default()
             };
-            contract::from_adapter_event(&binding, &event, &observed).map(|event| {
+            contract::from_adapter_event(&binding, &event, &observed).map(|mut event| {
+                if let (true, contract::SessionEvent::TurnEnded(ended)) = (references, &mut event) {
+                    ended.session = Some(session.session.clone());
+                    if let Some(run) = run_record(run_id) {
+                        ended.start_message = run.start_message;
+                        ended.first_reply = run.first_reply;
+                    }
+                }
                 Notice::new(
                     &event,
                     session.launch.agent.clone(),
@@ -76,6 +98,17 @@ pub fn notices(
             })
         })
         .collect()
+}
+
+/// Build just the lifecycle bodies for the legacy payer sample, without run records.
+#[cfg(any(test, feature = "test-seams"))]
+pub fn notices_without_run_records(
+    session: &SessionRecord,
+    events: &[Value],
+    log_seq: u64,
+    now_ms: u64,
+) -> Vec<Notice> {
+    notices_with_references(session, events, log_seq, now_ms, false, |_| None)
 }
 
 /// Positions reserved for one transaction's events in a notice's sequence: a write
@@ -100,6 +133,9 @@ fn scope(session: &SessionRecord) -> Option<contract::Scope> {
 #[cfg(test)]
 mod tests {
     use super::super::stand_in::{fixture, owner};
+    use super::super::store::{entries::EntryInput, entries::SourceCheckpoint, Tx};
+    use super::notices_without_run_records as notices;
+    use super::RunRecord;
     use crate::session_events::Publisher;
     use serde_json::{json, Value};
     use thalamus_harness::contract::HarnessIdentity;
@@ -126,6 +162,182 @@ mod tests {
         serde_json::from_str(&notice.body).unwrap()
     }
 
+    fn append(
+        tx: &Tx<'_>,
+        profile: &str,
+        run: &RunRecord,
+        mid: &str,
+        role: &str,
+        row: &Value,
+    ) -> rusqlite::Result<()> {
+        let digest = cortexkit_role_llm_runner::content_digest::content_digest(row);
+        tx.append_entries_as(
+            profile,
+            &run.lineage,
+            &[EntryInput {
+                mid,
+                raw: &row.to_string(),
+                written_at: 20,
+                role,
+                parent_mid: None,
+                origin: "host",
+                host_semantic_digest: &digest,
+                entry_digest: &digest,
+                run_id: Some(&run.run_id),
+                delivered_as: None,
+                anchor_mid: None,
+                tag_rendered: false,
+            }],
+            SourceCheckpoint::default(),
+        )?;
+        Ok(())
+    }
+
+    async fn references_case(
+        harness: HarnessIdentity,
+        start: bool,
+        replies: &[(&str, bool)],
+        expected_first: Option<&str>,
+    ) {
+        let (name, profile, start_mid) = match harness {
+            HarnessIdentity::Opencode2 => (
+                "opencode2",
+                crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                "msg_user_start",
+            ),
+            HarnessIdentity::Pi => ("pi", crate::compaction::PI_SERIALIZER_PROFILE, "fe421000"),
+            HarnessIdentity::ClaudeCode => (
+                "claude-code",
+                crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
+                "186a2290-7de1-41c5-9fef-68efbda384f9",
+            ),
+            _ => unreachable!(),
+        };
+        let f = fixture();
+        let sent = f
+            .call(
+                &owner(),
+                "session.send",
+                json!({"prompt":"hi","send_id":"reference-send"}),
+            )
+            .await
+            .unwrap();
+        let key = owner().session_ref().unwrap();
+        let id = sent["run_id"].as_str().unwrap();
+        let mut session = f.runner.session(&key).unwrap().unwrap();
+        session.host.as_mut().unwrap().host.harness = harness;
+        session.harness = name.into();
+        let publisher =
+            Publisher::open(f.store.clone(), &crate::session_events::Unreported).unwrap();
+        f.runner.set_step_publisher(publisher.clone());
+        f.runner.store.write(&key, |tx| {
+            tx.put_session(&session, 1)?;
+            let mut run: RunRecord = tx.run_state(id)?.unwrap();
+            if start {
+                let row = match harness {
+                    HarnessIdentity::Opencode2 => json!({"id":start_mid,"type":"user","content":[]}),
+                    HarnessIdentity::Pi => json!({"id":start_mid,"type":"message","message":{"role":"user","content":[]}}),
+                    _ => json!({"role":"user","content":[]}),
+                };
+                append(tx, profile, &run, start_mid, "user", &row)?;
+            }
+            run.start_message = start.then(|| start_mid.into());
+            for &(mid, errored) in replies {
+                let row = match harness {
+                    HarnessIdentity::Opencode2 => json!({"id":mid,"type":"assistant","time":{"created":10,"completed":20},"content":[]}),
+                    HarnessIdentity::Pi => json!({"id":mid,"type":"message","live_id":"live-reply-not-in-journal",
+                        "timestamp":"2026-11-04T10:15:41.765Z","message":{"role":"assistant",
+                        "provider":"probe","model":"probe","timestamp":10,"content":[],
+                        "stopReason":if errored {"error"} else {"stop"}}}),
+                    _ => json!({"role":"assistant","content":[]}),
+                };
+                append(tx, profile, &run, mid, "assistant", &row)?;
+            }
+            // The ending writer can still hold the run from before the step was stored.
+            assert!(run.first_reply.is_none());
+            run.state = if expected_first.is_some() { "completed" } else { "error" }.into();
+            tx.put_run_state(id, &run)?;
+            tx.event(json!({"event":"run_ended","run_id":id,"state":run.state}));
+            Ok(())
+        }).unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(notice) = publisher
+                    .pending_for_test(0)
+                    .await
+                    .into_iter()
+                    .find(|notice| notice.event_name == "turn_ended")
+                {
+                    break body(&notice);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("turn_ended was not published");
+        assert_eq!(ended["session"], session.session);
+        assert_ne!(ended["session"], ended["session_ref"]);
+        assert_eq!(
+            ended.get("start_message"),
+            start.then(|| json!(start_mid)).as_ref(),
+            "{ended}"
+        );
+        assert_eq!(
+            ended.get("first_reply"),
+            expected_first.map(|mid| json!(mid)).as_ref(),
+            "{ended}"
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode2_turn_end_names_its_first_reply_and_start() {
+        references_case(
+            HarnessIdentity::Opencode2,
+            true,
+            &[("msg_first", false), ("msg_final", false)],
+            Some("msg_first"),
+        )
+        .await;
+        references_case(
+            HarnessIdentity::Opencode2,
+            false,
+            &[("msg_unprompted", false)],
+            Some("msg_unprompted"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pi_turn_end_names_the_journal_id_and_skips_error_placeholders() {
+        references_case(
+            HarnessIdentity::Pi,
+            true,
+            &[("ed8c0021", false)],
+            Some("ed8c0021"),
+        )
+        .await;
+        references_case(HarnessIdentity::Pi, true, &[("ed8c0022", true)], None).await;
+        references_case(
+            HarnessIdentity::Pi,
+            true,
+            &[("ed8c0022", true), ("ed8c0023", false)],
+            Some("ed8c0023"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn claude_code_turn_end_uses_the_stored_mid_and_omits_a_missing_reply() {
+        references_case(
+            HarnessIdentity::ClaudeCode,
+            true,
+            &[("msg_01YxGBGqW", false)],
+            Some("msg_01YxGBGqW"),
+        )
+        .await;
+        references_case(HarnessIdentity::ClaudeCode, true, &[], None).await;
+    }
+
     /// A run's start and end are a turn's, with the run's outcome; Pi heads publish
     /// them under this module, naming harness `pi`, and OpenCode 2 heads name harness
     /// `opencode2`. A session whose harness has no name in the turn-event format (Oh My
@@ -140,7 +352,7 @@ mod tests {
             json!({"event": "run_ended", "run_id": "run_b", "state": "error"}),
             json!({"event": "run_ended", "run_id": "run_c", "state": "cancelled"}),
         ];
-        let notices = super::notices(&pi, &events, 7, 1_000);
+        let notices = notices(&pi, &events, 7, 1_000);
         let names: Vec<_> = notices.iter().map(|n| n.event_name.as_str()).collect();
         assert_eq!(
             names,
@@ -166,10 +378,10 @@ mod tests {
         assert_eq!(notices[0].agent, pi.launch.agent);
 
         let opencode2 = session(HarnessIdentity::Opencode2).await;
-        let notices = super::notices(&opencode2, &events, 7, 1_000);
-        assert_eq!(body(&notices[0])["harness"], "opencode2");
+        let opencode2_notices = super::notices_without_run_records(&opencode2, &events, 7, 1_000);
+        assert_eq!(body(&opencode2_notices[0])["harness"], "opencode2");
         let omp = session(HarnessIdentity::Omp).await;
-        assert!(super::notices(&omp, &events, 7, 1_000).is_empty());
+        assert!(super::notices_without_run_records(&omp, &events, 7, 1_000).is_empty());
     }
 
     /// A Pi head's turn events carry the session reference every reader computes for it,
@@ -179,7 +391,7 @@ mod tests {
         let mut pi = session(HarnessIdentity::Pi).await;
         pi.harness = "pi".into();
         let events = [json!({"event": "run_started", "run_id": "run_a"})];
-        let notices = super::notices(&pi, &events, 7, 1_000);
+        let notices = notices(&pi, &events, 7, 1_000);
         assert_eq!(
             notices[0].session_ref,
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
@@ -205,7 +417,7 @@ mod tests {
             json!({"event": "run_started", "run_id": "run_a"}),
             json!({"event": "run_ended", "run_id": "run_a", "state": "completed"}),
         ];
-        let notices = super::notices(&session, &events, 7, 1_000);
+        let notices = notices(&session, &events, 7, 1_000);
         assert_eq!(notices.len(), 2);
         for notice in &notices {
             assert_eq!(notice.session_ref, owner().session_ref().unwrap());

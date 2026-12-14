@@ -1168,6 +1168,62 @@ async fn real_opencode2_cut_after_http_200_ends_with_backoff() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_turn_ended_run_references_match_session_read() {
+    use super::turn_reference_samples as samples;
+
+    let rig = Rig::start("real-opencode2-run-references").await;
+    let publisher = crate::session_events::Publisher::open(
+        rig.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    let binding = rig.binding("ses_runreferences");
+    for (number, prompt) in [(1, "Say hello."), (2, "Say goodbye.")] {
+        let run = rig
+            .start_run_within(
+                &binding,
+                json!({"prompt":prompt,"send_id":format!("turn-{number}"),"model":model()}),
+                120,
+            )
+            .await;
+        let status = settle(&rig.runner, &binding, &run, 120).await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let page = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal":1,"limit":20}),
+            )
+            .await;
+        let (notice, queued) = samples::turn_end(&publisher, &binding, &run).await;
+        samples::assert_references(&notice, &queued, &binding, &run, &page);
+        if number == 2 {
+            samples::record("opencode2-turn-ended.json", &notice);
+        }
+    }
+
+    let failed = rig.binding("ses_runreferencesfailed");
+    let run = rig
+        .start_run_within(
+            &failed,
+            json!({"prompt":"FAIL_TURN now.","send_id":"failed","model":model()}),
+            120,
+        )
+        .await;
+    let status = settle(&rig.runner, &failed, &run, 120).await;
+    assert_eq!(status["state"], "error", "{status}");
+    let (notice, _) = samples::turn_end(&publisher, &failed, &run).await;
+    let body: Value = serde_json::from_str(&notice.body).unwrap();
+    assert_eq!(body["outcome"], "failed", "{body}");
+    assert_eq!(body["session"], failed.identity.session);
+    assert!(body["start_message"].is_string(), "{body}");
+    assert!(body.get("first_reply").is_none(), "{body}");
+    samples::record("opencode2-turn-ended-no-reply.json", &notice);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_session_runs_a_turn_and_stores_it() {
     let rig = Rig::start("real-opencode2").await;

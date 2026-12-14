@@ -333,6 +333,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_two_untaken_steers_at_stop_start_one_ordered_run",
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_a_taken_steer_stays_with_the_ending_run",
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_handled_input_ends_a_listed_head_send",  # Needs real Pi, Node, and Python.
+    "thalamus-harness-module pi_hosted::tests::real::turn_end::real_pi_turn_ended_run_references_match_session_read",
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_handled_input_ends_an_on_demand_worker_send",  # Needs real Pi, Node, and Python.
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_handled_input_refuses_a_steer_and_a_steer_replayed_after_stop",  # Needs real Pi, Node, and Python.
     "thalamus-harness-module pi_hosted::tests::real::turn_end::real_hosted_pi_head_extension_abort_does_not_end_its_process",  # Needs real Pi, Node, and Python.
@@ -351,6 +352,7 @@ LOCAL_HOST_BINARY = {
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_turn_ended_run_references_match_session_read",
     # These also need the other OpenCode release in THALAMUS_OPENCODE2_COMPARE_BIN.
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_omits_empty_signature_on_a_custom_anthropic_provider",
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_reopens_on_the_other_binary_without_changing_request_bytes",
@@ -988,6 +990,7 @@ LOCAL_HOST_BINARY = {
     # one; the real Claude Code suite runs it.
     # The same real host publishes a hint per model step, including a provider refusal.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step",
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_turn_ended_run_references_match_session_read",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_failed_step_publishes_a_failed_hint",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_process_exit_ends_its_run_once_after_its_rows",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_resumes_a_cut_step_under_the_same_run",

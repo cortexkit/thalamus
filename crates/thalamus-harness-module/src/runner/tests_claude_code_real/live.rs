@@ -4,6 +4,43 @@
 //! dies, the sender of a module's send, and a response cut and retried.
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.346 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_turn_ended_run_references_match_session_read() {
+    use crate::runner::turn_reference_samples as samples;
+
+    let rig = Rig::start("real-claude-code-run-references").await;
+    let publisher = crate::session_events::Publisher::open(
+        rig.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    let binding = rig.binding("cc-run-references");
+    for (number, prompt) in [(1, "Say hello."), (2, "Say goodbye.")] {
+        let run = rig
+            .start_run(
+                &binding,
+                json!({"prompt":prompt,"send_id":format!("turn-{number}"),"model":model(),"plan":plan()}),
+            )
+            .await;
+        let status = settle(&rig.runner, &binding, &run, 120).await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let page = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal":1,"limit":20}),
+            )
+            .await;
+        let (notice, queued) = samples::turn_end(&publisher, &binding, &run).await;
+        samples::assert_references(&notice, &queued, &binding, &run, &page);
+        if number == 2 {
+            samples::record("claude-code-turn-ended.json", &notice);
+        }
+    }
+}
+
 async fn step_notices(
     publisher: &crate::session_events::Publisher,
 ) -> Vec<crate::session_events::Notice> {

@@ -424,6 +424,12 @@ pub struct TurnEnded {
     pub source: Source,
     pub ending: Ending,
     pub ended_at_ms: u64,
+    /// The bound session id readers use, not the hashed `session_ref`.
+    pub session: Option<String>,
+    /// The stored message that started the run, if it had one.
+    pub start_message: Option<String>,
+    /// The first stored assistant reply that qualifies for a step hint's `message_id`.
+    pub first_reply: Option<String>,
 }
 /// The wire shape of `TurnEnded`: field order and names as published.
 #[derive(Serialize, Deserialize)]
@@ -444,6 +450,12 @@ struct TurnEndedFields {
     error_class: Option<ErrorClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detail: Option<Detail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_reply: Option<String>,
 }
 impl TryFrom<TurnEndedFields> for TurnEnded {
     type Error = InvalidValue;
@@ -475,6 +487,9 @@ impl TryFrom<TurnEndedFields> for TurnEnded {
             source: f.source,
             ending,
             ended_at_ms: f.ended_at_ms,
+            session: f.session,
+            start_message: f.start_message,
+            first_reply: f.first_reply,
         })
     }
 }
@@ -501,6 +516,9 @@ impl From<TurnEnded> for TurnEndedFields {
             ended_at_ms: e.ended_at_ms,
             error_class,
             detail,
+            session: e.session,
+            start_message: e.start_message,
+            first_reply: e.first_reply,
         }
     }
 }
@@ -687,6 +705,9 @@ pub fn from_adapter_event(
                 source,
                 ending,
                 ended_at_ms: observed.ended_at_ms.unwrap_or(at_ms),
+                session: None,
+                start_message: None,
+                first_reply: None,
             }))
         }
         AdapterEventKind::Idle => Some(SessionEvent::Idle(Idle {

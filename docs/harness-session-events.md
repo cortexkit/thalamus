@@ -115,6 +115,9 @@ delivery or numbering.
 | `ended_at_ms` | integer | When the turn ended, in Unix milliseconds. The runner uses the same timestamp as `at_ms`, including when it reconciles an outcome later. The schema also accepts a separate end time from other publishers. |
 | `error_class` | enum | Present only when `outcome` is `failed`, and then always present (see "Error class"). |
 | `detail` | string, optional | May be present only when `outcome` is `failed` (see "Detail"). |
+| `session` | string, optional | The bound session id used by `session.read`, not `session_ref`. |
+| `start_message` | string, optional | The stored `mid` of the message that started the run. Omitted if the run started without a message or the id is unknown. |
+| `first_reply` | string, optional | The first stored assistant reply `mid` eligible for `step.finished`'s `message_id`. Omitted if there is no known reply; an error placeholder or a live streaming id does not qualify. |
 
 `outcome` is one of:
 

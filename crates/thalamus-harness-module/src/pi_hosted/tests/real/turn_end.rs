@@ -1,5 +1,73 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi 1.10.0 in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_pi_turn_ended_run_references_match_session_read() {
+    use crate::runner::turn_reference_samples as samples;
+
+    let rig = rig_with_commit("012345678".into()).await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    let publisher = crate::session_events::Publisher::open(
+        open_tests::sqlite(&rig.f),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    runner.set_step_publisher(publisher.clone());
+    rig.adopt(&runner, false).await;
+    for (number, prompt) in [(1, "Say hello."), (2, "Say goodbye.")] {
+        let mut live = runner
+            .subscribe(&core, &json!({"live_ids":true}))
+            .await
+            .unwrap();
+        let turn = open_tests::went_out(
+            &runner,
+            &core,
+            &json!({"send_id":format!("turn-{number}"),"prompt":prompt}),
+        )
+        .await;
+        let run = &turn["run_id"];
+        let live_id = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                for frame in runner.next_events(&mut live).await.unwrap() {
+                    let event = &frame["event"];
+                    if event["type"] == "text_delta" && event["live_id"].is_string() {
+                        assert!(event.get("mid").is_none(), "{event}");
+                        return event["live_id"].clone();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the reply did not stream under a live id");
+        let status = open_tests::run_end(&runner, &core, run).await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let page = open_tests::call_as(
+            &runner,
+            &core,
+            "session.read",
+            json!({"from_ordinal":1,"limit":40}),
+        )
+        .await
+        .unwrap();
+        let (notice, queued) = samples::turn_end(&publisher, &core, run).await;
+        let reply = samples::assert_references(&notice, &queued, &core, run, &page);
+        assert_eq!(
+            reply["mid"], reply["message"]["id"],
+            "Pi journal id: {reply}"
+        );
+        assert_ne!(
+            reply["mid"], live_id,
+            "the streaming id is not a journal id"
+        );
+        if number == 2 {
+            samples::record("pi-turn-ended.json", &notice);
+        }
+    }
+    hosted.shutdown().await;
+}
+
 const REFUSED_INPUT: &str = "EXTENSION_REFUSED_INPUT";
 const REFUSED_REPLAY: &str = "EXTENSION_REFUSED_REPLAY";
 const REFUSAL_DETAIL: &str = "a Pi extension took the input without starting a turn";

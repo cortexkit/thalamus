@@ -12,7 +12,7 @@
 //! store.
 use super::*;
 use crate::runner::step_events::RecordedStep;
-use crate::sqlite_integer::read_optional_u64;
+use crate::sqlite_integer::{read_optional_u64, sql_i64};
 use cortexkit_role_llm_runner::usage::SessionUsage;
 
 #[cfg(test)]
@@ -65,6 +65,19 @@ impl Tx<'_> {
             ..*step
         };
         self.record_held_step(&step)?;
+        if let Some(mid) = step.reply_mid() {
+            // Counted steps on the live stream don't supply this reference. Match the
+            // stored entry and its run before keeping its id, even on an attribution repair.
+            self.tx.prepare_cached(
+                "UPDATE harness_runner_run
+                 SET record=json_set(record,'$.first_reply',?3),
+                     summary=json_set(summary,'$.first_reply',?3)
+                 WHERE session_ref=?1 AND run_id=?2 AND json_extract(summary,'$.first_reply') IS NULL
+                   AND EXISTS (SELECT 1 FROM harness_runner_entry
+                       WHERE session_ref=?1 AND lineage=?4 AND ordinal=?5
+                         AND mid=?3 AND run_id=?2 AND origin='host')",
+            )?.execute(params![self.session_ref, step.run_id, mid, step.lineage, sql_i64(step.ordinal)?])?;
+        }
         self.finished_steps.borrow_mut().insert((
             step.run_id.to_owned(),
             facts.provider.clone(),

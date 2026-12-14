@@ -149,7 +149,7 @@ mod turn_events;
 pub use tests::fakes as test_fakes;
 /// Build the publisher's event bodies for comparison with the payer-runs-v1 rows.
 #[cfg(feature = "test-seams")]
-pub use turn_events::notices as test_turn_notices;
+pub use turn_events::notices_without_run_records as test_turn_notices;
 #[cfg(test)]
 mod tests_dispatch_size;
 #[cfg(test)]
@@ -1928,6 +1928,9 @@ pub struct RunRecord {
     /// The host id of the user message that started the run, once it landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_message: Option<String>,
+    /// The first stored assistant reply that could be named by a step hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_reply: Option<String>,
     #[serde(default)]
     pub steers: Vec<String>,
     #[serde(default)]

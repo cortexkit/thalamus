@@ -636,11 +636,17 @@
       "payload": null
     }
   ],
+  "turn_ended_with_references": "{\"session_ref\":\"5586af87b19934ff74e0e8b21594b16a\",\"scope\":null,\"harness\":\"opencode2\",\"seq\":12,\"at_ms\":1767225600000,\"turn_id\":\"e725b99ce4a53343fec27a492f129d19\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"completed\",\"ended_at_ms\":1767225600000,\"session\":\"ses_references\",\"start_message\":\"msg_start\",\"first_reply\":\"msg_reply\"}",
   "refused": [
     {
       "name": "unknown_field_turn_started_outcome",
       "kind": "turn_started",
       "payload": "{\"session_ref\":\"5586af87b19934ff74e0e8b21594b16a\",\"scope\":{\"owner\":\"reserved:prefrontal-core\",\"ref\":\"carrier\",\"epoch\":3},\"harness\":\"opencode\",\"seq\":11,\"at_ms\":1767225599950,\"turn_id\":\"e725b99ce4a53343fec27a492f129d19\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"outcome\":\"completed\"}"
+    },
+    {
+      "name": "unknown_reference_on_turn_started",
+      "kind": "turn_started",
+      "payload": "{\"session_ref\":\"5586af87b19934ff74e0e8b21594b16a\",\"scope\":null,\"harness\":\"opencode2\",\"seq\":11,\"at_ms\":1767225599950,\"turn_id\":\"e725b99ce4a53343fec27a492f129d19\",\"quality\":\"strong\",\"source\":\"protocol_event\",\"session\":\"ses_references\"}"
     },
     {
       "name": "unknown_field_turn_ended_text",

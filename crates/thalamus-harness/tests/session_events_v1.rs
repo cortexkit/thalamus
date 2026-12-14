@@ -23,6 +23,7 @@ struct File {
     _contract: String,
     planted: Planted,
     vectors: Vec<Vector>,
+    turn_ended_with_references: String,
     refused: Vec<Refused>,
 }
 #[derive(Deserialize)]
@@ -239,6 +240,19 @@ fn vector_payloads_round_trip_byte_exactly() {
 /// class, an error class or detail on a turn that did not fail, and any string outside its
 /// shape (a raw host turn id, a path or prose in `turn_id`, scope owner, scope ref or
 /// `detail`, a malformed `session_ref`) are all refused.
+#[test]
+fn published_turn_end_references_round_trip_byte_exactly() {
+    let payload = load().turn_ended_with_references;
+    let event = SessionEvent::decode(EventKind::TurnEnded, payload.as_bytes()).unwrap();
+    let SessionEvent::TurnEnded(ended) = &event else {
+        panic!("expected a turn end");
+    };
+    assert_eq!(ended.session.as_deref(), Some("ses_references"));
+    assert_eq!(ended.start_message.as_deref(), Some("msg_start"));
+    assert_eq!(ended.first_reply.as_deref(), Some("msg_reply"));
+    assert_eq!(event.to_bytes(), payload.as_bytes());
+}
+
 #[test]
 fn refused_vectors_are_refused() {
     let refused = load().refused;
@@ -489,6 +503,9 @@ fn every_encodable_turn_end_satisfies_the_failure_rule_and_decodes() {
             source: Source::ProtocolEvent,
             ending,
             ended_at_ms: 1,
+            session: None,
+            start_message: None,
+            first_reply: None,
         });
         let bytes = event.to_bytes();
         let text = String::from_utf8(bytes.clone()).unwrap();

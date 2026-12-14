@@ -1295,6 +1295,7 @@ fn person_run(
         call_cursors: std::collections::BTreeMap::new(),
         calls_lineage_changed: false,
         start_message: Some(mid.to_owned()),
+        first_reply: None,
         steers: vec![],
         cancel_requested: false,
         started_at: Some(now),
