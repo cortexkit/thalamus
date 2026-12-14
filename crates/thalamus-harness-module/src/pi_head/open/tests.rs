@@ -4564,6 +4564,13 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
         json!({"send_id": format!("adopt:{identity}"), "plan": plan.clone()}),
     )
     .await;
+    let admission = call("session.baseline", json!({})).await;
+    for surface in ["tools", "system_text"] {
+        assert_eq!(
+            admission["baseline"]["rungs"][surface][3], "on_next_view",
+            "{admission}"
+        );
+    }
     let turn = |pi: &mut RealPi, label: &'static str, mark: usize| {
         let RealPi { rx, events, .. } = pi;
         wait(events, rx, |e| e["type"] == "agent_settled", label, mark);

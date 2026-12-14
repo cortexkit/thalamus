@@ -326,6 +326,8 @@ impl Runner {
                 // provider whose catalog answered it.
                 let registrations =
                     super::send::in_place_registrations(&admitted.tools, &admitted.selections);
+                let mut baseline = admitted.baseline;
+                baseline.rungs = Some(super::session_change::supported_rungs(host::PI));
                 let record = SessionRecord {
                     content: pi_journal(request),
                     harness: "pi".into(),
@@ -382,11 +384,11 @@ impl Runner {
                     parked_recovery: false,
                     restore_recovery: false,
                     registrations,
-                    registrations_generation: Some(admitted.baseline.applied_generation),
+                    registrations_generation: Some(baseline.applied_generation),
                     plan_identity: Some(spec.identity),
                     senders: senders.into(),
                     readers: spec.readers.clone(),
-                    baseline: admitted.baseline,
+                    baseline,
                     admission_send_id: String::new(),
                     frozen: frozen.into(),
                     retention: None,
