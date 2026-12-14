@@ -1,0 +1,127 @@
+{
+  "head": {
+    "session": "62288db564c97d62",
+    "sub_index": 1,
+    "wal_seq": 7
+  },
+  "history_version": 0,
+  "incarnation": "inc_f26d2e81d5764fda99702ddb4f11898d",
+  "messages": [
+    {
+      "completed_at": 1797241046597,
+      "created_at": 1797241045972,
+      "digest": "b8700629e914a11fbcfbe674ba1ab5fb4b96a8cd5695a2faafb9d2d17c18e9a5",
+      "message": {
+        "id": "fe8603eb",
+        "message": {
+          "api": "anthropic-messages",
+          "content": [
+            {
+              "text": "",
+              "type": "text"
+            },
+            {
+              "text": "Ordered reply",
+              "type": "text"
+            },
+            {
+              "arguments": {
+                "marker": "ordered-tool-block_order_storage"
+              },
+              "id": "call_ordered",
+              "name": "conformance_echo",
+              "type": "toolCall"
+            }
+          ],
+          "durationMs": 625,
+          "model": "script-1",
+          "provider": "conformance-messages",
+          "rawStopReason": "tool_use",
+          "responseId": "msg_conformance",
+          "responseModel": "conformance",
+          "role": "assistant",
+          "stopReason": "toolUse",
+          "thinkingLevel": "off",
+          "timestamp": 1797241045972,
+          "usage": {
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "cacheWrite1h": 0,
+            "cost": {
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "input": 0,
+              "output": 0,
+              "total": 0,
+              "totalFromProvider": false
+            },
+            "input": 0,
+            "output": 0,
+            "totalTokens": 0
+          }
+        },
+        "parentId": "2adfcd62",
+        "timestamp": "2026-12-14T09:37:26.597Z",
+        "type": "message"
+      },
+      "mid": "fe8603eb",
+      "ordinal": 3,
+      "part_digests": [
+        {
+          "digest": "0673994cadb723a47b53fb7caf92b759f14bb62d64d35b280c8164674bf57ca5",
+          "part": "0"
+        },
+        {
+          "digest": "4ca46a0913531b3248c9c630621d0d1955bf7dd1c53f23db1075d8b69f3e54a0",
+          "part": "1"
+        },
+        {
+          "digest": "4345a56c6069381388f90fb5a1a1c0bb197d66da11e1e7ad0d39438c8c5eff2d",
+          "part": "2"
+        }
+      ],
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        },
+        {
+          "order": 1,
+          "part": "1"
+        },
+        {
+          "order": 2,
+          "part": "2"
+        }
+      ],
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_541023c6c29f8c4882858aad"
+      },
+      "time": {
+        "created": 1797241046597
+      },
+      "tool_calls": [
+        {
+          "call_key": "cf-block_order_storage-tool/fe8603eb/call_ordered",
+          "dispatched_to": "conformance-tools",
+          "indeterminate": false,
+          "tool_call_id": "call_ordered"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "cf-block_order_storage-tool/fe8603eb/call_ordered",
+          "finished_at": 1797241046675,
+          "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
+          "started_at": 1797241046628,
+          "tool_call_id": "call_ordered"
+        }
+      ],
+      "written_at": 1797241046597
+    }
+  ],
+  "next_from_ordinal": 4
+}

@@ -1,0 +1,89 @@
+{
+  "head": {
+    "session": "98e78e0b1127d306",
+    "sub_index": 0,
+    "wal_seq": 5
+  },
+  "history_version": 0,
+  "incarnation": "inc_d5d5c8b83611472c85ba5f5e0757a8d7",
+  "messages": [
+    {
+      "completed_at": 1797240008909,
+      "digest": "65ccd499f596875bdd739f85d5bd7014fbd6147285d83ee50f58e0663fb69d93",
+      "message": {
+        "content": [
+          {
+            "text": "",
+            "type": "text"
+          },
+          {
+            "text": "Ordered reply",
+            "type": "text"
+          },
+          {
+            "id": "call_ordered",
+            "input": {
+              "marker": "ordered-tool-block_order_storage"
+            },
+            "name": "conformance_echo",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_conformance_3",
+      "ordinal": 2,
+      "part_digests": [
+        {
+          "digest": "0673994cadb723a47b53fb7caf92b759f14bb62d64d35b280c8164674bf57ca5",
+          "part": "0"
+        },
+        {
+          "digest": "4ca46a0913531b3248c9c630621d0d1955bf7dd1c53f23db1075d8b69f3e54a0",
+          "part": "1"
+        },
+        {
+          "digest": "c47ba8c12d0822bd6a822c5ace95cfa5a0a40c2860a38bc79f55a7069e3bda0c",
+          "part": "2"
+        }
+      ],
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        },
+        {
+          "order": 1,
+          "part": "1"
+        },
+        {
+          "order": 2,
+          "part": "2"
+        }
+      ],
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_6da8a5416d22da02952f63ca"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_conformance_3/call_ordered",
+          "indeterminate": false,
+          "tool_call_id": "call_ordered"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "msg_conformance_3/call_ordered",
+          "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
+          "started_at": 1797240009602,
+          "tool_call_id": "call_ordered"
+        }
+      ],
+      "written_at": 1797240009589
+    }
+  ]
+}
