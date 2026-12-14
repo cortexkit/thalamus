@@ -1,5 +1,5 @@
 //! Collects ordered frames over real daemon routes while the loopback model is held.
-use super::{error, model, Host, Instance, Subject};
+use super::{error, model, native, Host, Instance, Subject};
 use crate::route::{Recording, Route};
 use cortexkit_role_harness::HarnessError;
 use cortexkit_role_llm_runner::{
@@ -15,7 +15,7 @@ use tokio::time::timeout;
 
 const WORDS: &str = "Ordered reply";
 const FINAL: &str = "All done";
-const WITHDRAWN: &str = "Draft before cancellation";
+const WITHDRAWN: &str = "Draft before the host stopped";
 pub(super) const GAP_SESSION: &str = "cf-block-order-display-gap";
 /// A session whose first announced block a test-support fixture mislabels, so its stored
 /// reply can't be given orders that agree with what was announced.
@@ -304,7 +304,7 @@ pub(super) async fn observe(
         ReplaySource::LiveAttach { replayed_control },
     )];
     if name == "block_order_reset_and_attach" {
-        match cancellation_reset(subject, handle, &opts).await {
+        match unstored_reset(subject, handle, &opts).await {
             Ok(replay) => replays.push(replay),
             Err(error) => eprintln!(
                 "KIT_BLOCK_ORDER_NATURAL_RESET_UNAVAILABLE {}: {}",
@@ -569,12 +569,12 @@ async fn storage_after_gap(
     Ok(json!({"live":live_frames,"read":read}))
 }
 
-async fn cancellation_reset(
+async fn unstored_reset(
     subject: &Subject,
     handle: &Instance,
     opts: &LiveSubscribeRequest,
 ) -> Result<Replay, HarnessError> {
-    let session = "cf-block-order-cancel";
+    let session = "cf-block-order-unstored-reset";
     let stamp = subject.owner_stamp();
     let route = subject.session_route(handle, session, &stamp).await?;
     subject
@@ -596,7 +596,7 @@ async fn cancellation_reset(
         .record(serde_json::to_value(from_start).map_err(error)?)
         .await?;
     let mut params = Value::Object(subject.send_fields(session, true));
-    params["send_id"] = json!("cancel-an-incomplete-reply");
+    params["send_id"] = json!("stop-an-incomplete-reply");
     params["prompt"] = json!("Write a draft.");
     request(&route, "session.send", params).await?;
 
@@ -604,7 +604,7 @@ async fn cancellation_reset(
     through(
         &mut live,
         &mut before,
-        "a durable cursor before the cancelled response",
+        "a durable cursor before the interrupted response",
         |frames| frames.iter().any(|frame| frame["cursor"].is_object()),
     )
     .await?;
@@ -612,7 +612,7 @@ async fn cancellation_reset(
     through(
         &mut live,
         &mut before,
-        "draft words before cancellation",
+        "draft words before the host stops",
         |frames| {
             frames
                 .iter()
@@ -628,12 +628,22 @@ async fn cancellation_reset(
         .find(|frame| frame["event"]["type"] == "run_started")
         .and_then(|frame| frame["event"]["run_id"].as_str())
         .ok_or_else(|| error("the run start did not name the active run"))?;
-    let outcome = request(&route, "run.cancel", json!({"run_id": run, "at":"now"})).await?;
+    let outcome = match subject.host {
+        Host::OpenCode2 | Host::Pi => {
+            // These hosts can finish writing an aborted reply on a polite stop.
+            // An abrupt host exit cuts the draft without closing the runner's route.
+            stop_held_host(handle, subject.host, session)?;
+            json!("host exited")
+        }
+        Host::ClaudeCode => {
+            request(&route, "run.cancel", json!({"run_id": run, "at":"now"})).await?
+        }
+    };
     let mut after = Vec::new();
     through(
         &mut live,
         &mut after,
-        "the cancelled run's terminal control",
+        "the interrupted run's terminal control",
         |frames| {
             frames.iter().any(|frame| {
                 frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == run
@@ -646,28 +656,88 @@ async fn cancellation_reset(
     }
     drop(gate);
     let page = request(&route, "session.read", json!({})).await?;
-    // The provider was stopped mid-response. The cancellation reply and the stored
-    // transcript, not the reset itself, establish whether the draft was lost.
+    // The host was cut mid-response. The transcript after the run ends, not the
+    // reset itself, establishes whether the draft was lost.
     if page.to_string().contains(WITHDRAWN) {
         return Err(error(format!(
-            "the native host kept the cancelled draft: {outcome}"
+            "the native host kept the interrupted draft: {outcome}"
         )));
     }
     let reset = after
-        .into_iter()
-        .find(|frame| frame["event"]["type"] == "display_reset")
+        .iter()
+        .position(|frame| frame["event"]["type"] == "display_reset")
         .ok_or_else(|| {
             error(format!(
-                "the cancelled draft had no display_reset: {outcome}"
+                "the interrupted draft had no display_reset: {outcome}"
             ))
         })?;
+    // The next control belongs to the rest of the run, not to the display snapshot.
+    let end = (reset + 1..after.len())
+        .find(|i| after[*i]["kind"] == "control")
+        .unwrap_or(after.len());
+    eprintln!(
+        "KIT_BLOCK_ORDER_UNSTORED_RESET {}: {outcome}; draft absent from session.read; snapshot has {} frame(s)",
+        subject.host.harness(),
+        end - reset,
+    );
     Ok(Replay::new(
         live_events(&before),
-        vec![reset],
+        live_events(&after[reset..end]),
         ReplaySource::Reset {
             words_withdrawn: true,
         },
     ))
+}
+
+fn stop_held_host(handle: &Instance, host: Host, session: &str) -> Result<(), HarnessError> {
+    use thalamus_harness_module::{process_identity::PinnedProcess, runner::SessionRecord};
+    use thalamus_holder::record::{read_record, record_path};
+
+    let resolve = || error("the reset fixture has no matching private holder record");
+    let session: SessionRecord =
+        serde_json::from_value(native::session(&handle.root, session)?).map_err(error)?;
+    let id = match host {
+        Host::OpenCode2 => "opencode2",
+        Host::Pi => session
+            .launch
+            .private_host_paths
+            .as_ref()
+            .map(|paths| paths.holder_id.as_str())
+            .filter(|id| {
+                id.starts_with("pi-session.")
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            })
+            .ok_or_else(resolve)?,
+        Host::ClaudeCode => return Err(resolve()),
+    };
+    let data = handle.root.join("data/cortexkit/thalamus-harness");
+    let record = read_record(&record_path(&thalamus_holder::holders_dir(&data), id))
+        .map_err(error)?
+        .ok_or_else(resolve)?;
+    if record.host_id != id
+        || (host == Host::Pi
+            && !record.pi.as_ref().is_some_and(|pi| {
+                pi.head == session.key
+                    && session
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| pi.launch_token_hash == host.host.id.0)
+            }))
+    {
+        return Err(resolve());
+    }
+    let witness = record
+        .host
+        .filter(|entry| entry.kind == host.harness())
+        .ok_or_else(resolve)?;
+    // Only the recorded child is signalled, even if its numeric PID is reused.
+    let process = PinnedProcess::open(&witness.identity).map_err(error)?;
+    if !process.signal(libc::SIGKILL).map_err(error)? {
+        return Err(error("the fixture host exited before it could be stopped"));
+    }
+    Ok(())
 }
 
 /// A reply whose first block the fixture announces as reasoning while the host stores

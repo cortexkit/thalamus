@@ -1307,6 +1307,13 @@ impl LlmRunnerSubject for Subject {
         block_order::observe(self, handle, request).await.map(Some)
     }
 
+    fn resets_stored_messages(&self) -> bool {
+        // OpenCode 2 stores a reply when it finishes; Pi stores it after its calls
+        // have run. Only Claude Code can have a stored reply with calls in flight
+        // for the runner to reannounce on an existing subscription's reset.
+        self.host == Host::ClaudeCode
+    }
+
     fn serves_harnesses(&self) -> Option<Vec<String>> {
         let manifest = serde_json::to_value(thalamus_harness_module::wire::manifest(None)).ok()?;
         let harnesses = manifest.pointer("/role_declarations/routing~1v1/runner/harnesses")?;
