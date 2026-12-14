@@ -839,6 +839,10 @@ while its process kept running carries the reason `host_interrupted`. `host_exit
 the host process exited.
 `promotion_unconfirmed` means Pi already stored the promoted message, but the runner
 couldn't confirm that the successor turn started a model step.
+`superseded_by_new_run` means OpenCode 2, Pi or Claude Code started the turn of a newer
+send in the same history line while an earlier run still appeared active, and the runner
+had no evidence of how the earlier turn ended. If the earlier turn has a stored provider
+failure, the run ends `error` with that failure instead.
 
 ## Auth-plugin account questions
 

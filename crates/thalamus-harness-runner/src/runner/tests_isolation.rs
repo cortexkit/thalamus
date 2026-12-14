@@ -507,6 +507,152 @@ async fn an_opencode2_failed_reply_waits_for_recovery_or_a_failed_idle_ending() 
     }
 }
 
+/// Park an ordered steer in the host's inbox until the old turn stops. The idle-start
+/// fallback gives it a new run instead of landing it in the stopped turn.
+async fn steer_waiting_in_the_inbox(rig: &stand_in::Fixture, owner: &Binding) -> String {
+    use std::sync::atomic::Ordering;
+
+    rig.host.delivered_steers.store(true, Ordering::SeqCst);
+    rig.host.step_proven_landings.store(true, Ordering::SeqCst);
+    rig.host.retries_failed.store(true, Ordering::SeqCst);
+    let reference = owner.session_ref().unwrap();
+    let sent = rig
+        .call(owner, "session.send", tests::send("First turn", "first"))
+        .await
+        .unwrap();
+    rig.handover_finished(&reference).await;
+    rig.observe(&reference).await;
+
+    *rig.host.inbox_next_steer.lock().unwrap() = true;
+    let mut steer = tests::send("Waiting steer", "steer");
+    steer["delivery"] = json!(["steer", "idle_start"]);
+    rig.call(owner, "session.send", steer).await.unwrap();
+    rig.handover_finished(&reference).await;
+    assert_eq!(rig.host.session(|s| s.inbox.len()), 1);
+    sent["run_id"].as_str().unwrap().to_owned()
+}
+
+async fn start_the_waiting_steer(rig: &stand_in::Fixture, reference: &str) -> String {
+    // Withdraw the untaken steer, choose idle_start, then store the new turn's prompt.
+    for _ in 0..3 {
+        rig.observe(reference).await;
+    }
+    let send: SendRecord = rig
+        .runner
+        .store
+        .read(reference, |tx| {
+            tx.send(&json!(["prefrontal-core", "steer"]).to_string())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(send.delivery, "queue");
+    assert_eq!(send.ordered.unwrap().requeued, 1);
+    assert!(rig.host.session(|s| s.busy && s.inbox.is_empty()));
+    send.run_id
+}
+
+#[tokio::test]
+async fn a_failed_opencode2_run_ends_when_its_waiting_steer_starts_another_turn() {
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    let earlier = steer_waiting_in_the_inbox(&rig, &owner).await;
+    let native = rig.host.only();
+    rig.host.push(json!({"id":"failed-step", "type":"assistant",
+        "time":{"created":10,"completed":11}, "finish":"error", "content":[],
+        "error":{"type":"provider.rate-limit","message":"The usage limit has been reached","status":429}}));
+    rig.host.stop_turn(&native);
+
+    // Intake stores the failed reply, reads the old run, then gives up the session
+    // lock to ask about refused prompts. Let the steer cross the idle boundary while
+    // this observation still holds the old snapshot. There is no matching failed
+    // idle report, as can happen when only the reply made it into the runner's store.
+    let (asked, was_asked) = tokio::sync::oneshot::channel();
+    let (resume, may_resume) = tokio::sync::oneshot::channel();
+    *rig.host.pause_next_refused_prompt.lock().unwrap() = Some((asked, may_resume));
+    let intake = tokio::spawn({
+        let runner = rig.runner.clone();
+        let reference = reference.clone();
+        async move { runner.catch_up(&reference).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), was_asked)
+        .await
+        .expect("intake observes the idle host after reading the runs")
+        .unwrap();
+    let successor = start_the_waiting_steer(&rig, &reference).await;
+    assert_ne!(earlier, successor);
+    resume.send(()).unwrap();
+    intake.await.unwrap();
+
+    rig.host.answer(&native, "The steer has its own answer");
+    rig.observe(&reference).await;
+    let ended = rig
+        .call(&owner, "run.status", json!({"run_id":successor}))
+        .await
+        .unwrap();
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let ended = rig
+        .call(&owner, "run.status", json!({"run_id":earlier}))
+        .await
+        .unwrap();
+    assert_eq!(ended["state"], "error", "{ended}");
+    assert_eq!(ended["error"]["provider_code"], "provider.rate-limit");
+    assert_eq!(ended["error"]["status"], 429);
+}
+
+#[tokio::test]
+async fn a_new_opencode2_run_seals_an_unexplained_earlier_run_before_its_start() {
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    let earlier = steer_waiting_in_the_inbox(&rig, &owner).await;
+    rig.host.stop_turn(&rig.host.only());
+    let successor = start_the_waiting_steer(&rig, &reference).await;
+    assert_ne!(earlier, successor);
+
+    let ended = rig
+        .call(&owner, "run.status", json!({"run_id":earlier}))
+        .await
+        .unwrap();
+    assert_eq!(ended["state"], "interrupted", "{ended}");
+    assert_eq!(ended["reason"], "superseded_by_new_run", "{ended}");
+    let mut subscription = rig
+        .runner
+        .subscribe(&owner, &json!({"from":"start"}))
+        .await
+        .unwrap();
+    let frames = rig.runner.poll_later(&mut subscription).await.unwrap();
+    let end = frames
+        .iter()
+        .position(|frame| {
+            frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == earlier
+        })
+        .expect("the earlier run finished");
+    let start = frames
+        .iter()
+        .position(|frame| {
+            frame["event"]["type"] == "run_started" && frame["event"]["run_id"] == successor
+        })
+        .expect("the successor started");
+    assert!(end < start, "{frames:?}");
+    assert_eq!(frames[end]["event"]["reason"], "superseded_by_new_run");
+    let _: cortexkit_role_llm_runner::run::RunStatus =
+        serde_json::from_value(ended.clone()).unwrap();
+    let _: cortexkit_role_llm_runner::subscribe::SubscribeEvent =
+        serde_json::from_value(frames[end].clone()).unwrap();
+    if let Some(directory) = std::env::var_os("THALAMUS_SUPERSEDED_RUN_SAMPLES") {
+        let directory = std::path::PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, body) in [
+            ("run-status.json", &ended),
+            ("run-finished.json", &frames[end]),
+        ] {
+            let text = serde_json::to_string_pretty(body).unwrap();
+            std::fs::write(directory.join(name), format!("{text}\n")).unwrap();
+        }
+    }
+}
+
 /// A run that another pass ended while this pass waited on the host keeps that ending.
 ///
 /// A pass reads the session's runs, then asks the host with the session's lock released.
