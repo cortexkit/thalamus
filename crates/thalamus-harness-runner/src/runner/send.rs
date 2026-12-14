@@ -2295,9 +2295,11 @@ impl Runner {
                 .map(|admitted| in_place_registrations(&admitted.tools, &admitted.selections))
                 .unwrap_or_default();
         }
+        // A host that serves admission's tools also needs them after relaunch, even
+        // when it reinstalls by replacing its process rather than updating it in place.
         let host_tools = admitted
             .as_ref()
-            .filter(|_| in_place)
+            .filter(|_| in_place || serves_admitted)
             .map(|admitted| json!(admitted.tool_definitions));
         // The host registers the plan's tools from its own fetch. If it registered other
         // names than admission froze, the plan changed in between: refuse, and leave no
@@ -3162,19 +3164,17 @@ impl Runner {
             .ok()
             .and_then(|v| v.first().cloned());
         // An idle legacy queue send already starts a run with its own identity.
-        // While OpenCode or Claude is busy, hold it until the running turn ends.
-        // Promotion can then join that turn without retiring a public run.
+        // For a host that needs runner-side queuing, defer naming a run for this
+        // send until the host is ready to start another turn.
         let queue_waits = active.is_some();
         #[cfg(any(test, feature = "test-support", feature = "test-seams"))]
         let queue_waits = queue_waits || super::test_queue::held(session_ref);
         let held_for_update = drain.is_some() && !(delivery == "steer" && active.is_some());
         let ordered = if ordered.is_none()
             && (held_for_update
-                || (matches!(
-                    session.harness.as_str(),
-                    crate::runner::host::OPENCODE2 | crate::runner::host::CLAUDE_CODE
-                ) && delivery == "queue"
-                    && queue_waits))
+                || (delivery == "queue"
+                    && queue_waits
+                    && self.host_for(&session)?.runner_holds_queued_sends()))
         {
             Some(delivery::idle_start(sender.clone().ok_or_else(|| {
                 Refusal::transient("accepted send has no sender identity")

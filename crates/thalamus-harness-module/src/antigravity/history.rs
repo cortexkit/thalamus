@@ -205,7 +205,7 @@ fn body(idx: i64, payload: &[u8], decoder: &Decoder) -> Result<Value, String> {
                     let (id, name) =
                         call_info(&call).ok_or("Antigravity planner call has no id or name")?;
                     let args = call
-                        .call_text("arguments", 3)
+                        .call_text("arguments_json", 3)
                         .and_then(|args| serde_json::from_str::<Value>(args).ok())
                         .unwrap_or_else(|| json!({}));
                     parts.push(json!({"functionCall":{"id":id,"name":name,"args":args}}));

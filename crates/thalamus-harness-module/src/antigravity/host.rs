@@ -497,6 +497,9 @@ impl Host for AntigravityHost {
     fn steer_joins_only_a_running_turn(&self) -> bool {
         true
     }
+    fn runner_holds_queued_sends(&self) -> bool {
+        true
+    }
     fn accepts_upload(&self, _mime: &str) -> bool {
         false
     }
@@ -561,6 +564,15 @@ impl Host for AntigravityHost {
             }
             (session, LaunchCommit::default())
         } else {
+            // The runner gives each relaunch a fresh open ID. Resume must use the
+            // original ID because it names the private home holding the native journal.
+            let launch_id = match self.runner().filter(|_| native.is_some()) {
+                Some(runner) => runner
+                    .session(reference)
+                    .map_err(|error| refused(error.message))?
+                    .map_or(launch.open_id, |record| record.launch.open_id),
+                None => launch.open_id,
+            };
             let surface = if let Some(surface) = &launch.open_surface {
                 Surface {
                     system: surface.system_text.clone().unwrap_or_default(),
@@ -577,7 +589,7 @@ impl Host for AntigravityHost {
             let (id, journal, live) = self
                 .start_live(
                     reference,
-                    launch.open_id,
+                    launch_id,
                     native,
                     surface,
                     &selected,
@@ -587,8 +599,8 @@ impl Host for AntigravityHost {
                 .map_err(refused)?;
             let session = Arc::new(Session {
                 reference: reference.clone(),
-                folder: self.root.join(launch.open_id.to_string()),
-                launch_id: launch.open_id,
+                folder: self.root.join(launch_id.to_string()),
+                launch_id,
                 native: id,
                 journal,
                 live: AsyncMutex::new(Some(live)),

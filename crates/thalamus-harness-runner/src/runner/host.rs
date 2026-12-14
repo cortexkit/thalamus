@@ -543,6 +543,11 @@ pub trait Host: std::any::Any + Send + Sync {
     fn steer_joins_only_a_running_turn(&self) -> bool {
         false
     }
+    /// Keep a queued send without an explicit delivery order in the runner while
+    /// this host has an active turn.
+    fn runner_holds_queued_sends(&self) -> bool {
+        false
+    }
     /// Whether a send on this host may carry `structured_output`, served by the runner's
     /// structured lane at every send. A host that gates structured executes by its own
     /// journal says so per session instead ([`Self::journal_ordered_submits`]).

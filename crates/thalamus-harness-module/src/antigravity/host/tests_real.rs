@@ -117,6 +117,10 @@ impl Rig {
             ("prefrontal-core".into(), "echo".into()),
             json!({"content":[{"type":"text","text":"ECHO_RECOVERED"}]}),
         );
+        provider.tool_schemas.lock().unwrap().insert(
+            ("prefrontal-core".into(), "echo".into()),
+            json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
+        );
         let payer =
             crate::payer::Payer::open_declaring(&root, None, [crate::payer::ANTIGRAVITY].into())
                 .unwrap();
@@ -362,6 +366,19 @@ async fn real_antigravity_holds_a_second_send_interrupts_and_resumes_after_resta
         .start_run(&binding, "held-case", "ANTIGRAVITY_HOLD")
         .await;
     rig.held().await;
+    let reference = binding.session_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !module
+            .runner
+            .admitted_run(&reference)
+            .unwrap()
+            .is_some_and(|run| run.state == "active" && run.run_id == first.as_str().unwrap())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the held run never became active");
     let second = module
         .send(&binding, "queued-case", "ANTIGRAVITY_SECOND")
         .await;
@@ -369,12 +386,13 @@ async fn real_antigravity_holds_a_second_send_interrupts_and_resumes_after_resta
         .requests()
         .iter()
         .any(|request| request.to_string().contains("ANTIGRAVITY_SECOND")));
-    module
+    let cancel = module
         .call(&binding, "run.cancel", json!({"run_id":first}))
         .await;
+    assert_eq!(cancel, "ack");
     std::fs::write(rig.out.join("release"), "go").unwrap();
     let first = settle(&module.runner, &binding, &first, 45).await;
-    assert_eq!(first["state"], "interrupted", "{first}");
+    assert_eq!(first["state"], "cancelled", "{first}");
     let second_run = second.get("run_id").filter(|run| run.is_string()).cloned();
     let second_run = match second_run {
         Some(run) => run,
@@ -386,7 +404,6 @@ async fn real_antigravity_holds_a_second_send_interrupts_and_resumes_after_resta
     };
     let second = settle(&module.runner, &binding, &second_run, 45).await;
     assert_eq!(second["state"], "completed", "{second}");
-    let reference = binding.session_ref().unwrap();
     let native = module
         .runner
         .session(&reference)

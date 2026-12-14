@@ -3535,6 +3535,10 @@ impl Host for Opencode2Host {
     fn installs_discovered_tools(&self) -> bool {
         true
     }
+    fn runner_holds_queued_sends(&self) -> bool {
+        true
+    }
+
     fn starts_sessions(&self) -> bool {
         Self::STARTS_SESSIONS
     }

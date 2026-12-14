@@ -4005,6 +4005,10 @@ impl Host for ClaudeCodeHost {
         session_keys::tool_position(&session, mid, call).await
     }
 
+    fn runner_holds_queued_sends(&self) -> bool {
+        true
+    }
+
     fn starts_sessions(&self) -> bool {
         Self::STARTS_SESSIONS
     }
