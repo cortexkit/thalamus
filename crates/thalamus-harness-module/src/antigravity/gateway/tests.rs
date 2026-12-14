@@ -686,8 +686,9 @@ async fn routing_choice_is_reused_within_a_run_but_not_across_runs() {
 
 struct RecordingRender(Arc<Mutex<Vec<(RequestClass, String)>>>);
 
+#[async_trait::async_trait]
 impl Render for RecordingRender {
-    fn render(
+    async fn render(
         &self,
         mut request: ModelRequest,
         class: RequestClass,

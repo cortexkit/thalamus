@@ -53,15 +53,35 @@ impl Module {
     }
 
     async fn send(&self, binding: &crate::runner::Binding, id: &str, prompt: &str) -> Value {
+        self.send_planned(binding, id, prompt, plan()).await
+    }
+
+    async fn send_planned(
+        &self,
+        binding: &crate::runner::Binding,
+        id: &str,
+        prompt: &str,
+        plan: Value,
+    ) -> Value {
         self.call(binding, "session.send", json!({
-            "send_id":id,"prompt":prompt,"model":{"provider":"google","model":"antigravity-gemini-4-neon"},"plan":plan(),
+            "send_id":id,"prompt":prompt,"model":{"provider":"google","model":"antigravity-gemini-4-neon"},"plan":plan,
         })).await
     }
 
     async fn start_run(&self, binding: &crate::runner::Binding, id: &str, prompt: &str) -> Value {
+        self.start_run_planned(binding, id, prompt, plan()).await
+    }
+
+    async fn start_run_planned(
+        &self,
+        binding: &crate::runner::Binding,
+        id: &str,
+        prompt: &str,
+        plan: Value,
+    ) -> Value {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let accepted = self.send(binding, id, prompt).await;
+                let accepted = self.send_planned(binding, id, prompt, plan.clone()).await;
                 if accepted["run_id"].is_string() {
                     return accepted["run_id"].clone();
                 }
@@ -154,7 +174,7 @@ impl Rig {
         .unwrap();
         host.attach_runner(&runner);
         runner.enable_payer(self.payer.clone()).unwrap();
-        let deps = crate::antigravity::ports::deps(&runner, self.addr, true).unwrap();
+        let deps = crate::antigravity::ports::deps(&runner, &host, self.addr, true).unwrap();
         let running =
             crate::wire::start_antigravity_with_deps(&runner, &self.ledger, host.clone(), deps)
                 .await
@@ -481,5 +501,170 @@ async fn real_antigravity_holds_a_second_send_interrupts_and_resumes_after_resta
         let body = request.to_string();
         body.contains("ANTIGRAVITY_SECOND") && body.contains("ANTIGRAVITY_AFTER_RESTART")
     }));
+    module.stop().await;
+}
+
+/// The session's compaction provider's binding: the owner's, as `magic-context` on its
+/// `compaction-runner/v1` route.
+fn provider(binding: &crate::runner::Binding) -> crate::runner::Binding {
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider
+}
+
+/// The planner requests the stand-in received from position `from` on.
+fn planners_from(rig: &Rig, from: usize) -> Vec<Value> {
+    rig.requests()
+        .into_iter()
+        .skip(from)
+        .filter(|request| request["tools"].is_array())
+        .collect()
+}
+
+/// With a compaction provider, each planner request the agent sends is rendered from the
+/// applied view: the summary takes the place of the cut history, a tool result carries
+/// the view's output, and every other item keeps its bytes, the reply's signed calls
+/// included. The next request starts with the same items, so the prompt cache holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_renders_planner_requests_from_the_compaction_view() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&module.runner, &rig.store, &mc);
+    let binding = rig.binding();
+    let mut managed = plan();
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    for (id, prompt) in [
+        ("first", "ANTIGRAVITY_TOOL_CASE the first turn"),
+        ("second", "ANTIGRAVITY_SECOND_TURN"),
+    ] {
+        let run = module
+            .start_run_planned(&binding, id, prompt, managed.clone())
+            .await;
+        let status = settle(&module.runner, &binding, &run, 45).await;
+        assert_eq!(status["state"], "completed", "{id}: {status}");
+    }
+    assert!(!mc.calls_to("compaction.setup").is_empty(), "no Setup");
+
+    // The provider's view: a summary at the start, a cut through the first prompt, and
+    // the echo call's output replaced.
+    let provider = provider(&binding);
+    let page = module
+        .call(
+            &provider,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let entries = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    let first = entries[0]["mid"].as_str().unwrap().to_owned();
+    assert_eq!(entries[0]["role"], "user", "{page}");
+    let (call_mid, echo) = entries
+        .iter()
+        .find_map(|entry| {
+            let part = entry["parts"].as_array()?.iter().find(|part| {
+                part["kind"] == "tool" && part.to_string().contains("ECHO_RECOVERED")
+            })?;
+            Some((entry["mid"].as_str()?.to_owned(), part.clone()))
+        })
+        .unwrap_or_else(|| panic!("no echo result: {page}"));
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head-1",
+                        Role::User,
+                        vec!["HEAD_SUMMARY: what the first turn did.".into()],
+                    ),
+                },
+            ),
+            Edit::new(1, EditOp::Cut { through: first }),
+            Edit::new(
+                1,
+                EditOp::Replace {
+                    mid: call_mid,
+                    part: echo["id"].as_str().unwrap().into(),
+                    field: "output".into(),
+                    value: json!("ECHO_TRIMMED"),
+                    expect: echo["digest"].as_str().unwrap().into(),
+                },
+            ),
+        ],
+    );
+    let accepted = module
+        .call(&provider, "session.apply_view", json!({"view": view}))
+        .await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+
+    // A turn under the view: its planner request renders from it.
+    let from = rig.requests().len();
+    let run = module
+        .start_run_planned(&binding, "third", "ANTIGRAVITY_THIRD_TURN", managed.clone())
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let viewed = planners_from(&rig, from);
+    let contents = viewed[0]["contents"].as_array().unwrap();
+    assert_eq!(contents[0]["role"], "user", "{viewed:?}");
+    assert!(
+        contents[0].to_string().contains("HEAD_SUMMARY"),
+        "{:?}",
+        contents[0]
+    );
+    let all = viewed[0]["contents"].to_string();
+    assert!(
+        !all.contains("ANTIGRAVITY_TOOL_CASE"),
+        "the cut reached the model: {all}"
+    );
+    assert!(
+        all.contains("ECHO_TRIMMED") && !all.contains("ECHO_RECOVERED"),
+        "{all}"
+    );
+    assert!(all.contains("ANTIGRAVITY_SECOND_TURN") && all.contains("ANTIGRAVITY_THIRD_TURN"));
+    let echo_call = contents
+        .iter()
+        .flat_map(|item| item["parts"].as_array().into_iter().flatten())
+        .find(|part| part["functionCall"]["name"] == "mcp_thalamus_echo")
+        .unwrap_or_else(|| panic!("no echo call: {all}"));
+    assert_eq!(
+        echo_call["thoughtSignature"], "YWd5U2lnRWNobw==",
+        "{echo_call}"
+    );
+
+    // The next turn's request starts with this one's items, rendered the same.
+    let from = rig.requests().len();
+    let run = module
+        .start_run_planned(
+            &binding,
+            "fourth",
+            "ANTIGRAVITY_FOURTH_TURN",
+            managed.clone(),
+        )
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let next = planners_from(&rig, from);
+    let later = next[0]["contents"].as_array().unwrap();
+    assert!(later.len() > contents.len(), "{later:?}");
+    assert_eq!(
+        &later[..contents.len()],
+        &contents[..],
+        "the rendered prefix moved"
+    );
     module.stop().await;
 }

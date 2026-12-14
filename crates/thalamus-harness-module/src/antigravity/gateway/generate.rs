@@ -45,13 +45,21 @@ pub(super) async fn serve(
     let deps = &state.deps;
     let session = &registration.session;
     let class = request::classify(&request.body);
+    if class == RequestClass::Checkpoint {
+        if let Some(answer) = deps.render.checkpoint_answer(session).await {
+            tracing::info!(target: "antigravity", session = %session.session_ref,
+                "answered the agent's own checkpoint request without calling the upstream");
+            return Ok(stream::answer(answer));
+        }
+    }
     let digest = format!("{:x}", Sha256::digest(request.body["contents"].to_string()));
-    let rendered = deps.render.render(request, class, session)?;
+    let rendered = deps.render.render(request, class, session).await?;
     if rendered.model != session.run.route_id || !rendered.body.is_object() {
         return Err(Refusal::invalid(
             "the renderer returned an invalid request for this run",
         ));
     }
+    let prompt_cap = rendered.reported_prompt_cap;
 
     // Keep selection and terminal account refusals in the same lane. Concurrent side
     // requests must not pick a second account or retry one just refused for this run.
@@ -109,7 +117,7 @@ pub(super) async fn serve(
             deps.routing
                 .report(session, &account, AccountReport::Served)
                 .await;
-            let body = stream::relay(response.into_body(), move |value, finish| {
+            let body = stream::relay(response.into_body(), prompt_cap, move |value, finish| {
                 attempt.observe(value, finish)
             });
             return Ok(Response::builder()

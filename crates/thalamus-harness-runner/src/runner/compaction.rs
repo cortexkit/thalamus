@@ -1194,6 +1194,12 @@ impl Runner {
                     },
                 )
             }
+            // Antigravity's window is mapped whole at each read until its mapping lists
+            // its inputs for the kept-entries cache.
+            crate::runner::host::ANTIGRAVITY => {
+                let entries = self.map_rows(session_ref, session, rows, base).await?;
+                return Ok((entries, None));
+            }
             other => {
                 return Err(unavailable(format!(
                     "no compaction entry mapping for harness {other}"
@@ -1595,22 +1601,26 @@ impl Runner {
             });
         // The host's own compaction marker for the applied view's cut: recorded once it's
         // in the transcript and finished, so this notice reports it, and asked for when
-        // due.
+        // due. A host that writes no markers is never asked.
         let host = self.host_for(&session)?;
         let markers = host.written_markers(&rows);
-        let due = compaction
-            .sessions
-            .marker_due(
-                session_ref,
-                &markers,
-                &entries,
-                window.as_ref(),
-                self.now(),
-                || host.marker_id(),
-                |through, checkpoint| host.standing_marker(&rows, through, checkpoint),
-            )
-            .await
-            .map_err(unavailable)?;
+        let due = if !host.writes_markers() {
+            None
+        } else {
+            compaction
+                .sessions
+                .marker_due(
+                    session_ref,
+                    &markers,
+                    &entries,
+                    window.as_ref(),
+                    self.now(),
+                    || host.marker_id(),
+                    |through, checkpoint| host.standing_marker(&rows, through, checkpoint),
+                )
+                .await
+                .map_err(unavailable)?
+        };
         if let (Some(marker), Some(handle)) = (due, session.host.as_ref()) {
             match host
                 .place_marker(&session.key, &handle.id, &marker.id)

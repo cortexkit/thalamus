@@ -126,10 +126,15 @@ pub(crate) fn entry(
                     }
                     (id, PartBody::Tool(tool))
                 };
-            let seal = if part["thoughtSignature"]
+            // A signature seals the model's own words: Gemini checks a signed text as it
+            // was sent. A call's signature covers only the call, and its result is a part
+            // of the next user turn, so the call's result can still be edited; the
+            // gateway's render keeps the call's signature, or puts Google's placeholder in
+            // its place when it edits the call.
+            let signed = part["thoughtSignature"]
                 .as_str()
-                .is_some_and(|signature| !signature.is_empty())
-            {
+                .is_some_and(|signature| !signature.is_empty());
+            let seal = if signed && !matches!(body, PartBody::Tool(_)) {
                 Seal::Signed
             } else {
                 Seal::None
@@ -183,7 +188,11 @@ mod tests {
         assert_eq!(media.size, Some(1));
         let call = &mapped[1].parts[0];
         assert_eq!(call.id, "arrow");
-        assert_eq!(call.seal, Seal::Signed);
+        assert_eq!(
+            call.seal,
+            Seal::None,
+            "a signed call's result can be edited"
+        );
         let PartBody::Tool(tool) = &call.body else {
             panic!("expected a tool part")
         };

@@ -8,6 +8,8 @@ struct Routes {
     medium: &'static str,
     high: &'static str,
     xhigh: Option<&'static str>,
+    /// The model's context window and output limit, from the Model Catalog's row.
+    limits: (u64, u64),
 }
 
 // The route strings come from antigravity-auth's AGY_NATIVE_MODEL_DEFINITIONS;
@@ -21,6 +23,7 @@ const ROUTES: &[(&str, Routes)] = &[
             medium: "claude-opus-5-5-medium",
             high: "claude-opus-5-5-high",
             xhigh: None,
+            limits: (1_000_000, 128_000),
         },
     ),
     (
@@ -31,6 +34,7 @@ const ROUTES: &[(&str, Routes)] = &[
             medium: "claude-sonnet-5-5-medium",
             high: "claude-sonnet-5-5-high",
             xhigh: None,
+            limits: (1_000_000, 128_000),
         },
     ),
     (
@@ -41,6 +45,7 @@ const ROUTES: &[(&str, Routes)] = &[
             medium: "gemini-4-carbon-medium",
             high: "gemini-4-carbon-high",
             xhigh: None,
+            limits: (1_048_576, 65_536),
         },
     ),
     (
@@ -51,6 +56,7 @@ const ROUTES: &[(&str, Routes)] = &[
             medium: "gemini-4-hydrogen-medium",
             high: "gemini-4-hydrogen-high",
             xhigh: Some("gemini-4-hydrogen-xhigh"),
+            limits: (1_048_576, 65_536),
         },
     ),
     (
@@ -61,9 +67,20 @@ const ROUTES: &[(&str, Routes)] = &[
             medium: "gemini-4-neon-medium",
             high: "gemini-4-neon-high",
             xhigh: Some("gemini-4-neon-xhigh"),
+            limits: (524_288, 65_536),
         },
     ),
 ];
+
+/// The context window and output limit of the Model Catalog row `provider/model`, when
+/// it is one this host routes.
+pub(super) fn limits(provider: &str, model: &str) -> Option<(u64, u64)> {
+    let row = format!("{provider}/{model}");
+    ROUTES
+        .iter()
+        .find(|(name, _)| *name == row)
+        .map(|(_, routes)| routes.limits)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum RouteError {

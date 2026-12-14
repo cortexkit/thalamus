@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use serde_json::Value;
 
 use super::{Refusal, Session};
@@ -18,23 +19,37 @@ pub enum RequestClass {
 pub struct ModelRequest {
     pub model: String,
     pub body: Value,
+    /// The most prompt tokens the usage passed back to the agent reports, when the
+    /// request's history was rendered from a compaction view. The agent summarizes its own
+    /// history once the usage it reads passes about 240,000 tokens; under a view Magic
+    /// Context keeps the real prompt within the model's window, so the agent must not.
+    pub reported_prompt_cap: Option<u64>,
 }
 
 /// The only hook that can change a parsed request before it is sent upstream.
+#[async_trait]
 pub trait Render: Send + Sync {
-    fn render(
+    async fn render(
         &self,
         request: ModelRequest,
         class: RequestClass,
         session: &Session,
     ) -> Result<ModelRequest, Refusal>;
+
+    /// The text that answers the agent's own checkpoint request without calling the
+    /// upstream, for a session whose history is kept by a compaction view; `None` sends
+    /// the request on like any other.
+    async fn checkpoint_answer(&self, _session: &Session) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Relay the parsed request without edits.
 pub struct IdentityRender;
 
+#[async_trait]
 impl Render for IdentityRender {
-    fn render(
+    async fn render(
         &self,
         request: ModelRequest,
         _class: RequestClass,

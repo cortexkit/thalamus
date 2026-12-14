@@ -20,6 +20,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 mod forward;
 mod generate;
+pub mod history;
 mod native;
 pub mod native_forward;
 mod payer;
@@ -32,9 +33,11 @@ mod stream;
 mod tests;
 
 pub use forward::{Forward, ForwardCall, SyntheticForward};
+pub use history::{HistoryRender, Step as HistoryStep};
 pub use request::{IdentityRender, ModelRequest, Render, RequestClass};
 pub use services::{
-    Account, AccountReport, PayerSink, Receipt, ReceiptRead, Routing, SpendGate, Vault, VaultReport,
+    Account, AccountReport, Compaction, PayerSink, Receipt, ReceiptRead, Routing, SpendGate,
+    StepPlan, Vault, VaultReport,
 };
 
 use crate::Error;
@@ -335,6 +338,7 @@ async fn serve(
         ModelRequest {
             model: run.route_id.clone(),
             body,
+            reported_prompt_cap: None,
         },
         user_agent.as_ref(),
     )

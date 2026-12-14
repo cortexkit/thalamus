@@ -1911,7 +1911,7 @@ async fn start_antigravity(
         if !upstream.ip().is_loopback() || upstream.port() == 0 {
             return Err("the Antigravity test upstream must be a loopback listener".into());
         }
-        let deps = crate::antigravity::ports::deps(_runner, upstream, false)?;
+        let deps = crate::antigravity::ports::deps(_runner, &_host, upstream, false)?;
         return start_antigravity_with_deps(_runner, _ledger, _host, deps).await;
     }
     Err("Antigravity gateway unavailable: the native connector and project-only vault receipt are not installed".into())

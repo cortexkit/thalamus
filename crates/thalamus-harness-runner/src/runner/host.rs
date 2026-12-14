@@ -854,6 +854,13 @@ pub trait Host: std::any::Any + Send + Sync {
     async fn catch_up(&self, _key: &str, _session: &SessionId) -> Result<(), crate::Error> {
         Ok(())
     }
+    /// Whether this host writes its own compaction marker at a view's cut
+    /// ([`Host::place_marker`]). A host that doesn't still renders every step from the
+    /// view: its requests keep the whole history, and the render leaves out what the view
+    /// cuts.
+    fn writes_markers(&self) -> bool {
+        true
+    }
     /// Ask the host to write its own compaction marker for the session as message `id`,
     /// at the session's tail once it is idle (`cortexkit-role-compaction`). The host
     /// asks the runner for the marker's text when it writes it.

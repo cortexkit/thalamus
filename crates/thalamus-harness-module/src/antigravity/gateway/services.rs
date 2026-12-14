@@ -77,3 +77,45 @@ pub trait PayerSink: Send + Sync {
     /// callable even when the response is dropped before its first event is read.
     fn record(&self, row: Row);
 }
+
+/// The session's compaction step for one planner request ([`Compaction::step`]).
+#[derive(Clone, Debug)]
+pub struct StepPlan {
+    /// The render plan the request renders from.
+    pub plan: crate::neutral::plan::HostPlan,
+    /// The applied view's version, `None` before the provider's first view.
+    pub view_version: Option<u64>,
+}
+
+/// The session's compaction, as the gateway renders a planner request's history from it.
+#[async_trait]
+pub trait Compaction: Send + Sync {
+    /// Whether the session's plan names a compaction provider.
+    async fn manages(&self, session: &Session) -> bool;
+    /// The render plan of the session's next planner request. `None` when its plan names
+    /// no compaction provider; `Err` with the refusal's code when the runner refused the
+    /// step, which it has then recorded against the run.
+    async fn step(
+        &self,
+        session: &Session,
+        thinking: crate::runner::ThinkingMode,
+    ) -> Result<Option<StepPlan>, String>;
+    /// One page of the session's stored steps after step `after`, oldest first.
+    async fn steps_after(
+        &self,
+        session: &Session,
+        after: i64,
+    ) -> Result<Vec<super::history::Step>, String>;
+    /// The gateway couldn't render the edits view `view_version` makes to part `part` of
+    /// entry `mid`: whether the runner now serves the view differently.
+    async fn render_failed(
+        &self,
+        session: &Session,
+        view_version: u64,
+        mid: &str,
+        part: &str,
+    ) -> bool;
+    /// A planner request was refused for its compaction (`why`): never sent, so its run
+    /// ends `compaction_unavailable`.
+    async fn refused(&self, session: &Session, why: &str);
+}

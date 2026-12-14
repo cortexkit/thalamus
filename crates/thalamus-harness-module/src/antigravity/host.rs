@@ -143,6 +143,17 @@ impl AntigravityHost {
         self.runner.get()?.upgrade()
     }
 
+    /// The stored-step journal of the open session the runner names `reference`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn journal(&self, reference: &str) -> Option<Arc<history::Journal>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .find(|session| session.reference == reference)
+            .map(|session| session.journal.clone())
+    }
+
     fn session(&self, key: &str, id: &SessionId) -> Option<Arc<Session>> {
         let native: Uuid = id.0.parse().ok()?;
         self.sessions
@@ -484,6 +495,34 @@ impl Host for AntigravityHost {
 
     fn starts_sessions(&self) -> bool {
         Self::STARTS_SESSIONS
+    }
+    /// The module's gateway renders each planner request of a session whose plan names a
+    /// compaction provider from the session's compaction view
+    /// ([`super::gateway::HistoryRender`]).
+    fn renders_compaction(&self) -> bool {
+        true
+    }
+    /// The agent's own compaction is its model-written checkpoint, which the gateway keeps
+    /// from firing ([`super::gateway::history::REPORTED_PROMPT_CAP`]): the agent keeps
+    /// sending its whole history, and the gateway leaves out what the view cuts.
+    fn writes_markers(&self) -> bool {
+        false
+    }
+    /// A provider's summarizers run on another hosted harness when one can start sessions,
+    /// because each Antigravity session is a whole agent process.
+    fn prefers_off_host_summarizers(&self) -> bool {
+        true
+    }
+    /// The model's window and output limit from its Model Catalog row
+    /// ([`super::route::limits`]); `None` for a model this host doesn't route.
+    async fn model_limits(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        model: &crate::management::OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        Ok(super::route::limits(&model.provider, &model.id)
+            .map(|(window, output)| (window, Some(output))))
     }
     fn reports_turn_endings(&self) -> bool {
         true

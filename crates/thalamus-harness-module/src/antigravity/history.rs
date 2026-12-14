@@ -159,6 +159,34 @@ impl HarnessContent for Journal {
     fn profile(&self) -> &'static str {
         crate::compaction::GEMINI_SERIALIZER_PROFILE
     }
+
+    /// The stored steps after `after` (all of them when `None`), read a page at a time.
+    /// The journal is one line of steps the agent only appends to, rewriting at most its
+    /// newest on a resume, so `None` only when `after` is no longer stored.
+    fn transcript_after(
+        &self,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<crate::runner::store::harness_content::Row>>, String> {
+        let mut from = match after {
+            None => -1,
+            Some(mid) => match index(mid) {
+                Some(idx) if self.point(idx)?.is_some() => idx,
+                _ => return Ok(None),
+            },
+        };
+        let mut rows = Vec::new();
+        loop {
+            let page = self.page(from)?;
+            let full = page.len() >= PAGE;
+            if let Some((idx, _)) = page.last() {
+                from = *idx;
+            }
+            rows.extend(page.into_iter().map(|(_, body)| Arc::new(body)));
+            if !full {
+                return Ok(Some(rows));
+            }
+        }
+    }
 }
 
 fn timestamp(time: Option<Message<'_>>) -> Option<u64> {
