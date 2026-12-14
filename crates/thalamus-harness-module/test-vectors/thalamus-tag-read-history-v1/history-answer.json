@@ -1,0 +1,39 @@
+{
+  "entry": {
+    "client_message_id": "app-person-1",
+    "created_at": 1797233869124,
+    "delivered_as": {
+      "mode": "idle_start"
+    },
+    "message": {
+      "id": "msg_2737c8128001jgHLkufAQNM7PP",
+      "metadata": {
+        "cortexkit_delivery": {
+          "delivery_id": "llmr:50059513b2cd72b47623238145dcdd23:1:8a193e3f3e00e0a2b0cd0ad9:start",
+          "mode": "idle_start"
+        }
+      },
+      "text": "PERSON_WORDS to cite.",
+      "time": {
+        "created": 1797233869124
+      },
+      "type": "user"
+    },
+    "mid": "msg_2737c8128001jgHLkufAQNM7PP",
+    "ordinal": 3,
+    "role": "user",
+    "run": {
+      "episode": "1",
+      "final": false,
+      "run_id": "run_3d3399ab35246292eae1349e"
+    },
+    "send_id": "person-1",
+    "sender": "phone-sender",
+    "time": {
+      "created": 1797233869124
+    },
+    "tool_calls": [],
+    "written_at": 1797233869124
+  },
+  "part": 0
+}
