@@ -28,7 +28,7 @@ fn the_manifest_is_the_union_of_every_hosted_harness() {
     assert_eq!(declarations.keys().collect::<Vec<_>>(), ["routing/v1"]);
     assert_eq!(
         declarations["routing/v1"]["runner"]["harnesses"],
-        serde_json::json!(["opencode2", "pi", "claude-code"])
+        serde_json::json!(["opencode2", "pi", "claude-code", "antigravity"])
     );
     assert_eq!(
         declarations["routing/v1"]["runner"]["default_harness"],
