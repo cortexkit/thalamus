@@ -5,7 +5,7 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.346 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.347 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_turn_ended_run_references_match_session_read() {
     use crate::runner::turn_reference_samples as samples;
 
@@ -1076,7 +1076,7 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
     );
     if matches!(
         super::real_claude_version(),
-        "2.1.337" | "2.1.341" | "2.1.346"
+        "2.1.337" | "2.1.341" | "2.1.346" | "2.1.347"
     ) {
         use crate::claude_code::journal::{restart_continuation::CONTINUE, Journal};
         use crate::runner::store::harness_content::ContentLocator;

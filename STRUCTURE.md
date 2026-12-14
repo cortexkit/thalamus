@@ -141,18 +141,18 @@ stand-in model. Each needs its pinned version:
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. For the two-release
   tests, set `PI_ROLLBACK_BIN` to a separate Pi 1.9.1 executable. Hosted heads
   still accept Pi 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0 as well.
-- **Claude Code 2.1.346:** `probes/claude-code-linux/fetch.sh <folder>`; set
+- **Claude Code 2.1.347:** `probes/claude-code-linux/fetch.sh <folder>`; set
   `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`. To run the two-binary resume tests,
-  also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.341` and set
+  also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.346` and set
   `THALAMUS_CC_MID_TURN_RESUME_BIN=<rollback-folder>/claude`. Tests that start on
-  2.1.341 use 2.1.337, those on 2.1.337 use 2.1.336, those on 2.1.336 use
-  2.1.335, and those on 2.1.335 use 2.1.332. The rollback from 2.1.335 to
-  2.1.332 can rewrite the cached conversation prefix once
+  2.1.346 use 2.1.341, those on 2.1.341 use 2.1.337, those on 2.1.337 use 2.1.336,
+  those on 2.1.336 use 2.1.335, and those on 2.1.335 use 2.1.332. The rollback from
+  2.1.335 to 2.1.332 can rewrite the cached conversation prefix once
   without losing the text added during the turn.
   For Windows x64, run `probes/claude-code-windows/fetch.sh download <bundle>`
   on a networked machine, then `probes/claude-code-windows/fetch.sh stage <bundle> <folder>`
   in Git Bash on Windows and set `THALAMUS_CLAUDE_CODE_BIN` to the absolute path of
-  `<folder>/claude.exe`. Pass `2.1.341` to both steps for rollback. Both steps verify
+  `<folder>/claude.exe`. Pass `2.1.346` to both steps for rollback. Both steps verify
   the archive's checksum; do not commit it.
 
 Run the ones covering a change to a host, its plugin or its extension. For example,

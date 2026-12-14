@@ -1298,7 +1298,7 @@ const PI_MOVE_VERSIONS: &[&str] = &["1.7.0", "1.8.0", "1.9.0", "1.9.1", "1.10.0"
 
 /// Claude Code releases whose same-version moves passed the real move tests.
 const CLAUDE_MOVE_VERSIONS: &[&str] = &[
-    "2.1.332", "2.1.335", "2.1.336", "2.1.337", "2.1.341", "2.1.346",
+    "2.1.332", "2.1.335", "2.1.336", "2.1.337", "2.1.341", "2.1.346", "2.1.347",
 ];
 
 /// The format this build writes for `kind` when its host runs `version`, or `None` when

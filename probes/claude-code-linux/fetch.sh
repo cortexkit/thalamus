@@ -13,11 +13,15 @@ set -euo pipefail
 # staged binary in THALAMUS_CLAUDE_CODE_BIN.
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 if [[ $# -gt 2 ]]; then
-    echo "Usage: $0 [destination-directory] [2.1.346 (default), 2.1.341, 2.1.337, 2.1.336, 2.1.335, 2.1.334, 2.1.333, 2.1.332, or 2.1.331]" >&2
+    echo "Usage: $0 [destination-directory] [2.1.347 (default), 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335, 2.1.334, 2.1.333, 2.1.332, or 2.1.331]" >&2
     exit 2
 fi
-version=${2:-2.1.346}
+version=${2:-2.1.347}
 case "$version" in
+    2.1.347)
+        archive_sha256=bda2246c5f3cac5305da0163f5dd22f04e8dcff23d02c27c151a18e218affa4d
+        binary_sha256=4e4eea994ca6eb684ac161b897e1871aa286d900b57cd7a0a813c96cdc394fb9
+        ;;
     2.1.346)
         archive_sha256=99130257232466f5f88f078959bf61c7e337e3200c3cc1b7552f70802a17bd9a
         binary_sha256=b76dfbed1b73751a5485bb8d44ea15325854909ac82010a77143b6210c220d06

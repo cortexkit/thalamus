@@ -351,7 +351,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     let claude_version = real_claude_version();
     assert!(matches!(
         claude_version,
-        "2.1.346" | "2.1.341" | "2.1.337" | "2.1.336" | "2.1.335" | "2.1.332"
+        "2.1.347" | "2.1.346" | "2.1.341" | "2.1.337" | "2.1.336" | "2.1.335" | "2.1.332"
     ));
     if app.is_some() {
         assert_eq!(claude_version, crate::claude_code::process::PINNED_VERSION);
