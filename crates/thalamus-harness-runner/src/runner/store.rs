@@ -506,7 +506,12 @@ pub struct Store {
     /// which code writes.
     #[cfg(any(test, feature = "test-seams"))]
     write_sites: Arc<Mutex<std::collections::BTreeMap<String, u64>>>,
+    #[cfg(any(test, feature = "test-seams"))]
+    before_tombstone_prune: Arc<Mutex<Option<TombstonePruneHook>>>,
 }
+
+#[cfg(any(test, feature = "test-seams"))]
+type TombstonePruneHook = Box<dyn FnOnce() + Send>;
 
 type LaunchCommits = std::cell::RefCell<Vec<Box<dyn super::host::LaunchLease>>>;
 
@@ -1674,6 +1679,8 @@ impl Store {
             write_transactions: Arc::default(),
             #[cfg(any(test, feature = "test-seams"))]
             write_sites: Arc::default(),
+            #[cfg(any(test, feature = "test-seams"))]
+            before_tombstone_prune: Arc::default(),
         };
         opened.drop_unnamed_parts()?;
         opened.load_parts()?;

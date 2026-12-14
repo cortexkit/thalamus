@@ -177,7 +177,7 @@ async fn start_control(
     let task = tokio::spawn(run_inner(
         connection_path,
         root.join("user.jsonc"),
-        |_| {},
+        |_, _| {},
         None,
         tokio::time::Instant::now(),
     ));

@@ -386,6 +386,7 @@ pub async fn start(
     runner: &Arc<crate::runner::Runner>,
     host: Arc<Opencode2Host>,
 ) -> Result<Running, crate::Error> {
+    let phase_started = tokio::time::Instant::now();
     host.reap_abandoned_auth_checks().await;
     runner.declare_cache_policy(HARNESS, &host.config.hosts.cache_policy);
     // anthropic-auth keeps the cache warm on this host; from 2.20.0 it warms a run's cache
@@ -401,10 +402,13 @@ pub async fn start(
             let host = catalog_host.clone();
             async move { read_catalog(&host, &client).await }
         });
+    crate::wire::log_startup_phase("opencode_heads", phase_started);
+    let phase_started = tokio::time::Instant::now();
     let workers = match &host.workers {
         Some(workers) => Some(servers::start(runner, &workers.server).await),
         None => None,
     };
+    crate::wire::log_startup_phase("opencode_workers", phase_started);
     Ok(Running {
         host,
         _heads: heads,

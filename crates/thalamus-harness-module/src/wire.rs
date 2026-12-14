@@ -1059,6 +1059,7 @@ pub(crate) async fn open_compatible_within(
                 serving.send_replace(Serving::Starting);
                 let storage = storage.clone();
                 let start_health = health.clone();
+                let phase_started = tokio::time::Instant::now();
                 let opened = tokio::task::spawn_blocking(move || {
                     open_ledger_reporting(storage, |reason| start_health.restore_retention(reason))
                 })
@@ -1070,6 +1071,7 @@ pub(crate) async fn open_compatible_within(
                         Err(error) => return Some(Err(error)),
                     },
                     Ok((store, ledger, root)) => {
+                        log_startup_phase("store_open", phase_started);
                         return Some(Ok(CompatibleStart {
                             store,
                             ledger,
@@ -1104,7 +1106,19 @@ pub async fn run_started(
     // Only online entry points adopt. The inherited descriptor must be close-on-exec
     // before startup can launch any holder or host; holder/offline modes never get here.
     let inherited = subc_client_rs::registration::adopt_channel()?;
-    run_inner(connection_file_path, user_path, |_| {}, inherited, started).await
+    run_inner(
+        connection_file_path,
+        user_path,
+        |_, _| {},
+        inherited,
+        started,
+    )
+    .await
+}
+
+pub(crate) fn log_startup_phase(phase: &'static str, started: tokio::time::Instant) {
+    tracing::info!(target: "lifecycle", phase, elapsed_ms = started.elapsed().as_millis() as u64,
+        "startup phase finished");
 }
 
 mod config_gate;
@@ -1189,7 +1203,7 @@ mod generation_tests {
 async fn run_inner(
     connection_file_path: PathBuf,
     user_path: PathBuf,
-    observe: impl FnOnce(Arc<crate::session_events::Publisher>),
+    observe: impl FnOnce(&crate::runner::Runner, &tokio::sync::watch::Sender<Serving>),
     inherited: Option<Box<dyn subc_client_rs::ModuleStream>>,
     started: tokio::time::Instant,
 ) -> Result<(), Error> {
@@ -1340,7 +1354,7 @@ async fn run_inner(
             end.restart || drain.notice().is_some(),
         );
     };
-    let started = async {
+    let starting_hosts = async {
         let mut carry_containment = false;
         let (database, runner, events, opencode2, claude_code, pi, _vault_relay, routing) =
             match opened {
@@ -1418,7 +1432,7 @@ async fn run_inner(
                     )?;
                     runner.set_carry_containment(carry_containment);
                     drain.set_runner(&runner);
-                    observe(events.clone());
+                    observe(&runner, &serving);
                     #[cfg(any(unix, windows))]
                     crate::pi_hosted::sessions::check_at_start(&root, &health);
                     disabled_hosts::stop(
@@ -1452,6 +1466,7 @@ async fn run_inner(
                     // A configured Pi host's attach endpoint and the heads it starts, which reach
                     // the vault through the relay while it is on. If the endpoint can't start, only
                     // Pi heads are lost: every other host's sessions keep being served.
+                    let phase_started = tokio::time::Instant::now();
                     let pi = match pi {
                         Some((host, config)) => match start_pi(
                             &runner,
@@ -1477,6 +1492,7 @@ async fn run_inner(
                         },
                         None => None,
                     };
+                    log_startup_phase("pi", phase_started);
                     (
                         Some((ledger, store, restored)),
                         Some(runner),
@@ -1504,6 +1520,7 @@ async fn run_inner(
         // processes may already be running, and only the orderly stop below ends their
         // runs as interrupted and stops each host through its holder.
         let mut start_error = None;
+        let phase_started = tokio::time::Instant::now();
         let (opencode2, opencode2_host) = match (&runner, opencode2) {
             (Some(runner), Some(host)) => match crate::opencode2::start(runner, host.clone()).await
             {
@@ -1513,13 +1530,18 @@ async fn run_inner(
                     (None, None)
                 }
             },
-            _ => (None, None),
+            _ => {
+                log_startup_phase("opencode_heads", phase_started);
+                log_startup_phase("opencode_workers", phase_started);
+                (None, None)
+            }
         };
         // A configured Claude Code host needs the two loopback servers its sessions talk
         // to: the MCP server that serves their plan tools, and the gateway every model
         // request of theirs goes through. Both live as long as this module serves. If
         // either fails to start, only Claude Code is lost: the host refuses to launch a
         // session without them, while every other host's sessions keep being served.
+        let phase_started = tokio::time::Instant::now();
         let claude_code = match (&runner, &ledger, claude_code) {
             (Some(runner), Some(ledger), Some(host)) if start_error.is_none() => {
                 match start_claude_code(runner, ledger, host, resolver.clone()).await {
@@ -1533,9 +1555,11 @@ async fn run_inner(
             }
             _ => None,
         };
+        log_startup_phase("claude_code", phase_started);
         // Deliveries the last instance left in flight are swept only now: every held host has
         // been adopted or registered (OpenCode 2's server above, the hosted Pi heads in
         // `start_pi`), so a delivery handed to one stays in flight for its host to settle.
+        let phase_started = tokio::time::Instant::now();
         if let (None, Some(ledger), Some(runner)) = (&start_error, &ledger, &runner) {
             let (ledger, runner) = (ledger.clone(), runner.clone());
             start_error = tokio::task::spawn_blocking(move || -> Result<(), Error> {
@@ -1548,6 +1572,7 @@ async fn run_inner(
                 tracing::error!(target: "ledger", reason = "restart_sweep_failed", "ledger write failed");
             }).err();
         }
+        log_startup_phase("restart_sweep", phase_started);
         let watcher = runner.as_ref().map(|runner| runner.spawn_watcher());
         Ok::<_, Error>((
             carry_containment,
@@ -1565,12 +1590,12 @@ async fn run_inner(
             start_error,
         ))
     };
-    tokio::pin!(started);
+    tokio::pin!(starting_hosts);
     // A connection that ends while the start opens its hosts is stopped once they are
     // open, as before the control channel was served during the start.
-    let (ended, started) = match control.through_start(&config, &mut started).await {
+    let (ended, opened_hosts) = match control.through_start(&config, &mut starting_hosts).await {
         Ok(started) => (None, started),
-        Err(end) => (Some(end), started.await),
+        Err(end) => (Some(end), starting_hosts.await),
     };
     let (
         carry_containment,
@@ -1586,7 +1611,7 @@ async fn run_inner(
         routing,
         stream_store,
         mut start_error,
-    ) = match started {
+    ) = match opened_hosts {
         Ok(started) => started,
         Err(error) => {
             if ended.is_none() {
@@ -1599,6 +1624,7 @@ async fn run_inner(
         && (config.pi.is_none() || pi.is_some())
         && (config.claude_code.is_none() || claude_code.is_some());
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
+    let phase_started = tokio::time::Instant::now();
     let producer = match (&runner, stream_store) {
         (Some(runner), Some((store, restored))) if ended.is_none() && start_error.is_none() => {
             let door = Arc::new(crate::agent_streams::live::SubcDoor::with_upgrade(
@@ -1646,10 +1672,17 @@ async fn run_inner(
                     health.runner(runner);
                     health.agent_streams(&producer);
                     recovery_jobs.spawn(runner.background_recovery());
+                    log_startup_phase("stream_services", phase_started);
                     serving.send_replace(ready);
+                    log_startup_phase("ready", started);
+                    let runner = runner.clone();
+                    recovery_jobs.spawn(async move {
+                        runner.prune_tool_call_tombstones_after_start().await;
+                    });
                     Some(producer)
                 }
                 Err(error) => {
+                    log_startup_phase("stream_services", phase_started);
                     serving.send_replace(Serving::Unavailable);
                     start_error = Some(error);
                     None
@@ -3257,7 +3290,9 @@ mod runner_wire_tests {
 
     async fn launch_for_wire_test(
         root: &std::path::Path,
-        observe: impl FnOnce(Arc<crate::session_events::Publisher>) + Send + 'static,
+        observe: impl FnOnce(&crate::runner::Runner, &tokio::sync::watch::Sender<Serving>)
+            + Send
+            + 'static,
     ) -> (
         tokio::task::JoinHandle<Result<(), Error>>,
         TcpStream,
@@ -3364,7 +3399,7 @@ mod runner_wire_tests {
         // Inject only after the runner has opened and applied its startup migrations.
         let store = root.path().join("store.db");
         let inject = inject.to_owned();
-        let (module, _control, sdk) = launch_for_wire_test(root.path(), move |_| {
+        let (module, _control, sdk) = launch_for_wire_test(root.path(), move |_, _| {
             rusqlite::Connection::open(store)
                 .unwrap()
                 .execute_batch(&inject)
@@ -3397,6 +3432,54 @@ mod runner_wire_tests {
         startup_error_records_a_clean_stop("DROP TABLE harness_delivery", "harness_delivery").await;
     }
 
+    #[cfg(any(unix, windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_reaches_ready_while_the_tombstone_prune_is_blocked() {
+        let root = crate::tests::module_data_dir();
+        // A Pi endpoint runs HeadTools::resume during startup, without launching a head.
+        std::fs::write(root.path().join("config.json"), br#"{"format":2,"pi":{}}"#).unwrap();
+        std::fs::write(
+            root.path().join("user.jsonc"),
+            br#"{"pi":{"enabled":true}}"#,
+        )
+        .unwrap();
+        let (observe, serving) = tokio::sync::oneshot::channel();
+        let (entered, pruning) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (module, control, sdk) = launch_for_wire_test(root.path(), move |runner, serving| {
+            runner.store.before_tombstone_prune_for_test(move || {
+                let _ = entered.send(());
+                // Dropping the sender also releases a synchronous prune if the test fails.
+                let _ = blocked.recv();
+            });
+            assert!(observe.send(serving.subscribe()).is_ok());
+        })
+        .await;
+        let mut serving = tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("the module did not open its runner")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), pruning)
+            .await
+            .expect("the module did not start its tombstone prune")
+            .unwrap();
+        let ready = tokio::time::timeout(
+            Duration::from_secs(3),
+            serving.wait_for(|state| matches!(state, Serving::Ready { .. })),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok());
+        drop(release);
+        drop(control);
+        let stopped = tokio::time::timeout(Duration::from_secs(10), module).await;
+        sdk.abort();
+        assert!(
+            ready,
+            "startup did not reach ready while the tombstone prune was blocked"
+        );
+        stopped.expect("the module did not stop").unwrap().unwrap();
+    }
+
     async fn carry_containment_start(enabled: bool, expected_message: &str) {
         // The shared capture observes this thread; keep startup on the test's current-thread runtime.
         let (lines, _capture) = crate::logging::tests::Lines::of(&[
@@ -3409,7 +3492,7 @@ mod runner_wire_tests {
             serde_json::to_vec(&json!({"carry_containment": enabled})).unwrap(),
         )
         .unwrap();
-        let (mut task, mut control, sdk) = launch_for_wire_test(root.path(), |_| {}).await;
+        let (mut task, mut control, sdk) = launch_for_wire_test(root.path(), |_, _| {}).await;
         loop {
             let request = Frame::build(
                 FrameType::Request,

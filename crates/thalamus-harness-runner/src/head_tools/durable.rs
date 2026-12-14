@@ -1731,7 +1731,7 @@ impl HeadTools {
     /// Take up calls left open by an earlier run of the module. Resume pending
     /// withdrawals before taking up the original call. Otherwise a held call waits on
     /// the late-results feed; a lost read-only call may be resent. Other unanswered
-    /// calls ask the provider to withdraw before falling back to the feed. Old tombstones go.
+    /// calls ask the provider to withdraw before falling back to the feed.
     pub fn resume(self: &Arc<Self>) {
         let Some(host) = self.host.clone() else {
             return;
@@ -1739,9 +1739,9 @@ impl HeadTools {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        if let Err(error) = self.runner.prune_tool_call_tombstones() {
-            tracing::warn!(target: "head_tools", %error, "old call records were not pruned");
-        }
+        // Take up live calls as part of endpoint setup so the host can reattach to
+        // their waiters. This reads only dispatched and held calls; expiring closed
+        // tombstones is independent housekeeping the module runs once after ready.
         let open = match self.runner.open_tool_calls() {
             Ok(open) => open,
             Err(error) => {

@@ -10,6 +10,9 @@ use super::*;
 /// longer held instead of running it again.
 pub const TOMBSTONE_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
+/// Bound the number of records checked or deleted in each write transaction.
+const TOMBSTONE_PRUNE_BATCH: usize = 512;
+
 /// The condition under which the ledger keeps a stored late result however old it is
 /// (`Ledger::keep_late_results_while`): it belongs to a call whose record still waits for
 /// its outcome, under the key the provider was last sent, or to a call handed back on the
@@ -582,6 +585,20 @@ impl Store {
     /// Drop expired tombstones unless reads still need their remote dispatch identity.
     #[track_caller]
     pub fn prune_tool_call_tombstones(&self, now: u64) -> Result<usize, Error> {
+        let mut prune = TombstonePrune::new(now);
+        let mut deleted = 0;
+        while let Some(batch) = prune.next(self)? {
+            deleted += batch;
+        }
+        Ok(deleted)
+    }
+
+    #[track_caller]
+    fn delete_tool_call_tombstone_batch(
+        &self,
+        cutoff: i64,
+        keys: &[(String, String)],
+    ) -> Result<usize, Error> {
         let _timing = super::WriterTiming::new("");
         Ok(self.db.with_conn_fenced(|tx| {
             // A session frozen for a move refuses every delete of its rows (the move's SQL
@@ -597,10 +614,121 @@ impl Store {
                 .map_or("", |()| {
                     " AND session_ref NOT IN (SELECT session_ref FROM runner_move_freeze)"
                 });
-            tx.execute(
-                &format!("DELETE FROM harness_runner_tool_call WHERE {PRUNABLE_TOMBSTONE} AND changed_at<?1{frozen}"),
-                params![now.saturating_sub(TOMBSTONE_KEPT_MS) as i64],
-            )
+            // Recheck the state, expiry, dispatch identity and move fence in the
+            // write transaction because they may have changed since the scan.
+            let mut delete = tx.prepare_cached(&format!(
+                "DELETE FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2
+                 AND {PRUNABLE_TOMBSTONE} AND changed_at<?3{frozen}"
+            ))?;
+            let mut deleted = 0;
+            for (session, call) in keys {
+                deleted += delete.execute(params![session, call, cutoff])?;
+            }
+            Ok(deleted)
         })?)
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn before_tombstone_prune_for_test(&self, before: impl FnOnce() + Send + 'static) {
+        *self.before_tombstone_prune.lock().unwrap() = Some(Box::new(before));
+    }
+}
+
+/// Cursor for one store-wide pass, with a fixed expiry cutoff across all batches.
+pub(crate) struct TombstonePrune {
+    cutoff: i64,
+    after: (String, String),
+}
+
+impl TombstonePrune {
+    pub(crate) fn new(now: u64) -> Self {
+        Self {
+            cutoff: now.saturating_sub(TOMBSTONE_KEPT_MS) as i64,
+            // The primary key is (session_ref, call_key), and call keys are never empty.
+            after: (String::new(), String::new()),
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn next(&mut self, store: &Store) -> Result<Option<usize>, Error> {
+        #[cfg(any(test, feature = "test-seams"))]
+        if self.after.1.is_empty() {
+            let before = store.before_tombstone_prune.lock().unwrap().take();
+            if let Some(before) = before {
+                before();
+            }
+        }
+        // Find candidates with a read query: there can be a large gap between
+        // expired tombstones. Advance past candidates even if a move protects them.
+        let keys: Vec<(String, String)> = store.db.with_read(|conn| {
+            let mut query = conn.prepare_cached(
+                "SELECT session_ref,call_key FROM harness_runner_tool_call
+                 WHERE (session_ref,call_key)>(?1,?2) AND state='tombstone' AND changed_at<?3
+                 ORDER BY session_ref,call_key LIMIT ?4",
+            )?;
+            let rows = query.query_map(
+                params![
+                    self.after.0,
+                    self.after.1,
+                    self.cutoff,
+                    TOMBSTONE_PRUNE_BATCH as i64
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            rows.collect()
+        })?;
+        let Some(last) = keys.last() else {
+            return Ok(None);
+        };
+        let deleted = store.delete_tool_call_tombstone_batch(self.cutoff, &keys)?;
+        self.after.clone_from(last);
+        Ok(Some(deleted))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StoreAssembly;
+
+    #[test]
+    fn tombstone_prune_continues_past_a_full_batch_of_frozen_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = Store::open(db.clone()).unwrap();
+        db.with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "INSERT INTO runner_move_cut VALUES ('cut','[]','none');
+                 INSERT INTO runner_move_freeze VALUES ('frozen','cut','frozen','frozen');",
+            )?;
+            let mut insert = tx.prepare(
+                "INSERT INTO harness_runner_tool_call
+                 (session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,
+                  scope,deadline_at,state,provider_key,dispatches,changed_at)
+                 VALUES (?1,?2,?2,'instance','provider','tool','pin','digest','{}',1,'tombstone',?2,1,1)",
+            )?;
+            for n in 0..TOMBSTONE_PRUNE_BATCH {
+                insert.execute(params!["frozen", n.to_string()])?;
+            }
+            insert.execute(params!["ready", "expired"])?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(
+            store
+                .prune_tool_call_tombstones(TOMBSTONE_KEPT_MS + 2)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.with_read(|conn| conn.query_row(
+                "SELECT count(*) FROM harness_runner_tool_call",
+                [],
+                |r| r.get::<_, i64>(0)
+            ))
+            .unwrap(),
+            TOMBSTONE_PRUNE_BATCH as i64
+        );
     }
 }

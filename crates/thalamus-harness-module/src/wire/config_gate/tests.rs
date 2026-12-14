@@ -209,7 +209,7 @@ impl Daemon {
         let child = tokio::spawn(run_inner(
             path,
             user.clone(),
-            |_| {},
+            |_, _| {},
             None,
             tokio::time::Instant::now(),
         ));

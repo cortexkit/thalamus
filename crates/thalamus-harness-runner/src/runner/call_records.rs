@@ -2,7 +2,7 @@
 //! the module (`head_tools`, [`store::tool_call_records`]).
 use super::*;
 use store::entry_codec::{CallState as HostCallState, EntryCodec};
-use store::tool_call_records::ToolCallRecord;
+use store::tool_call_records::{TombstonePrune, ToolCallRecord};
 
 /// What became of a new call's record ([`Runner::record_new_tool_call`]).
 pub(crate) enum NewCall {
@@ -436,9 +436,26 @@ impl Runner {
         self.store.waiting_notices()
     }
 
-    /// Drop the tombstones of calls whose results the host has held for long enough.
-    pub(crate) fn prune_tool_call_tombstones(&self) -> Result<usize, Error> {
-        self.store.prune_tool_call_tombstones(crate::now().0)
+    /// Run the store-wide expiry pass after startup publishes readiness.
+    pub async fn prune_tool_call_tombstones_after_start(&self) {
+        let mut prune = TombstonePrune::new(crate::now().0);
+        loop {
+            let store = self.store.clone();
+            // On shutdown the module can stop between batches rather than waiting
+            // for the entire scan and every deletion to finish.
+            let result = tokio::task::spawn_blocking(move || (prune.next(&store), prune))
+                .await
+                .map_err(Error::from)
+                .and_then(|(result, prune)| result.map(|deleted| (deleted, prune)));
+            match result {
+                Ok((Some(_), next)) => prune = next,
+                Ok((None, _)) => break,
+                Err(error) => {
+                    tracing::warn!(target: "head_tools", %error, "old call records were not pruned");
+                    break;
+                }
+            }
+        }
     }
 
     /// End the session as its owner would, for tests.
