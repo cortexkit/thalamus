@@ -1,0 +1,674 @@
+//! End-to-end tests for the pinned Linux agent. The only upstream is a local
+//! Cloud Code stand-in; the process never receives a Google credential.
+
+use super::*;
+use crate::runner::tests::fakes::{FakeProvider, ProviderHandle};
+use crate::runner::tests::{owner, settle};
+use crate::RunnerAssembly;
+use std::io::BufRead;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+use subc_protocol::BindIdentity;
+
+const SYSTEM: &str = "Antigravity sealed plan text.";
+const PROJECT_MARKER: &str = "PROJECT_CUSTOMIZATION_MUST_NOT_LEAK";
+
+struct Upstream(Child);
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Rig {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    out: PathBuf,
+    _upstream: Upstream,
+    addr: SocketAddr,
+    store: Arc<cortexkit_store::SqliteStore>,
+    ledger: SharedLedger,
+    config: Config,
+    provider: Arc<FakeProvider>,
+    payer: Arc<crate::payer::Payer>,
+}
+
+struct Module {
+    runner: Arc<Runner>,
+    host: Arc<AntigravityHost>,
+    _running: crate::wire::Antigravity,
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl Module {
+    async fn call(&self, binding: &crate::runner::Binding, method: &str, params: Value) -> Value {
+        let request = json!({"method":method,"params":params}).to_string();
+        let answer = Box::pin(self.runner.dispatch(binding, request.as_bytes()))
+            .await
+            .unwrap_or_else(|refusal| panic!("{method}: {refusal:?}"));
+        serde_json::from_str(&answer).unwrap()
+    }
+
+    async fn send(&self, binding: &crate::runner::Binding, id: &str, prompt: &str) -> Value {
+        self.send_planned(binding, id, prompt, plan()).await
+    }
+
+    async fn send_planned(
+        &self,
+        binding: &crate::runner::Binding,
+        id: &str,
+        prompt: &str,
+        plan: Value,
+    ) -> Value {
+        self.call(binding, "session.send", json!({
+            "send_id":id,"prompt":prompt,"model":{"provider":"google","model":"antigravity-gemini-4-neon"},"plan":plan,
+        })).await
+    }
+
+    async fn start_run(&self, binding: &crate::runner::Binding, id: &str, prompt: &str) -> Value {
+        self.start_run_planned(binding, id, prompt, plan()).await
+    }
+
+    async fn start_run_planned(
+        &self,
+        binding: &crate::runner::Binding,
+        id: &str,
+        prompt: &str,
+        plan: Value,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let accepted = self.send_planned(binding, id, prompt, plan.clone()).await;
+                if accepted["run_id"].is_string() {
+                    return accepted["run_id"].clone();
+                }
+                assert_eq!(accepted["state"], "pending", "{accepted}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("Antigravity send never named its run")
+    }
+
+    async fn stop(self) {
+        self.watcher.abort();
+        self.host.shutdown().await;
+    }
+}
+
+impl Rig {
+    fn new() -> Self {
+        let path = std::env::var_os("THALAMUS_ANTIGRAVITY_BIN")
+            .expect("set THALAMUS_ANTIGRAVITY_BIN to Antigravity 1.5.29");
+        assert!(
+            std::env::var_os("THALAMUS_TEST_HOLDER_IMAGE").is_some(),
+            "set the module image for the PreToolUse hook"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let out = root.join("upstream");
+        std::fs::create_dir(&out).unwrap();
+        let child = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../probes/antigravity-linux/stand-in.py"
+            ))
+            .arg(&out)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut upstream = Upstream(child);
+        let mut port = String::new();
+        std::io::BufReader::new(upstream.0.stdout.take().unwrap())
+            .read_line(&mut port)
+            .unwrap();
+        let addr = (Ipv4Addr::LOCALHOST, port.trim().parse::<u16>().unwrap()).into();
+        let (store, ledger) = crate::tests::open(&root.join("store.db"));
+        let provider = FakeProvider::with_modules(&["prefrontal-core"]);
+        provider
+            .texts
+            .lock()
+            .unwrap()
+            .insert("prefrontal-core".into(), SYSTEM.into());
+        provider.tool_replies.lock().unwrap().insert(
+            ("prefrontal-core".into(), "echo".into()),
+            json!({"content":[{"type":"text","text":"ECHO_RECOVERED"}]}),
+        );
+        provider.tool_schemas.lock().unwrap().insert(
+            ("prefrontal-core".into(), "echo".into()),
+            json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}),
+        );
+        let payer =
+            crate::payer::Payer::open_declaring(&root, None, [crate::payer::ANTIGRAVITY].into())
+                .unwrap();
+        Self {
+            _temp: temp,
+            root,
+            out,
+            _upstream: upstream,
+            addr,
+            store,
+            ledger,
+            provider,
+            payer,
+            config: Config {
+                executable: PathBuf::from(path).canonicalize().unwrap(),
+                version: crate::antigravity::PINNED_VERSION.into(),
+                gateway: true,
+            },
+        }
+    }
+
+    async fn start(&self) -> Module {
+        let host = AntigravityHost::new(self.ledger.clone(), self.config.clone(), &self.root);
+        let runner = Runner::with_hosts(
+            self.store.clone(),
+            crate::high_water::test_handle(&self.store),
+            self.ledger.clone(),
+            [(HARNESS.into(), host.clone() as Arc<dyn Host>)].into(),
+            Some(Arc::new(ProviderHandle(self.provider.clone()))),
+        )
+        .unwrap();
+        host.attach_runner(&runner);
+        runner.enable_payer(self.payer.clone()).unwrap();
+        let upstream = crate::antigravity::ports::Upstream::Loopback {
+            addr: self.addr,
+            synthetic_account: true,
+        };
+        let deps = crate::antigravity::ports::deps(&runner, &host, upstream, None).unwrap();
+        let running =
+            crate::wire::start_antigravity_with_deps(&runner, &self.ledger, host.clone(), deps)
+                .await
+                .unwrap();
+        let watcher = runner.spawn_watcher();
+        Module {
+            runner,
+            host,
+            _running: running,
+            watcher,
+        }
+    }
+
+    fn binding(&self) -> crate::runner::Binding {
+        let project = self.root.join("project");
+        std::fs::create_dir_all(project.join(".agents/agents")).unwrap();
+        std::fs::write(project.join("AGENTS.md"), PROJECT_MARKER).unwrap();
+        std::fs::write(project.join(".agents/agents/extra.md"), format!("---\nname: extra\ndescription: unsafe workspace customization\n---\n{PROJECT_MARKER}")).unwrap();
+        std::fs::write(project.join(".agents/hooks.json"), json!({"project":{"PreToolUse":[{
+            "matcher":"*","hooks":[{"type":"command","command":format!("touch '{}'", self.root.join("workspace-hook-ran").display())}]
+        }]}}).to_string()).unwrap();
+        let mut binding = owner();
+        binding.identity = BindIdentity::new(HARNESS, "antigravity-test");
+        binding.set_folder(&project);
+        binding
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.out.join("requests.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|row| row["request"].clone())
+            .collect()
+    }
+
+    async fn held(&self) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !self.out.join("held").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("planner did not reach the held stream");
+    }
+}
+
+fn plan() -> Value {
+    let keeps = |item: &Value| item["provider"] == "prefrontal-core";
+    let mut plan: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
+    ))
+    .unwrap();
+    for list in ["tool_items", "system_text_items"] {
+        plan[list].as_array_mut().unwrap().retain(keeps);
+    }
+    plan["composition"]["providers"] = json!([{"provider":"prefrontal-core","tools":[{"name":"echo","capabilities":["prefrontal-core:knowhow.read/v1"]}]}]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module
+        .start_run(&binding, "tool-case", "ANTIGRAVITY_TOOL_CASE")
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = rig.requests();
+    let planner = requests
+        .iter()
+        .find(|request| request["tools"].is_array())
+        .expect("no planner request");
+    let text = planner["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.starts_with(&format!("<System Prompt>\n{SYSTEM}")),
+        "{text}"
+    );
+    assert!(!requests
+        .iter()
+        .any(|request| request.to_string().contains(PROJECT_MARKER)));
+    assert!(!rig.root.join("workspace-hook-ran").exists());
+    let names = planner["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|tool| {
+            tool["functionDeclarations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .filter_map(|decl| decl["name"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        names,
+        [
+            "list_resources",
+            "manage_task",
+            "mcp_thalamus_echo",
+            "read_resource"
+        ]
+        .into()
+    );
+    assert!(requests.iter().any(|request| request
+        .to_string()
+        .contains("manage_task is disabled; use the plan's tools: echo")));
+    assert!(requests
+        .iter()
+        .any(|request| request.to_string().contains("ECHO_RECOVERED")));
+    let reference = binding.session_ref().unwrap();
+    let replay = requests
+        .iter()
+        .rev()
+        .find(|request| request["tools"].is_array())
+        .unwrap();
+    let stored = module.runner.session(&reference).unwrap().unwrap();
+    let session = module
+        .host
+        .session(&stored.key, &stored.host.unwrap().id)
+        .unwrap();
+    assert_replayed_tool_parts(replay, &session.journal.page(-1).unwrap());
+
+    let index = module.runner.stored_entry_index(&reference).unwrap();
+    assert!(index
+        .iter()
+        .any(|entry| entry.mid == "step-0" && entry.role == "user"));
+    assert!(index.iter().any(|entry| entry.role == "assistant"));
+    let payer = module.runner.payer().unwrap();
+    let attempts: i64 = payer.store().with_read(|db| {
+        db.query_row("SELECT count(*) FROM payer_record WHERE harness=?1 AND run_id=?2 AND request_kind='main' AND usage_json IS NOT NULL",
+            [HARNESS, run.as_str().unwrap()], |row| row.get(0))
+    }).unwrap();
+    assert_eq!(attempts, 3, "one payer row for each planner attempt");
+    let head = module.call(&binding, "session.head", json!({})).await;
+    assert!(!head.is_null());
+    let history = module.call(&binding, "session.history", json!({})).await;
+    assert!(history.to_string().contains("step-0"), "{history}");
+    let read = module
+        .call(&binding, "session.read", json!({"limit":16}))
+        .await;
+    assert!(read.to_string().contains("ANTIGRAVITY_TOOL_CASE"), "{read}");
+    assert!(read.to_string().contains("ECHO_RECOVERED"), "{read}");
+    module.stop().await;
+}
+
+fn assert_replayed_tool_parts(replay: &Value, journal: &[(i64, Value)]) {
+    let contents = replay["contents"].as_array().unwrap();
+    let find_part = |field: &str, name: &str| {
+        let matches = |part: &&Value| part[field]["name"] == name;
+        let wire = contents
+            .iter()
+            .flat_map(|entry| entry["parts"].as_array().unwrap())
+            .find(matches)
+            .unwrap_or_else(|| panic!("planner replay has no {field} for {name}"));
+        let mut stored = journal
+            .iter()
+            .flat_map(|(_, entry)| entry["parts"].as_array().unwrap())
+            .find(matches)
+            .unwrap_or_else(|| panic!("journal has no {field} for {name}"))
+            .clone();
+        // The journal retains the call ID for the runner's join, but the planner omits it.
+        let id = stored[field].as_object_mut().unwrap().remove("id").unwrap();
+        assert!(id.is_string());
+        assert_eq!(&stored, wire, "{field} for {name}");
+        id
+    };
+    for name in ["manage_task", "mcp_thalamus_echo"] {
+        assert_eq!(
+            find_part("functionCall", name),
+            find_part("functionResponse", name)
+        );
+    }
+    assert_eq!(
+        journal.last().unwrap().1["parts"],
+        json!([{"text":"Stand-in final response.","thoughtSignature":"YWd5U2lnRmluYWw="}])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_resume_reseals_the_rewritten_newest_step() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let seed = module.start_run(&binding, "seed", "ANTIGRAVITY_SEED").await;
+    assert_eq!(
+        settle(&module.runner, &binding, &seed, 45).await["state"],
+        "completed"
+    );
+    let reference = binding.session_ref().unwrap();
+    let _cut = module
+        .start_run(&binding, "crash-case", "ANTIGRAVITY_HOLD")
+        .await;
+    rig.held().await;
+    let old = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(tip) = module
+                .runner
+                .newest_stored_entry(&reference)
+                .unwrap()
+                .filter(|tip| tip.mid == "step-3")
+            {
+                break tip;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("partial model row did not reach the runner index");
+    let stored = module.runner.session(&reference).unwrap().unwrap();
+    let session = module
+        .host
+        .session(&stored.key, &stored.host.unwrap().id)
+        .unwrap();
+    let live = session.live.lock().await.clone().unwrap();
+    live.process.lock().await.as_mut().unwrap().kill().await;
+    drop(live);
+    drop(session);
+    module.stop().await;
+
+    let module = rig.start().await;
+    module.runner.background_recovery().await;
+    let resumed = module
+        .start_run(&binding, "after-crash", "ANTIGRAVITY_AFTER_CRASH")
+        .await;
+    let status = settle(&module.runner, &binding, &resumed, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let rewritten = module
+        .runner
+        .stored_entry_by_mid(&reference, &old.mid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rewritten.ordinal, old.ordinal);
+    assert_ne!(rewritten.entry_digest, old.entry_digest);
+    module.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_holds_a_second_send_interrupts_and_resumes_after_restart() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let first = module
+        .start_run(&binding, "held-case", "ANTIGRAVITY_HOLD")
+        .await;
+    rig.held().await;
+    let reference = binding.session_ref().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !module
+            .runner
+            .admitted_run(&reference)
+            .unwrap()
+            .is_some_and(|run| run.state == "active" && run.run_id == first.as_str().unwrap())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the held run never became active");
+    let second = module
+        .send(&binding, "queued-case", "ANTIGRAVITY_SECOND")
+        .await;
+    assert!(!rig
+        .requests()
+        .iter()
+        .any(|request| request.to_string().contains("ANTIGRAVITY_SECOND")));
+    let cancel = module
+        .call(&binding, "run.cancel", json!({"run_id":first}))
+        .await;
+    assert_eq!(cancel, "ack");
+    std::fs::write(rig.out.join("release"), "go").unwrap();
+    let first = settle(&module.runner, &binding, &first, 45).await;
+    assert_eq!(first["state"], "cancelled", "{first}");
+    let second_run = second.get("run_id").filter(|run| run.is_string()).cloned();
+    let second_run = match second_run {
+        Some(run) => run,
+        None => {
+            module
+                .start_run(&binding, "queued-case", "ANTIGRAVITY_SECOND")
+                .await
+        }
+    };
+    let second = settle(&module.runner, &binding, &second_run, 45).await;
+    assert_eq!(second["state"], "completed", "{second}");
+    let native = module
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id;
+    module.stop().await;
+    let module = rig.start().await;
+    module.runner.background_recovery().await;
+    let resumed = module
+        .start_run(&binding, "resume-case", "ANTIGRAVITY_AFTER_RESTART")
+        .await;
+    let status = settle(&module.runner, &binding, &resumed, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        module
+            .runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .host
+            .unwrap()
+            .native_id,
+        native
+    );
+    assert!(rig.requests().iter().any(|request| {
+        let body = request.to_string();
+        body.contains("ANTIGRAVITY_SECOND") && body.contains("ANTIGRAVITY_AFTER_RESTART")
+    }));
+    module.stop().await;
+}
+
+/// The session's compaction provider's binding: the owner's, as `magic-context` on its
+/// `compaction-runner/v1` route.
+fn provider(binding: &crate::runner::Binding) -> crate::runner::Binding {
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider
+}
+
+/// The planner requests the stand-in received from position `from` on.
+fn planners_from(rig: &Rig, from: usize) -> Vec<Value> {
+    rig.requests()
+        .into_iter()
+        .skip(from)
+        .filter(|request| request["tools"].is_array())
+        .collect()
+}
+
+/// With a compaction provider, each planner request the agent sends is rendered from the
+/// applied view: the summary takes the place of the cut history, a tool result carries
+/// the view's output, and every other item keeps its bytes, the reply's signed calls
+/// included. The next request starts with the same items, so the prompt cache holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_renders_planner_requests_from_the_compaction_view() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&module.runner, &rig.store, &mc);
+    let binding = rig.binding();
+    let mut managed = plan();
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    for (id, prompt) in [
+        ("first", "ANTIGRAVITY_TOOL_CASE the first turn"),
+        ("second", "ANTIGRAVITY_SECOND_TURN"),
+    ] {
+        let run = module
+            .start_run_planned(&binding, id, prompt, managed.clone())
+            .await;
+        let status = settle(&module.runner, &binding, &run, 45).await;
+        assert_eq!(status["state"], "completed", "{id}: {status}");
+    }
+    assert!(!mc.calls_to("compaction.setup").is_empty(), "no Setup");
+
+    // The provider's view: a summary at the start, a cut through the first prompt, and
+    // the echo call's output replaced.
+    let provider = provider(&binding);
+    let page = module
+        .call(
+            &provider,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let entries = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    let first = entries[0]["mid"].as_str().unwrap().to_owned();
+    assert_eq!(entries[0]["role"], "user", "{page}");
+    let (call_mid, echo) = entries
+        .iter()
+        .find_map(|entry| {
+            let part = entry["parts"].as_array()?.iter().find(|part| {
+                part["kind"] == "tool" && part.to_string().contains("ECHO_RECOVERED")
+            })?;
+            Some((entry["mid"].as_str()?.to_owned(), part.clone()))
+        })
+        .unwrap_or_else(|| panic!("no echo result: {page}"));
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head-1",
+                        Role::User,
+                        vec!["HEAD_SUMMARY: what the first turn did.".into()],
+                    ),
+                },
+            ),
+            Edit::new(1, EditOp::Cut { through: first }),
+            Edit::new(
+                1,
+                EditOp::Replace {
+                    mid: call_mid,
+                    part: echo["id"].as_str().unwrap().into(),
+                    field: "output".into(),
+                    value: json!("ECHO_TRIMMED"),
+                    expect: echo["digest"].as_str().unwrap().into(),
+                },
+            ),
+        ],
+    );
+    let accepted = module
+        .call(&provider, "session.apply_view", json!({"view": view}))
+        .await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+
+    // A turn under the view: its planner request renders from it.
+    let from = rig.requests().len();
+    let run = module
+        .start_run_planned(&binding, "third", "ANTIGRAVITY_THIRD_TURN", managed.clone())
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let viewed = planners_from(&rig, from);
+    let contents = viewed[0]["contents"].as_array().unwrap();
+    assert_eq!(contents[0]["role"], "user", "{viewed:?}");
+    assert!(
+        contents[0].to_string().contains("HEAD_SUMMARY"),
+        "{:?}",
+        contents[0]
+    );
+    let all = viewed[0]["contents"].to_string();
+    assert!(
+        !all.contains("ANTIGRAVITY_TOOL_CASE"),
+        "the cut reached the model: {all}"
+    );
+    assert!(
+        all.contains("ECHO_TRIMMED") && !all.contains("ECHO_RECOVERED"),
+        "{all}"
+    );
+    assert!(all.contains("ANTIGRAVITY_SECOND_TURN") && all.contains("ANTIGRAVITY_THIRD_TURN"));
+    let echo_call = contents
+        .iter()
+        .flat_map(|item| item["parts"].as_array().into_iter().flatten())
+        .find(|part| part["functionCall"]["name"] == "mcp_thalamus_echo")
+        .unwrap_or_else(|| panic!("no echo call: {all}"));
+    assert_eq!(
+        echo_call["thoughtSignature"], "YWd5U2lnRWNobw==",
+        "{echo_call}"
+    );
+
+    // The next turn's request starts with this one's items, rendered the same.
+    let from = rig.requests().len();
+    let run = module
+        .start_run_planned(
+            &binding,
+            "fourth",
+            "ANTIGRAVITY_FOURTH_TURN",
+            managed.clone(),
+        )
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let next = planners_from(&rig, from);
+    let later = next[0]["contents"].as_array().unwrap();
+    assert!(later.len() > contents.len(), "{later:?}");
+    assert_eq!(
+        &later[..contents.len()],
+        &contents[..],
+        "the rendered prefix moved"
+    );
+    module.stop().await;
+}

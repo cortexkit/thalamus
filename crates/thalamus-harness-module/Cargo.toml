@@ -95,6 +95,9 @@ serde_path_to_error = "0.1"
 sha2 = { workspace = true, features = ["compress"] }
 hyper-rustls = { workspace = true }
 rustls = { workspace = true }
+# Cloud Code answers Antigravity's native requests gzip-encoded, as the agent's client asks.
+flate2 = "1"
+zeroize = "1.9"
 # The vault supplies subscriptions and explicitly routed gateway credentials. The
 # shared Anthropic policy supplies OAuth headers and distinguishes quota from throttle.
 cortexkit-anthropic-policy = { workspace = true }

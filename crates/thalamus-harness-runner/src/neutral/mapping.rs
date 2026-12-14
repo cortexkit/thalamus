@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use cortexkit_role_compaction::read::Entry;
 use serde_json::Value;
 
-use super::{claude_code, number, opencode2, pi, Known, Unreadable};
-use crate::runner::host::{CLAUDE_CODE, OPENCODE2, PI};
+use super::{antigravity, claude_code, number, opencode2, pi, Known, Unreadable};
+use crate::runner::host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2, PI};
 
 #[derive(Debug)]
 pub enum MapError {
@@ -31,6 +31,7 @@ pub fn map_numbered_rows<R: Borrow<Value>>(
         OPENCODE2 => opencode2::entries(rows, first_ordinal, known),
         PI => pi::entries(rows, first_ordinal, known),
         CLAUDE_CODE => claude_code::entries(rows, first_ordinal, known),
+        ANTIGRAVITY => antigravity::entries(rows, first_ordinal, known),
         _ => return Err(MapError::Harness),
     }
     .map_err(MapError::Unreadable)?;

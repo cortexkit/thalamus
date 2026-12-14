@@ -25,7 +25,7 @@ fn routing_capabilities_follow_role_describe_groups() {
 
 #[test]
 fn routing_harness_starts_sessions_matches_each_host() {
-    use crate::{claude_code, opencode2, pi_head};
+    use crate::{antigravity, claude_code, opencode2, pi_head};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -69,6 +69,10 @@ fn routing_harness_starts_sessions_matches_each_host() {
     assert_eq!(
         limits[pi_head::HARNESS]["starts_sessions"].as_bool(),
         Some(pi_head::PiHeadHost::STARTS_SESSIONS)
+    );
+    assert_eq!(
+        limits[antigravity::HARNESS]["starts_sessions"].as_bool(),
+        Some(antigravity::host::AntigravityHost::STARTS_SESSIONS)
     );
 }
 
@@ -131,7 +135,7 @@ async fn routing_hello_runner_entry_bytes() {
         let runner = stream.next().unwrap().unwrap();
         assert_eq!(
             runner["harnesses"],
-            json!(harnesses.unwrap_or(&["opencode2", "pi", "claude-code"]))
+            json!(harnesses.unwrap_or(&["opencode2", "pi", "claude-code", "antigravity"]))
         );
         // Keep the bytes from the frame rather than reserializing the parsed object.
         let raw = &tail[..stream.byte_offset()];
@@ -142,9 +146,9 @@ async fn routing_hello_runner_entry_bytes() {
         #[cfg(unix)]
         {
             let shipping = if harnesses.is_none() {
-                include_str!("../../test-vectors/routing-runner-serves-v1/all-harnesses.json")
+                include_str!("../../test-vectors/routing-runner-serves-v2/all-harnesses.json")
             } else {
-                include_str!("../../test-vectors/routing-runner-serves-v1/opencode2-only.json")
+                include_str!("../../test-vectors/routing-runner-serves-v2/opencode2-only.json")
             };
             if cfg!(feature = "test-support") && harnesses.is_none() {
                 let mut expected: Value = serde_json::from_str(shipping).unwrap();

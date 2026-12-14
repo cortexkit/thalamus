@@ -19,6 +19,7 @@ use cortexkit_role_compaction::part::{Delivered, Part};
 use cortexkit_role_compaction::read::{Entry, NoticeOrigin, SpeaksFor};
 use cortexkit_role_compaction::view::AppliedView;
 
+pub mod antigravity;
 pub mod claude_code;
 pub mod counts;
 pub mod length_refusal;

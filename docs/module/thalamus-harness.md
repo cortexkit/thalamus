@@ -1,6 +1,6 @@
 # Third-Party Harnesses
 
-Third-Party Harnesses lets CortexKit run agent sessions inside coding harnesses that CortexKit does not own: OpenCode 2, Pi and Claude Code. CortexKit decides what each session sees (its system text, tools, model and context management), and the harness runs the model loop. The module itself is a program called Thalamus, which runs under the CortexKit daemon as the module `thalamus-harness`.
+Third-Party Harnesses lets CortexKit run agent sessions inside coding harnesses that CortexKit does not own: OpenCode 2, Pi, Claude Code and Antigravity. CortexKit decides what each session sees (its system text, tools, model and context management), and the harness runs the model loop. The module itself is a program called Thalamus, which runs under the CortexKit daemon as the module `thalamus-harness`.
 
 ## What it does
 
@@ -21,7 +21,7 @@ Several CortexKit modules work with it. Agent Coordination sends each session it
 
 ### Turn a harness on or off
 
-A harness runs only when it is both installed by your CortexKit deployment and enabled in the module's settings. All three are enabled by default. To stop CortexKit from starting one of them, set its `enabled` setting to `false` in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is `$XDG_CONFIG_HOME`, or `~/.config` when that is unset:
+A harness runs only when it is both installed by your CortexKit deployment and enabled in the module's settings. OpenCode 2, Pi and Claude Code are enabled by default; Antigravity stays off unless the deployment enables it. To stop CortexKit from starting one of them, set its `enabled` setting to `false` in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is `$XDG_CONFIG_HOME`, or `~/.config` when that is unset:
 
 ```json
 {
@@ -112,9 +112,13 @@ Each Claude Code session runs as its own headless `claude -p` process, with a pr
 
 Claude Code sessions stop on every module restart and start again on their session file.
 
+### Antigravity
+
+Antigravity 1.5.29 runs as a session-scoped agent under ACP. Every model request goes through the module's gateway, which forwards to Google's Cloud Code backend, renders the session's compaction view and serves the plan's tools over MCP. Antigravity is disabled by default and starts only when both the deployment and its `enabled` setting enable it. Its no-gateway native sign-in fallback is not available, so `gateway` must remain on.
+
 ### Linux, macOS and Windows
 
-All three harnesses run on Linux, macOS and Windows, but the published releases don't include Windows builds yet: on Windows, `ck setup` reports the release as incomplete. On Linux and macOS the module can also reconnect to an upgraded daemon in place, keeping its hosts and sessions, unless its settings changed.
+All four harnesses run on Linux, macOS and Windows, but the published releases don't include Windows builds yet: on Windows, `ck setup` reports the release as incomplete. On Linux and macOS the module can also reconnect to an upgraded daemon in place, keeping its hosts and sessions, unless its settings changed.
 
 On Windows, the module keeps each harness process and everything it starts in a Windows Job Object, so closing the job ends them even if the module exits. Claude Code runs as its native Windows executable, and OpenCode 2 as its Windows build. Pi runs through `node.exe` and Pi's npm package (`dist\bundle\cli.js`), and needs Node 22.19 or newer for Pi 1.10.0. The vault connection the harnesses use is a named pipe on Windows instead of a socket.
 
@@ -164,7 +168,7 @@ Default: sessions from Claude Code, OpenCode 2 and Pi are declared. Takes effect
 
 Declared billing hosts. Chooses the hosts whose sessions CortexKit declares to the billing feed. It doesn't switch a host on or off.
 
-Default: `["claude_code", "opencode", "pi"]`. Valid values: a list without repeats of `claude_code`, `opencode` (OpenCode 2) and `pi`.
+Default: `["claude_code", "opencode", "pi"]`. Valid values: a list without repeats of `antigravity`, `claude_code`, `opencode` (OpenCode 2) and `pi`.
 
 A declared session makes the billing reader wait up to ten minutes for each request's payer record. Claude Code's gateway writes those records itself, while OpenCode 2 and Pi need auth plugins that send billing reports. Remove a host if its sessions should not be declared. A host added to the list has its live sessions declared at the next start, before their next request. This setting doesn't change how long billing records are kept. Takes effect at module restart.
 
@@ -297,6 +301,28 @@ Quick-question tools. Lets a quick question that explicitly asks for it make rea
 Default: `true`. Valid values: `true` or `false`.
 
 Set it to `false` to stop Claude Code quick questions from using tools. Takes effect at module restart.
+
+### `/antigravity`
+
+Antigravity. Groups the settings for how CortexKit runs Antigravity sessions.
+
+Default: Antigravity is disabled and its module gateway is required. Takes effect at module restart.
+
+### `/antigravity/enabled`
+
+Run Antigravity. Allows CortexKit to run Antigravity when the deployment also configures it. It doesn't install Antigravity.
+
+Default: `false`. Valid values: `true` or `false`.
+
+Set it to `true` to let a configured deployment start Antigravity sessions. Takes effect at module restart.
+
+### `/antigravity/gateway`
+
+Antigravity gateway. Routes Antigravity model requests through the module gateway.
+
+Default: `true`. The only valid value is `true`.
+
+The no-gateway native sign-in fallback is not available. Takes effect at module restart.
 
 ## Commands
 

@@ -109,6 +109,16 @@ impl ContentAdapters for Adapters {
         crate::claude_code::content::claude_code_journal(file, rules)
     }
 
+    fn gemini_step_journal(
+        &self,
+        file: &std::path::Path,
+        executable: &std::path::Path,
+        version: &str,
+        sha256: &str,
+    ) -> Result<Arc<dyn HarnessContent>, String> {
+        crate::antigravity::history::reader(file, executable, version, sha256)
+    }
+
     fn read_endpoint_unpublished(&self, locator: &ContentLocator) -> bool {
         crate::opencode2::content::read_endpoint_unpublished(locator)
     }

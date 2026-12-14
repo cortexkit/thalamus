@@ -35,11 +35,11 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:1f0e614860e7e4ced7b8ca1db3cc52a026b477e46de0d787d6a2a06047972956"
+        "sha256:69ad7053be16162ce47208bd0b0e105dd47d9b473132c146036515c83cae4232"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:83f22026eeb281b30b58cb9db63963244863426b85a3e755e12348475c0369c0"
+        "sha256:3d5fddfdc6622fb3155d2e07e8baa18dafafb31c9a481a3f846cb56db16a3a8f"
     );
 }
 
@@ -58,7 +58,7 @@ fn module_page_has_one_heading_per_setting() {
 
     // The coverage checker allows groups without headings. Treat the groups as
     // leaves in a second pass so the page must introduce each group as well.
-    let groups = json!({"properties": {"payer": {}, "opencode2": {}, "pi": {}, "claude_code": {}}});
+    let groups = json!({"properties": {"payer": {}, "opencode2": {}, "pi": {}, "claude_code": {}, "antigravity": {}}});
     let missing_groups = subc_config::settings_coverage(&groups, page)
         .unwrap()
         .missing;
@@ -99,6 +99,9 @@ fn settings_levels_match_the_desktop_switch_map() {
         ("/claude_code", "simple"),
         ("/claude_code/enabled", "simple"),
         ("/claude_code/fork_tools", "advanced"),
+        ("/antigravity", "simple"),
+        ("/antigravity/enabled", "simple"),
+        ("/antigravity/gateway", "expert"),
     ]
     .into_iter()
     .map(|(path, level)| (path.to_owned(), level.to_owned()))

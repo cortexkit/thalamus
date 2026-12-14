@@ -530,11 +530,15 @@ fn manifest_declares_this_runner_to_routing() {
         serde_json::json!({"runner": {
             "follows_account_choice": true,
             "starts_sessions": true,
-            "harnesses": ["opencode2", "pi", "claude-code"],
+            "harnesses": ["opencode2", "pi", "claude-code", "antigravity"],
             "default_harness": "opencode2",
             "harness_limits": {
                 "opencode2": starts_sessions,
                 "claude-code": starts_sessions,
+                "antigravity": {
+                    "starts_sessions": true,
+                    "capabilities": ["plans"],
+                },
                 "pi": {
                     "starts_sessions": cfg!(any(unix, windows)),
                     "capabilities": pi_routing_capabilities(),

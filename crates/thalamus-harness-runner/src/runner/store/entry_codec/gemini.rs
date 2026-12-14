@@ -1,0 +1,164 @@
+use super::{DecodedEntry, EntryCodec, NativePart, ToolCallRef};
+use crate::runner::descriptor::{self, Described};
+use crate::runner::media::StoredPart;
+use crate::runner::usage::EntryFacts;
+use cortexkit_role_llm_runner::content_digest::content_digest;
+use serde_json::Value;
+
+pub(super) struct Gemini;
+
+fn parts(value: &Value) -> impl Iterator<Item = &Value> {
+    value["parts"].as_array().into_iter().flatten()
+}
+
+fn calls(value: &Value) -> impl Iterator<Item = &Value> {
+    parts(value).filter_map(|part| part.get("functionCall"))
+}
+
+fn tool_ref(value: &Value, call: &Value) -> Option<ToolCallRef> {
+    Some(ToolCallRef {
+        name: call["name"].as_str()?.to_owned(),
+        input: call.get("args")?.clone(),
+        call_key: Some(format!(
+            "{}/{}",
+            value["id"].as_str()?,
+            call["id"].as_str()?
+        )),
+    })
+}
+
+impl EntryCodec for Gemini {
+    fn profile(&self) -> &'static str {
+        crate::compaction::GEMINI_SERIALIZER_PROFILE
+    }
+
+    fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
+        let role = match value["role"].as_str() {
+            Some("model") => Some("assistant"),
+            role => role,
+        };
+        let mid = value["id"].as_str();
+        let assistant = role == Some("assistant");
+        let completed = assistant && value["status"] == 3 && value["finishedAt"].is_u64();
+        let digest = content_digest(value);
+        DecodedEntry {
+            codec: &Gemini,
+            value,
+            mid,
+            role,
+            parent_mid: None,
+            origin: "host",
+            semantic_digest: digest.clone(),
+            content_digest: digest,
+            delivered_as: None,
+            native_parts: Some(
+                parts(value)
+                    .enumerate()
+                    .map(|(wire, part)| NativePart {
+                        wire,
+                        id: wire.to_string(),
+                        digest: content_digest(part),
+                    })
+                    .collect(),
+            ),
+            run_facts: EntryFacts {
+                host_message_id: mid.map(str::to_owned),
+                assistant,
+                errored: assistant && !completed,
+                step: completed,
+                completed_step: completed,
+                ..EntryFacts::none()
+            },
+            created: value["createdAt"].as_u64().unwrap_or_default(),
+            finished_at: value["finishedAt"].as_u64(),
+            native: true,
+            turn: value["kind"] == "prompt",
+        }
+    }
+
+    fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
+        value.clone()
+    }
+
+    fn describe(&self, value: &Value, _tag_rendered: bool) -> super::Description {
+        let parts: Vec<_> = parts(value)
+            .enumerate()
+            .map(|(index, part)| (index.to_string(), part))
+            .collect();
+        let mut payloads = Vec::new();
+        descriptor::strings(value, "", &|key| key == "stepDigest", &mut payloads);
+        let described = Described::intake(value, &parts, payloads)?;
+        let stored = described
+            .part_digests
+            .iter()
+            .map(|part| StoredPart {
+                part: part.part.clone(),
+                digest: part.digest.clone(),
+                tag_kind: None,
+            })
+            .collect();
+        Ok((described, stored, Vec::new()))
+    }
+
+    fn tool_output_pointers(&self, value: &Value) -> Vec<String> {
+        parts(value)
+            .enumerate()
+            .filter(|(_, part)| part["functionResponse"]["response"].is_object())
+            .map(|(index, _)| format!("/parts/{index}/functionResponse/response"))
+            .collect()
+    }
+
+    fn host_parts(&self, _value: &Value) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
+        Some(Vec::new())
+    }
+
+    fn answer_stored_before_its_results(&self) -> bool {
+        true
+    }
+
+    fn tool_call(&self, value: &Value, call: &str) -> Option<ToolCallRef> {
+        tool_ref(value, calls(value).find(|block| block["id"] == call)?)
+    }
+
+    fn tool_call_at(&self, value: &Value, position: usize) -> Option<ToolCallRef> {
+        tool_ref(value, calls(value).nth(position)?)
+    }
+
+    fn numbered_parts(&self, value: &Value, mid: &str, written_at: u64) -> Option<u64> {
+        crate::neutral::antigravity::entry(
+            value,
+            mid,
+            written_at,
+            1,
+            &Default::default(),
+            &Default::default(),
+        )
+        .ok()
+        .map(|entry| crate::neutral::numbered_parts(&entry))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn gemini_counts_numbered_parts_without_counting_a_separate_tool_result() {
+        let prompt = json!({"id":"step-0","role":"user","parts":[{"text":"image"},{"inlineData":{"mimeType":"image/png","data":"AA=="}}]});
+        let model = json!({"id":"step-1","role":"model","parts":[{"text":"checking","thoughtSignature":"/g=="},{"functionCall":{"id":"arrow","name":"echo","args":{"text":"hi"}},"thoughtSignature":"/w=="}]});
+        let result = json!({"id":"step-2","role":"user","parts":[{"functionResponse":{"id":"arrow","name":"echo","response":{"error":"denied"}}}]});
+
+        // The image and separate response do not take numbers; the call holds the result's number.
+        assert_eq!(Gemini.numbered_parts(&prompt, "step-0", 0), Some(1));
+        assert_eq!(Gemini.numbered_parts(&model, "step-1", 0), Some(2));
+        assert_eq!(Gemini.numbered_parts(&result, "step-2", 0), Some(0));
+        assert_eq!(
+            Gemini.tool_output_pointers(&result),
+            ["/parts/0/functionResponse/response"]
+        );
+        let call = Gemini.tool_call(&model, "arrow").unwrap();
+        assert_eq!(call.input, json!({"text":"hi"}));
+        assert_eq!(call.call_key.as_deref(), Some("step-1/arrow"));
+    }
+}

@@ -1,0 +1,863 @@
+//! A planner request's history rendered from the session's compaction view.
+//!
+//! The agent sends its whole history on every planner request, as Gemini `contents`. Each
+//! request's items are the previous request's plus new ones at the end, and they follow
+//! the stored steps in order: a prompt step is one `user` item (the agent wraps its text
+//! and adds local time, settings notes and images inside it), a model step is one `model`
+//! item holding all its parallel calls, and the tool steps answering one model step are
+//! one `user` item with a `functionResponse` per call, in call order. [`pair`] finds the
+//! step behind each item from the stored steps; [`render`] renders the view's plan over
+//! the items, keeping every part it doesn't edit byte for byte, signatures included.
+
+use std::collections::{HashMap, HashSet};
+
+use cortexkit_compaction_view::render::{PlanItem, PlanPart};
+use cortexkit_compaction_view::tags::tag_prefix;
+use cortexkit_role_compaction::read::Role;
+use serde_json::{json, Map, Value};
+
+use crate::neutral::plan::HostPlan;
+
+/// Google's documented value for a call whose real signature is gone: it takes the place
+/// of the first call's signature when a view leaves that call out of a parallel step
+/// (Google signs only a step's first call).
+const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// A stored step as the history reader serves it: id `step-<idx>`, `kind`, and its parts
+/// in the Gemini form the agent sends.
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub idx: i64,
+    pub body: Value,
+}
+
+/// What one request item is in the session's history.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Known {
+    /// A prompt or model step. `parts` names, for each part of the item, the id the
+    /// neutral mapping gives the stored part it is, or `None` for an empty text.
+    Entry {
+        idx: i64,
+        mid: String,
+        parts: Vec<Option<String>>,
+    },
+    /// The tool steps answering the model item just before it: for each `functionResponse`,
+    /// the step's id and the call it answers.
+    Results { results: Vec<(String, String)> },
+}
+
+impl Known {
+    /// The newest stored step this item covers.
+    fn last_idx(&self) -> Option<i64> {
+        match self {
+            Known::Entry { idx, .. } => Some(*idx),
+            Known::Results { results } => results
+                .last()
+                .and_then(|(mid, _)| super::super::history::index(mid)),
+        }
+    }
+}
+
+/// A part of a stored step, with the id the neutral mapping (`neutral::antigravity`) gives
+/// it: its position for a text or a file, its id for a call.
+#[derive(Debug)]
+enum Stored<'a> {
+    Text { id: String, text: &'a str },
+    File { id: String },
+    Call { id: String, name: &'a str },
+}
+
+fn stored_parts(body: &Value) -> Vec<Stored<'_>> {
+    body["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, part)| {
+            if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
+                return Some(Stored::Text {
+                    id: index.to_string(),
+                    text,
+                });
+            }
+            if part["inlineData"]["mimeType"].is_string() && part["inlineData"]["data"].is_string()
+            {
+                return Some(Stored::File {
+                    id: index.to_string(),
+                });
+            }
+            let call = part.get("functionCall")?;
+            Some(Stored::Call {
+                id: call["id"].as_str()?.to_owned(),
+                name: call["name"].as_str()?,
+            })
+        })
+        .collect()
+}
+
+fn parts(item: &Value) -> &[Value] {
+    item["parts"].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn is_results(item: &Value) -> bool {
+    item["role"] == "user"
+        && !parts(item).is_empty()
+        && parts(item)
+            .iter()
+            .all(|part| part.get("functionResponse").is_some())
+}
+
+/// What [`pair`] found: each item's steps, and the steps it passed over that the agent
+/// never sends (a kind other than a prompt, a model reply or a tool result), which a view's
+/// plan may still name.
+#[derive(Debug, Default)]
+pub struct Pairing {
+    pub known: Vec<Known>,
+    pub unsent: Vec<String>,
+}
+
+/// Pair request items with stored steps. `steps` are the stored steps after those already
+/// paired, oldest first; each call takes them in order. Steps the agent never sends are
+/// passed over and listed. `Ok(None)` when `steps` end before every item is paired: the
+/// newest steps aren't stored yet.
+pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
+    let sent = |step: &&Step| {
+        matches!(
+            step.body["kind"].as_str(),
+            Some("prompt" | "model" | "tool")
+        )
+    };
+    let mut steps = all.iter().filter(sent).peekable();
+    let mut known = Vec::with_capacity(items.len());
+    for (at, item) in items.iter().enumerate() {
+        if is_results(item) {
+            let mut results = Vec::new();
+            for response in parts(item) {
+                let Some(step) = steps.next() else {
+                    return Ok(None);
+                };
+                if step.body["kind"] != "tool" {
+                    return Err(format!(
+                        "item {at} holds tool results, but step {} is a {}",
+                        step.idx, step.body["kind"]
+                    ));
+                }
+                let stored = step.body["parts"]
+                    .as_array()
+                    .and_then(|parts| parts.first())
+                    .and_then(|part| part.get("functionResponse"))
+                    .ok_or_else(|| format!("tool step {} holds no result", step.idx))?;
+                if stored["name"] != response["functionResponse"]["name"] {
+                    return Err(format!(
+                        "item {at} answers {}, but step {} answers {}",
+                        response["functionResponse"]["name"], step.idx, stored["name"]
+                    ));
+                }
+                let call = stored["id"]
+                    .as_str()
+                    .ok_or_else(|| format!("tool step {} names no call", step.idx))?;
+                results.push((super::super::history::mid(step.idx), call.to_owned()));
+            }
+            known.push(Known::Results { results });
+            continue;
+        }
+        let kind = match item["role"].as_str() {
+            Some("user") => "prompt",
+            Some("model") => "model",
+            _ => return Err(format!("item {at} has an unknown role")),
+        };
+        let Some(step) = steps.next() else {
+            return Ok(None);
+        };
+        if step.body["kind"] != kind {
+            return Err(format!(
+                "item {at} is a {kind}, but step {} is a {}",
+                step.idx, step.body["kind"]
+            ));
+        }
+        known.push(Known::Entry {
+            idx: step.idx,
+            mid: super::super::history::mid(step.idx),
+            parts: paired_parts(item, kind, &step.body)
+                .map_err(|why| format!("item {at} and step {}: {why}", step.idx))?,
+        });
+    }
+    let through = known.iter().rev().find_map(Known::last_idx);
+    let unsent = all
+        .iter()
+        .filter(|step| !sent(step) && through.is_some_and(|through| step.idx < through))
+        .map(|step| super::super::history::mid(step.idx))
+        .collect();
+    Ok(Some(Pairing { known, unsent }))
+}
+
+/// What each of `item`'s parts is in the stored step, by the id the neutral mapping gives
+/// that part, in order: each text after the stored texts, each image after the stored
+/// files, each call after the stored calls. A prompt's text carries the agent's wrapper,
+/// so it must hold the stored text; a reply's text must equal it.
+fn paired_parts(item: &Value, kind: &str, body: &Value) -> Result<Vec<Option<String>>, String> {
+    let stored = stored_parts(body);
+    let mut texts = stored
+        .iter()
+        .filter(|part| matches!(part, Stored::Text { .. }));
+    let mut files = stored
+        .iter()
+        .filter(|part| matches!(part, Stored::File { .. }));
+    let mut calls = stored
+        .iter()
+        .filter(|part| matches!(part, Stored::Call { .. }));
+    let mut paired = Vec::new();
+    for part in parts(item) {
+        if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
+            let Some(Stored::Text { id, text: stored }) = texts.next() else {
+                return Err("the item has more texts than the step".into());
+            };
+            let matches = if kind == "prompt" {
+                text.contains(stored)
+            } else {
+                text == *stored
+            };
+            if !matches {
+                return Err("a text differs from the stored one".into());
+            }
+            paired.push(Some(id.clone()));
+        } else if part.get("inlineData").is_some() {
+            let Some(Stored::File { id }) = files.next() else {
+                return Err("the item has more images than the step".into());
+            };
+            paired.push(Some(id.clone()));
+        } else if let Some(call) = part.get("functionCall") {
+            let Some(Stored::Call { id, name }) = calls.next() else {
+                return Err("the item has more calls than the step".into());
+            };
+            if call["name"] != *name {
+                return Err(format!("call {id} is {name}, not {}", call["name"]));
+            }
+            paired.push(Some(id.clone()));
+        } else {
+            paired.push(None);
+        }
+    }
+    if calls.next().is_some() {
+        return Err("the step has a call the item doesn't".into());
+    }
+    Ok(paired)
+}
+
+/// Why the plan can't be rendered over the request, with the view edit it failed on when
+/// it failed on one. The runner then serves the view without that part's edits.
+#[derive(Debug)]
+pub struct Failed {
+    pub why: String,
+    pub edit: Option<(String, String)>,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Self {
+        Failed { why, edit: None }
+    }
+}
+
+fn located(why: String, mid: &str, part: &PlanPart) -> Failed {
+    let edit = (!part.replace.is_empty()).then(|| (mid.to_owned(), part.id.clone()));
+    Failed { why, edit }
+}
+
+enum Mode<'p> {
+    AsIs,
+    Kept {
+        parts: HashMap<&'p str, &'p PlanPart>,
+        dropped: HashSet<&'p str>,
+    },
+}
+
+enum Slot {
+    Inserted(Value),
+    Item(usize),
+}
+
+/// Render `plan` over `items`, the request's `contents`, given what each item is
+/// (`known`, by position) and the steps the agent never sends (`unsent`), which the plan
+/// may name and the render leaves out. Items newer than the plan covers go as they are,
+/// after the plan's own; the results of a kept reply's calls go right after it.
+pub fn render(
+    items: &[Value],
+    known: &[Known],
+    unsent: &HashSet<String>,
+    plan: &HostPlan,
+) -> Result<Vec<Value>, Failed> {
+    if items.len() != known.len() {
+        return Err("the request's items and their steps don't pair"
+            .to_owned()
+            .into());
+    }
+    let mut by_mid: HashMap<&str, usize> = HashMap::new();
+    let mut result_steps = HashSet::new();
+    for (at, item) in known.iter().enumerate() {
+        match item {
+            Known::Entry { mid, .. } => {
+                by_mid.insert(mid.as_str(), at);
+            }
+            Known::Results { results } => {
+                result_steps.extend(results.iter().map(|(mid, _)| mid.as_str()));
+            }
+        }
+    }
+    // Steps stored after the request's last item belong to the reply it asks for (the
+    // agent may store a step as it sends the request): the request carries none of them.
+    let last = known.iter().rev().find_map(Known::last_idx);
+    let after_request = |mid: &str| {
+        super::super::history::index(mid).is_some_and(|idx| last.is_none_or(|last| idx > last))
+    };
+    let mut slots = Vec::new();
+    let mut modes: HashMap<usize, Mode<'_>> = HashMap::new();
+    for item in &plan.items {
+        match item {
+            PlanItem::Insert {
+                role,
+                texts,
+                images,
+                ..
+            } => {
+                let mut parts: Vec<Value> =
+                    texts.iter().map(|text| json!({"text": text})).collect();
+                parts.extend(images.iter().map(|image| {
+                    json!({"inlineData": {"mimeType": image.media_type, "data": image.data}})
+                }));
+                if !parts.is_empty() {
+                    let role = if matches!(role, Role::Assistant) {
+                        "model"
+                    } else {
+                        "user"
+                    };
+                    slots.push(Slot::Inserted(json!({"role": role, "parts": parts})));
+                }
+            }
+            PlanItem::Entry { mid, parts, .. } => {
+                if result_steps.contains(mid.as_str()) || unsent.contains(mid) || after_request(mid)
+                {
+                    continue;
+                }
+                let at = *by_mid.get(mid.as_str()).ok_or_else(|| {
+                    format!("the plan keeps entry {mid}, which this request doesn't carry")
+                })?;
+                let dropped = plan
+                    .drop
+                    .get(mid)
+                    .map(|parts| parts.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                let parts = parts.iter().map(|part| (part.id.as_str(), part)).collect();
+                if modes.insert(at, Mode::Kept { parts, dropped }).is_some() {
+                    return Err(format!("the plan keeps entry {mid} twice").into());
+                }
+                slots.push(Slot::Item(at));
+            }
+        }
+    }
+    let through = match &plan.through {
+        Some(mid) => Some(
+            super::super::history::index(mid)
+                .ok_or_else(|| format!("the plan covers {mid}, which is no step"))?,
+        ),
+        None => None,
+    };
+    for (at, item) in known.iter().enumerate() {
+        let newer = matches!(item, Known::Entry { idx, .. } if through.is_none_or(|through| *idx > through));
+        if newer && !modes.contains_key(&at) {
+            modes.insert(at, Mode::AsIs);
+            slots.push(Slot::Item(at));
+        }
+    }
+    // Each results item goes right after the reply making its calls, when that reply is
+    // sent; with the reply left out, its results go too.
+    for (at, item) in known.iter().enumerate() {
+        if !matches!(item, Known::Results { .. }) {
+            continue;
+        }
+        let owner = at
+            .checked_sub(1)
+            .filter(|owner| items[*owner]["role"] == "model")
+            .ok_or_else(|| format!("the results in item {at} don't follow a reply"))?;
+        if let Some(slot) = slots
+            .iter()
+            .position(|slot| matches!(slot, Slot::Item(sent) if *sent == owner))
+        {
+            slots.insert(slot + 1, Slot::Item(at));
+        }
+    }
+
+    let mut out: Vec<Value> = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let rendered = match slot {
+            Slot::Inserted(item) => Some(item),
+            Slot::Item(at) => match &known[at] {
+                Known::Entry { mid, parts, .. } => {
+                    rendered_entry(&items[at], mid, parts, &modes[&at])?
+                }
+                Known::Results { results } => {
+                    let (owner_mid, owner_mode) = match &known[at - 1] {
+                        Known::Entry { mid, .. } => (mid.as_str(), &modes[&(at - 1)]),
+                        Known::Results { .. } => unreachable!("results follow a reply"),
+                    };
+                    rendered_results(&items[at], results, owner_mid, owner_mode)?
+                }
+            },
+        };
+        if let Some(item) = rendered {
+            out.push(item);
+        }
+    }
+    for pair in out.windows(2) {
+        if pair.iter().all(|item| item["role"] == "model") {
+            return Err("the plan leaves two replies next to each other"
+                .to_owned()
+                .into());
+        }
+    }
+    Ok(out)
+}
+
+/// A prompt or reply item under its mode; `None` when the plan leaves no part of it.
+fn rendered_entry(
+    item: &Value,
+    mid: &str,
+    known: &[Option<String>],
+    mode: &Mode<'_>,
+) -> Result<Option<Value>, Failed> {
+    let Mode::Kept { parts, dropped } = mode else {
+        return Ok(Some(item.clone()));
+    };
+    let reply = item["role"] == "model";
+    let mut kept = Vec::with_capacity(known.len());
+    let mut prefixed = HashSet::new();
+    let mut first_call_dropped = false;
+    let mut calls_seen = 0;
+    for (part, id) in parts_of(item).iter().zip(known) {
+        let is_call = part.get("functionCall").is_some();
+        let first_call = is_call && calls_seen == 0;
+        calls_seen += usize::from(is_call);
+        let Some(id) = id else {
+            kept.push(part.clone());
+            continue;
+        };
+        if dropped.contains(id.as_str()) {
+            first_call_dropped |= first_call;
+            continue;
+        }
+        match parts.get(id.as_str()) {
+            None => kept.push(part.clone()),
+            Some(plan_part) => kept.push(
+                rendered_part(part.clone(), plan_part, reply, &mut prefixed)
+                    .map_err(|why| located(why, mid, plan_part))?,
+            ),
+        }
+    }
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    // Google signs only the first call of a parallel step; with it left out, the first
+    // remaining call carries the documented placeholder so the step still has one.
+    if first_call_dropped {
+        if let Some(call) = kept
+            .iter_mut()
+            .find(|part| part.get("functionCall").is_some())
+        {
+            if call.get("thoughtSignature").is_none() {
+                call["thoughtSignature"] = json!(SKIP_SIGNATURE);
+            }
+        }
+    }
+    let mut item = item.clone();
+    item["parts"] = Value::Array(kept);
+    Ok(Some(item))
+}
+
+fn parts_of(item: &Value) -> Vec<Value> {
+    parts(item).to_vec()
+}
+
+/// A text, image or call part with its plan part applied: its replaced text or call
+/// argument, then its number in front of its text. A replaced text loses its signature:
+/// the text it was signed with is gone. A call whose arguments change keeps a signature
+/// only as Google's placeholder, since a step's first call must carry one. A number keeps
+/// the signature.
+fn rendered_part(
+    mut part: Value,
+    plan_part: &PlanPart,
+    reply: bool,
+    prefixed: &mut HashSet<String>,
+) -> Result<Value, String> {
+    for replace in &plan_part.replace {
+        let field = replace.field.as_str();
+        if field == "text" {
+            let text = replace
+                .value
+                .as_str()
+                .ok_or("the plan replaces text with something that isn't text")?;
+            if !part["text"].is_string() {
+                return Err("the plan replaces the text of a part with none".into());
+            }
+            part["text"] = json!(text);
+            strip_signature(&mut part);
+        } else if let Some(name) = field.strip_prefix("input.") {
+            let call = part
+                .get_mut("functionCall")
+                .ok_or("the plan replaces a call argument on a part that is no call")?;
+            match call.get_mut("args") {
+                Some(Value::Object(args)) => {
+                    args.insert(name.to_owned(), replace.value.clone());
+                }
+                Some(_) => return Err("a call's arguments are not an object".into()),
+                None => call["args"] = json!({ name: replace.value }),
+            }
+            if part.get("thoughtSignature").is_some() {
+                part["thoughtSignature"] = json!(SKIP_SIGNATURE);
+            }
+        } else if !matches!(field, "output" | "attachments" | "delivered") {
+            return Err(format!("the plan replaces part field {field}"));
+        }
+    }
+    if let Some(tag) = plan_part.tag.filter(|_| plan_part.prefix) {
+        if part["thought"] != true && prefixed.insert(plan_part.id.clone()) {
+            if let Some(text) = part["text"].as_str() {
+                let text = if reply {
+                    cortexkit_compaction_view::clean::clean_reply(text).text
+                } else {
+                    text.to_owned()
+                };
+                part["text"] = json!(format!("{}{text}", tag_prefix(tag)));
+            }
+        }
+    }
+    Ok(part)
+}
+
+fn strip_signature(part: &mut Value) {
+    if let Some(part) = part.as_object_mut() {
+        part.remove("thoughtSignature");
+    }
+}
+
+/// A results item: each result follows its call's part in the reply before it, so it is
+/// left out with a call the plan leaves out, and takes the call part's output edit,
+/// number and rides.
+fn rendered_results(
+    item: &Value,
+    results: &[(String, String)],
+    owner: &str,
+    owner_mode: &Mode<'_>,
+) -> Result<Option<Value>, Failed> {
+    let Mode::Kept { parts, dropped } = owner_mode else {
+        return Ok(Some(item.clone()));
+    };
+    let mut kept = Vec::with_capacity(results.len());
+    for (part, (_, call)) in parts_of(item).into_iter().zip(results) {
+        if dropped.contains(call.as_str()) {
+            continue;
+        }
+        match parts.get(call.as_str()) {
+            None => kept.push(part),
+            Some(plan_part) => kept.push(
+                rendered_result(part, plan_part).map_err(|why| located(why, owner, plan_part))?,
+            ),
+        }
+    }
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    let mut item = item.clone();
+    item["parts"] = Value::Array(kept);
+    Ok(Some(item))
+}
+
+/// A `functionResponse` part with its call part's instruction applied: the replaced
+/// output, its number in front, then the sends that rode it, as the llm-runner
+/// contract's `rides` helper appends them. A failed call's output is its `error`.
+fn rendered_result(mut part: Value, plan_part: &PlanPart) -> Result<Value, String> {
+    let response = part["functionResponse"]
+        .get_mut("response")
+        .and_then(Value::as_object_mut)
+        .ok_or("a tool result has no response object")?;
+    let key = if response.contains_key("output") || !response.contains_key("error") {
+        "output"
+    } else {
+        "error"
+    };
+    let mut text = match response.get(key) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+    };
+    for replace in &plan_part.replace {
+        match replace.field.as_str() {
+            "output" => {
+                text = replace
+                    .value
+                    .as_str()
+                    .ok_or("the plan replaces output with something that isn't text")?
+                    .to_owned();
+            }
+            "delivered" => {}
+            field if field.starts_with("input.") => {}
+            field => return Err(format!("the plan replaces tool result field {field}")),
+        }
+    }
+    if let Some(tag) = plan_part.tag.filter(|_| plan_part.prefix) {
+        let body = if text.is_empty() {
+            plan_part.empty_result_label.clone().unwrap_or_default()
+        } else {
+            text
+        };
+        text = format!("{}{body}", tag_prefix(tag));
+    }
+    let rides: Vec<cortexkit_role_llm_runner::rides::Ride> = plan_part
+        .rides
+        .iter()
+        .filter_map(|ride| ride.delivered.text.as_deref())
+        .map(|text| cortexkit_role_llm_runner::rides::Ride::new("", "", "", text))
+        .collect();
+    if !rides.is_empty() {
+        text = cortexkit_role_llm_runner::rides::append(&text, &rides);
+    }
+    let mut kept = Map::new();
+    kept.insert(key.to_owned(), json!(text));
+    // Any other member of the response (none is known) stays as the agent sent it.
+    for (name, value) in response.iter() {
+        if name != "output" && name != "error" {
+            kept.insert(name.clone(), value.clone());
+        }
+    }
+    *response = kept;
+    Ok(part)
+}
+
+#[cfg(test)]
+#[path = "history_tests.rs"]
+mod tests;
+
+/// The most prompt tokens the agent is told a request used, under a compaction view
+/// ([`super::ModelRequest::reported_prompt_cap`]). The agent's own summarizer starts
+/// between 240,000 and 256,000 reported tokens (measured on 1.5.29).
+pub(crate) const REPORTED_PROMPT_CAP: u64 = 200_000;
+
+/// What the gateway answers the agent's own checkpoint request with, under a compaction
+/// view: the agent stores it as its summary, and Magic Context keeps the history.
+const CHECKPOINT_ANSWER: &str =
+    "The conversation history is kept and condensed outside this summary; nothing to add.";
+
+/// How long a planner request waits for its newest steps to be stored.
+const NEWEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a session's previous planner request was paired with: its last item, each item's
+/// steps, the steps passed over, and the newest step paired. A request that starts with
+/// that request's items pairs only the items after them.
+struct Paired {
+    last: Value,
+    known: Vec<Known>,
+    unsent: HashSet<String>,
+    after: i64,
+}
+
+/// Renders each planner request's history from the session's compaction view.
+pub struct HistoryRender {
+    compaction: std::sync::Arc<dyn super::services::Compaction>,
+    paired: std::sync::Mutex<HashMap<String, Paired>>,
+}
+
+impl HistoryRender {
+    pub fn new(compaction: std::sync::Arc<dyn super::services::Compaction>) -> Self {
+        Self {
+            compaction,
+            paired: std::sync::Mutex::default(),
+        }
+    }
+
+    /// What each of `items` is, pairing only what the session's previous request didn't
+    /// already hold. The newest steps can be stored a moment after the request goes out,
+    /// so pairing waits up to [`NEWEST_WAIT`] for them.
+    async fn known(
+        &self,
+        session: &super::Session,
+        items: &[Value],
+    ) -> Result<(Vec<Known>, HashSet<String>), String> {
+        let held = {
+            let mut paired = self.paired.lock().unwrap_or_else(|p| p.into_inner());
+            paired.remove(&session.session_ref).filter(|held| {
+                let count = held.known.len();
+                count > 0 && items.len() >= count && items[count - 1] == held.last
+            })
+        };
+        let (mut known, mut unsent, after) = match held {
+            Some(held) => (held.known, held.unsent, held.after),
+            None => (Vec::new(), HashSet::new(), -1),
+        };
+        let tail = &items[known.len()..];
+        let started = tokio::time::Instant::now();
+        let mut steps: Vec<Step> = Vec::new();
+        let paired = loop {
+            let from = steps.last().map_or(after, |step| step.idx);
+            let page = self.compaction.steps_after(session, from).await?;
+            let full = page.len() >= super::super::history::PAGE;
+            steps.extend(page);
+            if let Some(paired) = pair(tail, &steps)? {
+                break paired;
+            }
+            if full {
+                continue;
+            }
+            if started.elapsed() >= NEWEST_WAIT {
+                return Err("the request's newest items have no stored step".to_owned());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        known.extend(paired.known);
+        unsent.extend(paired.unsent);
+        let after = known
+            .iter()
+            .rev()
+            .find_map(Known::last_idx)
+            .unwrap_or(after);
+        if let Some(last) = items.last() {
+            self.paired
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    session.session_ref.clone(),
+                    Paired {
+                        last: last.clone(),
+                        known: known.clone(),
+                        unsent: unsent.clone(),
+                        after,
+                    },
+                );
+        }
+        Ok((known, unsent))
+    }
+
+    async fn refuse(&self, session: &super::Session, why: String) -> super::Refusal {
+        tracing::warn!(target: "antigravity", session = %session.session_ref, reason = %why,
+            "a planner request was refused: it can't be rendered from the session's compaction view");
+        self.compaction.refused(session, &why).await;
+        super::Refusal::new(
+            hyper::StatusCode::BAD_REQUEST,
+            "COMPACTION_UNAVAILABLE",
+            why,
+        )
+    }
+}
+
+/// Whether the agent sent its own summary in place of its history: after its checkpoint
+/// it opens the history with a `<CONTEXT_SUMMARY>` user item.
+fn summarized(items: &[Value]) -> bool {
+    items.first().is_some_and(|item| {
+        parts(item)
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .any(|text| text.trim_start().starts_with("<CONTEXT_SUMMARY>"))
+    })
+}
+
+/// The thinking the request asks for, as the runner's effort rules read it.
+fn thinking_mode(body: &Value) -> crate::runner::ThinkingMode {
+    let config = &body["generationConfig"]["thinkingConfig"];
+    let on = config["includeThoughts"] == true
+        || config["thinkingLevel"].is_string()
+        || config["thinkingBudget"]
+            .as_i64()
+            .is_some_and(|budget| budget != 0);
+    if on {
+        crate::runner::ThinkingMode::On
+    } else {
+        crate::runner::ThinkingMode::None
+    }
+}
+
+#[async_trait::async_trait]
+impl super::Render for HistoryRender {
+    async fn render(
+        &self,
+        mut request: super::ModelRequest,
+        class: super::RequestClass,
+        session: &super::Session,
+    ) -> Result<super::ModelRequest, super::Refusal> {
+        if class != super::RequestClass::Planner {
+            return Ok(request);
+        }
+        let thinking = thinking_mode(&request.body);
+        let mut step = match self.compaction.step(session, thinking).await {
+            Ok(None) => return Ok(request),
+            Ok(Some(step)) => step,
+            Err(code) => {
+                return Err(super::Refusal::new(
+                    hyper::StatusCode::BAD_REQUEST,
+                    "COMPACTION_REFUSED",
+                    format!("the session's compaction refused the step ({code})"),
+                ))
+            }
+        };
+        let items = request.body["contents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if summarized(&items) {
+            return Err(self
+                .refuse(
+                    session,
+                    "the agent sent its own summary in place of its history".to_owned(),
+                )
+                .await);
+        }
+        let (known, unsent) = match self.known(session, &items).await {
+            Ok(paired) => paired,
+            Err(why) => return Err(self.refuse(session, why).await),
+        };
+        // A view edit this request can't take is reported to the runner, which then serves
+        // the view without that part's edits, and after a second failure without the view.
+        let mut round = 0;
+        let rendered = loop {
+            let failed = match render(&items, &known, &unsent, &step.plan) {
+                Ok(rendered) => break rendered,
+                Err(failed) => failed,
+            };
+            let moved = match (&failed.edit, step.view_version) {
+                (Some((mid, part)), Some(version)) if round < 2 => {
+                    self.compaction
+                        .render_failed(session, version, mid, part)
+                        .await
+                }
+                _ => false,
+            };
+            round += 1;
+            if !moved {
+                return Err(self.refuse(session, failed.why).await);
+            }
+            match self.compaction.step(session, thinking).await {
+                Ok(Some(next)) => step = next,
+                Ok(None) => return Err(self
+                    .refuse(
+                        session,
+                        "the session's plan named no compaction provider once its view was dropped"
+                            .to_owned(),
+                    )
+                    .await),
+                Err(code) => {
+                    return Err(super::Refusal::new(
+                        hyper::StatusCode::BAD_REQUEST,
+                        "COMPACTION_REFUSED",
+                        format!("the session's compaction refused the step ({code})"),
+                    ))
+                }
+            }
+        };
+        request.body["contents"] = Value::Array(rendered);
+        request.reported_prompt_cap = Some(REPORTED_PROMPT_CAP);
+        Ok(request)
+    }
+
+    async fn checkpoint_answer(&self, session: &super::Session) -> Option<&'static str> {
+        self.compaction
+            .manages(session)
+            .await
+            .then_some(CHECKPOINT_ANSWER)
+    }
+}

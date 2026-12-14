@@ -53,6 +53,7 @@ pub(crate) const BATCH: usize = 256;
 pub fn feed_name(harness: &str) -> Option<&'static str> {
     match harness {
         crate::runner::host::CLAUDE_CODE => Some(CLAUDE_CODE),
+        crate::runner::host::ANTIGRAVITY => Some(ANTIGRAVITY),
         crate::runner::host::OPENCODE2 => Some("opencode"),
         crate::runner::host::PI => Some("pi"),
         _ => None,
@@ -61,6 +62,7 @@ pub fn feed_name(harness: &str) -> Option<&'static str> {
 
 /// Claude Code's feed spelling is independent of the settings enum's spelling.
 pub const CLAUDE_CODE: &str = "claude-code";
+pub const ANTIGRAVITY: &str = crate::runner::host::ANTIGRAVITY;
 
 /// The session owner a runner session record names, as the roots files spell it: the
 /// attested module id, this module for a direct caller, and none for an unverified one.

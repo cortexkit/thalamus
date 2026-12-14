@@ -365,6 +365,7 @@ pub enum Command {
     HarnessMove(Vec<OsString>),
     /// `reclaim-lines` and the arguments after it, which its own parser reads.
     ReclaimLines(Vec<OsString>),
+    AntigravityPreToolUse(Vec<OsString>),
 }
 
 pub fn is_help_arg(arg: &OsString) -> bool {
@@ -481,6 +482,11 @@ pub fn subcommand_usage(command: &str, subcommand: &str) -> Option<String> {
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
     let args: Vec<OsString> = args.into_iter().collect();
+    if args.first().and_then(|arg| arg.to_str()) == Some(crate::antigravity::hook::COMMAND) {
+        return Ok(Command::AntigravityPreToolUse(
+            args.into_iter().skip(1).collect(),
+        ));
+    }
     // Named commands parse their own arguments; standalone flags share the parser below.
     if let Some(cmd) = args
         .first()

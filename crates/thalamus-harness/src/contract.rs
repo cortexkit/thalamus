@@ -32,6 +32,7 @@ pub enum HarnessIdentity {
     Pi,
     Omp,
     ClaudeCode,
+    Antigravity,
     Codex,
 }
 

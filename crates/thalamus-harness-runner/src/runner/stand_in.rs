@@ -209,6 +209,7 @@ pub struct StandInHost {
     /// as the OpenCode 2, Pi and Claude Code hosts do: a plan change applies at a run's
     /// start once the host confirms it. Off by default.
     pub in_place: std::sync::atomic::AtomicBool,
+    pub serves_admitted: std::sync::atomic::AtomicBool,
     pub mid_run_apply: std::sync::atomic::AtomicBool,
     pub required_relaunch: std::sync::atomic::AtomicBool,
     /// The runner session each runner key serves.
@@ -293,6 +294,7 @@ impl StandInHost {
             pause_next_stop: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             in_place: std::sync::atomic::AtomicBool::new(false),
+            serves_admitted: std::sync::atomic::AtomicBool::new(false),
             mid_run_apply: std::sync::atomic::AtomicBool::new(false),
             required_relaunch: std::sync::atomic::AtomicBool::new(false),
             references: Mutex::default(),
@@ -531,8 +533,15 @@ impl host::Host for StandInHost {
     fn starts_sessions(&self) -> bool {
         true
     }
+    fn runner_holds_queued_sends(&self) -> bool {
+        true
+    }
     fn reinstalls_in_place(&self) -> bool {
         self.in_place.load(Ordering::SeqCst)
+    }
+
+    fn serves_admitted_tools(&self) -> bool {
+        self.serves_admitted.load(Ordering::SeqCst)
     }
 
     fn mid_run_apply(&self, _launch: &host::Launch) -> bool {
@@ -722,6 +731,7 @@ impl host::Host for StandInHost {
         let registrations = launch
             .selections
             .iter()
+            .filter(|_| !self.serves_admitted_tools())
             .map(|selection| {
                 let module = selection.module_id.clone();
                 let names: Vec<String> = self

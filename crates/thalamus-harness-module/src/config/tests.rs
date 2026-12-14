@@ -118,6 +118,39 @@ fn installed_hosts_use_defaults_without_creating_a_user_file() {
 }
 
 #[test]
+fn antigravity_requires_both_configuration_switches_and_the_pinned_release() {
+    let exe = std::env::current_exe().unwrap();
+    let mut card = json!({"format":2,"antigravity":{
+        "enabled":true,"version":"1.5.29","executable":exe,
+    }});
+    assert!(resolve(&card, Settings::default()).antigravity.is_none());
+    let settings = crate::settings::parse(r#"{"antigravity":{"enabled":true}}"#).unwrap();
+    assert_eq!(
+        resolve(&card, settings.clone())
+            .antigravity
+            .unwrap()
+            .executable,
+        exe
+    );
+    card["antigravity"]["enabled"] = json!(false);
+    assert!(resolve(&card, settings).antigravity.is_none());
+    card["antigravity"]["version"] = json!("1.5.30");
+    assert_eq!(
+        Deployment::parse(card.to_string().as_bytes())
+            .err()
+            .unwrap()
+            .pointer,
+        "/antigravity/version"
+    );
+}
+
+#[test]
+fn antigravity_native_sign_in_cannot_be_enabled_by_settings() {
+    let settings = crate::settings::parse(r#"{"antigravity":{"enabled":true,"gateway":false}}"#);
+    assert_eq!(settings.unwrap_err().pointer, "/antigravity/gateway");
+}
+
+#[test]
 fn providers_follow_the_explicit_list_then_first_seen_logins_then_launcher_default() {
     let mut card = installed();
     let mut settings = Settings::default();

@@ -1,0 +1,204 @@
+//! Gemini step history as neutral entries. A tool result is a separate step, but
+//! its output belongs to the part identified by the original function call.
+
+use std::borrow::Borrow;
+use std::collections::HashMap;
+
+use cortexkit_role_compaction::part::{
+    FileMedia, OutputFormat, Part, PartBody, Seal, ToolPart, ToolStatus,
+};
+use cortexkit_role_compaction::read::{Entry, Role};
+use serde_json::Value;
+
+use super::{Known, Unreadable};
+
+fn parts(value: &Value) -> impl Iterator<Item = &Value> {
+    value["parts"].as_array().into_iter().flatten()
+}
+
+pub(super) fn entries<R: Borrow<Value>>(
+    rows: &[R],
+    first: u64,
+    known: &Known,
+) -> Result<Vec<Entry>, Unreadable> {
+    let results: HashMap<_, _> = rows
+        .iter()
+        .flat_map(|row| parts(row.borrow()))
+        .filter_map(|part| {
+            let response = part.get("functionResponse")?;
+            Some((response["id"].as_str()?, &response["response"]))
+        })
+        .collect();
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let row = row.borrow();
+            let mid = row["id"].as_str().ok_or_else(|| Unreadable {
+                message: format!("#{index}"),
+                reason: "step has no id",
+            })?;
+            entry(
+                row,
+                mid,
+                row["createdAt"].as_u64().unwrap_or_default(),
+                first + index as u64,
+                known,
+                &results,
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn entry(
+    row: &Value,
+    mid: &str,
+    written_at: u64,
+    ordinal: u64,
+    known: &Known,
+    results: &HashMap<&str, &Value>,
+) -> Result<Entry, Unreadable> {
+    let role = match row["role"].as_str() {
+        Some("model") => Role::Assistant,
+        Some("user") => Role::User,
+        Some("system") => Role::System,
+        _ => {
+            return Err(Unreadable {
+                message: mid.into(),
+                reason: "step has an unknown role",
+            })
+        }
+    };
+    let parts = parts(row)
+        .enumerate()
+        .filter_map(|(index, part)| {
+            let position = index.to_string();
+            let (id, body) =
+                if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
+                    let body = if part["thought"] == true {
+                        PartBody::Reasoning {
+                            text: Some(text.into()),
+                            text_bytes: Some(text.len() as u64),
+                        }
+                    } else {
+                        PartBody::Text { text: text.into() }
+                    };
+                    (position.as_str(), body)
+                } else if let Some(inline) = part.get("inlineData") {
+                    let mime = inline["mimeType"].as_str()?;
+                    let data = inline["data"].as_str()?;
+                    let padding = data.bytes().rev().take_while(|&b| b == b'=').count() as u64;
+                    let mut media =
+                        FileMedia::inline(mime, (data.len() as u64 / 4 * 3).checked_sub(padding));
+                    if known.media_sizes.contains(mid) {
+                        super::media::describe(&mut media, Some(data));
+                    }
+                    (position.as_str(), PartBody::File(media))
+                } else {
+                    let call = part.get("functionCall")?;
+                    let id = call["id"].as_str()?;
+                    let name = call["name"].as_str()?;
+                    let (status, output) = results
+                        .get(id)
+                        .and_then(|response| {
+                            response["error"]
+                                .as_str()
+                                .map(|error| (ToolStatus::Error, Some(error)))
+                                .or_else(|| {
+                                    response["output"]
+                                        .as_str()
+                                        .map(|output| (ToolStatus::Completed, Some(output)))
+                                })
+                        })
+                        .unwrap_or((ToolStatus::Running, None));
+                    let mut tool = ToolPart::new(id, name, call["args"].clone(), status)
+                        .with_output_format(OutputFormat::Text)
+                        .with_delivered(
+                            known
+                                .delivered
+                                .get(&format!("{mid}/{id}"))
+                                .cloned()
+                                .unwrap_or_default(),
+                        );
+                    if let Some(output) = output {
+                        tool = tool
+                            .with_output_bytes(output.len() as u64)
+                            .with_output(output);
+                    }
+                    (id, PartBody::Tool(tool))
+                };
+            // A signature seals the model's own words: Gemini checks a signed text as it
+            // was sent. A call's signature covers only the call, and its result is a part
+            // of the next user turn, so the call's result can still be edited; the
+            // gateway's render keeps the call's signature, or puts Google's placeholder in
+            // its place when it edits the call.
+            let signed = part["thoughtSignature"]
+                .as_str()
+                .is_some_and(|signature| !signature.is_empty());
+            let seal = if signed && !matches!(body, PartBody::Tool(_)) {
+                Seal::Signed
+            } else {
+                Seal::None
+            };
+            Some(Part::new(id, body).with_seal(seal))
+        })
+        .collect();
+    Ok(Entry::new(ordinal, mid, role, written_at, parts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn antigravity_maps_a_checkpoint_and_joins_a_separate_tool_result() {
+        let rows = [
+            json!({"id":"step-2","role":"model","parts":[{"functionCall":{"id":"arrow","name":"echo","args":{"text":"hi"}}}]}),
+            json!({"id":"step-3","role":"user","parts":[{"functionResponse":{"id":"arrow","name":"echo","response":{"output":"echo: hi"}}}]}),
+            json!({"id":"step-4","role":"system","parts":[{"text":"checkpoint summary"}]}),
+        ];
+        let mapped = entries(&rows, 3, &Known::default()).unwrap();
+        assert_eq!(mapped.len(), 3);
+        let PartBody::Tool(tool) = &mapped[0].parts[0].body else {
+            panic!("expected a tool part")
+        };
+        assert_eq!(tool.output.as_deref(), Some("echo: hi"));
+        assert_eq!(tool.status, ToolStatus::Completed);
+        assert!(mapped[1].parts.is_empty());
+        assert!(
+            matches!(&mapped[2].parts[0].body, PartBody::Text { text } if text == "checkpoint summary")
+        );
+    }
+
+    #[test]
+    fn antigravity_maps_an_inline_image_and_joins_a_signed_calls_error() {
+        let rows = [
+            json!({"id":"step-0","role":"user","parts":[{"text":"image"},{"inlineData":{"mimeType":"image/png","data":"AA=="}}]}),
+            json!({"id":"step-1","role":"model","parts":[{"functionCall":{"id":"arrow","name":"echo","args":{"text":"hi"}},"thoughtSignature":"/w=="}]}),
+            json!({"id":"step-2","role":"user","parts":[{"functionResponse":{"id":"arrow","name":"echo","response":{"error":"denied"}}}]}),
+            json!({"id":"step-3","role":"model","parts":[{"text":"I couldn't run echo.","thoughtSignature":"/g=="}]}),
+        ];
+        let mapped = entries(&rows, 1, &Known::default()).unwrap();
+        let file = &mapped[0].parts[1];
+        assert_eq!(file.id, "1");
+        let PartBody::File(media) = &file.body else {
+            panic!("expected a file part")
+        };
+        assert!(media.is_image());
+        assert_eq!(media.size, Some(1));
+        let call = &mapped[1].parts[0];
+        assert_eq!(call.id, "arrow");
+        assert_eq!(
+            call.seal,
+            Seal::None,
+            "a signed call's result can be edited"
+        );
+        let PartBody::Tool(tool) = &call.body else {
+            panic!("expected a tool part")
+        };
+        assert_eq!(tool.status, ToolStatus::Error);
+        assert_eq!(tool.output.as_deref(), Some("denied"));
+        assert!(mapped[2].parts.is_empty());
+        assert_eq!(mapped[3].parts[0].seal, Seal::Signed);
+    }
+}
