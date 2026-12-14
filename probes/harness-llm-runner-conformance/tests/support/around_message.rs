@@ -95,6 +95,8 @@ pub(super) async fn capture(output: &Path) -> Result<(), HarnessError> {
 
     let first_mid = assistant_mid(&read, &first)?;
     let second_mid = assistant_mid(&read, &second)?;
+    let first_start = message_mid(&read, &first, "user")?;
+    let second_start = message_mid(&read, &second, "user")?;
     assert_eq!(
         step_message_id(&first_steps[0])?,
         first_mid,
@@ -130,8 +132,26 @@ pub(super) async fn capture(output: &Path) -> Result<(), HarnessError> {
     }
 
     let turns = retained_turns(&instance, &[&first, &second]).await?;
-    record_turn(&recorder, 1, &first, &first_steps, &turns, &[7, 8, 9, 10])?;
-    record_turn(&recorder, 2, &second, &second_steps, &turns, &[11, 12, 13])?;
+    record_turn(
+        &recorder,
+        1,
+        &first,
+        first_start,
+        first_mid,
+        &first_steps,
+        &turns,
+        &[7, 8, 9, 10],
+    )?;
+    record_turn(
+        &recorder,
+        2,
+        &second,
+        second_start,
+        second_mid,
+        &second_steps,
+        &turns,
+        &[11, 12, 13],
+    )?;
 
     println!("AROUND_MESSAGE_FIRST_MID {first_mid}");
     println!("AROUND_MESSAGE_SECOND_MID {second_mid}");
@@ -209,13 +229,17 @@ async fn whole_chat(
 }
 
 fn assistant_mid<'a>(page: &'a Value, run: &str) -> Result<&'a str, HarnessError> {
+    message_mid(page, run, "assistant")
+}
+
+fn message_mid<'a>(page: &'a Value, run: &str, role: &str) -> Result<&'a str, HarnessError> {
     page["messages"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|entry| entry["role"] == "assistant" && entry["run"]["run_id"] == run)
+        .find(|entry| entry["role"] == role && entry["run"]["run_id"] == run)
         .and_then(|entry| entry["mid"].as_str())
-        .ok_or_else(|| error(format!("read has no assistant message for {run}: {page}")))
+        .ok_or_else(|| error(format!("read has no {role} message for {run}: {page}")))
 }
 
 fn step_message_id(step: &str) -> Result<String, HarnessError> {
@@ -275,24 +299,19 @@ async fn retained_turns(
         let mut events = Vec::new();
         for (name, body) in rows {
             let parsed: Value = serde_json::from_str(&body).map_err(error)?;
-            let turn = parsed["turn_id"].as_str().unwrap_or_default();
-            if runs.contains(&turn) {
-                events.push(TurnEvent {
-                    name,
-                    turn: turn.to_owned(),
-                    body,
-                });
-            }
+            let turn = parsed["turn_id"]
+                .as_str()
+                .ok_or_else(|| error(format!("turn event has no turn_id: {body}")))?;
+            events.push(TurnEvent {
+                name,
+                turn: turn.to_owned(),
+                body,
+            });
         }
         if events.len() == runs.len() * 2
-            && runs.iter().all(|run| {
-                events
-                    .iter()
-                    .any(|event| event.turn == *run && event.name == "turn_started")
-                    && events
-                        .iter()
-                        .any(|event| event.turn == *run && event.name == "turn_ended")
-            })
+            && ["turn_started", "turn_ended"]
+                .iter()
+                .all(|name| events.iter().filter(|event| event.name == *name).count() == runs.len())
         {
             return Ok(events);
         }
@@ -311,16 +330,36 @@ fn record_turn(
     recorder: &Recorder,
     turn: usize,
     run: &str,
+    start_message: &str,
+    first_reply: &str,
     steps: &[String],
     events: &[TurnEvent],
     positions: &[usize],
 ) -> Result<(), HarnessError> {
     assert_eq!(positions.len(), steps.len() + 2);
+    let ended = events
+        .iter()
+        .find(|event| {
+            event.name == "turn_ended"
+                && serde_json::from_str::<Value>(&event.body).is_ok_and(|body| {
+                    body["start_message"] == start_message && body["first_reply"] == first_reply
+                })
+        })
+        .ok_or_else(|| {
+            error(format!(
+                "missing turn_ended for {run} with start {start_message} and reply {first_reply}"
+            ))
+        })?;
+    let ended_body: Value = serde_json::from_str(&ended.body).map_err(error)?;
+    assert_eq!(ended_body["session"], SESSION, "{ended_body}");
+    assert_eq!(ended_body["outcome"], "completed", "{ended_body}");
+    assert_eq!(ended_body["first_reply"], step_message_id(&steps[0])?);
+    let token = &ended.turn;
     let event = |name: &str| {
         events
             .iter()
-            .find(|event| event.turn == run && event.name == name)
-            .ok_or_else(|| error(format!("missing {name} for {run}")))
+            .find(|event| event.turn == token.as_str() && event.name == name)
+            .ok_or_else(|| error(format!("missing {name} for turn token {token}")))
     };
     recorder.event(
         &format!("{:02}-turn-{turn}-turn-started.json", positions[0]),
