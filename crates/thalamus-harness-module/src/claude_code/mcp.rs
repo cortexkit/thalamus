@@ -898,6 +898,8 @@ impl Admitted {
         // The call's key comes first: a call that already has a record is answered from
         // it whatever the plan says now, and one whose key can't be told runs nowhere.
         let keyed = self.tools.key(call_id).await?;
+        #[cfg(any(test, feature = "test-support"))]
+        hold_block_order_reset_call(call_id).await;
         if !registration.begin() {
             return Ok(PreparedCall::Stopped);
         }
@@ -1057,6 +1059,35 @@ impl Admitted {
             calls.pending.remove(key);
         }
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub const BLOCK_ORDER_RESET_CALL: &str = "call_block_order_stored_reset";
+#[cfg(any(test, feature = "test-support"))]
+pub const BLOCK_ORDER_RESET_ARM: &str = "THALAMUS_TEST_BLOCK_ORDER_RESET_ARM";
+
+/// Let the live probe stop its own Claude Code process after the native journal
+/// records the assistant reply containing the call, but before dispatch to a provider.
+#[cfg(any(test, feature = "test-support"))]
+async fn hold_block_order_reset_call(call_id: &str) {
+    if call_id != BLOCK_ORDER_RESET_CALL {
+        return;
+    }
+    let Some(arm) = std::env::var_os(BLOCK_ORDER_RESET_ARM) else {
+        return;
+    };
+    let arm = std::path::PathBuf::from(arm);
+    if std::fs::read_to_string(&arm).ok().as_deref() != Some(call_id)
+        || std::fs::write(&arm, "reached").is_err()
+    {
+        return;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        while arm.is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
 }
 
 /// The server's listener; dropping it stops serving.

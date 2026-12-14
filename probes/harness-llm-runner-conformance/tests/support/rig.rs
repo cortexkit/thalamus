@@ -994,6 +994,10 @@ impl Subject {
             json!(root.join(READER_WATERMARK_FILE));
         if std::env::var_os("THALAMUS_TEST_BLOCK_ORDER").as_deref() == Some("1".as_ref()) {
             harness_env["THALAMUS_TEST_BLOCK_ORDER"] = json!("1");
+            if self.host == Host::ClaudeCode {
+                harness_env[thalamus_harness_module::claude_code::mcp::BLOCK_ORDER_RESET_ARM] =
+                    json!(root.join(block_order::STORED_RESET_ARM_FILE));
+            }
             if std::env::var_os("KIT_BLOCK_ORDER_CAPTURE").is_some() {
                 harness_env["THALAMUS_TEST_BLOCK_ORDER_GAP_SESSION"] =
                     json!(native::session_reference(block_order::GAP_SESSION)?);

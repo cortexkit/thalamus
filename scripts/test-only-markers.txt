@@ -16,3 +16,5 @@ THALAMUS_RESTART_HANDOFF_DIR|runner handoff barrier folder
 runner-model-inputs.jsonl|runner model-input capture
 runner-close-control.trigger|runner close-control trigger
 THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK|keeper exit before its start acknowledgement
+THALAMUS_TEST_BLOCK_ORDER_RESET_ARM|Claude Code block-order reset pre-dispatch hold
+call_block_order_stored_reset|Claude Code block-order reset specimen call

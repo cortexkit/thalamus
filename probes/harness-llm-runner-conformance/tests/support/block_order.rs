@@ -11,6 +11,9 @@ use cortexkit_role_llm_runner_conformance::{
 };
 use serde_json::{json, Value};
 use std::time::Duration;
+use thalamus_harness_module::{
+    claude_code::mcp::BLOCK_ORDER_RESET_CALL, process_identity::PinnedProcess,
+};
 use tokio::time::timeout;
 
 const WORDS: &str = "Ordered reply";
@@ -20,6 +23,7 @@ pub(super) const GAP_SESSION: &str = "cf-block-order-display-gap";
 /// A session whose first announced block a test-support fixture mislabels, so its stored
 /// reply can't be given orders that agree with what was announced.
 pub(super) const UNREPAIRABLE_SESSION: &str = "cf-block-order-unrepairable";
+pub(super) const STORED_RESET_ARM_FILE: &str = "block-order-reset-arm";
 
 struct ModelGate {
     shared: model::Shared,
@@ -304,13 +308,9 @@ pub(super) async fn observe(
         ReplaySource::LiveAttach { replayed_control },
     )];
     if name == "block_order_reset_and_attach" {
-        match unstored_reset(subject, handle, &opts).await {
-            Ok(replay) => replays.push(replay),
-            Err(error) => eprintln!(
-                "KIT_BLOCK_ORDER_NATURAL_RESET_UNAVAILABLE {}: {}",
-                subject.host.harness(),
-                error.message
-            ),
+        replays.push(unstored_reset(subject, handle, &opts).await?);
+        if subject.resets_stored_messages() {
+            replays.push(stored_reset(subject, handle, &opts).await?);
         }
     }
     if let Some(directory) = capture {
@@ -628,17 +628,19 @@ async fn unstored_reset(
         .find(|frame| frame["event"]["type"] == "run_started")
         .and_then(|frame| frame["event"]["run_id"].as_str())
         .ok_or_else(|| error("the run start did not name the active run"))?;
-    let outcome = match subject.host {
-        Host::OpenCode2 | Host::Pi => {
-            // These hosts can finish writing an aborted reply on a polite stop.
-            // An abrupt host exit cuts the draft without closing the runner's route.
-            stop_held_host(handle, subject.host, session)?;
-            json!("host exited")
-        }
-        Host::ClaudeCode => {
-            request(&route, "run.cancel", json!({"run_id": run, "at":"now"})).await?
-        }
-    };
+    // A replacement host may retry the same step. Give it a distinct response
+    // so the read can tell whether it contains the original, interrupted draft.
+    subject
+        .install_script(
+            session,
+            Script {
+                turns: vec![ScriptedTurn::new(vec![ScriptedPart::Text(FINAL.into())]); 2],
+            },
+        )
+        .await?;
+    // A polite stop can finish writing an aborted reply. Cut only the rig's
+    // host while leaving the runner and the original subscription connected.
+    stop_host(handle, subject.host, session)?;
     let mut after = Vec::new();
     through(
         &mut live,
@@ -659,50 +661,191 @@ async fn unstored_reset(
     // The host was cut mid-response. The transcript after the run ends, not the
     // reset itself, establishes whether the draft was lost.
     if page.to_string().contains(WITHDRAWN) {
-        return Err(error(format!(
-            "the native host kept the interrupted draft: {outcome}"
-        )));
+        return Err(error("the native host kept the interrupted draft"));
     }
-    let reset = after
-        .iter()
-        .position(|frame| frame["event"]["type"] == "display_reset")
-        .ok_or_else(|| {
-            error(format!(
-                "the interrupted draft had no display_reset: {outcome}"
-            ))
-        })?;
-    // The next control belongs to the rest of the run, not to the display snapshot.
-    let end = (reset + 1..after.len())
-        .find(|i| after[*i]["kind"] == "control")
-        .unwrap_or(after.len());
+    let snapshot = reset_snapshot(&after)?;
     eprintln!(
-        "KIT_BLOCK_ORDER_UNSTORED_RESET {}: {outcome}; draft absent from session.read; snapshot has {} frame(s)",
+        "KIT_BLOCK_ORDER_UNSTORED_RESET {}: host exited; draft absent from session.read; snapshot has {} frame(s)",
         subject.host.harness(),
-        end - reset,
+        snapshot.len(),
     );
     Ok(Replay::new(
         live_events(&before),
-        live_events(&after[reset..end]),
+        snapshot,
         ReplaySource::Reset {
             words_withdrawn: true,
         },
     ))
 }
 
-fn stop_held_host(handle: &Instance, host: Host, session: &str) -> Result<(), HarnessError> {
-    use thalamus_harness_module::{process_identity::PinnedProcess, runner::SessionRecord};
+fn reset_snapshot(frames: &[Value]) -> Result<Vec<Value>, HarnessError> {
+    let reset = frames
+        .iter()
+        .position(|frame| frame["event"]["type"] == "display_reset")
+        .ok_or_else(|| error(format!("the host exit had no display_reset: {frames:?}")))?;
+    // Lifecycle controls and the run's restart-wait status start after the
+    // reset snapshot. They are separate from the coalesced display replay.
+    let end = (reset + 1..frames.len())
+        .find(|i| frames[*i]["kind"] == "control" || frames[*i]["event"]["type"] == "run_status")
+        .unwrap_or(frames.len());
+    Ok(live_events(&frames[reset..end]))
+}
+
+struct DispatchArm(std::path::PathBuf);
+
+impl Drop for DispatchArm {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn stored_reset(
+    subject: &Subject,
+    handle: &Instance,
+    opts: &LiveSubscribeRequest,
+) -> Result<Replay, HarnessError> {
+    let session = "cf-block-order-stored-reset";
+    let stamp = subject.owner_stamp();
+    let route = subject.session_route(handle, session, &stamp).await?;
+    subject
+        .install_script(
+            session,
+            Script {
+                turns: vec![
+                    ScriptedTurn::new(vec![
+                        ScriptedPart::Text(WORDS.into()),
+                        ScriptedPart::ToolCall(ScriptedToolCall {
+                            tool_call_id: BLOCK_ORDER_RESET_CALL.into(),
+                            tool: "conformance_echo".into(),
+                            arguments: json!({"marker":"stored-reset"}),
+                            result: json!({"marker":"stored-reset-result"}),
+                            hold: false,
+                        }),
+                    ]),
+                    ScriptedTurn::new(vec![ScriptedPart::Text(FINAL.into())]),
+                ],
+            },
+        )
+        .await?;
+    let arm = DispatchArm(handle.root.join(STORED_RESET_ARM_FILE));
+    std::fs::write(&arm.0, BLOCK_ORDER_RESET_CALL).map_err(error)?;
+    let mut from_start = opts.clone();
+    from_start.from = Some(SubscribeFrom::Start);
+    let mut live = subject
+        .session_route(handle, session, &stamp)
+        .await?
+        .record(serde_json::to_value(from_start).map_err(error)?)
+        .await?;
+    let mut params = Value::Object(subject.send_fields(session, true));
+    params["send_id"] = json!("stored-reply-before-host-exit");
+    params["prompt"] = json!("Write a short reply and call the echo tool.");
+    request(&route, "session.send", params).await?;
+
+    let mut before = Vec::new();
+    through(
+        &mut live,
+        &mut before,
+        "the stored reply's live blocks",
+        |frames| {
+            frames.iter().any(|frame| {
+                frame["event"]["type"] == "text_delta" && frame["event"]["delta"] == WORDS
+            }) && frames.iter().any(|frame| {
+                frame["event"]["type"] == "block_started"
+                    && frame["event"]["tool_call_id"] == BLOCK_ORDER_RESET_CALL
+            })
+        },
+    )
+    .await?;
+    let call = before
+        .iter()
+        .find(|frame| {
+            frame["event"]["type"] == "block_started"
+                && frame["event"]["tool_call_id"] == BLOCK_ORDER_RESET_CALL
+        })
+        .ok_or_else(|| error("the stored reply did not announce the fixture's call"))?;
+    let mid = call["event"]["mid"]
+        .as_str()
+        .ok_or_else(|| error("tool start has no mid"))?;
+    timeout(Duration::from_secs(5), async {
+        while std::fs::read_to_string(&arm.0).ok().as_deref() != Some("reached") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| error("the stored call did not reach the pre-dispatch hold"))?;
+    // The durable tool_started waits for its dispatch time. Observe storage
+    // through the read route instead, while that dispatch cannot happen yet.
+    let (observed, _) = stored(&route, mid).await?;
+    eprintln!(
+        "KIT_BLOCK_ORDER_STORED_BEFORE_EXIT {}: {} read orders before tool dispatch",
+        subject.host.harness(),
+        observed.entry.part_orders.len()
+    );
+    // At this cut the host has stored the reply, but cannot take any tool result.
+    // The restart withdraws the live display, not the contents of the stored row.
+    stop_host(handle, subject.host, session)?;
+    let mut after = Vec::new();
+    through(&mut live, &mut after, "the stored-step reset", |frames| {
+        frames.iter().any(|frame| {
+            matches!(
+                frame["event"]["type"].as_str(),
+                Some("run_status" | "run_finished" | "display_gap")
+            )
+        })
+    })
+    .await?;
+    let snapshot = reset_snapshot(&after)?;
+    Ok(Replay::new(
+        live_events(&before),
+        snapshot,
+        ReplaySource::Reset {
+            words_withdrawn: true,
+        },
+    )
+    .with_stored(observed))
+}
+
+fn stop_host(handle: &Instance, host: Host, session: &str) -> Result<(), HarnessError> {
+    let process = pin_host(handle, host, session)?;
+    if !process.signal(libc::SIGKILL).map_err(error)? {
+        return Err(error("the fixture host exited before it could be stopped"));
+    }
+    Ok(())
+}
+
+fn pin_host(handle: &Instance, host: Host, session: &str) -> Result<PinnedProcess, HarnessError> {
+    use thalamus_harness_module::claude_code::process::earlier_launch;
     use thalamus_holder::record::{read_record, record_path};
 
     let resolve = || error("the reset fixture has no matching private holder record");
-    let session: SessionRecord =
-        serde_json::from_value(native::session(&handle.root, session)?).map_err(error)?;
+    let record = native::session(&handle.root, session)?;
+    if record["harness"] != host.harness() {
+        return Err(resolve());
+    }
+    let data = handle.root.join("data/cortexkit/thalamus-harness");
+    if host == Host::ClaudeCode {
+        let native_id = record["host"]["native_id"]
+            .as_str()
+            .filter(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            .ok_or_else(|| error("the fixture has no private Claude Code session"))?;
+        let sessions = data.join("claude-code/sessions");
+        let folder = sessions.join(native_id).canonicalize().map_err(error)?;
+        if folder.parent() != Some(sessions.as_path()) {
+            return Err(error(
+                "the Claude Code launch record is outside the private rig",
+            ));
+        }
+        let identity = earlier_launch(&folder)
+            .map_err(error)?
+            .ok_or_else(|| error("the fixture has no Claude Code launch identity"))?;
+        return PinnedProcess::open(&identity).map_err(error);
+    }
     let id = match host {
         Host::OpenCode2 => "opencode2",
-        Host::Pi => session
-            .launch
-            .private_host_paths
-            .as_ref()
-            .map(|paths| paths.holder_id.as_str())
+        Host::Pi => record["launch"]["private_host_paths"]["holder_id"]
+            .as_str()
             .filter(|id| {
                 id.starts_with("pi-session.")
                     && id
@@ -712,32 +855,23 @@ fn stop_held_host(handle: &Instance, host: Host, session: &str) -> Result<(), Ha
             .ok_or_else(resolve)?,
         Host::ClaudeCode => return Err(resolve()),
     };
-    let data = handle.root.join("data/cortexkit/thalamus-harness");
-    let record = read_record(&record_path(&thalamus_holder::holders_dir(&data), id))
+    let holder = read_record(&record_path(&thalamus_holder::holders_dir(&data), id))
         .map_err(error)?
         .ok_or_else(resolve)?;
-    if record.host_id != id
+    if holder.host_id != id
         || (host == Host::Pi
-            && !record.pi.as_ref().is_some_and(|pi| {
-                pi.head == session.key
-                    && session
-                        .host
-                        .as_ref()
-                        .is_some_and(|host| pi.launch_token_hash == host.host.id.0)
+            && !holder.pi.as_ref().is_some_and(|pi| {
+                record["key"] == pi.head && record["host"]["host"]["id"] == pi.launch_token_hash
             }))
     {
         return Err(resolve());
     }
-    let witness = record
+    let witness = holder
         .host
         .filter(|entry| entry.kind == host.harness())
         .ok_or_else(resolve)?;
     // Only the recorded child is signalled, even if its numeric PID is reused.
-    let process = PinnedProcess::open(&witness.identity).map_err(error)?;
-    if !process.signal(libc::SIGKILL).map_err(error)? {
-        return Err(error("the fixture host exited before it could be stopped"));
-    }
-    Ok(())
+    PinnedProcess::open(&witness.identity).map_err(error)
 }
 
 /// A reply whose first block the fixture announces as reasoning while the host stores
