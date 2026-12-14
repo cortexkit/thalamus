@@ -522,7 +522,8 @@ fn invisible_name_mismatch_is_byte_identical_to_unknown() {
         publisher.get(&wrong, viewer(Some(&visible))).unwrap_err(),
         Refusal {
             code: "event_name_mismatch",
-            message: "event_name mismatch: expected idle, got wrong".into()
+            message: "event_name mismatch: expected idle, got wrong".into(),
+            reason: "wrong_event_name",
         }
     );
     let version = Get {
@@ -545,6 +546,68 @@ fn invisible_name_mismatch_is_byte_identical_to_unknown() {
     assert_eq!(reply["body"], n.body);
     assert_eq!(reply["digest"], n.headers()[DIGEST_HEADER]);
     assert_eq!(reply["published_at"], Value::Null);
+}
+
+#[test]
+fn reads_a_retained_turn_row_and_distinguishes_a_scope_decode_failure() {
+    let (_root, store, publisher) = fixture();
+    let session = "0123456789abcdef0123456789abcdef";
+    let key = format!("{session}:turn_ended:853397504");
+    let body = r#"{"session_ref":"0123456789abcdef0123456789abcdef","scope":{"owner":"reserved:prefrontal-core","ref":"scope-a","epoch":1},"harness":"pi","seq":853397504,"at_ms":1500,"turn_id":"fedcba9876543210fedcba9876543210","quality":"strong","source":"protocol_event","outcome":"completed","ended_at_ms":1500}"#;
+    let scope =
+        r#"{"owner":{"kind":"reserved","module_id":"prefrontal-core"},"ref":"scope-a","epoch":1}"#;
+    let now = i64::try_from(crate::now().0).unwrap();
+    store.with_conn_fenced(|db| {
+        db.execute(
+            "INSERT INTO harness_event_body(event_key,event_name,body,digest,session_ref,agent,scope,retained_at,published_at)
+             VALUES (?1,'turn_ended',?2,?3,?4,'agent-a',?5,?6,?6)",
+            rusqlite::params![key, body, digest(body.as_bytes()), session, scope, now],
+        )?;
+        Ok(())
+    }).unwrap();
+    let request = Get {
+        event_key: key,
+        event_name: "turn_ended".into(),
+        version: Some(1),
+    };
+    let reader = Principal::Reserved {
+        module_id: "astrocyte".into(),
+    };
+    let viewer = Viewer {
+        principal: Some(&reader),
+        stamp: None,
+    };
+    let reply = publisher.get(&request, viewer).unwrap();
+    assert_eq!(reply["body"], body);
+    assert_eq!(reply["published_at"], now);
+
+    // The body is opaque text on a fetch. The separately stored scope is decoded,
+    // so an invalid scope can mask a retained key without changing the wire refusal.
+    store
+        .with_conn_fenced(|db| {
+            db.execute(
+                "UPDATE harness_event_body SET scope='{}' WHERE event_key=?1",
+                [&request.event_key],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let unreadable = publisher.get(&request, viewer).unwrap_err();
+    assert_eq!(unreadable.reason, "store_read_failed");
+    let missing = publisher
+        .get(
+            &Get {
+                event_key: "absent".into(),
+                ..request
+            },
+            viewer,
+        )
+        .unwrap_err();
+    assert_eq!(missing.reason, "unknown_or_expired_key");
+    assert_eq!(
+        serde_json::to_value(unreadable).unwrap(),
+        serde_json::to_value(missing).unwrap()
+    );
 }
 
 #[test]

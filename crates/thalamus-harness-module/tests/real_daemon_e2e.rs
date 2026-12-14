@@ -502,6 +502,9 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
 #[path = "real_daemon_e2e/config_gate.rs"]
 mod config_gate;
 
+#[path = "real_daemon_e2e/turn_event_fetch.rs"]
+mod turn_event_fetch;
+
 // Windows has no in-place daemon upgrade. The existing Linux rig also uses
 // Linux-specific supervision and executable swap checks.
 #[cfg(target_os = "linux")]

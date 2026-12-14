@@ -126,14 +126,19 @@ impl Bodies {
         now: u64,
     ) -> Result<Value, Refusal> {
         if request.version.is_some_and(|v| v != 1) {
-            return Err(not_visible());
+            return Err(not_visible("unsupported_version"));
         }
         let (notice, published_at) = self
             .load(&request.event_key, now.saturating_sub(MAX_AGE_MS))
-            .map_err(|_| not_visible())?
-            .ok_or_else(not_visible)?;
+            .map_err(|_| not_visible("store_read_failed"))?
+            .ok_or_else(|| not_visible("unknown_or_expired_key"))?;
         if !visible_to(&notice, caller) && !visible_to_module(&notice, caller.principal) {
-            return Err(not_visible());
+            let reason = match caller.principal {
+                None => "no_principal",
+                Some(Principal::Reserved { .. }) => "not_a_listed_reader",
+                Some(_) => "principal_not_reserved",
+            };
+            return Err(not_visible(reason));
         }
         if request.event_name != notice.event_name {
             return Err(Refusal {
@@ -142,6 +147,7 @@ impl Bodies {
                     "event_name mismatch: expected {}, got {}",
                     notice.event_name, request.event_name
                 ),
+                reason: "wrong_event_name",
             });
         }
         Ok(

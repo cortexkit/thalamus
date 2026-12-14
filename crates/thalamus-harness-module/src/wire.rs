@@ -2488,17 +2488,20 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if event_operation(&frame).is_some() {
+                    if let Some(event_name) = event_operation(&frame) {
+                        let principal = binding
+                            .as_ref()
+                            .and_then(|(principal, _, _, _)| principal.as_ref());
                         while event_jobs.try_join_next().is_some() {}
                         if event_jobs.len() >= QUEUE_CAPACITY {
+                            log_event_get_refusal(&frame, principal, event_name, "busy");
                             send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
                             continue;
                         }
                         let events = serving.clone();
+                        let bound = binding.is_some();
                         let stamp = binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone());
-                        let principal = binding
-                            .as_ref()
-                            .and_then(|(principal, _, _, _)| principal.clone());
+                        let principal = principal.cloned();
                         let egress = tx.clone();
                         event_jobs.spawn(async move {
                             let events = served_once_started(events)
@@ -2513,6 +2516,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                         principal: principal.as_ref(),
                                         stamp: stamp.as_ref(),
                                     },
+                                    bound,
                                 )
                             })
                             .await;
@@ -3190,34 +3194,79 @@ impl Drop for StreamLog {
     }
 }
 
-fn event_operation(frame: &Frame) -> Option<String> {
+fn event_operation(frame: &Frame) -> Option<&'static str> {
     if frame.body.len() > MAX_REQUEST_BYTES {
         return None;
     }
     let body: serde_json::Value = serde_json::from_slice(&frame.body).ok()?;
     let op = body.get("method")?.as_str()?;
-    (op == "events_get").then(|| op.into())
+    (op == "events_get").then(|| event_name_for_log(&body["params"]))
+}
+
+fn event_name_for_log(args: &serde_json::Value) -> &'static str {
+    use crate::session_events::{EVENT_NAMES, ROUTE_FACT, STEP_FINISHED};
+    let Some(name) = args["event_name"].as_str() else {
+        return "<missing>";
+    };
+    // The requested name is caller-controlled. Log only known labels, not arbitrary
+    // text or the sender suffix of a send_state event.
+    EVENT_NAMES
+        .into_iter()
+        .chain([ROUTE_FACT, STEP_FINISHED])
+        .find(|&known| known == name)
+        .unwrap_or(if name.starts_with("send_state.") {
+            "send_state"
+        } else {
+            "<unrecognized>"
+        })
+}
+
+fn log_event_get_refusal(
+    frame: &Frame,
+    principal: Option<&subc_protocol::Principal>,
+    event_name: &'static str,
+    reason: &'static str,
+) {
+    let caller_module_id = match principal {
+        Some(subc_protocol::Principal::Reserved { module_id }) => Some(module_id.as_str()),
+        _ => None,
+    };
+    tracing::info!(target: "session_events", reason, caller_module_id,
+        route_channel = frame.header.channel, route_epoch = frame.header.epoch,
+        event_name, "events_get refused");
 }
 
 pub(crate) fn event_request(
     frame: &Frame,
     publisher: Option<&crate::session_events::Publisher>,
     viewer: crate::session_events::Viewer<'_>,
+    bound: bool,
 ) -> Result<Frame, Error> {
     use serde_json::json;
     let body: serde_json::Value = serde_json::from_slice(&frame.body)?;
-    event_operation(frame).ok_or("invalid event operation")?;
+    let event_name = event_operation(frame).ok_or("invalid event operation")?;
     let args = body.get("params").cloned().unwrap_or(json!({}));
     let result = match serde_json::from_value::<crate::session_events::Get>(args) {
         Ok(request) => match publisher {
             Some(publisher) => publisher.get(&request, viewer),
-            None => Err(crate::session_events::not_visible()),
+            None => Err(crate::session_events::not_visible("no_publisher")),
         },
-        Err(_) => return error(frame, "invalid_request", "invalid events_get arguments"),
+        Err(_) => {
+            log_event_get_refusal(frame, viewer.principal, event_name, "invalid_request");
+            return error(frame, "invalid_request", "invalid events_get arguments");
+        }
     };
     match result {
         Ok(result) => reply(frame, FrameType::Response, json!({"result":result})),
-        Err(refusal) => error(frame, refusal.code, &refusal.message),
+        Err(refusal) => {
+            let reason = if refusal.reason == "no_principal" && !bound {
+                "no_binding"
+            } else {
+                refusal.reason
+            };
+            log_event_get_refusal(frame, viewer.principal, event_name, reason);
+            error(frame, refusal.code, &refusal.message)
+        }
     }
 }
 

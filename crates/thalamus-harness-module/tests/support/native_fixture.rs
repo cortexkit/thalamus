@@ -5,6 +5,7 @@ use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 
 mod module_secrets_fixture;
+mod turn_event_reader;
 
 fn core_scope_sync() -> Value {
     let mut sync = json!({"op":"scope.sync","generation":1,"scopes":[
@@ -20,13 +21,16 @@ fn core_scope_sync() -> Value {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let nonce = subc_os::launch_nonce()?.expect("fixture must be supervised");
     let id = std::env::var("SUBC_MODULE_ID")?;
     let thalamus_harness_module::cli::Command::Run(path) =
         thalamus_harness_module::cli::parse(std::env::args_os().skip(1))?
     else {
         return Err("fixture requires --subc <connection-file>".into());
     };
+    if let Ok(key) = std::env::var("FIXTURE_TURN_EVENT_KEY") {
+        return turn_event_reader::run(&path, &id, &key).await;
+    }
+    let nonce = subc_os::launch_nonce()?.expect("fixture must be supervised");
     let config = connection_file::read(&path)?;
     let endpoint = &config.endpoints[0];
     let mut stream =

@@ -79,6 +79,7 @@ fn events_get_is_management_only_and_tool_calls_are_refused() {
         &frame(json!({"method":"events_get","params":args.clone()})),
         Some(&publisher),
         viewer(Some(&caller)),
+        true,
     )
     .unwrap();
     let result: Value = serde_json::from_slice(&management.body).unwrap();
@@ -89,6 +90,7 @@ fn events_get_is_management_only_and_tool_calls_are_refused() {
         &frame(json!({"name":"events_get","arguments":args})),
         Some(&publisher),
         viewer(Some(&caller)),
+        true,
     )
     .unwrap_err();
     assert_eq!(tool_error.to_string(), "invalid event operation");
@@ -110,6 +112,88 @@ fn events_get_is_management_only_and_tool_calls_are_refused() {
         .unwrap()
         .iter()
         .any(|op| op["name"] == "events_get" && op["kind"] == "query"));
+}
+
+#[test]
+fn events_get_logs_reason_and_route_metadata_without_request_content() {
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (_root, _store, publisher) = fixture();
+    let n = notice();
+    publisher.bodies.save(&n, crate::now().0).unwrap();
+    let logs = Logs::default();
+    let capture = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || capture.clone())
+        .finish();
+    let caller = stamp(Some("agent-a"), Some("flow"));
+    let unstamped = crate::session_events::Viewer {
+        principal: None,
+        stamp: None,
+    };
+    let fetch = |body: Value, publisher, viewer, bound| {
+        let frame = subc_protocol::Frame::build(
+            subc_protocol::FrameType::Request,
+            subc_protocol::Flags::new(false, subc_protocol::Priority::Passive, false),
+            7,
+            42,
+            1,
+            body.to_string().into_bytes(),
+        )
+        .unwrap();
+        let response = crate::wire::event_request(&frame, publisher, viewer, bound).unwrap();
+        assert_eq!(response.header.ty, subc_protocol::FrameType::Error);
+    };
+    let request =
+        |name| json!({"method":"events_get","params":{"event_key":n.event_key,"event_name":name}});
+    tracing::subscriber::with_default(subscriber, || {
+        fetch(request("idle"), Some(&publisher), unstamped, false);
+        fetch(request("idle"), Some(&publisher), unstamped, true);
+        fetch(request("idle"), None, viewer(Some(&caller)), true);
+        fetch(
+            request("private-text-in-event-name"),
+            Some(&publisher),
+            viewer(Some(&caller)),
+            true,
+        );
+    });
+    let out = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    for (line, reason) in lines.into_iter().zip([
+        "no_binding",
+        "no_principal",
+        "no_publisher",
+        "wrong_event_name",
+    ]) {
+        assert!(line.contains(&format!("reason=\"{reason}\"")), "{line}");
+        assert!(
+            line.contains("route_channel=7") && line.contains("route_epoch=42"),
+            "{line}"
+        );
+    }
+    assert!(out.contains("caller_module_id=\"basal\""), "{out}");
+    assert!(
+        out.contains("event_name=\"idle\"") && out.contains("event_name=\"<unrecognized>\""),
+        "{out}"
+    );
+    assert!(
+        !out.contains(&n.event_key) && !out.contains(&n.body),
+        "{out}"
+    );
+    assert!(!out.contains("private-text-in-event-name"), "{out}");
 }
 
 /// Compaction notices go to the provider on the session's own route

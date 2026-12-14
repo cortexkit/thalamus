@@ -101,6 +101,26 @@ impl Rig {
         key: &str,
         event_name: &str,
     ) -> Frame {
+        let identity = match session {
+            Some(session) => subc_protocol::BindIdentity::new("pi", session),
+            None => subc_protocol::BindIdentity::new("ck", ""),
+        };
+        let bind = json!({
+            "op":"route.bind", "route_channel":7, "epoch":1,
+            "principal":principal, "identity":identity, "scope":scope,
+            "target":{"kind":"management_surface", "module_id":crate::MODULE_ID},
+        });
+        self.fetch_on_bind(bind.to_string().into_bytes(), (7, 1), key, event_name)
+            .await
+    }
+
+    async fn fetch_on_bind(
+        &self,
+        bind: Vec<u8>,
+        (route_channel, route_epoch): (u16, u32),
+        key: &str,
+        event_name: &str,
+    ) -> Frame {
         let serving = Serving::Ready {
             runner: self.fixture.runner.clone(),
             events: Some(self.publisher.clone()),
@@ -123,27 +143,26 @@ impl Rig {
             )
             .await
         });
-        let identity = match session {
-            Some(session) => subc_protocol::BindIdentity::new("pi", session),
-            None => subc_protocol::BindIdentity::new("ck", ""),
-        };
-        let bind = json!({
-            "op":"route.bind", "route_channel":7, "epoch":1,
-            "principal":principal, "identity":identity, "scope":scope,
-            "target":{"kind":"management_surface", "module_id":crate::MODULE_ID},
-        });
         let request = json!({"method":"events_get", "params":{
             "event_key":key, "event_name":event_name, "version":1,
         }});
         let mut reply = None;
-        for (channel, epoch, corr, body) in [(0, 0, 1, bind), (7, 1, 2, request)] {
+        for (channel, epoch, corr, body) in [
+            (0, 0, 1, bind),
+            (
+                route_channel,
+                route_epoch,
+                2,
+                request.to_string().into_bytes(),
+            ),
+        ] {
             let frame = Frame::build(
                 FrameType::Request,
                 Flags::new(false, Priority::Passive, false),
                 channel,
                 epoch,
                 corr,
-                body.to_string().into_bytes(),
+                body,
             )
             .unwrap();
             write_frame(&mut daemon, &frame).await.unwrap();
@@ -260,6 +279,17 @@ async fn listed_reader_fetches_turn_ended_with_an_unrelated_bind_identity() {
         .await;
     assert_admitted(&reply, &rig.ended);
     check_sample("turn-ended.json", &reply);
+}
+
+#[tokio::test]
+async fn listed_reader_fetches_turn_ended_on_legacy_project_bind() {
+    let rig = Rig::new();
+    // Older binds include project_root and omit the scope member when unscoped.
+    let bind = br#"{"op":"route.bind","route_channel":1,"epoch":1,"target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":"/","harness":"astrocyte","session":"runs-reader"},"principal":{"kind":"reserved","module_id":"astrocyte"}}"#;
+    let reply = rig
+        .fetch_on_bind(bind.to_vec(), (1, 1), &rig.ended.event_key, "turn_ended")
+        .await;
+    assert_admitted(&reply, &rig.ended);
 }
 
 #[tokio::test]

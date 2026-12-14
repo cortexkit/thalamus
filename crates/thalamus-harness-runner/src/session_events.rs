@@ -568,11 +568,15 @@ pub struct Get {
 pub struct Refusal {
     pub code: &'static str,
     pub message: String,
+    /// Local diagnosis only. A refusal must not tell callers whether a key exists but is hidden from them.
+    #[serde(skip)]
+    pub reason: &'static str,
 }
-pub fn not_visible() -> Refusal {
+pub fn not_visible(reason: &'static str) -> Refusal {
     Refusal {
         code: "event_not_visible",
         message: "event not visible".into(),
+        reason,
     }
 }
 
