@@ -13,6 +13,8 @@ use thalamus_harness::{
     ledger::{LandedEvidence, Timestamp},
 };
 
+mod ride_landing;
+
 pub struct Seed {
     f: Fixture,
     session: String,

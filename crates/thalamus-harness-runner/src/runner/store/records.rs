@@ -669,8 +669,22 @@ impl Tx<'_> {
             for _ in 0..removed {
                 written(Kind::Run);
             }
-            for send in steers.iter().filter_map(Value::as_str) {
-                self.join_run(id, send)?;
+            // Replacement numbers the first occurrence of each send from zero.
+            // Append-only joins still use the stored sequence of the existing rows.
+            let mut seen = BTreeSet::new();
+            let sends: Vec<_> = steers
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|send| seen.insert(*send))
+                .collect();
+            if !sends.is_empty() {
+                let added = self.tx.prepare_cached(
+                    "INSERT OR IGNORE INTO harness_runner_run_steer(session_ref,run_id,seq,send_id)
+                     SELECT ?1,?2,key,value FROM json_each(?3) ORDER BY key",
+                )?.execute(params![self.session_ref, id, encode(&sends)?])?;
+                for _ in 0..added {
+                    written(Kind::Run);
+                }
             }
         }
         if let Some(cursors) = value["call_cursors"].as_object() {

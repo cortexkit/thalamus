@@ -57,22 +57,18 @@ pub(super) fn record_all<'i>(
 }
 
 fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
-    let sender: Option<String> = tx.tx.query_row("SELECT json_extract(record,'$.sender') FROM harness_runner_send WHERE session_ref=?1 AND send_id=?2",
-        params![tx.session_ref,id], |r| r.get(0)).optional()?.flatten();
-    let Some(sender) = sender else {
-        return Ok(());
-    };
     // Intake stores a sender only for module principals (`reserved:<module>`).
     // A plan's `person: true` describes who speaks, not who sends: a module
     // relaying the person's words still needs its notices.
-    let kind = format!("send_state.{sender}");
-    let Some(send) = tx.send::<SendRecord>(id)? else {
+    let Some((sender, send)) = tx.send_for_notice(id)? else {
         return Ok(());
     };
+    let kind = format!("send_state.{sender}");
     // Retirement erases sequence positions but keeps scrubbed send identities. A
     // late receipt for that lineage must not recreate a position starting at one.
-    let retired: bool = tx.tx.query_row(
+    let retired: bool = tx.tx.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2)",
+    )?.query_row(
         params![tx.session_ref, send.lineage],
         |r| r.get(0),
     )?;
@@ -114,8 +110,9 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
         "{:x}",
         Sha256::digest(encode(&(&reply, receipt_state))?.as_bytes())
     );
-    let previous: Option<String> = tx.tx.query_row(
+    let previous: Option<String> = tx.tx.prepare_cached(
         "SELECT projection FROM harness_send_notice_position WHERE session_ref=?1 AND send_id=?2",
+    )?.query_row(
         params![tx.session_ref, id], |r| r.get(0),
     ).optional()?;
     if previous.as_ref() == Some(&projection) {
@@ -124,15 +121,17 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
     // A session's sends share one clock, including receipt-only changes. It survives
     // outbox pruning and session moves to another runner; retirement removes it
     // only after tombstoning the lineage.
-    let seq: u64 = tx.tx.query_row(
-        "INSERT INTO harness_send_notice_sequence(session_ref,seq) VALUES (?1,1)
+    let seq: u64 = tx
+        .tx
+        .prepare_cached(
+            "INSERT INTO harness_send_notice_sequence(session_ref,seq) VALUES (?1,1)
          ON CONFLICT(session_ref) DO UPDATE SET seq=seq+1 RETURNING seq",
-        [tx.session_ref],
-        |r| read_u64(r, 0),
-    )?;
-    tx.tx.execute(
+        )?
+        .query_row([tx.session_ref], |r| read_u64(r, 0))?;
+    tx.tx.prepare_cached(
         "INSERT INTO harness_send_notice_position(session_ref,send_id,projection) VALUES (?1,?2,?3)
         ON CONFLICT(session_ref,send_id) DO UPDATE SET projection=excluded.projection",
+    )?.execute(
         params![tx.session_ref, id, projection],
     )?;
     let wire_id = wire_id(&send);

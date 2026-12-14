@@ -1178,11 +1178,8 @@ pub(crate) fn caller_key(request: &DeliveryRequest) -> Result<(String, String)> 
 }
 fn load_receipt(connection: &Connection, id: &DeliveryId) -> Result<Option<Receipt>> {
     let json: Option<String> = connection
-        .query_row(
-            "SELECT receipt FROM harness_delivery WHERE id = ?1",
-            [&id.0],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT receipt FROM harness_delivery WHERE id = ?1")?
+        .query_row([&id.0], |r| r.get(0))
         .optional()?;
     json.map(|v| serde_json::from_str(&v).map_err(Into::into))
         .transpose()

@@ -1070,10 +1070,30 @@ impl Tx<'_> {
                 |r| r.get::<_, String>(0),
             )
             .optional()?
-            .map(|t| {
-                records::decoded(records::Kind::Send);
-                decode(&t)
+            .map(|t| Self::decode_send(&t))
+            .transpose()
+    }
+    fn decode_send<T: DeserializeOwned>(record: &str) -> rusqlite::Result<T> {
+        records::decoded(records::Kind::Send);
+        decode(record)
+    }
+    pub(super) fn send_for_notice(
+        &self,
+        send_id: &str,
+    ) -> rusqlite::Result<Option<(String, super::SendRecord)>> {
+        self.tx
+            .prepare_cached(
+                "SELECT json_extract(record,'$.sender'),record FROM harness_runner_send
+                 WHERE session_ref=?1 AND send_id=?2",
+            )?
+            .query_row([self.session_ref, send_id], |row| {
+                row.get::<_, Option<String>>(0)?
+                    .map(|sender| Ok((sender, row.get::<_, String>(1)?)))
+                    .transpose()
             })
+            .optional()?
+            .flatten()
+            .map(|(sender, record)| Ok((sender, Self::decode_send(&record)?)))
             .transpose()
     }
     pub fn put_send<T: Serialize>(&self, send_id: &str, record: &T) -> rusqlite::Result<()> {
@@ -1529,7 +1549,7 @@ impl Tx<'_> {
     fn flush(mut self) -> rusqlite::Result<bool> {
         let mut sends = self.notice_sends.take();
         for run in self.notice_runs.take() {
-            sends.extend(self.tx.prepare("SELECT send_id FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.run_id')=?2")?
+            sends.extend(self.tx.prepare_cached("SELECT send_id FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.run_id')=?2")?
                 .query_map(params![self.session_ref,run], |r| r.get::<_,String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?);
         }
