@@ -369,6 +369,12 @@ async fn turn_ended_names_the_provider_mid_after_a_claude_code_rekey() {
     );
     let rig = Rig::named(&text, Some("rekey-turn-reference")).await;
     let reference = rig.reference();
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session.session.clone_from(&rig.binding.identity.session);
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
     let run_id = "rekey-run";
     own_fact_turn_as(&rig, &user, run_id);
     crate::claude_code::host::HASH_IDS

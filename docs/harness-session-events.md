@@ -119,6 +119,9 @@ delivery or numbering.
 | `start_message` | string, optional | The stored `mid` of the message that started the run. Omitted if the run started without a message or the id is unknown. |
 | `first_reply` | string, optional | The first stored assistant reply `mid` eligible for `step.finished`'s `message_id`. Omitted if there is no known reply; an error placeholder or a live streaming id does not qualify. |
 
+If Claude Code replaces a provisional stored reply id before the turn ends, `first_reply`
+names the replacement message id (the `mid` served by `session.read`).
+
 `outcome` is one of:
 
 - `completed`: the turn ran to its end;
