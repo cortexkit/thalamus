@@ -4,7 +4,9 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 
-use cortexkit_role_compaction::part::{OutputFormat, Part, PartBody, Seal, ToolPart, ToolStatus};
+use cortexkit_role_compaction::part::{
+    FileMedia, OutputFormat, Part, PartBody, Seal, ToolPart, ToolStatus,
+};
 use cortexkit_role_compaction::read::{Entry, Role};
 use serde_json::Value;
 
@@ -24,7 +26,7 @@ pub(super) fn entries<R: Borrow<Value>>(
         .flat_map(|row| parts(row.borrow()))
         .filter_map(|part| {
             let response = part.get("functionResponse")?;
-            Some((response["id"].as_str()?, &response["response"]["output"]))
+            Some((response["id"].as_str()?, &response["response"]))
         })
         .collect();
     rows.iter()
@@ -81,16 +83,33 @@ pub(crate) fn entry(
                         PartBody::Text { text: text.into() }
                     };
                     (position.as_str(), body)
+                } else if let Some(inline) = part.get("inlineData") {
+                    let mime = inline["mimeType"].as_str()?;
+                    let data = inline["data"].as_str()?;
+                    let padding = data.bytes().rev().take_while(|&b| b == b'=').count() as u64;
+                    let mut media =
+                        FileMedia::inline(mime, (data.len() as u64 / 4 * 3).checked_sub(padding));
+                    if known.media_sizes.contains(mid) {
+                        super::media::describe(&mut media, Some(data));
+                    }
+                    (position.as_str(), PartBody::File(media))
                 } else {
                     let call = part.get("functionCall")?;
                     let id = call["id"].as_str()?;
                     let name = call["name"].as_str()?;
-                    let output = results.get(id).and_then(|output| output.as_str());
-                    let status = if output.is_some() {
-                        ToolStatus::Completed
-                    } else {
-                        ToolStatus::Running
-                    };
+                    let (status, output) = results
+                        .get(id)
+                        .and_then(|response| {
+                            response["error"]
+                                .as_str()
+                                .map(|error| (ToolStatus::Error, Some(error)))
+                                .or_else(|| {
+                                    response["output"]
+                                        .as_str()
+                                        .map(|output| (ToolStatus::Completed, Some(output)))
+                                })
+                        })
+                        .unwrap_or((ToolStatus::Running, None));
                     let mut tool = ToolPart::new(id, name, call["args"].clone(), status)
                         .with_output_format(OutputFormat::Text)
                         .with_delivered(
@@ -139,9 +158,38 @@ mod tests {
             panic!("expected a tool part")
         };
         assert_eq!(tool.output.as_deref(), Some("echo: hi"));
+        assert_eq!(tool.status, ToolStatus::Completed);
         assert!(mapped[1].parts.is_empty());
         assert!(
             matches!(&mapped[2].parts[0].body, PartBody::Text { text } if text == "checkpoint summary")
         );
+    }
+
+    #[test]
+    fn antigravity_maps_an_inline_image_and_joins_a_signed_calls_error() {
+        let rows = [
+            json!({"id":"step-0","role":"user","parts":[{"text":"image"},{"inlineData":{"mimeType":"image/png","data":"AA=="}}]}),
+            json!({"id":"step-1","role":"model","parts":[{"functionCall":{"id":"arrow","name":"echo","args":{"text":"hi"}},"thoughtSignature":"/w=="}]}),
+            json!({"id":"step-2","role":"user","parts":[{"functionResponse":{"id":"arrow","name":"echo","response":{"error":"denied"}}}]}),
+            json!({"id":"step-3","role":"model","parts":[{"text":"I couldn't run echo.","thoughtSignature":"/g=="}]}),
+        ];
+        let mapped = entries(&rows, 1, &Known::default()).unwrap();
+        let file = &mapped[0].parts[1];
+        assert_eq!(file.id, "1");
+        let PartBody::File(media) = &file.body else {
+            panic!("expected a file part")
+        };
+        assert!(media.is_image());
+        assert_eq!(media.size, Some(1));
+        let call = &mapped[1].parts[0];
+        assert_eq!(call.id, "arrow");
+        assert_eq!(call.seal, Seal::Signed);
+        let PartBody::Tool(tool) = &call.body else {
+            panic!("expected a tool part")
+        };
+        assert_eq!(tool.status, ToolStatus::Error);
+        assert_eq!(tool.output.as_deref(), Some("denied"));
+        assert!(mapped[2].parts.is_empty());
+        assert_eq!(mapped[3].parts[0].seal, Seal::Signed);
     }
 }

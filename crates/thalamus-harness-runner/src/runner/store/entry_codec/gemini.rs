@@ -137,3 +137,28 @@ impl EntryCodec for Gemini {
         .map(|entry| crate::neutral::numbered_parts(&entry))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn gemini_counts_numbered_parts_without_counting_a_separate_tool_result() {
+        let prompt = json!({"id":"step-0","role":"user","parts":[{"text":"image"},{"inlineData":{"mimeType":"image/png","data":"AA=="}}]});
+        let model = json!({"id":"step-1","role":"model","parts":[{"text":"checking","thoughtSignature":"/g=="},{"functionCall":{"id":"arrow","name":"echo","args":{"text":"hi"}},"thoughtSignature":"/w=="}]});
+        let result = json!({"id":"step-2","role":"user","parts":[{"functionResponse":{"id":"arrow","name":"echo","response":{"error":"denied"}}}]});
+
+        // The image and separate response do not take numbers; the call holds the result's number.
+        assert_eq!(Gemini.numbered_parts(&prompt, "step-0", 0), Some(1));
+        assert_eq!(Gemini.numbered_parts(&model, "step-1", 0), Some(2));
+        assert_eq!(Gemini.numbered_parts(&result, "step-2", 0), Some(0));
+        assert_eq!(
+            Gemini.tool_output_pointers(&result),
+            ["/parts/0/functionResponse/response"]
+        );
+        let call = Gemini.tool_call(&model, "arrow").unwrap();
+        assert_eq!(call.input, json!({"text":"hi"}));
+        assert_eq!(call.call_key.as_deref(), Some("step-1/arrow"));
+    }
+}

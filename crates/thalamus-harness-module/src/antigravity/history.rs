@@ -2,6 +2,7 @@
 
 use super::descriptor::{self, Decoder, Message};
 use crate::runner::store::harness_content::HarnessContent;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -175,7 +176,35 @@ fn text_part(text: Option<&str>, parts: &mut Vec<Value>) {
 }
 
 fn call_info<'a>(call: &Message<'a>) -> Option<(&'a str, &'a str)> {
-    Some((call.call_text("id", 1)?, call.call_text("name", 2)?))
+    Some((call.text_or_tag("id", 1)?, call.text_or_tag("name", 2)?))
+}
+
+fn signed(mut part: Value, signature: Option<&[u8]>) -> Value {
+    if let Some(signature) = signature {
+        part["thoughtSignature"] = json!(STANDARD.encode(signature));
+    }
+    part
+}
+
+fn tool_response(step: &Message<'_>) -> Option<Value> {
+    if let Some(error) = step.named("error") {
+        if let Some(message) = error
+            .text("full_error")
+            .or_else(|| error.text("short_error"))
+        {
+            // The journal stores the cause without the context that the planner adds.
+            let stage = if message.starts_with("invalid arguments:")
+                || message.starts_with("unknown tool:")
+            {
+                "validation"
+            } else {
+                "execution"
+            };
+            return Some(json!({"error":format!("Encountered error in tool {stage}: {message}")}));
+        }
+    }
+    let output = step.named("generic")?.named("result")?.text("result")?;
+    Some(json!({"output":output}))
 }
 
 fn body(idx: i64, payload: &[u8], decoder: &Decoder) -> Result<Value, String> {
@@ -195,20 +224,37 @@ fn body(idx: i64, payload: &[u8], decoder: &Decoder) -> Result<Value, String> {
                 .named("user_input")
                 .ok_or("Antigravity user input has no payload")?;
             text_part(prompt.text("user_response"), &mut parts);
+            for media in prompt.repeated("media") {
+                if let (Some(mime), Some(data)) = (
+                    media.text_or_tag("mime_type", 1),
+                    media.bytes_or_tag("inline_data", 2),
+                ) {
+                    parts
+                        .push(json!({"inlineData":{"mimeType":mime,"data":STANDARD.encode(data)}}));
+                }
+            }
             ("prompt", "user")
         }
         Some(15) => {
             if let Some(reply) = step.named("planner_response") {
-                text_part(reply.text("response"), &mut parts);
+                if let Some(text) = reply.text("response").filter(|text| !text.is_empty()) {
+                    parts.push(signed(
+                        json!({"text":text}),
+                        reply.bytes("thinking_signature"),
+                    ));
+                }
                 stop = reply.number("stop_reason");
                 for call in reply.repeated("tool_calls") {
                     let (id, name) =
                         call_info(&call).ok_or("Antigravity planner call has no id or name")?;
                     let args = call
-                        .call_text("arguments_json", 3)
+                        .text_or_tag("arguments_json", 3)
                         .and_then(|args| serde_json::from_str::<Value>(args).ok())
                         .unwrap_or_else(|| json!({}));
-                    parts.push(json!({"functionCall":{"id":id,"name":name,"args":args}}));
+                    parts.push(signed(
+                        json!({"functionCall":{"id":id,"name":name,"args":args}}),
+                        call.bytes_or_tag("thinking_signature", 7),
+                    ));
                 }
             }
             ("model", "model")
@@ -223,12 +269,10 @@ fn body(idx: i64, payload: &[u8], decoder: &Decoder) -> Result<Value, String> {
                     .and_then(|m| m.named("source_trajectory_step_info"))
                     .and_then(|source| source.text("trajectory_id"))
                     .unwrap_or_default();
-                let output = step
-                    .named("generic")
-                    .and_then(|g| g.named("result"))
-                    .and_then(|result| result.text("result"));
-                if let Some(output) = output {
-                    parts.push(json!({"functionResponse":{"id":id,"name":name,"response":{"output":output}}}));
+                if let Some(response) = tool_response(&step) {
+                    parts.push(
+                        json!({"functionResponse":{"id":id,"name":name,"response":response}}),
+                    );
                 }
             }
             ("tool", "user")
@@ -266,6 +310,87 @@ pub(super) fn finished_turn(body: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recorded_step(name: &str, index: i64) -> Value {
+        // These steps come from Antigravity 1.5.29 end-to-end tests with a local upstream.
+        // Keep only tested fields, leaving out paths, credentials and timing data.
+        // The descriptor fragments retain the agent's field names and numbers.
+        let fixture: Value =
+            serde_json::from_str(include_str!("history/agent-1.5.29-steps.json")).unwrap();
+        let decode = |value: &Value| STANDARD.decode(value.as_str().unwrap()).unwrap();
+        let descriptors = fixture["descriptors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(decode)
+            .collect::<Vec<_>>()
+            .join(&0);
+        body(
+            index,
+            &decode(&fixture[name]),
+            &Decoder::from_binary(&descriptors).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn antigravity_history_projects_recorded_call_arguments() {
+        let entry = recorded_step("call", 1);
+        assert_eq!(entry["id"], "step-1");
+        assert_eq!(
+            entry["stepDigest"],
+            "a62d8355d601a3154e80cdfd950721bf5dbaf990bf434f98d79fd478b08aa66c"
+        );
+        assert_eq!(
+            entry["parts"][0]["functionCall"],
+            json!({
+                "id":"ad4082a6-309e-4a4c-b214-9fe8b2b1c34d","name":"manage_task","args":{"Action":"list"}
+            })
+        );
+    }
+
+    #[test]
+    fn antigravity_history_projects_recorded_part_signatures() {
+        let call = recorded_step("call", 1);
+        let reply = recorded_step("reply", 5);
+        assert_eq!(call["parts"][0]["thoughtSignature"], "YWd5U2lnU2luZ2xl");
+        assert_eq!(
+            reply["parts"],
+            json!([{"text":"Stand-in final response.","thoughtSignature":"YWd5U2lnRmluYWw="}])
+        );
+    }
+
+    #[test]
+    fn antigravity_history_projects_recorded_tool_errors() {
+        let denied = recorded_step("denied", 2);
+        let invalid = recorded_step("invalid", 4);
+        assert_eq!(
+            denied["parts"],
+            json!([{"functionResponse":{
+                "id":"ad4082a6-309e-4a4c-b214-9fe8b2b1c34d", "name":"manage_task",
+                "response":{"error":"Encountered error in tool execution: tool call denied by pre-tool hook: manage_task is disabled; there are no tools in this plan"}
+            }}])
+        );
+        assert_eq!(
+            invalid["parts"],
+            json!([{"functionResponse":{
+                "id":"60577a32-c60d-42d1-98c6-b06ac87b4b41", "name":"mcp_thalamus_echo",
+                "response":{"error":"Encountered error in tool validation: unknown tool: \"mcp_thalamus_echo\" — check spelling"}
+            }}])
+        );
+    }
+
+    #[test]
+    fn antigravity_history_projects_recorded_inline_image() {
+        let prompt = recorded_step("prompt", 0);
+        assert_eq!(
+            prompt["parts"],
+            json!([
+                {"text":"ANTIGRAVITY_TOOL_CASE"},
+                {"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}
+            ])
+        );
+    }
 
     fn prompt(text: &[u8]) -> Vec<u8> {
         // The synthetic executable descriptor deliberately chooses different field

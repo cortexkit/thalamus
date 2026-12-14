@@ -177,7 +177,7 @@ fn proto_path(path: &[u8]) -> bool {
 }
 
 impl Decoder {
-    fn from_binary(binary: &[u8]) -> Result<Self, String> {
+    pub(super) fn from_binary(binary: &[u8]) -> Result<Self, String> {
         let mut decoder = Self(HashMap::new());
         // A raw FileDescriptorProto begins with its filename (field 1). Other binary
         // data can contain the same string, so check the protobuf prefix as well.
@@ -334,6 +334,9 @@ impl<'a> Message<'a> {
     pub fn text(&self, name: &str) -> Option<&'a str> {
         self.field(name)?.text()
     }
+    pub fn bytes(&self, name: &str) -> Option<&'a [u8]> {
+        self.field(name)?.bytes()
+    }
     pub fn named(&self, name: &str) -> Option<Self> {
         self.repeated(name).next_back()
     }
@@ -346,13 +349,15 @@ impl<'a> Message<'a> {
         })
     }
 
-    /// Two of the pinned tool-call fields aren't in the executable's descriptor pool.
-    /// Resolve their tags only when the child descriptor itself couldn't be found.
-    pub fn call_text(&self, name: &str, unresolved_tag: u32) -> Option<&'a str> {
-        if self.definition.is_some() {
-            self.text(name)
-        } else {
-            self.fields.last(unresolved_tag)?.text()
+    /// Read by the supplied tag only if the child descriptor was not found.
+    pub fn text_or_tag(&self, name: &str, unresolved_tag: u32) -> Option<&'a str> {
+        std::str::from_utf8(self.bytes_or_tag(name, unresolved_tag)?).ok()
+    }
+
+    pub fn bytes_or_tag(&self, name: &str, unresolved_tag: u32) -> Option<&'a [u8]> {
+        match self.definition {
+            Some(_) => self.bytes(name),
+            None => self.fields.last(unresolved_tag)?.bytes(),
         }
     }
 }
