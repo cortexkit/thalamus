@@ -16,7 +16,7 @@ async fn real_pi_turn_ended_run_references_match_session_read() {
     .unwrap();
     runner.set_step_publisher(publisher.clone());
     rig.adopt(&runner, false).await;
-    for (number, prompt) in [(1, "Say hello."), (2, "Say goodbye.")] {
+    for (number, prompt) in [(1, "HOLD_TURN Say hello."), (2, "HOLD_TURN Say goodbye.")] {
         let mut live = runner
             .subscribe(&core, &json!({"live_ids":true}))
             .await
@@ -41,6 +41,7 @@ async fn real_pi_turn_ended_run_references_match_session_read() {
         })
         .await
         .expect("the reply did not stream under a live id");
+        open_tests::release_held_reply(rig.mock.1);
         let status = open_tests::run_end(&runner, &core, run).await;
         assert_eq!(status["state"], "completed", "{status}");
         let page = open_tests::call_as(
