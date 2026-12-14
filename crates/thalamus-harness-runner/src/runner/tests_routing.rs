@@ -253,6 +253,8 @@ async fn routed_limits_freeze_the_router_numbers_before_account_reply() {
             answer["limits"] = limits;
         }
         *fake.answer.lock().unwrap() = Ok(answer);
+        // The plugin's first request used a surface answered before routing chose its cap.
+        f.runner.record_answered_output(&session, &Value::Null);
         let mut ask = account_for("limits");
         ask["refusals"] = json!(refusals);
         let reply = f.runner.route_account_reply(&session, &ask).await;
@@ -274,6 +276,8 @@ async fn routed_limits_freeze_the_router_numbers_before_account_reply() {
             step.get("output_exact"),
             output.map(|_| json!(true)).as_ref()
         );
+        f.runner.record_answered_output(&session, &step);
+        assert_eq!(f.runner.step_asks(&session), None);
     }
 }
 

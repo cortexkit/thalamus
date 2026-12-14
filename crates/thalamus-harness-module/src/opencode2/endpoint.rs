@@ -74,7 +74,7 @@ pub struct Endpoint {
     /// reference. Never restored from the store: it says what this instance has seen.
     answered: std::sync::Mutex<std::collections::HashSet<String>>,
     /// By session reference, the run whose model requests the session's run limits
-    /// guard ([`Endpoint::step_limits`]). A run is remembered while it is in its last
+    /// guard ([`Endpoint::apply_step_limits`]). A run is remembered while it is in its last
     /// allowed step, whose tool calls are not run (runner contract `max_steps`), and for
     /// every request of a run with an output limit, so a continuation of either after
     /// the run ends is refused.
@@ -146,7 +146,7 @@ pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 // Crate split compatibility: use the runner refusal when OpenCode 2 is a crate.
 pub use crate::runner::store::entry_codec::NOT_EXECUTED_AT_STEP_LIMIT;
 
-/// A run whose model requests a session's run limits guard ([`Endpoint::step_limits`]).
+/// A run whose model requests a session's run limits guard ([`Endpoint::apply_step_limits`]).
 #[derive(Clone, Debug, PartialEq)]
 struct LimitedRun {
     run_id: String,
@@ -1322,7 +1322,13 @@ impl Endpoint {
                         .record_request_first(reference, rendered)
                         .await
                         .map_err(|_| "shim_unavailable")?;
-                    if let Some(refused) = self.step_limits(reference, &mut surface).await? {
+                    let limits = self
+                        .runner
+                        .step_limits(reference)
+                        .map_err(|_| "shim_unavailable")?;
+                    if let Some(refused) =
+                        self.apply_step_limits(reference, &limits, &mut surface)?
+                    {
                         return Ok(json!({"managed": true, "refused": refused}));
                     }
                     phases.mark("limits");
@@ -1431,7 +1437,7 @@ impl Endpoint {
                     // What the plugin can check by itself until the next answered step.
                     let asks = crate::runner::step_asks::Asks::of(
                         planned.map(|planned| planned.rode).unwrap_or_default(),
-                        surface["limits"].is_object(),
+                        limits["every_step"] == true,
                     )
                     .set_up(set_up)
                     .act(true);
@@ -1445,14 +1451,13 @@ impl Endpoint {
                 } else {
                     // A prompt is being admitted: whether the first request of the run it
                     // starts has anything to ask for (`Runner::run_start_asks`).
-                    let mut asks = self.runner.run_start_asks(reference);
+                    let asks = self.runner.run_start_asks(reference);
                     if let Some(cap) = self
                         .runner
                         .surface_output_limit(reference)
                         .map_err(|_| "shim_unavailable")?
                     {
                         surface["limits"] = json!({"max_output_tokens": cap, "output_exact": true});
-                        asks = asks.or(Some("limit"));
                     }
                     surface["run_start"] = json!({"asks": asks});
                 }
@@ -1474,6 +1479,8 @@ impl Endpoint {
                         .await
                         .map_err(|_| "shim_unavailable")?;
                 }
+                self.runner
+                    .record_answered_output(reference, &surface["limits"]);
                 Ok(surface)
             }
             OUTBOX => self.outbox(reference, session, &value).await,
@@ -1957,25 +1964,15 @@ impl Endpoint {
         Ok(texts)
     }
 
-    /// Put the run limits the session froze on a model request's surface, and answer a
-    /// refusal code when the request is past its run's step limit, or continues a run
-    /// that already ended. Steps are counted from the run's stored answers, so the
-    /// session's finished messages are brought in again first, unless the request's own
-    /// pass found nothing new (`fresh` false, also when it needed none): the stored
-    /// answers are then already current. A request in the run's last allowed step, or any
-    /// request of a run with an output limit, is remembered: the first so its tool calls
-    /// are not run, both so a continuation is refused.
-    async fn step_limits(
+    /// Apply the run limits to a request's surface, or refuse a step past the limit or
+    /// continuing an ended run. Guard a final step so its tools do not run, and remember
+    /// final steps and output-limited runs so a continuation can be refused.
+    fn apply_step_limits(
         &self,
         reference: &str,
+        limits: &Value,
         surface: &mut Value,
     ) -> Result<Option<&'static str>, &'static str> {
-        // The step count and the output cut are both read from the run's stored answers,
-        // which the request's own pass brought in before this.
-        let limits = self
-            .runner
-            .step_limits(reference)
-            .map_err(|_| "shim_unavailable")?;
         if limits.as_object().is_none_or(|limits| limits.is_empty()) {
             return Ok(None);
         }
@@ -3193,6 +3190,7 @@ mod tests {
         assert_eq!(answer["limits"]["max_output_tokens"], 32000, "{answer}");
         assert!(answer["limits"].get("output_exact").is_none(), "{answer}");
         assert_eq!(answer["limits"]["final_step"], false, "{answer}");
+        assert_eq!(answer["asks"]["every_step"], true, "{answer}");
         let (status, answer) = endpoint
             .exchange(
                 endpoint.token(),
@@ -3217,7 +3215,7 @@ mod tests {
     #[tokio::test]
     async fn routed_limits_are_exact_on_the_opencode2_surface() {
         use crate::runner::{run_params::RoutedLimits, RunRecord};
-        let f = request_fixture(json!({"generation":{"max_output_tokens":48_000}})).await;
+        let f = request_fixture(json!({})).await;
         let reference = owner().session_ref().unwrap();
         let run_id = f.runner.active_run_id(&reference).unwrap();
         f.runner
@@ -3240,15 +3238,27 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{surface}");
+        assert!(surface["run_start"]["asks"].is_null(), "{surface}");
+        assert_eq!(f.runner.step_asks(&reference), None);
         assert_eq!(
             surface["limits"],
-            json!({"max_output_tokens":48_000,"output_exact":true})
+            json!({"max_output_tokens":90_000,"output_exact":true})
         );
+        let answer = step(&endpoint, &f).await;
+        assert_eq!(
+            answer["limits"],
+            json!({"max_output_tokens":90_000,"output_exact":true,"final_step":false})
+        );
+        assert_eq!(answer["asks"]["every_step"], false, "{answer}");
+
+        f.runner.freeze_run_limits(&reference, Some(48_000), None);
         let answer = step(&endpoint, &f).await;
         assert_eq!(
             answer["limits"],
             json!({"max_output_tokens":48_000,"output_exact":true,"final_step":false})
         );
+        assert_eq!(answer["asks"]["every_step"], true, "{answer}");
+        assert_eq!(f.runner.step_asks(&reference), None);
     }
 
     #[tokio::test]

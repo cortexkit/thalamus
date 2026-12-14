@@ -137,9 +137,9 @@ pub struct Endpoint {
 
 /// Use the same wire limits on the run's surface and its model requests. Uncapped
 /// sessions have no limits member, which tells the auth plugin to clear a held cap.
-fn answer_limits(answer: &mut Value, limits: &Value) -> bool {
+fn answer_limits(answer: &mut Value, limits: &Value) {
     if !limits["max_steps"].is_u64() && !limits["max_output_tokens"].is_u64() {
-        return false;
+        return;
     }
     answer["limits"] = json!({
         "max_output_tokens": limits["max_output_tokens"],
@@ -148,7 +148,6 @@ fn answer_limits(answer: &mut Value, limits: &Value) -> bool {
     if limits["output_exact"] == true {
         answer["limits"]["output_exact"] = json!(true);
     }
-    true
 }
 
 fn tool_refused_at_step_limit() -> Value {
@@ -865,7 +864,8 @@ impl Endpoint {
                     if limits["max_steps"].is_u64() {
                         limits["final_step"] = json!(limits["max_steps"] == 1);
                     }
-                    if answer_limits(&mut surface, &limits) {
+                    answer_limits(&mut surface, &limits);
+                    if limits["every_step"] == true {
                         surface["run_start"]["asks"] = json!("limit");
                     }
                     // The run's cache policy, which a first request that goes out
@@ -883,6 +883,8 @@ impl Endpoint {
                 if let Some(media) = self.runner.request_media_limits(reference).await {
                     surface["media_limits"] = media;
                 }
+                self.runner
+                    .record_answered_output(reference, &surface["limits"]);
                 return Ok(surface);
             }
             shim_v4::PI_SURFACE_CONFIRM => {
@@ -1412,12 +1414,15 @@ impl Endpoint {
                 .request_handed(reference, session.baseline.applied_generation);
         }
         // What the extension can check by itself until the next answered step, as OpenCode
-        // 2's plugin is told (`runner::step_asks`). Limited runs ask at every request:
-        // only the runner has the count of the steps the journal has recorded.
-        let every_step = answer_limits(&mut answer, &limits);
-        let asks = crate::runner::step_asks::Asks::of(rode.unwrap_or_default(), every_step)
-            .set_up(set_up)
-            .act(true);
+        // 2's plugin is told (`runner::step_asks`). The extension reuses a routed cap
+        // until it changes; a caller's limit still needs the runner at every request.
+        answer_limits(&mut answer, &limits);
+        let asks = crate::runner::step_asks::Asks::of(
+            rode.unwrap_or_default(),
+            limits["every_step"] == true,
+        )
+        .set_up(set_up)
+        .act(true);
         answer["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
         self.runner
             .answer_media_limits_if_full(reference, &mut answer)
@@ -1429,6 +1434,8 @@ impl Endpoint {
         if let Some(slot @ None) = self.first_step_plans.lock().unwrap().get_mut(reference) {
             *slot = Some(answer["plan"].clone());
         }
+        self.runner
+            .record_answered_output(reference, &answer["limits"]);
         Ok(answer)
     }
 

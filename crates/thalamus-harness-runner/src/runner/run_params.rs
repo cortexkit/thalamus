@@ -413,6 +413,7 @@ impl Runner {
         let mut answer = json!({
             "max_output_tokens": max_output_tokens,
             "max_steps": max,
+            "every_step": max.is_some() || limits.max_output_tokens.is_some(),
             "run_id": run_id,
             "completed_steps": steps,
             "final_step": max.is_some_and(|max| steps + 1 >= max),

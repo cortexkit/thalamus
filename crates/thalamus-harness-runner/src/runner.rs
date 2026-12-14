@@ -2092,6 +2092,8 @@ pub struct Runner {
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// The exact output cap last answered to each session's host plugin, if any.
+    answered_output_caps: Mutex<BTreeMap<String, Option<u64>>>,
     delivery_offers: Mutex<std::collections::BTreeSet<String>>,
     /// The parts each session's signed floor leaves out of a request rendered without a
     /// compaction view, kept while nothing they were read from can change
@@ -2484,6 +2486,7 @@ impl Runner {
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),
             route_preflights: Mutex::new(std::collections::BTreeSet::new()),
+            answered_output_caps: Mutex::default(),
             delivery_offers: Mutex::new(std::collections::BTreeSet::new()),
             floor_drops: Default::default(),
             message_numbers: Default::default(),

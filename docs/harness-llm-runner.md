@@ -382,8 +382,10 @@ there is one, and otherwise places the note according to the provider's message-
   caller-supplied cap. A request during an account move still uses the previous cap.
   Admission records the new cap before answering the sign-in plugin, so the next
   request uses it exactly. A new run on an unchanged model can use the previous
-  run's exact cap for its first request. Claude Code applies the cap after choosing
-  the account for the request.
+  run's exact cap for its first request. The plugins take that cap from the run-start
+  surface and reuse it on unasked steps. When admission changes the exact cap, the
+  next step asks for it; a routed cap alone does not make every step ask. Claude Code
+  applies the cap after choosing the account for the request.
 - **Host output bounds** (all three hosts). Without a routed output cap or
   `generation.max_output_tokens`, each step uses the model's output maximum as
   known to the host, or 32,000 tokens where the runner must supply a bound and the

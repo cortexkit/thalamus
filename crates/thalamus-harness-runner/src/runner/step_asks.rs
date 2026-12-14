@@ -15,8 +15,8 @@
 //!   session's run was under way, or the provider refused the last one): the next step
 //!   sends Setup;
 //! - this module instance has answered no request of the session yet (the host's
-//!   endpoint knows this, and says `fresh`).
-//! - routing may have frozen an exact output cap since the last rendered request.
+//!   endpoint knows this, and says `fresh`);
+//! - routing changed the exact output cap since the last answer to the plugin (`limit`).
 //!
 //! A session that may be forked asks no more than any other: a fork's base is the request
 //! the plugin kept, not one the module answered (`runner::fork`).
@@ -38,7 +38,7 @@ use serde::Serialize;
 /// What a step's answer tells the plugin about the requests after it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Asks {
-    /// Every request of this run asks: the run has a step limit or an output limit,
+    /// Every request of this run asks: the caller set a step limit or an output limit,
     /// which are counted and enforced where a step is answered.
     pub every_step: bool,
     /// Why this step asked the session's compaction provider for a view, when it did.
@@ -80,9 +80,50 @@ impl Asks {
 }
 
 impl Runner {
+    /// Remember what a successful step or run-start surface told the plugin. An answer
+    /// without an exact cap is distinct from a session this instance hasn't answered.
+    pub fn record_answered_output(&self, session_ref: &str, limits: &Value) {
+        let exact = (limits["output_exact"] == true)
+            .then(|| limits["max_output_tokens"].as_u64())
+            .flatten();
+        self.answered_output_caps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_ref.to_owned(), exact);
+    }
+
+    fn output_cap_changed(&self, session_ref: &str) -> Result<bool, crate::Error> {
+        let answered = self
+            .answered_output_caps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .copied();
+        let Some(answered) = answered else {
+            // The endpoint's `fresh` reason covers the first request after a restart.
+            return Ok(false);
+        };
+        self.store.snapshot(session_ref, |tx| {
+            // Until this run is admitted, the plugin uses the cap from its run-start surface.
+            let Some(limits) = self.admitted_run_in(tx)?.and_then(|run| run.routed_limits) else {
+                return Ok(false);
+            };
+            let caller = tx
+                .session_projection::<(Option<Shared<Map<String, Value>>>, serde::de::IgnoredAny)>(
+                    &["$.frozen", "$.lineage"],
+                )?
+                .and_then(|(frozen, _)| {
+                    let frozen = frozen?;
+                    run_params::of_session(&frozen).max_output_tokens
+                });
+            Ok(limits.exact_output(caller) != answered)
+        })
+    }
+
     /// Why the session's next model request must ask the module before it goes out, when
     /// something waits that only a step's answer delivers: `send`, `setup`, `view` or
-    /// `cache`, or `refused` for a length refusal its next request rides on again.
+    /// `cache`, `limit` for a changed routed cap, or `refused` for a length refusal its
+    /// next request rides on again.
     /// `unknown` when the store couldn't be read for one of these, so the request asks and
     /// the step finds out. Being forkable adds no reason: a fork starts from the request
     /// the plugin kept, so the head's requests need not ask the module to make that
@@ -93,16 +134,9 @@ impl Runner {
             Ok(false) => {}
             Err(_) => return Some("unknown"),
         }
-        match self.admitted_run(session_ref) {
-            Ok(Some(run))
-                if run
-                    .routed_limits
-                    .and_then(|limits| limits.output_tokens)
-                    .is_some() =>
-            {
-                return Some("limit");
-            }
-            Ok(_) => {}
+        match self.output_cap_changed(session_ref) {
+            Ok(true) => return Some("limit"),
+            Ok(false) => {}
             Err(_) => return Some("unknown"),
         }
         self.session_asks(session_ref, None)
@@ -114,8 +148,8 @@ impl Runner {
     /// as a steer, which only an asked step delivers ([`Runner::steer_waits`]),
     /// `structured_output` for a run with
     /// structured output, `effort_change` for a compacted session whose new effort loses
-    /// its cache, or what [`Runner::step_asks`] names except
-    /// `send`: a send that waits for a tool result has none to ride at a run's start.
+    /// its cache, or what [`Runner::step_asks`] names except `send` and `limit`: a send
+    /// has no tool result to ride at a run's start, and the surface already answers the cap.
     /// `None` when the run starts with nothing to do at its first request, which then
     /// appends the prompt to the session's last request like any other.
     pub fn run_start_asks(&self, session_ref: &str) -> Option<&'static str> {

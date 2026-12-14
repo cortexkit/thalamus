@@ -935,6 +935,10 @@ async fn routed_limits_continue_lowers_each_number_before_the_reply() {
             tx.put_run_state(&run_id, &run)
         })
         .unwrap();
+    let before = f.runner.step_limits(&session).unwrap();
+    assert_eq!(before["max_output_tokens"], 100_000);
+    f.runner.record_answered_output(&session, &before);
+    assert_eq!(f.runner.step_asks(&session), None);
     exhausted(&f, &session, "a", "c", 1).await;
     let mut moved = offer(f.runner.now() + 60_000).unwrap();
     moved["limits"] = json!({"context_tokens": 300_000, "output_tokens": 40_000,
@@ -952,6 +956,12 @@ async fn routed_limits_continue_lowers_each_number_before_the_reply() {
             "context_tokens": 200_000, "output_tokens": 40_000
         })
     );
+    assert_eq!(f.runner.step_asks(&session), Some("limit"));
+    let after = f.runner.step_limits(&session).unwrap();
+    assert_eq!(after["max_output_tokens"], 40_000);
+    assert_eq!(after["output_exact"], true);
+    f.runner.record_answered_output(&session, &after);
+    assert_eq!(f.runner.step_asks(&session), None);
 }
 
 #[tokio::test]

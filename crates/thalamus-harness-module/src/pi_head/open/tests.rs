@@ -3179,11 +3179,20 @@ async fn routed_limits_are_exact_on_the_pi_surface_and_step() {
         json!({"provider":"probe", "model":"probe"}),
     )
     .await;
-    let step = pi_route(&f, &handed.token, shim_v4::PI_STEP, json!({"at_ms": 1})).await;
     let expected = json!({"max_output_tokens":81_000,"output_exact":true,"final_step":false});
     assert_eq!(surface["limits"], expected, "{surface}");
+    assert!(surface["run_start"]["asks"].is_null(), "{surface}");
+    assert_eq!(runner.step_asks(&handed.key), None);
+    let step = pi_route(&f, &handed.token, shim_v4::PI_STEP, json!({"at_ms": 1})).await;
     assert_eq!(step["limits"], expected, "{step}");
+    assert_eq!(step["asks"]["every_step"], false, "{step}");
+
+    runner.freeze_run_limits(&handed.key, Some(48_000), None);
+    let step = pi_route(&f, &handed.token, shim_v4::PI_STEP, json!({"at_ms": 1})).await;
+    assert_eq!(step["limits"]["max_output_tokens"], 48_000, "{step}");
+    assert_eq!(step["limits"]["output_exact"], true, "{step}");
     assert_eq!(step["asks"]["every_step"], true, "{step}");
+    assert_eq!(runner.step_asks(&handed.key), None);
 }
 
 #[tokio::test]
