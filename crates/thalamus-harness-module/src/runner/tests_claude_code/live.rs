@@ -1132,14 +1132,15 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
     assert_eq!(rig.runner.plan_calls_out(&reference), 0);
 }
 
-/// Claude Code sends the request after a reply's calls returned, and streams its response,
-/// before the row holding their results is in the session file. A response cut then is
-/// not withdrawn while that earlier stored reply still waits for its results: a reset
+/// With block order on: Claude Code sends the request after a reply's calls returned, and
+/// streams its response, before the row holding their results is in the session file. A
+/// response cut then is not withdrawn while that earlier stored reply still waits for its results: a reset
 /// would send it again as though the reset withdrew a stored message. So the cut
 /// response's words stay, and no reset goes out, however long the row takes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_response_is_not_withdrawn_while_a_stored_reply_waits_for_its_results() {
     let rig = played("cc-live-running-cut").await;
+    rig.runner.set_block_order_for_test(true);
     let reference = rig.reference();
     let mut subscription = rig
         .runner
@@ -1156,6 +1157,25 @@ async fn a_cut_response_is_not_withdrawn_while_a_stored_reply_waits_for_its_resu
     rig.runner
         .plan_call_dispatched(&reference, "msg_running/toolu_running");
     let call = json!({"type":"tool_use","id":"toolu_running","name":"echo","input":{"text":"hi"}});
+    // The gateway streams the reply's blocks before Claude Code stores it.
+    rig.streamed(LiveFrame::Started {
+        message: "msg_running".into(),
+    });
+    for (index, block, call) in [
+        (0, "text", None),
+        (1, "tool_call", Some(("toolu_running".into(), "echo".into()))),
+    ] {
+        rig.streamed(LiveFrame::BlockStarted {
+            message: "msg_running".into(),
+            index,
+            block,
+            call,
+        });
+    }
+    rig.streamed(LiveFrame::Ended {
+        message: "msg_running".into(),
+        complete: true,
+    });
     let mut answer: Value = serde_json::from_str(&facts_row(
         "msg_running",
         json!([{"type":"text","text":"Calling echo."}, call]),

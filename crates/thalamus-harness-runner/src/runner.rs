@@ -2045,7 +2045,7 @@ pub struct Runner {
     intakes: Mutex<BTreeMap<String, Intake>>,
     host_drains: host_drain::Drains,
     pub live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     block_order_for_test: std::sync::atomic::AtomicBool,
     run_waits: Mutex<host_retry::RunWaits>,
     /// Per session on a held host, what this instance still has to settle of the
@@ -2452,7 +2452,7 @@ impl Runner {
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             block_order_for_test: std::sync::atomic::AtomicBool::new(false),
             run_waits: Mutex::new(BTreeMap::new()),
             reattach_evidence: Default::default(),

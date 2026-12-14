@@ -2357,8 +2357,9 @@ impl ClaudeCodeHost {
         }
     }
 
-    /// Whether a display reset for an interrupted response of `session` may go out. A
-    /// reset sends the stored reply still in flight again after it
+    /// Whether a display reset for an interrupted response of `session` may go out, when
+    /// the session's stream orders blocks. A reset then sends the stored reply still in
+    /// flight again after it
     /// ([`Runner::stored_reply_in_flight`]). Claude Code sends the request after a
     /// reply's calls returned, and streams its response, before the row holding their
     /// results is in the session file, so until that row is read in, the earlier stored

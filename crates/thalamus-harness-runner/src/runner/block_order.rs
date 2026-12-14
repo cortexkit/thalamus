@@ -588,8 +588,15 @@ fn signature(parts: &Stored) -> Vec<PartSignature> {
 }
 
 impl Runner {
+    /// Turns block order on for this runner alone, as though every host that can declare
+    /// it did. Tests only.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_block_order_for_test(&self, on: bool) {
+        self.block_order_for_test.store(on, Ordering::Relaxed);
+    }
+
     pub fn block_order_on(&self, harness: &str) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if self.block_order_for_test.load(Ordering::Relaxed) {
             return super::block_order_declared(harness, true);
         }
