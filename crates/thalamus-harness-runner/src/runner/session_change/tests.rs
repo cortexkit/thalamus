@@ -102,7 +102,10 @@ async fn next_view_legacy_requires_a_render_and_uses_the_same_lists_for_acceptan
         .call(&owner(), "session.baseline", json!({}))
         .await
         .unwrap();
-    assert_eq!(listed["baseline"]["rungs"]["tools"], json!(rungs::ALL));
+    assert_eq!(
+        listed["baseline"]["rungs"]["tools"],
+        json!(super::standard_rungs())
+    );
     let refusal = f
         .call(&owner(), "session.refresh", refresh.clone())
         .await

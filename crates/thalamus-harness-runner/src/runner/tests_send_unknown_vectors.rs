@@ -8,7 +8,7 @@ use thalamus_harness::{contract::DeliveryId, ledger::ReceiptState};
 
 const VECTORS: &str = concat!(
     concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
-    "/test-vectors/send-unknown-v2"
+    "/test-vectors/send-unknown-v3"
 );
 
 async fn dispatch(f: &Fixture, method: &str, params: Value) -> String {

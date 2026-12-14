@@ -38,8 +38,7 @@ use serde_json::{json, Map, Value};
 const REMEMBERED: usize = 16;
 
 pub(super) const MID_RUN_APPLY: &str = "mid_run_apply";
-// Use cortexkit_role_llm_runner::rungs::ON_NEXT_VIEW once the role publishes it.
-pub(super) const ON_NEXT_VIEW: &str = "on_next_view";
+pub(super) const ON_NEXT_VIEW: &str = cortexkit_role_llm_runner::rungs::ON_NEXT_VIEW;
 #[cfg(any(test, feature = "test-seams"))]
 const BEFORE_MID_RUN_WRITE: &str = "before_mid_run_write";
 #[cfg(any(test, feature = "test-seams"))]
@@ -120,8 +119,15 @@ pub(super) fn supported_rungs(harness: &str) -> Rungs {
     }
 }
 
+/// The rungs a session lists before its first recorded render: the role's list without
+/// `on_next_view`, which a session gains once a rendered view is recorded to compare
+/// against ([`session_rungs`]).
 fn standard_rungs() -> Vec<String> {
-    rungs::ALL.iter().map(|rung| (*rung).to_owned()).collect()
+    rungs::ALL
+        .iter()
+        .filter(|rung| **rung != ON_NEXT_VIEW)
+        .map(|rung| (*rung).to_owned())
+        .collect()
 }
 
 fn serves_next_view(harness: &str) -> bool {
