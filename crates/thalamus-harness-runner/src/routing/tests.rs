@@ -1038,6 +1038,42 @@ async fn admit_served_sample(fake: &Arc<Fake>) -> Arc<Relay> {
     relay
 }
 
+#[tokio::test]
+async fn antigravity_gateway_suspension_reports_signed_out_to_routing() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .select_with_hint(
+            "demo-session",
+            "demo-run",
+            "google",
+            "antigravity-gemini-4-neon",
+            None,
+            None,
+            None,
+            Some("demo-admission".into()),
+            || 100,
+        )
+        .await;
+    relay.report_gateway_signed_out("demo-session", 7, "a", "c");
+    let observations = fake.observations(2).await;
+    assert_start(&observations[0], &json!("demo-admission"), "demo-run");
+    let params = &observations[1];
+    assert_eq!(
+        params,
+        &json!({"kind":"signed_out", "admission_id":"demo-admission",
+                "event_id":"demo-admission:7:signed_out"})
+    );
+    if let Some(output) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_ON") {
+        let body = json!({"method":"route.account_observe", "params":params});
+        std::fs::write(
+            std::path::PathBuf::from(output).join("routing-signed-out.json"),
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
 fn success_capability(fake: &Fake) {
     *fake.capabilities.lock().unwrap() = Some(BTreeSet::from(["account_observe_success".into()]));
 }

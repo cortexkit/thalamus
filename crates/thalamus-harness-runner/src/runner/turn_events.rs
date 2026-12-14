@@ -386,6 +386,34 @@ mod tests {
         assert!(super::notices_without_run_records(&omp, &events, 7, 1_000).is_empty());
     }
 
+    #[tokio::test]
+    async fn antigravity_turn_notices_use_the_v1_harness_name() {
+        let mut session = session(HarnessIdentity::Antigravity).await;
+        session.harness = "antigravity".into();
+        session.session = "antigravity-demo".into();
+        session.launch.scope = None;
+        let events = [
+            json!({"event": "run_started", "run_id": "demo-run"}),
+            json!({"event": "run_ended", "run_id": "demo-run", "state": "completed"}),
+        ];
+        let notices = super::notices(&session, &events, 1, 1_000, |_| None);
+        let [started, ended] = notices.as_slice() else {
+            panic!("a run should publish exactly one start and one end");
+        };
+        assert_eq!(started.event_name, "turn_started");
+        assert_eq!(ended.event_name, "turn_ended");
+        for notice in &notices {
+            assert_eq!(body(notice)["harness"], "antigravity");
+        }
+        assert_eq!(body(started)["turn_id"], body(ended)["turn_id"]);
+        assert_eq!(body(ended)["session"], session.session);
+        if let Some(output) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_SURFACES") {
+            let output = std::path::PathBuf::from(output);
+            std::fs::write(output.join("session-turn-started.json"), &started.body).unwrap();
+            std::fs::write(output.join("session-turn-ended.json"), &ended.body).unwrap();
+        }
+    }
+
     /// A Pi head's turn events carry the session reference every reader computes for it,
     /// over the runner that hosts it, `thalamus-harness`.
     #[tokio::test]

@@ -487,6 +487,106 @@ async fn malformed_sse_after_usage_records_one_cut_attempt() {
     );
 }
 
+#[test]
+fn antigravity_payer_declares_and_records_a_neon_step() {
+    use crate::payer::{self, Payer};
+
+    let root = tempfile::tempdir().unwrap();
+    let (store, high_water) = payer::store::open(&payer::store::path(root.path())).unwrap();
+    let payer = Payer::with(
+        store,
+        high_water,
+        None,
+        Box::new(|| 1_000),
+        [payer::ANTIGRAVITY].into(),
+    );
+    let session = Session {
+        session_ref: "demo-session-ref".into(),
+        run: RunBinding {
+            turn_id: "demo-run".into(),
+            model: "antigravity-gemini-4-neon".into(),
+            route_id: "gemini-4-neon-high".into(),
+            ..binding("demo-run")
+        },
+    };
+    let native = "demo-native-session";
+    payer.observe(
+        &session.session_ref,
+        &json!({"harness":"antigravity", "host":{"native_id":native},
+                "owner":{"principal":{"kind":"reserved", "module_id":"prefrontal-core"}}}),
+    );
+
+    let services = Arc::new(Services::default());
+    let account = Account {
+        account_id: "demo-account".into(),
+        credential_id: "demo-credential".into(),
+    };
+    let mut attempt = super::payer::Attempt::new(
+        services.clone(),
+        &session,
+        &account,
+        RequestClass::Planner,
+        Some("demo-spend-admission".into()),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "request-id",
+        hyper::header::HeaderValue::from_static("demo-request"),
+    );
+    attempt.accept(&headers);
+    attempt.observe(
+        &json!({"responseId":"demo-response", "usageMetadata":{
+            "promptTokenCount":10, "cachedContentTokenCount":3,
+            "candidatesTokenCount":2, "thoughtsTokenCount":4}}),
+        true,
+    );
+    drop(attempt);
+    let mut rows = services.rows.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    let mut row = rows.pop().unwrap();
+    assert_eq!(row.session, session.session_ref);
+    // The production payer sink joins billing rows to the declaration by native session ID.
+    row.session = native.into();
+    assert_eq!(payer.insert(&[row]).unwrap(), 1);
+
+    let (declaration, usage): (String, String) = payer
+        .store()
+        .with_read(|db| {
+            Ok((
+                db.query_row("SELECT json_object('harness', harness, 'session', session,
+                    'owner_principal', owner_principal, 'declared_at_ms', declared_at_ms)
+                    FROM payer_session", [], |row| row.get(0))?,
+                db.query_row("SELECT json_object('seq', seq, 'attempt_id', attempt_id,
+                    'harness', harness, 'session', session, 'request_kind', request_kind,
+                    'step_ref', step_ref, 'recorded_at_ms', recorded_at_ms, 'provider', provider,
+                    'model', model, 'charge_basis', charge_basis, 'auth_selection', auth_selection,
+                    'account_ref', account_ref, 'outcome', outcome, 'provider_request_id', provider_request_id,
+                    'provider_response_id', provider_response_id, 'usage_json', usage_json,
+                    'admission_id', admission_id, 'run_id', run_id, 'turn_id', turn_id)
+                    FROM payer_record", [], |row| row.get(0))?,
+            ))
+        })
+        .unwrap();
+    let declared: Value = serde_json::from_str(&declaration).unwrap();
+    let recorded: Value = serde_json::from_str(&usage).unwrap();
+    assert_eq!(declared["harness"], "antigravity");
+    assert_eq!(recorded["harness"], declared["harness"]);
+    assert_eq!(recorded["session"], declared["session"]);
+    assert_eq!(recorded["provider"], "google");
+    assert_eq!(recorded["model"], "antigravity-gemini-4-neon");
+    assert_eq!(recorded["outcome"], "completed");
+    assert_eq!(
+        serde_json::from_str::<Value>(recorded["usage_json"].as_str().unwrap()).unwrap(),
+        json!({"usage":{"input_tokens":7, "cached_input_tokens":3, "output_tokens":2,
+                        "reasoning_tokens":4}, "reasoning_included_in_output":false})
+    );
+    if let Some(output) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_ON") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::write(output.join("payer-declaration.json"), declaration).unwrap();
+        std::fs::write(output.join("payer-usage-row.json"), usage).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn terminal_account_errors_report_once_and_never_lease_or_send_again_for_that_run() {
     for (status, reason, code, routing, vault) in [
