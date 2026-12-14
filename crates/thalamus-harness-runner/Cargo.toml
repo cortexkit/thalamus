@@ -62,7 +62,7 @@ sha2 = { workspace = true, features = ["compress"] }
 cortexkit-length-refusal = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
 # The manifest and gateway share routing's auth spelling; declaration tests use its parser.
-cortexkit-role-routing = "=0.8.0"
+cortexkit-role-routing = "=0.9.1"
 cortexkit-role-budget = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
