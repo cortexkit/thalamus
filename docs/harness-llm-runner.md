@@ -257,8 +257,8 @@ The runner fetches the new plan's items as admission does and holds them as the
 pending change. Its policy says when it applies: `immediately`, or at a reconcile point.
 A full-prefix rebuild reconciles every deferred policy. At a run's first model request,
 this includes a request that rewrites the prompt from the history's first message, starts
-on another provider or model, or follows a proven cache lapse. For `on_history_rebuild`
-and `notes_until_rebuild`, a run's first request that keeps no cached history also
+on another provider or model, or follows a proven cache lapse. For `on_history_rebuild`,
+`on_next_view` and `notes_until_rebuild`, a run's first request that keeps no cached history also
 reconciles, even if its first history message is unchanged. The deferred plan change
 applies to that request. The other deferred policies do not reconcile for this
 history-only case. Until then each request keeps the system text and tools in effect byte
@@ -267,12 +267,26 @@ reconcile point by itself: it keeps the first message. `session.refresh_policy` 
 change to another policy, and `session.flush_prefix` applies it at the next run boundary,
 not between requests in an active run. On OpenCode 2 and Pi the plugin or extension
 installs the new tools and system text in place at the first model request of the next run.
-Pi uses only this run-boundary path. A session whose admission baseline advertises
+Pi uses only this run-boundary path. The `on_next_view` rung, between
+`on_history_rebuild` and `immediately`, also reconciles when a request renders a view
+whose version is newer than the one the last request rendered at acceptance. A view
+that only drops parts of earlier messages counts; a refused or deferred view doesn't
+count until it renders. Send this rung
+only when `session.baseline` lists it in `baseline.rungs` for every changed surface;
+otherwise `session.refresh` and `session.refresh_policy` refuse `rung_unsupported`.
+An existing session with the older standard rung list advertises the new rung after it
+records a rendered view on this build. A session whose admission baseline advertises
 `baseline.session_capabilities.mid_run_apply` can apply an eligible `on_history_rebuild`
 or `notes_until_rebuild` change on OpenCode 2 or Claude Code at a later request of the
 active run, when no cached history survives. Mid-run apply cannot add a tool name the
 process does not already list, change step transforms or compaction, or make a required
-tool change that needs relaunch. On OpenCode 2 and Pi, the change takes effect after the
+tool change that needs relaunch. The same rules apply to `on_next_view` on those hosts:
+the runner tells the compaction provider that the surface changed (`compaction.ride`
+with cause `surface_change`) and renders the newest view the provider left it. Pi instead
+applies at the next run boundary when it first renders a view inside a run. Changes that need relaunch
+also wait for a run boundary; fork and code-mode requests never apply the change.
+The recorded rendered and acceptance versions survive restart. On OpenCode 2 and Pi,
+the run-boundary change takes effect after the
 plugin or extension confirms the install. A failed install leaves the change pending and
 `session.baseline` reports the failure; a `required` change that fails ends the starting
 run `error` with `host_relaunch_failed`.

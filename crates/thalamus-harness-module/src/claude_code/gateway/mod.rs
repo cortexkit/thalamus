@@ -603,7 +603,14 @@ pub trait GatewaySessions: Send + Sync {
     /// `tools`, from compaction view `view` (`None` before the session's first view), is
     /// being forwarded now. When its step writes the provider's prompt cache again instead
     /// of reading it, these facts let a reader tell which of them changed.
-    fn sent_causes(&self, _session_ref: &str, _system: &str, _tools: &Value, _view: Option<u64>) {}
+    async fn sent_causes(
+        &self,
+        _session_ref: &str,
+        _system: &str,
+        _tools: &Value,
+        _view: Option<u64>,
+    ) {
+    }
 
     /// Timing of a request as it passes, without waiting for publication. A provider
     /// refusal has no message id; the host joins it to Claude Code's API-error row.
@@ -697,6 +704,7 @@ pub trait GatewaySessions: Send + Sync {
         _session_ref: &str,
         _history: Option<&crate::neutral::session::HistoryChange>,
         _cache_expired: bool,
+        _view_version: Option<u64>,
         _entries: &[String],
     ) -> bool {
         false
@@ -1278,29 +1286,29 @@ async fn serve(
                 } else {
                     None
                 };
-                // A step whose request keeps no cached history from the run's earlier
-                // requests may apply the session's pending plan change (llm-runner §10.2,
-                // mid-run apply). When one applied, the module made it durable first; the
+                // A step that loses cached history or renders a new view can apply a
+                // pending plan change. The runner makes the change durable first; the
                 // request is then planned and rendered again, its step riding
                 // `surface_change`, so it carries the new system text and tools.
-                if let Some(compacted) = compacted
-                    .as_ref()
-                    .filter(|compacted| compacted.history.is_some() || compacted.cache_expired)
-                {
-                    if !mid_run_tested {
-                        mid_run_tested = true;
-                        if state
+                if let Some(compacted) = compacted.as_ref().filter(|compacted| {
+                    compacted.history.is_some()
+                        || compacted.cache_expired
+                        || compacted.view_version.is_some()
+                }) {
+                    if !mid_run_tested
+                        && state
                             .sessions
                             .apply_mid_run(
                                 &hosted.session_ref,
                                 compacted.history.as_ref(),
                                 compacted.cache_expired,
+                                compacted.view_version,
                                 &compacted.entries_newest_first,
                             )
                             .await
-                        {
-                            continue;
-                        }
+                    {
+                        mid_run_tested = true;
+                        continue;
                     }
                 }
                 if let Some(compacted) = &compacted {
@@ -1516,14 +1524,15 @@ async fn serve(
     // once it is about to be handed to the provider: a request refused before that (no
     // account, a vault that can't answer, headers that can't be built) never went out,
     // so it must not show as the session's newest step.
-    let record_handoff = || {
+    let record_handoff = || async {
         if let Some(generation) = handed {
             state.sessions.forwarded(&hosted.session_ref, generation);
         }
         if let Some((system, tools, view)) = &causes {
             state
                 .sessions
-                .sent_causes(&hosted.session_ref, system, tools, *view);
+                .sent_causes(&hosted.session_ref, system, tools, *view)
+                .await;
         }
     };
     // A live test's gateway sends the request with Claude Code's own credential, read from
@@ -1539,7 +1548,7 @@ async fn serve(
             micros(begun.elapsed()),
             None,
         );
-        record_handoff();
+        record_handoff().await;
         let response = pass_through::send(state, hosted, parts, path, outbound).await?;
         return respond(
             state,
@@ -1632,7 +1641,7 @@ async fn serve(
         let headers =
             forward::upstream_headers(&parts.headers, &chosen.lease.token, &chosen.lease.upstream)?;
         if sending.is_none() {
-            record_handoff();
+            record_handoff().await;
             state.sessions.provider_request_started(&hosted.session_ref);
             sending = Some(
                 state

@@ -103,6 +103,10 @@ pub fn rides(history: &crate::neutral::session::HistoryChange, markers: Markers)
 /// Why a pending change applied when it did, as the log and the `plan_applied` event
 /// name it.
 pub(crate) mod reasons {
+    /// A run starts at or after the first request with a newer view.
+    pub const NEXT_VIEW: &str = "next_view";
+    /// The new view and plan are rendered together inside the same run.
+    pub const MID_RUN_NEXT_VIEW: &str = "mid_run_next_view";
     /// The run's first request already rewrote from the history's first message.
     pub const HISTORY_REWRITTEN: &str = "history_rewritten";
     /// The run's first request changed its history far enough back that no cached
@@ -286,6 +290,9 @@ pub struct RequestMark {
     /// the first resumed request can still recognize an effort change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<RequestSelection>,
+    /// The compaction view this request rendered, not a held or refused view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_version: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -580,6 +587,8 @@ pub(crate) fn apply_reason(change: &ChangeState, pending: &PendingPlan) -> Strin
         reasons::FLUSH.into()
     } else if let Some(reconcile) = &change.reconcile {
         reconcile.reason.clone()
+    } else if pending.reaches_view_point(change.rendered_view_version()) {
+        reasons::NEXT_VIEW.into()
     } else {
         // A host restarted on the change for a reason of its own.
         "relaunch".into()
@@ -594,6 +603,13 @@ pub(crate) fn check_refresh_policy(
     request: &cortexkit_role_llm_runner::session_change::RelaunchRefreshRequest,
     groups: &[&str],
 ) -> Result<(), &'static str> {
+    if request.policy == super::session_change::ON_NEXT_VIEW {
+        return request
+            .system_note
+            .is_none()
+            .then_some(())
+            .ok_or("system_note");
+    }
     if !groups.contains(&cortexkit_role_llm_runner::capabilities::PLAN_NOTES) {
         return request.check_policy();
     }
@@ -835,6 +851,12 @@ impl Runner {
             && self.effort_rebuild_at_start(session_ref, &session, start, thinking)?;
         let reason = match &session.change.pending {
             Some(pending)
+                if session.change.reconcile.is_none()
+                    && pending.reaches_view_point(session.change.rendered_view_version()) =>
+            {
+                Some(reasons::NEXT_VIEW)
+            }
+            Some(pending)
                 if !requested
                     && pending.policy != cortexkit_role_llm_runner::rungs::IMMEDIATELY
                     && session.change.reconcile.is_none() =>
@@ -971,8 +993,8 @@ impl Runner {
     /// change that hasn't reached its reconcile point does now when the request differs
     /// from the session's previous one at or before its first history message, or when
     /// `rides` says it differs far enough back that its route keeps no cached history
-    /// ([`rides`]). The latter meets only `notes_until_rebuild` and `on_history_rebuild`:
-    /// the cached system text and tools before the history still hold. Returns
+    /// ([`rides`]). The latter meets the notes and history rungs, but not the system
+    /// or prefix rungs: the cached system text and tools before the history still hold. Returns
     /// whether the caller should reconsider the surface for an owner change or catalog
     /// discovery at this point.
     /// `start` says who knows that this is a run's start ([`RunStart`]).
@@ -982,6 +1004,20 @@ impl Runner {
         first: &First,
         start: RunStart,
         rides: bool,
+    ) -> Result<bool, Refusal> {
+        self.reconcile_on_first_render(session_ref, first, start, rides, None)
+            .await
+    }
+
+    /// As at a history rewrite, a run's first request can offer a pending change
+    /// before the newly planned view is handed over to the host.
+    pub async fn reconcile_on_first_render(
+        &self,
+        session_ref: &str,
+        first: &First,
+        start: RunStart,
+        rides: bool,
+        view_version: Option<u64>,
     ) -> Result<bool, Refusal> {
         let _guard = self.lock(session_ref).await;
         let Some(mut session) = self.session(session_ref)? else {
@@ -993,8 +1029,13 @@ impl Runner {
             .as_ref()
             .and_then(|mark| mark.first.as_ref());
         let rewritten = previous.is_some_and(|previous| first.rewrites_from(previous));
-        if (start == RunStart::Runner && self.run_requested(session_ref, &session.change))
-            || !(rewritten || rides)
+        let next_view = session.change.pending.as_ref().is_some_and(|pending| {
+            pending.reaches_view_point(view_version)
+                || pending.reaches_view_point(session.change.rendered_view_version())
+        });
+        if !next_view
+            && ((start == RunStart::Runner && self.run_requested(session_ref, &session.change))
+                || !(rewritten || rides))
         {
             return Ok(false);
         }
@@ -1005,19 +1046,23 @@ impl Runner {
         if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
             || session.change.reconcile.is_some()
             || (!rewritten
+                && !next_view
                 && pending.policy != NOTES_UNTIL_REBUILD
-                && pending.policy != cortexkit_role_llm_runner::rungs::ON_HISTORY_REBUILD)
+                && pending.policy != cortexkit_role_llm_runner::rungs::ON_HISTORY_REBUILD
+                && pending.policy != super::session_change::ON_NEXT_VIEW)
         {
             return Ok(discovers);
         }
         let now = self.now();
-        let reason = if rewritten {
+        let reason = if next_view {
+            reasons::NEXT_VIEW
+        } else if rewritten {
             reasons::HISTORY_REWRITTEN
         } else {
             reasons::HISTORY_RIDES
         };
         tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
-            %reason, "a run's first request keeps no cached history; the pending plan change applies with it");
+            %reason, "a run's first request reached the pending plan change's reconcile point");
         session.change.reconcile = Some(Reconcile {
             reason: reason.into(),
             at_ms: now,
@@ -1037,24 +1082,51 @@ impl Runner {
         session_ref: &str,
         first: First,
     ) -> Result<(), Refusal> {
+        self.record_request_render(session_ref, Some(first), None)
+            .await
+    }
+
+    /// Keep a rendered request's view alongside its first history item. Hosts that
+    /// only predict the first item do not write a view version.
+    pub async fn record_request_render(
+        &self,
+        session_ref: &str,
+        first: Option<First>,
+        view_version: Option<u64>,
+    ) -> Result<(), Refusal> {
         let _guard = self.lock(session_ref).await;
         let Some(mut session) = self.session(session_ref)? else {
             return Ok(());
         };
-        let run_id = self.active_run(session_ref).map(|run| run.run_id);
         // A first item not known yet is never kept: it would make the next run's request
         // look like a rewrite of the history.
-        if !first.known() {
+        let first = first.filter(First::known);
+        if first.is_none() && view_version.is_none() {
             return Ok(());
         }
+        // A plugin's view acknowledgement doesn't identify a run. Its first-item
+        // mark was already handled when the step was answered.
+        let run_id = first
+            .as_ref()
+            .and_then(|_| self.active_run(session_ref).map(|run| run.run_id));
         let mark = session
             .change
             .last_request
             .get_or_insert_with(Default::default);
-        if mark.first.as_ref() == Some(&first) && (run_id.is_none() || mark.run_id == run_id) {
+        if first
+            .as_ref()
+            .is_none_or(|first| mark.first.as_ref() == Some(first))
+            && view_version <= mark.view_version
+            && (run_id.is_none() || mark.run_id == run_id)
+        {
             return Ok(());
         }
-        mark.first = Some(first);
+        if first.is_some() {
+            mark.first = first;
+        }
+        if view_version > mark.view_version {
+            mark.view_version = view_version;
+        }
         if run_id.is_some() {
             mark.run_id = run_id;
         }
@@ -1062,6 +1134,15 @@ impl Runner {
         self.store
             .write(session_ref, |tx| tx.put_session(&session, now))?;
         Ok(())
+    }
+
+    /// Ask the rendering host to acknowledge a view the session hasn't recorded yet.
+    pub fn needs_view_ack(&self, session_ref: &str, version: u64) -> Result<bool, Refusal> {
+        Ok(self.store.snapshot(session_ref, |tx| {
+            Ok(tx
+                .session_projection::<(Option<u64>,)>(&["$.change.last_request.view_version"])?
+                .is_some_and(|(rendered,)| Some(version) > rendered))
+        })?)
     }
 
     /// What a session without a compaction provider renders first: its stored history

@@ -3713,8 +3713,19 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         self.runner().map(|_| self.folder.join("sessions"))
     }
 
-    fn sent_causes(&self, session_ref: &str, system: &str, tools: &Value, view: Option<u64>) {
+    async fn sent_causes(&self, session_ref: &str, system: &str, tools: &Value, view: Option<u64>) {
         if let Some(runner) = self.runner() {
+            if let Some(version) =
+                view.filter(|&version| runner.needs_view_ack(session_ref, version).unwrap_or(true))
+            {
+                if let Err(refusal) = runner
+                    .record_request_render(session_ref, None, Some(version))
+                    .await
+                {
+                    tracing::warn!(target: "claude_code", session = %session_ref, version,
+                        code = %refusal.code, "could not record the rendered view");
+                }
+            }
             runner.remember_sent_request(session_ref, system, tools, view);
         }
     }
@@ -3878,10 +3889,18 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         session_ref: &str,
         history: Option<&crate::neutral::session::HistoryChange>,
         cache_expired: bool,
+        view_version: Option<u64>,
         entries: &[String],
     ) -> bool {
-        match ClaudeCodeHost::apply_mid_run(self, session_ref, history, cache_expired, entries)
-            .await
+        match ClaudeCodeHost::apply_mid_run(
+            self,
+            session_ref,
+            history,
+            cache_expired,
+            view_version,
+            entries,
+        )
+        .await
         {
             Ok(applied) => applied,
             // The apply may have failed after its durable write. Planning the request

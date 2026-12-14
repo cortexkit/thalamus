@@ -38,18 +38,22 @@ use serde_json::{json, Map, Value};
 const REMEMBERED: usize = 16;
 
 pub(super) const MID_RUN_APPLY: &str = "mid_run_apply";
+// Use cortexkit_role_llm_runner::rungs::ON_NEXT_VIEW once the role publishes it.
+pub(super) const ON_NEXT_VIEW: &str = "on_next_view";
 #[cfg(any(test, feature = "test-seams"))]
 const BEFORE_MID_RUN_WRITE: &str = "before_mid_run_write";
 #[cfg(any(test, feature = "test-seams"))]
 const AFTER_MID_RUN_WRITE: &str = "after_mid_run_write";
 
-/// Why a later request of a run keeps no cached history from its previous requests.
+/// A point where a later request can apply a pending change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Riding {
     /// The host checked the history change with the riding test for its route.
     History,
     /// The host has proof the provider's cache expired, not just a cache miss.
     CacheExpired,
+    /// The version the host is about to render, even if it keeps cached history.
+    View(u64),
 }
 
 impl Riding {
@@ -58,6 +62,7 @@ impl Riding {
         match self {
             Self::History => reasons::MID_RUN_HISTORY,
             Self::CacheExpired => reasons::MID_RUN_CACHE_EXPIRED,
+            Self::View(_) => reasons::MID_RUN_NEXT_VIEW,
         }
     }
 }
@@ -104,12 +109,67 @@ pub(super) fn declare_mid_run_apply(
 /// The rungs this runner supports, for tools and system text alike. Every deferred rung
 /// uses the reconcile rules in [`super::plan_notes`] for changes to model-facing text
 /// and tools.
-pub(super) fn supported_rungs() -> Rungs {
-    let all: Vec<String> = rungs::ALL.iter().map(|rung| (*rung).to_owned()).collect();
+pub(super) fn supported_rungs(harness: &str) -> Rungs {
+    let mut all = standard_rungs();
+    if serves_next_view(harness) {
+        add_next_view(&mut all);
+    }
     Rungs {
         tools: all.clone(),
         system_text: all,
     }
+}
+
+fn standard_rungs() -> Vec<String> {
+    rungs::ALL.iter().map(|rung| (*rung).to_owned()).collect()
+}
+
+fn serves_next_view(harness: &str) -> bool {
+    matches!(harness, host::OPENCODE2 | host::PI | host::CLAUDE_CODE)
+}
+
+fn add_next_view(rungs: &mut Vec<String>) {
+    let immediately = rungs.len() - 1;
+    rungs.insert(immediately, ON_NEXT_VIEW.into());
+}
+
+pub(super) fn session_rungs(session: &SessionRecord) -> Rungs {
+    let standard = standard_rungs();
+    let mut rungs = session.baseline.rungs.clone().unwrap_or_else(|| Rungs {
+        tools: standard.clone(),
+        system_text: standard.clone(),
+    });
+    // Older builds did not record the rendered view. Wait for a known baseline
+    // before inviting a change to compare against it on an existing session.
+    for surface in [&mut rungs.tools, &mut rungs.system_text] {
+        if !serves_next_view(&session.harness) {
+            surface.retain(|rung| rung != ON_NEXT_VIEW);
+        } else if session.change.rendered_view_version().is_some() && *surface == standard {
+            add_next_view(surface);
+        }
+    }
+    rungs
+}
+
+fn check_rung(session: &SessionRecord, policy: &str, surfaces: &[&str]) -> Result<(), Refusal> {
+    if policy == ON_NEXT_VIEW {
+        let rungs = session_rungs(session);
+        for &surface in surfaces {
+            let listed = if surface == cortexkit_role_llm_runner::session_change::surfaces::TOOLS {
+                &rungs.tools
+            } else {
+                &rungs.system_text
+            };
+            if !serves_next_view(&session.harness) || !listed.iter().any(|rung| rung == policy) {
+                return Err(Refusal::new(
+                    "rung_unsupported",
+                    "the session does not support this plan change rung on the surface",
+                    Some(json!({"surface": surface, "rung": policy})),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A session's mid-session change state. Empty, and absent from the stored record, on a
@@ -189,6 +249,10 @@ pub struct ChangeState {
 }
 
 impl ChangeState {
+    pub(super) fn rendered_view_version(&self) -> Option<u64> {
+        self.last_request.as_ref()?.view_version
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self == &Self::default()
     }
@@ -209,6 +273,9 @@ pub struct PendingPlan {
     /// before the reconcile point, which reads it: when the change applies no longer
     /// depends on it ([`ready`]).
     pub accepted_lineage: String,
+    /// The last rendered view when this change began waiting for the next view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_view_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<Shared<String>>,
     pub selections: Shared<Vec<Selection>>,
@@ -272,6 +339,10 @@ pub struct PendingPlan {
 }
 
 impl PendingPlan {
+    pub(super) fn reaches_view_point(&self, version: Option<u64>) -> bool {
+        self.policy == ON_NEXT_VIEW && version > self.accepted_view_version
+    }
+
     /// Only tools and system text protect a model-request prefix. Other plan metadata
     /// can advance without rebuilding that prefix.
     pub(super) fn surfaces(&self) -> Vec<&'static str> {
@@ -498,6 +569,7 @@ pub(super) fn ready(session: &SessionRecord, pending: &PendingPlan) -> bool {
         || session.change.flush_requested
         || pending.policy == rungs::IMMEDIATELY
         || session.change.reconcile.is_some()
+        || pending.reaches_view_point(session.change.rendered_view_version())
 }
 
 pub(super) fn due_in_place(session: &SessionRecord) -> Option<&PendingPlan> {
@@ -544,7 +616,24 @@ pub(super) fn identity_without_effort(plan: &Map<String, Value>) -> Result<Strin
 }
 
 impl Runner {
-    /// Apply a pending plan before a later request of `run_id`. `step` is the id of the
+    /// A fast check for hosts that would otherwise read their journal to name the step.
+    /// The apply path checks again under the session lock.
+    pub fn pending_new_view(&self, session_ref: &str, version: u64) -> Result<bool, Refusal> {
+        Ok(self.store.snapshot(session_ref, |tx| {
+            let point = tx.session_projection::<(Option<String>, Option<u64>, Option<u64>)>(&[
+                "$.change.pending.policy",
+                "$.change.pending.accepted_view_version",
+                "$.change.last_request.view_version",
+            ])?;
+            Ok(point.is_some_and(|(policy, accepted, rendered)| {
+                policy.as_deref() == Some(ON_NEXT_VIEW)
+                    && Some(version) > accepted
+                    && rendered <= accepted
+            }))
+        })?)
+    }
+
+    /// Apply a pending plan before a request of `run_id`. `step` is the id of the
     /// newest stored message the request carries; it stays the same on retry. The host
     /// checks for a riding point on the old surface first. After `Some`, it plans
     /// compaction again on the returned surface before sending the request.
@@ -602,10 +691,19 @@ impl Runner {
         let Some(pending) = session.change.pending.clone() else {
             return skip("no_pending_plan");
         };
-        if !matches!(
-            pending.policy.as_str(),
-            cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD | rungs::ON_HISTORY_REBUILD
-        ) {
+        let meets_policy = match riding {
+            Riding::View(version) => {
+                !pending.reaches_view_point(session.change.rendered_view_version())
+                    && pending.reaches_view_point(Some(version))
+            }
+            _ => matches!(
+                pending.policy.as_str(),
+                cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD
+                    | rungs::ON_HISTORY_REBUILD
+                    | ON_NEXT_VIEW
+            ),
+        };
+        if !meets_policy {
             return skip("riding_point_does_not_meet_policy");
         }
         if !session.launch.no_tools
@@ -643,7 +741,8 @@ impl Runner {
         let Some(step_ordinal) = step_ordinal else {
             return skip("step_message_not_stored");
         };
-        if !start_ordinal.is_some_and(|start| step_ordinal > start) {
+        let at_start = matches!(riding, Riding::View(_)) && start_ordinal == Some(step_ordinal);
+        if !at_start && !start_ordinal.is_some_and(|start| step_ordinal > start) {
             return skip("not_inside_active_run");
         }
         if session
@@ -670,7 +769,12 @@ impl Runner {
             generation: pending.generation,
             run_id: run_id.to_owned(),
             step: step.to_owned(),
-            reason: riding.reason().to_owned(),
+            reason: if at_start {
+                super::plan_notes::reasons::NEXT_VIEW
+            } else {
+                riding.reason()
+            }
+            .to_owned(),
             removed,
         };
         let declared_before = billing::declared_part(&session);
@@ -954,12 +1058,19 @@ impl Runner {
             }
         }
         let (tools_changed, system_changed) = changes(&session, &admitted);
+        check_rung(
+            &session,
+            &request.policy,
+            &changed_surfaces(tools_changed, system_changed),
+        )?;
         let last_sent_system = match &session.change.pending {
             Some(pending) => pending.system.as_deref().map(String::as_str),
             None => session.launch.bootstrap.system.as_deref(),
         };
         let differs_from_last_sent = admitted.system.as_deref() != last_sent_system;
-        if groups.contains(&cortexkit_role_llm_runner::capabilities::PLAN_NOTES) {
+        if request.policy != ON_NEXT_VIEW
+            && groups.contains(&cortexkit_role_llm_runner::capabilities::PLAN_NOTES)
+        {
             request
                 .check_plan_notes(groups, differs_from_last_sent)
                 .map_err(|field| {
@@ -1014,6 +1125,9 @@ impl Runner {
             policy: request.policy.clone(),
             plan_identity: identity.clone(),
             accepted_lineage: session.lineage.clone(),
+            accepted_view_version: (request.policy == ON_NEXT_VIEW)
+                .then(|| session.change.rendered_view_version())
+                .flatten(),
             system: admitted.system.clone().map(Shared::new),
             selections: Shared::new(admitted.selections.clone()),
             tools: admitted.tools.clone(),
@@ -1046,6 +1160,9 @@ impl Runner {
             removed,
         };
         let run_in_progress = !self.quiescent(&session_ref);
+        if pending.policy == ON_NEXT_VIEW {
+            session.change.reconcile = None;
+        }
         let applies_from_next_run = ready(&session, &pending);
         let answer = json!(RefreshReply::new(
             PendingChange {
@@ -1172,6 +1289,7 @@ impl Runner {
                 policy: request.policy.clone(),
                 plan_identity: identity.clone(),
                 accepted_lineage: session.lineage.clone(),
+                accepted_view_version: None,
                 system: session.launch.bootstrap.system.clone().map(Shared::new),
                 selections: session.launch.selections.clone(),
                 tools: session
@@ -1200,6 +1318,12 @@ impl Runner {
                 system_changed: false,
                 removed: Vec::new(),
             });
+        check_rung(&session, &request.policy, &pending.surfaces())?;
+        if request.policy == ON_NEXT_VIEW {
+            pending.policy = request.policy.clone();
+            pending.accepted_view_version = session.change.rendered_view_version();
+            session.change.reconcile = None;
+        }
         pending.generation = request.generation;
         pending.plan_identity.clone_from(&identity);
         let state = PendingChange {
@@ -1264,11 +1388,13 @@ impl Runner {
             return Err(Refusal::not_owner(None));
         };
         // `notes_until_rebuild` is a policy only a runner declaring `plan_notes` takes.
-        cortexkit_role_llm_runner::plan_notes::check_policy(
-            &request.policy,
-            super::groups_for_harness(&session.harness),
-        )
-        .map_err(Refusal::invalid)?;
+        if request.policy != ON_NEXT_VIEW {
+            cortexkit_role_llm_runner::plan_notes::check_policy(
+                &request.policy,
+                super::groups_for_harness(&session.harness),
+            )
+            .map_err(Refusal::invalid)?;
+        }
         self.live_session(&session_ref, &session)?;
         if let Some(earlier) = session
             .change
@@ -1302,6 +1428,7 @@ impl Runner {
             }
             return Err(Refusal::invalid("generation"));
         }
+        check_rung(&session, &request.policy, &pending.surfaces())?;
         // A note can tell the model of a system-text change only in the owner's own
         // words: a change accepted without a `system_note` needs a new refresh carrying
         // one before it can wait under notes.
@@ -1311,12 +1438,15 @@ impl Runner {
         {
             return Err(Refusal::invalid("system_note"));
         }
-        session
-            .change
-            .pending
-            .as_mut()
-            .expect("pending plan")
-            .policy = request.policy.clone();
+        let accepted_view_version = if request.policy == ON_NEXT_VIEW {
+            session.change.reconcile = None;
+            session.change.rendered_view_version()
+        } else {
+            None
+        };
+        let pending = session.change.pending.as_mut().expect("pending plan");
+        pending.policy = request.policy.clone();
+        pending.accepted_view_version = accepted_view_version;
         let changed = PendingChange {
             generation: request.generation,
             policy: request.policy.clone(),

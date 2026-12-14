@@ -3634,12 +3634,7 @@ impl Runner {
         strict_empty(params)?;
         Ok(match self.owned(binding)? {
             Some(mut record) => {
-                // Sessions admitted before this runner served `session_change` stored
-                // no rungs; every session supports the same ones.
-                record
-                    .baseline
-                    .rungs
-                    .get_or_insert_with(session_change::supported_rungs);
+                record.baseline.rungs = Some(session_change::session_rungs(&record));
                 let failure = session_change::pending_failure(&record);
                 let mut reply = serde_json::to_value(
                     cortexkit_role_llm_runner::baseline::BaselineReply::ready(record.baseline),

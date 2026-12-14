@@ -1057,6 +1057,14 @@ impl Endpoint {
             // that time went when the extension says, and how the request compares with
             // one joined from the session's last request when the extension compared them.
             shim_v4::PI_STEP_RENDERED => {
+                if value["ack_view"] == true {
+                    let version = value["view_version"].as_u64().ok_or("invalid_request")?;
+                    self.runner
+                        .record_request_render(reference, None, Some(version))
+                        .await
+                        .map_err(|_| "shim_unavailable")?;
+                    return Ok(json!({"view_recorded": true}));
+                }
                 crate::logging::step_render(session, &value)?;
                 self.runner.note_hook_time(crate::pi_head::HARNESS, &value);
                 crate::logging::step_render_parts(session, &value);
@@ -1436,6 +1444,12 @@ impl Endpoint {
         }
         self.runner
             .record_answered_output(reference, &answer["limits"]);
+        if let Some(version) = answer["view_version"].as_u64() {
+            answer["ack_view"] = json!(self
+                .runner
+                .needs_view_ack(reference, version)
+                .unwrap_or(true));
+        }
         Ok(answer)
     }
 

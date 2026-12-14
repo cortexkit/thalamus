@@ -547,7 +547,7 @@ export function contextOwners(messages: readonly AgentMessage[], items: readonly
 // had anything to ask the module for (head/asks.ts); one with nothing goes out without
 // asking when the module's last answer said to act on that.
 export type StepOptions = {
-  connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "renderFailed" | "available" | "inOutage" | "outageRecovery">;
+  connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered" | "ackView" | "renderFailed" | "available" | "inOutage" | "outageRecovery">;
   helpers: PiHelpers;
   clean?: () => Promise<Clean>;
   now?: () => number;
@@ -616,6 +616,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   // session's requests come one at a time, so one of each is enough.
   const joiner = createJoiner(helpers.toMessages, withRides);
   let joinedReport: Joined | undefined;
+  let unrecordedView: number | undefined;
   // The request the last step rendered from a plan, with where each message came from
   // (head/media.ts `Provenance`), for its media check; unset when Pi's own messages went
   // out.
@@ -709,6 +710,10 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       if (gathered) gathered.answer = answer;
       timing.wait_ms = now() - asked;
       timing.view_version = Number.isSafeInteger(answer?.view_version) ? answer.view_version : null;
+      if (timing.view_version != null) {
+        if (answer.ack_view === true) unrecordedView = timing.view_version;
+        else if (answer.ack_view === false) unrecordedView = undefined;
+      }
       const exchange = exchangeOf(answer);
       if (exchange) {
         timing.parts_us = { headers: exchange.headers_us, body: exchange.body_us, parse: exchange.parse_us, answer_chars: exchange.chars };
@@ -936,15 +941,28 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       });
     },
     // A rendered request's timing, for the module's log, with how it was built
-    // (`joined`). Sent after the context handler has returned and never awaited, so it
-    // adds no wait to any request; a report that fails is dropped.
-    rendered(report: Parameters<HeadConnection["stepRendered"]>[0]) {
+    // (`joined`). Only a view the module hasn't recorded needs an immediate answer.
+    rendered(report: import("../wire.ts").StepRenderedBody) {
       const joined = joinedReport;
       joinedReport = undefined;
       const sent = joined ? { ...report, joined } : report;
-      setTimeout(() => {
+      const later = () => setTimeout(() => {
         Promise.resolve().then(() => connection.stepRendered(sent)).catch(() => {});
       }, 0);
+      if (report.view_version === null || report.view_version !== unrecordedView || !connection.ackView) {
+        later();
+        return;
+      }
+      const began = performance.now();
+      return connection.ackView(report.view_version).then((reply) => {
+        if (reply?.view_recorded !== true) throw failure("view_unrecorded");
+        unrecordedView = undefined;
+      }).catch(() => {
+        console.warn("Thalamus could not acknowledge the rendered view; sending the request anyway.");
+      }).finally(() => {
+        (sent.parts_us ??= {}).view_ack = Math.round((performance.now() - began) * 1000);
+        later();
+      });
     },
   };
 }

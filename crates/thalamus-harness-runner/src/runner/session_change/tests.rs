@@ -11,6 +11,315 @@ use crate::runner::tests::{send, worker_plan};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+pub(super) fn write_sample(name: &str, value: &Value) {
+    if let Some(dir) = std::env::var_os("THALAMUS_NEXT_VIEW_SAMPLES_DIR") {
+        let path = std::path::PathBuf::from(dir).join(name);
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(value).unwrap()),
+        )
+        .unwrap();
+    }
+}
+
+fn owner_on(harness: &str) -> Binding {
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(harness, "s1");
+    binding.set_folder("/tmp/project");
+    binding
+}
+
+async fn admit_on(f: &Fixture, binding: &Binding, plan: Value) -> String {
+    let mut params = send("first prompt", "first");
+    params["plan"] = plan;
+    f.call(binding, "session.send", params).await.unwrap();
+    let reference = binding.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    reference
+}
+
+fn without_bash() -> Value {
+    let mut plan = worker_plan();
+    plan["composition"]["providers"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|tool| tool["name"] != "bash");
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+#[tokio::test]
+async fn next_view_describe_and_baseline_samples_on_supported_hosts() {
+    for (name, harness, mid_run) in [
+        ("opencode2", host::OPENCODE2, true),
+        ("pi", host::PI, false),
+        ("claude-code", host::CLAUDE_CODE, true),
+    ] {
+        let f = crate::runner::stand_in::fixture_for(harness);
+        let binding = owner_on(harness);
+        f.host.mid_run_apply.store(mid_run, Ordering::SeqCst);
+        admit_on(&f, &binding, worker_plan()).await;
+        let describe = f.call(&binding, "role.describe", json!({})).await.unwrap();
+        let baseline = f
+            .call(&binding, "session.baseline", json!({}))
+            .await
+            .unwrap();
+        let ordered = json!([
+            "on_prefix_rebuild",
+            "on_system_rebuild",
+            "on_history_rebuild",
+            "on_next_view",
+            "immediately"
+        ]);
+        assert_eq!(baseline["baseline"]["rungs"]["tools"], ordered);
+        assert_eq!(baseline["baseline"]["rungs"]["system_text"], ordered);
+        assert_eq!(
+            baseline["baseline"]["session_capabilities"][MID_RUN_APPLY] == true,
+            mid_run
+        );
+        assert!(describe.get("rungs").is_none());
+        write_sample(&format!("{name}-role.describe.json"), &describe);
+        write_sample(&format!("{name}-session.baseline.json"), &baseline);
+    }
+}
+
+#[tokio::test]
+async fn next_view_legacy_requires_a_render_and_uses_the_same_lists_for_acceptance() {
+    let f = fixture();
+    let reference = admit_on(&f, &owner(), worker_plan()).await;
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    session.baseline.rungs = Some(supported_rungs("fallback"));
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+    let refresh = json!({"plan": without_bash(), "policy": ON_NEXT_VIEW, "generation": 1});
+    let listed = f
+        .call(&owner(), "session.baseline", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["baseline"]["rungs"]["tools"], json!(rungs::ALL));
+    let refusal = f
+        .call(&owner(), "session.refresh", refresh.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "rung_unsupported");
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"surface": "tools", "rung": "on_next_view"}))
+    );
+    assert_eq!(
+        serde_json::to_value(f.runner.session(&reference).unwrap().unwrap()).unwrap(),
+        serde_json::to_value(session).unwrap()
+    );
+
+    assert!(f.runner.needs_view_ack(&reference, 5).unwrap());
+    f.runner
+        .record_request_render(&reference, None, Some(5))
+        .await
+        .unwrap();
+    assert!(!f.runner.needs_view_ack(&reference, 5).unwrap());
+    let listed = f
+        .call(&owner(), "session.baseline", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["baseline"]["rungs"]["tools"][3], "on_next_view");
+    let accepted = f.call(&owner(), "session.refresh", refresh).await.unwrap();
+    assert_eq!(accepted["accepted_generation"], 1);
+    assert!(!f.runner.pending_new_view(&reference, 5).unwrap());
+    assert!(f.runner.pending_new_view(&reference, 6).unwrap());
+    let stored = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        stored
+            .change
+            .pending
+            .as_ref()
+            .unwrap()
+            .accepted_view_version,
+        Some(5)
+    );
+    write_sample(
+        "rollback-session-record.json",
+        &serde_json::to_value(stored).unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn next_view_pi_waits_for_a_render_then_offers_the_change_at_run_start() {
+    use super::super::plan_notes::{First, RunStart};
+    let mut f = crate::runner::stand_in::fixture_for(host::PI);
+    f.host.in_place.store(true, Ordering::SeqCst);
+    let binding = owner_on(host::PI);
+    let reference = admit_on(&f, &binding, worker_plan()).await;
+    let first = First::Transcript {
+        mid: Some("first".into()),
+    };
+    f.runner
+        .record_request_render(&reference, Some(first.clone()), Some(1))
+        .await
+        .unwrap();
+    f.call(
+        &binding,
+        "session.refresh",
+        json!({
+            "plan": without_bash(), "policy": rungs::ON_HISTORY_REBUILD, "generation": 1,
+        }),
+    )
+    .await
+    .unwrap();
+    f.call(
+        &binding,
+        "session.refresh_policy",
+        json!({
+            "send_id": "escalate", "policy": ON_NEXT_VIEW, "generation": 1,
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Neither a refused/held view nor the view already in the last request
+    // supplies a newer version to the request's reconcile check.
+    assert!(!f
+        .runner
+        .reconcile_on_first_render(&reference, &first, RunStart::Host, false, Some(1))
+        .await
+        .unwrap());
+    assert!(!f
+        .runner
+        .reconcile_on_first_render(&reference, &first, RunStart::Host, false, None)
+        .await
+        .unwrap());
+    let current = f.runner.surface_in_effect(&reference).await.unwrap();
+    assert_eq!(current["generation"], 0);
+
+    // Pi renders the view after settling this run's surface. It cannot change
+    // the surface of an active run, and the next boundary can use the durable mark.
+    f.runner
+        .record_request_render(&reference, Some(first), Some(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.runner.surface_in_effect(&reference).await.unwrap()["generation"],
+        0
+    );
+    f.host.answer(&f.host.only(), "answer");
+    f.observe(&reference).await;
+    f.restart();
+    f.runner
+        .run_start_reconcile(&reference, None, None, RunStart::Host)
+        .await
+        .unwrap();
+    let offered = f.runner.run_start_surface(&reference).await.unwrap();
+    assert_eq!(offered["generation"], 1, "{offered}");
+    assert_eq!(offered["install"], true);
+    f.runner
+        .confirm_surface(&reference, 1, true, "")
+        .await
+        .unwrap();
+    let event = f
+        .runner
+        .store
+        .events_after(&reference, None, 100)
+        .unwrap()
+        .into_iter()
+        .map(|(_, event)| event)
+        .find(|event| event["event"] == "plan_applied")
+        .unwrap();
+    assert_eq!(event["reason"], "next_view");
+}
+
+#[tokio::test]
+async fn next_view_only_reconciles_a_view_the_compaction_step_can_render() {
+    use super::super::plan_notes::{First, RunStart};
+    use cortexkit_role_compaction::view::{Edit, EditOp, View};
+    let (f, _) = compacting();
+    f.host.in_place.store(true, Ordering::SeqCst);
+    let reference = idle(&f, compacted_plan()).await;
+    let step = || {
+        f.runner
+            .compaction_step(&reference, "unchanged", None, None, None)
+    };
+    step().await.unwrap().unwrap();
+    let fixture = &f;
+    let set_view = |view| async move {
+        fixture
+            .call(&provider(), "session.apply_view", json!({"view": view}))
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        set_view(View::seal(1, Vec::new())).await["answer"],
+        "accepted"
+    );
+    let first = step().await.unwrap().unwrap();
+    let rendered = First::of_plan(&first.plan);
+    f.runner
+        .record_request_render(&reference, Some(rendered.clone()), first.view_version)
+        .await
+        .unwrap();
+    let mut plan = without_bash();
+    plan["compaction_item"] = compacted_plan()["compaction_item"].clone();
+    f.call(
+        &owner(),
+        "session.refresh",
+        json!({"plan": plan, "policy": ON_NEXT_VIEW, "generation": 1}),
+    )
+    .await
+    .unwrap();
+
+    let bad = View::seal(
+        2,
+        vec![Edit::new(
+            2,
+            EditOp::Drop {
+                mid: "missing-entry".into(),
+                part: None,
+            },
+        )],
+    );
+    assert_eq!(set_view(bad).await["answer"], "refused");
+    let prior = step().await.unwrap().unwrap();
+    assert_eq!(prior.view_version, Some(1));
+    assert!(!f
+        .runner
+        .reconcile_on_first_render(
+            &reference,
+            &rendered,
+            RunStart::Host,
+            false,
+            prior.view_version
+        )
+        .await
+        .unwrap());
+
+    assert_eq!(
+        set_view(View::seal(3, Vec::new())).await["answer"],
+        "accepted"
+    );
+    let next = step().await.unwrap().unwrap();
+    assert_eq!(next.view_version, Some(3));
+    assert!(!First::of_plan(&next.plan).rewrites_from(&rendered));
+    assert!(f
+        .runner
+        .reconcile_on_first_render(
+            &reference,
+            &rendered,
+            RunStart::Host,
+            false,
+            next.view_version
+        )
+        .await
+        .unwrap());
+    assert_eq!(
+        f.runner.run_start_surface(&reference).await.unwrap()["generation"],
+        1
+    );
+}
+
 /// The worker plan, naming Magic Context as the session's compaction provider.
 fn compacted_plan() -> Value {
     let mut plan = worker_plan();

@@ -185,6 +185,52 @@ async fn mid_run_applies_a_removal_at_a_history_riding_point() {
 }
 
 #[tokio::test]
+async fn next_view_retries_the_render_with_one_durable_plan_apply() {
+    let mut f = fixture();
+    f.host.held.store(true, Ordering::SeqCst);
+    let run = active(&f, worker_plan()).await;
+    f.runner
+        .record_request_render(&run.reference, None, Some(7))
+        .await
+        .unwrap();
+    refresh(&f, without_bash(), ON_NEXT_VIEW).await;
+    assert!(run.apply(&f, Riding::View(7)).await.is_none());
+    assert_eq!(
+        run.session(&f)
+            .change
+            .pending
+            .unwrap()
+            .accepted_view_version,
+        Some(7)
+    );
+
+    // The host can render the same newer view after a restart. No in-memory
+    // notification is required to decide that request's reconcile point.
+    f.restart();
+    f.runner.background_recovery().await;
+    assert!(run.apply(&f, Riding::View(7)).await.is_none());
+    let applied = run.apply(&f, Riding::View(8)).await.unwrap();
+    assert_eq!(applied.generation, 1);
+    assert!(run.session(&f).change.ride_due);
+
+    // The host's local render failed after the runner answered. A retry uses
+    // the already-applied surface and the same view, and reports only its success.
+    assert_eq!(run.session(&f).change.rendered_view_version(), Some(7));
+    assert!(run.apply(&f, Riding::View(8)).await.is_none());
+    let retry = f.runner.surface_in_effect(&run.reference).await.unwrap();
+    assert_eq!(retry, applied.surface);
+    f.runner
+        .record_request_render(&run.reference, None, Some(8))
+        .await
+        .unwrap();
+    assert_eq!(run.session(&f).change.rendered_view_version(), Some(8));
+    let events = run.applied_events(&f);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["reason"], "mid_run_next_view");
+    super::tests::write_sample("plan_applied.json", &events[0]);
+}
+
+#[tokio::test]
 async fn mid_run_applies_system_text_on_proven_cache_expiry_without_moving_the_floor() {
     let f = fixture();
     let run = active(&f, worker_plan()).await;

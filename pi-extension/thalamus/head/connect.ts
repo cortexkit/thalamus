@@ -13,6 +13,7 @@ import type {
 } from "../wire.ts";
 
 const OPEN_DEADLINE_MS = 5_000;
+const VIEW_ACK_MS = 200;
 // An attach waits in the module for the session's lock (up to 10 s) and the store (up to
 // 5 s), and a first attach fetches the plan. A shorter deadline here gives up on an
 // attach the module then completes. The module stops a Pi that hasn't attached 30 s
@@ -301,6 +302,7 @@ export type HeadConnection = {
   stepRefused(payload: StepRefusedBody): Promise<unknown>;
   renderFailed(payload: RenderFailedBody): Promise<RenderFailedAnswer>;
   stepRendered(payload: StepRenderedBody): Promise<unknown>;
+  ackView?(version: number): Promise<{ view_recorded?: boolean }>;
   marker(payload: Record<string, never>): Promise<MarkerAnswer>;
   reopen(): Promise<OpenState>;
   // Whether the module's latest open answer declared block order (`block_order`): only
@@ -654,6 +656,8 @@ export function createHeadConnector({
     renderFailed: (payload) => routePath("/pi/step/render_failed", payload, deadlineMs, "once"),
     // How long a model request's render took, for the module's log.
     stepRendered: (payload) => queue ? report("rendered", payload) : routePath("/pi/step/rendered", payload),
+    ackView: (version) => routePath("/pi/step/rendered", { ack_view: true, view_version: version },
+      VIEW_ACK_MS, "once", now() + VIEW_ACK_MS),
     // The text, checkpoint and cut of the compaction marker the module asked Pi to write.
     marker: (payload) => routePath("/pi/marker", payload),
     // A fresh open of the same session. The module keeps the session credential,

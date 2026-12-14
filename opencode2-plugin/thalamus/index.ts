@@ -73,6 +73,7 @@ const REPLY_MARGIN_MS = 30_000;
 // crates/thalamus-harness-module/src/head_tools/durable.rs).
 const TOOL_OUTCOME_UNKNOWN = "this call may have run; check its effects before repeating it";
 const ROUTE_MS = 10_000;
+const VIEW_ACK_MS = 200;
 // How long the plugin waits out a module outage. The plugin's link is the holder's listener,
 // which stays the same while module instances come and go behind it, so waiting for the
 // module is sending again on that link. Once a request fails with a refused or lost
@@ -575,6 +576,10 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
   }
   const call = (async (path: Route, body: unknown, ms = ROUTE_MS) => {
     const fields = body !== null && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : undefined;
+    if (path === "/oc2/step/rendered" && fields?.ack_view === true) {
+      // The request is already rendered. A bookkeeping attempt never waits for the outbox.
+      return attempt(path, JSON.stringify(withRequestId(body)), VIEW_ACK_MS);
+    }
     const id = typeof fields?.session_id === "string" ? fields.session_id : undefined;
     const session = outboxDir !== undefined ? id : undefined;
     const step = path === "/oc2/surface" && fields?.step === true;
@@ -771,6 +776,7 @@ export function createThalamus({
   // tools or plan, and only for the sessions asked most lately.
   type RunFacts = Pick<Surface, "turn_notes" | "plan_notes" | "cache" | "limits">;
   const lastAsked = new Map<string, RunFacts>();
+  const unrecordedView = new Map<string, number>();
   const LAST_ASKED_KEPT = 256;
   const keepAsked = (session: string, surface: Surface) => {
     lastAsked.delete(session);
@@ -1152,6 +1158,21 @@ export function createThalamus({
       }
       throw error;
     }
+    let ackUs: number | undefined;
+    if (!fork && !timing.fork && timing.view_version !== null
+      && unrecordedView.get(event.sessionID) === timing.view_version) {
+      const began = performance.now();
+      try {
+        const answer = await call("/oc2/step/rendered", {
+          session_id: event.sessionID, ack_view: true, view_version: timing.view_version,
+        });
+        if (answer?.view_recorded !== true) throw failure("view_unrecorded");
+        unrecordedView.delete(event.sessionID);
+      } catch {
+        console.warn("Thalamus could not acknowledge the rendered view; sending the request anyway.");
+      }
+      ackUs = Math.round((performance.now() - began) * 1000);
+    }
     // Sent after the hook has returned and never awaited, so the report holds no request
     // up; a report that fails is dropped. The only part of a render the plugin reuses from
     // an earlier request is the rows kept below a compaction marker (`keptBelow`), and
@@ -1162,6 +1183,7 @@ export function createThalamus({
       view_version: timing.view_version, cached: timing.cached,
     };
     if (timing.parts_us) report.parts_us = timing.parts_us;
+    if (ackUs !== undefined) (report.parts_us ??= {}).view_ack = ackUs;
     if (timing.numbers) report.numbers = timing.numbers;
     if (timing.asked) report.asked = timing.asked;
     if (recordDir !== undefined) {
@@ -1268,6 +1290,10 @@ export function createThalamus({
     }
     // A fork's request is rebuilt from its head's and never joined: it keeps nothing.
     asks.sent(event.sessionID, decided, surface.fork ? undefined : surface.asks, route);
+    if (!surface.fork && Number.isSafeInteger(surface.view_version)) {
+      if (surface.ack_view === true) unrecordedView.set(event.sessionID, surface.view_version!);
+      else if (surface.ack_view === false) unrecordedView.delete(event.sessionID);
+    }
     if (surface.fork) lastAsked.delete(event.sessionID);
     else keepAsked(event.sessionID, surface);
     // A short answer: the module found the kept request still leads this one, and left

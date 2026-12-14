@@ -202,6 +202,7 @@ pub fn large_change(session: &mut SessionRecord, n: usize) {
             digest: Some(super::plan_notes::item_digest(&first)),
         }),
         run_id: Some("prior-run".into()),
+        view_version: None,
     });
     session.change.refreshes = (0..10).map(|generation| super::session_change::AcceptedRefresh {
         generation, plan_identity: format!("prior-plan-{generation}"), policy: "notes_until_rebuild".into(),

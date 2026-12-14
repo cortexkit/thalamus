@@ -18,6 +18,7 @@ impl super::ClaudeCodeHost {
         session_ref: &str,
         history: Option<&crate::neutral::session::HistoryChange>,
         cache_expired: bool,
+        view_version: Option<u64>,
         entries: &[String],
     ) -> Result<bool, crate::runner::Refusal> {
         let Some(runner) = self.runner() else {
@@ -43,9 +44,15 @@ impl super::ClaudeCodeHost {
                 .is_some_and(before_run_start)
                 .then_some(crate::runner::Riding::History)
         };
-        let Some(riding) = riding else {
-            return Ok(false);
+        let view = match view_version {
+            Some(version) if runner.pending_new_view(session_ref, version)? => {
+                Some(crate::runner::Riding::View(version))
+            }
+            _ => None,
         };
+        if riding.is_none() && view.is_none() {
+            return Ok(false);
+        }
         let Some(run) = runner.active_run_id(session_ref) else {
             return Ok(false);
         };
@@ -67,16 +74,18 @@ impl super::ClaudeCodeHost {
         let Some(newest) = stored else {
             return Ok(false);
         };
-        let Some(applied) = runner
-            .apply_mid_run(session_ref, &run, newest, riding)
-            .await?
-        else {
-            return Ok(false);
-        };
-        self.install_in_request(&session, &applied.surface["tools"]);
-        tracing::info!(target: "claude_code", session = %session_ref, run_id = %run,
-            generation = applied.generation, ?riding,
-            "a pending plan change applied mid-run; the request renders under it");
-        Ok(true)
+        for riding in [view, riding].into_iter().flatten() {
+            if let Some(applied) = runner
+                .apply_mid_run(session_ref, &run, newest, riding)
+                .await?
+            {
+                self.install_in_request(&session, &applied.surface["tools"]);
+                tracing::info!(target: "claude_code", session = %session_ref, run_id = %run,
+                    generation = applied.generation, ?riding,
+                    "a pending plan change applied; the request renders under it");
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }

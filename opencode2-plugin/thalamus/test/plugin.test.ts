@@ -493,6 +493,38 @@ test("a request carries the module's rides after their calls' results", async ()
   assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface")!.body.step, true);
 });
 
+test("OpenCode acknowledges the view only after the new surface renders successfully", async () => {
+  const views: unknown[] = [];
+  const reports: Record<string, unknown>[] = [];
+  const ctx = context();
+  const endpoint = module({
+    "/oc2/surface": () => ({ ...plan, view_version: 4, ack_view: views.length === 0 }),
+    "/oc2/step/rendered": (body: Record<string, unknown>) => {
+      if (body.ack_view === true) {
+        views.push(body.view_version);
+        return { view_recorded: true };
+      }
+      reports.push(body);
+      return {};
+    },
+  });
+  const thalamus = createThalamus({ call: endpoint.call });
+  const event = (tools: object) => request({ sessionID: "ses_1", tools, messages: [] });
+  await assert.rejects(thalamus.context(ctx, event({})), /thalamus_plan_tools_unregistered/);
+  assert.deepEqual(views, []);
+  const retry = event({ board: {} });
+  await thalamus.context(ctx, retry);
+  assert.ok(JSON.stringify(retry.system).includes(plan.system_text));
+  assert.deepEqual(views, [4]);
+  await thalamus.context(ctx, event({ board: {} }));
+  assert.deepEqual(views, [4]);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const ackUs = (reports[0].parts_us as Record<string, number>).view_ack;
+  assert.ok(Number.isFinite(ackUs));
+  assert.equal((reports[1].parts_us as Record<string, number> | undefined)?.view_ack, undefined);
+  console.log(`OpenCode view acknowledgement: ${ackUs} µs (stand-in module)`);
+});
+
 test("an Anthropic request leaves out reasoning Anthropic didn't sign", async () => {
   // After a model switch OpenCode hands the earlier model's reasoning on without its
   // signature; it would go out as thinking with an empty signature.

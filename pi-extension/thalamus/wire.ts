@@ -174,6 +174,7 @@ export type StepAnswer = {
   // The step's refusal code, such as `compaction_unavailable`.
   refused?: string;
   view_version?: number;
+  ack_view?: boolean;
   // The plan generation the request goes out under, which a later request's `held`
   // names.
   generation?: number;

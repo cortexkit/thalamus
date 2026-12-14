@@ -2357,7 +2357,7 @@ impl Runner {
             ),
         };
         // The change rungs this session supports, stated from admission on.
-        baseline.rungs = Some(super::session_change::supported_rungs());
+        baseline.rungs = Some(super::session_change::supported_rungs(binding.harness()));
         super::session_change::declare_mid_run_apply(
             &mut baseline,
             binding.harness(),

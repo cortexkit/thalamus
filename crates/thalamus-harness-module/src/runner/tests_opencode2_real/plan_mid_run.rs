@@ -424,6 +424,61 @@ async fn real_opencode2_mid_run_plan_waits_when_the_first_change_is_in_the_lookb
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_mid_run_plan_applies_at_the_next_view_even_when_it_keeps_history() {
+    let setup = Setup::start(true, false).await;
+    let original = request(&setup.rig, 1).await;
+    setup
+        .rig
+        .call(
+            &setup.owner,
+            "session.refresh_policy",
+            json!({
+                "send_id": "escalate", "generation": GENERATION, "policy": "on_next_view",
+            }),
+        )
+        .await;
+    let waiting = setup
+        .rig
+        .call(&setup.owner, "session.baseline", json!({}))
+        .await;
+    assert_eq!(
+        waiting["baseline"]["pending"]["policy"], "on_next_view",
+        "{waiting}"
+    );
+    setup.release_tool().await;
+    let next = request(&setup.rig, 2).await;
+    let history = |request: &Value| {
+        request["body"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] != "system")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(history(&next), history(&original));
+    assert!(next["body"]["messages"].to_string().contains(SUMMARY));
+    assert_surface(&next, true);
+    let session = setup
+        .rig
+        .runner
+        .session(&setup.owner.session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.baseline.applied_generation, GENERATION);
+    assert_eq!(
+        session.change.last_request.as_ref().unwrap().view_version,
+        Some(1)
+    );
+    let ack_us = std::fs::read_to_string(setup.rig.root.join("rendered-view-ack-us")).unwrap();
+    println!("OpenCode 2.5.1 real view-landing acknowledgement: {ack_us} µs");
+    setup.rig.model_hold(false);
+    setup.end().await;
+    setup.rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.6 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_mid_run_plan_request_matches_after_the_durable_write_and_restart() {
     let uninterrupted = Setup::start(false, false).await;

@@ -100,6 +100,41 @@ test("each rendered request reports its timing once, and the request never waits
   assert.deepEqual(sent, [{ elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: null, cached: false }]);
 });
 
+test("Pi acknowledges a newly rendered view, retries a lost ack, and leaves later renders unblocked", async () => {
+  const views: number[] = [];
+  const reports: StepRenderedBody[] = [];
+  const connection = fake<HeadConnection>({
+    step: async () => ({ per_request: true, view_version: 2, ack_view: views.length < 2 }),
+    stepRefused: async () => ({}),
+    stepRendered: async (report: StepRenderedBody) => { reports.push(report); },
+    ackView: async (version: number) => {
+      views.push(version);
+      if (views.length === 1) throw Error("link unavailable");
+      return { view_recorded: true };
+    },
+    available: async () => {},
+    inOutage: () => false,
+    outageRecovery: () => ({ count: 0, elapsedMs: 0 }),
+  });
+  const window = createWindow({ step: () => createStep({ connection, helpers: { toMessages: () => [] },
+    clean: async () => (text) => text }) });
+  const pi = fakePi();
+  registerWindow(pi, { head: { session: () => fake<HeadSession>({ connection, initial: {} }) }, create: () => window });
+  const ctx = { sessionManager: new FakeSessionManager(chain(3)), abort() { assert.fail("the ack cannot stop the turn"); } };
+  const messages = [{ role: "user", content: "hi" }];
+  assert.deepEqual(await pi.emit("context", { messages }, ctx), [undefined]);
+  assert.deepEqual(views, [2]);
+  assert.deepEqual(await pi.emit("context", { messages }, ctx), [undefined]);
+  assert.deepEqual(views, [2, 2]);
+  assert.deepEqual(await pi.emit("context", { messages }, ctx), [undefined]);
+  assert.deepEqual(views, [2, 2]);
+  await tick();
+  assert.equal(reports.length, 3);
+  assert.equal(typeof reports[1].parts_us?.view_ack, "number");
+  assert.equal(reports[2].parts_us?.view_ack, undefined);
+  console.log(`Pi view acknowledgement: ${reports[1].parts_us!.view_ack} µs (stand-in module)`);
+});
+
 // Every request asks the module, even after an answer said the run's requests needn't
 // (head/step.ts): that answer leaves Pi's messages as Pi built them.
 test("every request asks the module, and an answer with nothing to render leaves Pi's messages", async () => {

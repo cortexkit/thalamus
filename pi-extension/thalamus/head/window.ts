@@ -16,7 +16,7 @@ import { failure } from "../shim/deadline.ts";
 export type Renderer = {
   render(event: { messages?: AgentMessage[] } | undefined, manager: EntryReader, timing?: Timing, model?: string):
     Promise<AgentMessage[] | undefined> | undefined;
-  rendered(report: StepRenderedBody): void;
+  rendered(report: StepRenderedBody): void | Promise<void>;
 };
 export type WindowOptions = {
   // Makes the session's renderer, whose `render(manager)` answers undefined for a
@@ -36,7 +36,7 @@ export function createWindow({ step, wrote, onError = () => {} }: WindowOptions)
     // module and the view it rendered from; `model` is the id of the request's model.
     render: (event: { messages?: AgentMessage[] } | undefined, manager: EntryReader, timing?: Timing, model?: string) =>
       renderer?.render(event, manager, timing, model),
-    // A rendered request's timing, reported to the module without waiting on it.
+    // A rendered request's timing, and any acknowledgement its view still needs.
     rendered: (report: StepRenderedBody) => renderer?.rendered(report),
     // A turn ended: Pi wrote the turn's entries. Never awaited by Pi, so a slow module
     // holds no turn up. A call that fails is not lost work: the module also reads the
@@ -58,7 +58,7 @@ export type Head = { session(id: string | undefined): HeadSession | undefined };
 export type ActiveWindow = {
   render(event: { messages?: AgentMessage[] } | undefined, manager: SessionManager, timing?: Timing, model?: string):
     Promise<AgentMessage[] | undefined> | undefined;
-  rendered?(report: StepRenderedBody): void;
+  rendered?(report: StepRenderedBody): void | Promise<void>;
   turnEnd(): void;
   close(): void;
 };
@@ -95,8 +95,8 @@ export function registerWindow(pi: ExtensionAPI,
   // the refusal's fixed code, never an error's text.
   // A step of a session that doesn't compact waits for the module's answer too, which
   // renders it as Pi built it (head/step.ts).
-  // Each request's render is timed from the handler's entry to its return, and reported
-  // once the request is rendered, never awaited, so the report holds no request up.
+  // Each request's render is timed and reported. The handler waits only for the
+  // bounded acknowledgement of a view not yet recorded by the module.
   const refuse = (ctx: ExtensionContext, error: unknown) => {
     onError(error);
     ctx.abort();
@@ -109,7 +109,7 @@ export function registerWindow(pi: ExtensionAPI,
     const started = now();
     const timing: Timing = { wait_ms: 0, view_version: null };
     const report = (messages: AgentMessage[] | undefined) => {
-      window.rendered?.({
+      const ack = window.rendered?.({
         elapsed_ms: now() - started, wait_ms: timing.wait_ms!,
         entries: (messages ?? event?.messages ?? []).length,
         // The renderer renders each request afresh; it never reuses an earlier one.
@@ -123,7 +123,8 @@ export function registerWindow(pi: ExtensionAPI,
       const sent = messages ?? event?.messages;
       if (!sent) return undefined;
       const clean = unmarked(sent);
-      return messages || clean !== sent ? { messages: clean } : undefined;
+      const output = messages || clean !== sent ? { messages: clean } : undefined;
+      return ack ? ack.then(() => output) : output;
     };
     let rendered: Promise<AgentMessage[] | undefined> | undefined;
     try {

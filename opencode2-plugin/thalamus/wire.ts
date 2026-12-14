@@ -153,6 +153,7 @@ export type Surface = {
   // and the answer is the full one.
   held?: { same: true; tail: PlanItem[]; rides?: Record<string, Ride[]> } | { same: false; why: string };
   view_version?: number;
+  ack_view?: boolean;
   // The lowering rules the plan's view renders by (`StepPlan::render_epoch`): the ones
   // it was first served under. Absent with no plan.
   render_epoch?: number;
@@ -336,7 +337,7 @@ export type Routes = {
   "/oc2/rows": { body: RowsBody; answer: RowsAnswer };
   "/oc2/step/refused": { body: StepRefusedBody; answer: unknown };
   "/oc2/step/render_failed": { body: RenderFailedBody; answer: RenderFailedAnswer };
-  "/oc2/step/rendered": { body: StepRenderedBody; answer: unknown };
+  "/oc2/step/rendered": { body: StepRenderedBody | { session_id: string; ack_view: true; view_version: number }; answer: { view_recorded?: boolean } };
   "/oc2/outbox": { body: OutboxBody; answer: OutboxAnswer };
   "/oc2/routing": { body: RoutingBody; answer: RoutingAnswer };
 };

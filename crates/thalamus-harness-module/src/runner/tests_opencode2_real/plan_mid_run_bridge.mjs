@@ -5,11 +5,16 @@ import { createClient, linkFromEnv, outboxDirOf, setupWith } from "__THALAMUS_PL
 const directory = "__OBSERVATION_DIR__";
 
 async function observe(url, options) {
+  const ack = url.endsWith("/oc2/step/rendered") && JSON.parse(options.body).ack_view === true;
+  const ackStarted = ack ? performance.now() : 0;
   if (url.endsWith("/oc2/tools/execute") && JSON.parse(options.body).call_id === "call_mid_run_after") {
     writeFileSync(join(directory, "removed-call-reached-bridge"), "");
   }
   const reply = await fetch(url, options);
   if (!reply.ok) return reply;
+  if (ack && (await reply.clone().json()).view_recorded === true) {
+    writeFileSync(join(directory, "rendered-view-ack-us"), String(Math.round((performance.now() - ackStarted) * 1000)));
+  }
   if (url.endsWith("/oc2/surface") && existsSync(join(directory, "cut-armed"))) {
     const answer = await reply.clone().json();
     if (answer.accepted === false && answer.reason === "shim_unavailable") {

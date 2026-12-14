@@ -458,6 +458,7 @@ impl GatewaySessions for Sessions {
         _session_ref: &str,
         history: Option<&crate::neutral::session::HistoryChange>,
         cache_expired: bool,
+        _view_version: Option<u64>,
         entries: &[String],
     ) -> bool {
         self.mid_run_asks.lock().unwrap().push((

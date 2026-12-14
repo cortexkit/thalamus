@@ -498,6 +498,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::plan_mid_run::real_opencode2_mid_run_plan_applies_at_the_first_history_change",
     "thalamus-harness-module runner::tests_opencode2_real::plan_mid_run::real_opencode2_mid_run_plan_request_matches_after_the_durable_write_and_restart",
     "thalamus-harness-module runner::tests_opencode2_real::plan_mid_run::real_opencode2_mid_run_plan_waits_when_the_first_change_is_in_the_lookback",
+    "thalamus-harness-module runner::tests_opencode2_real::plan_mid_run::real_opencode2_mid_run_plan_applies_at_the_next_view_even_when_it_keeps_history",
     "thalamus-harness-module runner::tests_opencode2_real::plan_note_undo::real_opencode2_plan_note_undo_preserves_the_request_prefix",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_holds_system_and_tool_changes",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_change_applies_a_waiting_plan_change",

@@ -1201,11 +1201,12 @@ impl Endpoint {
                                 crate::runner::plan_notes::rides(history, markers)
                             });
                         self.runner
-                            .reconcile_on_first_change(
+                            .reconcile_on_first_render(
                                 reference,
                                 &rendered,
                                 crate::runner::plan_notes::RunStart::Runner,
                                 rides,
+                                surface["view_version"].as_u64(),
                             )
                             .await
                             .map_err(|_| "shim_unavailable")?
@@ -1219,7 +1220,7 @@ impl Endpoint {
                     // runner makes it durable first; the compaction step then runs again on
                     // the new surface, riding `surface_change`, before the request goes out.
                     let mut applied_mid_run = false;
-                    if !first && !resuming && surface["install"] != true {
+                    if !first && surface["install"] != true {
                         let riding = planned.as_ref().and_then(|planned| {
                             if planned.history.as_ref().is_some_and(|history| {
                                 crate::runner::plan_notes::rides(history, markers)
@@ -1236,6 +1237,16 @@ impl Endpoint {
                             } else {
                                 None
                             }
+                        });
+                        let riding = riding.filter(|_| !resuming).or_else(|| {
+                            surface["view_version"]
+                                .as_u64()
+                                .filter(|&version| {
+                                    self.runner
+                                        .pending_new_view(reference, version)
+                                        .unwrap_or(true)
+                                })
+                                .map(crate::runner::Riding::View)
                         });
                         let run = self.runner.active_run_id(reference);
                         let step = value["newest"].as_str().filter(|mid| !mid.is_empty());
@@ -1479,6 +1490,12 @@ impl Endpoint {
                         .await
                         .map_err(|_| "shim_unavailable")?;
                 }
+                if let Some(version) = surface["view_version"].as_u64() {
+                    surface["ack_view"] = json!(self
+                        .runner
+                        .needs_view_ack(reference, version)
+                        .unwrap_or(true));
+                }
                 self.runner
                     .record_answered_output(reference, &surface["limits"]);
                 Ok(surface)
@@ -1660,6 +1677,14 @@ impl Endpoint {
             // with whether to plan the step again.
             STEP_RENDER_FAILED => self.runner.render_failed_answer(reference, &value).await,
             STEP_RENDERED => {
+                if value["ack_view"] == true {
+                    let version = value["view_version"].as_u64().ok_or("invalid_request")?;
+                    self.runner
+                        .record_request_render(reference, None, Some(version))
+                        .await
+                        .map_err(|_| "shim_unavailable")?;
+                    return Ok(json!({"view_recorded": true}));
+                }
                 crate::logging::step_render(session, &value)?;
                 self.runner.note_hook_time(super::HARNESS, &value);
                 crate::logging::step_render_parts(session, &value);
