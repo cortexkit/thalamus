@@ -170,7 +170,7 @@ export CK_BUS_BIN
 # model as the kit, but runs its own test and needs no published-kit case selection.
 if [[ -n ${THALAMUS_AROUND_MESSAGE_CAPTURE:-} ]]; then
     # Cargo runs the test from the mirrored probe directory. Resolve a relative output
-    # against the real checkout so return_paths can carry it back after the mirror is gone.
+    # against the real checkout so the output can be recovered after the mirror is gone.
     if [[ $THALAMUS_AROUND_MESSAGE_CAPTURE != /* ]]; then
         export THALAMUS_AROUND_MESSAGE_CAPTURE="$root/$THALAMUS_AROUND_MESSAGE_CAPTURE"
     fi

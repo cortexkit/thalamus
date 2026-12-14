@@ -132,25 +132,14 @@ pub(super) async fn capture(output: &Path) -> Result<(), HarnessError> {
     }
 
     let turns = retained_turns(&instance, &[&first, &second]).await?;
-    record_turn(
-        &recorder,
-        1,
-        &first,
-        first_start,
-        first_mid,
-        &first_steps,
-        &turns,
-        &[7, 8, 9, 10],
-    )?;
+    record_turn(&recorder, 1, first_start, first_mid, &first_steps, &turns)?;
     record_turn(
         &recorder,
         2,
-        &second,
         second_start,
         second_mid,
         &second_steps,
         &turns,
-        &[11, 12, 13],
     )?;
 
     println!("AROUND_MESSAGE_FIRST_MID {first_mid}");
@@ -350,13 +339,17 @@ async fn retained_turns(
 fn record_turn(
     recorder: &Recorder,
     turn: usize,
-    run: &str,
     start_message: &str,
     first_reply: &str,
     steps: &[String],
     events: &[TurnEvent],
-    positions: &[usize],
 ) -> Result<(), HarnessError> {
+    let first_position = match turn {
+        1 => 7,
+        2 => 11,
+        _ => return Err(error(format!("unknown capture turn {turn}"))),
+    };
+    let positions: Vec<usize> = (first_position..first_position + steps.len() + 2).collect();
     assert_eq!(positions.len(), steps.len() + 2);
     let ended = events
         .iter()
@@ -368,7 +361,7 @@ fn record_turn(
         })
         .ok_or_else(|| {
             error(format!(
-                "missing turn_ended for {run} with start {start_message} and reply {first_reply}"
+                "missing turn_ended for turn {turn} with start {start_message} and reply {first_reply}"
             ))
         })?;
     let ended_body: Value = serde_json::from_str(&ended.body).map_err(error)?;
