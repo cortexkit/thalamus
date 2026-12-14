@@ -152,6 +152,97 @@ async fn a_lapsed_cache_at_a_runs_start_applies_the_change() {
     assert_eq!(applied_generation(&f).await, 1);
 }
 
+#[tokio::test]
+async fn a_lapsed_opencode_cache_is_proven_across_equivalent_default_variants() {
+    let (f, reference) = idle_session().await;
+    deferred(&f, 1).await;
+    let now = f.runner.now();
+    edit_session(&f, &reference, |session| {
+        session.head_selection.current = Some(crate::runner::head_selection::Choice {
+            provider: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+            variant: Some("default".into()),
+            at_ms: now,
+        });
+    });
+    assert_eq!(
+        f.runner
+            .route_account_reply(
+                &reference,
+                &json!({"op": "report", "report": {"kind": "cache_touch",
+                    "at": now, "ttl_ms": 300_000, "source": "response"}}),
+            )
+            .await,
+        json!({"choice": null})
+    );
+    let touch = f.runner.cache_facts(&reference).unwrap().touch.unwrap();
+    assert_eq!(touch.model.unwrap().variant.as_deref(), Some("default"));
+
+    // OpenCode treats an omitted variant as the same selection as explicit `default`.
+    edit_session(&f, &reference, |session| {
+        session.head_selection.current.as_mut().unwrap().variant = None;
+    });
+    f.clock.fetch_add(301_000, Ordering::SeqCst);
+    f.runner
+        .run_start_reconcile(&reference, Some(ROUTE), Some("system"), RunStart::Runner)
+        .await
+        .unwrap();
+
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        session.change.reconcile.as_ref().map(|r| r.reason.as_str()),
+        Some("cache_lapsed")
+    );
+    assert!(boundary(&f, &reference).await);
+    assert_eq!(applied_generation(&f).await, 1);
+}
+
+#[tokio::test]
+async fn a_warm_touch_delays_plan_reconcile_until_its_lifetime_passes_after_warming_stops() {
+    let (f, reference) = idle_session().await;
+    deferred(&f, 1).await;
+    let now = f.runner.now();
+    let start = || {
+        f.runner
+            .run_start_reconcile(&reference, Some(ROUTE), Some("system"), RunStart::Runner)
+    };
+    let touch = |at, source| {
+        assert!(f.runner.take_cache_report(
+            &reference,
+            &json!({"kind": "cache_touch", "at": at, "ttl_ms": 300_000, "source": source})
+        ));
+    };
+    touch(now, "response");
+    f.clock.store(now + 240_000, Ordering::SeqCst);
+    touch(now + 240_000, "warm");
+
+    f.clock.store(now + 301_000, Ordering::SeqCst);
+    start().await.unwrap();
+    assert!(!boundary(&f, &reference).await, "the warm extended the TTL");
+
+    let stopped = now + 420_000;
+    f.clock.store(stopped, Ordering::SeqCst);
+    assert!(f.runner.take_cache_report(
+        &reference,
+        &json!({"kind": "cache_warm_stopped", "at": stopped, "reason": "count-cap"})
+    ));
+    start().await.unwrap();
+    assert!(
+        !boundary(&f, &reference).await,
+        "stopping warming did not expire the last warm touch"
+    );
+
+    f.clock.store(now + 541_000, Ordering::SeqCst);
+    start().await.unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        session.change.reconcile.as_ref().map(|r| r.reason.as_str()),
+        Some("cache_lapsed")
+    );
+    assert!(boundary(&f, &reference).await);
+    assert_eq!(applied_generation(&f).await, 1);
+}
+
 /// A run whose first request already differs from the last one at its first history
 /// message applies the change there; one that keeps it doesn't.
 #[tokio::test]

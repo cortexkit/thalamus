@@ -724,6 +724,45 @@ async fn a_touch_on_another_model_proves_no_expiry() {
     assert!(f.runner.cache_expired(&reference, now));
 }
 
+#[tokio::test]
+async fn a_markerless_response_does_not_replace_a_cache_touch() {
+    let f = declared();
+    let reference = session_ref();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    session.head_selection.current = Some(crate::runner::head_selection::Choice {
+        provider: LISTED.into(),
+        model: "claude-opus-5-5".into(),
+        variant: None,
+        at_ms: f.runner.now(),
+    });
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+
+    report(
+        &f,
+        json!({"kind": "cache_touch", "at": 1_000, "ttl_ms": 3_600_000, "source": "response"}),
+    )
+    .await;
+    report(
+        &f,
+        json!({"kind": "cache_touch", "at": 2_000, "ttl_ms": 0, "source": "response"}),
+    )
+    .await;
+    assert!(
+        !f.runner.cache_expired(&reference, 2_001),
+        "the markerless response cannot expire the earlier cached prefix"
+    );
+    assert!(f.runner.cache_expired(&reference, 3_601_001));
+}
+
 /// A session that expires drops its cache facts, so the map holds only sessions that may
 /// still run; another session's facts stay.
 #[tokio::test]

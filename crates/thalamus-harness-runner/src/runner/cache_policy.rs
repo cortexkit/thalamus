@@ -428,10 +428,36 @@ impl Runner {
         let Some(touch) = self.cache_facts(session_ref).and_then(|facts| facts.touch) else {
             return false;
         };
-        touch.model == self.serving_model(session_ref)
-            && touch
-                .expires_at()
-                .is_some_and(|expires_at| now_ms > expires_at)
+        if touch
+            .expires_at()
+            .is_none_or(|expires_at| now_ms <= expires_at)
+        {
+            return false;
+        }
+        let serving = self.serving_model(session_ref);
+        if touch.model == serving {
+            return true;
+        }
+        let (Some(touched), Some(serving)) = (touch.model, serving) else {
+            return false;
+        };
+        // OpenCode 2 stores an omitted variant as `default` but reports it to the
+        // runner as absent. Either spelling identifies the same selection.
+        touched.provider == serving.provider
+            && touched.model == serving.model
+            && matches!(
+                (touched.variant.as_deref(), serving.variant.as_deref()),
+                (Some("default"), None) | (None, Some("default"))
+            )
+            && self
+                .store
+                .snapshot(session_ref, |tx| {
+                    tx.session_projection::<(String, serde::de::IgnoredAny)>(&[
+                        "$.harness",
+                        "$.lineage",
+                    ])
+                })
+                .is_ok_and(|session| session.is_some_and(|(harness, _)| harness == host::OPENCODE2))
     }
 
     /// The model serving the session's model requests now: its active run's, else the
@@ -588,6 +614,11 @@ impl Runner {
                         "a malformed cache_touch report was dropped");
                     return true;
                 };
+                // A zero lifetime means the request carried no cache markers. It did
+                // not touch the cache and says nothing about the previous touch.
+                if touch.lifetime == Lifetime::Ms(0) {
+                    return true;
+                }
                 touch.model = self.serving_model(session_ref);
                 let mut sessions = self
                     .store
