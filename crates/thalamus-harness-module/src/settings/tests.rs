@@ -23,6 +23,13 @@ fn pi_on_demand_limits_are_optional_positive_settings() {
 #[test]
 fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     let generated = schema();
+    if let Some(output) = std::env::var_os("THALAMUS_WRITE_SETTINGS_SCHEMA") {
+        std::fs::write(
+            output,
+            format!("{}\n", serde_json::to_string_pretty(&generated).unwrap()),
+        )
+        .unwrap();
+    }
     let file = include_bytes!("../../settings/thalamus-harness.schema.json");
     let committed: Value = serde_json::from_slice(file).unwrap();
     assert_eq!(generated, committed);
@@ -35,11 +42,11 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:69ad7053be16162ce47208bd0b0e105dd47d9b473132c146036515c83cae4232"
+        "sha256:e802117b3ba13a2bbbd95a11ad21b86c5129e3b0b14c0f604973d2c5cca6695a"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:3d5fddfdc6622fb3155d2e07e8baa18dafafb31c9a481a3f846cb56db16a3a8f"
+        "sha256:ba86b8654186461ad1eae3cdceaa3d587573f124adb667441483c95c9be31896"
     );
 }
 
@@ -100,8 +107,7 @@ fn settings_levels_match_the_desktop_switch_map() {
         ("/claude_code/enabled", "simple"),
         ("/claude_code/fork_tools", "advanced"),
         ("/antigravity", "simple"),
-        ("/antigravity/enabled", "simple"),
-        ("/antigravity/gateway", "expert"),
+        ("/antigravity/enabled", "expert"),
     ]
     .into_iter()
     .map(|(path, level)| (path.to_owned(), level.to_owned()))

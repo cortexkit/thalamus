@@ -31,7 +31,7 @@ fn review_applies_user_overlay_to_defaults_without_reading_the_snapshot_path() {
         json!({
             "carry_containment": true,
             "claude_code": {"enabled": true, "fork_tools": true},
-            "antigravity": {"enabled": false, "gateway": true},
+            "antigravity": {"enabled": false},
             "opencode2": {"enabled": true, "fork_tools": true, "drain_max_minutes": 10,
                           "env": {}, "enabled_providers": ["z-provider", "a-provider"],
                           "worker_server": false},

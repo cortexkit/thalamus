@@ -99,6 +99,8 @@ async fn send_body(
 
 #[tokio::test]
 async fn config_gate_schema_and_review_are_served_on_the_control_channel() {
+    let output =
+        std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_SURFACES").map(std::path::PathBuf::from);
     let (mut daemon, mut module) = tokio::io::duplex(128 * 1024);
     let (tx, mut rx) = mpsc::channel(4);
     let serve =
@@ -112,11 +114,14 @@ async fn config_gate_schema_and_review_are_served_on_the_control_channel() {
     .await;
     let answer = rx.recv().await.unwrap();
     assert_eq!(answer.header.corr, 8);
+    if let Some(output) = &output {
+        std::fs::write(output.join("settings-schema.json"), &answer.body).unwrap();
+    }
     let answer: Value = serde_json::from_slice(&answer.body).unwrap();
     assert_eq!(answer["op"], SCHEMA_OP);
     assert_eq!(
         answer["schema_digest"],
-        "sha256:3d5fddfdc6622fb3155d2e07e8baa18dafafb31c9a481a3f846cb56db16a3a8f"
+        "sha256:ba86b8654186461ad1eae3cdceaa3d587573f124adb667441483c95c9be31896"
     );
     assert_eq!(
         answer["schema"],
@@ -134,6 +139,9 @@ async fn config_gate_schema_and_review_are_served_on_the_control_channel() {
     .await;
     let answer = rx.recv().await.unwrap();
     assert_eq!(answer.header.corr, 9);
+    if let Some(output) = &output {
+        std::fs::write(output.join("settings-review-default.json"), &answer.body).unwrap();
+    }
     let answer: ConfigReviewReply = serde_json::from_slice(&answer.body).unwrap();
     assert!(answer.refusals.is_empty());
     assert!(answer

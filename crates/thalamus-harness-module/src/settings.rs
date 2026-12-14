@@ -180,9 +180,7 @@ settings_object!(ClaudeCode {
 });
 
 settings_object!(Antigravity {
-    enabled: bool = false => |value| level(boolean(value, "Run Antigravity", "Run Antigravity when the deployment enables it."), "simple"),
-    gateway: bool = true => |_| level(titled(json!({"type":"boolean", "const":true, "default":true}),
-        "Antigravity gateway", "Use the module gateway. Native sign-in is not available."), "expert"),
+    enabled: bool = false => |value| level(boolean(value, "Run Antigravity", "Run Antigravity when the deployment enables it."), "expert"),
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,12 +408,6 @@ pub(crate) fn validate(value: &Value) -> Result<(), Problem> {
 
 /// Checks shared by every settings source. Values never appear in the diagnostics.
 pub(crate) fn check(settings: &Settings) -> Result<(), Problem> {
-    if !settings.antigravity.gateway {
-        return Err(Problem::new(
-            "/antigravity/gateway",
-            "Antigravity native sign-in is not available",
-        ));
-    }
     for (host, vars) in [
         ("opencode2", &settings.opencode2.env),
         ("pi", &settings.pi.env),

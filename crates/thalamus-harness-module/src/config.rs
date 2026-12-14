@@ -436,13 +436,11 @@ impl LaunchConfig {
             .filter(|_| settings.claude_code.enabled);
         let antigravity = deployment
             .antigravity
-            .filter(|config| {
-                config.enabled && settings.antigravity.enabled && settings.antigravity.gateway
-            })
+            .filter(|config| config.enabled && settings.antigravity.enabled)
             .map(|config| crate::antigravity::Config {
                 executable: config.executable,
                 version: config.version,
-                gateway: settings.antigravity.gateway,
+                gateway: true,
             });
         Self {
             settings,

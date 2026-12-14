@@ -125,13 +125,9 @@ fn antigravity_requires_both_configuration_switches_and_the_pinned_release() {
     }});
     assert!(resolve(&card, Settings::default()).antigravity.is_none());
     let settings = crate::settings::parse(r#"{"antigravity":{"enabled":true}}"#).unwrap();
-    assert_eq!(
-        resolve(&card, settings.clone())
-            .antigravity
-            .unwrap()
-            .executable,
-        exe
-    );
+    let launch = resolve(&card, settings.clone()).antigravity.unwrap();
+    assert_eq!(launch.executable, exe);
+    assert!(launch.gateway);
     card["antigravity"]["enabled"] = json!(false);
     assert!(resolve(&card, settings).antigravity.is_none());
     card["antigravity"]["version"] = json!("1.5.30");
@@ -142,12 +138,6 @@ fn antigravity_requires_both_configuration_switches_and_the_pinned_release() {
             .pointer,
         "/antigravity/version"
     );
-}
-
-#[test]
-fn antigravity_native_sign_in_cannot_be_enabled_by_settings() {
-    let settings = crate::settings::parse(r#"{"antigravity":{"enabled":true,"gateway":false}}"#);
-    assert_eq!(settings.unwrap_err().pointer, "/antigravity/gateway");
 }
 
 #[test]

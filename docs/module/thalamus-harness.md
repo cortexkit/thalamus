@@ -114,7 +114,7 @@ Claude Code sessions stop on every module restart and start again on their sessi
 
 ### Antigravity
 
-Antigravity 1.5.29 runs as a session-scoped agent under ACP. Every model request goes through the module's gateway, which forwards to Google's Cloud Code backend, renders the session's compaction view and serves the plan's tools over MCP. Antigravity is disabled by default and starts only when both the deployment and its `enabled` setting enable it. Its no-gateway native sign-in fallback is not available, so `gateway` must remain on.
+Antigravity 1.5.29 runs as a session-scoped agent over the Agent Client Protocol (ACP). The module's gateway builds model requests from the session's compacted context and forwards them to Google's Cloud Code backend. The module serves the tools approved for the session over the Model Context Protocol (MCP). Antigravity is disabled by default and starts only when both the deployment and its `enabled` setting enable it. Native sign-in is not available.
 
 ### Linux, macOS and Windows
 
@@ -306,23 +306,15 @@ Set it to `false` to stop Claude Code quick questions from using tools. Takes ef
 
 Antigravity. Groups the settings for how CortexKit runs Antigravity sessions.
 
-Default: Antigravity is disabled and its module gateway is required. Takes effect at module restart.
+Default: Antigravity is disabled. Takes effect at module restart.
 
 ### `/antigravity/enabled`
 
 Run Antigravity. Allows CortexKit to run Antigravity when the deployment also configures it. It doesn't install Antigravity.
 
-Default: `false`. Valid values: `true` or `false`.
+Level: Expert. Default: `false`. Valid values: `true` or `false`.
 
 Set it to `true` to let a configured deployment start Antigravity sessions. Takes effect at module restart.
-
-### `/antigravity/gateway`
-
-Antigravity gateway. Routes Antigravity model requests through the module gateway.
-
-Default: `true`. The only valid value is `true`.
-
-The no-gateway native sign-in fallback is not available. Takes effect at module restart.
 
 ## Commands
 

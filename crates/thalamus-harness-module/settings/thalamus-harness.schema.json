@@ -14,18 +14,6 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "simple"
-        },
-        "gateway": {
-          "const": true,
-          "default": true,
-          "description": "Use the module gateway. Native sign-in is not available.",
-          "title": "Antigravity gateway",
-          "type": "boolean",
-          "x-ck-apply": "module_restart",
-          "x-ck-layers": [
-            "user"
-          ],
           "x-ck-level": "expert"
         }
       },
