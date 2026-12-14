@@ -476,6 +476,12 @@ fn selected_route(model: &RunModel) -> Result<&'static str, route::RouteError> {
 
 #[async_trait::async_trait]
 impl Host for AntigravityHost {
+    /// The module's tool server serves the agent exactly admission's tools; a changed plan
+    /// starts the agent's process again.
+    fn serves_admitted_tools(&self) -> bool {
+        true
+    }
+
     fn starts_sessions(&self) -> bool {
         Self::STARTS_SESSIONS
     }

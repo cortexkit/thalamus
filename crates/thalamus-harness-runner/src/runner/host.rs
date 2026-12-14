@@ -584,6 +584,15 @@ pub trait Host: std::any::Any + Send + Sync {
         false
     }
 
+    /// Whether this host serves exactly the tools admission froze, through the module's
+    /// own tool server, rather than registering tools from a fetch of its own. Such a
+    /// host is handed the admitted surface at launch and has no registrations of its own
+    /// to compare. Every host that reinstalls in place does; a host can also do so and
+    /// still take a changed plan by starting its process again.
+    fn serves_admitted_tools(&self) -> bool {
+        self.reinstalls_in_place()
+    }
+
     /// Whether this session's host can use a newly applied surface between model steps
     /// without restarting the run or registering new tools.
     fn mid_run_apply(&self, _launch: &Launch) -> bool {

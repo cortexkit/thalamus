@@ -118,6 +118,26 @@ pub(super) fn resolve_native_route_id(
     })
 }
 
+/// The model name the agent addresses for a run on `route_id`. The agent takes the
+/// route the gateway lists, files it under its own model and thinking level, and then
+/// calls the bare family ("gemini-4-neon" for "gemini-4-neon-high"), with the level in
+/// its request. A route outside the table is addressed as itself.
+pub(super) fn agent_model(route_id: &str) -> &str {
+    let table_route = ROUTES.iter().any(|(_, routes)| {
+        [routes.low, routes.medium, routes.high]
+            .into_iter()
+            .chain(routes.xhigh)
+            .any(|route| route == route_id)
+    });
+    if !table_route {
+        return route_id;
+    }
+    ["-xhigh", "-medium", "-high", "-low"]
+        .into_iter()
+        .find_map(|effort| route_id.strip_suffix(effort))
+        .unwrap_or(route_id)
+}
+
 fn is_retired(model_id: &str) -> bool {
     // antigravity-auth's isRetiredAgyModel recognizes old selectors, wire IDs
     // and preview aliases so that none can start a new run.

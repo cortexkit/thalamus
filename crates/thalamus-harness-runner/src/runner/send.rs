@@ -2202,7 +2202,8 @@ impl Runner {
             })
             .transpose()?;
         let in_place = selected_host.reinstalls_in_place();
-        let open_surface = in_place.then(|| {
+        let serves_admitted = selected_host.serves_admitted_tools();
+        let open_surface = serves_admitted.then(|| {
             let mut surface = json!({
                 "generation": admitted.as_ref().map_or(0, |a| a.baseline.applied_generation),
                 "system_text": bootstrap.system,
@@ -2285,10 +2286,10 @@ impl Runner {
             (Err(error), _) => return Err(error.into()),
             (Ok(()), None) => unreachable!("session_io awaits the launch to its end"),
         };
-        // A host that installs the plan's tools itself (`reinstalls_in_place`) is given
-        // admission's own tools, which the module runs: there is no second fetch to drift.
+        // A host that serves admission's own tools (`serves_admitted_tools`) runs them in
+        // the module: there is no second fetch to drift.
         let mut launched = launched;
-        if in_place {
+        if serves_admitted {
             launched.registrations = admitted
                 .as_ref()
                 .map(|admitted| in_place_registrations(&admitted.tools, &admitted.selections))

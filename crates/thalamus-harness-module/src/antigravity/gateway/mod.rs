@@ -199,13 +199,15 @@ async fn accept(tcp: TcpListener, state: Arc<State>) {
 }
 
 async fn handle(state: &State, request: Request<Incoming>) -> Response<Body> {
+    // The path names only the gateway route and the model, never a secret.
+    let path = request.uri().path().to_owned();
     let result = match authenticate(&state.sessions, &request) {
         Ok(registration) => serve(state, &registration, request).await,
         Err(refusal) => Err(refusal),
     };
     result.unwrap_or_else(|refusal| {
         tracing::info!(target: "antigravity", status = refusal.status.as_u16(), code = refusal.code,
-            "the gateway refused a request");
+            %path, reason = %refusal.message, "the gateway refused a request");
         let mut response = json_response(
             refusal.status,
             json!({"error": {
@@ -279,7 +281,10 @@ async fn serve(
             ));
         }
         (&Method::POST, path, Some("alt=sse")) if route_model(path).is_some() => {
-            if route_model(path) != Some(run.route_id.as_str()) {
+            let addressed = route_model(path);
+            if addressed != Some(run.route_id.as_str())
+                && addressed != Some(super::route::agent_model(&run.route_id))
+            {
                 return Err(Refusal::new(
                     StatusCode::NOT_FOUND,
                     "NOT_FOUND",

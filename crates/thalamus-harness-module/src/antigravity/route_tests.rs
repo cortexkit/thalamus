@@ -1,4 +1,4 @@
-use super::{resolve_native_route_id, RouteError};
+use super::{agent_model, resolve_native_route_id, RouteError};
 
 #[test]
 fn route_ids_match_reference_table() {
@@ -215,7 +215,16 @@ fn uncatalogued_antigravity_pairs_are_refused() {
 }
 
 #[test]
-#[ignore = "native upstream connection is not implemented"]
-fn native_upstream_connection_is_implemented() {
-    connect_native_upstream();
+fn the_agent_addresses_a_routes_family() {
+    for (route, family) in [
+        ("gemini-4-neon-high", "gemini-4-neon"),
+        ("gemini-4-neon-xhigh", "gemini-4-neon"),
+        ("gemini-4-hydrogen-low", "gemini-4-hydrogen"),
+        ("gemini-4-carbon-medium", "gemini-4-carbon"),
+        ("claude-opus-5-5-low", "claude-opus-5-5"),
+    ] {
+        assert_eq!(agent_model(route), family, "{route}");
+    }
+    // A route outside the table keeps its name.
+    assert_eq!(agent_model("test-route-high"), "test-route-high");
 }
