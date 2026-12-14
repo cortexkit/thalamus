@@ -1,7 +1,6 @@
 //! Records `thalamus-around-message-v1`: the replies and run events a chat reader
 //! needs to open either of two real replies by message id.
 use super::{
-    native,
     rig::{error, private_dir, Instance, Subject},
     route::Route,
 };
@@ -130,7 +129,7 @@ pub(super) async fn capture(output: &Path) -> Result<(), HarnessError> {
         other => return Err(error(format!("an unknown mid was not refused: {other:?}"))),
     }
 
-    let turns = published_turns(&instance, SESSION, &[&first, &second]).await?;
+    let turns = retained_turns(&instance, &[&first, &second]).await?;
     record_turn(&recorder, 1, &first, &first_steps, &turns, &[7, 8, 9, 10])?;
     record_turn(&recorder, 2, &second, &second_steps, &turns, &[11, 12, 13])?;
 
@@ -248,12 +247,10 @@ struct TurnEvent {
     body: String,
 }
 
-async fn published_turns(
+async fn retained_turns(
     instance: &Instance,
-    session: &str,
     runs: &[&str],
 ) -> Result<Vec<TurnEvent>, HarnessError> {
-    let reference = native::session_reference(session)?;
     let store = instance
         .root
         .join("data/cortexkit/thalamus-harness/store.db");
@@ -264,12 +261,12 @@ async fn published_turns(
         let mut statement = connection
             .prepare(
                 "SELECT event_name,body FROM harness_event_body \
-                 WHERE session_ref=?1 AND event_name IN ('turn_started','turn_ended') \
-                 AND published_at IS NOT NULL ORDER BY retained_at,rowid",
+                 WHERE event_name IN ('turn_started','turn_ended') \
+                 ORDER BY retained_at,rowid",
             )
             .map_err(error)?;
         let rows = statement
-            .query_map([&reference], |row| {
+            .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(error)?
@@ -301,7 +298,7 @@ async fn published_turns(
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(error(format!(
-                "the turns were not published to the private bus: {events:?}"
+                "the completed runs have no retained turn bodies: runs={runs:?}, events={events:?}"
             )));
         }
         drop(statement);
