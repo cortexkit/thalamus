@@ -788,6 +788,16 @@ export function createThalamus({
     const facts = lastAsked.get(session);
     if (facts) facts.cache = cache;
   };
+  // The output cap for the run a prompt starts, when routing chose it for the run's model
+  // and account (`limits.output_exact`), from the module's answer at the prompt's
+  // admission: a run's first request may go out without asking, and then asks for this
+  // cap exactly. An admission answer without such a cap leaves the kept facts as they
+  // are; any other cap comes only with a step's answer.
+  const takeRunLimits = (session: string, limits: Surface["limits"] | undefined) => {
+    if (limits?.output_exact !== true) return;
+    const facts = lastAsked.get(session);
+    if (facts) facts.limits = limits;
+  };
   // Per session, the stored messages its requests leave out, from the module's latest
   // answer (`Surface.excluded_message_ids`). Only sessions a restart cut have any, so
   // nothing is evicted: a request that goes out without asking must still leave them out.
@@ -1078,6 +1088,7 @@ export function createThalamus({
     runOver.delete(sessionID);
     promptAdmitted(sessionID, surface.run_start, surface.generation, surface.tools);
     takeRunCache(sessionID, surface.cache);
+    takeRunLimits(sessionID, surface.limits);
     await ensure(ctx, surface.tools);
   }
 
