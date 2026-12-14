@@ -16,8 +16,14 @@
 //! and either a later request numbered it or its run ended. These facts distinguish
 //! an undo from a message not yet ingested. A request's recorded numbering can also
 //! show that the tag was never visible to the call.
+//!
+//! The history window removes the visibility check, not the render-time boundary.
+//! It includes numbered parts below cuts but still refuses numbers from another
+//! runner or parts no longer on the session's active path.
 use super::*;
-use cortexkit_role_llm_runner::read::{MediaMode, ReadMessage, ReadMode, TagReadRequest};
+use cortexkit_role_llm_runner::read::{
+    MediaMode, ReadMessage, ReadMode, TagReadRequest, TagWindow,
+};
 use cortexkit_role_llm_runner::scope_admission::ScopeKind;
 
 /// Whether a `session.read` body is a tag selector rather than a page request: the
@@ -44,6 +50,14 @@ fn unknown_tag() -> Refusal {
     Refusal::new(
         errors::UNKNOWN_TAG,
         "the call's model request showed no part under this number",
+        None,
+    )
+}
+
+fn unknown_history_tag() -> Refusal {
+    Refusal::new(
+        errors::UNKNOWN_TAG,
+        "no surviving part held this number in the call's history",
         None,
     )
 }
@@ -105,9 +119,24 @@ impl Runner {
             return Err(Refusal::invalid("tag"));
         }
         let request = TagReadRequest::decode(params).map_err(Refusal::invalid)?;
+        request
+            .check_window_declared(declares_group(binding.harness(), groups::TAG_READ_HISTORY))
+            .map_err(Refusal::invalid)?;
         let session_ref = binding.session_ref()?;
         self.admit_tag_reader(binding, &session_ref, &request)?;
-        let Some(session) = self.readable(binding).await? else {
+        let history = request.window == Some(TagWindow::History);
+        let mut history_guard = if history {
+            Some(self.lock(&session_ref).await)
+        } else {
+            None
+        };
+        let session = if history {
+            self.observe_locked(&session_ref, &mut history_guard).await;
+            self.readable_snapshot(&session_ref)?
+        } else {
+            self.readable(binding).await?
+        };
+        let Some(session) = session else {
             return Err(unknown_call());
         };
         let compaction = self.compaction().ok_or_else(unknown_tag)?;
@@ -134,9 +163,13 @@ impl Runner {
                 }
                 // The journal key is an internal lookup, not another accepted wire key.
                 keyed.recorded(|stored| {
-                    Ok(tx
-                        .tool_call_record(stored)?
-                        .and(tx.tool_call_changed_at(stored)?))
+                    let record = tx.tool_call_record(stored)?;
+                    if history && record.is_some() {
+                        if let Some(at) = tx.call_times(stored)?.dispatched_at {
+                            return Ok(Some(at));
+                        }
+                    }
+                    Ok(record.and(tx.tool_call_changed_at(stored)?))
                 })
             })?
             .ok_or_else(unknown_call)?;
@@ -178,6 +211,14 @@ impl Runner {
             Some(next) => recorded_at.min(next.saturating_sub(1)),
             None => recorded_at,
         };
+        if history {
+            let (ordinal, mid, part) = self
+                .history_part(&session_ref, &session, &request, call_mid, at)
+                .await?;
+            return self
+                .tag_read_answer(&session_ref, &session, ordinal, &mid, &part)
+                .await;
+        }
         // A number that request didn't show is unknown to the call, even when an earlier
         // request showed it (a cut part) or a later one gave it to a new part.
         if let Some((_, shown)) = sessions
@@ -278,10 +319,170 @@ impl Runner {
         let Some(session) = self.readable_snapshot(&session_ref)? else {
             return Err(unknown_call());
         };
+        self.tag_read_answer(&session_ref, &session, ordinal, &mid, &part)
+            .await
+    }
+
+    /// Use the render's assignment first. A historical assignment that is no longer
+    /// on the line is not a license to look up its replacement in today's index.
+    /// Where no request recorded an assignment, the indexed predecessor of a surviving
+    /// call was already on its path: an undo reaching that far would remove the call too.
+    async fn history_part(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        request: &TagReadRequest,
+        call_mid: &str,
+        at: u64,
+    ) -> Result<(u64, String, String), Refusal> {
+        use super::store::message_numbers::NumberLookup;
+
+        let compaction = self.compaction().ok_or_else(unknown_history_tag)?;
+        let sessions = &compaction.sessions;
+        let views = sessions
+            .views(session_ref)
+            .map_err(|error| Refusal::transient(&error))?;
+        let tag = request.tag;
+        if tag > i64::MAX as u64 {
+            return Err(unknown_history_tag());
+        }
+        let recorded = sessions
+            .numbered(session_ref, tag, at)
+            .map_err(|error| Refusal::transient(&error))?;
+        let target = self.store.snapshot(session_ref, |tx| {
+            let lineage = &session.lineage;
+            let call_ordinal = tx.entry_ordinal(lineage, call_mid)?;
+            if tx.numbers_unknown(lineage)?.iter().any(|stretch| {
+                stretch.covers(tag) && call_ordinal.is_none_or(|call| stretch.last < call)
+            }) {
+                return Ok(Err(numbers_unknown_tag()));
+            }
+            let mut first = 1;
+            if let Some(moved) = &views.moved {
+                if tag <= moved.checkpoint {
+                    return Ok(Err(unknown_history_tag()));
+                }
+                let Some(cut) = tx.entry_ordinal(lineage, &moved.through)? else {
+                    return Ok(Err(unknown_history_tag()));
+                };
+                first = cut + 1;
+            }
+            if tag <= views.import_tag_floor.unwrap_or(0) {
+                return Ok(Err(unknown_history_tag()));
+            }
+            let last = match call_ordinal {
+                Some(call) => call - 1,
+                None => tx.entry_catalog(lineage)?.end.saturating_sub(1),
+            };
+            let (ordinal, mid, part, numbers) = if let Some((mid, part)) = recorded {
+                let Some(ordinal) = tx.entry_ordinal(lineage, &mid)? else {
+                    return Ok(Err(unknown_history_tag()));
+                };
+                (ordinal, mid, Some(part), None)
+            } else {
+                if last < first
+                    || tx
+                        .numbers_through(last, None)?
+                        .is_some_and(|high| tag > high)
+                {
+                    return Ok(Err(unknown_history_tag()));
+                }
+                match tx.message_holding_number(lineage, first, last, tag)? {
+                    NumberLookup::Found(ordinal, mid) => {
+                        let numbers = tx.message_number_row(ordinal)?.and_then(|(_, span)| span);
+                        (ordinal, mid, None, numbers)
+                    }
+                    NumberLookup::Absent => return Ok(Err(unknown_history_tag())),
+                    NumberLookup::Filling => {
+                        self.queue_number_fill(
+                            session_ref,
+                            super::compaction::number_fill::Priority::Waited,
+                        );
+                        return Ok(Err(Refusal::transient(
+                            "the part numbers of this history are still being filled",
+                        )));
+                    }
+                }
+            };
+            let Some(assignment) = tx.message_assignment(&mid)? else {
+                return Ok(Err(unknown_history_tag()));
+            };
+            if ordinal < first
+                || ordinal > last
+                || mid == call_mid
+                // While the call's reply is not indexed, its dispatch bounds the history.
+                || (part.is_none() && call_ordinal.is_none() && assignment.written_at > at)
+                || session.imported_calls.iter().any(|import| {
+                    import.through.as_ref().is_some_and(|through| {
+                        ordinal <= through.ordinal && assignment.written_at <= through.written_at
+                    })
+                })
+            {
+                return Ok(Err(unknown_history_tag()));
+            }
+            Ok(Ok((ordinal, mid, part, numbers)))
+        })??;
+        let (ordinal, mid, part, numbers) = target;
+        let part = match part {
+            Some(part) => part,
+            None => {
+                let (low, high) = numbers.ok_or_else(unknown_history_tag)?;
+                self.indexed_history_part(session_ref, session, &mid, low, high, tag)
+                    .await?
+            }
+        };
+        Ok((ordinal, mid, part))
+    }
+
+    /// Map only the indexed message. Tool results can change a tool part's contents,
+    /// but not the number of the call part; this read only needs its id.
+    async fn indexed_history_part(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mid: &str,
+        low: u64,
+        high: u64,
+        tag: u64,
+    ) -> Result<String, Refusal> {
+        let unavailable = |_| Refusal::transient("a transcript entry cannot be read right now");
+        let mut rows = self
+            .host_messages(session_ref, session, &[mid.to_owned()])
+            .await
+            .map_err(unavailable)?;
+        let row = rows.remove(mid).ok_or_else(unknown_history_tag)?;
+        let rows = [row];
+        let known = self.compaction_known(session_ref, session, &rows).await?;
+        let (entries, _) = crate::neutral::mapping::map_numbered_rows(
+            &session.harness,
+            &rows,
+            &known,
+            1,
+            low.checked_sub(1).ok_or_else(unknown_history_tag)?,
+        )
+        .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
+        entries
+            .iter()
+            .find(|entry| {
+                entry.mid == mid && crate::neutral::mapping::tagged(entry) == Some((low, high))
+            })
+            .and_then(|entry| entry.parts.iter().find(|part| part.tag == Some(tag)))
+            .map(|part| part.id.clone())
+            .ok_or_else(unknown_history_tag)
+    }
+
+    async fn tag_read_answer(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+        mid: &str,
+        part: &str,
+    ) -> Result<String, Refusal> {
         let page = self
             .page(
-                &session_ref,
-                &session,
+                session_ref,
+                session,
                 ReadMode::Range {
                     from_ordinal: ordinal,
                 },
@@ -303,15 +504,15 @@ impl Runner {
         let entry = page["messages"]
             .as_array()
             .and_then(|messages| messages.first())
-            .filter(|entry| entry["mid"] == mid.as_str())
+            .filter(|entry| entry["mid"] == mid)
             .cloned()
             .ok_or_else(unknown_call)?;
         // The entry's stored parts, as a read's part digests list them: from its
         // descriptor record, or, for an entry stored before records were kept, described
         // from its served body the way intake describes it.
-        let codec = super::store::entry_codec::for_session(&session)
+        let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
-        let recorded = self.store.snapshot(&session_ref, |tx| {
+        let recorded = self.store.snapshot(session_ref, |tx| {
             tx.described_entry(codec, &session.lineage, ordinal, false, None)
         })?;
         let stored: Vec<String> = match recorded {
@@ -321,7 +522,7 @@ impl Runner {
                 .map(|(_, parts, _)| parts.into_iter().map(|part| part.part).collect())
                 .unwrap_or_default(),
         };
-        let index = part_index(&stored, &part, &entry["message"]).ok_or_else(|| {
+        let index = part_index(&stored, part, &entry["message"]).ok_or_else(|| {
             tracing::warn!(target: "runner", %mid, %part, "tag read found no stored part for a numbered part");
             Refusal::transient("a transcript entry cannot be read right now")
         })?;

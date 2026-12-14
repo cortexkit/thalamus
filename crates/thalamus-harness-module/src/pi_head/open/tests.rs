@@ -9185,6 +9185,8 @@ async fn a_pi_entry_is_indexed_without_its_body_and_read_back_from_the_journal()
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_tag_read_answers_a_person_message() {
     use crate::runner::test_providers::{attach_to_runner, Mc};
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
     let f = fixture();
     f.source.senders.store(true, Ordering::SeqCst);
     f.source.person.store(true, Ordering::SeqCst);
@@ -9299,6 +9301,103 @@ async fn real_pi_tag_read_answers_a_person_message() {
     assert_eq!(answer["entry"]["client_message_id"], "app-person-1");
     assert_eq!(answer["entry"]["sender"], PHONE_SENDER);
     assert_eq!(answer["part"], 0, "{answer}");
+
+    let through = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["ordinal"].as_u64() == Some(person["ordinal"].as_u64().unwrap() + 1))
+        .expect("the reply following the person's words");
+    assert_eq!(through["role"], "assistant", "{through}");
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "history-summary",
+                        Role::User,
+                        vec!["HISTORY_SUMMARY of the opening turns.".into()],
+                    ),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Cut {
+                    through: through["mid"].as_str().unwrap().into(),
+                },
+            ),
+        ],
+    );
+    let mut compaction = head_binding(&session, "magic-context");
+    compaction.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let applied = call_as(
+        &runner,
+        &compaction,
+        "session.apply_view",
+        json!({"view":view}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied["answer"], "accepted", "{applied}");
+
+    let since = captures(port).len();
+    core_turn(
+        &runner,
+        &core,
+        &mut pi,
+        "history-cite",
+        "TOOL_TURN cite after cut",
+    )
+    .await;
+    let requests = captures(port);
+    let citing = &requests[since]["body"]["messages"].to_string();
+    assert!(
+        citing.contains("HISTORY_SUMMARY") && !citing.contains("PERSON_WORDS"),
+        "{citing}"
+    );
+    let after_cut: String = f
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+            "SELECT call_key FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key<>?2",
+            [&reference, &call_key], |row| row.get(0),
+        )
+        })
+        .unwrap();
+    let refused = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"tag":tag,"call_key":after_cut}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "unknown_tag", "{refused:?}");
+    let history = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"tag":tag,"call_key":after_cut,"window":"history"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(history, answer);
+    if let Some(folder) = std::env::var_os("THALAMUS_TAG_READ_HISTORY_SAMPLES") {
+        let describe = call_as(&runner, &core, "role.describe", json!({}))
+            .await
+            .unwrap();
+        std::fs::write(
+            std::path::PathBuf::from(folder).join("role-describe-pi.json"),
+            serde_json::to_string_pretty(&describe).unwrap() + "\n",
+        )
+        .unwrap();
+    }
 }
 
 /// A Pi route whose effects each find themselves already committed on a repeat of the

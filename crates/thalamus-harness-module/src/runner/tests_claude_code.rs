@@ -648,6 +648,7 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::NOTICE_WITH_SPEAKS_FOR,
         groups::NOTICE_KEEP,
         groups::TAG_READ,
+        groups::TAG_READ_HISTORY,
         groups::TURN_DIRECTIVES,
         groups::RICH_UI_STAMP,
         groups::INTERRUPT,

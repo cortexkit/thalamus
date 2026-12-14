@@ -943,6 +943,7 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
     assert_eq!(unviewed.len(), 4, "a request per step");
     let first: Value = serde_json::from_str(&unviewed[0]).unwrap();
     let opening = texts_of(&first["messages"][0]);
+    let first_tag = super::attest::tag_in(&first, "the first turn");
     eprintln!("the first request's first message: {opening:?}");
     assert!(
         opening
@@ -1111,6 +1112,52 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
         !all.contains("Turn 1 answered."),
         "the cut reached the model"
     );
+    let page = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal":1,"limit":100,"include_display_facts":true}),
+        )
+        .await;
+    let rows = page["messages"].as_array().unwrap();
+    let first_prompt = rows
+        .iter()
+        .find(|row| row["role"] == "user" && row["message"].to_string().contains("the first turn"))
+        .unwrap();
+    let citing_key = rows
+        .iter()
+        .rev()
+        .flat_map(|row| row["tool_calls"].as_array().into_iter().flatten())
+        .find_map(|call| call["call_key"].as_str())
+        .expect("a call made under the applied view");
+    let refused = rig
+        .runner
+        .dispatch(
+            &binding,
+            &serde_json::to_vec(
+                &json!({"method":"session.read","params":{"tag":first_tag,"call_key":citing_key}}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "unknown_tag", "{refused:?}");
+    let history = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"tag":first_tag,"call_key":citing_key,"window":"history"}),
+        )
+        .await;
+    assert_eq!(history, json!({"entry":first_prompt,"part":0}));
+    if let Some(folder) = std::env::var_os("THALAMUS_TAG_READ_HISTORY_SAMPLES") {
+        let describe = rig.call(&binding, "role.describe", json!({})).await;
+        std::fs::write(
+            std::path::PathBuf::from(folder).join("role-describe-claude-code.json"),
+            serde_json::to_string_pretty(&describe).unwrap() + "\n",
+        )
+        .unwrap();
+    }
     assert!(
         all.contains("ECHO_TRIMMED"),
         "the replacement isn't in place"

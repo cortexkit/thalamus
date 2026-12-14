@@ -17515,6 +17515,34 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
         .await
         .expect_err("a number the call's request never showed was answered");
     assert_eq!(refused.code, "unknown_tag", "{refused:?}");
+    let history = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"tag":tag,"call_key":after_cut,"window":"history"}),
+        )
+        .await;
+    assert_eq!(history, answer);
+    let refused = rig.runner.dispatch(&binding, &serde_json::to_vec(&json!({"method":"session.read","params":{"tag":u64::MAX,"call_key":after_cut,"window":"history"}})).unwrap())
+        .await.unwrap_err();
+    assert_eq!(refused.code, "unknown_tag", "{refused:?}");
+    if let Some(folder) = std::env::var_os("THALAMUS_TAG_READ_HISTORY_SAMPLES") {
+        let folder = std::path::PathBuf::from(folder);
+        for (name, body) in [
+            (
+                "role-describe-opencode2.json",
+                rig.call(&binding, "role.describe", json!({})).await,
+            ),
+            ("history-answer.json", history),
+            ("unknown-tag.json", serde_json::to_value(refused).unwrap()),
+        ] {
+            std::fs::write(
+                folder.join(name),
+                serde_json::to_string_pretty(&body).unwrap() + "\n",
+            )
+            .unwrap();
+        }
+    }
     rig.running.shutdown().await;
 }
 

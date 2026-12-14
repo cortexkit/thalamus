@@ -94,6 +94,16 @@ impl Seeded {
             )
             .await
     }
+
+    async fn tag_history(&self, tag: u64, key: &str) -> Result<Value, Refusal> {
+        self.f
+            .call(
+                &owner(),
+                "session.read",
+                json!({"tag": tag, "call_key": key, "window": "history"}),
+            )
+            .await
+    }
 }
 
 /// The opted-in read of the session's entries.
@@ -325,6 +335,118 @@ async fn a_tag_from_before_a_cut_resolves_for_the_call_that_saw_it() {
     );
 }
 
+#[tokio::test]
+async fn tag_read_history_resolves_below_the_citing_requests_cut() {
+    let s = seeded().await;
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.rendered(1_000, vec![TAG], TAG);
+    s.rendered(2_000, Vec::new(), TAG);
+    let key = "msg_after/call_cites";
+    s.called(key, 2_500);
+    let default = s.tag_read(&owner(), TAG, key).await.unwrap_err();
+    let explicit =
+        s.f.call(
+            &owner(),
+            "session.read",
+            json!({"tag":TAG, "call_key":key, "window":"request"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(default.code, errors::UNKNOWN_TAG);
+    assert_eq!(
+        serde_json::to_value(default).unwrap(),
+        serde_json::to_value(explicit).unwrap()
+    );
+    let answer = s.tag_history(TAG, key).await.unwrap();
+    assert_eq!(answer, json!({"entry": s.person, "part": 0}));
+}
+
+#[tokio::test]
+async fn tag_read_history_does_not_name_a_number_first_assigned_after_render() {
+    let s = seeded().await;
+    let reply = facts(&s.f)
+        .await
+        .into_iter()
+        .find(|row| row["role"] == "assistant")
+        .unwrap();
+    let mid = reply["mid"].as_str().unwrap();
+    let key = format!("{mid}/call_1");
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.rendered(1_000, vec![TAG], TAG);
+    s.called(&key, 1_500);
+    s.numbered(2_000, TAG + 1, mid, "0");
+    let refused = s.tag_history(TAG + 1, &key).await.unwrap_err();
+    assert_eq!(refused.code, errors::UNKNOWN_TAG);
+    assert_eq!(refused.detail, None);
+}
+
+#[tokio::test]
+async fn tag_read_history_uses_the_index_for_an_unrecorded_assignment() {
+    use store::message_numbers::Stored;
+
+    let s = seeded().await;
+    let reply = facts(&s.f)
+        .await
+        .into_iter()
+        .find(|row| row["role"] == "assistant")
+        .unwrap();
+    let key = format!("{}/call_1", reply["mid"].as_str().unwrap());
+    s.called(&key, 1_500);
+    let [Stored::Row(Some((1, 1)))] =
+        s.f.runner
+            .store
+            .snapshot(&s.reference, |tx| tx.message_numbers(&[s.mid()]))
+            .unwrap()
+            .as_slice()
+    else {
+        panic!("the person has one indexed part");
+    };
+    let answer = s.tag_history(1, &key).await.unwrap();
+    assert_eq!(answer, json!({"entry": s.person, "part": 0}));
+    assert_eq!(code(s.tag_history(2, &key).await), errors::UNKNOWN_TAG);
+}
+
+#[tokio::test]
+async fn tag_read_history_rejects_an_undone_assignment_even_when_reused() {
+    let s = seeded().await;
+    // The later line no longer holds the first message; a different part now has its tag.
+    s.numbered(1_000, TAG, "msg_undone", "text");
+    s.rendered(1_000, vec![TAG], TAG);
+    s.called("msg_citing/call_before", 1_500);
+    s.numbered(2_000, TAG, s.mid(), "text");
+    s.rendered(2_000, vec![TAG], TAG);
+    s.called("msg_citing/call_after", 2_500);
+    assert_eq!(
+        code(s.tag_history(TAG, "msg_citing/call_before").await),
+        errors::UNKNOWN_TAG
+    );
+    let answer = s.tag_history(TAG, "msg_citing/call_after").await.unwrap();
+    assert_eq!(answer["entry"], s.person);
+}
+
+#[tokio::test]
+async fn tag_read_history_refuses_source_numbers_after_import_or_transfer() {
+    use crate::neutral::views::Moved;
+    let s = seeded().await;
+    let key = "msg_citing/call_1";
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.called(key, 1_500);
+    let numbers = s.numbers();
+    let mut stored = numbers.load(&s.reference).unwrap();
+    std::sync::Arc::make_mut(&mut stored.views).import_tag_floor = Some(TAG);
+    numbers.put(&s.reference, &stored).unwrap();
+    assert_eq!(code(s.tag_history(TAG, key).await), errors::UNKNOWN_TAG);
+
+    let views = std::sync::Arc::make_mut(&mut stored.views);
+    views.import_tag_floor = None;
+    views.moved = Some(Moved {
+        through: s.mid().to_owned(),
+        checkpoint: TAG - 1,
+    });
+    numbers.put(&s.reference, &stored).unwrap();
+    assert_eq!(code(s.tag_history(TAG, key).await), errors::UNKNOWN_TAG);
+}
+
 /// `unknown_call` for a key no call of the session has (another session's, or none),
 /// and `unknown_tag` for a number this runner never gave a part.
 #[tokio::test]
@@ -444,6 +566,11 @@ async fn the_selector_is_strict_and_needs_the_group() {
         (json!({"tag": "7", "call_key": "k"}), "tag"),
         (json!({"tag": 7, "call_key": null}), "call_key"),
         (
+            json!({"tag": 7, "call_key": "k", "window": "all"}),
+            "window",
+        ),
+        (json!({"tag": 7, "call_key": "k", "window": null}), "window"),
+        (
             json!({"tag": 7, "call_key": "k", "from_ordinal": 1}),
             "from_ordinal",
         ),
@@ -483,6 +610,7 @@ fn all_three_hosts_declare_tag_read_and_notice_keep() {
             serde_json::from_value(describe["capabilities"].clone()).unwrap();
         for group in [
             groups::TAG_READ,
+            groups::TAG_READ_HISTORY,
             groups::NOTICE_KEEP,
             groups::CLIENT_MESSAGE_ID,
         ] {
@@ -529,6 +657,9 @@ async fn a_number_in_a_stretch_of_unknown_numbers_is_refused_by_cause() {
         Some(serde_json::json!({"cause": "numbers_unknown"})),
         "{refusal:?}"
     );
+    let history = s.tag_history(TAG, "msg_citing/call_1").await.unwrap_err();
+    assert_eq!(history.code, errors::UNKNOWN_TAG);
+    assert_eq!(history.detail, refusal.detail);
     // A number above the stretch is refused as before, with no cause.
     let refusal = s
         .tag_read(&owner(), TAG + 6, "msg_citing/call_1")

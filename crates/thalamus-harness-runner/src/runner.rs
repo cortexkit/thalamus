@@ -487,6 +487,7 @@ pub const GROUPS_PI: &[&str] = &[
     // model request that made one of the session's calls, from the numbers each request
     // showed and the call's own record (`runner::tag_read`).
     groups::TAG_READ,
+    groups::TAG_READ_HISTORY,
     // A send may name its run's model, and a plan's `model` selects the model of later
     // runs; until one does, the selection is the model Pi reported at attach. Before a
     // run's first prompt goes out, the module has Pi switch to the run's model over RPC
@@ -768,6 +769,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // model request that made one of the session's calls, from the numbers each request
     // showed and the call's own record (`runner::tag_read`).
     groups::TAG_READ,
+    groups::TAG_READ_HISTORY,
     // While a moved head's first history intake runs (the first adoption's report of the
     // history its host already held), `session.head` carries `history_intake: "running"`:
     // reads serve the stored prefix, and a send is accepted at once but its run starts
@@ -923,6 +925,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // uses the citing call's provider-message/tool-use key to read that request's number,
     // not a later view's numbering (`runner::tag_read`).
     groups::TAG_READ,
+    groups::TAG_READ_HISTORY,
     groups::TURN_DIRECTIVES,
     groups::RICH_UI_STAMP,
     groups::INTERRUPT,

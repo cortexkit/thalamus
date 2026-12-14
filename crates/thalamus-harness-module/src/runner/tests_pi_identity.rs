@@ -108,6 +108,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "notice_with_speaks_for",
         "notice_keep",
         "tag_read",
+        "tag_read_history",
         "head_selection",
         "call_yield",
         "notice_yield",
