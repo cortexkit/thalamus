@@ -334,6 +334,82 @@ async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
     module.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_records_chat_reader_pages() {
+    const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module.start_run(&binding, "chat-sample", PROMPT).await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let describe = module.call(&binding, "role.describe", json!({})).await;
+    let capabilities = describe["capabilities"].as_array().unwrap();
+    assert!(capabilities.contains(&json!("host_history")), "{describe}");
+    assert!(
+        !capabilities.contains(&json!("history_display")),
+        "{describe}"
+    );
+    assert!(
+        !capabilities.contains(&json!("read_display_facts")),
+        "{describe}"
+    );
+
+    let head = module.call(&binding, "session.head", json!({})).await;
+    let read = module.call(&binding, "session.read", json!({})).await;
+    let history = module.call(&binding, "session.history", json!({})).await;
+    for page in [&read, &history] {
+        assert_eq!(page["incarnation"], head["incarnation"], "{page}");
+        assert_eq!(page["history_version"], head["history_version"], "{page}");
+        let parts: Vec<_> = page["messages"]
+            .as_array()
+            .expect("a reader page")
+            .iter()
+            .flat_map(|row| row["message"]["parts"].as_array().into_iter().flatten())
+            .collect();
+        let [prompt, reply, call, result, final_reply] = parts.as_slice() else {
+            panic!("expected a prompt, assistant text, tool call, result and final reply: {page}");
+        };
+        assert_eq!(prompt["text"], PROMPT);
+        assert_eq!(reply["text"], "I will echo the sample text.");
+        let call = &call["functionCall"];
+        let result = &result["functionResponse"];
+        assert_eq!(call["name"], "mcp_thalamus_echo");
+        assert_eq!(call["args"]["text"], "sample text");
+        assert!(call["id"].is_string(), "{call}");
+        assert_eq!(result["id"], call["id"]);
+        assert_eq!(result["response"]["output"], "ECHO_RECOVERED");
+        assert_eq!(final_reply["text"], "The echo is complete.");
+    }
+    let refusal = Box::pin(module.runner.dispatch(
+        &binding,
+        br#"{"method":"session.read","params":{"form":"display"}}"#,
+    ))
+    .await
+    .expect_err("session.read does not accept a display form");
+    assert_eq!(
+        refusal.code,
+        cortexkit_role_llm_runner::errors::INVALID_PARAMS
+    );
+
+    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_CHAT") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir(&dir).unwrap();
+        for (name, body) in [
+            ("role-describe.json", describe),
+            ("session-head.json", head),
+            ("session-read.json", read),
+            ("session-history.json", history),
+        ] {
+            let text = serde_json::to_string_pretty(&body).unwrap();
+            std::fs::write(dir.join(name), text + "\n").unwrap();
+        }
+    }
+    module.stop().await;
+}
+
 fn assert_replayed_tool_parts(replay: &Value, journal: &[(i64, Value)]) {
     let contents = replay["contents"].as_array().unwrap();
     let find_part = |field: &str, name: &str| {
