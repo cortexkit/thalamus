@@ -1140,8 +1140,11 @@ impl Runner {
     pub fn needs_view_ack(&self, session_ref: &str, version: u64) -> Result<bool, Refusal> {
         Ok(self.store.snapshot(session_ref, |tx| {
             Ok(tx
-                .session_projection::<(Option<u64>,)>(&["$.change.last_request.view_version"])?
-                .is_some_and(|(rendered,)| Some(version) > rendered))
+                .session_projection::<(Option<u64>, serde::de::IgnoredAny)>(&[
+                    "$.change.last_request.view_version",
+                    "$.harness",
+                ])?
+                .is_some_and(|(rendered, _)| Some(version) > rendered))
         })?)
     }
 
