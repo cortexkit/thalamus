@@ -1,0 +1,8 @@
+{
+  "event": "plan_applied",
+  "generation": 1,
+  "reason": "mid_run_next_view",
+  "restarted": false,
+  "run_id": "run_3e23cafd5945de8e60b80dbb",
+  "step": "first-model-reply"
+}
