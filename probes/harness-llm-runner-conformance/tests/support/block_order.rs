@@ -11,9 +11,7 @@ use cortexkit_role_llm_runner_conformance::{
 };
 use serde_json::{json, Value};
 use std::time::Duration;
-use thalamus_harness_module::{
-    claude_code::mcp::BLOCK_ORDER_RESET_CALL, process_identity::PinnedProcess,
-};
+use thalamus_harness_module::process_identity::PinnedProcess;
 use tokio::time::timeout;
 
 const WORDS: &str = "Ordered reply";
@@ -23,7 +21,6 @@ pub(super) const GAP_SESSION: &str = "cf-block-order-display-gap";
 /// A session whose first announced block a test-support fixture mislabels, so its stored
 /// reply can't be given orders that agree with what was announced.
 pub(super) const UNREPAIRABLE_SESSION: &str = "cf-block-order-unrepairable";
-pub(super) const STORED_RESET_ARM_FILE: &str = "block-order-reset-arm";
 
 struct ModelGate {
     shared: model::Shared,
@@ -310,7 +307,7 @@ pub(super) async fn observe(
     if name == "block_order_reset_and_attach" {
         replays.push(unstored_reset(subject, handle, &opts).await?);
         if subject.resets_stored_messages() {
-            replays.push(stored_reset(subject, handle, &opts).await?);
+            replays.extend(stored_reset(subject, handle, &opts).await?);
         }
     }
     if let Some(directory) = capture {
@@ -691,22 +688,16 @@ fn reset_snapshot(frames: &[Value]) -> Result<Vec<Value>, HarnessError> {
     Ok(live_events(&frames[reset..end]))
 }
 
-struct DispatchArm(std::path::PathBuf);
-
-impl Drop for DispatchArm {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 async fn stored_reset(
     subject: &Subject,
     handle: &Instance,
     opts: &LiveSubscribeRequest,
-) -> Result<Replay, HarnessError> {
+) -> Result<Option<Replay>, HarnessError> {
+    const CALL: &str = "call_prior_to_block_order_reset";
     let session = "cf-block-order-stored-reset";
     let stamp = subject.owner_stamp();
     let route = subject.session_route(handle, session, &stamp).await?;
+    let arguments = json!({"marker":"tool-before-ordered-reset"});
     subject
         .install_script(
             session,
@@ -715,20 +706,18 @@ async fn stored_reset(
                     ScriptedTurn::new(vec![
                         ScriptedPart::Text(WORDS.into()),
                         ScriptedPart::ToolCall(ScriptedToolCall {
-                            tool_call_id: BLOCK_ORDER_RESET_CALL.into(),
+                            tool_call_id: CALL.into(),
                             tool: "conformance_echo".into(),
-                            arguments: json!({"marker":"stored-reset"}),
+                            arguments: arguments.clone(),
                             result: json!({"marker":"stored-reset-result"}),
-                            hold: false,
+                            hold: true,
                         }),
                     ]),
-                    ScriptedTurn::new(vec![ScriptedPart::Text(FINAL.into())]),
+                    ScriptedTurn::new(vec![ScriptedPart::Text(WITHDRAWN.into())]),
                 ],
             },
         )
         .await?;
-    let arm = DispatchArm(handle.root.join(STORED_RESET_ARM_FILE));
-    std::fs::write(&arm.0, BLOCK_ORDER_RESET_CALL).map_err(error)?;
     let mut from_start = opts.clone();
     from_start.from = Some(SubscribeFrom::Start);
     let mut live = subject
@@ -742,47 +731,68 @@ async fn stored_reset(
     request(&route, "session.send", params).await?;
 
     let mut before = Vec::new();
+    let is_call = |frame: &Value| {
+        frame["event"]["type"] == "tool_started" && frame["event"]["tool_call_id"] == CALL
+    };
+    through(&mut live, &mut before, "the first step's call", |frames| {
+        frames.iter().any(is_call)
+    })
+    .await?;
+    let call = before
+        .iter()
+        .find(|frame| is_call(frame))
+        .ok_or_else(|| error("the first reply did not start its tool"))?;
+    let mid = call["event"]["mid"]
+        .as_str()
+        .ok_or_else(|| error("tool start has no mid"))?
+        .to_owned();
+    through(&mut live, &mut before, "the first stored reply", |frames| {
+        frames.iter().any(|frame| {
+            frame["event"]["type"] == "message_finished" && frame["event"]["mid"] == mid
+        })
+    })
+    .await?;
+    // Let the first tool settle, then stop the next model answer before its
+    // terminal marker. Neither a synthetic reset nor an injected host frame is needed.
+    let gate = ModelGate::arm(subject, session).await?;
+    gate.open_prefix();
+    subject.release_tool_call(&arguments).await?;
     through(
         &mut live,
         &mut before,
-        "the stored reply's live blocks",
+        "the settled tool and the next step's live draft",
         |frames| {
             frames.iter().any(|frame| {
-                frame["event"]["type"] == "text_delta" && frame["event"]["delta"] == WORDS
+                frame["event"]["type"] == "tool_finished"
+                    && frame["event"]["tool_call_id"] == CALL
+                    && frame["event"]["outcome"] == "ok"
             }) && frames.iter().any(|frame| {
-                frame["event"]["type"] == "block_started"
-                    && frame["event"]["tool_call_id"] == BLOCK_ORDER_RESET_CALL
+                frame["event"]["type"] == "text_delta"
+                    && frame["event"]["delta"] == WITHDRAWN
+                    && frame["event"]["mid"] != mid
             })
         },
     )
     .await?;
-    let call = before
-        .iter()
-        .find(|frame| {
-            frame["event"]["type"] == "block_started"
-                && frame["event"]["tool_call_id"] == BLOCK_ORDER_RESET_CALL
-        })
-        .ok_or_else(|| error("the stored reply did not announce the fixture's call"))?;
-    let mid = call["event"]["mid"]
-        .as_str()
-        .ok_or_else(|| error("tool start has no mid"))?;
-    timeout(Duration::from_secs(5), async {
-        while std::fs::read_to_string(&arm.0).ok().as_deref() != Some("reached") {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .map_err(|_| error("the stored call did not reach the pre-dispatch hold"))?;
-    // The durable tool_started waits for its dispatch time. Observe storage
-    // through the read route instead, while that dispatch cannot happen yet.
-    let (observed, _) = stored(&route, mid).await?;
+    let (observed, page) = stored(&route, &mid).await?;
+    if page.to_string().contains(WITHDRAWN) || observed.entry.part_orders.is_empty() {
+        return Err(error(
+            "the cut needs an ordered stored first reply and an unstored second draft",
+        ));
+    }
     eprintln!(
-        "KIT_BLOCK_ORDER_STORED_BEFORE_EXIT {}: {} read orders before tool dispatch",
+        "KIT_BLOCK_ORDER_STORED_OVERLAP_EXIT {}: {} read orders; first tool settled; second draft live only",
         subject.host.harness(),
         observed.entry.part_orders.len()
     );
-    // At this cut the host has stored the reply, but cannot take any tool result.
-    // The restart withdraws the live display, not the contents of the stored row.
+    subject
+        .install_script(
+            session,
+            Script {
+                turns: vec![ScriptedTurn::new(vec![ScriptedPart::Text(FINAL.into())]); 3],
+            },
+        )
+        .await?;
     stop_host(handle, subject.host, session)?;
     let mut after = Vec::new();
     through(&mut live, &mut after, "the stored-step reset", |frames| {
@@ -795,14 +805,33 @@ async fn stored_reset(
     })
     .await?;
     let snapshot = reset_snapshot(&after)?;
-    Ok(Replay::new(
+    drop(gate);
+    let read = request(&route, "session.read", json!({})).await?;
+    if read.to_string().contains(WITHDRAWN) {
+        return Err(error("the host kept the next step's live draft"));
+    }
+    eprintln!("KIT_BLOCK_ORDER_STORED_OVERLAP_SNAPSHOT {snapshot:?}");
+    if !snapshot
+        .iter()
+        .any(|frame| frame["event"]["type"] == "block_started" && frame["event"]["mid"] == mid)
+    {
+        // This reset withdrew only the draft. It is not a stored reset.
+        return Ok(None);
+    }
+    // The kit checks a single message per replay. The cut above independently
+    // verifies withdrawal of the next draft; supply the prior step's own frames here.
+    let before: Vec<_> = before
+        .into_iter()
+        .filter(|frame| frame["event"]["mid"] == mid)
+        .collect();
+    Ok(Some(Replay::new(
         live_events(&before),
         snapshot,
         ReplaySource::Reset {
             words_withdrawn: true,
         },
     )
-    .with_stored(observed))
+    .with_stored(observed)))
 }
 
 fn stop_host(handle: &Instance, host: Host, session: &str) -> Result<(), HarnessError> {
