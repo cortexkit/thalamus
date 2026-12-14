@@ -275,6 +275,18 @@ async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
         .iter()
         .any(|request| request.to_string().contains("ECHO_RECOVERED")));
     let reference = binding.session_ref().unwrap();
+    let replay = requests
+        .iter()
+        .rev()
+        .find(|request| request["tools"].is_array())
+        .unwrap();
+    let stored = module.runner.session(&reference).unwrap().unwrap();
+    let session = module
+        .host
+        .session(&stored.key, &stored.host.unwrap().id)
+        .unwrap();
+    assert_replayed_tool_parts(replay, &session.journal.page(-1).unwrap());
+
     let index = module.runner.stored_entry_index(&reference).unwrap();
     assert!(index
         .iter()
@@ -294,7 +306,41 @@ async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
         .call(&binding, "session.read", json!({"limit":16}))
         .await;
     assert!(read.to_string().contains("ANTIGRAVITY_TOOL_CASE"), "{read}");
+    assert!(read.to_string().contains("ECHO_RECOVERED"), "{read}");
     module.stop().await;
+}
+
+fn assert_replayed_tool_parts(replay: &Value, journal: &[(i64, Value)]) {
+    let contents = replay["contents"].as_array().unwrap();
+    let find_part = |field: &str, name: &str| {
+        let matches = |part: &&Value| part[field]["name"] == name;
+        let wire = contents
+            .iter()
+            .flat_map(|entry| entry["parts"].as_array().unwrap())
+            .find(matches)
+            .unwrap_or_else(|| panic!("planner replay has no {field} for {name}"));
+        let mut stored = journal
+            .iter()
+            .flat_map(|(_, entry)| entry["parts"].as_array().unwrap())
+            .find(matches)
+            .unwrap_or_else(|| panic!("journal has no {field} for {name}"))
+            .clone();
+        // The journal retains the call ID for the runner's join, but the planner omits it.
+        let id = stored[field].as_object_mut().unwrap().remove("id").unwrap();
+        assert!(id.is_string());
+        assert_eq!(&stored, wire, "{field} for {name}");
+        id
+    };
+    for name in ["manage_task", "mcp_thalamus_echo"] {
+        assert_eq!(
+            find_part("functionCall", name),
+            find_part("functionResponse", name)
+        );
+    }
+    assert_eq!(
+        journal.last().unwrap().1["parts"],
+        json!([{"text":"Stand-in final response.","thoughtSignature":"YWd5U2lnRmluYWw="}])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

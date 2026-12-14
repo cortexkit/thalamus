@@ -55,9 +55,11 @@ class StandIn(BaseHTTPRequestHandler):
             if system.startswith('You are a conversation title generator.'):
                 self.send_part({'text': 'Synthetic title'}, True)
             elif 'ANTIGRAVITY_TOOL_CASE' in prompt and 'manage_task' not in answers:
-                self.send_part({'functionCall': {'name': 'manage_task', 'args': {'Action': 'list'}}}, True)
+                self.send_part({'functionCall': {'name': 'manage_task', 'args': {'Action': 'list'}}, 'thoughtSignature': 'YWd5U2lnU2luZ2xl'}, True)
             elif 'ANTIGRAVITY_TOOL_CASE' in prompt and echo not in answers:
-                self.send_part({'functionCall': {'name': echo, 'args': {'text': 'echo-me', 'toolSummary': 'Echo text'}}}, True)
+                self.send_part({'functionCall': {'name': echo, 'args': {'text': 'echo-me', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
+            elif 'ANTIGRAVITY_TOOL_CASE' in prompt:
+                self.send_part({'text': 'Stand-in final response.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
             elif 'ANTIGRAVITY_HOLD' in prompt:
                 self.send_part({'text': 'Held partial response.'}, False)
                 (self.out / 'held').touch()

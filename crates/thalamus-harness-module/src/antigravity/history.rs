@@ -381,6 +381,18 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_history_projects_recorded_successful_tool_output() {
+        let success = recorded_step("success", 4);
+        assert_eq!(
+            success["parts"],
+            json!([{"functionResponse":{
+                "id":"30cf7495-ce8c-4e29-a706-81df02b9296f", "name":"mcp_thalamus_echo",
+                "response":{"output":"ECHO_RECOVERED"}
+            }}])
+        );
+    }
+
+    #[test]
     fn antigravity_history_projects_recorded_inline_image() {
         let prompt = recorded_step("prompt", 0);
         assert_eq!(
