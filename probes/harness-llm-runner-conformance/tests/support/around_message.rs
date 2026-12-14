@@ -176,11 +176,32 @@ async fn send(
     route: &Route,
     fields: serde_json::Map<String, Value>,
 ) -> Result<String, HarnessError> {
-    let admission = request(route, "session.send", Value::Object(fields)).await?;
-    admission["run_id"]
+    let send_id = fields["send_id"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| error(format!("session.send named no run: {admission}")))
+        .ok_or_else(|| error("capture send has no send_id"))?;
+    let admission = request(route, "session.send", Value::Object(fields)).await?;
+    if let Some(run) = admission["run_id"].as_str() {
+        return Ok(run.to_owned());
+    }
+    if admission["state"] != "pending" {
+        return Err(error(format!("session.send named no run: {admission}")));
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = request(route, "session.send_status", json!({"send_id":send_id})).await?;
+        if let Some(run) = status["run_id"].as_str() {
+            return Ok(run.to_owned());
+        }
+        if tokio::time::Instant::now() >= deadline
+            || !matches!(status["state"].as_str(), Some("pending" | "active"))
+        {
+            return Err(error(format!(
+                "send never received its run id: admission={admission}, status={status}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn settle(route: &Route, run: &str) -> Result<(), HarnessError> {
