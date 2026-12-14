@@ -992,6 +992,15 @@ pub struct WindowHost {
     /// How many marker ids this host has minted: ids are numbered, so two rigs that ask
     /// for markers in the same order mint the same ids and their states compare equal.
     markers_minted: AtomicUsize,
+    /// Marker ids asked for, in order.
+    pub marker_asks: Mutex<Vec<String>>,
+    /// Marker ids checked for a failed row after a refusal, in order.
+    pub marker_failure_checks: Mutex<Vec<String>>,
+    /// Refused marker ids, mapped to whether the host holds a failed row under the id.
+    pub marker_refusals: Mutex<std::collections::BTreeMap<String, bool>>,
+    /// Whether asks not named in `marker_refusals` succeed. Off preserves the default
+    /// host's refusal to write compaction markers.
+    pub accepts_markers: std::sync::atomic::AtomicBool,
 }
 
 /// This fake host has no journal and writes no host parts. Bodies still come from
@@ -1031,6 +1040,43 @@ impl crate::runner::host::Host for WindowHost {
     fn marker_id(&self) -> String {
         let minted = self.markers_minted.fetch_add(1, Ordering::Relaxed) + 1;
         format!("marker-{minted}")
+    }
+    async fn place_marker(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+        id: &str,
+    ) -> Result<(), String> {
+        self.marker_asks.lock().unwrap().push(id.to_owned());
+        if let Some(failed) = self.marker_refusals.lock().unwrap().get(id).copied() {
+            return Err(if failed {
+                "the host holds a failed marker under this id".into()
+            } else {
+                "the host refused this marker for another reason".into()
+            });
+        }
+        if self.accepts_markers.load(Ordering::Relaxed) {
+            Ok(())
+        } else {
+            Err("this host writes no compaction markers".into())
+        }
+    }
+    async fn marker_failed(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+        id: &str,
+    ) -> bool {
+        self.marker_failure_checks
+            .lock()
+            .unwrap()
+            .push(id.to_owned());
+        self.marker_refusals
+            .lock()
+            .unwrap()
+            .get(id)
+            .copied()
+            .unwrap_or(false)
     }
     fn renders_compaction(&self) -> bool {
         true

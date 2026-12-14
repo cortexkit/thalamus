@@ -3438,6 +3438,8 @@ mod cost_tests;
 mod gone;
 #[cfg(test)]
 mod gone_tests;
+#[cfg(test)]
+mod marker_refusal_tests;
 mod notes;
 pub mod number_fill;
 #[cfg(any(test, feature = "test-seams"))]
