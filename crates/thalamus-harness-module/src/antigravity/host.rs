@@ -587,14 +587,7 @@ impl Host for AntigravityHost {
                 }
             };
             let (id, journal, live) = self
-                .start_live(
-                    reference,
-                    launch_id,
-                    native,
-                    surface,
-                    &selected,
-                    route_id,
-                )
+                .start_live(reference, launch_id, native, surface, &selected, route_id)
                 .await
                 .map_err(refused)?;
             let session = Arc::new(Session {
