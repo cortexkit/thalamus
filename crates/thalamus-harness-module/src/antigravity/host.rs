@@ -105,8 +105,11 @@ fn mode(native_enabled: bool, has_compaction_provider: bool) -> Result<Mode, &'s
     Ok(Mode::Native)
 }
 
+/// The no-gateway fallback, kept off unless Google refuses the gateway: it would sign the
+/// agent in itself, which needs a way to hand the agent a vault login that doesn't exist
+/// yet. Until then a session configured for it is refused rather than started.
 fn native_sign_in() -> Result<(), String> {
-    todo!("fallback native sign-in needs an antigravity-auth vault seam")
+    Err("Antigravity's no-gateway fallback isn't available in this build".into())
 }
 
 impl AntigravityHost {
@@ -131,7 +134,7 @@ impl AntigravityHost {
         let _ = self.runner.set(Arc::downgrade(runner));
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Give the host its gateway and the plan-tool server, once both listen.
     pub fn set_services(&self, gateway: Arc<gateway::GatewayHandle>, tools: Tools) {
         *self.services.lock().unwrap() = Some(Arc::new(Services {
             gateway: Some(gateway),
@@ -144,7 +147,6 @@ impl AntigravityHost {
     }
 
     /// The stored-step journal of the open session the runner names `reference`.
-    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn journal(&self, reference: &str) -> Option<Arc<history::Journal>> {
         self.sessions
             .lock()

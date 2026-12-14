@@ -8,7 +8,6 @@ pub mod gateway;
 pub(crate) mod history;
 pub mod hook;
 pub(crate) mod host;
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod ports;
 mod process;
 mod route;

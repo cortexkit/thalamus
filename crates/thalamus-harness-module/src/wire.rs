@@ -1898,28 +1898,29 @@ pub(crate) struct Antigravity {
 }
 
 async fn start_antigravity(
-    _runner: &Arc<crate::runner::Runner>,
-    _ledger: &SharedLedger,
-    _host: Arc<crate::antigravity::host::AntigravityHost>,
-    _resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
+    runner: &Arc<crate::runner::Runner>,
+    ledger: &SharedLedger,
+    host: Arc<crate::antigravity::host::AntigravityHost>,
+    resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
 ) -> Result<Antigravity, Error> {
+    use crate::antigravity::ports::{deps, Upstream};
     #[cfg(feature = "test-support")]
     if let Some(upstream) = std::env::var_os("THALAMUS_TEST_ANTIGRAVITY_UPSTREAM") {
-        let upstream: std::net::SocketAddr = upstream
+        let addr: std::net::SocketAddr = upstream
             .to_str()
             .ok_or("invalid Antigravity test address")?
             .parse()?;
-        if !upstream.ip().is_loopback() || upstream.port() == 0 {
-            return Err("the Antigravity test upstream must be a loopback listener".into());
-        }
-        let deps =
-            crate::antigravity::ports::deps(_runner, &_host, upstream, false, Some(_resolver))?;
-        return start_antigravity_with_deps(_runner, _ledger, _host, deps).await;
+        let upstream = Upstream::Loopback {
+            addr,
+            synthetic_account: false,
+        };
+        let deps = deps(runner, &host, upstream, Some(resolver))?;
+        return start_antigravity_with_deps(runner, ledger, host, deps).await;
     }
-    Err("Antigravity gateway unavailable: no upstream connector is configured".into())
+    let deps = deps(runner, &host, Upstream::Google, Some(resolver))?;
+    start_antigravity_with_deps(runner, ledger, host, deps).await
 }
 
-#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn start_antigravity_with_deps(
     runner: &Arc<crate::runner::Runner>,
     ledger: &SharedLedger,

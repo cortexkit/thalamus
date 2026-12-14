@@ -1,11 +1,12 @@
-//! Connect the loopback transport to the module vault, account routing, spend checks,
-//! and billing. The offline real-agent tests use synthetic vault responses instead.
+//! Connect the gateway to Cloud Code, the module vault, account routing, spend checks and
+//! billing. The offline real-agent tests forward to a loopback stand-in instead, and may
+//! use synthetic vault answers.
 
 use super::gateway::{
     native_forward::{AccessToken, NativeForward, TokenVault},
     services::{Account, AccountReport, Receipt, ReceiptRead, VaultReport},
-    Compaction, GatewayDeps, HistoryRender, HistoryStep, PayerSink, Refusal, Routing, Session,
-    SpendGate, StepPlan, Vault,
+    Compaction, Forward, GatewayDeps, HistoryRender, HistoryStep, PayerSink, Refusal, Routing,
+    Session, SpendGate, StepPlan, Vault,
 };
 use crate::runner::Runner;
 use crate::Error;
@@ -13,25 +14,48 @@ use cortexkit_claustrum_client::CredentialResolver;
 use hyper::StatusCode;
 use serde_json::json;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 pub(super) mod vault;
 
+/// Where the gateway sends model requests.
+pub(crate) enum Upstream {
+    /// Google's Cloud Code service, with the login routing chose for the run.
+    Google,
+    /// A local stand-in for Cloud Code, for the real-agent test rig. With
+    /// `synthetic_account`, the rig needs neither routing nor the vault.
+    #[cfg(any(test, feature = "test-support"))]
+    Loopback {
+        addr: std::net::SocketAddr,
+        synthetic_account: bool,
+    },
+}
+
+impl Upstream {
+    fn synthetic_account(&self) -> bool {
+        match self {
+            Self::Google => false,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Loopback {
+                synthetic_account, ..
+            } => *synthetic_account,
+        }
+    }
+}
+
 pub(crate) fn deps(
     runner: &Arc<Runner>,
     host: &Arc<super::host::AntigravityHost>,
-    upstream: SocketAddr,
-    synthetic_account: bool,
+    upstream: Upstream,
     resolver: Option<Arc<dyn CredentialResolver>>,
 ) -> Result<GatewayDeps, Error> {
-    let (tokens, vault): (Arc<dyn TokenVault>, Arc<dyn Vault>) = if synthetic_account {
-        (Arc::new(StandInTokens), Arc::new(SyntheticProjects))
-    } else {
-        let resolver = resolver.ok_or("Antigravity gateway requires the module's vault")?;
-        let vault = Arc::new(vault::ModuleVault::new(resolver));
-        (vault.clone(), vault)
+    let synthetic_account = upstream.synthetic_account();
+    let (tokens, vault) = vault_ports(synthetic_account, resolver)?;
+    let forward: Arc<dyn Forward> = match upstream {
+        Upstream::Google => Arc::new(NativeForward::new(tokens)?),
+        #[cfg(any(test, feature = "test-support"))]
+        Upstream::Loopback { addr, .. } => Arc::new(NativeForward::loopback(tokens, addr)?),
     };
     let history = Arc::new(HistoryPort {
         runner: Arc::downgrade(runner),
@@ -39,7 +63,7 @@ pub(crate) fn deps(
     });
     let runner = Arc::downgrade(runner);
     Ok(GatewayDeps {
-        forward: Arc::new(NativeForward::loopback(tokens, upstream)?),
+        forward,
         render: Arc::new(HistoryRender::new(history)),
         routing: Arc::new(Accounts {
             runner: runner.clone(),
@@ -53,11 +77,40 @@ pub(crate) fn deps(
     })
 }
 
+type VaultPorts = (Arc<dyn TokenVault>, Arc<dyn Vault>);
+
+fn module_vault(resolver: Option<Arc<dyn CredentialResolver>>) -> Result<VaultPorts, Error> {
+    let resolver = resolver.ok_or("Antigravity gateway requires the module's vault")?;
+    let vault = Arc::new(vault::ModuleVault::new(resolver));
+    Ok((vault.clone(), vault))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn vault_ports(
+    synthetic_account: bool,
+    resolver: Option<Arc<dyn CredentialResolver>>,
+) -> Result<VaultPorts, Error> {
+    if synthetic_account {
+        return Ok((Arc::new(StandInTokens), Arc::new(SyntheticProjects)));
+    }
+    module_vault(resolver)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn vault_ports(
+    _synthetic_account: bool,
+    resolver: Option<Arc<dyn CredentialResolver>>,
+) -> Result<VaultPorts, Error> {
+    module_vault(resolver)
+}
+
 struct RunnerPort(Weak<Runner>);
 
 /// A token the stand-in upstream accepts; it never leaves the loopback rig.
+#[cfg(any(test, feature = "test-support"))]
 struct StandInTokens;
 
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl TokenVault for StandInTokens {
     async fn token(
@@ -72,6 +125,7 @@ impl TokenVault for StandInTokens {
 
 struct Accounts {
     runner: Weak<Runner>,
+    /// Set only by the test rig's loopback upstream, which needs no routing.
     synthetic_account: bool,
     sequence: AtomicU64,
     choices: Mutex<HashMap<String, crate::routing::Choice>>,
@@ -89,6 +143,7 @@ impl Routing for Accounts {
         provider: &str,
         _plane: &str,
     ) -> Result<Account, Refusal> {
+        #[cfg(any(test, feature = "test-support"))]
         if self.synthetic_account {
             return Ok(Account {
                 account_id: "antigravity-fixture-account".into(),
@@ -230,8 +285,10 @@ impl PayerSink for RunnerPort {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 struct SyntheticProjects;
 
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl Vault for SyntheticProjects {
     async fn receipt(&self, account: &Account, _read: ReceiptRead) -> Result<Receipt, Refusal> {
