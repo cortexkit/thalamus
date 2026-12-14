@@ -490,7 +490,7 @@ async fn block_order_rekeys_before_or_after_storage_without_announcing_twice() {
 }
 
 #[tokio::test]
-async fn block_order_attach_and_reset_reannounce_only_stored_survivors() {
+async fn block_order_attach_reannounces_stored_survivors_but_a_new_draft_resets_alone() {
     let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
     let reference = owner.session_ref().unwrap();
     let mut follow = ordered(&f, &owner, json!({"block_order":true})).await;
@@ -578,11 +578,7 @@ async fn block_order_attach_and_reset_reannounce_only_stored_survivors() {
     )
     .await;
     let rebuilt = events(&f, &mut attach);
-    assert_eq!(
-        stamps(&rebuilt),
-        vec![("display_reset", None), ("block_started", Some(1))]
-    );
-    assert_eq!(rebuilt[1]["mid"], REPLY);
+    assert_eq!(stamps(&rebuilt), vec![("display_reset", None)]);
 }
 
 #[test]
@@ -1720,7 +1716,7 @@ async fn block_order_a_stale_row_is_resolved_the_same_way_everywhere() {
 }
 
 #[tokio::test]
-async fn block_order_a_reset_reannounces_the_step_it_was_made_in() {
+async fn block_order_a_reset_sees_a_new_response_started_in_the_same_batch() {
     let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
     let reference = owner.session_ref().unwrap();
     enable_block_order(&f);
@@ -1747,35 +1743,26 @@ async fn block_order_a_reset_reannounces_the_step_it_was_made_in() {
     hold_claude_call_in_flight(&f, &reference, "call_1");
     let mut follow = ordered(&f, &owner, json!({"from":"live", "block_order":true})).await;
     events(&f, &mut follow);
-    ingest(&f, &owner, vec![block_started(BlockMessage::Mid("another"), 0, "text", None),
-        json!({"kind":"display", "event":{"type":"text_delta", "mid":"another", "part":"0", "delta":"withdrawn"}})]).await;
-    events(&f, &mut follow);
     ingest(
         &f,
         &owner,
-        vec![json!({"kind":"display", "event":{"type":"display_reset"}})],
+        vec![
+            block_started(BlockMessage::Mid("another"), 0, "text", None),
+            json!({"kind":"display", "event":{"type":"text_delta", "mid":"another", "part":"0", "delta":"withdrawn"}}),
+            json!({"kind":"display", "event":{"type":"display_reset"}}),
+        ],
     )
     .await;
-    // The call finishes before this reader polls: the step the reset withdrew is no
-    // longer in flight, but its stored block was on screen when the reset was made.
-    f.runner
-        .store
-        .write(&reference, |tx| {
-            let (_, mut transport) = tx.transport()?;
-            transport[ANTHROPIC_CALLS]
-                .as_object_mut()
-                .unwrap()
-                .remove("call_1");
-            tx.put_transport(&transport)?;
-            Ok(())
-        })
-        .unwrap();
     let rebuilt = events(&f, &mut follow);
     assert_eq!(
         stamps(&rebuilt),
-        vec![("display_reset", None), ("block_started", Some(0))]
+        vec![
+            ("block_started", Some(0)),
+            ("text_delta", Some(0)),
+            ("display_reset", None),
+        ]
     );
-    assert_eq!(rebuilt[1]["mid"], REPLY);
+    assert_eq!(rebuilt[0]["mid"], "another");
 }
 
 #[tokio::test]

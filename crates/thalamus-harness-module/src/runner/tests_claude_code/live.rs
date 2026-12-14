@@ -1132,19 +1132,24 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
     assert_eq!(rig.runner.plan_calls_out(&reference), 0);
 }
 
-/// With block order on: Claude Code sends the request after a reply's calls returned, and
-/// streams its response, before the row holding their results is in the session file. A
-/// response cut then is not withdrawn while that earlier stored reply still waits for its results: a reset
-/// would send it again as though the reset withdrew a stored message. So the cut
-/// response's words stay, and no reset goes out, however long the row takes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cut_response_is_not_withdrawn_while_a_stored_reply_waits_for_its_results() {
-    let rig = played("cc-live-running-cut").await;
+/// Store a tool reply and start observing the next response before reading the result row.
+async fn before_next_response(name: &str, clean_text: bool) -> (Rig, Subscription, Vec<Value>) {
+    let rig = played(name).await;
     rig.runner.set_block_order_for_test(true);
     let reference = rig.reference();
+    if clean_text {
+        rig.runner
+            .store
+            .write(&reference, |tx| {
+                let mut session = tx.session::<SessionRecord>()?.unwrap();
+                session.render_tags = true;
+                tx.put_session(&session, rig.runner.now())
+            })
+            .unwrap();
+    }
     let mut subscription = rig
         .runner
-        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .subscribe(&rig.binding, &json!({"from":"start", "block_order":true}))
         .await
         .unwrap();
     let mut seen = Vec::new();
@@ -1163,7 +1168,11 @@ async fn a_cut_response_is_not_withdrawn_while_a_stored_reply_waits_for_its_resu
     });
     for (index, block, call) in [
         (0, "text", None),
-        (1, "tool_call", Some(("toolu_running".into(), "echo".into()))),
+        (
+            1,
+            "tool_call",
+            Some(("toolu_running".into(), "echo".into())),
+        ),
     ] {
         rig.streamed(LiveFrame::BlockStarted {
             message: "msg_running".into(),
@@ -1191,22 +1200,40 @@ async fn a_cut_response_is_not_withdrawn_while_a_stored_reply_waits_for_its_resu
         &rig,
         &mut subscription,
         &mut seen,
-        "the stored answer's call start",
-        has("tool_started", "msg_running"),
+        "the stored answer's finish",
+        has("message_finished", "msg_running"),
     )
     .await;
-    assert_eq!(
-        rig.runner
-            .stored_reply_in_flight(&reference)
-            .unwrap()
-            .as_deref(),
-        Some("msg_running")
-    );
-    // The call returned and Claude Code's next response streams, then is cut, while the
-    // row holding the call's result isn't in the session file yet.
+    assert_eq!(all(&seen, "block_started", "msg_running").len(), 2);
+    assert_eq!(all(&seen, "tool_started", "msg_running").len(), 1);
+    // The call has returned, but Claude Code has not written the result to the file.
     rig.streamed(LiveFrame::Started {
         message: "msg_next".into(),
     });
+    rig.streamed(LiveFrame::BlockStarted {
+        message: "msg_next".into(),
+        index: 0,
+        block: "text",
+        call: None,
+    });
+    (rig, subscription, seen)
+}
+
+fn assert_prior_reply_not_reannounced(seen: &[Value]) {
+    let reset = at(seen, "display_reset", None, None);
+    assert!(at(seen, "text_delta", Some("msg_next"), None) < reset);
+    assert_eq!(all(seen, "tool_finished", "msg_running").len(), 0);
+    assert_eq!(
+        all(seen, "block_started", "msg_running").len(),
+        2,
+        "{seen:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_response_resets_only_the_draft_with_unread_tool_result() {
+    let (rig, mut subscription, mut seen) =
+        before_next_response("cc-live-running-cut", false).await;
     rig.streamed(LiveFrame::Delta {
         message: "msg_next".into(),
         index: 0,
@@ -1221,23 +1248,47 @@ async fn a_cut_response_is_not_withdrawn_while_a_stored_reply_waits_for_its_resu
         &rig,
         &mut subscription,
         &mut seen,
-        "the cut response's words",
-        has("text_delta", "msg_next"),
+        "the cut draft's reset",
+        |events| events.iter().any(|event| event["type"] == "display_reset"),
     )
     .await;
-    // Longer than the wait for the cut response's own message and then for the earlier
-    // reply's results together.
-    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-    follow(&rig, &mut subscription, &mut seen).await;
-    assert!(
-        !seen.iter().any(|event| event["type"] == "display_reset"),
-        "a reset went out while a stored reply waited for its results: {seen:#?}"
-    );
-    assert_eq!(
-        all(&seen, "message_started", "msg_running").len(),
-        1,
-        "{seen:#?}"
-    );
+    assert_prior_reply_not_reannounced(&seen);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cleaned_text_rewrite_resets_only_the_draft_with_unread_tool_result() {
+    let (rig, mut subscription, mut seen) =
+        before_next_response("cc-live-running-rewrite", true).await;
+    let delta = |text: &str| LiveFrame::Delta {
+        message: "msg_next".into(),
+        index: 0,
+        reasoning: false,
+        text: text.into(),
+    };
+    // The first chunk looks like a tag; the next digit makes it a decimal section number.
+    rig.streamed(delta("Draft §12345678901234567."));
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the cleaned draft",
+        |events| events.iter().any(|event| event["delta"] == "Draft ."),
+    )
+    .await;
+    rig.streamed(delta("1"));
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the rewritten draft",
+        |events| {
+            events
+                .iter()
+                .any(|event| event["delta"] == "Draft 12345678901234567.1")
+        },
+    )
+    .await;
+    assert_prior_reply_not_reannounced(&seen);
 }
 
 /// Take in what the session file holds until the runner holds message `mid`.

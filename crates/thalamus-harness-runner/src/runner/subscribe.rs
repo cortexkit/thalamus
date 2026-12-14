@@ -91,6 +91,13 @@ pub(super) fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64
 
 type Flight = ((u64, u64), String);
 
+fn answer_stored_before_its_results(tx: &store::Tx<'_>) -> rusqlite::Result<bool> {
+    Ok(tx
+        .session::<SessionGlance>()?
+        .and_then(|session| store::entry_codec::for_harness(&session.harness).ok())
+        .is_some_and(|codec| codec.answer_stored_before_its_results()))
+}
+
 fn flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<Flight>> {
     let active: Vec<String> = tx
         .live_runs::<RunRecord>()?
@@ -108,10 +115,7 @@ fn flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<Flight>> {
     // finishes only once the message holding its result is stored (`record_anthropic`
     // keeps those calls until then): an answer with a call of an active run not finished
     // yet is in flight.
-    let results_later = tx
-        .session::<SessionGlance>()?
-        .and_then(|session| store::entry_codec::for_harness(&session.harness).ok())
-        .is_some_and(|codec| codec.answer_stored_before_its_results());
+    let results_later = answer_stored_before_its_results(tx)?;
     let mut open: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let unfinished = state[ANTHROPIC_CALLS]
         .as_object()
@@ -1139,6 +1143,13 @@ impl DisplayState {
         self.order += 1;
         self.order
     }
+
+    fn canonical_with_reset_blocks(&mut self, event: &Value, blocks: Vec<Value>) {
+        self.ordered.reset_blocks = blocks;
+        self.canonical(event);
+        self.ordered.reset_blocks.clear();
+    }
+
     /// Take one canonical display frame (`text_delta`, `reasoning_delta` or
     /// `display_reset`) from an extension that streams its own live text, as Pi's does.
     /// Deltas extend the part's text as reported; a reset drops every live part, and
@@ -1301,45 +1312,32 @@ impl DisplayState {
         self.raw.retain(|(message, _), _| message != mid);
     }
 
-    /// Whether taking in these display frames can reset the display: a reset itself, or
+    /// Whether taking in this display frame can reset the display: a reset itself, or
     /// cleaned text that no longer extends what readers were shown ([`Self::show_as`]).
     /// Raw text and reasoning only ever grow, so only cleaned text can rewrite.
-    fn may_reset(&self, frames: &[&Value], clean: bool) -> bool {
-        let mut seen: BTreeMap<(String, PartKey), (String, String)> = BTreeMap::new();
-        for frame in frames.iter().filter(|frame| frame["kind"] == "display") {
-            let event = &frame["event"];
-            match event["type"].as_str() {
-                Some("display_reset") => return true,
-                Some("text_delta") if clean => {
-                    let (Some(id), Some(part), Some(delta)) = (
-                        event["mid"].as_str().or(event["live_id"].as_str()),
-                        event["part"].as_str(),
-                        event["delta"].as_str(),
-                    ) else {
-                        continue;
-                    };
-                    let key = (id.to_owned(), PartKey::new(part));
-                    let (raw, shown) = seen.entry(key.clone()).or_insert_with(|| {
-                        (
-                            self.raw.get(&key).cloned().unwrap_or_default(),
-                            self.parts
-                                .get(&key)
-                                .and_then(|whole| whole["delta"].as_str())
-                                .unwrap_or("")
-                                .to_owned(),
-                        )
-                    });
-                    raw.push_str(delta);
-                    let next = showable(raw, "text", clean);
-                    if !next.starts_with(shown.as_str()) {
-                        return true;
-                    }
-                    *shown = next;
-                }
-                _ => {}
-            }
+    fn may_reset(&self, event: &Value) -> bool {
+        if event["type"] == "display_reset" {
+            return true;
         }
-        false
+        if !self.clean_text || event["type"] != "text_delta" {
+            return false;
+        }
+        let (Some(id), Some(part), Some(delta)) = (
+            event["mid"].as_str().or(event["live_id"].as_str()),
+            event["part"].as_str(),
+            event["delta"].as_str(),
+        ) else {
+            return false;
+        };
+        let key = (id.to_owned(), PartKey::new(part));
+        let mut raw = self.raw.get(&key).cloned().unwrap_or_default();
+        raw.push_str(delta);
+        let shown = self
+            .parts
+            .get(&key)
+            .and_then(|whole| whole["delta"].as_str())
+            .unwrap_or("");
+        !showable(&raw, "text", true).starts_with(shown)
     }
 
     /// Show a live part's text as the host now reports it, keyed by `mid` or, when
@@ -2567,23 +2565,34 @@ impl Runner {
         Ok(())
     }
 
-    fn display_run_may_reset(&self, session: &str, shown: &[&Value], clean: bool) -> bool {
-        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-        let empty = DisplayState::default();
-        states
-            .get(session)
-            .unwrap_or(&empty)
-            .may_reset(shown, clean)
-    }
-
     /// The block announcements of the stored step in flight, which a reset made now
     /// sends again after it. A failed read leaves them out rather than hold up intake.
     fn stored_step_blocks(&self, session: &str) -> Vec<Value> {
+        let latest_response = self
+            .live_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session)
+            .and_then(|state| state.ordered.latest_response.clone());
         self.store
-            .snapshot(session, flight)
-            .and_then(|flight| {
-                flight
-                    .map(|(_, mid)| self.stored_block_snapshot(session, &mid))
+            .snapshot(session, |tx| {
+                let Some((_, mid)) = flight(tx)? else {
+                    return Ok(None);
+                };
+                if let Some(latest) = latest_response.as_deref().filter(|latest| *latest != mid) {
+                    // This host starts its next response only after collecting the previous
+                    // reply's tool results. The new draft supersedes the earlier reply for
+                    // display resets, even if its results haven't reached the store yet.
+                    if answer_stored_before_its_results(tx)?
+                        && tx.message_assignment(latest)?.is_none()
+                    {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(mid))
+            })
+            .and_then(|mid| {
+                mid.map(|mid| self.stored_block_snapshot(session, &mid))
                     .transpose()
             })
             .map(Option::unwrap_or_default)
@@ -2592,20 +2601,6 @@ impl Runner {
                     "could not read the stored step's blocks for a reset");
                 Vec::new()
             })
-    }
-
-    /// The stored reply whose blocks a display reset made now would send again after it
-    /// ([`Self::stored_step_blocks`]): the newest reply of an active run still in flight,
-    /// when that reply is stored. A host whose answer is stored before its calls' results
-    /// keeps such a reply in flight until the message holding those results is read in,
-    /// even when the host has already sent them on.
-    pub fn stored_reply_in_flight(&self, session: &str) -> Result<Option<String>, Error> {
-        self.store.snapshot(session, |tx| {
-            let Some((_, mid)) = flight(tx)? else {
-                return Ok(None);
-            };
-            Ok(tx.message_assignment(&mid)?.is_some().then_some(mid))
-        })
     }
 
     fn stored_block_snapshot(&self, session: &str, mid: &str) -> Result<Vec<Value>, Error> {
@@ -2675,8 +2670,7 @@ impl Runner {
         };
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
-            state.ordered.reset_blocks = blocks;
-            state.canonical(&json!({"type": "display_reset"}));
+            state.canonical_with_reset_blocks(&json!({"type": "display_reset"}), blocks);
         }
     }
 
@@ -3148,24 +3142,34 @@ impl Runner {
                 })
                 .map_err(super::window::unreadable!())?;
             let clean_text = cleans_model_text(record, tags_moved);
-            let mut reset_blocks = Vec::new();
             if block_order {
                 self.record_display_active(session, &shown)?;
-                if self.display_run_may_reset(session, &shown, clean_text) {
-                    reset_blocks = self.stored_step_blocks(session);
-                }
             }
             let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
             let state = states.entry(session.to_owned()).or_default();
             state.clean_text = clean_text;
             state.block_order = block_order;
             state.ordered.pending.extend(stored_pending);
-            state.ordered.reset_blocks = reset_blocks;
             for frame in shown {
+                // Preceding starts in this batch already belong to the display when
+                // a reset is produced. Take the snapshot at the reset, not at intake.
+                let state = states.get_mut(session).expect("session display state");
                 if frame["kind"] == "block_started" {
                     state.ordered_start(frame);
                 } else {
-                    state.canonical(&frame["event"]);
+                    let event = &frame["event"];
+                    if block_order && state.may_reset(event) {
+                        drop(states);
+                        let blocks = self.stored_step_blocks(session);
+                        states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(state) = states.get_mut(session) {
+                            state.canonical_with_reset_blocks(event, blocks);
+                        } else {
+                            break;
+                        }
+                    } else {
+                        state.canonical(event);
+                    }
                 }
             }
         }

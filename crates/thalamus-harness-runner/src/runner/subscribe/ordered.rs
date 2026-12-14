@@ -22,6 +22,9 @@ impl PartKey {
 #[derive(Default)]
 pub(super) struct Ordered {
     messages: BTreeMap<String, Message>,
+    /// The last response to announce its first block. Keep it across a reset: a
+    /// withdrawn draft still proves its host already started the next response.
+    pub(super) latest_response: Option<String>,
     /// Replies already stored by intake; late deltas only belong on the ordered lane.
     pub pending: BTreeSet<String>,
     /// The block announcements of the stored step in flight, read when the display run
@@ -368,6 +371,9 @@ impl DisplayState {
             message.sent = next;
         }
         let through = message.sent;
+        if from == 0 && through != 0 {
+            self.ordered.latest_response = Some(id.to_owned());
+        }
         for position in from..through {
             let at = self.next_order();
             let block = &self.ordered.messages[id].blocks[&position];

@@ -1309,9 +1309,9 @@ impl LlmRunnerSubject for Subject {
 
     fn resets_stored_messages(&self) -> bool {
         // OpenCode 2 stores a reply when it finishes; Pi stores it after its calls
-        // have run. Only Claude Code can have a stored reply with calls in flight
-        // for the runner to reannounce on an existing subscription's reset.
-        self.host == Host::ClaudeCode
+        // have run. Claude Code can attach while a stored reply's calls are still
+        // in flight, but a reset withdraws the unstored draft, not that stored reply.
+        false
     }
 
     fn serves_harnesses(&self) -> Option<Vec<String>> {

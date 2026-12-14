@@ -824,14 +824,16 @@ async fn stored_reset(
         .into_iter()
         .filter(|frame| frame["event"]["mid"] == mid)
         .collect();
-    Ok(Some(Replay::new(
-        live_events(&before),
-        snapshot,
-        ReplaySource::Reset {
-            words_withdrawn: true,
-        },
-    )
-    .with_stored(observed)))
+    Ok(Some(
+        Replay::new(
+            live_events(&before),
+            snapshot,
+            ReplaySource::Reset {
+                words_withdrawn: true,
+            },
+        )
+        .with_stored(observed),
+    ))
 }
 
 fn stop_host(handle: &Instance, host: Host, session: &str) -> Result<(), HarnessError> {
