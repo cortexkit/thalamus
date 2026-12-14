@@ -131,6 +131,7 @@ pub(super) async fn forward_live(
                         if !runner
                             .holds_message(&session.reference, &message)
                             .unwrap_or(true)
+                            && host.reset_clear(&session).await
                         {
                             batch.push(
                                 json!({"kind": "display", "event": {"type": "display_reset"}}),

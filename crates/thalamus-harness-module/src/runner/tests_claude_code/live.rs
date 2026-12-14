@@ -1132,6 +1132,94 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
     assert_eq!(rig.runner.plan_calls_out(&reference), 0);
 }
 
+/// Claude Code sends the request after a reply's calls returned, and streams its response,
+/// before the row holding their results is in the session file. A response cut then is
+/// not withdrawn while that earlier stored reply still waits for its results: a reset
+/// would send it again as though the reset withdrew a stored message. So the cut
+/// response's words stay, and no reset goes out, however long the row takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_response_is_not_withdrawn_while_a_stored_reply_waits_for_its_results() {
+    let rig = played("cc-live-running-cut").await;
+    let reference = rig.reference();
+    let mut subscription = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    let prompt = says("user", "run echo please");
+    let uuid = rig.send("run echo please", "running-1").await;
+    rig.took(&uuid, &prompt, "running-1");
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, "msg_running", "toolu_running");
+    gateway.response_complete(&reference, "msg_running", 2);
+    rig.runner
+        .plan_call_dispatched(&reference, "msg_running/toolu_running");
+    let call = json!({"type":"tool_use","id":"toolu_running","name":"echo","input":{"text":"hi"}});
+    let mut answer: Value = serde_json::from_str(&facts_row(
+        "msg_running",
+        json!([{"type":"text","text":"Calling echo."}, call]),
+        1,
+        "tool_use",
+        10,
+        2,
+    ))
+    .unwrap();
+    answer["requestRef"] = json!("running-1");
+    rig.append(&[answer.to_string()]);
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the stored answer's call start",
+        has("tool_started", "msg_running"),
+    )
+    .await;
+    assert_eq!(
+        rig.runner
+            .stored_reply_in_flight(&reference)
+            .unwrap()
+            .as_deref(),
+        Some("msg_running")
+    );
+    // The call returned and Claude Code's next response streams, then is cut, while the
+    // row holding the call's result isn't in the session file yet.
+    rig.streamed(LiveFrame::Started {
+        message: "msg_next".into(),
+    });
+    rig.streamed(LiveFrame::Delta {
+        message: "msg_next".into(),
+        index: 0,
+        reasoning: false,
+        text: "Echo said".into(),
+    });
+    rig.streamed(LiveFrame::Ended {
+        message: "msg_next".into(),
+        complete: false,
+    });
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the cut response's words",
+        has("text_delta", "msg_next"),
+    )
+    .await;
+    // Longer than the wait for the cut response's own message and then for the earlier
+    // reply's results together.
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    follow(&rig, &mut subscription, &mut seen).await;
+    assert!(
+        !seen.iter().any(|event| event["type"] == "display_reset"),
+        "a reset went out while a stored reply waited for its results: {seen:#?}"
+    );
+    assert_eq!(
+        all(&seen, "message_started", "msg_running").len(),
+        1,
+        "{seen:#?}"
+    );
+}
+
 /// Take in what the session file holds until the runner holds message `mid`.
 async fn until_held(rig: &Rig, reference: &str, mid: &str) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);

@@ -2594,6 +2594,20 @@ impl Runner {
             })
     }
 
+    /// The stored reply whose blocks a display reset made now would send again after it
+    /// ([`Self::stored_step_blocks`]): the newest reply of an active run still in flight,
+    /// when that reply is stored. A host whose answer is stored before its calls' results
+    /// keeps such a reply in flight until the message holding those results is read in,
+    /// even when the host has already sent them on.
+    pub fn stored_reply_in_flight(&self, session: &str) -> Result<Option<String>, Error> {
+        self.store.snapshot(session, |tx| {
+            let Some((_, mid)) = flight(tx)? else {
+                return Ok(None);
+            };
+            Ok(tx.message_assignment(&mid)?.is_some().then_some(mid))
+        })
+    }
+
     fn stored_block_snapshot(&self, session: &str, mid: &str) -> Result<Vec<Value>, Error> {
         let ((harness, row), rows) = self.store.entries_unlocked(session, |tx| {
             let Some(session) = tx.session::<SessionGlance>()? else {

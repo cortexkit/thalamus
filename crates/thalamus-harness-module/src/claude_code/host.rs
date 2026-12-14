@@ -2357,6 +2357,42 @@ impl ClaudeCodeHost {
         }
     }
 
+    /// Whether a display reset for an interrupted response of `session` may go out. A
+    /// reset sends the stored reply still in flight again after it
+    /// ([`Runner::stored_reply_in_flight`]). Claude Code sends the request after a
+    /// reply's calls returned, and streams its response, before the row holding their
+    /// results is in the session file, so until that row is read in, the earlier stored
+    /// reply still counts as in flight, and a reset would wrongly send it again as though
+    /// the reset withdrew it. So the reset waits for the row, for at most [`JOURNAL_WAIT`].
+    /// When the row doesn't come in that time, or the store can't say, no reset goes out:
+    /// the interrupted response's words stay until its run ends or its message is stored.
+    async fn reset_clear(&self, session: &Arc<Session>) -> bool {
+        let Some(runner) = self.runner() else {
+            return false;
+        };
+        let deadline = Instant::now() + JOURNAL_WAIT;
+        loop {
+            match runner.stored_reply_in_flight(&session.reference) {
+                Ok(None) => return true,
+                Ok(Some(mid))
+                    if Instant::now() >= deadline || session.closed.load(Ordering::SeqCst) =>
+                {
+                    tracing::info!(target: "claude_code", session = %session.reference, mid,
+                        "an interrupted response's words were not withdrawn: an earlier stored reply's results weren't read in yet");
+                    return false;
+                }
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                        "an interrupted response's words were not withdrawn: the stored step in flight couldn't be read");
+                    return false;
+                }
+            }
+            tokio::time::sleep(KEY_POLL).await;
+            self.sync(session).await;
+        }
+    }
+
     /// Record the landing of every delivery handed to `session` that a model request has
     /// carried since. Prompts Claude Code took into one turn together land as a group
     /// ([`Self::group_landing`]).
