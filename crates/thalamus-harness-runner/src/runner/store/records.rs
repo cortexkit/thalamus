@@ -505,6 +505,35 @@ impl Tx<'_> {
             .transpose()
     }
 
+    /// Walk back to the last routed limits, but not past a run on another model.
+    pub(crate) fn previous_routed_limits(
+        &self,
+        lineage: &str,
+        before: Option<&str>,
+        provider: &str,
+        model: &str,
+        switched_at: Option<u64>,
+    ) -> rusqlite::Result<Option<crate::runner::run_params::RoutedLimits>> {
+        let switched_at = switched_at.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
+        let limits: Option<String> = self.tx.query_row(
+            "SELECT CASE WHEN json_extract(summary,'$.model.provider')=?4
+                          AND json_extract(summary,'$.model.model')=?5
+                          AND (?6 IS NULL OR json_extract(summary,'$.started_at')>=?6)
+                         THEN json_extract(summary,'$.routed_limits') END
+             FROM harness_runner_run
+             WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2
+               AND seq < COALESCE((SELECT seq FROM harness_runner_run WHERE session_ref=?1 AND run_id=?3), 9223372036854775807)
+               AND json_extract(summary,'$.state') IS NOT 'retracted'
+               AND (json_type(summary,'$.routed_limits')='object'
+                    OR json_extract(summary,'$.model.provider') IS NOT ?4
+                    OR json_extract(summary,'$.model.model') IS NOT ?5)
+             ORDER BY seq DESC LIMIT 1",
+            params![self.session_ref, lineage, before, provider, model, switched_at],
+            |row| row.get::<_, Option<String>>(0),
+        ).optional()?.flatten();
+        limits.map(|limits| parse(&limits, Kind::Run)).transpose()
+    }
+
     fn store_payload(&self, id: &str, mut value: Value) -> rusqlite::Result<()> {
         self.notice_runs.borrow_mut().insert(id.to_owned());
         let object = value.as_object_mut().ok_or(rusqlite::Error::InvalidQuery)?;

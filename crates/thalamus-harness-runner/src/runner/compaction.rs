@@ -323,14 +323,20 @@ impl Runner {
         // ([`super::signed_floor::reported`]); a step reads both again with its catch-up
         // ([`Runner::render_floor`]).
         let lineage = session.lineage.clone();
-        let (signed_floor, reported_floor, unknown_through) = self
+        let (signed_floor, reported_floor, unknown_through, routed_limits) = self
             .store
             .read(&reference, |tx| {
                 let floor = tx.signed_floor()?;
                 let reported = super::signed_floor::reported(tx, &lineage, floor.clone())?;
                 let unknown =
                     super::store::number_unknown::unknown_through(&tx.numbers_unknown(&lineage)?);
-                Ok((floor, reported, unknown))
+                let run = run_id
+                    .as_deref()
+                    .map(|id| tx.run_state::<super::RunRecord>(id))
+                    .transpose()?
+                    .flatten();
+                let routed = super::run_params::routed_limits(tx, session, run.as_ref())?;
+                Ok((floor, reported, unknown, routed))
             })
             .map_err(|error| {
                 unavailable(format!("the session's signed floor is unreadable: {error}"))
@@ -354,17 +360,32 @@ impl Runner {
             .host
             .as_ref()
             .ok_or_else(|| unavailable("the session's host isn't running"))?;
-        let limits = self
-            .host_for(session)?
-            .model_limits(&session.key, &handle.id, &host_model)
-            .await
-            .map_err(|error| {
-                unavailable(format!("the host's model limits are unreadable: {error}"))
-            })?;
-        let Some((context_window, Some(output_limit))) = limits else {
-            return Err(unavailable("the host doesn't report the model's limits"));
+        let caller_cap = super::run_params::of_session(&session.frozen).max_output_tokens;
+        let exact_output = routed_limits.exact_output(caller_cap);
+        let host_limits = if routed_limits.context_tokens.is_none() || exact_output.is_none() {
+            self.host_for(session)?
+                .model_limits(&session.key, &handle.id, &host_model)
+                .await
+                .map_err(|error| {
+                    unavailable(format!("the host's model limits are unreadable: {error}"))
+                })?
+        } else {
+            None
         };
-        let output_reserve = output_reserve(context_window, output_limit);
+        let missing = || unavailable("the host doesn't report the model's limits");
+        let context_window = routed_limits
+            .context_tokens
+            .or(host_limits.map(|(window, _)| window))
+            .ok_or_else(missing)?;
+        let output_reserve = match exact_output {
+            Some(output) => output,
+            None => output_reserve(
+                context_window,
+                host_limits
+                    .and_then(|(_, output)| output)
+                    .ok_or_else(missing)?,
+            ),
+        };
         // Only a provider whose auth plugin reports its cache touches gives the runner a
         // clock that can prove the cache expired (`cache_policy`).
         let detects_cache_expiry = self.lists_cache_provider(&session.harness, &model.provider);
@@ -3288,8 +3309,8 @@ fn notice_origins(
     notices
 }
 
-/// The tokens the runner keeps free for a reply (W3.4): the model's output limit, but
-/// never more than half its window. Some catalogs give a model an output limit as large
+/// Without a routed output cap, reserve the model's output limit, but never more than
+/// half its window. Some catalogs give a model an output limit as large
 /// as its window (for example a 262,144-token window and output limit); reserving all
 /// of it would leave no room for history. The host fits each request's output limit
 /// to the room the prompt leaves, so a reply can still use more when there is room.

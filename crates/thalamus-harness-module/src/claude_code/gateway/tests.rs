@@ -141,6 +141,7 @@ struct Sessions {
     offers_none: std::sync::atomic::AtomicBool,
     /// What the session's requests are rendered from; `None` sends them as written.
     rendering: Mutex<Option<Rendering>>,
+    exact_output_limit: Mutex<Option<u64>>,
     /// The compaction step's answer on a session that compacts; `None` for one that
     /// doesn't.
     step: Mutex<Option<Result<crate::neutral::plan::HostPlan, String>>>,
@@ -392,6 +393,19 @@ impl GatewaySessions for Sessions {
 
     async fn wrote_boundary(&self, _session_ref: &str) -> bool {
         !self.no_boundary.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn exact_output_limit(&self, _session_ref: &str, run_id: &str) -> Result<Option<u64>, String> {
+        let cap = *self.exact_output_limit.lock().unwrap();
+        if cap.is_some() {
+            let steps = self.main_steps.lock().unwrap();
+            assert_eq!(
+                steps.last().map(|(run, _)| run.as_str()),
+                Some(run_id),
+                "the gateway must read the exact cap after asking routing for this run"
+            );
+        }
+        Ok(cap)
     }
 
     async fn compacts(&self, _session_ref: &str) -> bool {
@@ -2255,6 +2269,43 @@ fn launch_secrets_are_random_and_match_only_themselves() {
 /// The plan generation a request was rendered from counts as the session's newest step only
 /// once the request is handed to the provider. A request refused before that, here because
 /// routing named a credential the vault doesn't hold, leaves no step behind.
+#[tokio::test]
+async fn routed_limits_are_applied_after_claude_code_picks_the_account() {
+    let rig = rig().await;
+    let captured = &main_requests()[0];
+    let value: Value = serde_json::from_str(&captured.body).unwrap();
+    let plan_text = value["system"][2]["text"].as_str().unwrap().to_owned();
+    *rig.sessions.rendering.lock().unwrap() = Some(Rendering {
+        plan_text: plan_text.clone(),
+        plan_text_from: "the test",
+        system: plan_text,
+        tools: Vec::new(),
+        notes: Vec::new(),
+        sends: Vec::new(),
+        answers: Vec::new(),
+        max_tokens: Some(72_000),
+        generation: Some(7),
+        effort_keeps_cache: false,
+        media_limits: None,
+        cache_ttl: None,
+        account: None,
+    });
+    *rig.sessions.exact_output_limit.lock().unwrap() = Some(41_000);
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let received = rig.provider.received.lock().unwrap();
+    let actual: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let expected: Value = serde_json::from_str(&model_view(&captured.body)).unwrap();
+    assert_eq!(actual["max_tokens"], 41_000);
+    assert_eq!(actual["messages"], expected["messages"]);
+    assert_eq!(actual["system"], expected["system"]);
+}
+
 #[tokio::test]
 async fn a_request_refused_before_it_is_sent_is_not_recorded_as_forwarded() {
     let rig = rig().await;

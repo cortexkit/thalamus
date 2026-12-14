@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::run_params::RoutedLimits;
 use cortexkit_role_routing::account_continue::ContinueAnswer;
 use rusqlite::{params, Connection};
 
@@ -11,6 +12,7 @@ pub(crate) struct ReaskedChoice {
     admitted: Admitted,
     continuation: Option<String>,
     pub(crate) hold: Option<PlacedHold>,
+    pub(crate) limits: Option<RoutedLimits>,
 }
 
 impl ReaskedChoice {
@@ -215,6 +217,7 @@ impl Relay {
             },
             continuation,
             hold,
+            limits: RoutedLimits::from_answer(&answer),
         })))
     }
 

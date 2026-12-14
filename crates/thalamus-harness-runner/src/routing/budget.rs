@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::run_params::ModelLimits;
 use cortexkit_role_budget::{
     self as wire, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict, VerdictRequest,
 };
@@ -21,19 +22,21 @@ fn decode_budget_reply<T: serde::de::DeserializeOwned>(
 }
 
 impl Relay {
-    pub(super) fn commit_budget_hold(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn commit_selection(
         &self,
         session: &str,
         run: &str,
         scope: Option<&SessionScope>,
         hold: Option<&PlacedHold>,
         credential: Option<&str>,
+        limits: Option<ModelLimits<'_>>,
         fence: Option<SelectionFence>,
     ) -> Result<Option<u64>, &'static str> {
         let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) else {
             return Ok(fence.map(|fence| fence.revision));
         };
-        match runner.record_selection_hold(session, run, scope, hold, credential, fence) {
+        match runner.record_selection(session, run, scope, hold, credential, limits, fence) {
             Ok(Some(committed)) => {
                 #[cfg(any(test, feature = "test-seams"))]
                 if credential.is_some()
@@ -46,7 +49,7 @@ impl Relay {
             }
             Ok(None) => Err(CAPACITY_WAIT_ENDED),
             Err(error) => {
-                tracing::warn!(target: "budget", %error, "could not commit the account selection's budget hold");
+                tracing::warn!(target: "routing", %error, "could not record the account selection's budget hold or limits");
                 Err("store")
             }
         }

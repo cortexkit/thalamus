@@ -921,6 +921,40 @@ fn offer(valid_until_ms: u64) -> Result<Value, Value> {
 }
 
 #[tokio::test]
+async fn routed_limits_continue_lowers_each_number_before_the_reply() {
+    let (f, session, fake, _, _) = continuation_rig(false, true).await;
+    let run_id = f.runner.active_run_id(&session).unwrap();
+    f.runner
+        .store
+        .write(&session, |tx| {
+            let mut run = tx.run_state::<RunRecord>(&run_id)?.unwrap();
+            run.routed_limits = Some(crate::runner::run_params::RoutedLimits {
+                context_tokens: Some(200_000),
+                output_tokens: Some(100_000),
+            });
+            tx.put_run_state(&run_id, &run)
+        })
+        .unwrap();
+    exhausted(&f, &session, "a", "c", 1).await;
+    let mut moved = offer(f.runner.now() + 60_000).unwrap();
+    moved["limits"] = json!({"context_tokens": 300_000, "output_tokens": 40_000,
+        "source":{"context_tokens":{"from":"catalog"}, "output_tokens":{"from":"catalog"}}});
+    *fake.answer.lock().unwrap() = Ok(moved);
+    let reply = f
+        .runner
+        .route_account_reply(&session, &continuation_ask())
+        .await;
+    assert_eq!(reply["choice"]["credential_id"], "c2", "{reply}");
+    let run = f.runner.admitted_run(&session).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(run.routed_limits).unwrap(),
+        json!({
+            "context_tokens": 200_000, "output_tokens": 40_000
+        })
+    );
+}
+
+#[tokio::test]
 async fn routing_continuation_rejects_expired_or_out_of_view_offers() {
     let (f, session, fake, _, _) = continuation_rig(false, true).await;
     exhausted(&f, &session, "a", "c", 1).await;

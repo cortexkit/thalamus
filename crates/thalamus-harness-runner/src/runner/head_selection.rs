@@ -53,6 +53,9 @@ pub struct HeadSelection {
     /// The latest switch, from a plan or from the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<Choice>,
+    /// The latest provider/model change; an effort-only variant change leaves it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_switched_at_ms: Option<u64>,
     /// The model the runner last asked the host to run under, for a run it started. A
     /// host model other than this one is a switch the host made itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +65,15 @@ pub struct HeadSelection {
 impl HeadSelection {
     pub fn is_empty(&self) -> bool {
         self.plan.is_none() && self.current.is_none() && self.asked.is_none()
+    }
+
+    fn record_model_switch(&mut self, provider: &str, model: &str, now: u64) {
+        self.model_switched_at_ms = Some(match &self.current {
+            Some(current) if current.provider == provider && current.model == model => {
+                self.model_switched_at_ms.unwrap_or(current.at_ms)
+            }
+            _ => now,
+        });
     }
 
     /// Record an accepted plan's `plan.model`. An absent one selects nothing; one equal
@@ -74,6 +86,7 @@ impl HeadSelection {
         if self.plan.as_ref() == Some(&model) {
             return false;
         }
+        self.record_model_switch(&model.provider, &model.model, now);
         self.current = Some(Choice {
             provider: model.provider.clone(),
             model: model.model.clone(),
@@ -100,6 +113,7 @@ impl HeadSelection {
         {
             return false;
         }
+        self.record_model_switch(provider, model, now);
         self.current = Some(Choice {
             provider: provider.to_owned(),
             model: model.to_owned(),

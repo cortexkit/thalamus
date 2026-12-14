@@ -1513,6 +1513,7 @@ impl Runner {
                         rich_ui: super::rich_ui::for_start(&session),
                         rich_ui_steps: Vec::new(),
                         route_decision_id: send.route_decision_id.clone(),
+                        routed_limits: None,
                         model: send.model.clone(),
                         effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
@@ -3470,6 +3471,7 @@ impl Runner {
                 rich_ui: super::rich_ui::for_start(&session),
                 rich_ui_steps: Vec::new(),
                 route_decision_id: send.route_decision_id.clone(),
+                routed_limits: None,
                 model: send.model.clone(),
                 effort_change_cache: None,
                 cache: super::cache_policy::of_frozen(&session.frozen),
@@ -4562,6 +4564,7 @@ pub(super) fn pending_ordered_run(session: &SessionRecord, send: &SendRecord) ->
         rich_ui: super::rich_ui::for_start(session),
         rich_ui_steps: Vec::new(),
         route_decision_id: send.route_decision_id.clone(),
+        routed_limits: None,
         model: send.model.clone(),
         effort_change_cache: None,
         cache: super::cache_policy::of_frozen(&session.frozen),

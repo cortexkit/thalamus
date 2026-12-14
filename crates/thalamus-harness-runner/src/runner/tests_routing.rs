@@ -224,6 +224,59 @@ async fn admit(f: &super::super::stand_in::Fixture, session: &str) {
     assert!(matches!(admission, Admission::Chosen(_)), "{admission:?}");
 }
 
+#[tokio::test]
+async fn routed_limits_freeze_the_router_numbers_before_account_reply() {
+    for (limits, expected, output, refusals) in [
+        (
+            Some(
+                json!({"context_tokens": 240_000, "output_tokens": 79_000, "source": {
+                    "context_tokens": {"from":"catalog"},
+                    "output_tokens": {"from":"rule", "level":"project", "key":"anthropic/opus"}
+                }}),
+            ),
+            Some(json!({"context_tokens": 240_000, "output_tokens": 79_000})),
+            Some(51_000),
+            false,
+        ),
+        (
+            Some(json!({"output_tokens": 32_000, "source":{"output_tokens":{"from":"fallback"}}})),
+            Some(json!({"output_tokens": 32_000})),
+            Some(32_000),
+            true,
+        ),
+        (None, None, None, false),
+    ] {
+        let (f, _, session, fake) = started(false).await;
+        f.runner.freeze_run_limits(&session, Some(51_000), None);
+        let mut answer = json!({"account":{"account_id":"a","credential_id":"c"}});
+        if let Some(limits) = limits {
+            answer["limits"] = limits;
+        }
+        *fake.answer.lock().unwrap() = Ok(answer);
+        let mut ask = account_for("limits");
+        ask["refusals"] = json!(refusals);
+        let reply = f.runner.route_account_reply(&session, &ask).await;
+        assert_eq!(reply["choice"]["account_id"], "a", "{reply}");
+        assert!(reply.get("limits").is_none(), "{reply}");
+        let run = f.runner.admitted_run(&session).unwrap().unwrap();
+        let stored = serde_json::to_value(&run).unwrap();
+        assert_eq!(stored.get("routed_limits"), expected.as_ref());
+        assert_eq!(
+            f.runner.exact_output_limit(&session, &run.run_id).unwrap(),
+            output
+        );
+        let step = f.runner.step_limits(&session).unwrap();
+        assert_eq!(step["max_output_tokens"], output.unwrap_or(51_000));
+        if output.is_some() {
+            assert_eq!(f.runner.step_asks(&session), Some("limit"));
+        }
+        assert_eq!(
+            step.get("output_exact"),
+            output.map(|_| json!(true)).as_ref()
+        );
+    }
+}
+
 /// The host's final attempt failed with `error`, an OpenCode 2 session error: the turn
 /// ends on a failed reply at runner time [`FAILED_AT`], and the runner records the end.
 async fn fail(f: &super::super::stand_in::Fixture, session: &str, error: Value) -> RunRecord {

@@ -118,6 +118,125 @@ pub fn of_session(frozen: &Map<String, Value>) -> RunParams {
     }
 }
 
+/// Limits resolved by routing for a run. Their rule or catalog source is not stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RoutedLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+}
+
+/// A selection's limits are for the model that admission asked routing to serve.
+pub(crate) struct ModelLimits<'a> {
+    pub(crate) provider: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) limits: RoutedLimits,
+}
+
+impl ModelLimits<'_> {
+    pub(super) fn for_run(&self, run: &RunRecord) -> Option<RoutedLimits> {
+        run.model
+            .as_ref()
+            .is_none_or(|model| model.provider == self.provider && model.model == self.model)
+            .then_some(self.limits)
+    }
+}
+
+impl RoutedLimits {
+    pub(crate) fn from_answer(answer: &Value) -> Option<Self> {
+        let limits =
+            <cortexkit_role_routing::limits::ResolvedLimits as serde::Deserialize>::deserialize(
+                answer.get("limits")?,
+            )
+            .ok()?;
+        Self::from_resolved(&limits)
+    }
+
+    pub(crate) fn from_resolved(
+        limits: &cortexkit_role_routing::limits::ResolvedLimits,
+    ) -> Option<Self> {
+        (limits.context_tokens.is_some() || limits.output_tokens.is_some()).then_some(Self {
+            context_tokens: limits.context_tokens,
+            output_tokens: limits.output_tokens,
+        })
+    }
+
+    pub(super) fn lower(self, next: Self) -> Self {
+        fn lower(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+            match (left, right) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                _ => left.or(right),
+            }
+        }
+        Self {
+            context_tokens: lower(self.context_tokens, next.context_tokens),
+            output_tokens: lower(self.output_tokens, next.output_tokens),
+        }
+    }
+
+    pub(super) fn exact_output(self, caller: Option<u64>) -> Option<u64> {
+        self.output_tokens
+            .map(|cap| caller.map_or(cap, |caller| cap.min(caller)))
+    }
+}
+
+impl RunRecord {
+    pub(super) fn freeze_routed_limits(&mut self, limits: Option<RoutedLimits>) -> bool {
+        let Some(limits) = limits else { return false };
+        let next = Some(
+            self.routed_limits
+                .map_or(limits, |frozen| frozen.lower(limits)),
+        );
+        if next == self.routed_limits {
+            return false;
+        }
+        self.routed_limits = next;
+        true
+    }
+}
+
+pub(super) fn routed_limits(
+    tx: &super::store::Tx<'_>,
+    session: &super::SessionRecord,
+    run: Option<&RunRecord>,
+) -> rusqlite::Result<RoutedLimits> {
+    if let Some(limits) = run.and_then(|run| run.routed_limits) {
+        return Ok(limits);
+    }
+    let selected = session.head_selection.current.as_ref();
+    let model = run
+        .and_then(|run| run.model.as_ref())
+        .map(|model| (model.provider.as_str(), model.model.as_str()))
+        .or_else(|| selected.map(|model| (model.provider.as_str(), model.model.as_str())))
+        .or_else(|| {
+            session
+                .host_model
+                .as_ref()
+                .or(session.launch.model.as_ref())
+                .map(|model| (model.provider.as_str(), model.id.as_str()))
+        });
+    let Some((provider, model)) = model else {
+        return Ok(RoutedLimits::default());
+    };
+    Ok(tx
+        .previous_routed_limits(
+            &session.lineage,
+            run.map(|run| run.run_id.as_str()),
+            provider,
+            model,
+            selected
+                .filter(|choice| choice.provider == provider && choice.model == model)
+                .map(|choice| {
+                    session
+                        .head_selection
+                        .model_switched_at_ms
+                        .unwrap_or(choice.at_ms)
+                }),
+        )?
+        .unwrap_or_default())
+}
+
 impl Runner {
     /// The run limits session `session_ref` froze when it was admitted, which hold every
     /// run of it: for a host that holds them itself at each model request and tool call
@@ -130,6 +249,44 @@ impl Runner {
             no_tools: session.launch.no_tools,
             ..of_session(&session.frozen)
         })
+    }
+
+    /// Read the exact cap after account selection, for the run that asked for the account.
+    pub fn exact_output_limit(
+        &self,
+        session_ref: &str,
+        run_id: &str,
+    ) -> Result<Option<u64>, Refusal> {
+        self.exact_output_limit_for(session_ref, Some(run_id))
+    }
+
+    /// The exact output cap to hand to a host before its model request asks for a step.
+    pub fn surface_output_limit(&self, session_ref: &str) -> Result<Option<u64>, Refusal> {
+        self.exact_output_limit_for(session_ref, None)
+    }
+
+    fn exact_output_limit_for(
+        &self,
+        session_ref: &str,
+        run_id: Option<&str>,
+    ) -> Result<Option<u64>, Refusal> {
+        Ok(self.store.snapshot(session_ref, |tx| {
+            let Some(session) = tx.session::<super::SessionRecord>()? else {
+                return Ok(None);
+            };
+            let run = if let Some(run_id) = run_id {
+                let Some(run) = tx.run_state::<RunRecord>(run_id)? else {
+                    return Ok(None);
+                };
+                Some(run)
+            } else {
+                tx.live_runs::<RunRecord>()?
+                    .into_iter()
+                    .max_by_key(|run| run.state == "active")
+            };
+            Ok(routed_limits(tx, &session, run.as_ref())?
+                .exact_output(of_session(&session.frozen).max_output_tokens))
+        })?)
     }
 
     /// Freeze an output cap and a step limit on session `session_ref`, as an admitting send
@@ -182,7 +339,7 @@ impl Runner {
         // The run a request belongs to: the active one, or else the newest still pending,
         // whose prompt the host may have started on before the runner saw it land.
         let tool_loop = cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP;
-        let (run_id, steps, cut, three_cuts, loop_stopped) =
+        let (run_id, steps, cut, three_cuts, loop_stopped, exact_output) =
             self.store.read(session_ref, |tx| {
                 let runs = tx.live_runs::<RunRecord>()?;
                 let newest =
@@ -221,11 +378,14 @@ impl Runner {
                     other => other,
                 };
                 let Some(run_id) = run_id else {
-                    return Ok((None, 0, false, false, false));
+                    let exact =
+                        routed_limits(tx, &session, None)?.exact_output(limits.max_output_tokens);
+                    return Ok((None, 0, false, false, false, exact));
                 };
                 let facts = tx.run_facts(&session.lineage, &run_id)?;
                 let (three_cuts, cut) = super::cut_steps::decision(tx, &session.lineage, &run_id)?;
-                let loop_stopped = tx.run_state::<RunRecord>(&run_id)?.is_some_and(|run| {
+                let run = tx.run_state::<RunRecord>(&run_id)?;
+                let loop_stopped = run.as_ref().is_some_and(|run| {
                     run.error
                         .as_ref()
                         .is_some_and(|error| error["provider_code"] == tool_loop)
@@ -236,9 +396,12 @@ impl Runner {
                     cut,
                     three_cuts,
                     loop_stopped,
+                    routed_limits(tx, &session, run.as_ref())?
+                        .exact_output(limits.max_output_tokens),
                 ))
             })?;
-        if limits.max_output_tokens.is_none()
+        let max_output_tokens = exact_output.or(limits.max_output_tokens);
+        if max_output_tokens.is_none()
             && limits.max_steps.is_none()
             && !cut
             && !three_cuts
@@ -247,8 +410,8 @@ impl Runner {
             return Ok(json!({}));
         }
         let max = limits.max_steps;
-        Ok(json!({
-            "max_output_tokens": limits.max_output_tokens,
+        let mut answer = json!({
+            "max_output_tokens": max_output_tokens,
             "max_steps": max,
             "run_id": run_id,
             "completed_steps": steps,
@@ -257,7 +420,11 @@ impl Runner {
             "cut": cut,
             "three_cuts": three_cuts,
             "tool_loop": loop_stopped,
-        }))
+        });
+        if exact_output.is_some() {
+            answer["output_exact"] = json!(true);
+        }
+        Ok(answer)
     }
 
     /// Count a Pi call's stored reply, not whichever run is active now. A call

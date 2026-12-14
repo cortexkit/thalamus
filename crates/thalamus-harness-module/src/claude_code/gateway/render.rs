@@ -201,49 +201,15 @@ pub(super) fn render(
             }
         }
     }
-    let mut thinking_budget = None;
     if rendering.effort_keeps_cache {
         pin_effort(body, &top, &mut edits).map_err(walk)?;
     }
-    if let Some(max_tokens) = rendering.max_tokens {
-        let cap = max_tokens.to_string().into_bytes();
-        match scan::member(&top, "max_tokens") {
-            Some(member) if body[member.value.clone()] == cap[..] => {}
-            Some(member) => edits.replace(member.value.clone(), cap),
-            // Claude Code writes `max_tokens` on every model request; one without it gets
-            // the cap as the request's last member.
-            None => {
-                let root = scan::root(body).map_err(walk)?;
-                let close = root.end - 1;
-                let mut member = if top.is_empty() {
-                    Vec::new()
-                } else {
-                    b",".to_vec()
-                };
-                member.extend_from_slice(b"\"max_tokens\":");
-                member.extend(cap);
-                edits.replace(close..close, member);
-            }
-        }
-        // Thinking with a fixed budget (Claude Code writes one for models without adaptive
-        // thinking) must fit under the cap, or Anthropic refuses the request.
-        if let Some(thinking) = scan::member(&top, "thinking") {
-            let written: Value =
-                serde_json::from_slice(&body[thinking.value.clone()]).unwrap_or(Value::Null);
-            if let (Some("enabled"), Some(budget)) =
-                (written["type"].as_str(), written["budget_tokens"].as_u64())
-            {
-                let fitted = fitted_budget(budget, max_tokens);
-                let members = scan::object(body, &thinking.value).map_err(walk)?;
-                if let Some(member) =
-                    scan::member(&members, "budget_tokens").filter(|_| fitted != budget)
-                {
-                    edits.replace(member.value.clone(), fitted.to_string().into_bytes());
-                    thinking_budget = Some((budget, fitted));
-                }
-            }
-        }
-    }
+    let thinking_budget = rendering
+        .max_tokens
+        .map(|cap| output_cap(body, &top, &mut edits, cap))
+        .transpose()
+        .map_err(walk)?
+        .flatten();
 
     let mut missing = Vec::new();
     let mut unplaced = Vec::new();
@@ -344,6 +310,65 @@ pub(super) fn render(
         unplaced,
         thinking_budget,
     })
+}
+
+fn output_cap(
+    body: &[u8],
+    top: &[scan::Member],
+    edits: &mut Edits,
+    max_tokens: u64,
+) -> Result<Option<(u64, u64)>, Malformed> {
+    let cap = max_tokens.to_string().into_bytes();
+    match scan::member(top, "max_tokens") {
+        Some(member) if body[member.value.clone()] == cap[..] => {}
+        Some(member) => edits.replace(member.value.clone(), cap),
+        // A request without `max_tokens` gets the cap as its last member.
+        None => {
+            let close = scan::root(body)?.end - 1;
+            let mut member = if top.is_empty() {
+                Vec::new()
+            } else {
+                b",".to_vec()
+            };
+            member.extend_from_slice(b"\"max_tokens\":");
+            member.extend(cap);
+            edits.replace(close..close, member);
+        }
+    }
+    // Thinking with a fixed budget must fit under the cap, or Anthropic refuses it.
+    if let Some(thinking) = scan::member(top, "thinking") {
+        let written: Value =
+            serde_json::from_slice(&body[thinking.value.clone()]).unwrap_or(Value::Null);
+        if let (Some("enabled"), Some(budget)) =
+            (written["type"].as_str(), written["budget_tokens"].as_u64())
+        {
+            let fitted = fitted_budget(budget, max_tokens);
+            let members = scan::object(body, &thinking.value)?;
+            if let Some(member) =
+                scan::member(&members, "budget_tokens").filter(|_| fitted != budget)
+            {
+                edits.replace(member.value.clone(), fitted.to_string().into_bytes());
+                return Ok(Some((budget, fitted)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Apply the cap resolved after rendering, keeping the rest of the request byte-for-byte.
+pub(super) fn set_output_cap(body: &[u8], max_tokens: u64) -> Result<Capped, Malformed> {
+    let top = scan::object(body, &scan::root(body)?)?;
+    let mut edits = Edits::default();
+    let thinking = output_cap(body, &top, &mut edits, max_tokens)?;
+    Ok(Capped {
+        body: edits.apply(body)?,
+        thinking,
+    })
+}
+
+pub(super) struct Capped {
+    pub body: Vec<u8>,
+    pub thinking: Option<(u64, u64)>,
 }
 
 /// Add `texts` to the system message placed after the message at position `at`.

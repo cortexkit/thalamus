@@ -1721,6 +1721,183 @@ async fn a_runs_steps_are_sized_by_the_model_it_runs_on() {
 }
 
 #[tokio::test]
+async fn routed_limits_size_compaction_and_carry_until_the_model_changes() {
+    use crate::runner::{host, run_params::RoutedLimits, stand_in, RunRecord, Runner};
+    use std::sync::Arc;
+
+    let f = stand_in::fixture();
+    let owner = stand_in::owner();
+    let key = owner.session_ref().unwrap();
+    let model = json!({"provider":"anthropic","model":"small"});
+    f.call(
+        &owner,
+        "session.send",
+        json!({"prompt":"size me", "send_id":"first", "model":model}),
+    )
+    .await
+    .unwrap();
+    let runner = Runner::with_hosts_and_clock(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        std::collections::BTreeMap::from([(
+            host::OPENCODE2.to_owned(),
+            Arc::new(SizedHost) as Arc<dyn host::Host>,
+        )]),
+        None,
+        Arc::new(|| 10_000),
+    )
+    .unwrap();
+    let mut session = runner.session(&key).unwrap().unwrap();
+    session.compaction = Some(crate::neutral::session::Item {
+        provider: "magic-context".into(),
+        preset: "head".into(),
+        params: Default::default(),
+        composition: Default::default(),
+    });
+    session
+        .head_selection
+        .host_switched("anthropic", "small", None, 1);
+    runner
+        .store
+        .write(&key, |tx| tx.put_session(&session, 1))
+        .unwrap();
+    runner.freeze_run_limits(&key, Some(69_000), None);
+
+    let facts = || async {
+        let session = runner.session(&key).unwrap().unwrap();
+        let facts = runner.compaction_facts(&session).await.unwrap().unwrap();
+        (facts.context_window, facts.output_reserve)
+    };
+    let mut run: RunRecord = runner
+        .store
+        .read(&key, |tx| Ok(tx.live_runs::<RunRecord>()?.remove(0)))
+        .unwrap();
+    run.model = Some(serde_json::from_value(model).unwrap());
+    run.started_at = Some(2);
+    let save = |run: &RunRecord| {
+        runner
+            .store
+            .write(&key, |tx| tx.put_run_state(&run.run_id, run))
+            .unwrap()
+    };
+    save(&run);
+    assert_eq!(
+        facts().await,
+        (8_000, 1_000),
+        "without routing, use host figures"
+    );
+    run.routed_limits = Some(RoutedLimits {
+        context_tokens: Some(1_200),
+        output_tokens: None,
+    });
+    save(&run);
+    assert_eq!(
+        facts().await,
+        (1_200, 600),
+        "missing routed output keeps the host reserve rule"
+    );
+    run.routed_limits = Some(RoutedLimits {
+        context_tokens: None,
+        output_tokens: Some(81_000),
+    });
+    save(&run);
+    assert_eq!(
+        facts().await,
+        (8_000, 69_000),
+        "missing routed context uses the host window"
+    );
+    run.routed_limits.as_mut().unwrap().context_tokens = Some(100_000);
+    save(&run);
+    assert_eq!(
+        facts().await,
+        (100_000, 69_000),
+        "the caller cap is exact, even above half the window"
+    );
+
+    run.state = "cancelled".into();
+    save(&run);
+    assert_eq!(
+        facts().await,
+        (100_000, 69_000),
+        "between runs on the same model"
+    );
+    assert_eq!(runner.step_limits(&key).unwrap()["output_exact"], true);
+    let mut session = runner.session(&key).unwrap().unwrap();
+    assert!(session
+        .head_selection
+        .host_switched("anthropic", "small", Some("high"), 3));
+    runner
+        .store
+        .write(&key, |tx| tx.put_session(&session, 3))
+        .unwrap();
+    assert_eq!(
+        facts().await,
+        (100_000, 69_000),
+        "an effort change keeps the model's limit"
+    );
+    let switch = session.head_selection.model_switched_at_ms.take();
+    runner
+        .store
+        .write(&key, |tx| tx.put_session(&session, 3))
+        .unwrap();
+    assert_eq!(
+        facts().await,
+        (8_000, 1_000),
+        "an older record uses the selection timestamp conservatively"
+    );
+    session.head_selection.model_switched_at_ms = switch;
+    runner
+        .store
+        .write(&key, |tx| tx.put_session(&session, 3))
+        .unwrap();
+    // The next run's first surface can arrive before its account admission.
+    let mut next = run.clone();
+    next.run_id = "next".into();
+    next.state = "pending".into();
+    next.routed_limits = None;
+    save(&next);
+    assert_eq!(
+        runner.step_limits(&key).unwrap()["max_output_tokens"],
+        69_000
+    );
+    assert_eq!(runner.step_limits(&key).unwrap()["output_exact"], true);
+    next.state = "cancelled".into();
+    save(&next);
+
+    let mut session = runner.session(&key).unwrap().unwrap();
+    assert!(session
+        .head_selection
+        .host_switched("anthropic", "large", None, 4));
+    runner
+        .store
+        .write(&key, |tx| tx.put_session(&session, 4))
+        .unwrap();
+    assert_eq!(
+        facts().await,
+        (1_000_000, 32_000),
+        "the new model uses host figures"
+    );
+    assert!(runner
+        .step_limits(&key)
+        .unwrap()
+        .get("output_exact")
+        .is_none());
+    assert!(session
+        .head_selection
+        .host_switched("anthropic", "small", None, 5));
+    runner
+        .store
+        .write(&key, |tx| tx.put_session(&session, 5))
+        .unwrap();
+    assert_eq!(
+        facts().await,
+        (8_000, 1_000),
+        "switching back doesn't revive a past admission"
+    );
+}
+
+#[tokio::test]
 async fn effort_change_wire_setup_and_ride_report_the_run_variant() {
     use super::rig::{Rig, Shape};
     use crate::runner::{stand_in, RunRecord};

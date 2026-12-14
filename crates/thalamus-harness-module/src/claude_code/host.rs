@@ -3192,6 +3192,13 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         !launched.is_some_and(|launched| launched.tools.as_array().is_some_and(Vec::is_empty))
     }
 
+    fn exact_output_limit(&self, session_ref: &str, run_id: &str) -> Result<Option<u64>, String> {
+        self.runner()
+            .ok_or_else(|| "the runner isn't attached".to_owned())?
+            .exact_output_limit(session_ref, run_id)
+            .map_err(|refusal| refusal.message)
+    }
+
     async fn render_plan(
         &self,
         session_ref: &str,

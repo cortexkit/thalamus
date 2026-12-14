@@ -145,6 +145,9 @@ fn answer_limits(answer: &mut Value, limits: &Value) -> bool {
         "max_output_tokens": limits["max_output_tokens"],
         "final_step": limits["final_step"] == true,
     });
+    if limits["output_exact"] == true {
+        answer["limits"]["output_exact"] = json!(true);
+    }
     true
 }
 

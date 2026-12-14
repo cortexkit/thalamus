@@ -3439,6 +3439,7 @@ impl Runner {
                         rich_ui: None,
                         rich_ui_steps: Vec::new(),
                         route_decision_id: route_decision_id.clone(),
+                        routed_limits: None,
                         model: run_model.clone(),
                         effort_change_cache: None,
                         // The run never starts.
@@ -3483,6 +3484,7 @@ impl Runner {
                         rich_ui: super::rich_ui::for_start(session),
                         rich_ui_steps: Vec::new(),
                         route_decision_id: route_decision_id.clone(),
+                        routed_limits: None,
                         model: run_model.clone(),
                         effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.

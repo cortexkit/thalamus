@@ -1445,7 +1445,16 @@ impl Endpoint {
                 } else {
                     // A prompt is being admitted: whether the first request of the run it
                     // starts has anything to ask for (`Runner::run_start_asks`).
-                    surface["run_start"] = json!({"asks": self.runner.run_start_asks(reference)});
+                    let mut asks = self.runner.run_start_asks(reference);
+                    if let Some(cap) = self
+                        .runner
+                        .surface_output_limit(reference)
+                        .map_err(|_| "shim_unavailable")?
+                    {
+                        surface["limits"] = json!({"max_output_tokens": cap, "output_exact": true});
+                        asks = asks.or(Some("limit"));
+                    }
+                    surface["run_start"] = json!({"asks": asks});
                 }
                 self.runner
                     .answer_media_limits_if_full(reference, &mut surface)
@@ -2036,6 +2045,9 @@ impl Endpoint {
             "max_output_tokens": limits["max_output_tokens"],
             "final_step": limits["final_step"] == true,
         });
+        if limits["output_exact"] == true {
+            surface["limits"]["output_exact"] = json!(true);
+        }
         Ok(None)
     }
 }
@@ -3179,6 +3191,7 @@ mod tests {
         let endpoint = endpoint_for(&f);
         let answer = step(&endpoint, &f).await;
         assert_eq!(answer["limits"]["max_output_tokens"], 32000, "{answer}");
+        assert!(answer["limits"].get("output_exact").is_none(), "{answer}");
         assert_eq!(answer["limits"]["final_step"], false, "{answer}");
         let (status, answer) = endpoint
             .exchange(
@@ -3198,6 +3211,43 @@ mod tests {
                 .iter()
                 .any(|(_, body)| body["name"] == "bash"),
             "an output-capped run's first tool call never reached its provider: {answer}"
+        );
+    }
+
+    #[tokio::test]
+    async fn routed_limits_are_exact_on_the_opencode2_surface() {
+        use crate::runner::{run_params::RoutedLimits, RunRecord};
+        let f = request_fixture(json!({"generation":{"max_output_tokens":48_000}})).await;
+        let reference = owner().session_ref().unwrap();
+        let run_id = f.runner.active_run_id(&reference).unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut run = tx.run_state::<RunRecord>(&run_id)?.unwrap();
+                run.routed_limits = Some(RoutedLimits {
+                    context_tokens: Some(200_000),
+                    output_tokens: Some(90_000),
+                });
+                tx.put_run_state(&run_id, &run)
+            })
+            .unwrap();
+        let endpoint = endpoint_for(&f);
+        let (status, surface) = endpoint
+            .exchange(
+                endpoint.token(),
+                SURFACE,
+                json!({"session_id":f.host.only()}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{surface}");
+        assert_eq!(
+            surface["limits"],
+            json!({"max_output_tokens":48_000,"output_exact":true})
+        );
+        let answer = step(&endpoint, &f).await;
+        assert_eq!(
+            answer["limits"],
+            json!({"max_output_tokens":48_000,"output_exact":true,"final_step":false})
         );
     }
 

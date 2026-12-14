@@ -16,6 +16,7 @@
 //!   sends Setup;
 //! - this module instance has answered no request of the session yet (the host's
 //!   endpoint knows this, and says `fresh`).
+//! - routing may have frozen an exact output cap since the last rendered request.
 //!
 //! A session that may be forked asks no more than any other: a fork's base is the request
 //! the plugin kept, not one the module answered (`runner::fork`).
@@ -90,6 +91,18 @@ impl Runner {
         match self.send_waits_for_a_result(session_ref) {
             Ok(true) => return Some("send"),
             Ok(false) => {}
+            Err(_) => return Some("unknown"),
+        }
+        match self.admitted_run(session_ref) {
+            Ok(Some(run))
+                if run
+                    .routed_limits
+                    .and_then(|limits| limits.output_tokens)
+                    .is_some() =>
+            {
+                return Some("limit");
+            }
+            Ok(_) => {}
             Err(_) => return Some("unknown"),
         }
         self.session_asks(session_ref, None)

@@ -1957,6 +1957,8 @@ pub struct RunRecord {
     /// and a send joining the run may not name another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_decision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_limits: Option<run_params::RoutedLimits>,
     /// The model the run was started under, on a harness declaring `head_selection`,
     /// fixed for the run: a send joining it may not name another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2126,12 +2126,19 @@ impl Relay {
                         side_admission = fence.is_some_and(|fence| {
                             fence.side && (fence.held || budget_hold.is_some())
                         });
-                        committed_revision = match self.commit_budget_hold(
+                        use crate::runner::run_params::{ModelLimits, RoutedLimits};
+                        let limits = RoutedLimits::from_answer(&answer).map(|limits| ModelLimits {
+                            provider,
+                            model,
+                            limits,
+                        });
+                        committed_revision = match self.commit_selection(
                             session,
                             run,
                             scope,
                             budget_hold.as_ref(),
                             Some(credential_id),
+                            limits,
                             fence,
                         ) {
                             Ok(revision) => revision,

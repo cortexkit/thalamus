@@ -333,6 +333,7 @@ impl Runner {
                                 choice.hold.as_ref(),
                                 &choice.choice().credential_id,
                             )?;
+                            run.freeze_routed_limits(choice.limits);
                             allow(
                                 &mut run,
                                 now,

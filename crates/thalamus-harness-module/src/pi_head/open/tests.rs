@@ -3153,6 +3153,40 @@ async fn pi_an_active_run_observation_needs_no_turn_ending_io() {
 }
 
 #[tokio::test]
+async fn routed_limits_are_exact_on_the_pi_surface_and_step() {
+    use crate::runner::{run_params::RoutedLimits, RunRecord};
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let runner = runner(&f);
+    f.pi.emit(json!({"type":"agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    store_entries(&f, &handed.key, &[pi_user("user", 10, "hello")]).await;
+    runner
+        .store
+        .write(&handed.key, |tx| {
+            let mut run = tx.run_state::<RunRecord>(&handed.run)?.unwrap();
+            run.routed_limits = Some(RoutedLimits {
+                context_tokens: None,
+                output_tokens: Some(81_000),
+            });
+            tx.put_run_state(&handed.run, &run)
+        })
+        .unwrap();
+    let surface = pi_route(
+        &f,
+        &handed.token,
+        shim_v4::PI_SURFACE,
+        json!({"provider":"probe", "model":"probe"}),
+    )
+    .await;
+    let step = pi_route(&f, &handed.token, shim_v4::PI_STEP, json!({"at_ms": 1})).await;
+    let expected = json!({"max_output_tokens":81_000,"output_exact":true,"final_step":false});
+    assert_eq!(surface["limits"], expected, "{surface}");
+    assert_eq!(step["limits"], expected, "{step}");
+    assert_eq!(step["asks"]["every_step"], true, "{step}");
+}
+
+#[tokio::test]
 async fn pi_output_limit_continuation_does_not_replace_the_cut_reply() {
     pi_cut_reply_after_continuation(false).await;
     pi_cut_reply_after_continuation(true).await;

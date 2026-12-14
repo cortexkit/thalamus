@@ -364,10 +364,31 @@ there is one, and otherwise places the note according to the provider's message-
   `generation.max_output_tokens` and `stop_when.max_steps` are frozen at admission; the
   plugin sets each request's output cap, and the last allowed step's tool calls do not
   run.
-- **Output bounds** (all three hosts). Without `generation.max_output_tokens`, each
-  step uses the model's output maximum as known to the host, or 32,000 tokens where
-  the runner must supply a bound and the host knows none. The provider enforces the
-  limit; Thalamus does not count tokens in the stream.
+- **Routed limits** (all three hosts). At account admission, the runner freezes any
+  context window and output cap resolved by routing. Later admissions for the same
+  run can lower either number, but cannot raise it. When routing supplies an output
+  cap, the request uses that number, lowered by `generation.max_output_tokens` if
+  supplied. The module marks the cap as exact with `limits.output_exact` when it
+  answers a host's request for the run's rendering instructions or for the next step.
+  Compaction uses the routed context window when present and reserves exactly the
+  same output cap the request uses. Between runs, compaction keeps the last run's
+  routed limits while the model is unchanged. After a model change it uses host
+  figures until another account admission supplies limits. Changing only the
+  effort does not reset those limits. Thalamus does not estimate prompt size to fit
+  the routed output cap; the provider reports context overflow.
+
+  OpenCode 2 and Pi render before their sign-in plugins ask routing for an account.
+  The first request of a new session still uses the host's cap, lowered only by a
+  caller-supplied cap. A request during an account move still uses the previous cap.
+  Admission records the new cap before answering the sign-in plugin, so the next
+  request uses it exactly. A new run on an unchanged model can use the previous
+  run's exact cap for its first request. Claude Code applies the cap after choosing
+  the account for the request.
+- **Host output bounds** (all three hosts). Without a routed output cap or
+  `generation.max_output_tokens`, each step uses the model's output maximum as
+  known to the host, or 32,000 tokens where the runner must supply a bound and the
+  host knows none. The provider enforces the limit; Thalamus does not count tokens
+  in the stream.
 
   | Route | Default output bound |
   |---|---|

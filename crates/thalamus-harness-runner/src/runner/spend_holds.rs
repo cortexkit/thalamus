@@ -16,23 +16,25 @@ impl Drop for ReleaseWorker {
 impl Runner {
     /// Apply only a live routing answer, not a local replay or cached choice. An absent
     /// hold on a successful live answer is different from not asking routing at all.
-    pub(crate) fn record_selection_hold(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_selection(
         &self,
         session: &str,
         run: &str,
         scope: Option<&crate::management::SessionScope>,
         next: Option<&PlacedHold>,
         credential: Option<&str>,
+        limits: Option<run_params::ModelLimits<'_>>,
         fence: Option<SelectionFence>,
     ) -> Result<Option<u64>, crate::Error> {
         let revision = fence.map(|fence| fence.revision);
         let side = fence.is_some_and(|fence| fence.side);
-        if next.is_none() {
+        if next.is_none() && limits.is_none() {
             if credential.is_none() {
                 return Ok(Some(0));
             }
             // Read after routing answers, so a concurrently installed hold is not
-            // missed. Subscriptions never enter the writer for this update.
+            // missed. With no hold or limits to record, the run needs no write.
             let fast = self.store.snapshot(session, |tx| {
                 let current = match revision {
                     Some(revision) => match self.spend_current(tx, run, revision)? {
@@ -78,6 +80,14 @@ impl Runner {
                 if let Some(incidental) = next.filter(|hold| !owns(hold)) {
                     tx.owe_budget_release(incidental, scope)?;
                 }
+                // Older plugins can omit the main-step marker even on requests for
+                // the run's model. Freeze the limits only if the models match.
+                if let (Some(mut current), Some(limits)) = (current, limits) {
+                    let limits = limits.for_run(&current);
+                    if current.freeze_routed_limits(limits) {
+                        tx.put_run_state(run, &current)?;
+                    }
+                }
                 return Ok(revision);
             }
             let Some(credential) = credential.filter(|_| live) else {
@@ -87,7 +97,10 @@ impl Runner {
                 return Ok(None);
             };
             let mut current = current.expect("the live run was read in this transaction");
-            if install_selection_hold(tx, &mut current, next, credential)? {
+            let hold_changed = install_selection_hold(tx, &mut current, next, credential)?;
+            let limits = limits.and_then(|limits| limits.for_run(&current));
+            let limits_changed = current.freeze_routed_limits(limits);
+            if hold_changed || limits_changed {
                 tx.put_run_state(run, &current)?;
             }
             Ok(Some(current.spend_revision()))

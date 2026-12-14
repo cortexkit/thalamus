@@ -1307,6 +1307,7 @@ fn person_run(
         // A run the person started in the host carries no decision, and runs under
         // whatever model the host has in use.
         route_decision_id: None,
+        routed_limits: None,
         model: None,
         effort_change_cache,
         // It starts now, under the session's latest accepted cache policy.

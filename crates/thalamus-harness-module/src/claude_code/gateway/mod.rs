@@ -522,6 +522,11 @@ pub trait GatewaySessions: Send + Sync {
     /// Code wrote `written`, and the request goes to the model with `sent`.
     fn thinking_budget_lowered(&self, _session_ref: &str, _written: u64, _sent: u64) {}
 
+    /// The exact output cap frozen by account admission for this request's run.
+    fn exact_output_limit(&self, _session_ref: &str, _run_id: &str) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+
     /// How a forwarded request's response ended, once it has (or Claude Code stopped
     /// reading it).
     fn response_finished(&self, _session_ref: &str, _outcome: &ResponseOutcome) {}
@@ -1252,6 +1257,15 @@ async fn serve(
                     rendering.account = early
                         .as_ref()
                         .map(|(picked, _)| picked.account.account_id.clone());
+                    if let Some(run_id) = media_run_id {
+                        if let Some(cap) = state
+                            .sessions
+                            .exact_output_limit(&hosted.session_ref, run_id)
+                            .map_err(|why| Refusal::plan_unavailable(&why))?
+                        {
+                            rendering.max_tokens = Some(cap);
+                        }
+                    }
                 }
                 // A session whose plan names a compaction provider has its messages rendered
                 // from its view first, from the request as Claude Code sent it; the rendering
@@ -1491,7 +1505,7 @@ async fn serve(
         .uri
         .path_and_query()
         .map_or("/v1/messages", |path| path.as_str());
-    let outbound = Bytes::from(sent);
+    let mut outbound = Bytes::from(sent);
     let messages = value
         .get("messages")
         .and_then(Value::as_array)
@@ -1538,6 +1552,7 @@ async fn serve(
             started_at_ms,
         );
     }
+    let picked_after_rendering = early.is_none();
     let (picked, picked_us) = match early {
         Some(early) => early,
         None => match credential::pick(
@@ -1553,6 +1568,27 @@ async fn serve(
             Err(refusal) => return Err(unleased(state, hosted, main_step, refusal).await),
         },
     };
+    // Without compaction the account is picked after rendering. Its admission can
+    // freeze or lower the cap on this very request, without rewriting the prompt.
+    if picked_after_rendering && causes.is_some() {
+        if let Some(run_id) = media_run_id {
+            if let Some(cap) = state
+                .sessions
+                .exact_output_limit(&hosted.session_ref, run_id)
+                .map_err(|why| Refusal::plan_unavailable(&why))?
+            {
+                let capped = render::set_output_cap(&outbound, cap).map_err(|error| {
+                    Refusal::invalid(&format!("could not set the output cap: {error:?}"))
+                })?;
+                if let Some((written, sent)) = capped.thinking {
+                    state
+                        .sessions
+                        .thinking_budget_lowered(&hosted.session_ref, written, sent);
+                }
+                outbound = Bytes::from(capped.body);
+            }
+        }
+    }
     let mut chosen = match picked.lease(&state.vault).await {
         Ok(chosen) => chosen,
         Err(refusal) => return Err(unleased(state, hosted, main_step, refusal).await),
@@ -1579,7 +1615,7 @@ async fn serve(
     spent.log(
         hosted,
         messages,
-        sizes,
+        (sizes.0, outbound.len()),
         notes_out,
         micros(begun.elapsed()),
         Some(account),

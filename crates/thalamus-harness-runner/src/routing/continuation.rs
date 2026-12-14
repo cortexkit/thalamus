@@ -118,11 +118,12 @@ impl Relay {
                             .as_ref()
                             .filter(|_| !matches!(selection.admission, Admission::Chosen(_)))
                         {
-                            let _ = self.commit_budget_hold(
+                            let _ = self.commit_selection(
                                 session,
                                 &run_id,
                                 scope,
                                 Some(hold),
+                                None,
                                 None,
                                 None,
                             );
@@ -269,12 +270,23 @@ impl Relay {
         {
             return stale();
         }
-        let committed_revision = match self.commit_budget_hold(
+        use crate::runner::run_params::{ModelLimits, RoutedLimits};
+        let limits = offer
+            .limits
+            .as_deref()
+            .and_then(RoutedLimits::from_resolved)
+            .map(|limits| ModelLimits {
+                provider: &previous.provider,
+                model: &previous.model,
+                limits,
+            });
+        let committed_revision = match self.commit_selection(
             session,
             run,
             scope,
             budget_hold,
             Some(&offer.credential_id),
+            limits,
             fence,
         ) {
             Ok(revision) => revision,
