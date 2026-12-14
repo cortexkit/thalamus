@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+#[path = "support/around_message.rs"]
+mod around_message;
 #[path = "support/claude_code.rs"]
 mod claude_code;
 #[path = "support/crash.rs"]
@@ -42,6 +44,16 @@ async fn real_runner_preflight_spawn() {
         }
     }
     subject.assert_shutdown_succeeded();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "records thalamus-around-message-v1; requires the pinned daemon, selected real host and THALAMUS_AROUND_MESSAGE_CAPTURE"]
+async fn real_runner_around_message_capture() {
+    let output = std::path::PathBuf::from(
+        std::env::var_os("THALAMUS_AROUND_MESSAGE_CAPTURE")
+            .expect("set THALAMUS_AROUND_MESSAGE_CAPTURE to a new per-host output folder"),
+    );
+    around_message::capture(&output).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

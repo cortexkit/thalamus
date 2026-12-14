@@ -710,6 +710,18 @@ impl Subject {
         );
     }
 
+    /// Raw step hints published for one session since the preceding observation.
+    pub(super) async fn raw_step_hints(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<Vec<String>, HarnessError> {
+        let bus = handle.state.events.lock().unwrap().clone().ok_or_else(|| {
+            error("the step-event subscriber was not started before the first send")
+        })?;
+        bus.observe_raw(session).await
+    }
+
     pub fn new() -> Self {
         use sha2::Digest;
         eprintln!(
@@ -946,7 +958,7 @@ impl Subject {
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
         self.launch_with_events(root, false).await
     }
-    async fn launch_with_events(
+    pub(super) async fn launch_with_events(
         &self,
         root: &Path,
         events: bool,

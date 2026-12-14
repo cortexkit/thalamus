@@ -216,6 +216,37 @@ impl Bus {
         Ok(())
     }
 
+    /// Exact bodies sent on this session's live step subject, in publication order.
+    pub async fn observe_raw(&self, session: &str) -> Result<Vec<String>, HarnessError> {
+        let mut slot = self.subscription.lock().await;
+        let subscription = slot
+            .as_mut()
+            .ok_or_else(|| error("no pre-send bus subscription"))?;
+        let bound = native::bound_name(session);
+        let mut published = Vec::new();
+        loop {
+            let wait = if published.is_empty() {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(1)
+            };
+            match tokio::time::timeout(wait, subscription.next()).await {
+                Ok(Some(message)) => {
+                    let body: Value = serde_json::from_slice(&message.payload).map_err(error)?;
+                    if body["session"] == bound {
+                        published.push(
+                            String::from_utf8(message.payload.to_vec())
+                                .map_err(|_| error("step hint is not UTF-8"))?,
+                        );
+                    }
+                }
+                Ok(None) => return Err(error("step-event subscription closed before settling")),
+                Err(_) => break,
+            }
+        }
+        Ok(published)
+    }
+
     pub async fn observe(
         &self,
         root: &Path,

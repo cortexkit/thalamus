@@ -110,9 +110,20 @@ with open(sys.argv[1], 'rb') as source:
     print(tomllib.load(source)['workspace']['metadata']['subc-test-daemon']['rev'])
 PY
 )"
-source_repository="${KIT_SUBCONSCIOUS_SOURCE:-$root/../subconscious}"
-git -C "$source_repository" archive "$pin" | gzip > "$work/sub.tar.gz"
-git -C "$source_repository" cat-file commit "$pin" > "$work/sub.commit"
+if [[ -n ${KIT_SUBCONSCIOUS_ARCHIVE:-} || -n ${KIT_SUBCONSCIOUS_COMMIT:-} ]]; then
+    [[ -n ${KIT_SUBCONSCIOUS_ARCHIVE:-} && -n ${KIT_SUBCONSCIOUS_COMMIT:-} ]] || {
+        echo "Name both KIT_SUBCONSCIOUS_ARCHIVE and KIT_SUBCONSCIOUS_COMMIT" >&2
+        exit 2
+    }
+    # A remote job cannot see the caller's sibling checkout. Carry the exact archive and
+    # commit proof produced by the two git commands below as untracked job inputs instead.
+    cp "$root/$KIT_SUBCONSCIOUS_ARCHIVE" "$work/sub.tar.gz"
+    cp "$root/$KIT_SUBCONSCIOUS_COMMIT" "$work/sub.commit"
+else
+    source_repository="${KIT_SUBCONSCIOUS_SOURCE:-$root/../subconscious}"
+    git -C "$source_repository" archive "$pin" | gzip > "$work/sub.tar.gz"
+    git -C "$source_repository" cat-file commit "$pin" > "$work/sub.commit"
+fi
 bash "$root/scripts/extract-pinned-tree.sh" "$work/sub.tar.gz" "$work/sub.commit" "$work/sub" "$pin"
 export THALAMUS_SUBCONSCIOUS_ROOT="$work/sub"
 # KIT_HOST=claude-code runs the kit's sessions on Claude Code instead of OpenCode 2.
@@ -155,6 +166,14 @@ with open(sys.argv[1]) as source:
 PY
 )"
 export CK_BUS_BIN
+# The around-message reader recorder uses the same private daemon, host and loopback
+# model as the kit, but runs its own test and needs no published-kit case selection.
+if [[ -n ${THALAMUS_AROUND_MESSAGE_CAPTURE:-} ]]; then
+    cargo test --offline --manifest-path "$mirror/probes/harness-llm-runner-conformance/Cargo.toml" \
+        -j 8 --test live real_runner_around_message_capture -- --ignored --exact --nocapture --test-threads=1 \
+        2>&1 | tee "$evidence/around-message.log"
+    exit "${PIPESTATUS[0]}"
+fi
 kit="$(KIT_CASES="${KIT_CASES:?set KIT_CASES to a comma-separated list of case names}" python3 - "$probe/Cargo.lock" "$work" "$evidence" <<'PY'
 import hashlib, io, json, os, pathlib, sys, tarfile, tomllib, urllib.request
 lock, work, evidence = map(pathlib.Path, sys.argv[1:])

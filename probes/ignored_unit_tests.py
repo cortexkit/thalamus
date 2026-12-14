@@ -1137,6 +1137,10 @@ LOCAL_HOST_BINARY = {
     # See probes/harness-llm-runner-conformance/README.md for CK_SUBC_BIN and the
     # selected KIT_HOST prerequisites.
     "harness-llm-runner-conformance::live real_runner_conformance",
+    # Reader samples for opening a chat at either of two replies. The capture names a new
+    # per-host output folder in THALAMUS_AROUND_MESSAGE_CAPTURE and uses the same pinned
+    # daemon, selected host and loopback model as real_runner_conformance.
+    "harness-llm-runner-conformance::live real_runner_around_message_capture",
     "harness-llm-runner-conformance::live real_runner_preflight_spawn",
     # Set `THALAMUS_OPENCODE2_BIN` to an independently obtained and verified OpenCode 2.0.26
     # executable. The current Linux fetcher does not stage it. Install Python 3 and `lsof`;
