@@ -317,6 +317,11 @@ async fn vault_gateway_refusals_are_named_and_never_send_or_fall_back() {
         ("auth", Value::Null, "gateway_auth_missing"),
         (
             "auth",
+            json!({"header":"authorization", "scheme":"key"}),
+            "gateway_credential_decode_refused",
+        ),
+        (
+            "auth",
             json!({"header":"bad header", "scheme":"raw"}),
             "gateway_auth_header_invalid",
         ),

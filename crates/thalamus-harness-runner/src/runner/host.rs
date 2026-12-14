@@ -14,6 +14,7 @@ use thalamus_harness::{
 };
 
 pub const CLAUDE_CODE: &str = "claude-code";
+pub const ANTIGRAVITY: &str = "antigravity";
 pub const OPENCODE2: &str = "opencode2";
 pub const PI: &str = "pi";
 
@@ -542,6 +543,11 @@ pub trait Host: std::any::Any + Send + Sync {
     fn steer_joins_only_a_running_turn(&self) -> bool {
         false
     }
+    /// Keep a queued send without an explicit delivery order in the runner while
+    /// this host has an active turn.
+    fn runner_holds_queued_sends(&self) -> bool {
+        false
+    }
     /// Whether a send on this host may carry `structured_output`, served by the runner's
     /// structured lane at every send. A host that gates structured executes by its own
     /// journal says so per session instead ([`Self::journal_ordered_submits`]).
@@ -581,6 +587,15 @@ pub trait Host: std::any::Any + Send + Sync {
     /// confirms an install only once it has read the result back (`confirm_surface`).
     fn reinstalls_in_place(&self) -> bool {
         false
+    }
+
+    /// Whether this host serves exactly the tools admission froze, through the module's
+    /// own tool server, rather than registering tools from a fetch of its own. Such a
+    /// host is handed the admitted surface at launch and has no registrations of its own
+    /// to compare. Every host that reinstalls in place does; a host can also do so and
+    /// still take a changed plan by starting its process again.
+    fn serves_admitted_tools(&self) -> bool {
+        self.reinstalls_in_place()
     }
 
     /// Whether this session's host can use a newly applied surface between model steps
@@ -838,6 +853,13 @@ pub trait Host: std::any::Any + Send + Sync {
     /// here.
     async fn catch_up(&self, _key: &str, _session: &SessionId) -> Result<(), crate::Error> {
         Ok(())
+    }
+    /// Whether this host writes its own compaction marker at a view's cut
+    /// ([`Host::place_marker`]). A host that doesn't still renders every step from the
+    /// view: its requests keep the whole history, and the render leaves out what the view
+    /// cuts.
+    fn writes_markers(&self) -> bool {
+        true
     }
     /// Ask the host to write its own compaction marker for the session as message `id`,
     /// at the session's tail once it is idle (`cortexkit-role-compaction`). The host

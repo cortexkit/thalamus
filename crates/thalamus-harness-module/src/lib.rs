@@ -42,6 +42,7 @@ use thalamus_harness_runner::test_tracing;
 
 use thalamus_harness_runner::agent_data;
 pub mod agent_streams;
+pub mod antigravity;
 mod billing_roots;
 pub use thalamus_harness_runner::bridge;
 pub mod claude_code;
@@ -86,6 +87,7 @@ pub(crate) mod scenario_copy;
 pub use thalamus_harness_runner::session_events;
 pub mod session_rows;
 pub mod staging;
+mod upstream_tls;
 use thalamus_harness_runner::store_schema;
 pub mod vault_relay;
 pub mod wire;

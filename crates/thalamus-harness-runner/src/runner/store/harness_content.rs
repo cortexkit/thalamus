@@ -76,6 +76,14 @@ pub enum ContentLocator {
     /// A Claude Code session file, read through the request journal Claude Code writes
     /// into it, and the session id it belongs to.
     ClaudeCode { file: PathBuf, session: String },
+    /// An agent-owned step database and the exact installed decoder source it needs.
+    Antigravity {
+        file: PathBuf,
+        session: String,
+        executable: PathBuf,
+        version: String,
+        sha256: String,
+    },
 }
 
 impl ContentLocator {
@@ -85,6 +93,7 @@ impl ContentLocator {
             Self::Pi { .. } => "pi",
             Self::Opencode2 { .. } => crate::runner::host::OPENCODE2,
             Self::ClaudeCode { .. } => crate::runner::host::CLAUDE_CODE,
+            Self::Antigravity { .. } => crate::runner::host::ANTIGRAVITY,
         }
     }
 
@@ -218,6 +227,15 @@ pub trait ContentAdapters: Send + Sync {
         pages: Arc<NumberFillPages>,
     ) -> Arc<dyn HarnessContent>;
     fn claude_code_journal(&self, file: &std::path::Path, rules: u32) -> Arc<dyn HarnessContent>;
+    fn gemini_step_journal(
+        &self,
+        _file: &std::path::Path,
+        _executable: &std::path::Path,
+        _version: &str,
+        _sha256: &str,
+    ) -> Result<Arc<dyn HarnessContent>, String> {
+        Err("Gemini step journal is not installed".into())
+    }
     fn read_endpoint_unpublished(&self, locator: &ContentLocator) -> bool;
     async fn scan_media(
         &self,
@@ -377,8 +395,14 @@ pub fn served_message(
     cleans_replies: bool,
     message: &Value,
 ) -> Result<Value, String> {
-    let mut served = cortexkit_role_llm_runner::served_bytes::served_body(profile, message, true)
-        .map_err(|error| error.to_string())?;
+    let mut served = if profile == crate::compaction::GEMINI_SERIALIZER_PROFILE {
+        // The native reader already omits provider bookkeeping. Its raw step seal
+        // stays in the body so even a change outside the visible parts is detected.
+        message.clone()
+    } else {
+        cortexkit_role_llm_runner::served_bytes::served_body(profile, message, true)
+            .map_err(|error| error.to_string())?
+    };
     if cleans_replies {
         clean_reply_text(profile, &mut served, Cleaning::Current);
     }
@@ -674,6 +698,15 @@ impl ContentSources {
             ContentLocator::ClaudeCode { file, .. } => {
                 self.adapters.claude_code_journal(file, host_text_rules)
             }
+            ContentLocator::Antigravity {
+                file,
+                executable,
+                version,
+                sha256,
+                ..
+            } => self
+                .adapters
+                .gemini_step_journal(file, executable, version, sha256)?,
         };
         open.insert(session_ref.to_owned(), reader.clone());
         Ok(reader)

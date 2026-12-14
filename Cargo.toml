@@ -73,7 +73,7 @@ subc-transport = "=0.19.0"
 subc-client-rs = ">=0.48.6, <0.49"
 subc-config = "=0.1.24"
 subc-jsonc = "=0.1.5"
-subc-os = "=0.1.61"
+subc-os = "=0.1.62"
 cortexkit-role-tool-provider = "=0.15.30"
 cortexkit-role-step-transform-provider = "=0.5.2"
 cortexkit-role-agent-data = "0.4.2"
@@ -91,7 +91,7 @@ cortexkit-usage-steps = "=0.2.11"
 
 cortexkit-anthropic-policy = "=0.1.0"
 cortexkit-length-refusal = "=0.1.0"
-cortexkit-claustrum-client = "=0.20.1"
+cortexkit-claustrum-client = "=0.22.0"
 
 # The compaction wire contract and the library that renders replacement history views.
 cortexkit-role-compaction = "=0.5.3"

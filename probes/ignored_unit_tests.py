@@ -59,6 +59,10 @@ LOCAL_ROLLBACK_PROBES = {
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    "thalamus-harness-module antigravity::host::tests_real::real_antigravity_seals_workspace_and_indexes_hook_and_tool_results",
+    "thalamus-harness-module antigravity::host::tests_real::real_antigravity_holds_a_second_send_interrupts_and_resumes_after_restart",
+    "thalamus-harness-module antigravity::host::tests_real::real_antigravity_renders_planner_requests_from_the_compaction_view",
+    "thalamus-harness-module antigravity::host::tests_real::real_antigravity_resume_reseals_the_rewritten_newest_step",
     "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_imports_stock_parts_and_applies_views",
     "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_imports_inline_parts_unchanged",
     "thalamus-harness-module runner::import::tests_real::pi::real_pi_imports_the_active_path_and_applies_views",
@@ -1164,6 +1168,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_marks_a_refused_calls_result_row",
 }
 
+# The fall-back auth path cannot be tested live before the native vault bridge is approved.
+NATIVE_SIGN_IN = {
+    "thalamus-harness-module antigravity::host::tests::antigravity_fallback_real_native_sign_in",
+}
+
 # Tests that print release-mode timing and write-volume samples, not pass/fail
 # correctness claims. Running them in CI's debug build would measure a different workload.
 LOCAL_BENCHMARKS = {
@@ -1294,9 +1303,8 @@ WINDOWS_ONLY = {
     "thalamus-harness process_identity::owned_windows::tests::node_reads_the_inherited_token_from_descriptor_three",
 }
 
-
 REGISTERED = (
-    CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
+    CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | NATIVE_SIGN_IN | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
 )
 
 # These tests are compiled only on Linux, so their registered names are absent from

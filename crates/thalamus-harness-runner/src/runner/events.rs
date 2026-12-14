@@ -690,11 +690,11 @@ impl Runner {
             .launch(&session.key, &launch, None)
             .await
             .map_err(|reply| super::recovery::Failure::refusal(&reply))?;
-        // A host that installs the plan's tools itself (`reinstalls_in_place`) registers
-        // none at launch: the module runs the session's frozen tools and the host installs
-        // them on each request, so there is nothing a relaunch could have changed. Only a
-        // host that registers its tools at launch is checked against the frozen set.
+        // Check only hosts that register their own tools. In-place installers and hosts
+        // that serve admission's tools both use the definitions frozen in the record;
+        // neither returns a new registration to compare when it relaunches.
         if !selected_host.reinstalls_in_place()
+            && !selected_host.serves_admitted_tools()
             && !same_registrations(&launched.registrations, &session.registrations)
         {
             tracing::warn!(target: "runner", reason = "relaunch_tools_differ", session_ref,

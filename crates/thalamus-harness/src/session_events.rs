@@ -81,6 +81,7 @@ pub enum Harness {
     Opencode2,
     Pi,
     ClaudeCode,
+    Antigravity,
     Codex,
 }
 impl Harness {
@@ -91,6 +92,7 @@ impl Harness {
             Self::Opencode2 => "opencode2",
             Self::Pi => "pi",
             Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
             Self::Codex => "codex",
         }
     }
@@ -103,6 +105,7 @@ impl Harness {
             HarnessIdentity::Opencode2 => Some(Self::Opencode2),
             HarnessIdentity::Pi => Some(Self::Pi),
             HarnessIdentity::ClaudeCode => Some(Self::ClaudeCode),
+            HarnessIdentity::Antigravity => Some(Self::Antigravity),
             HarnessIdentity::Codex => Some(Self::Codex),
             // OMP has no v1 wire value. Its events wait until the readers of v1 events
             // agree to accept one.

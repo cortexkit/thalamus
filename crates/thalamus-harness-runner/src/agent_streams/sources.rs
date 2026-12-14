@@ -71,7 +71,7 @@ impl Source {
             ContentLocator::Pi { file, session } | ContentLocator::ClaudeCode { file, session } => {
                 Some((Source::File { path: file.clone() }, session.clone()))
             }
-            ContentLocator::Opencode { .. } => None,
+            ContentLocator::Opencode { .. } | ContentLocator::Antigravity { .. } => None,
         }
     }
 

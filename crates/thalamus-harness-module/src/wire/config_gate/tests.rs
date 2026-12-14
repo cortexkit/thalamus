@@ -116,7 +116,7 @@ async fn config_gate_schema_and_review_are_served_on_the_control_channel() {
     assert_eq!(answer["op"], SCHEMA_OP);
     assert_eq!(
         answer["schema_digest"],
-        "sha256:83f22026eeb281b30b58cb9db63963244863426b85a3e755e12348475c0369c0"
+        "sha256:3d5fddfdc6622fb3155d2e07e8baa18dafafb31c9a481a3f846cb56db16a3a8f"
     );
     assert_eq!(
         answer["schema"],

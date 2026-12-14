@@ -128,6 +128,11 @@ pub trait PlanTools: Send + Sync {
     /// The session's tool definitions as its plan holds them (`name`, `description`,
     /// `input_schema`, and the `reply` bounds a tool declares).
     async fn list(&self) -> Result<Vec<Value>, &'static str>;
+    /// Identify the native tool call this HTTP request answers. Claude Code supplies the
+    /// call id explicitly; another client must prove its id from its own durable record.
+    async fn native_call_id(&self, params: &Value) -> Option<String> {
+        params["_meta"][TOOL_USE_ID].as_str().map(str::to_owned)
+    }
     /// Whether this run previously offered a tool that its current plan removed.
     fn removed_mid_run(&self, _name: &str) -> Result<bool, &'static str> {
         Ok(false)
@@ -821,23 +826,27 @@ impl Admitted {
             .get("progressToken")
             .filter(|token| token.is_string() || token.is_u64() || token.is_i64())
             .cloned();
-        // The model's id for the call, which the module knows the call by. Claude Code puts
-        // it on every call it makes; one without it can't be told apart from another.
-        let Some(call_id) = meta[TOOL_USE_ID].as_str().filter(well_formed) else {
+        // Validate the model call id before registering the JSON-RPC call.
+        let Some(call_id) = self
+            .tools
+            .native_call_id(params)
+            .await
+            .filter(|id| well_formed(&id.as_str()))
+        else {
             return json_response(&rpc_result(&id, reply::refusal("unattributable_tool_call")));
         };
         #[cfg(test)]
         DISPATCH_TIMES
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .push((call_id.to_owned(), std::time::SystemTime::now()));
+            .push((call_id.clone(), std::time::SystemTime::now()));
         let Some((registration, mut stopped)) = self.register(&id) else {
             return status(StatusCode::FORBIDDEN);
         };
         let prepared = tokio::select! {
             biased;
             _ = &mut stopped => return status(StatusCode::ACCEPTED),
-            prepared = self.prepare_call(&registration, call_id, name, args) => prepared,
+            prepared = self.prepare_call(&registration, &call_id, name, args) => prepared,
         };
         let (call, new_key, tool) = match prepared {
             Ok(PreparedCall::Dispatch {

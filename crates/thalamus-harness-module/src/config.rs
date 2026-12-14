@@ -123,6 +123,8 @@ pub(crate) struct Deployment {
     pi: Option<PiDeployment>,
     #[serde(default, deserialize_with = "present")]
     claude_code: Option<ClaudeDeployment>,
+    #[serde(default, deserialize_with = "present")]
+    antigravity: Option<AntigravityDeployment>,
 }
 
 #[derive(Default, Deserialize)]
@@ -177,6 +179,15 @@ struct ClaudeDeployment {
     executable: PathBuf,
     plugin: Option<PathBuf>,
     version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AntigravityDeployment {
+    executable: PathBuf,
+    version: String,
+    #[serde(default)]
+    enabled: bool,
 }
 
 impl Deployment {
@@ -239,6 +250,20 @@ impl Deployment {
                 ));
             }
         }
+        if let Some(antigravity) = &deployment.antigravity {
+            if antigravity.version != crate::antigravity::PINNED_VERSION {
+                return Err(Problem::new(
+                    "/antigravity/version",
+                    "Antigravity release is not supported",
+                ));
+            }
+            if !antigravity.executable.is_absolute() {
+                return Err(Problem::new(
+                    "/antigravity/executable",
+                    "path must be absolute",
+                ));
+            }
+        }
         if let Some(opencode) = &deployment.opencode2 {
             if opencode.providers.contains_key("enabled_providers") {
                 return Err(Problem::new(
@@ -272,6 +297,7 @@ fn deployment_objects(json: &serde_json::Value) -> Result<(), Problem> {
         "/pi",
         "/pi/hosted_heads",
         "/claude_code",
+        "/antigravity",
         "/model_facts",
     ] {
         let Some(value) = json.pointer(at) else {
@@ -304,6 +330,7 @@ pub(crate) struct LaunchConfig {
     pub opencode2: Option<crate::opencode2::Config>,
     pub pi: Option<PiConfig>,
     pub claude_code: Option<crate::claude_code::Config>,
+    pub antigravity: Option<crate::antigravity::Config>,
     pub warnings: Vec<Problem>,
 }
 
@@ -314,6 +341,7 @@ impl LaunchConfig {
             && self.opencode2 == other.opencode2
             && self.pi == other.pi
             && self.claude_code == other.claude_code
+            && self.antigravity == other.antigravity
             && self.model_facts_enabled == other.model_facts_enabled
     }
 
@@ -406,12 +434,23 @@ impl LaunchConfig {
                 fork_tools: settings.claude_code.fork_tools,
             })
             .filter(|_| settings.claude_code.enabled);
+        let antigravity = deployment
+            .antigravity
+            .filter(|config| {
+                config.enabled && settings.antigravity.enabled && settings.antigravity.gateway
+            })
+            .map(|config| crate::antigravity::Config {
+                executable: config.executable,
+                version: config.version,
+                gateway: settings.antigravity.gateway,
+            });
         Self {
             settings,
             model_facts_enabled: deployment.model_facts.enabled,
             opencode2,
             pi,
             claude_code,
+            antigravity,
             warnings,
         }
     }

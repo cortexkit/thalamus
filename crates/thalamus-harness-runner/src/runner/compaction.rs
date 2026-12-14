@@ -1215,6 +1215,12 @@ impl Runner {
                     },
                 )
             }
+            // Antigravity's window is mapped whole at each read until its mapping lists
+            // its inputs for the kept-entries cache.
+            crate::runner::host::ANTIGRAVITY => {
+                let entries = self.map_rows(session_ref, session, rows, base).await?;
+                return Ok((entries, None));
+            }
             other => {
                 return Err(unavailable(format!(
                     "no compaction entry mapping for harness {other}"
@@ -1616,7 +1622,7 @@ impl Runner {
             });
         // The host's own compaction marker for the applied view's cut: recorded once it's
         // in the transcript and finished, so this notice reports it, and asked for when
-        // due.
+        // due. A host that writes no markers is never asked.
         let host = self.host_for(&session)?;
         let markers = host.written_markers(&rows);
         let mut failed = host.failed_markers(&rows);
@@ -1624,6 +1630,9 @@ impl Runner {
         // already holds as a failed marker, which the rows read here can miss when that
         // marker failed long before (an interrupted compaction kept across restarts).
         for first in [true, false] {
+            if !host.writes_markers() {
+                break;
+            }
             let due = compaction
                 .sessions
                 .marker_due(

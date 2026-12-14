@@ -1510,6 +1510,9 @@ impl host::Host for ReportingHost {
     fn reports_turn_endings(&self) -> bool {
         true
     }
+    fn runner_holds_queued_sends(&self) -> bool {
+        true
+    }
     fn redelivers_aborted_start(&self) -> bool {
         self.redelivers.load(std::sync::atomic::Ordering::SeqCst)
     }

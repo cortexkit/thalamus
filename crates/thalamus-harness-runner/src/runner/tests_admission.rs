@@ -38,6 +38,33 @@ async fn a_sessions_bind_is_its_own_harness_and_session() {
     );
 }
 
+#[tokio::test]
+async fn restarting_host_reads_admitted_tools_from_the_record() {
+    let mut f = fixture();
+    f.host.serves_admitted.store(true, Ordering::SeqCst);
+    assert!(!f.host.in_place.load(Ordering::SeqCst));
+    let binding = owner();
+    let mut request = send("hello", "first");
+    request["plan"] = worker_plan();
+    f.call(&binding, "session.send", request).await.unwrap();
+    let admitted = f.host.launches.lock().unwrap()[0]
+        .open_surface
+        .as_ref()
+        .unwrap()
+        .tools
+        .clone();
+    assert!(admitted.iter().any(|tool| tool["name"] == "bash"));
+
+    // A replacement process reads the record rather than the original launch request.
+    f.restart();
+    let reference = binding.session_ref().unwrap();
+    let mut record = f.runner.session(&reference).unwrap().unwrap();
+    f.runner.relaunch(&reference, &mut record).await.unwrap();
+    assert_eq!(f.host.launches.lock().unwrap().len(), 2);
+    let restored = f.runner.surface_on_record(&reference).unwrap();
+    assert_eq!(restored["tools"], json!(admitted));
+}
+
 fn writes(f: &Fixture) -> (u64, u64) {
     (
         f.store.with_conn(|conn| Ok(conn.total_changes())).unwrap(),
