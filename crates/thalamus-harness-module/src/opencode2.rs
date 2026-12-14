@@ -3739,6 +3739,19 @@ impl Host for Opencode2Host {
             })
     }
 
+    async fn marker_failed(&self, key: &str, session: &SessionId, id: &str) -> bool {
+        if self.session(key).as_ref() != Some(session) {
+            return false;
+        }
+        let Ok(client) = self.client().await else {
+            return false;
+        };
+        match client.message(&session.0, id).await {
+            Ok(Some(row)) => !self.failed_markers(&[Arc::new(row)]).is_empty(),
+            _ => false,
+        }
+    }
+
     async fn transcript(&self, key: &str, session: &SessionId) -> Result<Vec<Value>, ReadError> {
         self.session(key)
             .filter(|attached| attached == session)

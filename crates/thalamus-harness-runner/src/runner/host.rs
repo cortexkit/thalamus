@@ -862,6 +862,13 @@ pub trait Host: std::any::Any + Send + Sync {
     fn failed_markers(&self, _rows: &[crate::runner::store::harness_content::Row]) -> Vec<String> {
         Vec::new()
     }
+    /// Whether the host holds marker `id` as one it started and ended unwritten, read by
+    /// that one id. The runner asks only after the host refused a marker under `id`: the
+    /// rows a notice pass reads can miss a marker that failed long before, and a host that
+    /// keeps such an id refuses every later marker under it.
+    async fn marker_failed(&self, _key: &str, _session: &SessionId, _id: &str) -> bool {
+        false
+    }
     /// The id of a finished compaction marker among `rows` that already stands for a cut
     /// through message `through` with numbering checkpoint `checkpoint`, though the
     /// runner never asked for it: the marker a move script writes when it places a moved

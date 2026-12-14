@@ -1619,30 +1619,52 @@ impl Runner {
         // due.
         let host = self.host_for(&session)?;
         let markers = host.written_markers(&rows);
-        let failed = host.failed_markers(&rows);
-        let due = compaction
-            .sessions
-            .marker_due(
-                session_ref,
-                &markers,
-                &failed,
-                &entries,
-                window.as_ref(),
-                self.now(),
-                || host.marker_id(),
-                |through, checkpoint| host.standing_marker(&rows, through, checkpoint),
-            )
-            .await
-            .map_err(unavailable)?;
-        if let (Some(marker), Some(handle)) = (due, session.host.as_ref()) {
+        let mut failed = host.failed_markers(&rows);
+        // At most two asks: the second only after the host refused the first under an id it
+        // already holds as a failed marker, which the rows read here can miss when that
+        // marker failed long before (an interrupted compaction kept across restarts).
+        for first in [true, false] {
+            let due = compaction
+                .sessions
+                .marker_due(
+                    session_ref,
+                    &markers,
+                    &failed,
+                    &entries,
+                    window.as_ref(),
+                    self.now(),
+                    || host.marker_id(),
+                    |through, checkpoint| host.standing_marker(&rows, through, checkpoint),
+                )
+                .await
+                .map_err(unavailable)?;
+            let (Some(marker), Some(handle)) = (due, session.host.as_ref()) else {
+                break;
+            };
             match host
                 .place_marker(&session.key, &handle.id, &marker.id)
                 .await
             {
-                Ok(()) => tracing::info!(target: "runner", session = %session_ref,
-                    marker = %marker.id, version = marker.version, "asked the host for a compaction marker"),
-                Err(error) => tracing::warn!(target: "runner", session = %session_ref,
-                    %error, "the host didn't take a compaction marker; asked again later"),
+                Ok(()) => {
+                    tracing::info!(target: "runner", session = %session_ref,
+                        marker = %marker.id, version = marker.version, "asked the host for a compaction marker");
+                    break;
+                }
+                Err(_)
+                    if first
+                        && host
+                            .marker_failed(&session.key, &handle.id, &marker.id)
+                            .await =>
+                {
+                    tracing::info!(target: "runner", session = %session_ref, marker = %marker.id,
+                        "the host holds this compaction marker as failed; asking again under a new id");
+                    failed.push(marker.id);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "runner", session = %session_ref,
+                        %error, "the host didn't take a compaction marker; asked again later");
+                    break;
+                }
             }
         }
         if setup {
