@@ -139,7 +139,12 @@ struct Tokens;
 
 #[async_trait]
 impl TokenVault for Tokens {
-    async fn token(&self, _account: &Account, fresh: bool) -> Result<AccessToken, Refusal> {
+    async fn token(
+        &self,
+        _account: &Account,
+        _record_version: u64,
+        fresh: bool,
+    ) -> Result<AccessToken, Refusal> {
         Ok(AccessToken::new(
             if fresh { "token-2" } else { "token-1" }.to_owned(),
         ))
@@ -186,6 +191,7 @@ async fn send(
             route_id: ROUTE,
             body,
             account: &account,
+            record_version: 1,
             user_agent: Some(&agent),
             retry,
             fresh,
@@ -464,6 +470,7 @@ async fn a_request_without_the_agents_user_agent_is_refused_before_any_send() {
             route_id: ROUTE,
             body: &body,
             account: &account,
+            record_version: 1,
             user_agent: None,
             retry: false,
             fresh: false,

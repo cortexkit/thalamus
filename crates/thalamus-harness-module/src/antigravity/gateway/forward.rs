@@ -24,6 +24,7 @@ pub struct ForwardCall<'a> {
     pub route_id: &'a str,
     pub body: &'a Value,
     pub account: &'a Account,
+    pub record_version: u64,
     /// The `User-Agent` the agent sent on its request to the gateway.
     pub user_agent: Option<&'a HeaderValue>,
     /// This send repeats the last one of the same request (after a wait or a refusal).

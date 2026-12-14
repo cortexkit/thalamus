@@ -15,6 +15,12 @@ pub(super) fn from_read(read: &ResolvedCredential) -> Result<Upstream, String> {
             scheme: match auth.scheme {
                 cortexkit_claustrum_client::AuthScheme::Bearer => AuthScheme::Bearer,
                 cortexkit_claustrum_client::AuthScheme::Raw => AuthScheme::Raw,
+                cortexkit_claustrum_client::AuthScheme::Key
+                | cortexkit_claustrum_client::AuthScheme::Token
+                | cortexkit_claustrum_client::AuthScheme::Basic
+                | cortexkit_claustrum_client::AuthScheme::Other(_) => {
+                    return Err("gateway_credential_decode_refused".into());
+                }
             },
         },
         headers: read.headers.clone().ok_or("gateway_headers_missing")?,

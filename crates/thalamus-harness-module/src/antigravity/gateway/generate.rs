@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::payer::Attempt;
 use super::provider_error::{self, Outcome};
+use super::services::CREDENTIAL_ROTATED;
 use super::{
     request, stream, Account, AccountReport, Body, ForwardCall, ModelRequest, Receipt, ReceiptRead,
     Refusal, Registration, RequestClass, State, VaultReport,
@@ -76,6 +77,7 @@ pub(super) async fn serve(
     let mut refreshed = false;
     let mut backed_off = 0;
     let mut sent = false;
+    let mut reread_receipt = false;
     loop {
         check_live(registration)?;
         let admission_id = if class == RequestClass::Planner {
@@ -93,11 +95,29 @@ pub(super) async fn serve(
                 route_id: &rendered.model,
                 body: &rendered.body,
                 account: &account,
+                record_version: receipt.record_version,
                 user_agent,
-                retry: std::mem::replace(&mut sent, true),
+                retry: sent,
                 fresh: refreshed,
             })
-            .await?;
+            .await;
+        let response = match response {
+            Err(refusal) if refusal.code == CREDENTIAL_ROTATED => {
+                // The token changed before any upstream call. Pair it with a new
+                // receipt rather than sending or reporting against the old version.
+                attempt.not_sent();
+                if reread_receipt {
+                    return Err(refusal);
+                }
+                check_live(registration)?;
+                receipt = self::receipt(state, &account, ReceiptRead::Fresh).await?;
+                reread_receipt = true;
+                continue;
+            }
+            response => response?,
+        };
+        sent = true;
+        reread_receipt = false;
         let status = response.status();
         if status.is_success() {
             let is_sse = response

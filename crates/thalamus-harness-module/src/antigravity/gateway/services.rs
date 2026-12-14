@@ -32,14 +32,15 @@ pub trait Routing: Send + Sync {
     async fn report(&self, session: &Session, account: &Account, observation: AccountReport);
 }
 
-/// The metadata the loopback transport needs from the selected account's vault receipt.
-/// The stand-in does not receive (or require) provider token material.
+/// The selected account's project and vault version, without its token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Receipt {
     pub account: Account,
     pub project: String,
     pub record_version: u64,
 }
+
+pub(in crate::antigravity) const CREDENTIAL_ROTATED: &str = "credential_rotated";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReceiptRead {

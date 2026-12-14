@@ -174,7 +174,7 @@ impl Rig {
         .unwrap();
         host.attach_runner(&runner);
         runner.enable_payer(self.payer.clone()).unwrap();
-        let deps = crate::antigravity::ports::deps(&runner, &host, self.addr, true).unwrap();
+        let deps = crate::antigravity::ports::deps(&runner, &host, self.addr, true, None).unwrap();
         let running =
             crate::wire::start_antigravity_with_deps(&runner, &self.ledger, host.clone(), deps)
                 .await

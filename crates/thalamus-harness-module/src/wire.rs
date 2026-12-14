@@ -1566,7 +1566,7 @@ async fn run_inner(
         };
         let antigravity = match (&runner, &ledger, antigravity) {
             (Some(runner), Some(ledger), Some(host)) if start_error.is_none() => {
-                match start_antigravity(runner, ledger, host).await {
+                match start_antigravity(runner, ledger, host, resolver.clone()).await {
                     Ok(started) => Some(started),
                     Err(error) => {
                         tracing::error!(target:"lifecycle", %error, "Antigravity's MCP server or gateway didn't start; its sessions are refused");
@@ -1901,6 +1901,7 @@ async fn start_antigravity(
     _runner: &Arc<crate::runner::Runner>,
     _ledger: &SharedLedger,
     _host: Arc<crate::antigravity::host::AntigravityHost>,
+    _resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
 ) -> Result<Antigravity, Error> {
     #[cfg(feature = "test-support")]
     if let Some(upstream) = std::env::var_os("THALAMUS_TEST_ANTIGRAVITY_UPSTREAM") {
@@ -1911,10 +1912,11 @@ async fn start_antigravity(
         if !upstream.ip().is_loopback() || upstream.port() == 0 {
             return Err("the Antigravity test upstream must be a loopback listener".into());
         }
-        let deps = crate::antigravity::ports::deps(_runner, &_host, upstream, false)?;
+        let deps =
+            crate::antigravity::ports::deps(_runner, &_host, upstream, false, Some(_resolver))?;
         return start_antigravity_with_deps(_runner, _ledger, _host, deps).await;
     }
-    Err("Antigravity gateway unavailable: the native connector and project-only vault receipt are not installed".into())
+    Err("Antigravity gateway unavailable: no upstream connector is configured".into())
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -66,13 +66,17 @@ impl AccessToken {
     }
 }
 
-/// Reads the access token of the login routing chose. Production only: tests and the
-/// stand-in transport never hold a token.
+/// Reads the access token of the login routing chose, bound to the project receipt's version.
 #[async_trait]
 pub trait TokenVault: Send + Sync {
-    /// With `fresh`, a token the vault has renewed since the last read, after Google
-    /// refused the last one.
-    async fn token(&self, account: &Account, fresh: bool) -> Result<AccessToken, Refusal>;
+    /// With `fresh`, read the vault again after the upstream refused the last token.
+    /// Return `credential_rotated` if the token no longer matches the receipt version.
+    async fn token(
+        &self,
+        account: &Account,
+        record_version: u64,
+        fresh: bool,
+    ) -> Result<AccessToken, Refusal>;
 }
 
 /// Per credential: when its model list was read, and its route ids' model enums.
@@ -273,7 +277,7 @@ impl<C: Connect + Clone + Send + Sync + 'static> Forward for NativeForward<C> {
             .ok_or_else(|| Refusal::invalid("the agent's request carried no user agent"))?;
         let token = self
             .tokens
-            .token(call.account, call.fresh)
+            .token(call.account, call.record_version, call.fresh)
             .await?
             .header()?;
         let model_enum = match self.model_enum(&call, &user_agent, &token).await {

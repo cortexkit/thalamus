@@ -9,6 +9,8 @@ use thalamus_harness_runner::payer::report::Row;
 
 use super::*;
 
+mod module_vault;
+
 const KEY: &str = "synthetic-session-key";
 const MODELS: &str = "/v1beta/models?pageSize=1000";
 const GENERATE: &str = "/v1beta/models/test-route:streamGenerateContent?alt=sse";
@@ -134,7 +136,15 @@ struct Upstream {
 
 impl Upstream {
     async fn respond(&self, request: Request<Incoming>) -> Result<Response<Body>, Infallible> {
-        assert_eq!(request.uri().path_and_query().unwrap(), "/stream");
+        let path = request.uri().path_and_query().unwrap().as_str();
+        let model_list = path == "/v1internal:fetchAvailableModels";
+        assert!(
+            model_list
+                || matches!(
+                    path,
+                    "/stream" | "/v1internal:streamGenerateContent?alt=sse"
+                )
+        );
         assert_eq!(request.method(), Method::POST);
         let (parts, body) = request.into_parts();
         let data = body.collect().await.unwrap().to_bytes();
@@ -142,6 +152,12 @@ impl Upstream {
             .lock()
             .unwrap()
             .push((parts.headers, serde_json::from_slice(&data).unwrap()));
+        if model_list {
+            return Ok(json_response(
+                StatusCode::OK,
+                json!({"models": {"test-route": {"model": "TEST_MODEL"}}}),
+            ));
+        }
         let reply = self.replies.lock().unwrap().pop_front();
         Ok(match reply {
             Some(Reply::Stream { chunks, stays_open }) => {
@@ -192,13 +208,20 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(replies: Vec<Reply>, render: impl Render + 'static) -> Self {
+        Self::with_deps(replies, |address, services| deps(address, services, render)).await
+    }
+
+    async fn with_deps(
+        replies: Vec<Reply>,
+        make_deps: impl FnOnce(SocketAddr, Arc<Services>) -> GatewayDeps,
+    ) -> Self {
         let services = Arc::new(Services::default());
         let upstream = Arc::new(Upstream {
             replies: Mutex::new(replies.into()),
             ..Upstream::default()
         });
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let gateway = start(deps(tcp.local_addr().unwrap(), services.clone(), render))
+        let gateway = start(make_deps(tcp.local_addr().unwrap(), services.clone()))
             .await
             .unwrap();
         gateway.register_session("session", KEY.into(), binding("run"));
@@ -239,7 +262,8 @@ impl Fixture {
     ) -> (StatusCode, Bytes) {
         let mut request = Request::builder()
             .method(method)
-            .uri(format!("{}{path}", self.gateway.url()));
+            .uri(format!("{}{path}", self.gateway.url()))
+            .header(hyper::header::USER_AGENT, "antigravity/test");
         if let Some(key) = key {
             request = request.header(SESSION_HEADER, key);
         }

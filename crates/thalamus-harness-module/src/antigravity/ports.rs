@@ -1,6 +1,5 @@
-//! Connect the loopback transport to the runner's account, spend, and payer lanes.
-//! The vault port in this build only returns synthetic project metadata, and the
-//! upstream is a local stand-in for Cloud Code, reached in the native request form.
+//! Connect the loopback transport to the module vault, account routing, spend checks,
+//! and billing. The offline real-agent tests use synthetic vault responses instead.
 
 use super::gateway::{
     native_forward::{AccessToken, NativeForward, TokenVault},
@@ -10,6 +9,7 @@ use super::gateway::{
 };
 use crate::runner::Runner;
 use crate::Error;
+use cortexkit_claustrum_client::CredentialResolver;
 use hyper::StatusCode;
 use serde_json::json;
 use std::collections::HashMap;
@@ -17,19 +17,29 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+pub(super) mod vault;
+
 pub(crate) fn deps(
     runner: &Arc<Runner>,
     host: &Arc<super::host::AntigravityHost>,
     upstream: SocketAddr,
     synthetic_account: bool,
+    resolver: Option<Arc<dyn CredentialResolver>>,
 ) -> Result<GatewayDeps, Error> {
+    let (tokens, vault): (Arc<dyn TokenVault>, Arc<dyn Vault>) = if synthetic_account {
+        (Arc::new(StandInTokens), Arc::new(SyntheticProjects))
+    } else {
+        let resolver = resolver.ok_or("Antigravity gateway requires the module's vault")?;
+        let vault = Arc::new(vault::ModuleVault::new(resolver));
+        (vault.clone(), vault)
+    };
     let history = Arc::new(HistoryPort {
         runner: Arc::downgrade(runner),
         host: Arc::downgrade(host),
     });
     let runner = Arc::downgrade(runner);
     Ok(GatewayDeps {
-        forward: Arc::new(NativeForward::loopback(Arc::new(StandInTokens), upstream)?),
+        forward: Arc::new(NativeForward::loopback(tokens, upstream)?),
         render: Arc::new(HistoryRender::new(history)),
         routing: Arc::new(Accounts {
             runner: runner.clone(),
@@ -37,7 +47,7 @@ pub(crate) fn deps(
             sequence: AtomicU64::new(1),
             choices: Mutex::default(),
         }),
-        vault: Arc::new(SyntheticProjects),
+        vault,
         spend: Arc::new(RunnerPort(runner.clone())),
         payer: Arc::new(RunnerPort(runner)),
     })
@@ -50,7 +60,12 @@ struct StandInTokens;
 
 #[async_trait::async_trait]
 impl TokenVault for StandInTokens {
-    async fn token(&self, _account: &Account, _fresh: bool) -> Result<AccessToken, Refusal> {
+    async fn token(
+        &self,
+        _account: &Account,
+        _record_version: u64,
+        _fresh: bool,
+    ) -> Result<AccessToken, Refusal> {
         Ok(AccessToken::new("stand-in-token".to_owned()))
     }
 }

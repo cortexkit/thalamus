@@ -10,6 +10,7 @@ pub(super) struct Attempt {
     payer: Arc<dyn PayerSink>,
     row: Row,
     usage: Map<String, Value>,
+    not_sent: bool,
 }
 
 impl Attempt {
@@ -29,6 +30,7 @@ impl Attempt {
         Self {
             payer,
             usage: Map::new(),
+            not_sent: false,
             row: Row {
                 attempt_id: uuid::Uuid::new_v4().to_string(),
                 harness: "antigravity".into(),
@@ -49,6 +51,10 @@ impl Attempt {
                 usage_json: Some(NO_COUNTS.into()),
             },
         }
+    }
+
+    pub(super) fn not_sent(mut self) {
+        self.not_sent = true;
     }
 
     pub(super) fn accept(&mut self, headers: &HeaderMap) {
@@ -83,6 +89,9 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
+        if self.not_sent {
+            return;
+        }
         // Prompt totals include cache reads. Billing reports uncached input and cache
         // reads separately so the same tokens are not charged twice.
         if let Some(total) = self
