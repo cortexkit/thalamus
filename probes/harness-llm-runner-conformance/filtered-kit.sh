@@ -169,6 +169,11 @@ export CK_BUS_BIN
 # The around-message reader recorder uses the same private daemon, host and loopback
 # model as the kit, but runs its own test and needs no published-kit case selection.
 if [[ -n ${THALAMUS_AROUND_MESSAGE_CAPTURE:-} ]]; then
+    # Cargo runs the test from the mirrored probe directory. Resolve a relative output
+    # against the real checkout so return_paths can carry it back after the mirror is gone.
+    if [[ $THALAMUS_AROUND_MESSAGE_CAPTURE != /* ]]; then
+        export THALAMUS_AROUND_MESSAGE_CAPTURE="$root/$THALAMUS_AROUND_MESSAGE_CAPTURE"
+    fi
     cargo test --offline --manifest-path "$mirror/probes/harness-llm-runner-conformance/Cargo.toml" \
         -j 8 --test live real_runner_around_message_capture -- --ignored --exact --nocapture --test-threads=1 \
         2>&1 | tee "$evidence/around-message.log"
