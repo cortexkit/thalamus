@@ -12,6 +12,7 @@ use crate::runner::{
     store::harness_content::ContentLocator,
     Runner,
 };
+use cortexkit_role_llm_runner::run::RunError;
 use serde_json::{json, value::RawValue, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use thalamus_harness::{
     ledger::{DeliveryRequest, Receipt, ReceiptState, RunModel},
     read_surface::{ReadError, Usage},
 };
-use tokio::sync::{Mutex as AsyncMutex, OnceCell};
+use tokio::sync::{watch, Mutex as AsyncMutex, OnceCell};
 use uuid::Uuid;
 
 pub(crate) struct Tools {
@@ -364,7 +365,12 @@ impl AntigravityHost {
 }
 
 impl GatewaySession {
-    fn bind(&self, run: &str, model: &RunModel, spend_admission_id: Option<String>) {
+    fn bind(
+        &self,
+        run: &str,
+        model: &RunModel,
+        spend_admission_id: Option<String>,
+    ) -> watch::Receiver<Option<RunError>> {
         self.handle.register_session(
             &self.reference,
             self.secret.clone(),
@@ -379,7 +385,7 @@ impl GatewaySession {
                 output_token_limit: 65_536,
                 spend_admission_id,
             },
-        );
+        )
     }
 }
 
@@ -733,6 +739,34 @@ impl Host for AntigravityHost {
         deliveries
             .contains(&turn.id)
             .then(|| turn.ending())
+            .flatten()
+    }
+
+    fn refused_unsent(
+        &self,
+        key: &str,
+        session: &SessionId,
+        delivery: &DeliveryId,
+    ) -> Option<RunError> {
+        let session = self.session(key, session)?;
+        let turn = session.turn.lock().unwrap().clone()?;
+        (turn.id == *delivery).then(|| turn.refusal(true)).flatten()
+    }
+
+    async fn ended_unsent(
+        &self,
+        key: &str,
+        session: &SessionId,
+        delivery: &DeliveryId,
+        _text: &str,
+    ) -> Option<TurnEnding> {
+        let session = self.session(key, session)?;
+        let turn = session.turn.lock().unwrap().clone()?;
+        (turn.id == *delivery)
+            .then(|| {
+                turn.refusal(false)
+                    .map(|error| TurnEnding::Failed(Box::new(error)))
+            })
             .flatten()
     }
 

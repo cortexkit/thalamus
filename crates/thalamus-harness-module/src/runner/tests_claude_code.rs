@@ -1440,6 +1440,13 @@ struct ReportingHost {
     /// While set, the host says the turn that took each handed prompt ended this way
     /// without a model request carrying it (`Host::ended_unsent`).
     unsent: std::sync::Mutex<Option<host::TurnEnding>>,
+    /// Proof for a specific refused delivery, which the host never stored.
+    refused_unsent: std::sync::Mutex<
+        Option<(
+            thalamus_harness::contract::DeliveryId,
+            cortexkit_role_llm_runner::run::RunError,
+        )>,
+    >,
     /// While set, a run the host stopped at its start for want of the plan's tools has its
     /// send delivered again (`Host::redelivers_aborted_start`), as Claude Code's host does.
     redelivers: std::sync::atomic::AtomicBool,
@@ -1469,6 +1476,7 @@ impl ReportingHost {
             accept_only: std::sync::atomic::AtomicBool::new(false),
             refusal: std::sync::Mutex::new(None),
             unsent: std::sync::Mutex::new(None),
+            refused_unsent: std::sync::Mutex::new(None),
             redelivers: std::sync::atomic::AtomicBool::new(false),
             interrupts: std::sync::atomic::AtomicUsize::new(0),
             ends_on_interrupt: std::sync::atomic::AtomicBool::new(false),
@@ -1695,6 +1703,19 @@ impl host::Host for ReportingHost {
     ) -> Option<host::TurnEnding> {
         self.unsent.lock().unwrap().clone()
     }
+    fn refused_unsent(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        delivery: &thalamus_harness::contract::DeliveryId,
+    ) -> Option<cortexkit_role_llm_runner::run::RunError> {
+        self.refused_unsent
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(id, _)| id == delivery)
+            .map(|(_, error)| error.clone())
+    }
     async fn stop(&self, _key: &str, _session: &SessionId) -> Result<(), crate::Error> {
         Ok(())
     }
@@ -1833,7 +1854,8 @@ async fn a_run_ends_as_the_host_reports_its_turn_ended() {
 /// idle host says so, it ends instead of waiting as `pending` forever with later sends
 /// queued behind it. A turn the host says completed ends the run `error` with
 /// `prompt_not_sent` (no model step ran, so it can't be `completed`); one the host stopped
-/// ends `interrupted` with its reason. The next send starts its own run.
+/// ends `interrupted` with its reason. A proved refusal also settles the delivery
+/// without losing the host's error. Each next send starts its own run.
 #[tokio::test]
 async fn a_run_whose_prompt_the_hosts_turn_ended_unsent_ends() {
     let dir = tempfile::tempdir().unwrap();
@@ -1928,6 +1950,60 @@ async fn a_run_whose_prompt_the_hosts_turn_ended_unsent_ends() {
     let status = call("run.status", json!({"run_id": second})).await;
     assert_eq!(status["state"], "interrupted", "{status}");
     assert!(status["reason"].is_string(), "{status}");
+
+    *reporting.unsent.lock().unwrap() = None;
+    send("refused before landing", "s-3").await;
+    let delivery = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            runner.observe(&reference).await;
+            if let Some(id) = reporting.handed.lock().unwrap().get(2).cloned() {
+                break id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the third prompt was not handed over");
+    let third = run_of("s-3").await;
+    use thalamus_harness::ledger::{NotSentReason, ReceiptState};
+    let receipt_state = || {
+        ledger
+            .lock()
+            .unwrap()
+            .record(&delivery)
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    assert_eq!(receipt_state(), ReceiptState::HandedToHost);
+    *reporting.refused_unsent.lock().unwrap() = Some((
+        delivery.clone(),
+        cortexkit_role_llm_runner::run::RunError::new(
+            "auth_required",
+            "the provider refused this login",
+            "provider_error",
+        ),
+    ));
+    runner.observe(&reference).await;
+    let status = call("run.status", json!({"run_id": third})).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["class"], "auth_required", "{status}");
+    assert_eq!(
+        status["error"]["provider_code"], "provider_error",
+        "{status}"
+    );
+    let send_status = call("send.status", json!({"send_id": "s-3"})).await;
+    assert_eq!(send_status["state"], "not_delivered", "{send_status}");
+    assert_eq!(send_status["reason"], "host_refused", "{send_status}");
+    assert!(send_status["delivered"].is_null(), "{send_status}");
+    assert_eq!(
+        receipt_state(),
+        ReceiptState::NotSent {
+            reason: NotSentReason::AdapterRefused {
+                refusal: thalamus_harness::contract::DeliverError::NotAdmitted
+            },
+        }
+    );
 }
 
 /// Land the `index`th delivery `reporting` was handed as host message `mid`, store that

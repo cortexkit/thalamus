@@ -9,7 +9,7 @@ use crate::antigravity::{gateway::native_forward::NativeForward, ports::vault::M
 #[derive(Default)]
 pub(in crate::antigravity) struct FakeResolver {
     results: Mutex<VecDeque<ResolvedCredential>>,
-    reads: Mutex<Vec<(String, u64)>>,
+    pub(in crate::antigravity) reads: Mutex<Vec<(String, u64)>>,
     reports: Mutex<Vec<(String, u64, u16)>>,
     pub(in crate::antigravity) conditions: Mutex<Vec<(String, u64, String, u16)>>,
 }

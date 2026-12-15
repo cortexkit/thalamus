@@ -174,6 +174,9 @@ pub(super) async fn serve(
                 deps.routing
                     .report(session, &account, AccountReport::Exhausted { resets_at_ms })
                     .await;
+                registration
+                    .terminal
+                    .send_replace(Some(provider_error::account_limit_error(resets_at_ms)));
                 return Err(refusal);
             }
             Outcome::TransientBackoff => {
@@ -197,7 +200,7 @@ pub(super) async fn serve(
                 backed_off += 1;
                 tokio::time::sleep(retry).await;
             }
-            Outcome::SignedOut { condition } => {
+            Outcome::SignedOut { condition, reason } => {
                 let refusal = Refusal::new(
                     status,
                     "ACCOUNT_SIGNED_OUT",
@@ -207,15 +210,18 @@ pub(super) async fn serve(
                 deps.routing
                     .report(session, &account, AccountReport::SignedOut)
                     .await;
-                deps.vault
-                    .report(
-                        &receipt,
-                        VaultReport::Condition {
-                            reason: condition,
-                            status: status.as_u16(),
-                        },
-                    )
-                    .await;
+                registration
+                    .terminal
+                    .send_replace(Some(provider_error::account_auth_error(status, reason)));
+                report_terminal_vault(
+                    state,
+                    receipt,
+                    VaultReport::Condition {
+                        reason: condition,
+                        status: status.as_u16(),
+                    },
+                )
+                .await;
                 return Err(refusal);
             }
             Outcome::Unauthorized if !refreshed => {
@@ -230,14 +236,20 @@ pub(super) async fn serve(
                     "the upstream refused the renewed account receipt",
                 );
                 run.terminal = Some(refusal.clone());
-                deps.vault
-                    .report(
-                        &receipt,
-                        VaultReport::AuthFailure {
-                            status: status.as_u16(),
-                        },
-                    )
-                    .await;
+                registration
+                    .terminal
+                    .send_replace(Some(provider_error::account_auth_error(
+                        status,
+                        "UNAUTHENTICATED",
+                    )));
+                report_terminal_vault(
+                    state,
+                    receipt,
+                    VaultReport::AuthFailure {
+                        status: status.as_u16(),
+                    },
+                )
+                .await;
                 return Err(refusal);
             }
             Outcome::Refusal => {
@@ -249,6 +261,13 @@ pub(super) async fn serve(
             }
         }
     }
+}
+
+async fn report_terminal_vault(state: &State, receipt: Receipt, report: VaultReport) {
+    let vault = state.deps.vault.clone();
+    // ACP cancel can close the HTTP request before the vault answers. The report
+    // still belongs to the credential version that Google refused.
+    let _ = tokio::spawn(async move { vault.report(&receipt, report).await }).await;
 }
 
 async fn receipt(state: &State, account: &Account, read: ReceiptRead) -> Result<Receipt, Refusal> {

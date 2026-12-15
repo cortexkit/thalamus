@@ -7,6 +7,17 @@ use tokio::sync::{mpsc, Notify};
 const JOURNAL_WAIT: Duration = Duration::from_secs(30);
 const JOURNAL_POLL: Duration = Duration::from_millis(50);
 const TURN_WAIT: Duration = Duration::from_secs(30 * 60);
+const REFUSAL_CANCEL_WAIT: Duration = Duration::from_secs(2);
+
+type TerminalRefusal = Option<watch::Receiver<Option<RunError>>>;
+
+struct TurnOutcome {
+    ending: TurnEnding,
+    usage: Option<Usage>,
+    /// `Some` marks an upstream refusal, with `true` only after a journal read
+    /// found no copy of this prompt on the ended turn.
+    refused_unsent: Option<bool>,
+}
 
 pub(super) struct Turn {
     pub id: DeliveryId,
@@ -18,7 +29,7 @@ pub(super) struct Turn {
     sent: Notify,
     interrupting: AtomicBool,
     landed: AtomicBool,
-    outcome: Mutex<Option<(TurnEnding, Option<Usage>)>>,
+    outcome: Mutex<Option<TurnOutcome>>,
 }
 
 impl Turn {
@@ -27,14 +38,25 @@ impl Turn {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|(ending, _)| ending.clone())
+            .map(|outcome| outcome.ending.clone())
     }
     pub fn usage(&self) -> Option<Usage> {
         self.outcome
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|(_, usage)| usage.clone())
+            .and_then(|outcome| outcome.usage.clone())
+    }
+
+    pub fn refusal(&self, proved_unsent: bool) -> Option<RunError> {
+        let outcome = self.outcome.lock().unwrap();
+        let outcome = outcome.as_ref()?;
+        match &outcome.ending {
+            TurnEnding::Failed(error) if outcome.refused_unsent == Some(proved_unsent) => {
+                Some((**error).clone())
+            }
+            _ => None,
+        }
     }
 
     pub async fn interrupt(&self) -> Result<(), InterruptError> {
@@ -202,22 +224,30 @@ impl AntigravityHost {
             outcome: Mutex::new(None),
         });
         *current = Some(turn.clone());
-        if let Some(gateway) = turn.live.gateway.lock().unwrap().as_ref() {
+        let refusal = turn.live.gateway.lock().unwrap().as_ref().map(|gateway| {
             let hold = run
                 .as_ref()
                 .and_then(|run| run.budget_hold.as_ref())
                 .map(|hold| hold.admission_id.clone());
-            gateway.bind(turn.run_id.as_deref().unwrap_or_default(), &model, hold);
-        }
+            gateway.bind(turn.run_id.as_deref().unwrap_or_default(), &model, hold)
+        });
         turn.live.gate.start(floor);
         drop(current);
-        tokio::spawn(host.drive(session, turn));
+        tokio::spawn(host.drive(session, turn, refusal));
         Ok(receipt)
     }
 
-    async fn drive(self: Arc<Self>, session: Arc<Session>, turn: Arc<Turn>) {
-        let result = tokio::time::timeout(TURN_WAIT, self.watch_turn(&session, &turn)).await;
-        let (ending, usage) = match result {
+    async fn drive(
+        self: Arc<Self>,
+        session: Arc<Session>,
+        turn: Arc<Turn>,
+        mut refusal: TerminalRefusal,
+    ) {
+        let result =
+            tokio::time::timeout(TURN_WAIT, self.watch_turn(&session, &turn, &mut refusal)).await;
+        let error = refusal.as_ref().and_then(|signal| signal.borrow().clone());
+        let answered = matches!(&result, Ok(Ok(reply)) if matches!(reply["stopReason"].as_str(), Some("end_turn" | "cancelled")));
+        let (mut ending, usage) = match result {
             Ok(Ok(reply)) if reply["stopReason"] == "cancelled" => {
                 (TurnEnding::Interrupted, reply_usage(&reply))
             }
@@ -229,15 +259,25 @@ impl AntigravityHost {
                 None,
             ),
         };
-        if ending != TurnEnding::Completed {
+        if ending != TurnEnding::Completed && !(error.is_some() && answered) {
             // No later delivery may be written to a connection with a stopped or
             // unproven turn. Retire it and resume its session on the next send.
             turn.live.stop().await;
         }
+        let refused_unsent = error.map(|error| {
+            ending = TurnEnding::Failed(Box::new(error));
+            match self.refusal_landing(&session.journal, &turn) {
+                Ok(landed) => !landed,
+                Err(error) => {
+                    tracing::warn!(target:"antigravity", %error, "could not verify whether the refused prompt landed");
+                    false
+                }
+            }
+        });
         if let Err(error) = self.sync(&session).await {
             tracing::warn!(target:"antigravity", %error, "Antigravity could not index the end of a turn");
         }
-        if !turn.landed.load(Ordering::Acquire) {
+        if refused_unsent.is_none() && !turn.landed.load(Ordering::Acquire) {
             if let Ok(mut ledger) = self.ledger.lock() {
                 // A failed or killed process may have sent a request before it
                 // committed the proof. Missing history doesn't prove non-delivery.
@@ -245,14 +285,23 @@ impl AntigravityHost {
             }
         }
         turn.live.gate.end();
-        *turn.outcome.lock().unwrap() = Some((ending, usage));
+        *turn.outcome.lock().unwrap() = Some(TurnOutcome {
+            ending,
+            usage,
+            refused_unsent,
+        });
         turn.sent.notify_one();
         if let Some(runner) = self.runner() {
             runner.host_reported(&session.reference).await;
         }
     }
 
-    async fn watch_turn(&self, session: &Arc<Session>, turn: &Turn) -> Result<Value, String> {
+    async fn watch_turn(
+        &self,
+        session: &Arc<Session>,
+        turn: &Turn,
+        refusal: &mut TerminalRefusal,
+    ) -> Result<Value, String> {
         // Resume can rewrite the recorded tip before the next prompt. Reconcile it
         // before the agent writes any newer steps.
         self.sync(session)
@@ -270,6 +319,14 @@ impl AntigravityHost {
         tokio::pin!(poll);
         let reply = loop {
             tokio::select! {
+                biased;
+                _ = wait_for_refusal(refusal) => {
+                    // Finish reading the cancelled prompt before reusing the ACP connection.
+                    let (_, reply) = tokio::time::timeout(REFUSAL_CANCEL_WAIT, async {
+                        tokio::join!(turn.interrupt(), &mut prompt)
+                    }).await.map_err(|_| "Antigravity did not answer the refusal cancel")?;
+                    break reply?;
+                }
                 result = &mut prompt => break result?,
                 Some(update) = updates.recv() => self.publish_update(session, update).await,
                 _ = poll.tick() => {
@@ -281,6 +338,12 @@ impl AntigravityHost {
         };
         while let Ok(update) = updates.try_recv() {
             self.publish_update(session, update).await;
+        }
+        if refusal
+            .as_ref()
+            .is_some_and(|signal| signal.borrow().is_some())
+        {
+            return Ok(reply);
         }
         match reply["stopReason"].as_str() {
             Some("cancelled") if turn.interrupting.load(Ordering::Acquire) => return Ok(reply),
@@ -304,7 +367,10 @@ impl AntigravityHost {
             if tokio::time::Instant::now() >= deadline {
                 return Err("Antigravity did not persist a completed step for this turn".into());
             }
-            tokio::time::sleep(JOURNAL_POLL).await;
+            tokio::select! {
+                _ = wait_for_refusal(refusal) => return Ok(reply),
+                _ = tokio::time::sleep(JOURNAL_POLL) => (),
+            }
         }
     }
 
@@ -437,12 +503,37 @@ impl AntigravityHost {
         let Some((idx, row)) = page.first() else {
             return Ok(());
         };
-        if row["kind"] != "prompt"
-            || row["parts"][0]["text"] != turn.text
+        if !matches_prompt(row, &turn.text)
             || !page.iter().skip(1).any(|(_, row)| row["kind"] == "model")
         {
             return Ok(());
         }
+        self.land(turn, *idx)
+    }
+
+    fn refusal_landing(
+        &self,
+        journal: &history::Journal,
+        turn: &Turn,
+    ) -> Result<bool, crate::Error> {
+        if turn.landed.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let mut after = turn.floor;
+        loop {
+            let page = journal.page(after)?;
+            if let Some((idx, _)) = page.iter().find(|(_, row)| matches_prompt(row, &turn.text)) {
+                self.land(turn, *idx)?;
+                return Ok(true);
+            }
+            if page.len() < history::PAGE {
+                return Ok(false);
+            }
+            after = page.last().expect("full journal page").0;
+        }
+    }
+
+    fn land(&self, turn: &Turn, idx: i64) -> Result<(), crate::Error> {
         self.ledger
             .lock()
             .map_err(|_| "receipt ledger unavailable")?
@@ -450,7 +541,7 @@ impl AntigravityHost {
                 &turn.id,
                 HostDeliveryMetadata {
                     encoding: crate::compaction::GEMINI_SERIALIZER_PROFILE.into(),
-                    message_id: MessageId(history::mid(*idx)),
+                    message_id: MessageId(history::mid(idx)),
                     part_id: String::new(),
                 },
                 crate::now(),
@@ -474,6 +565,19 @@ impl AntigravityHost {
             )
             .await;
     }
+}
+
+fn matches_prompt(row: &Value, text: &str) -> bool {
+    row["kind"] == "prompt" && row["parts"][0]["text"] == text
+}
+
+async fn wait_for_refusal(refusal: &mut TerminalRefusal) {
+    if let Some(signal) = refusal {
+        if signal.wait_for(Option::is_some).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 pub(super) fn digest(value: &Value) -> String {

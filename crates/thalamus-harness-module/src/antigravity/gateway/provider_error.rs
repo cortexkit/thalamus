@@ -1,3 +1,4 @@
+use cortexkit_role_llm_runner::{errors::provider_codes, run::RunError};
 use hyper::StatusCode;
 use serde_json::Value;
 
@@ -5,9 +6,14 @@ const ERROR_INFO: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Outcome {
-    Exhausted { resets_at_ms: Option<u64> },
+    Exhausted {
+        resets_at_ms: Option<u64>,
+    },
     TransientBackoff,
-    SignedOut { condition: &'static str },
+    SignedOut {
+        condition: &'static str,
+        reason: &'static str,
+    },
     Unauthorized,
     Refusal,
 }
@@ -34,19 +40,48 @@ pub(super) fn classify(status: StatusCode, body: &[u8]) -> Outcome {
         }
         StatusCode::FORBIDDEN => {
             for detail in details {
-                let condition = match detail["reason"].as_str() {
-                    Some("TOS_VIOLATION") => "provider_suspended",
-                    Some("VALIDATION_REQUIRED") => "provider_verification_required",
-                    Some("ACCOUNT_INELIGIBLE") => "provider_ineligible",
+                let (condition, reason) = match detail["reason"].as_str() {
+                    Some("TOS_VIOLATION") => ("provider_suspended", "TOS_VIOLATION"),
+                    Some("VALIDATION_REQUIRED") => {
+                        ("provider_verification_required", "VALIDATION_REQUIRED")
+                    }
+                    Some("ACCOUNT_INELIGIBLE") => ("provider_ineligible", "ACCOUNT_INELIGIBLE"),
                     _ => continue,
                 };
-                return Outcome::SignedOut { condition };
+                return Outcome::SignedOut { condition, reason };
             }
             Outcome::Refusal
         }
         StatusCode::UNAUTHORIZED => Outcome::Unauthorized,
         _ => Outcome::Refusal,
     }
+}
+
+pub(super) fn account_auth_error(status: StatusCode, reason: &str) -> RunError {
+    let message = match reason {
+        "TOS_VIOLATION" => "Google suspended this account",
+        "VALIDATION_REQUIRED" => "Google requires this account to be verified",
+        "ACCOUNT_INELIGIBLE" => "Google found this account ineligible",
+        _ => "Google refused the renewed account credentials",
+    };
+    crate::runner::read::provider_status_error(
+        status.as_u16(),
+        message.into(),
+        Some(reason.into()),
+        None,
+    )
+}
+
+pub(super) fn account_limit_error(resets_at_ms: Option<u64>) -> RunError {
+    let mut error = RunError::new(
+        "provider_unavailable",
+        "the account's usage limit was reached",
+        provider_codes::ACCOUNT_LIMIT_EXHAUSTED,
+    );
+    error.status = Some(429);
+    error.provider_detail_code = Some("QUOTA_EXHAUSTED".into());
+    error.resets_at_ms = resets_at_ms;
+    error
 }
 
 /// A Google limit that can only be the five-hour window ends within five hours.
@@ -161,7 +196,7 @@ mod tests {
         ] {
             assert_eq!(
                 classify(StatusCode::FORBIDDEN, &body(ERROR_INFO, reason)),
-                Outcome::SignedOut { condition }
+                Outcome::SignedOut { condition, reason }
             );
             assert_eq!(
                 classify(StatusCode::FORBIDDEN, &body("other", reason)),
@@ -176,5 +211,49 @@ mod tests {
             classify(StatusCode::UNAUTHORIZED, b"not JSON"),
             Outcome::Unauthorized
         );
+    }
+
+    #[test]
+    fn terminal_run_errors_keep_google_reason_and_quota_reset() {
+        for (status, reason, message) in [
+            (
+                StatusCode::FORBIDDEN,
+                "TOS_VIOLATION",
+                "Google suspended this account",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "VALIDATION_REQUIRED",
+                "Google requires this account to be verified",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "ACCOUNT_INELIGIBLE",
+                "Google found this account ineligible",
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHENTICATED",
+                "Google refused the renewed account credentials",
+            ),
+        ] {
+            let error = account_auth_error(status, reason);
+            assert_eq!(error.class, "auth_required");
+            assert_eq!(error.provider_code, "provider_error");
+            assert_eq!(error.provider_detail_code.as_deref(), Some(reason));
+            assert_eq!(error.status, Some(status.as_u16()));
+            assert_eq!(error.message, message);
+        }
+        for reset in [Some(1_893_456_000_000), None] {
+            let error = account_limit_error(reset);
+            assert_eq!(error.class, "provider_unavailable");
+            assert_eq!(error.provider_code, "account_limit_exhausted");
+            assert_eq!(
+                error.provider_detail_code.as_deref(),
+                Some("QUOTA_EXHAUSTED")
+            );
+            assert_eq!(error.status, Some(429));
+            assert_eq!(error.resets_at_ms, reset);
+        }
     }
 }

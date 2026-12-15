@@ -1005,6 +1005,17 @@ pub trait Host: std::any::Any + Send + Sync {
     ) -> Option<TurnEnding> {
         None
     }
+    /// A locally recorded terminal refusal for this delivery, with proof that its prompt never landed
+    /// and cannot still run. The runner settles the delivery and keeps the supplied
+    /// run error. A turn ending without that proof is reported via [`Host::ended_unsent`].
+    fn refused_unsent(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _delivery: &DeliveryId,
+    ) -> Option<cortexkit_role_llm_runner::run::RunError> {
+        None
+    }
     /// Make sure a prompt handed over as `message` and never stored can't run later. A host
     /// that holds handed prompts until it runs them (OpenCode 2 parks them in the session's
     /// inbox) withdraws it here. `Ok` once nothing of it is left to run; an error when the

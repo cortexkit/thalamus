@@ -1245,6 +1245,33 @@ impl Tx<'_> {
         }
     }
 
+    /// Settle a handed delivery after the host proved its refused prompt never landed.
+    /// The caller checks the receipt is still handed over and writes the typed run
+    /// failure and send outcome in this same transaction.
+    pub(crate) fn retire_refused(
+        &self,
+        ledger: &thalamus_harness::Ledger,
+        delivery: &thalamus_harness::contract::DeliveryId,
+        now: u64,
+    ) -> rusqlite::Result<thalamus_harness::ledger::ReceiptNotification> {
+        use thalamus_harness::{
+            contract::DeliverError,
+            ledger::{NotSentReason, ReceiptState, Timestamp},
+        };
+        ledger
+            .transition_in_transaction(
+                self.tx,
+                delivery,
+                ReceiptState::NotSent {
+                    reason: NotSentReason::AdapterRefused {
+                        refusal: DeliverError::NotAdmitted,
+                    },
+                },
+                Timestamp(now),
+            )
+            .map_err(ledger_error)
+    }
+
     /// Record in this transaction that delivery `id`, handed to a host that has since
     /// ended, provably never reached the model: the host that followed holds no message of
     /// it, and the prompt the ended host left waiting to run was withdrawn

@@ -76,12 +76,7 @@ pub(super) fn not_delivered(
     events: &mut Vec<Value>,
     changed_runs: &mut BTreeSet<String>,
 ) {
-    send.prompt = None;
-    send.reconcile_deadline_ms = None;
-    send.delivered = Some(Delivered::new("not_sent"));
-    send.not_delivered = Some(NotDelivered {
-        reason: reason.to_owned(),
-    });
+    mark_not_delivered(send, reason);
     let Some(run) = runs.iter_mut().find(|run| {
         run.run_id == send.run_id && run.send_id == send.send_id && run.state == "pending"
     }) else {
@@ -106,6 +101,15 @@ pub(super) fn not_delivered(
     run.ended_at = Some(now);
     changed_runs.insert(run.run_id.clone());
     events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+}
+
+fn mark_not_delivered(send: &mut SendRecord, reason: &str) {
+    send.prompt = None;
+    send.reconcile_deadline_ms = None;
+    send.delivered = Some(Delivered::new("not_sent"));
+    send.not_delivered = Some(NotDelivered {
+        reason: reason.to_owned(),
+    });
 }
 
 /// Keep the error class each permanent refusal already used. An unreadable attachment
@@ -2875,6 +2879,7 @@ impl Runner {
         // A pending run whose idle host reports an ended turn without a confirmed
         // landing, such as a Claude Code command or an unreadable journal.
         let mut unsent_runs = BTreeMap::new();
+        let mut retire_refused = Vec::new();
         // The runs this pass ends with an error their host reported, rather than one the
         // runner made itself (a refused step, a failed relaunch): only such an error can
         // be the host's account of a request that failed for want of an account, which is
@@ -2885,9 +2890,10 @@ impl Runner {
                 .iter()
                 .filter(|r| r.lineage == session.lineage && r.state == "pending")
             {
-                let Some(send) = sends.iter().find(|send| send.send_id == run.send_id) else {
+                let Some(index) = sends.iter().position(|send| send.send_id == run.send_id) else {
                     continue;
                 };
+                let send = &sends[index];
                 let delivery = DeliveryId(send.delivery_id.clone());
                 let Some(receipt) = self
                     .receipts
@@ -2901,6 +2907,19 @@ impl Runner {
                     .as_ref()
                     .map(|ids| ids.message_id.0.clone())
                 else {
+                    let refusal =
+                        self.host_for(&session)?
+                            .refused_unsent(&session.key, &host.id, &delivery);
+                    if let Some(error) = refusal {
+                        unsent_runs.insert(
+                            run.run_id.clone(),
+                            (
+                                host::TurnEnding::Failed(Box::new(error)),
+                                Some((index, delivery)),
+                            ),
+                        );
+                        continue;
+                    }
                     // This host names no message until it confirms a landing. It can
                     // still report that the native turn ended.
                     let ended = self
@@ -2917,7 +2936,7 @@ impl Runner {
                         .await?;
                     if let Some(ending) = ended {
                         tracing::warn!(target: "runner", session = %session.session, run = %run.run_id, ?ending, "the host's turn ended without a confirmed landing for the run's prompt; the run ends");
-                        unsent_runs.insert(run.run_id.clone(), ending);
+                        unsent_runs.insert(run.run_id.clone(), (ending, None));
                     }
                     continue;
                 };
@@ -2953,10 +2972,17 @@ impl Runner {
             events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
         }
         for run in runs.iter_mut() {
-            let Some(ending) = unsent_runs.remove(&run.run_id) else {
+            let Some((ending, proof)) = unsent_runs.remove(&run.run_id) else {
                 continue;
             };
-            if matches!(ending, host::TurnEnding::Failed(_)) {
+            if let Some((index, delivery)) = proof {
+                mark_not_delivered(
+                    &mut sends[index],
+                    cortexkit_role_llm_runner::send::REASON_HOST_REFUSED,
+                );
+                changed_sends.push(index);
+                retire_refused.push(delivery);
+            } else if matches!(ending, host::TurnEnding::Failed(_)) {
                 host_failed.insert(run.run_id.clone());
             }
             let interruption = if matches!(ending, host::TurnEnding::HostExited) {
@@ -3462,9 +3488,15 @@ impl Runner {
                 let Some(event) = relay.account_wait(session_ref, &run.run_id) else {
                     continue;
                 };
-                // The ChatGPT refusal already supplies the account-wait code and the
-                // provider's body reset, which can differ from a report's header reset.
-                if run.error.as_ref().is_some_and(read::is_chatgpt_usage_limit) {
+                // A provider-classified account limit already has the caller's wait
+                // code and the provider's reset, which can differ from routing's report.
+                if run.error.as_ref().is_some_and(|error| {
+                    read::is_chatgpt_usage_limit(error)
+                        || (matches!(event, crate::routing::AccountEvent::Limit { .. })
+                            && error["class"] == "provider_unavailable"
+                            && error["provider_code"] == "account_limit_exhausted"
+                            && error["routing_code"].is_null())
+                }) {
                     continue;
                 }
                 let Some(host_error) = run.error.take() else {
@@ -3714,7 +3746,7 @@ impl Runner {
             // Held while the write below retires deliveries in the ledger, which keeps its
             // receipts in the same store: taken first, as every ledger change takes it before
             // the store's writer.
-            let ledger = if retire.is_empty() {
+            let ledger = if retire.is_empty() && retire_refused.is_empty() {
                 None
             } else {
                 Some(self.ledger.lock().map_err(|_| "ledger mutex poisoned")?)
@@ -3756,6 +3788,15 @@ impl Runner {
                         return Ok(false);
                     }
                 }
+                for id in &retire_refused {
+                    if !tx.delivery_receipt(&id.0)?.is_some_and(|receipt| {
+                        receipt.state == ReceiptState::HandedToHost
+                            && receipt.host_metadata.is_none()
+                    }) {
+                        // A landing since the host read takes precedence over refusal proof.
+                        return Ok(false);
+                    }
+                }
                 if let Some(ledger) = &ledger {
                     for id in &retire {
                         if let store::Retired::Now(notice) =
@@ -3763,6 +3804,9 @@ impl Runner {
                         {
                             retired.push(notice);
                         }
+                    }
+                    for id in &retire_refused {
+                        retired.push(Box::new(tx.retire_refused(ledger, id, now)?));
                     }
                 }
                 if let Some(stored) = tx.session::<SessionRecord>()? {

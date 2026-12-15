@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use cortexkit_role_llm_runner::run::RunError;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::header::{CONNECTION, CONTENT_TYPE};
@@ -16,6 +17,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 mod forward;
@@ -92,6 +94,7 @@ struct Registration {
     secret_digest: [u8; 32],
     live: AtomicBool,
     account: Arc<tokio::sync::Mutex<generate::RunAccount>>,
+    terminal: watch::Sender<Option<RunError>>,
 }
 
 impl GatewayHandle {
@@ -104,21 +107,22 @@ impl GatewayHandle {
         session_ref: impl Into<String>,
         secret: String,
         run: RunBinding,
-    ) {
+    ) -> watch::Receiver<Option<RunError>> {
         let session_ref = session_ref.into();
         let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let previous = sessions.remove(&session_ref);
-        let account = if let Some(previous) = previous.filter(|previous| {
+        let (account, terminal) = if let Some(previous) = previous.filter(|previous| {
             previous.live.store(false, Ordering::Release);
             previous.session.run.run_id == run.run_id
         }) {
-            previous.account.clone()
+            (previous.account.clone(), previous.terminal.clone())
         } else {
-            Arc::default()
+            (Arc::default(), watch::Sender::new(None))
         };
+        let refusal = terminal.subscribe();
         if secret.is_empty() || !valid_model_id(&run.route_id) {
             tracing::warn!(target: "antigravity", "refused an invalid gateway registration");
-            return;
+            return refusal;
         }
         sessions.insert(
             session_ref.clone(),
@@ -127,8 +131,10 @@ impl GatewayHandle {
                 secret_digest: Sha256::digest(secret.as_bytes()).into(),
                 live: AtomicBool::new(true),
                 account,
+                terminal,
             }),
         );
+        refusal
     }
 
     pub fn forget_session(&self, session_ref: &str) {

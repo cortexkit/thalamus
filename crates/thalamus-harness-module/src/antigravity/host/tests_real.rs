@@ -432,9 +432,56 @@ async fn real_antigravity_structured_final_text_uses_the_stored_reply() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_reports_a_suspended_login_to_the_vault() {
+    check_terminal_refusal(
+        "ANTIGRAVITY_TOS_VIOLATION",
+        "auth_required",
+        "provider_error",
+        "TOS_VIOLATION",
+        403,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_ends_a_quota_limited_run() {
+    check_terminal_refusal(
+        "ANTIGRAVITY_QUOTA_EXHAUSTED",
+        "provider_unavailable",
+        "account_limit_exhausted",
+        "QUOTA_EXHAUSTED",
+        429,
+        Some(1_893_456_000_000),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_keeps_the_landing_before_a_quota_refusal() {
+    check_terminal_refusal(
+        "ANTIGRAVITY_TOOL_THEN_QUOTA",
+        "provider_unavailable",
+        "account_limit_exhausted",
+        "QUOTA_EXHAUSTED",
+        429,
+        Some(1_893_456_000_000),
+    )
+    .await;
+}
+
+async fn check_terminal_refusal(
+    prompt: &str,
+    class: &str,
+    code: &str,
+    detail: &str,
+    http_status: u16,
+    reset: Option<u64>,
+) {
     let rig = Rig::new();
     let vault = FakeResolver::new(
-        (0..4).map(|_| credential(37, Some("fixture-project"), "stand-in-token")),
+        (0..8).map(|_| credential(37, Some("fixture-project"), "stand-in-token")),
     );
     let module = rig.start_with_vault(Some(vault.clone())).await;
     let routes = crate::routing::tests::Fake::new();
@@ -446,35 +493,123 @@ async fn real_antigravity_reports_a_suspended_login_to_the_vault() {
         .set_routing(crate::routing::Relay::new(routes.clone()));
 
     let binding = rig.binding();
-    let run = module
-        .start_run(&binding, "suspended-login", "ANTIGRAVITY_TOS_VIOLATION")
-        .await;
-    let reported = tokio::time::timeout(Duration::from_secs(45), async {
-        while vault.conditions.lock().unwrap().is_empty() {
+    let run = module.start_run(&binding, "refused", prompt).await;
+    let before = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(count) = std::fs::read_to_string(rig.out.join("refused")) {
+                return count.parse::<usize>().unwrap();
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await;
-    if reported.is_err() {
+    .await
+    .expect("the stand-in did not refuse the planner request");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let status = loop {
         let status = module
             .call(&binding, "run.status", json!({"run_id": run}))
             .await;
-        panic!(
-            "no vault condition for run {run} ({status}); account requests: {:?}; upstream requests: {:?}",
-            routes.account_requests(),
-            rig.requests()
+        if status["state"] != "active" || tokio::time::Instant::now() >= deadline {
+            break status;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status["error"]["class"], class, "refusal run: {status}");
+    assert!(
+        tokio::time::Instant::now() < deadline,
+        "refusal run ended too late: {status}"
+    );
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["provider_code"], code, "{status}");
+    assert_eq!(status["error"]["provider_detail_code"], detail, "{status}");
+    assert_eq!(status["error"]["status"], http_status, "{status}");
+    assert_eq!(status["error"]["resets_at_ms"].as_u64(), reset, "{status}");
+    let delivery = module
+        .call(&binding, "send.status", json!({"send_id":"refused"}))
+        .await;
+    // The pinned agent stores the prompt even when its first planner request is
+    // refused. The model failure must not undo the delivery recorded in its journal.
+    assert_eq!(
+        delivery["delivered"],
+        json!({"as":"turn","ref":run}),
+        "{delivery}"
+    );
+    assert_eq!(
+        rig.requests().len(),
+        before,
+        "a request followed the refusal"
+    );
+
+    if http_status == 403 {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while vault.conditions.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no vault condition for the suspended login");
+        assert_eq!(
+            *vault.conditions.lock().unwrap(),
+            [(
+                "fixture-credential".into(),
+                37,
+                "provider_suspended".into(),
+                403
+            )],
         );
     }
+
+    let reference = binding.session_ref().unwrap();
+    let session = module
+        .host
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .find(|session| session.reference == reference)
+        .unwrap()
+        .clone();
+    assert!(
+        session
+            .journal
+            .page(-1)
+            .unwrap()
+            .iter()
+            .any(|(_, row)| { row["kind"] == "prompt" && row["parts"][0]["text"] == prompt }),
+        "the delivered prompt is missing from the journal"
+    );
+    let live = session.live.lock().await.clone().unwrap();
+    let asks = routes.account_requests().len();
+    *routes.answer.lock().unwrap() = Ok(json!({"account": {
+        "account_id": "healthy-account", "credential_id": "healthy-credential"
+    }}));
+    let next = module
+        .start_run(&binding, "next", "ANTIGRAVITY_SECOND")
+        .await;
+    let status = settle(&module.runner, &binding, &next, 30).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(routes.account_requests().len() > asks);
+    assert!(vault
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(id, _)| id == "healthy-credential"));
+    assert!(Arc::ptr_eq(
+        &live,
+        session.live.lock().await.as_ref().unwrap()
+    ));
     assert_eq!(
-        *vault.conditions.lock().unwrap(),
-        [(
-            "fixture-credential".into(),
-            37,
-            "provider_suspended".into(),
-            403
-        )],
-        "upstream requests: {:?}",
-        rig.requests()
+        module
+            .runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .host
+            .unwrap()
+            .native_id
+            .0,
+        session.native.to_string(),
     );
     module.stop().await;
 }

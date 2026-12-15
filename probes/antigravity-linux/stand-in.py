@@ -32,8 +32,6 @@ class StandIn(BaseHTTPRequestHandler):
         envelope = json.loads(data)
         request = envelope['request']
         system = request.get('systemInstruction', {}).get('parts', [{}])[0].get('text', '')
-        with self.lock, (self.out / 'requests.jsonl').open('a') as log:
-            log.write(json.dumps(envelope) + '\n')
         content = request['contents']
         prompt = ''
         answers = set()
@@ -46,14 +44,36 @@ class StandIn(BaseHTTPRequestHandler):
                 if 'functionResponse' in part:
                     answers.add(part['functionResponse']['name'])
         is_title = system.startswith('You are a conversation title generator.')
+        echo = 'mcp_thalamus_echo'
+        refusal = None
         if not is_title and 'ANTIGRAVITY_TOS_VIOLATION' in prompt:
+            refusal = (403, 'PERMISSION_DENIED', {'reason': 'TOS_VIOLATION'})
+        elif not is_title and ('ANTIGRAVITY_QUOTA_EXHAUSTED' in prompt or
+                               ('ANTIGRAVITY_TOOL_THEN_QUOTA' in prompt and echo in answers)):
+            refusal = (429, 'RESOURCE_EXHAUSTED', {
+                'reason': 'QUOTA_EXHAUSTED',
+                'metadata': {'quotaResetTimeStamp': '2030-01-01T00:00:00Z'},
+            })
+        with self.lock:
+            requests = self.out / 'requests.jsonl'
+            with requests.open('a') as log:
+                log.write(json.dumps(envelope) + '\n')
+            marker = self.out / 'refused'
+            if refusal and not marker.exists():
+                # Publish the log boundary together with the refusal marker.
+                count = len(requests.read_bytes().splitlines())
+                temp = self.out / 'refused.tmp'
+                temp.write_text(str(count))
+                temp.rename(marker)
+        if refusal:
+            code, status, info = refusal
             body = json.dumps({'error': {
-                'code': 403,
-                'status': 'PERMISSION_DENIED',
+                'code': code,
+                'status': status,
                 'details': [{'@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-                             'reason': 'TOS_VIOLATION'}],
+                             **info}],
             }}).encode()
-            self.send_response(403)
+            self.send_response(code)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
@@ -64,7 +84,6 @@ class StandIn(BaseHTTPRequestHandler):
         self.send_header('Connection', 'close')
         self.end_headers()
         self.close_connection = True
-        echo = 'mcp_thalamus_echo'
         submit = 'mcp_thalamus_submit_result'
         try:
             if is_title:
@@ -74,6 +93,8 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'functionCall': {'name': submit, 'args': {'n': n, 'toolSummary': 'Submit the answer'}}, 'thoughtSignature': 'YWd5U2lnU3VibWl0'}, True)
             elif 'ANTIGRAVITY_FINAL_TEXT' in prompt:
                 self.send_part({'text': '{"n":43}'}, True)
+            elif 'ANTIGRAVITY_TOOL_THEN_QUOTA' in prompt:
+                self.send_part({'functionCall': {'name': echo, 'args': {'text': 'before-refusal', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnQmVmb3Jl'}, True)
             elif 'ANTIGRAVITY_TOOL_CASE' in prompt and 'manage_task' not in answers:
                 self.send_part({'functionCall': {'name': 'manage_task', 'args': {'Action': 'list'}}, 'thoughtSignature': 'YWd5U2lnU2luZ2xl'}, True)
             elif 'ANTIGRAVITY_TOOL_CASE' in prompt and echo not in answers:

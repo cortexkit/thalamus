@@ -195,6 +195,7 @@ impl Upstream {
 
 struct Fixture {
     gateway: GatewayHandle,
+    terminal: watch::Receiver<Option<RunError>>,
     services: Arc<Services>,
     upstream: Arc<Upstream>,
     upstream_task: JoinHandle<()>,
@@ -224,7 +225,7 @@ impl Fixture {
         let gateway = start(make_deps(tcp.local_addr().unwrap(), services.clone()))
             .await
             .unwrap();
-        gateway.register_session("session", KEY.into(), binding("run"));
+        let terminal = gateway.register_session("session", KEY.into(), binding("run"));
         let stand_in = upstream.clone();
         let upstream_task = tokio::spawn(async move {
             let mut children = JoinSet::new();
@@ -247,6 +248,7 @@ impl Fixture {
         });
         Self {
             gateway,
+            terminal,
             services,
             upstream,
             upstream_task,
@@ -738,6 +740,18 @@ async fn unauthorized_refreshes_once_and_only_reports_a_second_401() {
         assert_eq!(fixture.generate(planner()).await.0, expected);
         if denied_twice {
             assert_eq!(fixture.generate(planner()).await.0, expected);
+        }
+        let terminal = fixture.terminal.borrow();
+        if denied_twice {
+            let terminal = terminal.as_ref().unwrap();
+            assert_eq!(terminal.class, "auth_required");
+            assert_eq!(terminal.provider_code, "provider_error");
+            assert_eq!(
+                terminal.provider_detail_code.as_deref(),
+                Some("UNAUTHENTICATED")
+            );
+        } else {
+            assert!(terminal.is_none(), "a refreshed receipt worked");
         }
         let reads = fixture.services.reads.lock().unwrap();
         assert_eq!(

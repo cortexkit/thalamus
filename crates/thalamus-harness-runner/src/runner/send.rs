@@ -4773,8 +4773,8 @@ pub(super) fn reply_for(
     if matches!(send.state, SendState::Superseded | SendState::Expired) {
         return json!({"state": if send.state == SendState::Superseded {"superseded"} else {"expired"}});
     }
-    // A send its runner proved never reached a host, whose words can no longer reach
-    // one: final, the same on every read, with no `delivered` receipt. Its run id is
+    // A send proved not to have landed and unable to land later: final, the same on
+    // every read, with no `delivered` receipt. Its run id is
     // named only when that run was recorded: an ordered send that never started a turn
     // has a provisional id no `run.status` or `run.result` knows.
     if let Some(not_delivered) = &send.not_delivered {
