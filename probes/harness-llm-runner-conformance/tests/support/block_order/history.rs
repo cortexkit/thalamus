@@ -215,19 +215,47 @@ async fn turn(
     })
     .await?;
     if let Some(text) = check_live {
+        let text_delta = |frame: &Value| {
+            frame["event"]["type"] == "text_delta" && frame["event"]["delta"] == text
+        };
         through(
             &mut recording,
             &mut frames,
             "the live reply's text",
-            |frames| {
-                frames.iter().any(|frame| {
-                    frame["event"]["type"] == "text_delta" && frame["event"]["delta"] == text
-                })
-            },
+            |frames| frames.iter().any(text_delta),
         )
         .await?;
+        let live_id = frames
+            .iter()
+            .find(|frame| text_delta(frame))
+            .and_then(|frame| frame["event"]["live_id"].as_str())
+            .map(str::to_owned);
+        // Pi announces blocks by live ID. The durable message start relates that
+        // ID to the message ID the reader sees, after the streamed text arrives.
+        let message_start = |frame: &Value| {
+            frame["event"]["type"] == "message_started"
+                && live_id
+                    .as_deref()
+                    .is_some_and(|id| frame["event"]["live_id"] == id)
+        };
+        if live_id.is_some() {
+            through(
+                &mut recording,
+                &mut frames,
+                "the live ID's durable message start",
+                |frames| frames.iter().any(message_start),
+            )
+            .await?;
+        }
         let page = completed_read(route, &frames).await?;
         let reply = assistant(&page, text)?;
+        if live_id.is_some()
+            && !frames
+                .iter()
+                .any(|frame| message_start(frame) && frame["event"]["mid"] == reply["mid"])
+        {
+            return Err(error("the live ID did not resolve to the assistant reply"));
+        }
         let orders = reply["part_orders"]
             .as_array()
             .filter(|orders| !orders.is_empty())
@@ -236,8 +264,11 @@ async fn turn(
             frames.iter().any(|frame| {
                 let event = &frame["event"];
                 event["type"] == "block_started"
-                    && event["mid"] == reply["mid"]
                     && event["order"] == part["order"]
+                    && match live_id.as_deref() {
+                        Some(id) => event["live_id"] == id,
+                        None => event["mid"] == reply["mid"],
+                    }
             })
         }) {
             return Err(error(format!(
