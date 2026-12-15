@@ -454,9 +454,9 @@ impl Endpoint {
         if !needs_first && !needs_final {
             return Ok(());
         }
-        if let Some(facts) = self
+        if let Some((facts, limits)) = self
             .runner
-            .run_request_facts(reference)
+            .opencode_request_guards(reference)
             .map_err(|_| "shim_unavailable")?
         {
             if needs_first && facts.first_request_seen {
@@ -466,14 +466,14 @@ impl Endpoint {
                     .entry(reference.to_owned())
                     .or_insert(facts.run_id.clone());
             }
-            if needs_final && facts.final_step {
+            if needs_final && (limits.final_step || limits.output_capped) {
                 self.final_steps
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .entry(reference.to_owned())
                     .or_insert(LimitedRun {
                         run_id: facts.run_id,
-                        final_step: true,
+                        final_step: limits.final_step,
                     });
             }
         }
@@ -3234,6 +3234,117 @@ mod tests {
                 .iter()
                 .any(|(_, body)| body["name"] == "bash"),
             "an output-capped run's first tool call never reached its provider: {answer}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_request_guards_allow_tools_in_an_output_capped_run_after_restart() {
+        output_capped_run_dispatches_after_restart(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn run_request_guards_allow_tools_with_a_legacy_final_step_fact_after_restart() {
+        output_capped_run_dispatches_after_restart(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn run_request_guards_allow_tools_with_an_unbacked_legacy_fact_after_restart() {
+        output_capped_run_dispatches_after_restart(true, false).await;
+    }
+
+    async fn output_capped_run_dispatches_after_restart(legacy: bool, keep_answer: bool) {
+        let mut f = request_fixture(json!({"generation":{"max_output_tokens":32000}})).await;
+        let reference = owner().session_ref().unwrap();
+        let run = f.runner.active_run_id(&reference).unwrap();
+        assert_eq!(f.runner.run_limits(&reference).unwrap().max_steps, None);
+        let answer = step(&endpoint_for(&f), &f).await;
+        assert_eq!(answer["report"]["run_id"], run, "{answer}");
+        assert_eq!(answer["limits"]["max_output_tokens"], 32000, "{answer}");
+        assert_eq!(answer["limits"]["final_step"], false, "{answer}");
+        if legacy {
+            let updated = f
+                .store
+                .with_conn_fenced(|tx| {
+                    tx.execute(
+                        "UPDATE harness_runner_run_request_facts SET final_step=1 WHERE session_ref=?1 AND run_id=?2",
+                        [&reference, &run],
+                    )
+                })
+                .unwrap();
+            assert_eq!(updated, 1);
+        }
+        if !keep_answer {
+            let deleted = f
+                .store
+                .with_conn_fenced(|tx| {
+                    tx.execute(
+                        "DELETE FROM harness_runner_request_answers WHERE session_ref=?1 AND route=?2",
+                        [&reference, SURFACE],
+                    )
+                })
+                .unwrap();
+            assert_eq!(deleted, 1);
+        }
+        assert_tool_dispatch_after_restart(&mut f, &reference, &run).await;
+        let facts = f.runner.run_request_facts(&reference).unwrap().unwrap();
+        assert_eq!(facts.run_id, run);
+        assert_eq!(
+            facts.final_step, legacy,
+            "restoring must not rewrite the row"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_request_guards_use_the_answered_step_not_the_next_step_after_restart() {
+        let mut f = request_fixture(json!({
+            "generation":{"max_output_tokens":32000},"stop_when":{"max_steps":2}
+        }))
+        .await;
+        let reference = owner().session_ref().unwrap();
+        let run = f.runner.active_run_id(&reference).unwrap();
+        let answer = step(&endpoint_for(&f), &f).await;
+        assert_eq!(answer["limits"]["final_step"], false, "{answer}");
+        f.store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "UPDATE harness_runner_run_request_facts SET final_step=1 WHERE session_ref=?1 AND run_id=?2",
+                    [&reference, &run],
+                )
+            })
+            .unwrap();
+        // The runner can store the earlier response before its tool reaches the module.
+        f.host.push(json!({"id":"m0900","type":"assistant",
+            "time":{"created":900,"completed":900},"finish":"tool-calls",
+            "content":[{"type":"text","text":"a step"}]}));
+        f.observe(&reference).await;
+        let next = f.runner.step_limits(&reference).unwrap();
+        assert_eq!(next["final_step"], true, "{next}");
+        assert_tool_dispatch_after_restart(&mut f, &reference, &run).await;
+    }
+
+    async fn assert_tool_dispatch_after_restart(f: &mut Fixture, reference: &str, run: &str) {
+        f.restart();
+        assert_eq!(f.runner.active_run_id(reference).as_deref(), Some(run));
+        f.provider.requests.lock().unwrap().clear();
+        let endpoint = endpoint_for(f);
+        let (status, answer) = endpoint
+            .exchange(
+                endpoint.token(),
+                TOOLS_EXECUTE,
+                json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+                    "call_id":"capped-tool-after-restart","tool":"bash","args":{"command":"true"}}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(answer["reason"], NOT_EXECUTED_AT_STEP_LIMIT, "{answer}");
+        assert!(
+            f.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, body)| body["name"] == "bash"),
+            "the tool call never reached its provider: {answer}"
         );
     }
 
