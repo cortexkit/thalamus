@@ -226,6 +226,77 @@ async fn held_ends_a_parked_prompt_is_withdrawn_and_runs_once_before_a_later_sen
     assert_eq!(held_by_host(&f, "parked prompt"), (1, 0));
 }
 
+#[tokio::test]
+async fn held_ends_a_drain_head_keeps_its_place_after_withdrawal() {
+    let f = held_fixture();
+    let reference = key();
+    f.call(&owner(), "session.send", send("initial turn", "initial"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let native = f.host.only();
+    f.host.answer(&native, "Initial answer");
+    f.observe(&reference).await;
+
+    f.runner.begin_host_drain(
+        "opencode2",
+        HeldHost::Opencode2,
+        "new launch".into(),
+        std::time::Duration::from_secs(60),
+    );
+    for (id, text) in [("head", "head of drain"), ("tail", "tail of drain")] {
+        let held = f
+            .call(
+                &owner(),
+                "session.send",
+                json!({
+                    "prompt":text, "send_id":id, "delivery":["tool_result", "idle_start"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(held["state"], "pending");
+        f.handover_finished(&reference).await;
+    }
+    *f.host.inbox_next_start.lock().unwrap() = true;
+    f.runner.finish_host_drain("opencode2");
+    f.observe(&reference).await;
+    let first = stored_send(&f, "head");
+    assert_eq!(held_by_host(&f, "head of drain"), (0, 1));
+    assert_eq!(held_by_host(&f, "tail of drain"), (0, 0));
+
+    assert!(end_through(&f, false).await.is_empty());
+    let retry = stored_send(&f, "head");
+    assert_ne!(retry.delivery_id, first.delivery_id);
+    assert_eq!(retry.run_id, first.run_id);
+    assert!(retry.redelivered);
+    assert_eq!(
+        receipt_of(&f, &first.delivery_id)
+            .not_forwarded
+            .unwrap()
+            .cause,
+        not_forwarded_causes::NOT_FORWARDED
+    );
+    *f.host.inbox_next_start.lock().unwrap() = true;
+    f.observe(&reference).await;
+    assert_eq!(
+        receipt_of(&f, &retry.delivery_id).state,
+        ReceiptState::HandedToHost
+    );
+    assert_eq!(held_by_host(&f, "head of drain"), (0, 1));
+    assert_eq!(held_by_host(&f, "tail of drain"), (0, 0));
+
+    f.host.answer(&native, "Native inbox wake");
+    f.observe(&reference).await;
+    f.host.answer(&native, "Head done");
+    f.observe(&reference).await;
+    assert_eq!(
+        prompts(&f),
+        ["initial turn", "head of drain", "tail of drain"]
+    );
+    assert_eq!(status(&f, "head").await["run_id"], json!(first.run_id));
+}
+
 /// A prompt parked at a stop that ended the server, whose sweep already gave its delivery
 /// an unknown outcome, is withdrawn all the same: its receipt goes `not_sent`
 /// `host_exited_before_landing`, the one way an unknown outcome settles as not sent, and its

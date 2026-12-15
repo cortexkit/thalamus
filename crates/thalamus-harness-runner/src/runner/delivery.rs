@@ -1,10 +1,13 @@
 //! Ordered sends remain in the runner until a supported boundary is available.
-use super::*;
+use super::{store::Tx, *};
 use cortexkit_role_llm_runner::{
     delivery_order::{self as order, Boundary, DeliveryOrder, Mode, PlanSender},
     send::{Delivery, SendRequest},
 };
-use thalamus_harness::ledger::{DeliveryRequest, Receipt, ReceiptState};
+use thalamus_harness::{
+    contract::SessionId,
+    ledger::{DeliveryRequest, Receipt, ReceiptState},
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum Offer {
@@ -17,6 +20,13 @@ pub(super) struct DeliveryOffer<'a> {
     id: String,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct StarterStall {
+    pub(super) send_id: String,
+    pub(super) run_id: String,
+    delivery_id: String,
+}
+
 impl Drop for DeliveryOffer<'_> {
     fn drop(&mut self) {
         self.runner.delivery_offers.lock().unwrap().remove(&self.id);
@@ -24,6 +34,179 @@ impl Drop for DeliveryOffer<'_> {
 }
 
 impl Runner {
+    /// `sends` is the current lineage's outstanding sends, in stored sequence order.
+    /// A selected starter owns its place until the send or its pending run settles.
+    /// In particular, even a NotSent receipt may still become a retry of the same send.
+    pub(super) fn starter_head_in<'a>(
+        &self,
+        tx: &Tx<'_>,
+        session: &SessionRecord,
+        sends: &'a [SendRecord],
+    ) -> rusqlite::Result<Option<&'a SendRecord>> {
+        let now = self.now();
+        let describe = self.delivery_describe(&session.harness);
+        for send in sends {
+            if send.delivery.is_empty() {
+                if send.prompt.is_some()
+                    && send.ordered.as_ref().is_some_and(|order| {
+                        !order.withdraw_requested
+                            && order.expires_at_ms.is_none_or(|at| now < at)
+                            && !(order.staged
+                                && !order.tool_result_passed
+                                && order.modes.first() == Some(&Mode::ToolResult))
+                            && choose(order, false, false, false, &describe)
+                                == Some(Mode::IdleStart)
+                    })
+                {
+                    return Ok(Some(send));
+                }
+            } else if tx
+                .run_summary::<super::read::RunMeta>(&send.run_id)?
+                .is_some_and(|run| run.send_id == send.send_id && run.state == "pending")
+            {
+                return Ok(Some(send));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Use the same durable head before preflight and again before releasing the
+    /// session guard for a host offer. Choosing a mode, changing a delivery ID, or
+    /// replacing the host cannot move a send to the back of the line.
+    pub(super) fn starter_has_turn(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        send: &SendRecord,
+    ) -> Result<bool, Error> {
+        // The fence is for held-host recovery. Hosts without a holder keep their
+        // existing paths; Claude Code already hands its starts over one at a time.
+        if !self
+            .host_for(session)?
+            .holder_managed(session.content.as_ref())
+        {
+            return Ok(true);
+        }
+        self.store.snapshot(session_ref, |tx| {
+            let Some(current) = tx.send::<SendRecord>(&send.send_id)?.filter(|current| {
+                current.state == SendState::Accepted
+                    && current.lineage == session.lineage
+                    && current.run_id == send.run_id
+                    && current.delivery_id == send.delivery_id
+            }) else {
+                return Ok(false);
+            };
+            if !current.delivery.is_empty() {
+                let Some(run) = tx.run_summary::<super::read::RunMeta>(&send.run_id)? else {
+                    return Ok(false);
+                };
+                if run.send_id != send.send_id {
+                    return Ok(true); // A join does not compete for the next turn.
+                }
+                if run.state != "pending" {
+                    return Ok(false);
+                }
+            }
+            let sends = tx.live_sends_on(&session.lineage)?;
+            Ok(self
+                .starter_head_in(tx, session, &sends)?
+                .is_some_and(|head| head.send_id == send.send_id))
+        })
+    }
+
+    fn handed_starter(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<Option<(StarterStall, String)>, Error> {
+        let head = self.store.snapshot(session_ref, |tx| {
+            let sends = tx.live_sends_on(&session.lineage)?;
+            Ok(self
+                .starter_head_in(tx, session, &sends)?
+                .map(|send| StarterStall {
+                    send_id: send.send_id.clone(),
+                    run_id: send.run_id.clone(),
+                    delivery_id: send.delivery_id.clone(),
+                }))
+        })?;
+        let Some(head) = head else { return Ok(None) };
+        let Some(message) = self
+            .receipts
+            .record(&DeliveryId(head.delivery_id.clone()))?
+            .filter(|receipt| {
+                matches!(
+                    receipt.state,
+                    ReceiptState::HandedToHost | ReceiptState::OutcomeUnknown
+                )
+            })
+            .and_then(|receipt| receipt.host_metadata)
+            .map(|ids| ids.message_id.0)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((head, message)))
+    }
+
+    pub(super) async fn check_stalled_starter(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        session: &SessionRecord,
+        native: &SessionId,
+        state: host::HostState,
+    ) -> Result<(), Error> {
+        let current = self.handed_starter(session_ref, session)?;
+        {
+            let mut stalled = self.stalled_starters.lock().unwrap();
+            if stalled
+                .get(session_ref)
+                .is_some_and(|earlier| current.as_ref().is_none_or(|(head, _)| earlier != head))
+            {
+                stalled.remove(session_ref);
+            }
+        }
+        let Some((head, message)) = current else {
+            return Ok(());
+        };
+        if state != host::HostState::Idle || self.delivery_offer_in_flight(&head.delivery_id) {
+            return Ok(());
+        }
+        let adapter = self.host_for(session)?;
+        let key = &session.key;
+        let absent = self
+            .session_io(session_ref, guard, async {
+                // A handover can start a turn after the observation's idle read. Read
+                // history on both sides of the queue check in case the prompt moved there.
+                // Even these reads cannot prove that the host won't enqueue it later.
+                matches!(
+                    adapter.state(key, native).await,
+                    Ok((host::HostState::Idle, _))
+                ) && matches!(adapter.message(key, native, &message).await, Ok(None))
+                    && matches!(
+                        adapter
+                            .holds_unstored(key, native, &head.delivery_id, &message)
+                            .await,
+                        Ok(false)
+                    )
+                    && matches!(adapter.message(key, native, &message).await, Ok(None))
+            })
+            .await?;
+        if absent
+            && self
+                .handed_starter(session_ref, session)?
+                .is_some_and(|(current, _)| current == head)
+        {
+            // The head is unchanged under the session guard. Only report the first
+            // absence for this attempt; a later idle observation still checks again.
+            self.stalled_starters.lock().unwrap().entry(session_ref.to_owned()).or_insert_with(|| {
+                tracing::warn!(target: "runner", session = session_ref, send = %head.send_id, run = %head.run_id,
+                    "held start missing from host history and queue blocks later starts");
+                head
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn claim_delivery_offer(&self, id: &str) -> Option<DeliveryOffer<'_>> {
         self.delivery_offers
             .lock()
@@ -45,11 +228,14 @@ impl Runner {
         &self,
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
-        key: &str,
-        host: &dyn host::Host,
+        session: &SessionRecord,
+        send: &SendRecord,
         request: DeliveryRequest,
         offer: Offer,
     ) -> Result<Option<Result<Receipt, host::HandoverError>>, crate::Error> {
+        if !self.starter_has_turn(session_ref, session, send)? {
+            return Ok(None);
+        }
         let Some(_flight) = self.claim_delivery_offer(&request.delivery_id.0) else {
             return Ok(None);
         };
@@ -69,9 +255,13 @@ impl Runner {
             .cuts
             .gate
             .enter(session_ref, crate::agent_data::freeze::Work::Write)?;
-        self.session_io(session_ref, guard, host.hand_over(key, request))
-            .await
-            .map(Some)
+        self.session_io(
+            session_ref,
+            guard,
+            self.host_for(session)?.hand_over(&session.key, request),
+        )
+        .await
+        .map(Some)
     }
 }
 

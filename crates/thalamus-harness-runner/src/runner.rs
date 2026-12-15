@@ -2071,6 +2071,7 @@ pub struct Runner {
     /// On such a host the backstop doesn't end the run, since only the host's own evidence
     /// may; health names it instead ([`Runner::held_stall_reason`]).
     held_stalls: Mutex<BTreeMap<String, (Vec<String>, u64)>>,
+    stalled_starters: Mutex<BTreeMap<String, delivery::StarterStall>>,
     /// Sessions of a restored store whose repair waits until their host's history can be
     /// read ([`Runner::restore_lost`]); recovery repairs each ([`restored`]).
     restore_pending: Mutex<BTreeMap<String, restored::Pending>>,
@@ -2494,6 +2495,7 @@ impl Runner {
             send_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
             held_stalls: Mutex::new(BTreeMap::new()),
+            stalled_starters: Mutex::new(BTreeMap::new()),
             restore_pending: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             unserved_ops: Default::default(),

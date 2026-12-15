@@ -140,8 +140,13 @@ async fn drain(bound: bool, missing_relay: bool) {
     if missing_relay {
         assert!(rig.secrets.relay_grant("opencode2").is_none());
     }
-    let send = json!({"prompt":"Held for host replacement", "send_id":"held-after-update"});
-    assert_held_for_update(&rig, &waiting, &send).await;
+    let held = ["held-first", "held-second", "held-third"].map(|id| {
+        json!({"prompt":format!("Held for host replacement: {id}"), "send_id":id,
+            "delivery":["tool_result", "idle_start"]})
+    });
+    for send in &held {
+        assert_held_for_update(&rig, &waiting, send).await;
+    }
     rig.runner
         .hold_run_starts
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -174,17 +179,43 @@ async fn drain(bound: bool, missing_relay: bool) {
         assert!(fresh.bearer != old_grant.bearer);
         assert!(rig.secrets.relay_grant("opencode2").is_some());
     }
-    let resumed = started(&rig, &waiting, send).await;
-    let resumed_result = settle(&rig.runner, &waiting, &resumed, 90).await;
-    assert_eq!(resumed_result["state"], "completed", "{resumed_result}");
-    assert_wait_cleared(&rig, &waiting, "held-after-update").await;
     let launched_at = held_record(&rig).host.unwrap().launched_at_ms.unwrap();
-    assert!(stored_run(&rig, &waiting, &resumed).started_at.unwrap() >= launched_at);
+    let mut run_ids = Vec::new();
+    let mut message_ids = Vec::new();
+    for send in held {
+        let run = started(&rig, &waiting, send.clone()).await;
+        let result = settle(&rig.runner, &waiting, &run, 90).await;
+        assert_eq!(result["state"], "completed", "{result}");
+        assert_wait_cleared(&rig, &waiting, send["send_id"].as_str().unwrap()).await;
+        let stored = stored_run(&rig, &waiting, &run);
+        assert!(stored.started_at.unwrap() >= launched_at);
+        message_ids.push(stored.start_message.unwrap());
+        run_ids.push(run);
+    }
     let state = rig.root.join("opencode2-server");
     let api = crate::opencode2::server_endpoint(&state.to_string_lossy())
         .unwrap()
         .client()
         .unwrap();
+    let native = native_of(&rig, &waiting);
+    let (rows, _) = api.messages(&native, "asc", None, 100).await.unwrap();
+    let host_order: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .filter(|id| message_ids.iter().any(|message| message == id))
+        .collect();
+    assert_eq!(host_order, message_ids);
+    let events = rig
+        .runner
+        .store
+        .events_after(&waiting.session_ref().unwrap(), None, 1000)
+        .unwrap();
+    let start_order: Vec<_> = events
+        .into_iter()
+        .filter(|(_, event)| event["event"] == "run_started" && run_ids.contains(&event["run_id"]))
+        .map(|(_, event)| event["run_id"].clone())
+        .collect();
+    assert_eq!(start_order, run_ids);
     let info: Value = serde_json::from_slice(&api.get_bytes("/api/info").await.unwrap()).unwrap();
     let version = info["version"]
         .as_str()

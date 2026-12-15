@@ -3578,7 +3578,9 @@ impl Runner {
         // doesn't wait behind the intake (OpenCode 2's plugin gives a step 30 s). A send
         // joining the running run goes at once, as always.
         let drain = self.host_drain_phase(&session);
+        let starter_turn = joins || self.starter_has_turn(session_ref, &session, &send)?;
         let starts_now = would_start
+            && starter_turn
             && drain != Some(super::host_drain::Phase::Stopping)
             && (joins || (drain.is_none() && !self.intake_running(session_ref)));
         // A run started under the caller's routing decision checks it with routing
@@ -3619,13 +3621,14 @@ impl Runner {
         // drops a prompt posted before its interrupt takes it after.
         let retained_interrupt = send.interrupt_target.is_some();
         let interrupt_ready = !retained_interrupt
-            || (decision_ready
+            || (starter_turn
+                && decision_ready
                 && Box::pin(self.settle_send_interrupt(session_ref, guard, &session, &send))
                     .await?);
         let interrupt_first = interrupting
             && !retained_interrupt
             && self.host_for(&session)?.interrupts_before_delivery();
-        if interrupt_first {
+        if interrupt_first && starter_turn {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
         if let Some(request) = (starts_now && decision_ready && interrupt_ready)
@@ -3638,8 +3641,8 @@ impl Runner {
                 .offer_delivery(
                     session_ref,
                     guard,
-                    &session.key,
-                    self.host_for(&session)?.as_ref(),
+                    &session,
+                    &send,
                     request,
                     delivery::Offer::Unrecorded,
                 )
@@ -3649,7 +3652,7 @@ impl Runner {
                 super::crash_hook::wait_after_handoff(&run_id, &send_id).await;
             }
         }
-        if interrupting && !interrupt_first && !retained_interrupt {
+        if interrupting && !interrupt_first && !retained_interrupt && starter_turn {
             self.interrupt_host(session_ref, guard, &session).await?;
         }
         super::send_clock::mark("deliver");
@@ -3706,46 +3709,48 @@ impl Runner {
         {
             return Ok(());
         }
-        // An older send whose own run still waits for its prompt to reach the host goes
-        // first: one whose host ended before taking it in, and which is to be handed over
-        // again (`held_ends`), say. The observation below hands every such prompt over,
-        // oldest first, this one included; handed over here, this one would run ahead.
-        let older_waits = self.store.read(session_ref, |tx| {
-            // The runs are few; only the sends whose own runs are pending, and this one,
-            // are read, not every live send of the session.
-            let runs: Vec<RunRecord> = tx.live_runs()?;
-            let mut wanted: Vec<&str> = runs
-                .iter()
-                .filter(|run| run.state == "pending")
-                .map(|run| run.send_id.as_str())
-                .chain([send.send_id.as_str()])
-                .collect();
-            wanted.sort_unstable();
-            wanted.dedup();
-            let sends: Vec<SendRecord> = tx.live_sends_among(&wanted)?;
-            Ok(sends
-                .into_iter()
-                .take_while(|older| older.send_id != send.send_id)
-                .filter(|older| {
-                    older.prompt.is_some()
-                        && older.delivered.is_none()
-                        && runs.iter().any(|run| {
-                            run.run_id == older.run_id
-                                && run.send_id == older.send_id
-                                && run.state == "pending"
+        // When the host has no holder, keep deferring to observation for older
+        // pending runs that have not yet received their first ledger receipt.
+        let older_waits = !self
+            .host_for(&session)?
+            .holder_managed(session.content.as_ref())
+            && self
+                .store
+                .read(session_ref, |tx| {
+                    // The runs are few; only the sends whose own runs are pending, and this one,
+                    // are read, not every live send of the session.
+                    let runs: Vec<RunRecord> = tx.live_runs()?;
+                    let mut wanted: Vec<&str> = runs
+                        .iter()
+                        .filter(|run| run.state == "pending")
+                        .map(|run| run.send_id.as_str())
+                        .chain([send.send_id.as_str()])
+                        .collect();
+                    wanted.sort_unstable();
+                    wanted.dedup();
+                    let sends: Vec<SendRecord> = tx.live_sends_among(&wanted)?;
+                    Ok(sends
+                        .into_iter()
+                        .take_while(|older| older.send_id != send.send_id)
+                        .filter(|older| {
+                            older.prompt.is_some()
+                                && older.delivered.is_none()
+                                && runs.iter().any(|run| {
+                                    run.run_id == older.run_id
+                                        && run.send_id == older.send_id
+                                        && run.state == "pending"
+                                })
                         })
-                })
-                .map(|older| older.delivery_id)
-                .collect::<Vec<_>>())
-        })?;
-        // A receipt that can't be read counts as none: the observation hands it over too.
-        let older_waits = older_waits
-            .into_iter()
-            .any(|id| !matches!(self.receipts.record(&DeliveryId(id)), Ok(Some(_))));
+                        .map(|older| older.delivery_id)
+                        .collect::<Vec<_>>())
+                })?
+                .into_iter()
+                .any(|id| !matches!(self.receipts.record(&DeliveryId(id)), Ok(Some(_))));
+        let starter_turn = self.starter_has_turn(session_ref, &session, &send)?;
         if let Some(request) = send
             .prompt
             .as_deref()
-            .filter(|_| !older_waits && self.host_drain_phase(&session).is_none())
+            .filter(|_| starter_turn && !older_waits && self.host_drain_phase(&session).is_none())
             .and_then(|prompt| self.delivery_request(&session, &send, prompt))
         {
             if !Box::pin(self.run_start_preflight(session_ref, &mut guard, &session, &send)).await?
@@ -3756,8 +3761,8 @@ impl Runner {
                 .offer_delivery(
                     session_ref,
                     &mut guard,
-                    &session.key,
-                    self.host_for(&session)?.as_ref(),
+                    &session,
+                    &send,
                     request,
                     delivery::Offer::Unrecorded,
                 )
@@ -4495,6 +4500,9 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Refusal> {
+        if !self.starter_has_turn(session_ref, session, send)? {
+            return Ok(false);
+        }
         if session.change.pending.is_some()
             && !Box::pin(self.run_start_tools_preflight(session_ref, guard, session, send)).await?
         {

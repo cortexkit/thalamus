@@ -81,6 +81,8 @@ pub struct StandInHost {
     /// Take the next delivery without storing its message or confirming it landed, as a
     /// host that parks a prompt until it runs it does.
     pub park_next_delivery: Mutex<bool>,
+    /// Queue the next prompt without letting it start, even on an idle session.
+    pub inbox_next_start: Mutex<bool>,
     /// Keep the next steer in the inbox until a later turn, without writing its row.
     pub inbox_next_steer: Mutex<bool>,
     /// Model OpenCode 2's row write at the step boundary, rather than at handoff.
@@ -259,6 +261,7 @@ impl StandInHost {
             fail_withdraw: Mutex::new(false),
             hold_next_handoff: Mutex::new(false),
             park_next_delivery: Mutex::new(false),
+            inbox_next_start: Mutex::new(false),
             inbox_next_steer: Mutex::new(false),
             step_proven_landings: std::sync::atomic::AtomicBool::new(false),
             refuse_deliveries: std::sync::atomic::AtomicBool::new(false),
@@ -862,6 +865,8 @@ impl host::Host for StandInHost {
             .transition(&id, ReceiptState::HandedToHost, now)
             .unwrap();
         if queued
+            || (request.class != DeliveryClass::Steer
+                && std::mem::take(&mut *self.inbox_next_start.lock().unwrap()))
             || (request.class == DeliveryClass::Steer
                 && std::mem::take(&mut *self.inbox_next_steer.lock().unwrap()))
         {

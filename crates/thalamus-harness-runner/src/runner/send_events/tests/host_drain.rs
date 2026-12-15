@@ -1,6 +1,7 @@
 use super::*;
 use crate::runner::held_ends::HeldHost;
 use std::{path::Path, sync::atomic::Ordering::SeqCst, time::Duration};
+use thalamus_harness::ledger::Receipt;
 
 fn begin(f: &Fixture) {
     f.runner.begin_host_drain(
@@ -39,13 +40,270 @@ fn waits(since: u64, deadline: u64) -> Value {
 }
 
 fn stored(f: &Fixture, reference: &str) -> SendRecord {
+    stored_send(f, reference, "during-update")
+}
+
+fn stored_send(f: &Fixture, reference: &str, id: &str) -> SendRecord {
     f.runner
         .store
         .read(reference, |tx| {
-            tx.send(&json!(["prefrontal-core", "during-update"]).to_string())
+            tx.send(&json!(["prefrontal-core", id]).to_string())
         })
         .unwrap()
         .unwrap()
+}
+
+fn receipt(f: &Fixture, reference: &str, id: &str) -> Option<Receipt> {
+    let delivery = stored_send(f, reference, id).delivery_id;
+    f.ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId(delivery))
+        .unwrap()
+}
+
+async fn hold_starters(f: &Fixture, reference: &str, ids: &[&str]) {
+    begin(f);
+    for id in ids {
+        let accepted = f
+            .call(
+                &owner(),
+                "session.send",
+                json!({
+                    "prompt":id, "send_id":id, "delivery":["tool_result", "idle_start"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted["state"], "pending", "{accepted}");
+        f.handover_finished(reference).await;
+        assert!(receipt(f, reference, id).is_none());
+    }
+    *f.host.inbox_next_start.lock().unwrap() = true;
+    f.runner.finish_host_drain("opencode2");
+    f.observe(reference).await;
+    assert_eq!(
+        receipt(f, reference, ids[0]).unwrap().state,
+        ReceiptState::HandedToHost
+    );
+}
+
+fn assert_not_posted(f: &Fixture, reference: &str, ids: &[&str]) {
+    for id in ids {
+        assert!(
+            receipt(f, reference, id).is_none(),
+            "{id} was posted before the oldest held starter landed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn host_drain_a_handed_starter_precedes_competing_observations_and_a_fresh_send() {
+    let (f, reference) = ready().await;
+    f.host.held.store(true, SeqCst);
+    hold_starters(&f, &reference, &["oldest", "second", "third"]).await;
+    assert_not_posted(&f, &reference, &["second", "third"]);
+
+    let owner = owner();
+    let (_, _, fresh) = tokio::join!(
+        f.observe(&reference),
+        f.observe(&reference),
+        f.call(&owner, "session.send", send_params("fresh", "fresh")),
+    );
+    fresh.unwrap();
+    f.handover_finished(&reference).await;
+    assert_not_posted(&f, &reference, &["second", "third", "fresh"]);
+
+    let native = f.host.only();
+    for id in ["oldest", "second", "third", "fresh"] {
+        if id == "oldest" {
+            f.host.answer(&native, "Native inbox wake");
+        }
+        f.observe(&reference).await;
+        assert!(
+            receipt(&f, &reference, id)
+                .is_some_and(|r| matches!(r.state, ReceiptState::Landed { .. })),
+            "{id} did not land"
+        );
+        f.host.answer(&native, "Done");
+        f.observe(&reference).await;
+    }
+    let rows = f.host.session(|host| {
+        host.rows
+            .iter()
+            .filter(|row| row["type"] == "user")
+            .map(|row| row["text"].clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        json!(rows),
+        json!(["First turn", "oldest", "second", "third", "fresh"])
+    );
+    let events = f.runner.store.events_after(&reference, None, 1000).unwrap();
+    let starts: Vec<_> = events
+        .into_iter()
+        .filter(|(_, event)| event["event"] == "run_started")
+        .skip(1)
+        .map(|(_, event)| event["run_id"].clone())
+        .collect();
+    let expected = ["oldest", "second", "third", "fresh"]
+        .map(|id| json!(stored_send(&f, &reference, id).run_id));
+    assert_eq!(starts, expected);
+}
+
+#[tokio::test]
+async fn host_drain_a_non_holder_managed_host_keeps_its_existing_handoff() {
+    let (f, reference) = ready().await;
+    hold_starters(&f, &reference, &["oldest", "next"]).await;
+    assert!(receipt(&f, &reference, "next").is_some());
+    assert!(f.runner.held_stall_reason().is_none());
+}
+
+#[tokio::test]
+async fn host_drain_restart_recovers_the_handed_head_and_reports_it_if_missing() {
+    let (mut f, reference) = ready().await;
+    f.host.held.store(true, SeqCst);
+    hold_starters(&f, &reference, &["oldest", "next"]).await;
+    assert!(
+        f.runner.held_stall_reason().is_none(),
+        "the head is parked, not missing"
+    );
+    // The stand-in's reopen makes a new session handle. Keep the parked prompt
+    // in the stand-in's shared queue, just as a reattached host keeps its inbox.
+    let before = f.host.only();
+    let parked = f
+        .host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&before)
+        .unwrap()
+        .inbox
+        .pop_front()
+        .unwrap();
+    f.host.parked.lock().unwrap().insert(parked.1.clone());
+    f.restart();
+    f.runner.recover().await.unwrap();
+    f.observe(&reference).await;
+    assert_not_posted(&f, &reference, &["next"]);
+    assert!(f.runner.held_stall_reason().is_none());
+
+    let native = f.host.only();
+    f.host.parked.lock().unwrap().remove(&parked.1);
+    f.observe(&reference).await;
+    let run = stored_send(&f, &reference, "oldest").run_id;
+    let health = f
+        .runner
+        .held_stall_reason()
+        .expect("missing head must degrade health");
+    assert!(
+        health.contains("held start blocks later starts")
+            && health.contains(&reference)
+            && health.contains("oldest")
+            && health.contains(&run),
+        "{health}"
+    );
+    f.clock.fetch_add(130_000, SeqCst);
+    f.observe(&reference).await;
+    assert_not_posted(&f, &reference, &["next"]);
+    assert_eq!(
+        receipt(&f, &reference, "oldest").unwrap().state,
+        ReceiptState::HandedToHost
+    );
+    assert_eq!(f.runner.held_stall_reason(), Some(health));
+
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&native)
+        .unwrap()
+        .inbox
+        .push_back(parked);
+    f.host.answer(&native, "Native inbox wake");
+    f.observe(&reference).await;
+    assert!(f.runner.held_stall_reason().is_none());
+    f.host.answer(&native, "Done");
+    f.observe(&reference).await;
+    assert!(receipt(&f, &reference, "next").is_some());
+}
+
+#[tokio::test]
+async fn host_drain_reattach_outcome_unknown_releases_the_next_starter() {
+    let (mut f, reference) = ready().await;
+    f.host.held.store(true, SeqCst);
+    hold_starters(&f, &reference, &["oldest", "next"]).await;
+    assert_not_posted(&f, &reference, &["next"]);
+    let original = stored_send(&f, &reference, "oldest");
+    let native = f.host.only();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&native)
+        .unwrap()
+        .inbox
+        .clear();
+    f.restart();
+    f.runner.recover().await.unwrap();
+    f.observe(&reference).await;
+    f.observe(&reference).await;
+    let ended = stored_send(&f, &reference, "oldest");
+    assert_eq!(
+        ended.delivery_id, original.delivery_id,
+        "R5 never reposts the head"
+    );
+    assert_eq!(ended.delivered.unwrap().r#as, "unknown");
+    assert!(receipt(&f, &reference, "next").is_some());
+}
+
+#[tokio::test]
+async fn host_drain_a_later_ride_can_land_on_the_running_turn() {
+    use crate::runner::request_rides::RequestCarrier;
+    let f = fixture();
+    f.host.held.store(true, SeqCst);
+    let reference = owner().session_ref().unwrap();
+    f.call(
+        &owner(),
+        "session.send",
+        send_params("Running turn", "running"),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    begin(&f);
+    let held = f
+        .call(
+            &owner(),
+            "session.send",
+            json!({
+                "prompt":"Older start", "send_id":"older", "delivery":["idle_start"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(held["state"], "pending");
+    f.call(&owner(), "session.send", json!({
+        "prompt":"Later tool result ride", "send_id":"ride", "delivery":["tool_result", "idle_start"]
+    })).await.unwrap();
+    f.runner
+        .land_request_rides_on(
+            &reference,
+            None,
+            Some(&RequestCarrier {
+                mid: "tool-row".into(),
+                part: 0,
+                call_key: "tool-row/read".into(),
+                result: ("tool-row".into(), 0),
+            }),
+        )
+        .await
+        .unwrap();
+    let ride = stored_send(&f, &reference, "ride");
+    assert_eq!(ride.delivered.unwrap().r#as, "step");
+    assert_eq!(ride.run_id, stored_send(&f, &reference, "running").run_id);
+    assert_not_posted(&f, &reference, &["older"]);
 }
 
 #[tokio::test]

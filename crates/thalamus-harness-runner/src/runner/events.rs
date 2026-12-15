@@ -489,19 +489,28 @@ impl Runner {
     /// Why health is degraded by runs on held hosts gone quiet: each such run is left open
     /// for its host to end, and named here meanwhile. `None` while there is none.
     pub fn held_stall_reason(&self) -> Option<String> {
-        let stalls = self.held_stalls.lock().unwrap_or_else(|p| p.into_inner());
-        let named: Vec<String> = stalls
+        let names: Vec<String> = self
+            .held_stalls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .iter()
             .map(|(session, (runs, stall_ms))| {
                 format!("{session} (runs {}, quiet {stall_ms} ms)", runs.join(", "))
             })
             .collect();
-        (!named.is_empty()).then(|| {
-            format!(
+        let mut reasons = Vec::new();
+        if !names.is_empty() {
+            reasons.push(format!(
                 "runs on a held host stay open while the host is quiet: {}",
-                named.join("; ")
-            )
-        })
+                names.join("; ")
+            ));
+        }
+        reasons.extend(self.stalled_starters.lock().unwrap_or_else(|p| p.into_inner())
+            .iter().map(|(session, head)| format!(
+                "held start blocks later starts: {session} (send {}, run {}) is missing from host history and queue",
+                head.send_id, head.run_id,
+            )));
+        (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 
     pub(super) fn defer_recovery(&self, session_ref: &str, error: &Error) {
@@ -1002,16 +1011,14 @@ impl Runner {
                 .map(|s| s.lineage.as_str()),
         )?;
         let (Some(mut session), waiting) = initial? else {
+            self.stalled_starters.lock().unwrap().remove(session_ref);
             return Ok(host::HostState::Unknown);
         };
         if waiting? {
             return Ok(host::HostState::Busy);
         }
-        if session.expired_at.is_some() {
-            self.dispatched_calls.forget(session_ref);
-            return Ok(host::HostState::Unknown);
-        }
-        if session.parked {
+        if session.expired_at.is_some() || session.parked {
+            self.stalled_starters.lock().unwrap().remove(session_ref);
             self.dispatched_calls.forget(session_ref);
             return Ok(host::HostState::Unknown);
         }
@@ -1150,6 +1157,22 @@ impl Runner {
         let mut sends: Vec<SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
+        // Keep this pass's idle read with its starter. Even if another pass settles
+        // that send during host I/O, the next starter needs a fresh boundary read.
+        let starter_head = if holder_managed {
+            self.store.snapshot(session_ref, |tx| {
+                Ok(self
+                    .starter_head_in(tx, &session, &sends)?
+                    .map(|send| send.send_id.clone()))
+            })?
+        } else {
+            None
+        };
+        let starter_turn = |send: &SendRecord| {
+            starter_head
+                .as_ref()
+                .is_none_or(|head| head == &send.send_id)
+        };
         let pi_promotions = pending_pi_promotions(&session, &sends);
         let has_pi_promotion = session.harness == crate::runner::host::PI
             && sends
@@ -1223,6 +1246,7 @@ impl Runner {
         .then(|| {
             sends.iter().find_map(|send| {
                 (send.ordered.is_none()
+                    && starter_turn(send)
                     && send.state == SendState::Accepted
                     && send.delivered.is_none()
                     && runs
@@ -1400,7 +1424,7 @@ impl Runner {
             {
                 break;
             }
-            if let Some(ordered) = send.ordered.as_mut().filter(|_| send.delivery.is_empty()) {
+            if let Some(ordered) = send.ordered.as_ref().filter(|_| send.delivery.is_empty()) {
                 if ordered.expires_at_ms.is_some_and(|at| now >= at) {
                     send.state = SendState::Expired;
                     send.prompt = None;
@@ -1485,6 +1509,13 @@ impl Runner {
                 {
                     continue;
                 }
+                if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
+                    && (!starter_turn(send)
+                        || (holder_managed
+                            && !self.starter_has_turn(session_ref, &session, send)?))
+                {
+                    continue;
+                }
                 let active = runs.iter_mut().rev().find(|r| {
                     r.lineage == session.lineage
                         && (r.state == "active"
@@ -1495,7 +1526,7 @@ impl Runner {
                 {
                     continue;
                 }
-                ordered.landed_as = Some(mode);
+                send.ordered.as_mut().expect("an ordered send").landed_as = Some(mode);
                 send.delivery = if mode == cortexkit_role_llm_runner::delivery_order::Mode::Steer {
                     "steer"
                 } else {
@@ -1724,8 +1755,8 @@ impl Runner {
                             .offer_delivery(
                                 session_ref,
                                 guard,
-                                &session.key,
-                                host.as_ref(),
+                                &session,
+                                send,
                                 request,
                                 super::delivery::Offer::Unhanded,
                             )
@@ -1851,6 +1882,9 @@ impl Runner {
                             && run.send_id == send.send_id
                             && run.state == "pending"
                     });
+                    if starts_pending && !starter_turn(send) {
+                        continue;
+                    }
                     // Such a send whose host is not there now (a relaunched host that
                     // doesn't know the session yet, which the next pass relaunches again)
                     // waits as it is, never handed over: handing it to a host that can't
@@ -1897,8 +1931,8 @@ impl Runner {
                             .offer_delivery(
                                 session_ref,
                                 guard,
-                                &session.key,
-                                self.host_for(&session)?.as_ref(),
+                                &session,
+                                send,
                                 request,
                                 super::delivery::Offer::Unrecorded,
                             )
@@ -2007,6 +2041,13 @@ impl Runner {
                     || (send.delivery == "steer"
                         && send.ordered.as_ref().is_some_and(|order| order.staged)))
             {
+                if !starter_turn(send)
+                    && runs
+                        .iter()
+                        .any(|run| run.run_id == send.run_id && run.send_id == send.send_id)
+                {
+                    continue;
+                }
                 if !Box::pin(self.run_start_preflight(session_ref, guard, &session, send))
                     .await
                     .map_err(|refusal| refusal.message)?
@@ -2022,8 +2063,8 @@ impl Runner {
                     .offer_delivery(
                         session_ref,
                         guard,
-                        &session.key,
-                        self.host_for(&session)?.as_ref(),
+                        &session,
+                        send,
                         receipt.request.clone(),
                         super::delivery::Offer::Unhanded,
                     )
@@ -2097,6 +2138,9 @@ impl Runner {
             // nor refused yet: its evidence is gathered only until the first complete read
             // of the host after reattach, or the bound after reattach, and then it settles
             // `outcome_unknown` unless the host showed it (`reattach_evidence`).
+            // After reattach, queued sends can go ahead once the first complete
+            // read or its time bound ends the earlier run as unknown (llm-runner
+            // contract §14.4 R5).
             let mut reattach_settled = false;
             if holder_managed
                 && !not_sent
@@ -3878,6 +3922,23 @@ impl Runner {
         // overwrite the deadline or revive a send retired by the host-wait write.
         if host_not_ready {
             self.host_waiting(session_ref, Some("loader_unavailable"))?;
+        }
+        if holder_managed
+            && (starter_head.is_some()
+                || self
+                    .stalled_starters
+                    .lock()
+                    .unwrap()
+                    .contains_key(session_ref))
+        {
+            if let Err(error) =
+                Box::pin(self.check_stalled_starter(session_ref, guard, &session, &host.id, state))
+                    .await
+            {
+                if !super::io_phase::stale(&error) {
+                    tracing::warn!(target: "runner", session = session_ref, %error, "could not check a held starter's history and queue");
+                }
+            }
         }
         Ok(if reserved_pi_promotion {
             host::HostState::Busy
