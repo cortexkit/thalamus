@@ -73,10 +73,14 @@ Catalog reads run in the background. On a catalog outage, Thalamus keeps the
 newest files it has already published. With no files, it leaves the configured
 model list alone and omits the marker. It publishes only when the exported facts
 or OpenCode model list changes, not for a version or timestamp change alone.
-Both paths affect the host's launch identity. The normal host-update drain lets
-running turns finish before replacement; on-demand Pi processes park when idle
-and start with the new files on their next use. The newest files are kept, and a
-superseded version gets a seven-day grace period before cleanup.
+The facts file and the rendered model list are both part of each host's launch.
+A newly published pair never drains or replaces a running host: draining the
+shared OpenCode 2 server holds every new message until its running turns finish,
+and catalog changes are frequent. A running OpenCode 2 server or Pi head that
+Thalamus keeps running keeps the files it started with, which stay in place, and
+takes the newest ones at its next launch. A Pi process started for a send stops
+when idle and starts with the new files on its next use. The newest files are
+kept, and a superseded version gets a seven-day grace period before cleanup.
 
 ## Review a saved catalog offline
 

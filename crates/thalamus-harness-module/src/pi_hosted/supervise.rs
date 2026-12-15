@@ -1038,7 +1038,6 @@ async fn watch_run(
     // At most one question is out at a time: a Pi that doesn't answer isn't asked again
     // until the last question's own deadline has passed.
     let mut asking: Option<tokio::task::JoinHandle<()>> = None;
-    let mut checked_model_paths = None;
     let mut ready = false;
     loop {
         if let Some(why) = broken.borrow_and_update().clone() {
@@ -1052,9 +1051,6 @@ async fn watch_run(
             && *stop.borrow() == Halt::Run
             && (ready || !nudge.update.launched)
         {
-            nudge
-                .update
-                .check_model_update(&attached.record, &mut checked_model_paths);
             if let Some(outcome) = nudge.update.outcome(nudge.rpc) {
                 return outcome;
             }
