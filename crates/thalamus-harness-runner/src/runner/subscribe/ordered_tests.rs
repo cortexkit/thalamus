@@ -55,11 +55,9 @@ async fn store_native(f: &stand_in::Fixture, owner: &Binding, body: Value) {
 }
 
 fn enable_block_order(f: &stand_in::Fixture) {
-    set_block_order(f, true);
-}
-
-fn set_block_order(f: &stand_in::Fixture, enabled: bool) {
-    *f.runner.block_order_for_test.lock().unwrap() = Some(enabled);
+    f.runner
+        .block_order_for_test
+        .store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 async fn ordered(f: &stand_in::Fixture, owner: &Binding, params: Value) -> Subscription {
@@ -99,17 +97,12 @@ fn stamps(events: &[Value]) -> Vec<(&str, Option<u64>)> {
 #[tokio::test]
 async fn block_order_is_a_boolean_and_requires_the_declared_capability() {
     let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
-    assert!(super::super::declared_host_groups(owner.harness()).contains(&groups::BLOCK_ORDER));
-    set_block_order(&f, false);
-    let undeclared = f
-        .runner
-        .subscribe(&owner, &json!({"block_order":true}))
-        .await
-        .unwrap_err();
-    assert_eq!(undeclared.code, "invalid_params");
-    assert_eq!(undeclared.detail.unwrap()["field"], "block_order");
-    enable_block_order(&f);
-    for bad in [json!(null), json!("true")] {
+    assert!(!super::super::declared_host_groups(owner.harness()).contains(&groups::BLOCK_ORDER));
+    assert!(
+        super::super::declared_host_groups_with_block_order(owner.harness(), true)
+            .contains(&groups::BLOCK_ORDER)
+    );
+    for bad in [json!(true), json!(null), json!("true")] {
         let err = f
             .runner
             .subscribe(&owner, &json!({"block_order":bad}))
@@ -859,7 +852,6 @@ async fn block_order_rewrite_inserting_before_survivors_serves_no_orders() {
 #[tokio::test]
 async fn block_order_rewrite_leaves_a_message_without_a_row_unordered() {
     let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
-    set_block_order(&f, false);
     let reference = owner.session_ref().unwrap();
     let mut body = claude_reply();
     store_native(&f, &owner, body.clone()).await;
@@ -1029,7 +1021,6 @@ fn assistant(mid: &str, content: Value) -> Value {
 async fn block_order_off_ignores_starts_and_never_projects_at_intake() {
     use crate::runner::block_order::{stored, PROJECTIONS};
     let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
-    set_block_order(&f, false);
     let reference = owner.session_ref().unwrap();
     let malformed = assistant("bad_reply", Value::Null);
     let profile = crate::compaction::OPENCODE2_SERIALIZER_PROFILE;
@@ -1087,7 +1078,6 @@ async fn block_order_private_barriers_do_not_change_open_code_or_claude_reads_wh
         (crate::runner::host::CLAUDE_CODE, claude_reply()),
     ] {
         let (f, owner) = ready(harness).await;
-        set_block_order(&f, false);
         let reference = owner.session_ref().unwrap();
         store_native(&f, &owner, native).await;
         let read = || {

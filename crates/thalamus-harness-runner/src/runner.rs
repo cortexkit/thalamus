@@ -1156,7 +1156,8 @@ pub fn declared_host_groups(harness: &str) -> Vec<&'static str> {
     declared_host_groups_with_block_order(harness, declare_block_order())
 }
 
-const DECLARE_BLOCK_ORDER: bool = true;
+// Every host must report block starts before ordered streams are advertised.
+const DECLARE_BLOCK_ORDER: bool = false;
 
 fn declare_block_order() -> bool {
     #[cfg(feature = "test-support")]
@@ -1167,11 +1168,8 @@ fn declare_block_order() -> bool {
 }
 
 fn block_order_declared(harness: &str, enabled: bool) -> bool {
-    if !enabled || !matches!(harness, host::OPENCODE2 | host::PI | host::CLAUDE_CODE) {
-        return false;
-    }
     let groups = groups_for_harness(harness);
-    groups.contains(&groups::LIVE_EVENTS) && groups.contains(&groups::READ_DISPLAY_FACTS)
+    enabled && groups.contains(&groups::LIVE_EVENTS) && groups.contains(&groups::READ_DISPLAY_FACTS)
 }
 
 fn declared_host_groups_with_block_order(harness: &str, enabled: bool) -> Vec<&'static str> {
@@ -2105,7 +2103,7 @@ pub struct Runner {
     host_drains: host_drain::Drains,
     pub live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     #[cfg(any(test, feature = "test-seams"))]
-    block_order_for_test: Mutex<Option<bool>>,
+    block_order_for_test: std::sync::atomic::AtomicBool,
     run_waits: Mutex<host_retry::RunWaits>,
     /// Per session on a held host, what this instance still has to settle of the
     /// deliveries it found handed but unproven when it reattached to that host after a
@@ -2512,7 +2510,7 @@ impl Runner {
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
             #[cfg(any(test, feature = "test-seams"))]
-            block_order_for_test: Mutex::new(None),
+            block_order_for_test: std::sync::atomic::AtomicBool::new(false),
             run_waits: Mutex::new(BTreeMap::new()),
             reattach_evidence: Default::default(),
             restart_display_gaps,
