@@ -218,6 +218,23 @@ pub(super) async fn observe(
         },
     )
     .await?;
+    // OpenCode 2 starts a reply's tool call as soon as the call's input is complete,
+    // while the provider still holds the rest of the reply. Wait for that start on the
+    // original reader before attaching: otherwise it can arrive during the attach
+    // snapshot's quiet window below and be read as part of the snapshot.
+    if subject.host == Host::OpenCode2 {
+        through(
+            &mut live,
+            &mut frames,
+            "the tool start OpenCode makes while the reply is held",
+            |frames| {
+                frames
+                    .iter()
+                    .any(|frame| frame["event"]["type"] == "tool_started")
+            },
+        )
+        .await?;
+    }
     let mut attach = subject
         .session_route(handle, session, &stamp)
         .await?
