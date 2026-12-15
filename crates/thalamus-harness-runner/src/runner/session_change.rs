@@ -29,6 +29,7 @@ use cortexkit_role_llm_runner::{
         RefreshPolicyReply, RefreshPolicyRequest, RefreshReply, RelaunchRefreshRequest,
     },
 };
+use cortexkit_role_tool_provider::catalog::composition_digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -588,8 +589,6 @@ pub(super) fn due_in_place(session: &SessionRecord) -> Option<&PendingPlan> {
 
 /// The surfaces a fetched plan changes against the plan in effect.
 fn changes(session: &SessionRecord, admitted: &plan::Admitted) -> (bool, bool) {
-    // A tool item's frozen digest is its provider's catalog digest, so a changed
-    // definition under a kept name changes it.
     let tool_digests = |baseline: &Baseline| -> Vec<(String, String)> {
         baseline
             .items
@@ -598,12 +597,18 @@ fn changes(session: &SessionRecord, admitted: &plan::Admitted) -> (bool, bool) {
             .map(|item| (item.provider.clone(), item.item_digest.clone()))
             .collect()
     };
-    // A provider's catalog digest may cover the plan's composition, so a change to
-    // another item (a step item, say) moves it while every definition stays the same.
-    // The definitions the host registers decide; the catalog digests only stand in
-    // for a session admitted before they were kept.
-    let definitions = match &session.change.tools_digest {
-        Some(digest) => digest != &admitted.tools_digest,
+    // A provider's catalog digest can change without changing the registered tools.
+    // Older records may lack the definition digest but still keep the definitions
+    // handed to the host. Compare catalog digests only when neither is available.
+    let tools_digest = session.change.tools_digest.clone().or_else(|| {
+        session
+            .frozen
+            .get(HOST_TOOLS)
+            .filter(|tools| tools.is_array())
+            .and_then(|tools| composition_digest(tools).ok())
+    });
+    let definitions = match tools_digest {
+        Some(digest) => digest != admitted.tools_digest,
         None => tool_digests(&session.baseline) != tool_digests(&admitted.baseline),
     };
     let tools = *session.launch.selections != admitted.selections

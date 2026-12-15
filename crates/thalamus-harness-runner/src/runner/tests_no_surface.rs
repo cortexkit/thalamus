@@ -262,6 +262,139 @@ fn record(f: &Fixture, reference: &str) -> SessionRecord {
     f.runner.session(reference).unwrap().unwrap()
 }
 
+async fn legacy_tool_session(keep_definitions: bool) -> (Fixture, String, Value) {
+    let (f, reference) = idle().await;
+    let surface = f.runner.run_start_surface(&reference).await.unwrap();
+    let mut session = record(&f, &reference);
+    assert!(session.change.tools_digest.take().is_some());
+    let frozen = session.frozen.get(HOST_TOOLS).unwrap();
+    assert!(!frozen.as_array().unwrap().is_empty());
+    assert_eq!(frozen, &surface["tools"]);
+    if !keep_definitions {
+        session.frozen.make_mut().remove(HOST_TOOLS);
+    }
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, f.runner.now()))
+        .unwrap();
+    (f, reference, surface["tools"].clone())
+}
+
+fn aft_catalog_digest(baseline: &Baseline) -> &str {
+    &baseline
+        .items
+        .iter()
+        .find(|item| item.provider == "aft" && item.item.as_deref() == Some("tools"))
+        .unwrap()
+        .item_digest
+}
+
+async fn refetch_legacy_tools(f: &Fixture) -> Value {
+    f.call(
+        &owner(),
+        "session.refresh",
+        json!({"plan": worker_plan(), "generation": 1, "policy": "immediately", "refetch": ["aft"]}),
+    )
+    .await
+    .unwrap()
+}
+
+fn move_catalog_digest(f: &Fixture) {
+    f.provider
+        .catalog_salt
+        .lock()
+        .unwrap()
+        .insert("aft".into(), "-new-capabilities".into());
+}
+
+#[tokio::test]
+async fn legacy_refresh_with_identical_tools_keeps_the_frozen_prefix_without_install() {
+    let (f, reference, tools) = legacy_tool_session(true).await;
+    f.store
+        .with_conn_fenced(|db| {
+            db.execute(
+                "INSERT INTO harness_runner_system(session_ref,lineage,model,host) VALUES (?1,'lineage','model','host')",
+                [&reference],
+            )
+        })
+        .unwrap();
+    move_catalog_digest(&f);
+    let reply = refetch_legacy_tools(&f).await;
+    let accepted = record(&f, &reference);
+    let pending = accepted.change.pending.as_ref().unwrap();
+    assert_ne!(
+        aft_catalog_digest(&accepted.baseline),
+        aft_catalog_digest(&pending.baseline)
+    );
+    assert_eq!(pending.tool_definitions.as_deref(), Some(&tools));
+    assert!(
+        !pending.tools_changed,
+        "identical frozen definitions must not count as a tool change"
+    );
+    assert!(
+        accepted.change.tools_digest.is_none(),
+        "comparison must not backfill the applied record"
+    );
+    assert_eq!(reply["applies_from_next_run"], true);
+
+    start(&f, &reference, "second").await;
+    let surface = f.runner.run_start_surface(&reference).await.unwrap();
+    assert_eq!(surface["generation"], 1);
+    assert!(surface.get("install").is_none());
+    assert_eq!(surface["tools"], tools);
+    assert!(!record(&f, &reference).change.ride_due);
+    let lineage = f
+        .store
+        .with_read(|db| {
+            db.query_row(
+                "SELECT lineage FROM harness_runner_system WHERE session_ref=?1",
+                [&reference],
+                |row| row.get::<_, String>(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(lineage, "lineage");
+}
+
+#[tokio::test]
+async fn legacy_refresh_offers_changed_tool_definitions_under_the_same_names() {
+    let (f, reference, tools) = legacy_tool_session(true).await;
+    f.provider.tool_descriptions.lock().unwrap().insert(
+        ("aft".into(), "read".into()),
+        "Read text from a path in the workspace.".into(),
+    );
+    refetch_legacy_tools(&f).await;
+    let accepted = record(&f, &reference);
+    let pending = accepted.change.pending.as_ref().unwrap();
+    assert_eq!(accepted.baseline.tool_names, pending.baseline.tool_names);
+    assert_eq!(
+        aft_catalog_digest(&accepted.baseline),
+        aft_catalog_digest(&pending.baseline)
+    );
+    assert!(pending.tools_changed);
+    let offer = f.runner.run_start_surface(&reference).await.unwrap();
+    assert_eq!(offer["install"], true);
+    assert_ne!(offer["tools"], tools);
+}
+
+#[tokio::test]
+async fn legacy_refresh_without_frozen_tools_still_compares_catalog_digests() {
+    let (f, reference, tools) = legacy_tool_session(false).await;
+    move_catalog_digest(&f);
+    refetch_legacy_tools(&f).await;
+    let accepted = record(&f, &reference);
+    assert!(!accepted.frozen.contains_key(HOST_TOOLS));
+    let pending = accepted.change.pending.as_ref().unwrap();
+    assert_ne!(
+        aft_catalog_digest(&accepted.baseline),
+        aft_catalog_digest(&pending.baseline)
+    );
+    assert_eq!(pending.tool_definitions.as_deref(), Some(&tools));
+    assert!(pending.tools_changed);
+    let offer = f.runner.run_start_surface(&reference).await.unwrap();
+    assert_eq!(offer["install"], true);
+}
+
 /// The stand-in's model input, excluding bookkeeping such as the plan generation.
 fn request_bytes(f: &Fixture, reference: &str) -> Vec<u8> {
     let session = record(f, reference);
