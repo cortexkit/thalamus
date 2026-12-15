@@ -692,6 +692,7 @@ pub(super) fn rate_limited(
             provider: None,
         }),
         limit_window,
+        pool: None,
         resets_at,
         headers: kept,
     })

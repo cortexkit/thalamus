@@ -24,7 +24,7 @@ pub mod history;
 mod native;
 pub mod native_forward;
 mod payer;
-mod provider_error;
+pub(super) mod provider_error;
 mod request;
 pub mod services;
 mod stream;

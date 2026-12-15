@@ -352,6 +352,10 @@ pub struct RateLimited {
     /// `seven_day`); none when it names no window routing knows, which means the whole
     /// account.
     pub limit_window: Option<&'static str>,
+    /// The provider's quota pool the refusal names, by routing's exact pool id (such as
+    /// `gemini-weekly`), when the account has several and the refusal names one; none
+    /// blocks the whole window.
+    pub pool: Option<String>,
     /// When the limit lifts, in Unix milliseconds, with where that time came from.
     pub resets_at: Option<(u64, ResetSource)>,
     /// The refusal's rate-limit headers, names lowercased, values as received.
@@ -3005,6 +3009,9 @@ impl Relay {
         let mut fields = json!({});
         if let Some(window) = limit.limit_window {
             fields["limit_window"] = json!(window);
+        }
+        if let Some(pool) = &limit.pool {
+            fields["pool"] = json!(pool);
         }
         if let Some((at_ms, source)) = limit.resets_at {
             fields["resets_at_ms"] = json!(at_ms);

@@ -1488,7 +1488,8 @@ async fn exhausted_maps_all_windows_and_optional_reset() {
 
 /// The module's own gateway reports a rate-limit refusal of the routed account as a typed
 /// report: routing hears `account_limit_exhausted` for the session's admission, with the
-/// window when one was named, the reset with its own source, and the refusal's headers
+/// window and quota pool when they were named, the reset with its own source, and the
+/// refusal's headers
 /// as the provider's own. A refusal of another account, or one after the run released its
 /// admission, sends nothing.
 #[tokio::test]
@@ -1511,6 +1512,7 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
         &RateLimited {
             account: account.clone(),
             limit_window: None,
+            pool: None,
             resets_at: Some((130_000, ResetSource::RetryAfter)),
             headers: headers.clone(),
         },
@@ -1521,6 +1523,7 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
         &RateLimited {
             account: account.clone(),
             limit_window: Some("seven_day"),
+            pool: Some("gemini-weekly".into()),
             resets_at: Some((9_000, ResetSource::Header)),
             headers: BTreeMap::new(),
         },
@@ -1536,6 +1539,7 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
                 provider: None,
             },
             limit_window: None,
+            pool: None,
             resets_at: None,
             headers: BTreeMap::new(),
         },
@@ -1552,6 +1556,8 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
             "headers": {"retry-after": "30"}, "upstream_origin": "upstream"})
     );
     assert_eq!(o[1]["limit_window"], "seven_day");
+    assert_eq!(o[1]["pool"], "gemini-weekly");
+    assert!(o[0].get("pool").is_none());
     assert_eq!(o[1]["resets_at_source"], "header");
     assert!(o[1].get("headers").is_none());
     relay.run_finished("s", "r");
@@ -1561,6 +1567,7 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
         &RateLimited {
             account,
             limit_window: None,
+            pool: None,
             resets_at: None,
             headers,
         },
@@ -1589,6 +1596,63 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
     assert_eq!(reports["exhausted"], 2);
     assert_eq!(reports["ignored_account_mismatch"], 1);
     assert_eq!(reports["ignored_run_ended"], 1);
+}
+
+/// An Antigravity weekly quota refusal names its quota pool, so routing blocks only the
+/// refused pool (Gemini models, or Claude and GPT through Antigravity) and keeps the
+/// login's other pool admitted. With `THALAMUS_SAMPLE_DIR` set, the two observe bodies are
+/// written there as reader samples.
+#[tokio::test]
+async fn an_antigravity_weekly_refusal_names_its_pool() {
+    let walls = [
+        (
+            "gemini-weekly-wall",
+            "antigravity-gemini-4-neon",
+            "gemini-weekly",
+        ),
+        (
+            "3p-weekly-wall",
+            "antigravity-claude-sonnet-5-5",
+            "3p-weekly",
+        ),
+    ];
+    for (sequence, (name, model, pool)) in (1..).zip(walls) {
+        let fake = Fake::new();
+        let relay = Relay::new(fake.clone());
+        relay
+            .account_for("s", "r", "google", model, None, || 100)
+            .await;
+        relay.rate_limited(
+            "s",
+            sequence,
+            &RateLimited {
+                account: Choice {
+                    account_id: "a".into(),
+                    credential_id: "c".into(),
+                    method: None,
+                    provider: None,
+                },
+                limit_window: Some("seven_day"),
+                pool: Some(pool.into()),
+                resets_at: Some((1_797_718_500_000, ResetSource::Body)),
+                headers: BTreeMap::new(),
+            },
+        );
+        let o = fake.observations(2).await;
+        let wall = &o[1];
+        assert_eq!(wall["kind"], "account_limit_exhausted");
+        assert_eq!(wall["pool"], pool);
+        assert_eq!(wall["limit_window"], "seven_day");
+        assert_eq!(wall["resets_at_ms"], 1_797_718_500_000u64);
+        assert_eq!(wall["resets_at_source"], "body");
+        if let Some(dir) = std::env::var_os("THALAMUS_SAMPLE_DIR") {
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("{name}.json")),
+                serde_json::to_vec_pretty(wall).unwrap(),
+            )
+            .unwrap();
+        }
+    }
 }
 
 /// The plugins' report shape can't make routing wall an account it doesn't name a window
@@ -4852,6 +4916,7 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
                 provider: None,
             },
             limit_window: Some("credit"),
+            pool: None,
             resets_at: Some((7_000, ResetSource::Header)),
             headers: BTreeMap::new(),
         },

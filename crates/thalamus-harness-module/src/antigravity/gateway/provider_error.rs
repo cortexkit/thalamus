@@ -49,10 +49,77 @@ pub(super) fn classify(status: StatusCode, body: &[u8]) -> Outcome {
     }
 }
 
+/// A Google limit that can only be the five-hour window ends within five hours.
+const FIVE_HOURS_MS: u64 = 5 * 60 * 60 * 1000;
+
+/// The window and the quota pool a `QUOTA_EXHAUSTED` refusal for `model` belongs to, in
+/// routing's names: `(limit_window, pool)`. An Antigravity login has separate pools for
+/// Gemini models and for the others (Claude, GPT), each with a five-hour and a weekly
+/// window. Google's refusal names neither, but its reset time tells the window apart: a
+/// reset more than five hours away can only be the weekly one. Without a reset time
+/// neither can be told, so the whole account is blocked.
+pub(crate) fn quota_pool(
+    model: &str,
+    resets_at_ms: Option<u64>,
+    now_ms: u64,
+) -> Option<(&'static str, String)> {
+    let weekly = resets_at_ms?.saturating_sub(now_ms) > FIVE_HOURS_MS;
+    let family = if model.contains("gemini") {
+        "gemini"
+    } else {
+        "3p"
+    };
+    Some(if weekly {
+        ("seven_day", format!("{family}-weekly"))
+    } else {
+        ("five_hour", format!("{family}-5h"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn quota_pool_follows_the_model_family_and_the_reset_distance() {
+        let now = 1_000_000_000_000;
+        let hour = 60 * 60 * 1000;
+        for (model, reset, expected) in [
+            (
+                "antigravity-gemini-4-neon",
+                now + 100 * hour,
+                Some(("seven_day", "gemini-weekly")),
+            ),
+            (
+                "gemini-4-neon-high",
+                now + 2 * hour,
+                Some(("five_hour", "gemini-5h")),
+            ),
+            (
+                "antigravity-claude-sonnet-5-5",
+                now + 30 * hour,
+                Some(("seven_day", "3p-weekly")),
+            ),
+            (
+                "antigravity-claude-opus-5-5",
+                now + 5 * hour,
+                Some(("five_hour", "3p-5h")),
+            ),
+        ] {
+            assert_eq!(
+                quota_pool(model, Some(reset), now),
+                expected.map(|(window, pool)| (window, pool.to_owned())),
+                "{model}"
+            );
+        }
+        assert_eq!(quota_pool("antigravity-gemini-4-neon", None, now), None);
+        // A reset already passed counts as the short window, never as weekly.
+        assert_eq!(
+            quota_pool("antigravity-gemini-4-neon", Some(now - hour), now),
+            Some(("five_hour", "gemini-5h".to_owned()))
+        );
+    }
 
     #[test]
     fn error_info_classification_uses_type_reason_and_http_status_not_message() {

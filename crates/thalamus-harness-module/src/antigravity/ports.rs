@@ -204,12 +204,18 @@ impl Routing for Accounts {
                     })
                     .cloned()
                 {
+                    let pool = super::gateway::provider_error::quota_pool(
+                        &session.run.model,
+                        resets_at_ms,
+                        crate::now().0,
+                    );
                     runner.rate_limited(
                         reference,
                         seq,
                         &crate::routing::RateLimited {
                             account: choice,
-                            limit_window: None,
+                            limit_window: pool.as_ref().map(|(window, _)| *window),
+                            pool: pool.map(|(_, pool)| pool),
                             resets_at: resets_at_ms
                                 .map(|ms| (ms, crate::routing::ResetSource::Body)),
                             headers: Default::default(),

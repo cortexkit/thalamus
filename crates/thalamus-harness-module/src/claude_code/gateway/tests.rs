@@ -1716,6 +1716,7 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
                 provider: None,
             },
             limit_window: Some("five_hour"),
+            pool: None,
             resets_at: Some((1_900_000_000_000, crate::routing::ResetSource::Header)),
             headers: [
                 ("anthropic-ratelimit-unified-status", "rejected"),
