@@ -31,6 +31,10 @@ fn model() -> Model {
 /// A session attached from a Pi the module started, bound to a stand-in for that Pi's
 /// RPC pipe, once the stand-in has answered `get_state` (idle).
 async fn fixture() -> Fixture {
+    fixture_with_models(Vec::new()).await
+}
+
+async fn fixture_with_models(models: Vec<Value>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (_, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(PiHeadHost::new(ledger.clone()).unwrap());
@@ -38,6 +42,7 @@ async fn fixture() -> Fixture {
     host.attach(KEY, REFERENCE, session.clone(), model())
         .unwrap();
     let pi = FakePi::start();
+    pi.state.lock().unwrap().models.extend(models);
     let _attach = host.host_pi(LAUNCH, PathBuf::from(SESSION_FILE), pi.rpc.clone());
     host.bind_launch(LAUNCH, KEY, &session, "/project").unwrap();
     pi.until_busy(Some(false)).await;
@@ -1305,11 +1310,11 @@ async fn a_model_pi_refuses_ends_the_run_with_pis_error() {
 /// there can't be answered yet: it is never "unsupported".
 #[tokio::test]
 async fn a_model_route_comes_from_the_models_pi_lists_in_the_sessions_folder() {
-    let f = fixture().await;
-    f.pi.state.lock().unwrap().models.push(json!({
+    let f = fixture_with_models(vec![json!({
         "provider": "test", "id": "chatgpt-model", "api": "openai-codex-responses",
         "contextWindow": 1000, "maxTokens": 200
-    }));
+    })])
+    .await;
     let named = |id: &str| OpenModel {
         provider: "test".into(),
         id: id.into(),
