@@ -1591,7 +1591,20 @@ async fn run_inner(
         let antigravity = match (&runner, &ledger, antigravity) {
             (Some(runner), Some(ledger), Some(host)) if start_error.is_none() => {
                 match start_antigravity(runner, ledger, host, resolver.clone()).await {
-                    Ok(started) => Some(started),
+                    Ok(started) => {
+                        // Routing places work on a harness only for the models its serves
+                        // list names, so list the host's models once it can take a session.
+                        let list = crate::antigravity::served()
+                            .into_iter()
+                            .map(|(provider, models)| {
+                                crate::runner::serves::explicit_models(provider, models, None)
+                            })
+                            .collect();
+                        runner
+                            .serves
+                            .replace(crate::antigravity::HARNESS, Some(list));
+                        Some(started)
+                    }
                     Err(error) => {
                         tracing::error!(target:"lifecycle", %error, "Antigravity's MCP server or gateway didn't start; its sessions are refused");
                         None
