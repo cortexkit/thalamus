@@ -1,0 +1,18 @@
+{
+  "op": "route.account_for",
+  "params": {
+    "admission_id": "fc6f2ea9-fd61-80ed-85c4-53b9416e7a83",
+    "conversation_key": "195525b9a0da4dd28bb9ce4e999404ce",
+    "exhausted": {
+      "account": "a",
+      "credential_id": "c",
+      "limit_window": "seven_day",
+      "observed_at_ms": 1797337737875,
+      "resets_at_ms": 1797653100000
+    },
+    "mode": "continue",
+    "previous_decision_id": "account-d1",
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "selection_id": "272b15b2-2369-44b8-812c-7e22b8a53cf0"
+  }
+}

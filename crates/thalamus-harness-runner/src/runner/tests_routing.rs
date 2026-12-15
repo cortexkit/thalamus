@@ -685,6 +685,33 @@ async fn chatgpt_usage_limit_reaches_readers_and_releases_the_admission() {
                     .unwrap();
                 }
             }
+            if let Some(dir) = std::env::var_os("THALAMUS_CHATGPT_USAGE_LIMIT_ROUTING_VECTORS") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let calls = fake.calls.lock().unwrap().clone();
+                let wire = |kind: &str| {
+                    let (_, method, params) = calls
+                        .iter()
+                        .find(|(_, method, params)| {
+                            method == "route.account_observe" && params["kind"] == kind
+                        })
+                        .unwrap_or_else(|| panic!("missing {kind} observation: {calls:?}"));
+                    serde_json::json!({"op": method, "params": params})
+                };
+                for (file, body) in [
+                    (
+                        "account-observe-limit.json",
+                        wire("account_limit_exhausted"),
+                    ),
+                    ("account-observe-run-finished.json", wire("run_finished")),
+                ] {
+                    std::fs::write(
+                        dir.join(file),
+                        format!("{}\n", serde_json::to_string_pretty(&body).unwrap()),
+                    )
+                    .unwrap();
+                }
+            }
         }
     }
 }

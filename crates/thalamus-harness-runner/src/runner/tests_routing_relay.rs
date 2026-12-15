@@ -1114,3 +1114,55 @@ async fn routing_continuation_switch_is_durable_before_the_reply() {
     assert_eq!(asks[2]["admission_id"], admission);
     assert_eq!(asks[2]["exhausted"]["credential_id"], "c2");
 }
+
+#[tokio::test]
+async fn chatgpt_seven_day_exhaustion_continues_with_a_typed_continue_ask() {
+    const RESET: u64 = 1_797_653_100_000;
+    let (f, session, fake, _, _) = continuation_rig(false, true).await;
+    f.runner
+        .route_account_reply(
+            &session,
+            &report(
+                1,
+                serde_json::json!({"outcome": "exhausted", "account_id": "a",
+                    "credential_id": "c", "window": "7d",
+                    "resets_at": RESET, "status": 429}),
+            ),
+        )
+        .await;
+    *fake.answer.lock().unwrap() = offer(f.runner.now() + 60_000);
+    let reply = f
+        .runner
+        .route_account_reply(&session, &continuation_ask())
+        .await;
+    assert_eq!(reply["choice"]["credential_id"], "c2", "{reply}");
+    let asks = fake.account_requests();
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    let body = &asks[1];
+    assert_eq!(body["mode"], "continue", "{body}");
+    assert_eq!(body["exhausted"]["limit_window"], "seven_day", "{body}");
+    assert_eq!(body["exhausted"]["resets_at_ms"], RESET, "{body}");
+    assert!(body["exhausted"].get("pool").is_none(), "{body}");
+    assert!(body["exhausted"].get("retry_after_s").is_none(), "{body}");
+    assert_eq!(body["exhausted"]["credential_id"], "c", "{body}");
+    assert_eq!(body["exhausted"]["account"], "a", "{body}");
+    assert!(
+        body["exhausted"]["observed_at_ms"].as_u64().is_some(),
+        "{body}"
+    );
+    assert_eq!(body["previous_decision_id"], "account-d1", "{body}");
+    assert!(body["admission_id"].is_string(), "{body}");
+    assert!(body["run_id"].is_string(), "{body}");
+    assert!(body["selection_id"].is_string(), "{body}");
+    assert!(body.get("head_turn").is_none(), "{body}");
+    if let Some(dir) = std::env::var_os("THALAMUS_CHATGPT_USAGE_LIMIT_ROUTING_VECTORS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wire = serde_json::json!({"op": "route.account_for", "params": body});
+        std::fs::write(
+            dir.join("account-for-continue.json"),
+            format!("{}\n", serde_json::to_string_pretty(&wire).unwrap()),
+        )
+        .unwrap();
+    }
+}
