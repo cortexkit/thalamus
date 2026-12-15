@@ -53,3 +53,8 @@ export type ToolCallEvent = {
   readonly sessionID: string;
   tool: string;
 };
+
+export type ToolAfterEvent = Pick<ToolCallEvent, "sessionID" | "tool"> & (
+  | { readonly status: "completed" }
+  | { readonly status: "error"; readonly error: { readonly message: string } }
+);

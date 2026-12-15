@@ -389,6 +389,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::first_send_hooks::real_opencode2_first_send_runs_pre_user_before_the_provider_request",
     "thalamus-harness-module runner::tests_opencode2_real::send_answers_early::real_opencode2_first_send_answers_pending_then_runs_the_turn",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_stores_argument_errors_with_the_plan_tool_name",
     # session.plan_view on real OpenCode 2: the view against what the model was sent, a
     # pending change and its note, and the view after it applies.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_view_is_what_the_model_was_sent",

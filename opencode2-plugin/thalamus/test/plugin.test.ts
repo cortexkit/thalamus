@@ -219,6 +219,39 @@ test("each request carries exactly the plan's system text and its own tool defin
   assert.equal(event.tools.board, copy);
 });
 
+test("the direct after hook renames only the heading of a plan tool's argument error", async () => {
+  const ctx = context();
+  const endpoint = module({ "/oc2/surface": plan });
+  await Promise.all(setupWith(ctx, () => endpoint.call));
+  await ctx.hooks.get("context")!(request({ sessionID: "ses_1", tools: { board: {} } }));
+  const after = ctx.hooks.get("tool.execute.after");
+  assert.ok(after, "no execute.after hook registered");
+  const tool = "thalamus_board";
+  const body = '\n- path: Missing key\n\nArguments provided:\n{"label":"thalamus_board"}\n\nUpdate the arguments and call the tool again.';
+  const original = `Invalid arguments for tool "thalamus_board":${body}`;
+  const error = new Error(original);
+  const event = { sessionID: "ses_1", tool, status: "error", error };
+  const calls = endpoint.calls.length;
+  await after(event);
+  assert.equal(event.error, error);
+  assert.equal(event.error.message, `Invalid arguments for tool "board":${body}`);
+
+  for (const [sessionID, name, message] of [
+    ["ses_1", "shell", original],
+    ["ses_other", tool, original],
+    ["ses_1", tool, `Provider replied: ${original}`],
+    ["ses_1", tool, `Invalid arguments for tool "thalamus_other":${body}`],
+  ]) {
+    const error = new Error(message);
+    await after({ sessionID, tool: name, status: "error", error });
+    assert.equal(error.message, message);
+  }
+  const result = { content: original };
+  await after({ sessionID: "ses_1", tool, status: "completed", result });
+  assert.deepEqual(result, { content: original });
+  assert.equal(endpoint.calls.length, calls);
+});
+
 test("a plan without system text sends none, never OpenCode's own prompt", async () => {
   const bare = { ...plan, system_text: null };
   const thalamus = createThalamus({ call: module({ "/oc2/surface": bare }).call });

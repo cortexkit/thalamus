@@ -22,6 +22,7 @@ import type {
   SessionContext,
   SessionPrompt,
   StoredRow,
+  ToolAfterEvent,
   ToolCallEvent,
   ToolContext,
   ToolEditor,
@@ -1922,6 +1923,18 @@ export function createThalamus({
     throw failure("tool_not_selected");
   }
 
+  // OpenCode formats schema failures with the registration name, not the name it offered.
+  // Its after hook can correct the heading before OpenCode stores the failure.
+  function namePlanTool(event: ToolAfterEvent) {
+    if (event.status !== "error" || !event.tool.startsWith(REGISTRY_PREFIX)) return;
+    const name = event.tool.slice(REGISTRY_PREFIX.length);
+    if (!allowed.get(event.sessionID)?.has(name) && !removedMidRun.get(event.sessionID)?.has(name)) return;
+    const heading = `Invalid arguments for tool "${event.tool}":\n`;
+    const { message } = event.error;
+    if (!message.startsWith(heading)) return;
+    Object.assign(event.error, { message: `Invalid arguments for tool "${name}":\n${message.slice(heading.length)}` });
+  }
+
   // Every prompt registers the session's plan tools first. Text the person typed into an
   // attached terminal then passes the session's pre-user hooks before OpenCode stores it;
   // the runner's own deliveries passed them when written. The text is stored only as the
@@ -2016,7 +2029,7 @@ export function createThalamus({
     }
   }
 
-  return { context, gate, prompt, ensure, compaction, toolAnswered, promptAdmitted, hydrate, retire, forks, adoptForks };
+  return { context, gate, namePlanTool, prompt, ensure, compaction, toolAnswered, promptAdmitted, hydrate, retire, forks, adoptForks };
 }
 
 // What a permission prompt is answered with on a hosted session. Nobody watches the
@@ -2059,6 +2072,7 @@ export function setupWith(ctx: HostContext, makeCall: () => ModuleCall) {
     ctx.session.hook("prompt", (event) => ready().prompt(ctx, event)),
     ctx.session.hook("compaction", (event) => ready().compaction(event)),
     ctx.tool.hook("execute.before", (event) => ready().gate(event)),
+    ctx.tool.hook("execute.after", (event) => thalamus?.namePlanTool(event)),
     // Answered by rule even when the module can't be reached: a prompt would wait unseen.
     ctx.permission.hook("evaluate", (event) => answerPermission(event)),
     // Auxiliary model requests have no plan: a title or summary run would send the
@@ -2111,13 +2125,24 @@ export function instance(ctx: HostContext, host: VersionHost) {
     toolPermission: host.toolPermission,
   });
   installRouting(call);
+  let afterHook: Registration | undefined;
   return {
     context: (event: SessionContext) => thalamus.context(ctx, event),
     prompt: (event: Parameters<typeof thalamus.prompt>[1]) => thalamus.prompt(ctx, event),
     compaction: (event: Parameters<typeof thalamus.compaction>[0]) => thalamus.compaction(event),
     gate: (event: ToolCallEvent) => thalamus.gate(event),
-    hydrate: (sessions: readonly Registered[]) => thalamus.hydrate(ctx, sessions),
-    retire: () => thalamus.retire(),
+    async hydrate(sessions: readonly Registered[]) {
+      await thalamus.hydrate(ctx, sessions);
+      // The version owns this hook so an already-running loader can use it without restarting.
+      afterHook ??= await ctx.tool.hook("execute.after", thalamus.namePlanTool);
+    },
+    async retire() {
+      try {
+        await afterHook?.dispose();
+      } finally {
+        await thalamus.retire();
+      }
+    },
     forks: () => thalamus.forks(),
     adoptForks: (forks: unknown) => thalamus.adoptForks(forks),
   };

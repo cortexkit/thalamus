@@ -1389,6 +1389,73 @@ async fn real_opencode2_sessions_each_get_their_own_plan_tools() {
     rig.running.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_stores_argument_errors_with_the_plan_tool_name() {
+    let loader = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../opencode2-plugin/thalamus/loader");
+    for (mode, loader) in [("direct", None), ("loader", Some(loader))] {
+        let rig = Rig::start_full_loader(
+            &format!("oc2-invalid-{mode}"),
+            None,
+            Default::default(),
+            false,
+            None,
+            loader,
+        )
+        .await;
+        rig.provider.tool_schemas.lock().unwrap().insert(
+            ("prefrontal-core".into(), "ctx_note".into()),
+            json!({"type": "object", "properties": {"content": {"type": "string"}},
+                "required": ["content"]}),
+        );
+        let mut plan = plan(&["prefrontal-core"]);
+        plan["composition"]["providers"][0]["tools"] =
+            json!([{"name": "ctx_note", "capabilities": []}]);
+        plan["composition_digest"] = json!(
+            cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"])
+                .unwrap()
+        );
+        let binding = rig.binding("ses_invalidnote");
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": "MISSING_NOTE_CONTENT", "send_id": "invalid-note",
+                    "model": model(), "plan": plan}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{mode}: {status}");
+
+        let native = native_of(&rig, &binding);
+        let rows = server_api(
+            &rig,
+            "GET",
+            &format!("/api/session/{native}/message?limit=50&order=asc"),
+            None,
+        );
+        let tool = rows["data"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{mode}: no stored rows: {rows}"))
+            .iter()
+            .filter_map(|row| row["content"].as_array())
+            .flatten()
+            .find(|part| part["type"] == "tool" && part["name"] == "ctx_note")
+            .unwrap_or_else(|| panic!("{mode}: no stored ctx_note call: {rows}"));
+        assert_eq!(tool["state"]["status"], "error", "{mode}: {tool}");
+        let state = &tool["state"];
+        let expected = "Invalid arguments for tool \"ctx_note\":\n- content: Missing key\n\nArguments provided:\n{}\n\nUpdate the arguments and call the tool again.";
+        assert_eq!(state["error"]["message"], expected, "{mode}: {state}");
+        assert!(!rig
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["name"] == "ctx_note"));
+        rig.running.shutdown().await;
+    }
+}
+
 /// A plan that offers `apply_patch` and `write` but no `edit` is admitted, and the model's
 /// `apply_patch` call runs in the module. The session runs on a GPT model id: OpenCode
 /// 2.2.3's patch plugin

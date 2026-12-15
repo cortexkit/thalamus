@@ -6,6 +6,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { complete, instance, LOADER_API } from "../index.ts";
 import { createLoader, LOADER_ID, setupLoader } from "../loader/index.ts";
 import type { LoaderOptions, Version, VersionHost } from "../loader/index.ts";
 import { fake } from "./fakes.ts";
@@ -117,6 +118,48 @@ test("an answer naming a new version moves the next hook call to it and retires 
   await (await loader.using()).prompt(fake({}));
   assert.equal(loader.version(), "vb");
   assert.deepEqual(seen, ["a:instance", "a:hydrate:ses_a", "b:instance", "b:hydrate:ses_a", "a:retire", "b:prompt"]);
+});
+
+test("the loaded version fixes argument errors and retires its after hook on a hot switch", async () => {
+  const { ctx } = context();
+  const after = new Set<Hook>();
+  Object.assign(ctx.tool, {
+    async hook(name: string, callback: Hook) {
+      assert.equal(name, "execute.after");
+      after.add(callback);
+      return { dispose: async () => { after.delete(callback); } };
+    },
+    async transform() { return { dispose: async () => {} }; },
+    async reload() {},
+  });
+  let hostOfFirst: VersionHost | undefined;
+  let named = { version: "va", entry: "/v/a" };
+  const load = async (entry: string) => ({
+    LOADER_API, complete,
+    instance(context: Parameters<typeof instance>[0], host: VersionHost) {
+      if (entry === "/v/a") hostOfFirst = host;
+      return instance(context, host);
+    },
+  });
+  const fetchImpl = fake<typeof fetch>(async () => new Response(JSON.stringify({
+    plugin: named, sessions: [{ session_id: "ses_a", tools: [{ name: "ctx_note" }], allowed: ["ctx_note"] }],
+  })));
+  const loader = createLoader(ctx, options(load, fetchImpl));
+  const checkActiveHook = async () => {
+    assert.equal(after.size, 1);
+    const [active] = after;
+    const error = new Error('Invalid arguments for tool "thalamus_ctx_note":\n- content: Missing key');
+    await active!({ sessionID: "ses_a", tool: "thalamus_ctx_note", status: "error", error });
+    assert.equal(error.message, 'Invalid arguments for tool "ctx_note":\n- content: Missing key');
+    return active;
+  };
+  await loader.start();
+  const retired = await checkActiveHook();
+  named = { version: "vb", entry: "/v/b" };
+  hostOfFirst!.observe({ plugin: named });
+  await loader.using();
+  assert.equal(loader.version(), "vb");
+  assert.notEqual(await checkActiveHook(), retired);
 });
 
 test("a switch hands the fork questions the old version answers to the new one before it answers", async () => {
