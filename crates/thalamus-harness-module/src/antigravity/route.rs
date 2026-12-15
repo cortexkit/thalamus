@@ -82,6 +82,20 @@ pub(super) fn limits(provider: &str, model: &str) -> Option<(u64, u64)> {
         .map(|(_, routes)| routes.limits)
 }
 
+/// The models this host serves, by provider: what the runner lists for routing.
+pub(crate) fn served() -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut served =
+        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for (row, _) in ROUTES {
+        let (provider, model) = row.split_once('/').expect("route rows are provider/model");
+        served
+            .entry(provider.into())
+            .or_default()
+            .insert(model.into());
+    }
+    served
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum RouteError {
     RetiredModel(String),

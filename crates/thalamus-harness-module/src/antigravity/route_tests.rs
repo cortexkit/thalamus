@@ -1,4 +1,23 @@
-use super::{agent_model, resolve_native_route_id, RouteError};
+use super::{agent_model, resolve_native_route_id, served, RouteError};
+
+#[test]
+fn served_lists_every_routed_model_under_its_provider() {
+    let served = served();
+    assert_eq!(served.keys().collect::<Vec<_>>(), ["google"]);
+    assert_eq!(
+        served["google"]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "antigravity-claude-opus-5-5",
+            "antigravity-claude-sonnet-5-5",
+            "antigravity-gemini-4-carbon",
+            "antigravity-gemini-4-hydrogen",
+            "antigravity-gemini-4-neon",
+        ]
+    );
+}
 
 #[test]
 fn route_ids_match_reference_table() {

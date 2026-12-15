@@ -11,6 +11,7 @@ pub(crate) mod host;
 pub(crate) mod ports;
 mod process;
 mod route;
+pub(crate) use route::served;
 mod tools;
 
 pub use crate::runner::host::ANTIGRAVITY as HARNESS;
