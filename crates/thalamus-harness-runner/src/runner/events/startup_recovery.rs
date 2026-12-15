@@ -141,7 +141,10 @@ impl Runner {
         for attempt in 0..3 {
             match self.recover_session_once(session_ref).await {
                 Err(error) if super::io_phase::stale(&error) && attempt < 2 => continue,
-                result => return result,
+                result => {
+                    let cleared = self.finish_recovery_send_waits(session_ref);
+                    return result.and(cleared);
+                }
             }
         }
         unreachable!("the last recovery attempt returns its result")
@@ -228,6 +231,9 @@ impl Runner {
         // store's writer for as long as the session's history.
         let (unhanded, indeterminate) = self.store.snapshot(session_ref, |tx| tx.resume_lists())?;
         self.store.write(session_ref, |tx| {
+                if !unhanded.is_empty() {
+                    self.mark_recovering_sends(tx, &session)?;
+                }
                 tx.event(json!({"event":"resume", "replays":"stored_transcript_and_receipts",
                     "redoes":{"host_admission":session.launch.native_id, "unhanded_sends":unhanded}, "indeterminate":indeterminate}));
                 Ok(())

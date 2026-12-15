@@ -13,6 +13,7 @@ use thalamus_harness::{
     ledger::{LandedEvidence, Timestamp},
 };
 
+mod host_drain;
 mod ride_landing;
 
 pub struct Seed {

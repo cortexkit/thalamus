@@ -64,6 +64,8 @@ async fn real_opencode2_model_facts_path_change_drains_without_a_module_restart(
     .expect("changing the model facts path should put the running server into its update drain");
     assert_eq!(rig.running.server_pid().await, Some(old.pid));
     assert!(!stored_run(&rig, &running, &long).terminal());
+    let send = json!({"prompt":"Held for model facts replacement", "send_id":"held-model-facts"});
+    assert_held_for_update(&rig, &running, &send).await;
     rig.runner
         .hold_run_starts
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -72,6 +74,10 @@ async fn real_opencode2_model_facts_path_change_drains_without_a_module_restart(
     let result = settle(&rig.runner, &running, &long, 90).await;
     assert_eq!(result["state"], "completed", "{result}");
     assert_ne!(new_server(&rig, old.pid).await, old.pid);
+    let resumed = started(&rig, &running, send).await;
+    let result = settle(&rig.runner, &running, &resumed, 90).await;
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_wait_cleared(&rig, &running, "held-model-facts").await;
     let mut expected = rig.config.clone();
     paths.apply(&mut expected.hosts.env);
     assert_eq!(
@@ -158,18 +164,8 @@ async fn drain(bound: bool, missing_relay: bool) {
     if missing_relay {
         assert!(rig.secrets.relay_grant("opencode2").is_none());
     }
-    let held = rig
-        .call(
-            &waiting,
-            "session.send",
-            json!({"prompt":"Held for host replacement", "send_id":"held-after-update"}),
-        )
-        .await;
-    assert_eq!(held["state"], "pending", "{held}");
-    assert!(
-        held["run_id"].is_null(),
-        "a run was created while the old server was draining: {held}"
-    );
+    let send = json!({"prompt":"Held for host replacement", "send_id":"held-after-update"});
+    assert_held_for_update(&rig, &waiting, &send).await;
     rig.runner
         .hold_run_starts
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -202,14 +198,10 @@ async fn drain(bound: bool, missing_relay: bool) {
         assert!(fresh.bearer != old_grant.bearer);
         assert!(rig.secrets.relay_grant("opencode2").is_some());
     }
-    let resumed = started(
-        &rig,
-        &waiting,
-        json!({"prompt":"Held for host replacement", "send_id":"held-after-update"}),
-    )
-    .await;
+    let resumed = started(&rig, &waiting, send).await;
     let resumed_result = settle(&rig.runner, &waiting, &resumed, 90).await;
     assert_eq!(resumed_result["state"], "completed", "{resumed_result}");
+    assert_wait_cleared(&rig, &waiting, "held-after-update").await;
     let launched_at = held_record(&rig).host.unwrap().launched_at_ms.unwrap();
     assert!(stored_run(&rig, &waiting, &resumed).started_at.unwrap() >= launched_at);
     let state = rig.root.join("opencode2-server");
@@ -228,4 +220,38 @@ async fn drain(bound: bool, missing_relay: bool) {
         "an environment-only launch update must not make a rollback copy"
     );
     rig.running.shutdown().await;
+}
+
+async fn assert_held_for_update(rig: &Rig, binding: &crate::runner::Binding, send: &Value) {
+    let deadline = rig.runner.host_drain_health()[crate::opencode2::held::HOST_ID]["deadline_ms"]
+        .as_u64()
+        .unwrap();
+    let before = rig.runner.now();
+    let reply = rig.call(binding, "session.send", send.clone()).await;
+    let since = reply["send_awaits"]["since_ms"].as_u64().unwrap();
+    assert!((before..=rig.runner.now()).contains(&since), "{reply}");
+    assert_eq!(reply["state"], "pending", "{reply}");
+    assert!(reply["run_id"].is_null(), "{reply}");
+    assert_eq!(
+        reply["send_awaits"],
+        json!({
+            "party":"runner", "reason":"runner_restart", "since_ms":since, "deadline_ms":deadline + 60_000
+        })
+    );
+    assert_eq!(
+        rig.call(
+            binding,
+            "session.send_status",
+            json!({"send_id":send["send_id"]})
+        )
+        .await,
+        reply
+    );
+}
+
+async fn assert_wait_cleared(rig: &Rig, binding: &crate::runner::Binding, send_id: &str) {
+    let status = rig
+        .call(binding, "session.send_status", json!({"send_id":send_id}))
+        .await;
+    assert!(status.get("send_awaits").is_none(), "{status}");
 }

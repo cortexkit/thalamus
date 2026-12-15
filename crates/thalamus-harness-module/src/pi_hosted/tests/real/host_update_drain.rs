@@ -107,6 +107,31 @@ async fn real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently
         "the busy head was replaced before its turn ended"
     );
     assert!(!proven_gone(&busy));
+    let deadline = runner.host_drain_health()["pi-demo"]["deadline_ms"]
+        .as_u64()
+        .unwrap();
+    let send = json!({"send_id":"drain-pi-held", "prompt":"Held for Pi replacement"});
+    let before = runner.now();
+    let held = open_tests::call_as(&runner, &core, "session.send", send.clone())
+        .await
+        .unwrap();
+    let since = held["send_awaits"]["since_ms"].as_u64().unwrap();
+    assert!((before..=runner.now()).contains(&since), "{held}");
+    assert_eq!(held["state"], "pending", "{held}");
+    assert!(held["run_id"].is_null(), "{held}");
+    assert_eq!(
+        held["send_awaits"],
+        json!({
+            "party":"runner", "reason":"runner_restart", "since_ms":since, "deadline_ms":deadline + 60_000
+        })
+    );
+    let send_status = json!({"send_id":"drain-pi-held"});
+    assert_eq!(
+        open_tests::call_as(&runner, &core, "session.send_status", send_status.clone())
+            .await
+            .unwrap(),
+        held
+    );
     open_tests::release_held_reply(rig.mock.1);
     let status = ended(&runner, &core, &turn["run_id"], 60).await;
     assert_eq!(status["state"], "completed", "{status}");
@@ -119,6 +144,13 @@ async fn real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently
     )
     .await;
     assert!(proven_gone(&busy));
+    let resumed = open_tests::went_out(&runner, &core, &send).await;
+    let result = ended(&runner, &core, &resumed["run_id"], 60).await;
+    assert_eq!(result["state"], "completed", "{result}");
+    let recovered = open_tests::call_as(&runner, &core, "session.send_status", send_status)
+        .await
+        .unwrap();
+    assert!(recovered.get("send_awaits").is_none(), "{recovered}");
     hosted.shutdown().await;
 }
 

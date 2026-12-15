@@ -186,7 +186,13 @@ pub(crate) fn receipt_changed(tx: &Transaction<'_>, receipt: &Receipt) -> rusqli
         by_session.entry(session).or_default().push(id);
     }
     for (session, ids) in &by_session {
-        record_all(&Tx::detached(tx, session), ids.iter().map(String::as_str))?;
+        let tx = Tx::detached(tx, session);
+        if receipt.state != ReceiptState::Accepted {
+            for id in ids {
+                tx.set_send_awaits(id, None)?;
+            }
+        }
+        record_all(&tx, ids.iter().map(String::as_str))?;
     }
     Ok(())
 }

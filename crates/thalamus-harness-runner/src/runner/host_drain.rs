@@ -2,10 +2,17 @@
 //! is stopping, deliveries that would join a turn are held too, until the replacement
 //! is ready.
 
-use super::{held_ends::HeldHost, Error, Runner, SessionRecord};
+use super::{held_ends::HeldHost, store::Tx, Error, Runner, SendRecord, SessionRecord};
+use cortexkit_role_llm_runner::{awaits::RunAwaits, delivery_order::Mode};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Mutex, time::Duration};
+use thalamus_harness::ledger::ReceiptState;
 use tokio::time::Instant;
+
+// Allow 60 seconds for replacement: Pi budgets 20 seconds to stop and 30 to
+// attach, leaving 10 for launch and observation. This is a reader's stuck-wait
+// threshold, not a new timeout on the host or a promise to start the run.
+const START_ALLOWANCE_MS: u64 = 60_000;
 
 #[derive(Default)]
 pub(super) struct Drains(Mutex<BTreeMap<String, Drain>>);
@@ -22,7 +29,44 @@ struct Drain {
     reason: String,
     deadline: Instant,
     deadline_ms: u64,
+    since_ms: u64,
+    stopping_at_ms: Option<u64>,
     phase: Phase,
+}
+
+impl Drain {
+    fn wait(&self, send: &SendRecord) -> RunAwaits {
+        RunAwaits::runner_restart(
+            wait_since(send, self.since_ms),
+            self.stopping_at_ms
+                .unwrap_or(self.deadline_ms)
+                .min(self.deadline_ms)
+                .saturating_add(START_ALLOWANCE_MS),
+        )
+    }
+}
+
+fn wait_since(send: &SendRecord, fence_since: u64) -> u64 {
+    send.send_awaits
+        .as_ref()
+        .map_or(send.accepted_at.max(fence_since), |wait| wait.since_ms)
+}
+
+fn can_hold_start(send: &SendRecord, joins_allowed: bool) -> bool {
+    use super::SendState;
+    send.state == SendState::Accepted
+        && send.delivered.is_none()
+        && send.not_delivered.is_none()
+        && send.prompt.is_some()
+        && (if send.delivery.is_empty() {
+            send.ordered.as_ref().is_some_and(|order| {
+                !order.withdraw_requested
+                    && order.modes.contains(&Mode::IdleStart)
+                    && (!joins_allowed || order.modes.iter().all(|mode| *mode == Mode::IdleStart))
+            })
+        } else {
+            send.delivery_id.ends_with(":start")
+        })
 }
 
 #[derive(Default)]
@@ -45,17 +89,24 @@ impl Runner {
 
     pub fn begin_host_drain(&self, name: &str, host: HeldHost, reason: String, max: Duration) {
         let mut drains = self.host_drains.0.lock().unwrap_or_else(|p| p.into_inner());
-        drains.entry(name.to_owned()).or_insert_with(|| {
-            let deadline_ms = self.now().saturating_add(max.as_millis() as u64);
+        if let std::collections::btree_map::Entry::Vacant(entry) = drains.entry(name.to_owned()) {
+            let since_ms = self.now();
+            let deadline_ms = since_ms.saturating_add(max.as_millis() as u64);
             tracing::info!(target: "host_drain", host = name, %reason, deadline_ms, "host update drain started");
-            Drain {
-                host,
-                reason,
-                deadline: Instant::now() + max,
-                deadline_ms,
-                phase: Phase::Draining,
-            }
-        });
+            let drain = entry
+                .insert(Drain {
+                    host,
+                    reason,
+                    deadline: Instant::now() + max,
+                    deadline_ms,
+                    since_ms,
+                    stopping_at_ms: None,
+                    phase: Phase::Draining,
+                })
+                .clone();
+            drop(drains);
+            self.refresh_drain_waits(&drain.host);
+        }
     }
 
     /// Draining holds new turns; stopping also fences deliveries that would join a turn.
@@ -67,6 +118,142 @@ impl Runner {
             .values()
             .find(|drain| drain.host.runs(session))
             .map(|drain| drain.phase)
+    }
+
+    fn session_drain(&self, session: &SessionRecord) -> Option<Drain> {
+        self.host_drains
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|drain| drain.host.runs(session))
+            .cloned()
+    }
+
+    pub(super) fn admitted_drain_wait(
+        &self,
+        session: &SessionRecord,
+        send: &SendRecord,
+        busy: bool,
+    ) -> Option<RunAwaits> {
+        let drain = self.session_drain(session)?;
+        can_hold_start(send, busy && drain.phase == Phase::Draining).then(|| drain.wait(send))
+    }
+
+    pub(super) fn mark_drain_wait(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        send_id: &str,
+    ) -> Result<(), Error> {
+        self.store.write(reference, |tx| {
+            let Some(drain) = self.session_drain(session) else {
+                return Ok(());
+            };
+            if let Some(send) = tx.send::<SendRecord>(send_id)? {
+                if can_hold_start(&send, false) && tx.delivery_receipt(&send.delivery_id)?.is_none()
+                {
+                    tx.set_send_awaits(send_id, Some(&drain.wait(&send)))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn refresh_drain_waits(&self, host: &HeldHost) {
+        let result = (|| -> Result<(), Error> {
+            for reference in self.drain_work(host)?.held {
+                self.store.write(&reference, |tx| {
+                    let Some(session) = tx.session::<SessionRecord>()? else {
+                        return Ok(());
+                    };
+                    if let Some(drain) = self.session_drain(&session) {
+                        Self::refresh_start_waits(tx, &session, Some(&drain), None)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            tracing::warn!(target: "host_drain", ?error, "could not update queued send waits");
+        }
+    }
+
+    pub(super) fn mark_recovering_sends(
+        &self,
+        tx: &Tx<'_>,
+        session: &SessionRecord,
+    ) -> rusqlite::Result<()> {
+        let drain = self.session_drain(session);
+        Self::refresh_start_waits(tx, session, drain.as_ref(), Some(self.now()))
+    }
+
+    pub(super) fn finish_recovery_send_waits(&self, reference: &str) -> Result<(), Error> {
+        if !self
+            .store
+            .snapshot(reference, |tx| Ok(!tx.send_wait_ids()?.is_empty()))?
+        {
+            return Ok(());
+        }
+        self.store.write(reference, |tx| {
+            let Some(session) = tx.session::<SessionRecord>()? else {
+                return Ok(());
+            };
+            if self.host_drain_phase(&session).is_none() {
+                for id in tx.send_wait_ids()? {
+                    tx.set_send_awaits(&id, None)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn refresh_start_waits(
+        tx: &Tx<'_>,
+        session: &SessionRecord,
+        drain: Option<&Drain>,
+        recovering_since: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        let (running, held) = tx.drain_counts(&session.lineage)?;
+        if held == 0 {
+            return Ok(());
+        }
+        let busy = running != 0;
+        let mut recovery_start = recovering_since.filter(|_| !busy && !session.parked);
+        for send in tx.live_sends_on::<SendRecord>(&session.lineage)? {
+            let joins_allowed = busy && drain.is_none_or(|drain| drain.phase == Phase::Draining);
+            let eligible = session.ended_reason.is_none()
+                && session.expired_at.is_none()
+                && can_hold_start(&send, joins_allowed)
+                && (send.delivery.is_empty()
+                    || tx
+                        .run_state::<super::read::RunMeta>(&send.run_id)?
+                        .is_some_and(|run| run.state == "pending" && run.send_id == send.send_id))
+                && tx
+                    .delivery_receipt(&send.delivery_id)?
+                    .is_none_or(|receipt| {
+                        drain.is_none() && receipt.state == ReceiptState::Accepted
+                    });
+            let wait = if !eligible {
+                None
+            } else if let Some(drain) = drain {
+                Some(drain.wait(&send))
+            } else {
+                // Recovery is the obstacle only for the next turn, not every send
+                // queued behind it. Later sends will wait for that turn as usual.
+                recovery_start.take().map(|since| {
+                    RunAwaits::runner_restart(
+                        wait_since(&send, since),
+                        since.saturating_add(START_ALLOWANCE_MS),
+                    )
+                })
+            };
+            if send.send_awaits.as_deref() != wait.as_ref() {
+                tx.set_send_awaits(&send.send_id, wait.as_ref())?;
+            }
+        }
+        Ok(())
     }
 
     fn host_drain(&self, name: &str) -> Option<Drain> {
@@ -88,6 +275,9 @@ impl Runner {
         let drain = drains.get_mut(name).expect("the host is draining");
         drain.deadline = Instant::now();
         drain.deadline_ms = self.now();
+        let host = drain.host.clone();
+        drop(drains);
+        self.refresh_drain_waits(&host);
     }
 
     pub fn host_drain_idle(&self, name: &str) -> Result<bool, Error> {
@@ -104,8 +294,12 @@ impl Runner {
             .filter(|drain| drain.phase == Phase::Draining)
         {
             drain.phase = Phase::Stopping;
+            drain.stopping_at_ms = Some(self.now().min(drain.deadline_ms));
             let outcome = if bound { "bound" } else { "drained" };
             tracing::info!(target: "host_drain", host = name, %outcome, "host update replacing host");
+            let host = drain.host.clone();
+            drop(drains);
+            self.refresh_drain_waits(&host);
         }
     }
 

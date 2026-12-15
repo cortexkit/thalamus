@@ -1447,6 +1447,13 @@ impl Runner {
                 let Some(mode) =
                     super::delivery::choose(ordered, busy, tool_due, turn_note, &describe)
                 else {
+                    if busy
+                        && send.send_awaits.is_some()
+                        && self.host_drain_phase(&session).is_none()
+                    {
+                        self.store
+                            .write(session_ref, |tx| tx.set_send_awaits(&send.send_id, None))?;
+                    }
                     continue;
                 };
                 if matches!(
@@ -1465,6 +1472,11 @@ impl Runner {
                     || ((starts_held || drain.is_some())
                         && mode != cortexkit_role_llm_runner::delivery_order::Mode::Steer)
                 {
+                    if drain.is_some()
+                        && mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
+                    {
+                        self.mark_drain_wait(session_ref, &session, &send.send_id)?;
+                    }
                     continue;
                 }
                 #[cfg(any(test, feature = "test-support", feature = "test-seams"))]
@@ -1827,6 +1839,9 @@ impl Runner {
                                 run.run_id == send.run_id && run.send_id == send.send_id
                             }))
                     {
+                        if drain.is_some() {
+                            self.mark_drain_wait(session_ref, &session, &send.send_id)?;
+                        }
                         continue;
                     }
                     // The send starts a run of its own that hasn't started: what follows

@@ -1434,7 +1434,8 @@ async fn a_host_drain_holds_new_turns_without_host_wait_but_accepts_a_steer() {
     );
     let mut steer = send("steer on the old host", "steer");
     steer["delivery"] = json!("steer");
-    f.call(&owner(), "session.send", steer).await.unwrap();
+    let steer = f.call(&owner(), "session.send", steer).await.unwrap();
+    assert!(steer.get("send_awaits").is_none(), "{steer}");
     assert_eq!(
         send_record(&f, "steer").run_id,
         first["run_id"].as_str().unwrap()
@@ -1448,6 +1449,20 @@ async fn a_host_drain_holds_new_turns_without_host_wait_but_accepts_a_steer() {
         .unwrap();
     assert_eq!(reply["state"], "pending", "{reply}");
     assert!(reply["run_id"].is_null(), "{reply}");
+    let wait = &reply["send_awaits"];
+    assert_eq!(wait["reason"], "runner_restart", "{reply}");
+    let deadline = wait["deadline_ms"].as_u64().unwrap();
+    assert!(deadline > 1_600_000, "{reply}");
+    assert_eq!(
+        wait,
+        &json!({"party":"runner", "reason":"runner_restart", "since_ms":1_000_000, "deadline_ms":deadline})
+    );
+    assert_eq!(
+        f.call(&owner(), "session.send_status", json!({"send_id":"held"}))
+            .await
+            .unwrap(),
+        reply
+    );
     f.runner
         .host_waiting(&key, Some("host_unreachable"))
         .unwrap();
@@ -1458,6 +1473,11 @@ async fn a_host_drain_holds_new_turns_without_host_wait_but_accepts_a_steer() {
     f.runner.finish_host_drain("test-update");
     f.observe(&key).await;
     assert_eq!(given_to_host(&f, "new turn"), 1);
+    let after = f
+        .call(&owner(), "session.send_status", json!({"send_id":"held"}))
+        .await
+        .unwrap();
+    assert!(after.get("send_awaits").is_none(), "{after}");
 }
 
 #[tokio::test]

@@ -1862,6 +1862,9 @@ pub struct SendRecord {
     /// Kept across restarts so recovering a host cannot restart the five-minute wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_wait: Option<host_wait::HostWait>,
+    /// A pending send held for a host update or startup recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_awaits: Option<Box<cortexkit_role_llm_runner::awaits::RunAwaits>>,
     /// The prompt, kept only until the host ledger holds it in a receipt, so a crash
     /// between this record and the handoff can still hand it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]

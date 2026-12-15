@@ -580,6 +580,11 @@ impl Tx<'_> {
             params![self.session_ref, id, raw],
         )?;
         written(Kind::Run);
+        if value["state"] != "pending" {
+            if let Some(send_id) = value["send_id"].as_str().filter(|id| !id.is_empty()) {
+                self.clear_send_wait_for_run(send_id, id)?;
+            }
+        }
         // Release the run's account admissions only after the terminal state commits.
         // Collecting here covers completion, cancellation, history lineage changes
         // and host shutdown, regardless of which runner path ends the run. How it ended

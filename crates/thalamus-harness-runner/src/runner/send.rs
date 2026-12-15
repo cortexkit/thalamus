@@ -3304,6 +3304,7 @@ impl Runner {
             accepted_at: self.now(),
             reconcile_deadline_ms: None,
             host_wait: None,
+            send_awaits: None,
             prompt: Some(prompt.clone()),
             client_message_id,
             route_decision_id: route_decision_id.clone(),
@@ -3392,6 +3393,11 @@ impl Runner {
                 }
             }
             tx.put_send(&send_id, &send)?;
+            if !blocked && !joins {
+                if let Some(wait) = self.admitted_drain_wait(session, &send, active.is_some()) {
+                    tx.set_send_awaits(&send_id, Some(&wait))?;
+                }
+            }
             tx.send_uploads(&send.delivery_id, &uploads)?;
             tx.event(json!({"event": "send_accepted", "send_id": send_id, "delivery": delivery, "run_id": run_id}));
             if joins {
@@ -4809,6 +4815,9 @@ pub(super) fn reply_for(
         if send.first {
             reply["baseline"] = json!(baseline);
         }
+        if let Some(wait) = &send.send_awaits {
+            reply["send_awaits"] = json!(wait);
+        }
         return reply;
     }
     let mut reply = match run {
@@ -4847,6 +4856,11 @@ pub(super) fn reply_for(
     }
     if send.first {
         reply = reply.with_baseline(baseline.clone());
+    }
+    if reply.state == cortexkit_role_llm_runner::send::states::PENDING {
+        if let Some(wait) = &send.send_awaits {
+            reply = reply.with_send_awaits((**wait).clone());
+        }
     }
     serde_json::to_value(reply).expect("send reply is JSON")
 }

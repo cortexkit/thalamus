@@ -1104,13 +1104,80 @@ impl Tx<'_> {
             |r| r.get(0),
         )?;
         records::encoded(records::Kind::Send);
+        // Host I/O can leave observation holding an older send snapshot. Only the
+        // wait setter and the receipt/run transitions own the restart wait.
         self.tx.execute(
             "INSERT INTO harness_runner_send(session_ref,send_id,seq,record) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(session_ref,send_id) DO UPDATE SET record=excluded.record",
+             ON CONFLICT(session_ref,send_id) DO UPDATE SET record=CASE
+               WHEN json_type(record,'$.send_awaits') IS NOT NULL
+                 AND json_extract(excluded.record,'$.state')='accepted'
+                 AND json_extract(excluded.record,'$.not_delivered') IS NULL
+                 AND COALESCE(json_extract(excluded.record,'$.delivered.as'),'pending')='pending'
+                 AND json_extract(excluded.record,'$.delivery') IS NOT 'steer'
+                 AND json_extract(excluded.record,'$.delivery_id')=json_extract(record,'$.delivery_id')
+                 AND json_extract(excluded.record,'$.run_id')=json_extract(record,'$.run_id')
+               THEN json_set(excluded.record,'$.send_awaits',json_extract(record,'$.send_awaits'))
+               WHEN json_type(excluded.record,'$.send_awaits') IS NOT NULL
+               THEN json_remove(excluded.record,'$.send_awaits')
+               ELSE excluded.record END",
             params![self.session_ref, send_id, seq, encode(record)?],
         )?;
         records::written(records::Kind::Send);
         self.notice_sends.borrow_mut().insert(send_id.to_owned());
+        Ok(())
+    }
+
+    pub(super) fn set_send_awaits(
+        &self,
+        send_id: &str,
+        wait: Option<&cortexkit_role_llm_runner::awaits::RunAwaits>,
+    ) -> rusqlite::Result<()> {
+        let changed = match wait {
+            Some(wait) => self.tx.prepare_cached(
+                "UPDATE harness_runner_send SET record=json_set(record,'$.send_awaits',json(?3))
+                 WHERE session_ref=?1 AND send_id=?2 AND json_extract(record,'$.send_awaits') IS NOT ?3",
+            )?.execute(params![self.session_ref, send_id, encode(wait)?])?,
+            None => self.tx.prepare_cached(
+                "UPDATE harness_runner_send SET record=json_remove(record,'$.send_awaits')
+                 WHERE session_ref=?1 AND send_id=?2 AND json_type(record,'$.send_awaits') IS NOT NULL",
+            )?.execute(params![self.session_ref, send_id])?,
+        };
+        if changed != 0 {
+            self.notice_sends.borrow_mut().insert(send_id.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(super) fn send_wait_ids(&self) -> rusqlite::Result<Vec<String>> {
+        self.tx
+            .prepare_cached(
+                "SELECT send_id FROM harness_runner_send
+             WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted'
+               AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage')
+                   FROM harness_runner_session WHERE session_ref=?1)
+               AND COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending'
+               AND json_type(record,'$.send_awaits') IS NOT NULL",
+            )?
+            .query_map([self.session_ref], |row| row.get(0))?
+            .collect()
+    }
+
+    pub(super) fn clear_send_wait_for_run(
+        &self,
+        send_id: &str,
+        run_id: &str,
+    ) -> rusqlite::Result<()> {
+        let changed = self
+            .tx
+            .prepare_cached(
+                "UPDATE harness_runner_send SET record=json_remove(record,'$.send_awaits')
+             WHERE session_ref=?1 AND send_id=?2 AND json_extract(record,'$.run_id')=?3
+               AND json_type(record,'$.send_awaits') IS NOT NULL",
+            )?
+            .execute(params![self.session_ref, send_id, run_id])?;
+        if changed != 0 {
+            self.notice_sends.borrow_mut().insert(send_id.to_owned());
+        }
         Ok(())
     }
     /// What the delivery ledger, which keeps its receipts in this same store, holds for
