@@ -580,7 +580,14 @@ impl Rig {
         // lease epoch, and an Unknown or silent server is named on health.
         host.set_generation(generation);
         host.set_secrets(secrets.clone());
-        if config.loader.is_some() || vault.is_some() {
+        if crate::model_facts::cached(root).is_some() {
+            let config = Arc::new(crate::config::LaunchConfig {
+                model_facts_enabled: true,
+                opencode2: Some(config.clone()),
+                ..Default::default()
+            });
+            host.set_compat(crate::wire::start_compat(root, config));
+        } else if config.loader.is_some() || vault.is_some() {
             let mut compat = crate::holder_launch::compat::Compat::this_build();
             let mut expected: crate::holder_launch::compat::Expectation =
                 crate::opencode2::launch_digests(config, vault.is_some())

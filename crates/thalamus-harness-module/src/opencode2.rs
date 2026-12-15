@@ -2761,7 +2761,7 @@ impl Opencode2Host {
         let mut host = self.host_config();
         let paths = self.compat().model_paths();
         let config = self.config_with_model_paths(paths.as_ref());
-        if let Some(paths) = paths {
+        if let Some(paths) = &paths {
             paths.apply(&mut host.env);
         }
         let vault = self.module.vault_relay.get();
@@ -2886,6 +2886,7 @@ impl Opencode2Host {
                 &image,
                 &spec,
                 vault.zip(families.map(|(_, plugins)| plugins)),
+                paths,
             )
             .await;
         let launched = match launched {

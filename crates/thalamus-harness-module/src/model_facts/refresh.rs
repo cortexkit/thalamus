@@ -38,8 +38,10 @@ impl Refresh {
         let Some(paths) = self.compat.model_paths() else {
             return;
         };
+        let root = self.root.clone();
         if let Ok(Err(error)) =
-            tokio::task::spawn_blocking(move || cache::prune(&paths, SystemTime::now())).await
+            tokio::task::spawn_blocking(move || cache::prune(&root, &paths, SystemTime::now()))
+                .await
         {
             tracing::warn!(target: "model_facts", %error, "could not remove old model facts");
         }

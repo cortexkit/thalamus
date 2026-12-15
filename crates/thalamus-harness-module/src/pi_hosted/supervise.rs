@@ -541,11 +541,16 @@ pub(crate) const STOP_BOUND: Duration = Duration::from_secs(20);
 /// Pi's executable is covered by its content and the `package.json` of the package it
 /// belongs to, so a Pi release whose entry point didn't change still counts as a change.
 pub(super) fn hosted_for(settings: &Settings) -> HostedHeadsConfig {
+    hosted_launch(settings).0
+}
+
+fn hosted_launch(settings: &Settings) -> (HostedHeadsConfig, Option<crate::model_facts::Paths>) {
+    let paths = settings.compat.model_paths();
     let mut hosted = settings.hosted.clone();
-    if let Some(paths) = settings.compat.model_paths() {
+    if let Some(paths) = &paths {
         paths.apply(&mut hosted.env);
     }
-    hosted
+    (hosted, paths)
 }
 
 pub(super) fn program_revision(hosted: &HostedHeadsConfig, home: &Path) -> Result<String, String> {
@@ -1203,7 +1208,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         hook(HookPoint::Launch(record.name.clone()))?;
     }
     let token = launch_token();
-    let hosted = hosted_for(settings);
+    let (hosted, model_paths) = hosted_launch(settings);
     let launch = launch_with(record, settings, &hosted, &token)?;
     let held = host::prepare_held_head(launch)
         .await
@@ -1255,7 +1260,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
             limit: held.stderr_limit,
         }),
     };
-    let found = spawn_holder(settings, &spec).await?;
+    let found = spawn_holder(settings, &spec, model_paths).await?;
     settings
         .host
         .recovering_pi(&hash, held.session_file.clone());
@@ -1274,6 +1279,7 @@ fn plugin_link() -> thalamus_holder::plugin::PluginLink {
 async fn spawn_holder(
     settings: &Settings,
     spec: &thalamus_holder::LaunchSpec,
+    model_paths: Option<crate::model_facts::Paths>,
 ) -> Result<HolderRecord, String> {
     let image = crate::holder_launch::image().map_err(|error| error.to_string())?;
     let launched = settings
@@ -1286,6 +1292,7 @@ async fn spawn_holder(
                 .vault_relay
                 .as_ref()
                 .map(|relay| (relay, super::RELAY_PLUGINS.to_vec())),
+            model_paths,
         )
         .await
         .map_err(|error| error.to_string())?;

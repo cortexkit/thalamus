@@ -88,7 +88,7 @@ pub fn check(holders: &Path, candidate: &Compat) -> Result<Decision, String> {
             decision.protocols.push(format!("{}: plugin protocol inventory is unknown (empty protocols_in_use); terminal placement is required", found.host_id));
         }
         decision.protocols.extend(candidate.problems(&found));
-        let verdict = candidate.verdict(&found);
+        let verdict = candidate.verdict_at(&found, Some(holders));
         if !found.relay_provisioned
             && candidate.expects_relay(&found)
             && path.file_stem().and_then(|stem| stem.to_str()) == Some(found.host_id.as_str())

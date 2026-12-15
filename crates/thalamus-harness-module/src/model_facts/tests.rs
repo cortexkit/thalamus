@@ -295,9 +295,19 @@ fn cache_keeps_the_newest_pair_and_grants_seven_days_after_supersession() {
     let newest = cache::publish(&dir, &snapshot, Some(&models), Some(&old)).unwrap();
     assert_eq!(cached(scratch.path()), Some(newest.clone()));
     let then = SystemTime::now();
-    cache::prune(&newest, then + Duration::from_secs(6 * 86400)).unwrap();
+    cache::prune(
+        scratch.path(),
+        &newest,
+        then + Duration::from_secs(6 * 86400),
+    )
+    .unwrap();
     assert!(old.facts.is_file() && old.models.as_ref().unwrap().is_file());
-    cache::prune(&newest, then + Duration::from_secs(8 * 86400)).unwrap();
+    cache::prune(
+        scratch.path(),
+        &newest,
+        then + Duration::from_secs(8 * 86400),
+    )
+    .unwrap();
     assert!(!old.facts.exists() && !old.models.unwrap().exists());
     assert!(newest.facts.is_file() && newest.models.as_ref().unwrap().is_file());
     #[cfg(unix)]
@@ -320,6 +330,63 @@ fn cache_keeps_the_newest_pair_and_grants_seven_days_after_supersession() {
             0o700
         );
     }
+}
+
+pub(crate) fn publish_test_version(root: &Path, version: i64, with_models: bool) -> Paths {
+    let dir = cache::prepare(&cache::folder(root)).unwrap();
+    let mut snapshot = fixture();
+    snapshot.facts.catalog_version = version;
+    let models = with_models.then(base);
+    cache::publish(&dir, &snapshot, models.as_ref(), None).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn assert_process_paths(pid: u32, paths: &Paths) {
+    let env = fs::read(format!("/proc/{pid}/environ")).unwrap();
+    let get = |key| {
+        env.split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(format!("{key}=").as_bytes()))
+    };
+    assert_eq!(
+        get(MARKER),
+        Some(paths.facts.as_os_str().as_encoded_bytes())
+    );
+    assert_eq!(
+        get(MODELS_PATH),
+        paths
+            .models
+            .as_ref()
+            .map(|path| path.as_os_str().as_encoded_bytes())
+    );
+}
+
+#[test]
+fn cache_keeps_the_pair_named_by_a_live_holder_past_the_grace_period() {
+    use thalamus_harness::process_identity::read_identity;
+    use thalamus_holder::record;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let old = publish_test_version(root, 42, true);
+    let newest = publish_test_version(root, 43, true);
+    let now = SystemTime::now() + Duration::from_secs(8 * 86400);
+    let mut record = crate::holder_launch::compat::tests::record();
+    record.holder.identity = read_identity(std::process::id()).unwrap().unwrap();
+    let dir = thalamus_holder::holders_dir(root);
+    fs::create_dir(&dir).unwrap();
+    let path = record::record_path(&dir, &record.host_id);
+    record::write_record(&path, &record).unwrap();
+    held::write(&dir, &record, old.clone()).unwrap();
+
+    cache::prune(root, &newest, now).unwrap();
+    assert!(old.facts.is_file() && old.models.as_ref().unwrap().is_file());
+
+    // A replacement holder does not inherit the previous process's pin.
+    record.holder.identity.start.push_str("-other");
+    record::write_record(&path, &record).unwrap();
+    cache::prune(root, &newest, now).unwrap();
+    assert!(!old.facts.exists() && !old.models.unwrap().exists());
+    assert!(held::read(&dir, &record).is_none());
 }
 
 #[test]

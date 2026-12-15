@@ -154,6 +154,117 @@ async fn real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently
     hosted.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi 1.10.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+async fn real_hosted_pi_adopts_carried_head_with_older_model_facts() {
+    use crate::{
+        model_facts::{held, publish_test_version},
+        vault_relay::{self, HostVault},
+    };
+
+    let mut rig = rig_with_commit("123456789".into()).await;
+    let vault = vault_relay::stand_in::StandIn::new();
+    let relay = vault_relay::Relay::start(&rig.data, vault.clone()).unwrap();
+    rig.secrets.set_relay(relay.hosted());
+    *rig.relay.lock().unwrap() = Some(HostVault::Relay(relay.hosted()));
+    let old = publish_test_version(&rig.data, 42, true);
+    let hosted = start_with(model_facts_settings(&rig));
+    until("the head to attach", 60, &rig.stderr, || {
+        open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    let before = head_holder(&rig.data);
+    let holders = thalamus_holder::holders_dir(&rig.data);
+    let first = before.host.as_ref().unwrap().identity.clone();
+    assert_eq!(held::read(&holders, &before), Some(old.clone()));
+    let core = rig.core();
+    let runner = open_tests::runner(&rig.f);
+    rig.adopt(&runner, false).await;
+    drop(runner);
+    let new = publish_test_version(&rig.data, 43, true);
+
+    rig.go_away(hosted).await;
+    drop(relay);
+    rig.secrets = rig.secrets.new_instance();
+    let relay = vault_relay::Relay::start(&rig.data, vault).unwrap();
+    rig.secrets.set_relay(relay.hosted());
+    *rig.relay.lock().unwrap() = Some(HostVault::Relay(relay.hosted()));
+    crate::pi_hosted::recovering(&rig.data, &open_tests::host(&rig.f));
+    rig.generation.fetch_add(1, SeqCst);
+    let hosted = start_with(model_facts_settings(&rig));
+    let runner = open_tests::runner(&rig.f);
+    tokio::spawn(runner.clone().background_recovery());
+    until("the carried head to attach", 60, &rig.stderr, || {
+        open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id":"kept-model-facts", "prompt":"A turn on the carried Pi"}),
+    )
+    .await;
+    let status = ended(&runner, &core, &turn["run_id"], 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(runner.host_drain_health()["pi-demo"].is_null());
+    assert_eq!(identity(&rig, "demo"), Some(first.clone()));
+    assert_eq!(
+        held::read(&holders, &head_holder(&rig.data)),
+        Some(old.clone())
+    );
+    #[cfg(target_os = "linux")]
+    crate::model_facts::assert_process_paths(first.pid, &old);
+
+    assert!(thalamus_harness::process_identity::signal_process(&first, libc::SIGKILL).unwrap());
+    until("a new Pi to attach", 60, &rig.stderr, || {
+        identity(&rig, "demo").is_some_and(|pi| {
+            pi != first && Path::new(&format!("{}.{}", rig.probe.display(), pi.pid)).is_file()
+        }) && open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    let fresh = head_holder(&rig.data);
+    assert_ne!(fresh.launch_digest, before.launch_digest);
+    assert_eq!(held::read(&holders, &fresh), Some(new.clone()));
+    #[cfg(target_os = "linux")]
+    crate::model_facts::assert_process_paths(fresh.host.unwrap().identity.pid, &new);
+    hosted.shutdown().await;
+}
+
+fn model_facts_settings(rig: &Rig) -> Settings {
+    use crate::{
+        config::{LaunchConfig, PiConfig},
+        holder_launch::compat::{Compat, Source},
+    };
+
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    let source = Source {
+        root: settings.data.clone(),
+        home: Some(settings.home.clone()),
+        commit: settings.commit.clone(),
+        config: Arc::new(LaunchConfig {
+            model_facts_enabled: true,
+            pi: Some(PiConfig {
+                hosted_heads: Some(settings.hosted.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let mut compat = Compat::this_build();
+    compat.digests = crate::holder_launch::digest::expectations(&source);
+    compat.install_model_paths(
+        source.clone(),
+        crate::model_facts::cached(&settings.data).unwrap(),
+    );
+    compat.source = Some(source);
+    settings.compat = Arc::new(compat);
+    settings.update = crate::pi_hosted::supervise::drain::Settings::new(
+        Arc::downgrade(&open_tests::runner(&rig.f)),
+        Duration::from_secs(600),
+    );
+    settings
+}
+
 fn identity(rig: &Rig, name: &str) -> Option<ProcessIdentity> {
     use thalamus_holder::{holders_dir, record};
     let path = record::record_path(&holders_dir(&rig.data), &format!("pi-{name}"));

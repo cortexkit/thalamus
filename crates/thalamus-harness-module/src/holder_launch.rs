@@ -20,7 +20,7 @@ pub fn launch(
     spec: &LaunchSpec,
     secret: &str,
 ) -> Result<HolderLaunch, LaunchError> {
-    launch_recording_relay(data, image, spec, secret, false)
+    launch_recording_relay(data, image, spec, secret, false, None)
 }
 
 pub(crate) fn launch_recording_relay(
@@ -29,8 +29,9 @@ pub(crate) fn launch_recording_relay(
     spec: &LaunchSpec,
     secret: &str,
     relay_provisioned: bool,
+    model_paths: Option<crate::model_facts::Paths>,
 ) -> Result<HolderLaunch, LaunchError> {
-    thalamus_holder::launch(
+    let launched = thalamus_holder::launch(
         data,
         image,
         spec,
@@ -38,7 +39,18 @@ pub(crate) fn launch_recording_relay(
         &crate::supervisor_build_identity(),
         relay_provisioned,
         cfg!(test),
-    )
+    )?;
+    if let Some(paths) = model_paths {
+        if let Err(error) = crate::model_facts::held::write(
+            &thalamus_holder::holders_dir(data),
+            &launched.record,
+            paths,
+        ) {
+            tracing::warn!(target: "model_facts", host = %spec.host_id, %error,
+                "could not record the holder's model facts paths");
+        }
+    }
+    Ok(launched)
 }
 
 /// The executable a holder runs: this module's own image, as a host supervisor launch

@@ -207,6 +207,15 @@ impl std::fmt::Debug for Source {
     }
 }
 
+impl Source {
+    fn with_model_paths(&self, paths: &crate::model_facts::Paths) -> Self {
+        Self {
+            config: Arc::new(self.config.with_model_paths(paths)),
+            ..self.clone()
+        }
+    }
+}
+
 /// What this build serves, and what it expects of each host's digests.
 #[derive(Clone, Debug)]
 pub struct Compat {
@@ -351,11 +360,16 @@ impl Compat {
         config: Arc<crate::config::LaunchConfig>,
         paths: crate::model_facts::Paths,
     ) {
-        let config = Arc::new(config.with_model_paths(&paths));
-        let opencode2_launch =
-            crate::opencode2::auth_plugins::expectation(root, config.opencode2.as_ref());
-        let source = super::digest::source(root, config);
-        let digests = super::digest::expectations(&source);
+        self.install_model_paths(super::digest::source(root, config), paths);
+    }
+
+    pub(crate) fn install_model_paths(&self, source: Source, paths: crate::model_facts::Paths) {
+        let applied = source.with_model_paths(&paths);
+        let opencode2_launch = crate::opencode2::auth_plugins::expectation(
+            &applied.root,
+            applied.config.opencode2.as_ref(),
+        );
+        let digests = super::digest::expectations(&applied);
         *self.model_launch.write().unwrap() = Some(Arc::new(ModelLaunch {
             paths,
             source,
@@ -460,6 +474,14 @@ impl Compat {
     /// What this build does with the host `record` names, judged from its digests
     /// ([`Verdict`]).
     pub fn verdict(&self, record: &HolderRecord) -> Verdict {
+        self.verdict_at(record, None)
+    }
+
+    pub(crate) fn verdict_at(
+        &self,
+        record: &HolderRecord,
+        holders: Option<&std::path::Path>,
+    ) -> Verdict {
         let host = &record.host_id;
         let model_launch = self.model_launch();
         let digests = model_launch
@@ -516,9 +538,20 @@ impl Compat {
             Ok(_) if sidecar.as_ref().zip(opencode2_launch).is_some_and(|(s, (_, facts))| {
                 s.needs_update(facts)
             }) => Verdict::Adopt,
-            Ok(launch) if expected.replace_changed_launch => Verdict::Drain(format!(
-                "{host}: launch digest {held_launch} differs from this build's {launch}"
-            )),
+            Ok(launch) if expected.replace_changed_launch => {
+                if launch != held_launch
+                    && sidecar.as_ref().is_none_or(|s| s.state == crate::opencode2::auth_plugins::State::Applied)
+                {
+                    if let Some(flagged) = model_launch.as_ref().and_then(|latest| {
+                        latest.flag_if_only_paths_changed(record, holders, held_launch)
+                    }) {
+                        return flagged;
+                    }
+                }
+                Verdict::Drain(format!(
+                    "{host}: launch digest {held_launch} differs from this build's {launch}"
+                ))
+            }
             Err(reason) if expected.replace_changed_launch => Verdict::Leave(format!(
                 "{host}: this build's launch digest can't be computed ({reason})"
             )),
@@ -558,7 +591,7 @@ impl Compat {
         let model_launch = self.model_launch();
         let source = model_launch
             .as_ref()
-            .map(|launch| launch.source.clone())
+            .map(|launch| launch.source.with_model_paths(&launch.paths))
             .or_else(|| self.source.clone())?;
         if !matches!(self.verdict(record), Verdict::Leave(_)) {
             return None;
@@ -596,6 +629,43 @@ impl Compat {
     }
 }
 
+impl ModelLaunch {
+    fn flag_if_only_paths_changed(
+        &self,
+        record: &HolderRecord,
+        holders: Option<&std::path::Path>,
+        held_digest: &str,
+    ) -> Option<Verdict> {
+        let default;
+        let holders = match holders {
+            Some(holders) => holders,
+            None => {
+                default = thalamus_holder::holders_dir(&self.source.root);
+                &default
+            }
+        };
+        let paths = crate::model_facts::held::read(holders, record)?;
+        if paths == self.paths {
+            return None;
+        }
+        // Start with the unmodified candidate config, so a held launch without a rendered
+        // model list uses the configured env, not the newest catalog's rendered list.
+        let source = self.source.with_model_paths(&paths);
+        let expected = super::digest::expectation_of(&source, &record.host_id)?;
+        if expected.launch.ok()? != held_digest {
+            return None;
+        }
+        let facts = self.paths.facts.display();
+        let models = self.paths.models.as_ref().map_or_else(String::new, |path| {
+            format!(" and model list {}", path.display())
+        });
+        Some(Verdict::AdoptFlagged(format!(
+            "{}: the host keeps its model facts until its next launch, when it takes {facts}{models}",
+            record.host_id
+        )))
+    }
+}
+
 pub(crate) fn relay_drain_reason(record: &HolderRecord) -> String {
     format!(
         "{}: its launch has no usable vault relay capability",
@@ -604,12 +674,12 @@ pub(crate) fn relay_drain_reason(record: &HolderRecord) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use thalamus_harness::process_identity::ProcessIdentity;
     use thalamus_holder::record::{HolderEntry, KeeperEntry, PluginEntry, RECORD_VERSION};
 
-    fn record() -> HolderRecord {
+    pub(crate) fn record() -> HolderRecord {
         let identity = ProcessIdentity {
             pid: 4242,
             start: "boot:1".into(),
@@ -787,5 +857,100 @@ mod tests {
         assert!(
             matches!(compat.verdict(&record), Verdict::Replace(why) if why.contains("plugin digest"))
         );
+    }
+
+    struct FactsChange {
+        root: tempfile::TempDir,
+        config: Arc<crate::config::LaunchConfig>,
+        record: HolderRecord,
+        old: crate::model_facts::Paths,
+        newest: crate::model_facts::Paths,
+    }
+
+    impl FactsChange {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let exe = root.path().join("opencode");
+            let plugin = root.path().join("plugin");
+            std::fs::write(&exe, "host image").unwrap();
+            std::fs::create_dir(&plugin).unwrap();
+            std::fs::write(plugin.join("index.ts"), "plugin content").unwrap();
+            let config = Arc::new(crate::config::LaunchConfig {
+                model_facts_enabled: true,
+                opencode2: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "executable": exe,
+                        "plugin": plugin,
+                    }))
+                    .unwrap(),
+                ),
+                ..Default::default()
+            });
+            let old = crate::model_facts::publish_test_version(root.path(), 42, false);
+            let actual = crate::opencode2::launch_digests(
+                config.with_model_paths(&old).opencode2.as_ref().unwrap(),
+                true,
+            )
+            .unwrap();
+            let mut record = record();
+            record.launch_digest = actual.launch;
+            record.plugin.digest = actual.plugin;
+            record.digest_algorithm = Some(actual.algorithm);
+            let newest = crate::model_facts::publish_test_version(root.path(), 43, true);
+            Self {
+                root,
+                config,
+                record,
+                old,
+                newest,
+            }
+        }
+
+        fn write_sidecar(&self) {
+            let dir = thalamus_holder::holders_dir(self.root.path());
+            std::fs::create_dir(&dir).unwrap();
+            crate::model_facts::held::write(&dir, &self.record, self.old.clone()).unwrap();
+        }
+
+        fn verdict(&self) -> Verdict {
+            crate::wire::start_compat(self.root.path(), self.config.clone()).verdict(&self.record)
+        }
+    }
+
+    #[test]
+    fn carried_launch_with_only_newer_model_facts_is_adopted_flagged() {
+        let change = FactsChange::new();
+        change.write_sidecar();
+        let verdict = change.verdict();
+        assert!(
+            matches!(&verdict, Verdict::AdoptFlagged(why)
+            if why.contains(change.newest.facts.to_str().unwrap())
+                && why.contains(change.newest.models.as_ref().unwrap().to_str().unwrap())
+                && why.contains("next launch")),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn carried_launch_with_newer_model_facts_and_other_changes_still_drains() {
+        let mut change = FactsChange::new();
+        change.write_sidecar();
+        Arc::make_mut(&mut change.config)
+            .opencode2
+            .as_mut()
+            .unwrap()
+            .hosts
+            .env
+            .insert("OTHER_SETTING".into(), "changed".into());
+        assert!(matches!(change.verdict(), Verdict::Drain(_)));
+    }
+
+    #[test]
+    fn carried_launch_with_newer_model_facts_but_no_matching_sidecar_still_drains() {
+        let mut change = FactsChange::new();
+        assert!(matches!(change.verdict(), Verdict::Drain(_)));
+        change.write_sidecar();
+        change.record.holder.identity.start = "boot:a-different-holder".into();
+        assert!(matches!(change.verdict(), Verdict::Drain(_)));
     }
 }

@@ -16,7 +16,7 @@ const FACTS: &str = "model-facts";
 const MODELS: &str = "models-dev";
 const RETAIN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Paths {
     pub(crate) facts: PathBuf,
     pub(crate) models: Option<PathBuf>,
@@ -214,10 +214,12 @@ pub(super) fn publish(
     Ok(Paths { facts, models })
 }
 
-pub(super) fn prune(current: &Paths, now: SystemTime) -> io::Result<()> {
+pub(super) fn prune(root: &Path, current: &Paths, now: SystemTime) -> io::Result<()> {
     let Some(dir) = current.facts.parent() else {
         return Ok(());
     };
+    let _guard = super::held::lock();
+    let in_use = super::held::paths_in_use(&thalamus_holder::holders_dir(root))?;
     let facts = files(dir, FACTS);
     let models = files(dir, MODELS);
     let expired = |time| now.duration_since(time).is_ok_and(|age| age >= RETAIN);
@@ -228,12 +230,12 @@ pub(super) fn prune(current: &Paths, now: SystemTime) -> io::Result<()> {
     };
     let published = &facts[..=current_index];
     for pair in published.windows(2) {
-        if pair[0].path != current.facts && expired(pair[1].time) {
+        if !in_use.contains(&pair[0].path) && expired(pair[1].time) {
             remove(&pair[0].path)?;
         }
     }
     for (index, model) in models.iter().enumerate() {
-        if current.models.as_ref() == Some(&model.path) {
+        if current.models.as_ref() == Some(&model.path) || in_use.contains(&model.path) {
             continue;
         }
         let next_version = published.iter().find(|file| file.version > model.version);

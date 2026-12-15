@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod cache;
 mod command;
+pub(crate) mod held;
 mod refresh;
 pub(crate) use cache::{cached, Paths, MARKER, MODELS_PATH};
 pub use command::{run, SUBCOMMAND};
@@ -14,6 +15,10 @@ pub(crate) use refresh::Refresh;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::assert_process_paths;
+#[cfg(test)]
+pub(crate) use tests::publish_test_version;
 
 // These two served keys are newer than the pinned protocol's SERVED_FACTS list.
 const INPUT_LIMIT: &str = "limit.input";

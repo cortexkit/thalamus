@@ -233,7 +233,7 @@ impl Secrets {
         image: &Path,
         spec: &thalamus_holder::LaunchSpec,
     ) -> Result<thalamus_holder::client::HolderLaunch, thalamus_holder::LaunchError> {
-        self.launch_with_relay(data, image, spec, None).await
+        self.launch_with_relay(data, image, spec, None, None).await
     }
 
     pub(crate) async fn launch_with_relay(
@@ -242,6 +242,7 @@ impl Secrets {
         image: &Path,
         spec: &thalamus_holder::LaunchSpec,
         relay: Option<(&HostVault, Vec<Plugin>)>,
+        model_paths: Option<crate::model_facts::Paths>,
     ) -> Result<thalamus_holder::client::HolderLaunch, thalamus_holder::LaunchError> {
         use thalamus_holder::{record, LaunchError};
         let path = record::record_path(&thalamus_holder::holders_dir(data), &spec.host_id);
@@ -298,6 +299,7 @@ impl Secrets {
                 &spec,
                 &secret,
                 relay_provisioned,
+                model_paths,
             )
         })
         .await

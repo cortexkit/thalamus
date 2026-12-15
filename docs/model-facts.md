@@ -80,7 +80,11 @@ and catalog changes are frequent. A running OpenCode 2 server or Pi head that
 Thalamus keeps running keeps the files it started with, which stay in place, and
 takes the newest ones at its next launch. A Pi process started for a send stops
 when idle and starts with the new files on its next use. The newest files are
-kept, and a superseded version gets a seven-day grace period before cleanup.
+kept. A superseded version gets a seven-day grace period before cleanup and
+stays in place longer if a live holder still names it. A module restart can
+adopt a host whose only launch difference is the newer facts, provided its
+launch recorded the paths it used. Hosts from older builds without that record
+still drain on a launch digest mismatch.
 
 ## Review a saved catalog offline
 

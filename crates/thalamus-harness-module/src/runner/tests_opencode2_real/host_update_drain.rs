@@ -76,6 +76,82 @@ async fn real_opencode2_model_facts_path_change_waits_for_the_next_launch() {
     rig.running.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN and THALAMUS_TEST_HOLDER_IMAGE; loopback stand-in model"]
+async fn real_opencode2_adopts_carried_server_with_older_model_facts() {
+    use crate::model_facts::{held, publish_test_version};
+
+    let rig = Rig::start_configured_host(
+        "ocf",
+        None,
+        Default::default(),
+        false,
+        Some(false),
+        (None, None),
+        |root, _| {
+            publish_test_version(root, 42, true);
+        },
+    )
+    .await;
+    let binding = rig.binding("ses_carried_facts");
+    let turn = |id| {
+        json!({"prompt":"A turn with model facts", "send_id":id,
+        "model":model(), "plan":plan(&["prefrontal-core"])})
+    };
+    let first = rig.turn(&binding, turn("before-restart")).await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let holders = thalamus_holder::holders_dir(&rig.root);
+    let before = held_record(&rig);
+    let old = crate::model_facts::cached(&rig.root).unwrap();
+    assert_eq!(held::read(&holders, &before), Some(old.clone()));
+    let pid = before.host.as_ref().unwrap().identity.pid;
+    let new = publish_test_version(&rig.root, 43, true);
+
+    let config = Arc::new(crate::config::LaunchConfig {
+        model_facts_enabled: true,
+        opencode2: Some(rig.config.clone()),
+        ..Default::default()
+    });
+    let candidate = crate::wire::start_compat(&rig.root, config);
+    let placement = crate::staging::check(&holders, &candidate).unwrap();
+    assert_eq!(
+        placement.placement,
+        crate::staging::Placement::Restart,
+        "{placement:?}"
+    );
+    assert!(placement.replaced.is_empty(), "{placement:?}");
+    assert_eq!(placement.flagged.len(), 1, "{placement:?}");
+    assert!(
+        placement.flagged[0].contains(new.facts.to_str().unwrap()),
+        "{placement:?}"
+    );
+    assert!(
+        placement.flagged[0].contains("next launch"),
+        "{placement:?}"
+    );
+
+    let (rig, reached) = rig.reopened(None).await;
+    reached.unwrap();
+    let result = rig.turn(&binding, turn("after-restart")).await;
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(rig.running.server_pid().await, Some(pid));
+    assert!(rig.runner.host_drain_health()[crate::opencode2::held::HOST_ID].is_null());
+    assert_eq!(held::read(&holders, &held_record(&rig)), Some(old.clone()));
+    #[cfg(target_os = "linux")]
+    crate::model_facts::assert_process_paths(pid, &old);
+
+    rig.running.shutdown().await;
+    let (rig, reached) = rig.reopened(None).await;
+    reached.unwrap();
+    let fresh = held_record(&rig);
+    assert_ne!(fresh.holder, before.holder);
+    assert_ne!(fresh.launch_digest, before.launch_digest);
+    assert_eq!(held::read(&holders, &fresh), Some(new.clone()));
+    #[cfg(target_os = "linux")]
+    crate::model_facts::assert_process_paths(fresh.host.unwrap().identity.pid, &new);
+    rig.running.shutdown().await;
+}
+
 async fn drain(bound: bool, missing_relay: bool) {
     let versions = crate::tests::loader_versions::Versions::new("opencode2-plugin");
     let mut rig = Rig::start_full_loader_version(

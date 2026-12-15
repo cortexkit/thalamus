@@ -1384,7 +1384,7 @@ impl Supervisor {
             request.paths.launch_dir.parent().expect("launch tree"),
         )
         .map_err(|error| error.to_string())?;
-        let hosted = hosted_for(settings);
+        let (hosted, model_paths) = super::hosted_launch(settings);
         let _ = generation
             .program_revision
             .set(program_revision(&hosted, &settings.home)?);
@@ -1447,7 +1447,7 @@ impl Supervisor {
         if generation.state.borrow().phase == Phase::Retired {
             return Err("launch abandoned before starting its holder".into());
         }
-        let found = super::spawn_holder(settings, &spec).await?;
+        let found = super::spawn_holder(settings, &spec, model_paths).await?;
         let found = generation.holder.get_or_init(|| found);
         let (send, events) = tokio::sync::mpsc::unbounded_channel();
         let answer = super::plugin_answerer(settings, generation.id(), &request.key);
