@@ -27,6 +27,7 @@ fn run(f: &Fixture, reply: &Value) -> RunRecord {
 
 #[tokio::test]
 async fn service_tier_refuses_undeclared_unknown_and_unsupported_without_launching() {
+    let mut samples = Vec::new();
     for (enabled, tier, provider) in [
         (false, json!("fast"), "openai"),
         (false, json!("ultrafast"), "openai"),
@@ -38,7 +39,12 @@ async fn service_tier_refuses_undeclared_unknown_and_unsupported_without_launchi
         f.runner.set_service_tier_for_test(enabled);
         let mut request = send("first", Some(tier));
         request["model"]["provider"] = json!(provider);
-        let refusal = f.call(&owner(), "session.send", request).await.unwrap_err();
+        let refusal = f
+            .call(&owner(), "session.send", request.clone())
+            .await
+            .unwrap_err();
+        samples.push(json!({"declaration_enabled":enabled,"request":request,
+            "error":{"code":refusal.code,"detail":refusal.detail}}));
         assert_eq!(refusal.code, errors::INVALID_PARAMS);
         assert_eq!(
             refusal.detail,
@@ -62,6 +68,7 @@ async fn service_tier_refuses_undeclared_unknown_and_unsupported_without_launchi
         .await
         .unwrap();
     assert_eq!(run(&f, &reply).requested_tier, ServiceTier::Standard);
+    capture("session.send-refusals", &json!(samples));
 }
 
 #[tokio::test]
@@ -78,11 +85,20 @@ async fn service_tier_is_fixed_when_a_steer_joins() {
     f.observe(&reference).await;
     assert_eq!(run(&f, &first).state, "active");
     for tier in ["standard", "ultrafast"] {
-        let refusal = f.call(&binding, "session.send", json!({"send_id":"changing","prompt":"change","delivery":"steer","service_tier":tier})).await.unwrap_err();
+        let request =
+            json!({"send_id":"changing","prompt":"change","delivery":"steer","service_tier":tier});
+        let refusal = f
+            .call(&binding, "session.send", request.clone())
+            .await
+            .unwrap_err();
         assert_eq!(refusal.code, errors::INVALID_PARAMS);
         assert_eq!(
             refusal.detail,
             Some(json!({"field":"service_tier","reason":"run_tier_fixed"}))
+        );
+        capture(
+            &format!("session.send-run_tier_fixed-{tier}"),
+            &json!({"request":request,"error":{"code":refusal.code,"detail":refusal.detail}}),
         );
     }
     assert!(run(&f, &first).steers.is_empty());
@@ -258,6 +274,7 @@ async fn service_tier_is_declared_only_for_the_chatgpt_wire_on_supported_hosts()
         assert!(off.get("service_tiers").is_none());
         f.runner.set_service_tier_for_test(true);
         let on = f.call(&binding, "role.describe", json!({})).await.unwrap();
+        capture(&format!("role.describe-{harness}"), &on);
         if matches!(harness, host::OPENCODE2 | host::PI) {
             assert!(on["capabilities"]
                 .as_array()
@@ -284,6 +301,65 @@ fn service_tier_usage_never_claims_the_chatgpt_served_level() {
         let usage = serde_json::to_value(run_usage(usage.clone(), tier)).unwrap();
         assert_eq!(usage["service_tier_applied"], expected);
         assert!(usage.get("service_tier_served").is_none());
+    }
+}
+
+#[test]
+fn service_tier_payer_row_keeps_usage_members_flat() {
+    use crate::payer::report::{Read, Report, Row};
+    let Read::Billing(report) = Report::read(&json!({"kind":"billing","request_kind":"primary",
+        "provider":"openai","model":"gpt-5.5","attempt_id":"attempt-test","credential_id":"example-key",
+        "account_id":"example-account","outcome":"completed","usage":{"input":17,"output":4}}))
+    else {
+        panic!("the synthetic billing report is valid");
+    };
+    for (harness, tier) in [("opencode", "fast"), ("pi", "ultrafast")] {
+        let mut row = Row::main(
+            &report,
+            harness,
+            "example-session",
+            Some("example-step".into()),
+        );
+        assert!(row.usage_json.is_none());
+        row.record_applied_tier(tier).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(row.usage_json.as_ref().unwrap()).unwrap(),
+            json!({"service_tier_applied":tier})
+        );
+        capture(
+            &format!("payer_record-{harness}"),
+            &serde_json::to_value(row).unwrap(),
+        );
+    }
+}
+
+#[tokio::test]
+async fn service_tier_examples_are_admitted_on_both_hosts() {
+    for (harness, provider) in [(host::OPENCODE2, "openai"), (host::PI, "openai")] {
+        for tier in ServiceTier::ALL {
+            let f = fixture_for(harness);
+            let mut binding = owner();
+            binding.identity = subc_protocol::BindIdentity::new(harness, "s1");
+            f.runner.set_service_tier_for_test(true);
+            let mut request = send("example", Some(json!(tier)));
+            request["model"]["provider"] = json!(provider);
+            let reply = f
+                .call(&binding, "session.send", request.clone())
+                .await
+                .unwrap();
+            let reference = binding.session_ref().unwrap();
+            let stored: RunRecord = f
+                .runner
+                .store
+                .read(&reference, |tx| tx.run(reply["run_id"].as_str().unwrap()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.requested_tier, *tier);
+            capture(
+                &format!("session.send-{harness}-{}", tier.as_str()),
+                &json!({"request":request,"result":reply}),
+            );
+        }
     }
 }
 
@@ -321,5 +397,6 @@ async fn service_tier_run_reads_report_applied_not_requested() {
             answer["usage"].get("service_tier_served").is_none(),
             "{method}"
         );
+        capture(method, &answer);
     }
 }

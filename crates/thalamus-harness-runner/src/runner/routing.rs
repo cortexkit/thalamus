@@ -521,7 +521,9 @@ impl Runner {
         // the run's provider is the one sent. A question about any other model is the
         // plugin's own business and keeps the plugin's name.
         let requested_provider = provider;
-        let requested_tier = if matches!(spend_ask, SpendAsk::Main | SpendAsk::Legacy)
+        // An auth stream can ask for the run's model without identifying its request as
+        // a main step for budget checks. Recognize its OpenAI account question either way.
+        let requested_tier = if provider == "openai"
             && run.model.as_ref().is_none_or(|route| route.model == model)
         {
             run.requested_tier
@@ -732,9 +734,6 @@ impl Runner {
                 );
             }
         }
-        if protected_side || selection.side_admission {
-            return selection;
-        }
         if !fence.requested_tier.is_standard()
             && matches!(selection.admission, Admission::Chosen(_))
         {
@@ -744,9 +743,13 @@ impl Runner {
                     if let Some(ask) = selection.admission_id.as_deref() {
                         relay.unused(session, ask);
                     }
-                    return Selection::of(Admission::Refused(reason.into()));
+                    selection = Selection::of(Admission::Refused(reason.into()));
+                    selection.refused = Some(reason.into());
                 }
             }
+        }
+        if protected_side || selection.side_admission {
+            return selection;
         }
         // Noted before the run is read again below: a run that ended meanwhile is
         // released there, which drops the note with it.

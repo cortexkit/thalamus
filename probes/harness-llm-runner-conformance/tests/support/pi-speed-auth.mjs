@@ -4,7 +4,7 @@ import { zstdDecompressSync } from "node:zlib";
 
 const config = JSON.parse(readFileSync(new URL("./speed.json", import.meta.url), "utf8"));
 const { createAssistantMessageEventStream } = await import(pathToFileURL(`${config.ai}/dist/index.js`).href);
-const { streamSimpleOpenAICodexResponses } = await import(pathToFileURL(`${config.ai}/dist/api/openai-codex-responses.js`).href);
+const { streamSimple: streamCodex } = await import(pathToFileURL(`${config.ai}/dist/api/openai-codex-responses.js`).href);
 const routing = Symbol.for("cortexkit.routing");
 const claim = Buffer.from(JSON.stringify({"https://api.openai.com/auth":{"chatgpt_account_id":"kit-account"}})).toString("base64url");
 
@@ -21,7 +21,7 @@ export default function speedAuthStandIn(pi) {
         const handle = globalThis[routing]?.(options.sessionId);
         const choice = await handle?.accountFor({ provider: "openai", modelId: model.id, refusals: true });
         if (choice?.credential_id !== "kit-credential") throw new Error("routing did not admit the loopback account");
-        const stream = streamSimpleOpenAICodexResponses(model, context, {
+        const stream = streamCodex(model, context, {
           ...options, apiKey: `e30.${claim}.Zml4dHVyZQ`, transport: "sse",
           // The kit's Rust loopback server reads JSON. Decode Pi's zstd transport
           // envelope here without changing any of the uncompressed request bytes.

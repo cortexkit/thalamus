@@ -220,3 +220,17 @@ pub(super) fn run_usage(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) fn capture(name: &str, sample: &Value) {
+    if let Some(directory) = std::env::var_os("THALAMUS_TEST_SPEED_CAPTURE") {
+        let directory = std::path::Path::new(&directory);
+        std::fs::create_dir_all(directory).unwrap();
+        let file = directory.join(format!("{name}.json"));
+        std::fs::write(
+            file,
+            format!("{}\n", serde_json::to_string_pretty(sample).unwrap()),
+        )
+        .unwrap();
+    }
+}

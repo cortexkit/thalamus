@@ -619,6 +619,7 @@ async fn a_step_rides_cache_expired_only_when_the_clock_proves_it() {
     rig.step(&system, &tools).await;
     let setups = rig.mc.calls_to("compaction.setup");
     assert_eq!(setups.len(), 1, "{setups:?}");
+    super::super::service_tier::capture("compaction.setup-opencode2", &setups[0]);
     assert_eq!(
         setups[0]["params"]["detects"],
         json!([

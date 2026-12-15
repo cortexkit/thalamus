@@ -1306,6 +1306,10 @@ async fn a_model_pi_refuses_ends_the_run_with_pis_error() {
 #[tokio::test]
 async fn a_model_route_comes_from_the_models_pi_lists_in_the_sessions_folder() {
     let f = fixture().await;
+    f.pi.state.lock().unwrap().models.push(json!({
+        "provider": "test", "id": "chatgpt-model", "api": "openai-codex-responses",
+        "contextWindow": 1000, "maxTokens": 200
+    }));
     let named = |id: &str| OpenModel {
         provider: "test".into(),
         id: id.into(),
@@ -1313,6 +1317,12 @@ async fn a_model_route_comes_from_the_models_pi_lists_in_the_sessions_folder() {
     assert_eq!(
         f.host.model_route(&named("other-model"), "/project").await,
         Ok(Some("openai-completions".into()))
+    );
+    assert_eq!(
+        f.host
+            .model_route(&named("chatgpt-model"), "/project")
+            .await,
+        Ok(Some("openai.chatgpt_responses".into()))
     );
     assert_eq!(
         f.host
