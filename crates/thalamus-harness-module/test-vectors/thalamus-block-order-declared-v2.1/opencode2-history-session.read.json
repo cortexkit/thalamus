@@ -1,0 +1,186 @@
+{
+  "head": {
+    "session": "fc563d5bf424b5c1",
+    "sub_index": 0,
+    "wal_seq": 9
+  },
+  "history_version": 0,
+  "incarnation": "inc_5868e7a8c1a948159afd1bbc613f8680",
+  "messages": [
+    {
+      "completed_at": 1797314618411,
+      "created_at": 1797314618345,
+      "digest": "54ec9ded947c886459b11a1c4a02658938d3971f41a7d3ec5362b5f57027df1d",
+      "message": {
+        "agent": "build",
+        "content": [
+          {
+            "text": "Reply from moved history.",
+            "type": "text"
+          }
+        ],
+        "cost": 0,
+        "finish": "stop",
+        "id": "msg_2784ca393001E04XLkxlDi0Ojp",
+        "model": {
+          "id": "script-2",
+          "providerID": "conformance",
+          "variant": "default"
+        },
+        "rawFinish": "stop",
+        "snapshot": {
+          "end": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+          "files": [],
+          "start": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        },
+        "time": {
+          "completed": 1797314618411,
+          "created": 1797314618345,
+          "firstToken": 1797314618393,
+          "streamed": 1797314618402
+        },
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 0,
+          "output": 0,
+          "reasoning": 0
+        },
+        "type": "assistant"
+      },
+      "mid": "msg_2784ca393001E04XLkxlDi0Ojp",
+      "ordinal": 2,
+      "part_digests": [
+        {
+          "digest": "7b51ee8d0b4bafd3c9bb660e0c0359e65ff27ba2886a043867b238cbb5ebecad",
+          "part": "0"
+        }
+      ],
+      "role": "assistant",
+      "time": {
+        "completed": 1797314618411,
+        "created": 1797314618345,
+        "firstToken": 1797314618393,
+        "streamed": 1797314618402
+      },
+      "tool_calls": [],
+      "written_at": 1797314618345
+    },
+    {
+      "created_at": 1797314639255,
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "digest": "3672cb5f17d49c23ee577ccab0815aecf0643bed170aa0f1471eb328284c56a0",
+      "message": {
+        "id": "msg_2784cf561001DbFJbuzne7fzBx",
+        "metadata": {
+          "cortexkit_delivery": {
+            "delivery_id": "llmr:3239850cd26ad12c8f09ff6b1bb1d973:1:9c53b25f24f586d30f10a51b:start",
+            "mode": "idle_start"
+          }
+        },
+        "text": "Write a new reply.",
+        "time": {
+          "created": 1797314639255
+        },
+        "type": "user"
+      },
+      "mid": "msg_2784cf561001DbFJbuzne7fzBx",
+      "ordinal": 3,
+      "part_digests": [
+        {
+          "digest": "c75c962615f74e69a22c9a9dc3543041b9286c0e0da305631719adf7f6675724",
+          "part": "text"
+        }
+      ],
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_9816e47b8851ace25d3688d9"
+      },
+      "send_id": "live",
+      "sender": "conformance-owner",
+      "time": {
+        "created": 1797314639255
+      },
+      "tool_calls": [],
+      "written_at": 1797314639255
+    },
+    {
+      "completed_at": 1797314639434,
+      "created_at": 1797314639380,
+      "digest": "8494768ed058c956b1bf64d4c874e213f6d40a548ba8fb07a3bcd31b336cb4a3",
+      "message": {
+        "agent": "build",
+        "content": [
+          {
+            "text": "Reply from the live turn.",
+            "type": "text"
+          }
+        ],
+        "cost": 0,
+        "finish": "stop",
+        "id": "msg_2784cf5b9001Cu6x6bqb4oLc0Z",
+        "model": {
+          "id": "script-2",
+          "providerID": "conformance",
+          "variant": "default"
+        },
+        "rawFinish": "stop",
+        "snapshot": {
+          "end": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+          "files": [],
+          "start": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        },
+        "time": {
+          "completed": 1797314639434,
+          "created": 1797314639380,
+          "firstToken": 1797314639416,
+          "streamed": 1797314639425
+        },
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 0,
+          "output": 0,
+          "reasoning": 0
+        },
+        "type": "assistant"
+      },
+      "mid": "msg_2784cf5b9001Cu6x6bqb4oLc0Z",
+      "ordinal": 4,
+      "part_digests": [
+        {
+          "digest": "58aa195d3cc442d35c911b7fce3bb4e50d0b67d533e35660a00bcf9632c63359",
+          "part": "0"
+        }
+      ],
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        }
+      ],
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_9816e47b8851ace25d3688d9"
+      },
+      "time": {
+        "completed": 1797314639434,
+        "created": 1797314639380,
+        "firstToken": 1797314639416,
+        "streamed": 1797314639425
+      },
+      "tool_calls": [],
+      "written_at": 1797314639380
+    }
+  ]
+}

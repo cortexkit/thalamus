@@ -1,0 +1,101 @@
+{
+  "head": {
+    "session": "22566c997052101f",
+    "sub_index": 0,
+    "wal_seq": 8
+  },
+  "history_version": 0,
+  "incarnation": "inc_86983af2dd574396ba48880656aa5181",
+  "messages": [
+    {
+      "completed_at": 1797313888070,
+      "digest": "9ae28091763f23b0e779d53aa9e48d6d3fb3e99e3920de2169c8b6f668fac8c8",
+      "message": {
+        "content": [
+          {
+            "text": "Reply from moved history.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_conformance_5",
+      "ordinal": 2,
+      "part_digests": [
+        {
+          "digest": "7b51ee8d0b4bafd3c9bb660e0c0359e65ff27ba2886a043867b238cbb5ebecad",
+          "part": "0"
+        }
+      ],
+      "role": "assistant",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797313888272
+    },
+    {
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "digest": "03877bb4838daa3956a31b7e668594e076ba6abbe90804de096c0d5c7db78493",
+      "message": {
+        "content": "Write a new reply.",
+        "role": "user"
+      },
+      "mid": "d7aa752308174ddda6dd901376b39291adae14f513ec39318ecf24b800594b94",
+      "ordinal": 3,
+      "part_digests": [
+        {
+          "digest": "c75c962615f74e69a22c9a9dc3543041b9286c0e0da305631719adf7f6675724",
+          "part": "0"
+        }
+      ],
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_796d52335673517a607c2ea7"
+      },
+      "send_id": "live",
+      "sender": "conformance-owner",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797313888690
+    },
+    {
+      "completed_at": 1797313888737,
+      "digest": "2a221fb759de8bfabcc7299b4b85bcf181486c6d2c98127fb0819456cf4ee4fc",
+      "message": {
+        "content": [
+          {
+            "text": "Reply from the live turn.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_conformance_6",
+      "ordinal": 4,
+      "part_digests": [
+        {
+          "digest": "58aa195d3cc442d35c911b7fce3bb4e50d0b67d533e35660a00bcf9632c63359",
+          "part": "0"
+        }
+      ],
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        }
+      ],
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "run_796d52335673517a607c2ea7"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1797313888747
+    }
+  ]
+}

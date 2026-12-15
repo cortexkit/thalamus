@@ -1,0 +1,146 @@
+{
+  "head": {
+    "session": "a2581e1e50404485",
+    "sub_index": 0,
+    "wal_seq": 9
+  },
+  "history_version": 0,
+  "incarnation": "inc_3fed8a197f624be2b04f921da1bba5e8",
+  "messages": [
+    {
+      "completed_at": 1797306963315,
+      "created_at": 1797306962702,
+      "digest": "10d3254a467cbe4efb6073981c2a92dd0aeb60ba4d00cc172e13d794a86ce8e6",
+      "message": {
+        "agent": "build",
+        "content": [
+          {
+            "text": "",
+            "type": "text"
+          },
+          {
+            "text": "Ordered reply",
+            "type": "text"
+          },
+          {
+            "executed": false,
+            "id": "call_ordered",
+            "name": "conformance_echo",
+            "state": {
+              "content": [
+                {
+                  "text": "{\"marker\":\"ordered-result\"}",
+                  "type": "text"
+                }
+              ],
+              "input": {
+                "marker": "ordered-tool-block_order_storage"
+              },
+              "metadata": {
+                "truncated": false
+              },
+              "status": "completed"
+            },
+            "time": {
+              "completed": 1797306963308,
+              "created": 1797306962733,
+              "ran": 1797306962735
+            },
+            "type": "tool"
+          }
+        ],
+        "cost": 0,
+        "finish": "tool-calls",
+        "id": "msg_277d7d2d4001wVmarwQlvSDXFl",
+        "model": {
+          "id": "script-2",
+          "providerID": "conformance-anthropic",
+          "variant": "default"
+        },
+        "rawFinish": "tool_use",
+        "snapshot": {
+          "end": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+          "files": [],
+          "start": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        },
+        "time": {
+          "completed": 1797306963315,
+          "created": 1797306962702,
+          "firstToken": 1797306962726,
+          "streamed": 1797306963304
+        },
+        "tokens": {
+          "cache": {
+            "read": 0,
+            "write": 0
+          },
+          "input": 0,
+          "output": 0,
+          "reasoning": 0
+        },
+        "type": "assistant"
+      },
+      "mid": "msg_277d7d2d4001wVmarwQlvSDXFl",
+      "ordinal": 2,
+      "part_digests": [
+        {
+          "digest": "0673994cadb723a47b53fb7caf92b759f14bb62d64d35b280c8164674bf57ca5",
+          "part": "0"
+        },
+        {
+          "digest": "4ca46a0913531b3248c9c630621d0d1955bf7dd1c53f23db1075d8b69f3e54a0",
+          "part": "1"
+        },
+        {
+          "digest": "d32254314a7e9e9bb62fceb7b5aceb79352c0a99ed955fe66c4f6e84ac196e59",
+          "part": "2"
+        }
+      ],
+      "part_orders": [
+        {
+          "order": 0,
+          "part": "0"
+        },
+        {
+          "order": 1,
+          "part": "1"
+        },
+        {
+          "order": 2,
+          "part": "2"
+        }
+      ],
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_73e1dce70a2e1dcde3a8e97c"
+      },
+      "time": {
+        "completed": 1797306963315,
+        "created": 1797306962702,
+        "firstToken": 1797306962726,
+        "streamed": 1797306963304
+      },
+      "tool_calls": [
+        {
+          "call_key": "msg_277d7d2d4001wVmarwQlvSDXFl/call_ordered",
+          "dispatched_to": "conformance-tools",
+          "indeterminate": false,
+          "tool_call_id": "call_ordered"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "msg_277d7d2d4001wVmarwQlvSDXFl/call_ordered",
+          "finished_at": 1797306963308,
+          "schema_pin": "tp1:conformance_echo:634bdb1fe768fce0974f9c89e6f15f889470a8288277c6433e4711ab6a5b9335:1",
+          "started_at": 1797306962735,
+          "tool_call_id": "call_ordered"
+        }
+      ],
+      "written_at": 1797306962702
+    }
+  ],
+  "next_from_ordinal": 3
+}
