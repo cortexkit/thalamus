@@ -29,6 +29,7 @@ use tokio::{
 mod agent_data;
 #[cfg(test)]
 pub(crate) mod move_samples;
+mod operator_confirm;
 #[cfg(test)]
 mod retention_apply_tests;
 mod upgrade;
@@ -61,8 +62,14 @@ pub(crate) fn manifest_with_harnesses(
     nonce: Option<subc_os::LaunchNonceSource>,
     harnesses: &[&str],
 ) -> ModuleManifest {
+    let routine = vec![
+        crate::runner::harness_move::TRANSLATE.into(),
+        crate::scenario_copy::OPERATION.into(),
+    ];
     ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
+        .confirm_operations(Some(routine.clone()))
+        .routine_operations(Some(routine))
         .capabilities(Some(CapabilityDeclarations {
             // `compaction-runner/v1`: this module serves a compaction provider's calls
             // on its sessions (`session.entries`, `session.apply_view`,
@@ -2358,6 +2365,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
     let mut subscriptions =
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
+    let confirmations = Arc::new(operator_confirm::Confirmations::default());
     let mut routes = std::collections::BTreeMap::<(u16, u32), RouteBinding>::new();
     // The role versions each route's consumer declared at route.bind, kept beside
     // `routes` under the same key.
@@ -2370,10 +2378,11 @@ async fn serve_control<R: AsyncRead + Unpin>(
                 Some(frame) => frame,
                 None => return Ok(()),
             };
-            // Claim and config replies share channel 0 with control traffic. Resolve them
-            // without stopping the reader that consumer authentication depends on.
+            // Resolve replies to module requests here; their waiters must not block
+            // the reader that also serves the daemon and the caller's route.
             if claims.as_ref().is_some_and(|claims| claims.receive(&frame))
                 || config_replies.is_some_and(|replies| replies.receive(&frame))
+                || confirmations.receive(&frame)
             {
                 continue;
             }
@@ -2384,6 +2393,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     routes.remove(&key);
                     role_versions.remove(&key);
                     end_subscriptions(&mut subscriptions, key);
+                    confirmations.close_route(key);
                 }
                 FrameType::Push if frame.header.channel == 0 => {
                     #[cfg(not(windows))]
@@ -2457,10 +2467,11 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 .copied()
                                 .filter(|(c, _)| channels.contains(c))
                                 .collect();
-                            for key in affected {
-                                routes.remove(&key);
-                                role_versions.remove(&key);
-                                end_subscriptions(&mut subscriptions, key);
+                             for key in affected {
+                                 routes.remove(&key);
+                                 role_versions.remove(&key);
+                                 end_subscriptions(&mut subscriptions, key);
+                                 confirmations.close_route(key);
                             }
                         }
                     }
@@ -2512,8 +2523,11 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                         if let Ok(target) =
                                             serde_json::from_value(body["target"].clone())
                                         {
-                                            routes.retain(|(bound_channel, _), _| {
-                                                *bound_channel != channel
+                                            routes.retain(|&(bound_channel, bound_epoch), _| {
+                                                if bound_channel == channel && bound_epoch != epoch {
+                                                    confirmations.close_route((bound_channel, bound_epoch));
+                                                }
+                                                bound_channel != channel
                                             });
                                             role_versions.retain(|(bound_channel, _), _| {
                                                 *bound_channel != channel
@@ -2665,26 +2679,24 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             continue;
                         }
                         let (restorer, egress) = (serving.clone(), tx.clone());
+                        let op = crate::agent_streams::RESTORE_OPERATION;
+                        let question = confirmations.ask(tx, &frame, op, operator_confirm::summary(op, &frame.body))?;
                         event_jobs.spawn(async move {
-                            let restorer = served_once_started(restorer)
-                                .await
-                                .ok()
-                                .and_then(|(_, _, restorer)| restorer);
-                            let answer = crate::agent_streams::serve_restore(
-                                restorer.as_deref(),
-                                principal.as_ref(),
-                                scoped,
-                                &frame.body,
-                            )
-                            .await;
-                            let response = match answer {
-                                Ok(result) => reply(
-                                    &frame,
-                                    FrameType::Response,
-                                    serde_json::json!({"result": result}),
-                                ),
-                                Err((code, message)) => error(&frame, code, &message),
-                            };
+                            let response = operator_confirm::then(&frame, Some(question), async {
+                                let restorer = served_once_started(restorer)
+                                    .await
+                                    .ok()
+                                    .and_then(|(_, _, restorer)| restorer);
+                                match crate::agent_streams::serve_restore(
+                                    restorer.as_deref(),
+                                    principal.as_ref(),
+                                    scoped,
+                                    &frame.body,
+                                ).await {
+                                    Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
+                                    Err((code, message)) => error(&frame, code, &message),
+                                }
+                            }).await;
                             if let Ok(response) = response {
                                 let _ = send(&egress, response).await;
                             }
@@ -2712,14 +2724,17 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             continue;
                         }
                         let (runner, egress) = (serving.clone(), tx.clone());
+                        let question = confirmations.ask(tx, &frame, retention_apply::OPERATION, operator_confirm::retention_summary(&request))?;
                         event_jobs.spawn(async move {
-                            let response = match served_once_started(runner).await {
-                                Ok((runner, _, _)) => match runner.apply_retention(request).await {
-                                    Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
-                                    Err(refusal) => refusal_frame(&frame, &refusal),
-                                },
-                                Err(why) => error(&frame, "unavailable", &why),
-                            };
+                            let response = operator_confirm::then(&frame, Some(question), async {
+                                match served_once_started(runner).await {
+                                    Ok((runner, _, _)) => match runner.apply_retention(request).await {
+                                        Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
+                                        Err(refusal) => refusal_frame(&frame, &refusal),
+                                    },
+                                    Err(why) => error(&frame, "unavailable", &why),
+                                }
+                            }).await;
                             if let Ok(response) = response {
                                 let _ = send(&egress, response).await;
                             }
@@ -2808,15 +2823,22 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         // other move operations are prefrontal's and carry llm-runner's
                         // `{"result": ...}`.
                         let bare = operation == crate::runner::harness_move::LIST_PAGE;
+                        let question = if matches!(principal, Some(subc_protocol::Principal::Direct)) {
+                            Some(confirmations.ask(tx, &frame, operation, operator_confirm::summary(operation, &frame.body))?)
+                        } else {
+                            None
+                        };
                         event_jobs.spawn(async move {
-                            let response = match served_once_started(runner).await {
-                                Ok((runner, _, _)) => match crate::runner::harness_move::serve_route(&runner, route, &frame.body).await {
-                                    Ok(result) if bare => bare_reply(&frame, &result.to_string()),
-                                    Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
-                                    Err(refusal) => refusal_frame(&frame, &refusal),
-                                },
-                                Err(why) => error(&frame, if install { "transient" } else { "unavailable" }, &why),
-                            };
+                            let response = operator_confirm::then(&frame, question, async {
+                                match served_once_started(runner).await {
+                                    Ok((runner, _, _)) => match crate::runner::harness_move::serve_route(&runner, route, &frame.body).await {
+                                        Ok(result) if bare => bare_reply(&frame, &result.to_string()),
+                                        Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
+                                        Err(refusal) => refusal_frame(&frame, &refusal),
+                                    },
+                                    Err(why) => error(&frame, if install { "transient" } else { "unavailable" }, &why),
+                                }
+                            }).await;
                             if let Ok(response) = response {
                                 let _ = send(&egress, response).await;
                             }
@@ -2837,28 +2859,24 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         let scoped = binding
                             .as_ref()
                             .is_some_and(|(_, _, stamp, _)| stamp.is_some());
+                        let op = crate::scenario_copy::OPERATION;
+                        if let Err((code, message)) = crate::agent_streams::admit_operator(op, principal.as_ref(), scoped) {
+                            send(tx, error(&frame, code, &message)?).await?;
+                            continue;
+                        }
                         let (runner, egress) = (serving.clone(), tx.clone());
+                        let question = confirmations.ask(tx, &frame, op, operator_confirm::summary(op, &frame.body))?;
                         event_jobs.spawn(async move {
-                            // The runner once the start has one, as for the restore above.
-                            let runner = served_once_started(runner)
-                                .await
-                                .ok()
-                                .map(|(runner, _, _)| runner);
-                            let answer = crate::scenario_copy::serve(
-                                runner.as_deref(),
-                                principal.as_ref(),
-                                scoped,
-                                &frame.body,
-                            )
-                            .await;
-                            let response = match answer {
-                                Ok(result) => reply(
-                                    &frame,
-                                    FrameType::Response,
-                                    serde_json::json!({"result": result}),
-                                ),
-                                Err((code, message)) => error(&frame, code, &message),
-                            };
+                            let response = operator_confirm::then(&frame, Some(question), async {
+                                let runner = served_once_started(runner)
+                                    .await
+                                    .ok()
+                                    .map(|(runner, _, _)| runner);
+                                match crate::scenario_copy::serve(runner.as_deref(), principal.as_ref(), scoped, &frame.body).await {
+                                    Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
+                                    Err((code, message)) => error(&frame, code, &message),
+                                }
+                            }).await;
                             if let Ok(response) = response {
                                 let _ = send(&egress, response).await;
                             }
@@ -3021,6 +3039,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     send(tx, error(&frame, "invalid_request", &message)?).await?;
                 }
                 FrameType::Cancel => {
+                    confirmations.cancel(&frame);
                     if let Some(handle) = subscriptions.remove(&(
                         frame.header.channel,
                         frame.header.epoch,

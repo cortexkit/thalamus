@@ -1063,6 +1063,74 @@ async fn a_catalog_read_binds_the_hosted_session() {
 }
 
 #[tokio::test]
+async fn catalog_text_override_metadata_does_not_change_the_frozen_plan() {
+    use crate::runner::plan::{self, PlanSpec};
+    use cortexkit_role_tool_provider::catalog::{composition_digest, SystemTextAnswer};
+
+    let fake = FakeAft::new(1000);
+    let provider: Arc<dyn Provider> = fake.clone();
+    let bind = SessionBind::new("pi", "ses_head");
+    let scope = scope();
+    let composition = json!({"providers":[{
+        "provider":"aft", "tools":[{"name":"read", "capabilities":["code.read/v1"]}]
+    }]});
+    let request = json!({
+        "composition_digest": composition_digest(&composition).unwrap(),
+        "composition": composition,
+        "tool_items":[{"provider":"aft","preset":"head","params":{}}],
+        "system_text_items":[{"provider":"aft","preset":"head","params":{}}],
+        "step_transform_items":[],
+    });
+    let spec = PlanSpec::decode(request.as_object().unwrap(), false, &[]).unwrap();
+    let mut answer = catalog(1000);
+    answer["tools"] = json!([answer["tools"][0].clone()]);
+    answer["system_text"] = json!(SystemTextAnswer::new("item-digest", "preflight-digest")
+        .with_text("Read before editing.")
+        .with_tool_names(["read"]));
+    fake.catalogs
+        .lock()
+        .unwrap()
+        .insert("aft".into(), answer.clone());
+    let baseline = plan::fetch(&spec, &provider, &bind.identity, &scope)
+        .await
+        .unwrap();
+
+    answer["text_override"] = json!({"name":"shorter-text", "digest":"b".repeat(64)});
+    fake.catalogs.lock().unwrap().insert("aft".into(), answer);
+    let decoded = fetch_plan_catalog(
+        &provider,
+        "aft",
+        &bind.identity,
+        &scope,
+        CatalogRequest::new(Default::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(decoded.catalog.text_override.unwrap().name, "shorter-text");
+    let admitted = plan::fetch(&spec, &provider, &bind.identity, &scope)
+        .await
+        .unwrap();
+
+    assert_eq!(admitted.tools, baseline.tools);
+    assert_eq!(admitted.tool_definitions, baseline.tool_definitions);
+    assert_eq!(
+        admitted.tool_definitions[0]["description"],
+        "Owner tool read"
+    );
+    assert_eq!(admitted.system, baseline.system);
+    assert_eq!(admitted.system.as_deref(), Some("Read before editing."));
+    assert_eq!(admitted.tools_digest, baseline.tools_digest);
+    assert_eq!(admitted.tool_catalogs[0].digest, "fake-aft");
+    assert_eq!(json!(admitted.baseline), json!(baseline.baseline));
+    assert!(fake
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, body)| body["arguments"]["params"].get("text_override").is_none()));
+}
+
+#[tokio::test]
 async fn plan_admission_catalog_binds_like_the_working_tool_route() {
     use crate::runner::plan::{self, PlanSpec};
     use cortexkit_role_tool_provider::catalog::composition_digest;

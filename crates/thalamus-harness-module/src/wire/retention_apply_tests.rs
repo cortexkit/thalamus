@@ -6,6 +6,7 @@ use subc_protocol::{
 };
 
 async fn request(principal: Principal, session: &str, scope: Value, serving: Serving) -> Frame {
+    let expect_prompt = matches!(serving, Serving::Ready { .. });
     let (_startup, watched) = tokio::sync::watch::channel(serving);
     let (mut client, mut server) = tokio::io::duplex(8192);
     let (tx, mut rx) = mpsc::channel(8);
@@ -50,6 +51,23 @@ async fn request(principal: Principal, session: &str, scope: Value, serving: Ser
     )
     .unwrap();
     write_frame(&mut client, &call).await.unwrap();
+    if expect_prompt {
+        use subc_protocol::session::{OperatorConfirmReply, OperatorConfirmRequest};
+        let prompt = rx.recv().await.unwrap();
+        assert_eq!(prompt.header.ty, FrameType::Request);
+        let body: OperatorConfirmRequest = serde_json::from_slice(&prompt.body).unwrap();
+        assert_eq!(body.operation.as_deref(), Some(retention_apply::OPERATION));
+        let approval = Frame::build(
+            FrameType::Response,
+            flags(),
+            0,
+            0,
+            prompt.header.corr,
+            serde_json::to_vec(&OperatorConfirmReply::confirmed()).unwrap(),
+        )
+        .unwrap();
+        write_frame(&mut client, &approval).await.unwrap();
+    }
     let reply = rx.recv().await.unwrap();
     drop(client);
     task.await.unwrap().unwrap();

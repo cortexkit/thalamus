@@ -127,7 +127,10 @@ async fn call(args: &Args, sessions: &[SessionRef], counts: &mut Counts) -> Resu
                 },
                 BindIdentity::new(SUBCOMMAND, ""),
                 serde_json::to_vec(&body).expect("a request encodes"),
-                CallOptions::default(),
+                CallOptions {
+                    timeout: std::time::Duration::from_secs(300),
+                    ..CallOptions::default()
+                },
             )
             .await
             .map_err(|error| format!("batch {}: {error}", index + 1))?;

@@ -443,6 +443,17 @@ is retained read-only until its owner releases it, and is not an abort route aft
 A later computer move of the translated head carries a version 2 runner snapshot so a
 receiver that cannot keep its translated numbering seed refuses the import.
 
+When running `restore-agents`, `retention-apply`, or `harness-move` from a
+terminal, leave the command running and have the person at the machine review
+the Subconscious prompt. The prompt names the operation and its target. A
+decline or unavailable prompt leaves that request undone. `restore-agents`
+first asks about previewing the restore and, if there is data to rebuild, asks
+again before writing. `retention-apply` asks separately for each batch. At Open
+the daemon can approve translation and `scenario.copy` without prompting; at
+Balanced and Locked they still prompt. At Locked the daemon refuses restore,
+retention apply, terminal abort and destination reset without prompting. The
+session-bound module routes for a chat's move do not need terminal confirmation.
+
 ### Saved fork bases
 
 Before reverting to a build that does not remove saved fork bases, stop preparing and

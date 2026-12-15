@@ -537,6 +537,20 @@ can rebuild missing harness data from agent streams. Other callers are refused
 `caller_forbidden`; a restorer that is not running or cannot complete the request
 returns `unavailable`.
 
+For the operator writes below, Thalamus asks Subconscious to confirm the exact
+request before doing any work. From a terminal or other plain connection:
+
+| Operation | Confirmation |
+|---|---|
+| `agent_streams.restore`, `session.retention_apply`, `harness_move.abort`, `harness_move.reset_destination` | Ask: the person must approve the prompt each time. At Locked, the daemon refuses these operations without prompting. |
+| `harness_move.translate`, `scenario.copy` | Routine: the daemon can approve without a prompt at Open. At Balanced and Locked, the person must approve the prompt. |
+
+A decline (`operator_declined`) or an unavailable prompt (`operator_presence_unavailable`)
+leaves the operation undone. Confirmation applies to one request, including preview
+requests; an approval does not carry over to a subsequent write. The session-bound
+module routes for `harness_move.freeze`, `harness_move.translate`, `harness_move.list_page`
+and `harness_move.abort` keep their existing admission and do not ask for confirmation.
+
 ### Importing a chat
 
 Thalamus can copy a person's OpenCode 2 or Pi chat into a hosted session without

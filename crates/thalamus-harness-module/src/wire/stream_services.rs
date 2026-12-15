@@ -64,10 +64,37 @@ mod tests {
     use crate::StoreAssembly;
     use serde_json::json;
     use std::time::Duration;
+    use subc_protocol::session::{OperatorConfirmReply, OperatorConfirmRequest};
     use subc_protocol::{Frame, FrameType};
     use subc_transport::write_frame;
 
+    async fn approve_restore(
+        client: &mut tokio::io::DuplexStream,
+        rx: &mut tokio::sync::mpsc::Receiver<Frame>,
+        channel: u16,
+    ) {
+        let ask = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((ask.header.ty, ask.header.channel), (FrameType::Request, 0));
+        let question: OperatorConfirmRequest = serde_json::from_slice(&ask.body).unwrap();
+        assert_eq!(question.operation.as_deref(), Some(RESTORE_OPERATION));
+        assert_eq!((question.route_channel, question.route_epoch), (channel, 1));
+        let answer = Frame::build(
+            FrameType::Response,
+            flags(),
+            0,
+            0,
+            ask.header.corr,
+            serde_json::to_vec(&OperatorConfirmReply::confirmed()).unwrap(),
+        )
+        .unwrap();
+        write_frame(client, &answer).await.unwrap();
+    }
+
     async fn restore_while_starting(principal: serde_json::Value, count: usize) -> Frame {
+        let direct = principal["kind"] == "direct";
         let (_startup, watched) = tokio::sync::watch::channel(Serving::Starting);
         let (mut client, mut server) = tokio::io::duplex(32 * 1024);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -99,9 +126,20 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap().header.ty, FrameType::Response);
 
         let body = json!({"method":RESTORE_OPERATION}).to_string().into_bytes();
-        for id in 2..2 + count as u64 {
-            let frame = Frame::build(FrameType::Request, flags(), 7, 1, id, body.clone()).unwrap();
+        for index in 0..count {
+            let frame = Frame::build(
+                FrameType::Request,
+                flags(),
+                7,
+                1,
+                index as u64 + 2,
+                body.clone(),
+            )
+            .unwrap();
             write_frame(&mut client, &frame).await.unwrap();
+            if direct && index < crate::wire::QUEUE_CAPACITY {
+                approve_restore(&mut client, &mut rx, 7).await;
+            }
         }
         // A pong proves the reader got past the restores; a queued job cannot answer
         // while startup is held, but an admission refusal must precede the pong.
@@ -249,6 +287,10 @@ mod tests {
             )
             .unwrap();
             write_frame(&mut client, &frame).await.unwrap();
+            if channel == 8 {
+                assert!(!file.exists());
+                approve_restore(&mut client, &mut rx, channel).await;
+            }
             let reply = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
                 .unwrap()

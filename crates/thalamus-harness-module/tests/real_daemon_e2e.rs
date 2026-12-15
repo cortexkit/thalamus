@@ -502,6 +502,10 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
 #[path = "real_daemon_e2e/config_gate.rs"]
 mod config_gate;
 
+#[cfg(target_os = "linux")]
+#[path = "real_daemon_e2e/operator_confirm.rs"]
+mod operator_confirm;
+
 #[path = "real_daemon_e2e/turn_event_fetch.rs"]
 mod turn_event_fetch;
 
