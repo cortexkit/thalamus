@@ -2600,19 +2600,63 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn tools_wait_after_restart_keeps_reading_a_delayed_held_result() {
-        check_tools_wait_after_restart(false).await;
+        check_tools_wait_after_restart(RestartReply::Held).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn tools_wait_after_restart_keeps_reading_a_delayed_unanswered_result() {
-        check_tools_wait_after_restart(true).await;
+        check_tools_wait_after_restart(RestartReply::Unanswered).await;
     }
 
-    async fn check_tools_wait_after_restart(unanswered: bool) {
+    #[tokio::test(start_paused = true)]
+    async fn tools_wait_after_restart_does_not_ask_for_a_withdrawal_that_would_answer_unknown() {
+        check_tools_wait_after_restart(RestartReply::UnknownIfWithdrawn).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tools_wait_after_restart_expires_then_reports_a_late_result_as_a_notice() {
+        check_tools_wait_after_restart(RestartReply::Overdue).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tools_wait_after_restart_preserves_withdrawal_without_late_results() {
+        check_tools_wait_after_restart(RestartReply::NoLateResults).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tools_wait_after_restart_recovers_when_the_old_instance_observes_route_close() {
+        check_tools_wait_after_restart(RestartReply::RouteClosed).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tools_wait_after_restart_does_not_defer_a_scope_end() {
+        check_tools_wait_after_restart(RestartReply::ScopeEnded).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RestartReply {
+        Held,
+        Unanswered,
+        UnknownIfWithdrawn,
+        Overdue,
+        NoLateResults,
+        RouteClosed,
+        ScopeEnded,
+    }
+
+    async fn check_tools_wait_after_restart(case: RestartReply) {
         use crate::runner::store::tool_call_records::CallState;
         use std::time::Duration;
 
-        let mut f = request_fixture(json!({})).await;
+        let mut plan = crate::pi_head::open::tests::head_plan(false, false, false);
+        if case == RestartReply::Overdue {
+            use cortexkit_role_llm_runner::delivery_order::PlanSender;
+            plan["senders"] = json!([PlanSender::new("aft").with_idle_start()]);
+        }
+        let mut f = request_fixture(json!({"plan":plan})).await;
+        f.host
+            .held
+            .store(true, std::sync::atomic::Ordering::Release);
         let reference = owner().session_ref().unwrap();
         let key = "message/held-wait";
         let call = json!({"session_id":f.host.only(), "call_id":"held-wait",
@@ -2626,14 +2670,46 @@ mod tests {
             ("aft".into(), "bash".into()),
             json!({"held":{"reason":"running"}}),
         );
+        let unanswered = case != RestartReply::Held;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
         if unanswered {
             f.provider.execution_modes.lock().unwrap().push((
                 "aft".into(),
                 "bash".into(),
                 subc_protocol::manifest::ExecutionMode::Mutating,
             ));
-            *f.provider.tool_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
-            f.provider.late_results.lock().unwrap().insert("aft".into());
+            *f.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+            if case != RestartReply::NoLateResults {
+                f.provider.late_results.lock().unwrap().insert("aft".into());
+            }
+        }
+        let withdrawal = match case {
+            RestartReply::UnknownIfWithdrawn => Some("unknown_call"),
+            RestartReply::NoLateResults => Some("withdrawn"),
+            _ => None,
+        };
+        if let Some(answer) = withdrawal {
+            f.provider
+                .withdraw_replies
+                .lock()
+                .unwrap()
+                .insert("aft".into(), [Ok(json!({"answer":answer}))].into());
+        }
+        let route_close = match case {
+            RestartReply::RouteClosed => Some(subc_client_rs::RouteCloseReason::Restart),
+            RestartReply::ScopeEnded => Some(subc_client_rs::RouteCloseReason::ScopeEnded),
+            _ => None,
+        };
+        if let Some(reason) = route_close.clone() {
+            f.provider.tool_errors.lock().unwrap().insert(
+                ("aft".into(), "bash".into()),
+                [crate::native_tools::Outcome::unknown_with_route_end(
+                    "provider_route_closed",
+                    json!({"cause":"route_closed"}),
+                    Some(subc_client_rs::consumer::RouteEndReason::Daemon(reason)),
+                )]
+                .into(),
+            );
         }
         let outstanding = if unanswered {
             CallState::Dispatched
@@ -2659,10 +2735,37 @@ mod tests {
                         }) => waited.expect("the earlier instance must dispatch and hold the call")
                     }
                     assert_eq!(f.runner.tool_call_record(&reference, key).unwrap().unwrap().state, outstanding);
+                    if route_close.is_some() {
+                        f.runner.set_carry_containment(true);
+                        let drain = crate::drain::Drain::default();
+                        drain.set_runner(&f.runner);
+                        assert!(drain.on_draining(crate::drain::Notice {
+                            reason: subc_client_rs::RouteCloseReason::Restart,
+                            deadline: std::time::SystemTime::now() + Duration::from_secs(30),
+                            accepting: false,
+                        }).is_none());
+                        gate.add_permits(1);
+                        let (status, reply) = endpoint.exchange(endpoint.token(), TOOLS_WAIT, call.clone()).await;
+                        assert_eq!(status, StatusCode::OK, "{reply}");
+                        let saved = f.runner.tool_call_record(&reference, key).unwrap().unwrap();
+                        if case == RestartReply::ScopeEnded {
+                            assert_eq!(reply["result"]["code"], "provider_route_closed", "{reply}");
+                            assert_eq!(reply["result"]["detail"], json!({"cause":"route_closed"}));
+                            assert!(reply["result"].get("route_end").is_none());
+                            assert_eq!(saved.state, CallState::Done);
+                        } else {
+                            assert_eq!(reply, json!({"pending":true}));
+                            assert_eq!(saved.state, CallState::Dispatched);
+                            assert!(saved.outcome.is_none());
+                        }
+                    }
                 });
             }).join().unwrap();
         });
         crate::native_tools::end_late_feeds(&f.ledger);
+        if case == RestartReply::ScopeEnded {
+            return;
+        }
         tokio::task::yield_now().await;
         f.restart();
         let endpoint = endpoint_for(&f);
@@ -2678,11 +2781,62 @@ mod tests {
             }
         };
         tokio::pin!(answer);
-        tokio::select! {
-            answer = &mut answer => panic!("the provider has no result yet: {answer}"),
-            _ = tokio::time::sleep(Duration::from_secs(45)) => {}
+        let withdrawals = || {
+            f.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(module, body)| module == "aft" && body["name"] == "tool.withdraw")
+                .map(|(_, body)| body["arguments"]["call_key"].clone())
+                .collect::<Vec<_>>()
+        };
+        if case == RestartReply::NoLateResults {
+            let reply = tokio::time::timeout(Duration::from_secs(5), answer)
+                .await
+                .unwrap();
+            assert_eq!(reply["result"]["code"], "call_not_run", "{reply}");
+            assert_eq!(withdrawals(), vec![json!(key)]);
+            return;
         }
         let record = f.runner.tool_call_record(&reference, key).unwrap().unwrap();
+        let expired = if case == RestartReply::Overdue {
+            let remaining = Duration::from_millis(record.deadline_at - crate::now().0);
+            let deadline = tokio::time::Instant::now() + remaining;
+            let reply = tokio::time::timeout(remaining + Duration::from_secs(1), &mut answer)
+                .await
+                .expect("the stored reply deadline should end the wait");
+            assert!(tokio::time::Instant::now() >= deadline - Duration::from_millis(100));
+            assert_eq!(reply["result"]["code"], "result_lost", "{reply}");
+            assert_eq!(
+                f.runner
+                    .tool_call_record(&reference, key)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                CallState::Unknown
+            );
+            Some(reply)
+        } else {
+            tokio::select! {
+                answer = &mut answer => panic!("the provider has no result yet: {answer}"),
+                _ = tokio::time::sleep(Duration::from_secs(45)) => {}
+            }
+            None
+        };
+        assert!(
+            withdrawals().is_empty(),
+            "restart withdrew the outstanding call"
+        );
+        if unanswered {
+            assert!(f
+                .provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(module, body)| module == "aft" && body["name"] == "late_results"));
+        }
         let scope: crate::management::SessionScope = serde_json::from_str(&record.scope).unwrap();
         let owner = match &scope.owner {
             subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
@@ -2694,7 +2848,7 @@ mod tests {
             &scope.scope_ref,
             scope.epoch,
             format!("reserved:{}", crate::MODULE_ID),
-            key,
+            &record.provider_key,
             "held-wait-finished",
             1,
         )
@@ -2704,21 +2858,52 @@ mod tests {
             .lock()
             .unwrap()
             .push(serde_json::to_value(entry).unwrap());
-        let answer = tokio::time::timeout(Duration::from_millis(4002), answer)
+        let answer = if let Some(expired) = expired {
+            let session = f.runner.session(&reference).unwrap().unwrap().host.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if f.ledger
+                        .lock()
+                        .unwrap()
+                        .session_receipts(&session.id)
+                        .unwrap()
+                        .iter()
+                        .any(|receipt| {
+                            receipt.request.text.contains("[LATE TOOL RESULT]")
+                                && receipt.request.text.contains("AFTER RESTART")
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
             .await
-            .expect("TOOLS_WAIT must keep an inherited call at the waiting pace");
-        assert_eq!(
-            answer["result"]["result"]["content"][0]["text"], "AFTER RESTART",
-            "{answer}"
-        );
-        assert_eq!(
-            f.runner
-                .tool_call_record(&reference, key)
-                .unwrap()
-                .unwrap()
-                .dispatches,
-            1
-        );
+            .expect("a result after the deadline should reach the session only as a notice");
+            expired
+        } else {
+            let answer = tokio::time::timeout(Duration::from_millis(4002), answer)
+                .await
+                .expect("TOOLS_WAIT must keep an inherited call at the waiting pace");
+            assert_eq!(
+                answer["result"]["result"]["content"][0]["text"], "AFTER RESTART",
+                "{answer}"
+            );
+            let saved = f.runner.tool_call_record(&reference, key).unwrap().unwrap();
+            assert_eq!(saved.state, CallState::Done);
+            assert_eq!(saved.outcome.as_ref(), Some(&answer["result"]));
+            assert!(
+                f.ledger
+                    .lock()
+                    .unwrap()
+                    .late_entries("aft", &record.provider_key)
+                    .unwrap()
+                    .is_empty(),
+                "the accepted late entry must be consumed with the outcome"
+            );
+            answer
+        };
+        assert_eq!(record.dispatches, 1);
         assert_eq!(
             f.provider
                 .requests
@@ -2726,9 +2911,11 @@ mod tests {
                 .unwrap()
                 .iter()
                 .filter(|(module, body)| module == "aft" && body["name"] == "bash")
-                .count(),
-            1
+                .map(|(_, body)| body["call_key"].clone())
+                .collect::<Vec<_>>(),
+            vec![json!(key)]
         );
+        assert!(withdrawals().is_empty());
         assert_eq!(
             endpoint
                 .exchange(endpoint.token(), TOOLS_WAIT, call.clone())

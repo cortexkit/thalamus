@@ -511,13 +511,14 @@ fn call_failure(error: subc_client_rs::CallError) -> Outcome {
         // GOODBYE, not an advisory route.closed JSON push, retires the SDK route.
         // Keep its typed error code; an unlabelled end still means unknown outcome,
         // never permission to retry an in-flight tool call.
-        subc_client_rs::CallError::OutcomeUnknown(_) => Outcome::unknown(
+        subc_client_rs::CallError::OutcomeUnknown(_) => Outcome::unknown_with_route_end(
             error.code().unwrap_or("provider_route_closed"),
             json!({"cause": if error.outcome_cause() == Some(subc_client_rs::consumer::OutcomeUnknownCause::RouteEnded) {
                 "route_closed"
             } else {
                 "transport"
             }}),
+            error.close_reason().cloned(),
         ),
         _ => Outcome::unavailable(),
     }

@@ -2152,6 +2152,7 @@ pub struct Runner {
     host_parts: std::sync::atomic::AtomicBool,
     resume_after_restart: std::sync::atomic::AtomicBool,
     pub restart_shutdown: std::sync::atomic::AtomicBool,
+    restarting_with_hosts: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-seams"))]
     tool_versions_for_test: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-seams"))]
@@ -2546,6 +2547,7 @@ impl Runner {
             host_parts: std::sync::atomic::AtomicBool::new(HOST_PARTS),
             resume_after_restart: std::sync::atomic::AtomicBool::new(restart::RESUME_AFTER_RESTART),
             restart_shutdown: std::sync::atomic::AtomicBool::new(false),
+            restarting_with_hosts: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "test-seams"))]
             tool_versions_for_test: Default::default(),
             #[cfg(any(test, feature = "test-seams"))]

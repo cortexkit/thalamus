@@ -62,6 +62,9 @@ pub enum Outcome {
         message: String,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         detail: Value,
+        /// Local transport evidence, not part of the stored or host-visible result.
+        #[serde(skip)]
+        route_end: Option<subc_client_rs::consumer::RouteEndReason>,
     },
     /// The head tool lane must recover this call after the announced reconnect: from a
     /// result the provider kept for it, or by sending it again when the tool is safe to repeat.
@@ -71,10 +74,19 @@ pub enum Outcome {
 }
 impl Outcome {
     pub fn unknown(code: impl Into<String>, detail: Value) -> Self {
+        Self::unknown_with_route_end(code, detail, None)
+    }
+
+    pub fn unknown_with_route_end(
+        code: impl Into<String>,
+        detail: Value,
+        route_end: Option<subc_client_rs::consumer::RouteEndReason>,
+    ) -> Self {
         Self::OutcomeUnknown {
             code: code.into(),
             message: unknown_message(),
             detail,
+            route_end,
         }
     }
 
@@ -782,8 +794,8 @@ pub(crate) struct CallIdentity<'a> {
     /// A stop accepted since the host first claimed this key, even before the lane existed.
     pub cancelled: Option<&'a std::sync::Mutex<bool>>,
     pub upgrade: Option<&'a crate::runner::daemon_upgrade::Upgrade>,
-    /// Released when the host's answer is published, before sending a late notice.
-    pub late_ready: Option<Arc<tokio::sync::Notify>>,
+    /// A late notice can follow a published unknown answer, not an abandoned wait.
+    pub late_ready: Option<watch::Receiver<bool>>,
 }
 
 /// A call's durable record, as the lane running the call updates it.
@@ -989,7 +1001,7 @@ struct CatalogCacheKey {
     preset: Option<String>,
     params_digest: String,
 }
-fn catalog_request(selection: &Selection) -> CatalogRequest {
+pub(crate) fn catalog_request(selection: &Selection) -> CatalogRequest {
     let mut request = CatalogRequest::new(selection.params.clone().unwrap_or_default());
     if let Some(preset) = &selection.preset {
         request = request.with_preset(preset);
@@ -1082,6 +1094,28 @@ pub(crate) async fn probe_plan_catalog(
     )
     .await?;
     Ok(answer.catalog_digest)
+}
+
+/// A session-scoped catalog probe for the provider of an inherited call. Unlike
+/// `role.describe`, this checks whether the catalog opts that session into late results.
+pub(crate) async fn catalog_has_late_results(
+    provider: &Arc<dyn Provider>,
+    module: &str,
+    bind: &subc_protocol::BindIdentity,
+    scope: &crate::management::SessionScope,
+    request: CatalogRequest,
+) -> bool {
+    tokio::time::timeout(
+        Duration::from_millis(DISCOVERY_MS),
+        fetch_catalog_inner::<CatalogAnswer>(provider, module, bind, scope, request, true),
+    )
+    .await
+    .is_ok_and(|answer| {
+        answer.is_ok_and(|catalog| {
+            catalog
+                .declares(cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS)
+        })
+    })
 }
 
 async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(

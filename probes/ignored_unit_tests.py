@@ -310,6 +310,7 @@ LOCAL_HOST_BINARY = {
     # The same setup: a tool call held by its provider when the module stops is answered
     # from its durable record after the module comes back, and reaches the provider once.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_held_tool_call_survives_a_module_restart",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_recovers_an_unanswered_tool_after_restart",
     # The same setup: with the module away mid-run, the head holds the run's next model
     # request until a module instance has adopted it again; an unattached managed head
     # runs no agent, whether its attach is still unanswered or was refused.

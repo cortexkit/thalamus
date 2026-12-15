@@ -852,6 +852,12 @@ async fn check_restarted_held_call_waiting_pace(reads_fail: bool, unanswered: bo
             .lock()
             .unwrap()
             .insert("aft".into());
+        hosted
+            .provider
+            .withdraw_replies
+            .lock()
+            .unwrap()
+            .insert("aft".into(), [Ok(json!({"answer":"unknown_call"}))].into());
     }
     let outstanding = if unanswered {
         CallState::Dispatched
@@ -944,6 +950,13 @@ async fn check_restarted_held_call_waiting_pace(reads_fail: bool, unanswered: bo
     );
     assert_eq!(hosted.runs("bash"), 1);
     assert_eq!(hosted.record(key).unwrap().dispatches, 1);
+    assert!(!hosted
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, body)| body["name"] == "tool.withdraw"));
     // Replaying a completed call still reads the durable answer, not the provider.
     assert_eq!(
         hosted.call_on(&restarted, ToolOp::Execute, &call).await,

@@ -1896,6 +1896,155 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
     watcher.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_recovers_an_unanswered_tool_after_restart() {
+    use crate::runner::store::tool_call_records::CallState;
+    let mut rig = rig().await;
+    let original = open_tests::provider(&rig.f);
+    let bash = ("aft".into(), "bash".into());
+    original.late_results.lock().unwrap().insert("aft".into());
+    original.execution_modes.lock().unwrap().push((
+        "aft".into(),
+        "bash".into(),
+        subc_protocol::manifest::ExecutionMode::Mutating,
+    ));
+    original
+        .tool_replies
+        .lock()
+        .unwrap()
+        .insert(bash.clone(), json!({}));
+    original.tool_errors.lock().unwrap().insert(
+        bash,
+        [crate::native_tools::Outcome::unknown_with_route_end(
+            "provider_route_closed",
+            json!({"cause":"route_closed"}),
+            Some(subc_client_rs::consumer::RouteEndReason::Daemon(
+                subc_client_rs::RouteCloseReason::Restart,
+            )),
+        )]
+        .into(),
+    );
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *original.tool_gate.lock().unwrap() = Some(gate.clone());
+    let hosted = rig.start().await;
+    let pi = read_identity(running_pid(&rig.data).unwrap())
+        .unwrap()
+        .unwrap();
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let reference = rig.reference();
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({
+            "send_id":"waiting-restart", "prompt":"TOOL_TURN waits across a restart",
+        }),
+    )
+    .await;
+    let sent = || {
+        original
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(module, body)| module == "aft" && body["name"] == "bash")
+            .map(|(_, body)| body.clone())
+    };
+    until("the unanswered bash dispatch", 30, &rig.stderr, || {
+        sent().is_some()
+    })
+    .await;
+    let sent = sent().unwrap();
+    let key = sent["call_key"].as_str().unwrap();
+    let record = runner.tool_call_record(&reference, key).unwrap().unwrap();
+    assert_eq!(record.state, CallState::Dispatched);
+    assert_eq!(record.provider_key, key);
+    let scope: crate::management::SessionScope = serde_json::from_str(&record.scope).unwrap();
+
+    runner.set_carry_containment(true);
+    runner.set_restarting_with_hosts(true);
+    gate.add_permits(1);
+    let reply = open_tests::head_request(
+        &rig.f.endpoint,
+        &rig.session,
+        crate::bridge::shim_v4::PI_TOOLS_WAIT,
+        json!({"session_id":rig.session,"call_id":sent["tool_call_id"],"call_key":key}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply, json!({"pending":true}));
+    drop(runner);
+    rig.go_away(hosted).await;
+
+    let rebound = open_tests::provider(&rig.f);
+    rebound.late_results.lock().unwrap().insert("aft".into());
+    rebound
+        .withdraw_replies
+        .lock()
+        .unwrap()
+        .insert("aft".into(), [Ok(json!({"answer":"unknown_call"}))].into());
+    let hosted = rig.come_back().await;
+    let asks = || {
+        rebound
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(module, body)| module == "aft" && body["name"] == "late_results")
+    };
+    until(
+        "the rebound provider's late-results read",
+        30,
+        &rig.stderr,
+        asks,
+    )
+    .await;
+    let subc_protocol::Principal::Reserved { module_id } = scope.owner else {
+        panic!("the provider call didn't use a reserved scope owner");
+    };
+    let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
+        "result",
+        format!("reserved:{module_id}"),
+        &scope.scope_ref,
+        scope.epoch,
+        format!("reserved:{}", crate::MODULE_ID),
+        key,
+        "settled-after-rebind",
+        crate::now().0,
+    )
+    .with_result(json!({"content":[{"type":"text","text":"PI_RESULT_AFTER_REBIND"}]}));
+    rebound
+        .late
+        .lock()
+        .unwrap()
+        .push(serde_json::to_value(entry).unwrap());
+    rig.requested("PI_RESULT_AFTER_REBIND").await;
+    let runner = open_tests::runner(&rig.f);
+    let status = ended(&runner, &core, &turn["run_id"], 30).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let calls = |provider: &crate::runner::test_fakes::FakeProvider| {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| {
+                module == "aft" && matches!(body["name"].as_str(), Some("bash" | "tool.withdraw"))
+            })
+            .map(|(_, body)| body.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(calls(&original), vec![sent]);
+    assert!(calls(&rebound).is_empty());
+    assert_eq!(
+        read_identity(running_pid(&rig.data).unwrap()).unwrap(),
+        Some(pi)
+    );
+    hosted.shutdown().await;
+}
+
 /// A send naming another model than the session's selection has Pi switch to it over
 /// RPC before its prompt goes out, for that run only: the model call names the send's
 /// model, and a later send naming none runs under the selection again.

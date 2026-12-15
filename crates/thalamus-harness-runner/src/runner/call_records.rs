@@ -203,6 +203,50 @@ impl Runner {
         self.settle_tool_call_inner(session_ref, key, incarnation, dispatches, outcome, false)
     }
 
+    /// A kept host can receive the inherited result only while the original dispatch
+    /// is still unanswered. In particular, don't replace a direct reply or a seal.
+    pub(crate) fn settle_kept_tool_call(
+        &self,
+        session_ref: &str,
+        record: &store::tool_call_records::ToolCallRecord,
+        outcome: Option<&Value>,
+    ) -> Result<bool, Error> {
+        use store::tool_call_records::CallState;
+        self.store.write(session_ref, |tx| {
+            if self.shutdown_tools.fenced()
+                && outcome.is_none_or(|outcome| outcome["outcome"] == "outcome_unknown")
+            {
+                return Ok(false);
+            }
+            if !tx
+                .tool_call_record(&record.call_key)?
+                .is_some_and(|current| {
+                    current.state == CallState::Dispatched
+                        && current.withdrawal_retry_at().is_none()
+                })
+            {
+                return Ok(false);
+            }
+            let now = crate::now().0;
+            match outcome {
+                Some(outcome) => self.settle_call_in(
+                    tx,
+                    &record.call_key,
+                    &record.incarnation,
+                    record.dispatches,
+                    outcome,
+                    now,
+                ),
+                None => tx.lose_tool_call(
+                    &record.call_key,
+                    &record.incarnation,
+                    record.dispatches,
+                    now,
+                ),
+            }
+        })
+    }
+
     /// Record an unknown result the accepting drain is about to give to the host.
     /// An unanswered dispatch instead stays open, so sealing the run can interrupt it.
     pub(crate) fn settle_shutdown_tool_call(
@@ -400,6 +444,25 @@ impl Runner {
     pub(crate) fn runs_on(&self, session_ref: &str, host: &Arc<dyn host::Host>) -> bool {
         matches!(self.session(session_ref), Ok(Some(record))
             if self.host_for(&record).is_ok_and(|own| std::ptr::addr_eq(Arc::as_ptr(own), Arc::as_ptr(host))))
+    }
+
+    /// Record the latest drain reason before the daemon retires the provider routes.
+    pub fn set_restarting_with_hosts(&self, restarting: bool) {
+        self.restarting_with_hosts
+            .store(restarting, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn restarting_with_held_session(&self, reference: &str) -> bool {
+        self.restarting_with_hosts
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.carry_containment()
+            && self.resume_after_restart()
+            && self.session(reference).is_ok_and(|session| {
+                session.is_some_and(|session| {
+                    self.host_for(&session)
+                        .is_ok_and(|host| host.holder_managed(session.content.as_ref()))
+                })
+            })
     }
 
     /// The host registered for `harness`'s sessions, if one is.

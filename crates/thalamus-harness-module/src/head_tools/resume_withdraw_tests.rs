@@ -277,12 +277,10 @@ async fn inherited_dispatch_does_not_collect_a_late_result_before_custody_is_kno
     assert_inherited_dispatch_stays_fenced(&hosted, &record).await;
 }
 
-/// A host that asks again for an inherited unanswered call outlived the restart (a run the
-/// restart cut has no host left to ask), so the call is taken up at that ask as startup
-/// took it up before restart resume: one that changes things is withdrawn from its
-/// provider and answered that it did not run, and it never runs.
+/// With no late-results declaration, the kept host still uses withdrawal to learn
+/// whether its inherited call ran.
 #[tokio::test(start_paused = true)]
-async fn a_host_asking_again_for_an_inherited_dispatch_has_it_withdrawn() {
+async fn a_host_asking_again_for_an_inherited_dispatch_without_a_feed_has_it_withdrawn() {
     let hosted = hosted().await;
     let call = bash("call_asked_again", json!({"command":"touch notes"}));
     let record = seed(&hosted, &call, &scope(&hosted));

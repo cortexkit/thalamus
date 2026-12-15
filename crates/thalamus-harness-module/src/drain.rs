@@ -167,14 +167,15 @@ struct State {
 }
 
 impl State {
-    fn fence_shutdown(&self) -> Option<crate::runner::shutdown_tools::Settle> {
-        let notice = self
-            .notice
-            .as_ref()
-            .filter(|n| n.reason == RouteCloseReason::DaemonShutdown)?;
-        self.runner
-            .upgrade()?
-            .begin_daemon_shutdown(notice.accepting)
+    fn apply_notice(&self) -> Option<crate::runner::shutdown_tools::Settle> {
+        let notice = self.notice.as_ref()?;
+        let runner = self.runner.upgrade()?;
+        runner.set_restarting_with_hosts(notice.reason == RouteCloseReason::Restart);
+        if notice.reason == RouteCloseReason::DaemonShutdown {
+            runner.begin_daemon_shutdown(notice.accepting)
+        } else {
+            None
+        }
     }
 }
 
@@ -194,7 +195,7 @@ impl Drain {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.runner = Arc::downgrade(runner);
         // A notice before the runner was attached had no calls to wait for.
-        state.fence_shutdown();
+        state.apply_notice();
     }
 
     /// Record the notice and fence new tool calls on daemon shutdown. The caller waits
@@ -213,7 +214,7 @@ impl Drain {
             "the daemon is draining this module");
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.notice = Some(notice);
-        let settlement = state.fence_shutdown();
+        let settlement = state.apply_notice();
         self.noticed.send_replace(true);
         settlement
     }

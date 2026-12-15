@@ -541,12 +541,13 @@ pub async fn deliver_uncertain_notice(
     call: HandedBack,
     source: Option<Arc<dyn LateSource>>,
     target: NoticeTarget,
-    ready: Option<Arc<tokio::sync::Notify>>,
+    ready: Option<tokio::sync::watch::Receiver<bool>>,
     withdrawal: impl std::future::Future<Output = Outcome>,
 ) {
     const NOTICE_WINDOW: Duration = Duration::from_secs(300);
     let key = &call.call.call_key;
     let deliver = async {
+        let mut ready = ready;
         let from_feed = async {
             let waiter = source.map(|source| late_waiter(&ledger, &call.provider, key, source));
             loop {
@@ -566,12 +567,25 @@ pub async fn deliver_uncertain_notice(
                 }
             }
         };
+        // If the old instance leaves the dispatch for restart recovery, the late
+        // entry belongs to the rebound host's tool wait, not to this notice.
+        let abandoned = async {
+            if let Some(ready) = &mut ready {
+                if ready.wait_for(|published| *published).await.is_err() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
         let outcome = tokio::select! {
             outcome = from_feed => outcome,
             outcome = withdrawal => outcome,
+            _ = abandoned => return,
         };
-        if let Some(ready) = ready {
-            ready.notified().await;
+        if let Some(mut ready) = ready {
+            if ready.wait_for(|published| *published).await.is_err() {
+                return;
+            }
         }
         let (_, body) = notice_content(&bounded_late(outcome));
         let notice = ProviderNotice {

@@ -6,8 +6,8 @@
 //! A call an earlier run of the module sent lost its provider's direct answer with that
 //! run. An accepted withdrawal resumes first. Otherwise a held call waits for its result
 //! on the provider's late-results feed. A tool declared `pure` when sent may be sent
-//! again under a new key. For any other unanswered dispatch, ask its provider to
-//! withdraw it before waiting on the feed.
+//! again under a new key. A kept host can wait on a declared feed for any other
+//! unanswered dispatch instead of asking its provider to withdraw it.
 use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::{
@@ -266,14 +266,15 @@ fn instant_at(at: u64) -> Instant {
     Instant::now() + Duration::from_millis(at.saturating_sub(crate::now().0))
 }
 
-/// A route the late-results feed of `provider` can be read through for the session
-/// `reference`: the session's own, under its scope as it is now. A call's own result is
-/// still told apart by the scope it was sent under.
+/// A session-scoped route for the provider's feed. A kept host recovers its unanswered
+/// call under the original scope. Other readers can use the current scope for the route
+/// but still match the result against the scope recorded on the call.
 fn late_source(
     runner: &Runner,
     reference: &str,
     provider: &str,
     sent_under: &SessionScope,
+    use_sent_scope: bool,
 ) -> Option<Arc<dyn LateSource>> {
     let plans = runner.plan_provider()?;
     let session = runner.session(reference).ok().flatten()?;
@@ -281,7 +282,9 @@ fn late_source(
     let scope = session
         .launch
         .scope
-        .clone()
+        .as_ref()
+        .filter(|_| !use_sent_scope)
+        .cloned()
         .unwrap_or_else(|| sent_under.clone());
     Some(Arc::new(RouteSource::opening(
         plans,
@@ -441,6 +444,7 @@ enum Resend {
 #[derive(Clone, Copy)]
 pub enum Recovery {
     Restart,
+    KeptHost,
     Upgrade { late_results: bool },
 }
 
@@ -452,6 +456,7 @@ impl Recovery {
         record: &ToolCallRecord,
     ) -> Result<bool, crate::Error> {
         match self {
+            Self::KeptHost => runner.settle_kept_tool_call(reference, record, None),
             Self::Restart => runner.lose_tool_call(
                 reference,
                 &record.call_key,
@@ -755,9 +760,9 @@ impl HeadTools {
         // An earlier run of the module sent the call, and startup left it alone while it
         // couldn't tell whether the host outlived the restart: a run the restart cut has
         // its unanswered calls settled by the cut's seal instead (`Runner::seal_restart_cut`).
-        // A host asking for the call again did outlive it, so the call is taken up now as
-        // startup took it up before restart resume: a read-only call is resent below, any
-        // other is withdrawn from its provider here.
+        // A host asking for the call again did outlive it. Recover a non-Pure call
+        // from the original provider's feed if it declares one; otherwise keep the
+        // withdrawal fallback. A Pure call can still be resent below.
         if self.runner.resume_after_restart()
             && record.state == CallState::Dispatched
             && !pure(record)
@@ -955,7 +960,7 @@ impl HeadTools {
                 deadline: sent.deadline,
                 handed_back: Default::default(),
             });
-            let late_ready = Arc::new(tokio::sync::Notify::new());
+            let (late_published, late_ready) = watch::channel(false);
             let execute = async {
                 let position = runner
                     .model_tool_position(&sent.reference, &sent.key, &sent.call)
@@ -997,7 +1002,7 @@ impl HeadTools {
                     log: Some(log.clone()),
                     cancelled: Some(&sent.cancelled),
                     upgrade: Some(&runner.daemon_upgrade),
-                    late_ready: Some(late_ready.clone()),
+                    late_ready: Some(late_ready),
                 };
                 match &sent.remote {
                     Some((provider, route)) => {
@@ -1031,6 +1036,35 @@ impl HeadTools {
             // Keep it until recording the outcome and taking the provider's stored
             // late result can commit together.
             let outcome = prior_outcome.into_inner().unwrap().unwrap_or(outcome);
+            if matches!(
+                &outcome,
+                Outcome::OutcomeUnknown {
+                    route_end: Some(subc_client_rs::consumer::RouteEndReason::Daemon(
+                        subc_client_rs::RouteCloseReason::Restart,
+                    )),
+                    ..
+                }
+            ) && publish_by.is_none()
+                && !sent.pure
+                && !*sent.cancelled.lock().unwrap()
+                && runner.restarting_with_held_session(&sent.reference)
+                && runner
+                    .tool_call_record(&sent.reference, &sent.key)
+                    .is_ok_and(|record| {
+                        record.is_some_and(|record| {
+                            record.state == CallState::Dispatched
+                                && record.incarnation == sent.incarnation
+                                && record.dispatches == sent.dispatches
+                                && record.withdrawal_retry_at().is_none()
+                                && lane.has_late_results(&record.provider)
+                        })
+                    })
+            {
+                // Leave the dispatch for the rebound host. Don't wake the old late
+                // notice task: the provider's entry still belongs to the tool call.
+                let _ = settled.send(Some(json!({"pending": true})));
+                return;
+            }
             if matches!(outcome, Outcome::UpgradeCutoff) {
                 if let Some(tools) = tools.upgrade() {
                     tools
@@ -1097,7 +1131,7 @@ impl HeadTools {
                 runner.plan_call_cancelled(&sent.reference, &sent.key);
             }
             let _ = settled.send(Some(answer));
-            late_ready.notify_one();
+            late_published.send_replace(true);
             if let Some(deadline) = publish_by.filter(|_| committed == Some(true)) {
                 runner
                     .wait_for_shutdown_result_journal(&sent.reference, &sent.key, deadline)
@@ -1527,7 +1561,7 @@ impl HeadTools {
         match recovery.lose(&self.runner, reference, record) {
             Ok(true) => {
                 let _ = settled.send(Some(match recovery {
-                    Recovery::Restart => lost(),
+                    Recovery::Restart | Recovery::KeptHost => lost(),
                     Recovery::Upgrade { .. } => json!({"result": daemon_upgrade::unknown()}),
                 }));
                 Some(true)
@@ -1565,7 +1599,8 @@ impl HeadTools {
         let Some(handle) = session.host.clone() else {
             return Resend::Impossible(settled);
         };
-        if let Some(source) = late_source(&self.runner, reference, &record.provider, &scope) {
+        if let Some(source) = late_source(&self.runner, reference, &record.provider, &scope, false)
+        {
             read_late_once(&self.ledger, &record.provider, source, LATE_CHECK).await;
         }
         if let Some(result) = stored_late_result(
@@ -1791,10 +1826,9 @@ impl HeadTools {
     }
 
     /// Take up `record`, an unanswered call an earlier run of the module sent (or whose
-    /// withdrawal it left `pending`): resend it if it is read-only, otherwise ask its
-    /// provider to withdraw it, and settle its record with the outcome. Answers the
-    /// channel the outcome comes on, or `None` when this instance already waits on the
-    /// call or the key couldn't be claimed.
+    /// withdrawal it left `pending`). A kept host can wait on a declared feed instead
+    /// of asking the provider to withdraw. The key stays claimed until the task settles
+    /// or releases it, so concurrent polls share one recovery task.
     fn take_up_inherited(
         self: &Arc<Self>,
         reference: String,
@@ -1825,6 +1859,23 @@ impl HeadTools {
                 if taken_up != Some(true) {
                     tools.release(&map_key, &answer);
                 }
+            } else if !pending
+                && record.state == CallState::Dispatched
+                && tools.runner.resume_after_restart()
+                && tools.inherited_late_results(&reference, &record).await
+            {
+                let target = tools.notice_target(&reference);
+                await_late(
+                    tools.runner.clone(),
+                    tools.ledger.clone(),
+                    tools.carrier,
+                    reference,
+                    record,
+                    settled,
+                    Recovery::KeptHost,
+                    target,
+                )
+                .await;
             } else {
                 tools
                     .resume_unanswered(reference, record, settled, Recovery::Restart)
@@ -1832,6 +1883,46 @@ impl HeadTools {
             }
         });
         Some(waiting)
+    }
+
+    async fn inherited_late_results(&self, reference: &str, record: &ToolCallRecord) -> bool {
+        let (Some(provider), Ok(Some(session)), Ok(scope)) = (
+            self.runner.plan_provider(),
+            self.runner.session(reference),
+            serde_json::from_str::<SessionScope>(&record.scope),
+        ) else {
+            return false;
+        };
+        // A routed tool uses its owning selection's preset and parameters, but the
+        // catalog request goes to the provider that actually received the call.
+        let owner = if record.remote_route().is_some() {
+            session
+                .registrations
+                .iter()
+                .find(|registration| registration.names.contains(&record.tool))
+                .map_or(record.provider.as_str(), |registration| {
+                    &registration.module_id
+                })
+        } else {
+            &record.provider
+        };
+        let request = session
+            .launch
+            .selections
+            .iter()
+            .find(|selection| selection.module_id == owner)
+            .map(crate::native_tools::catalog_request)
+            .unwrap_or_else(|| {
+                cortexkit_role_tool_provider::catalog::CatalogRequest::new(Default::default())
+            });
+        crate::native_tools::catalog_has_late_results(
+            &provider,
+            &record.provider,
+            &session.session_bind().identity,
+            &scope,
+            request,
+        )
+        .await
     }
 
     /// Wait again for the late result of every call an earlier run of the module handed
@@ -1856,6 +1947,7 @@ impl HeadTools {
                 &waiting.session_ref,
                 &waiting.call.provider,
                 &waiting.call.scope,
+                false,
             ) else {
                 continue;
             };
@@ -1888,8 +1980,8 @@ impl HeadTools {
     }
 }
 
-/// Write the recovered answer before waking the waiter; a failed write must not send
-/// another provider request or leave the host waiting without its answer.
+/// Write the recovered answer before waking the waiter. Return whether this task
+/// committed it, rather than finding the answer already recorded by another task.
 async fn settle_recovered(
     runner: &Runner,
     reference: &str,
@@ -1897,13 +1989,16 @@ async fn settle_recovered(
     settled: &watch::Sender<Option<Value>>,
     outcome: Option<&Outcome>,
     recovery: Recovery,
-) {
+) -> bool {
     let outcome = outcome.map(outcome_json);
     let committed =
         write_outcome(
             &record.call_key,
             instant_at(record.deadline_at),
             || match &outcome {
+                Some(outcome) if matches!(recovery, Recovery::KeptHost) => {
+                    runner.settle_kept_tool_call(reference, record, Some(outcome))
+                }
                 Some(outcome) => runner.settle_tool_call(
                     reference,
                     &record.call_key,
@@ -1915,16 +2010,23 @@ async fn settle_recovered(
             },
         )
         .await;
-    let answer = recorded_answer(runner, reference, &record.call_key).unwrap_or_else(|| {
-        match (committed, outcome) {
-            (Some(false), _) | (_, None) => match recovery {
-                Recovery::Restart => lost(),
-                Recovery::Upgrade { .. } => json!({"result": daemon_upgrade::unknown()}),
-            },
-            (_, Some(outcome)) => json!({"result": outcome}),
+    let recorded = recorded_answer(runner, reference, &record.call_key);
+    if matches!(recovery, Recovery::KeptHost) {
+        // A kept host can retry its wait. Never hand it an outcome that isn't durable.
+        if let Some(answer) = recorded {
+            let _ = settled.send(Some(answer));
         }
+        return committed == Some(true);
+    }
+    let answer = recorded.unwrap_or_else(|| match (committed, outcome) {
+        (Some(false), _) | (_, None) => match recovery {
+            Recovery::Restart | Recovery::KeptHost => lost(),
+            Recovery::Upgrade { .. } => json!({"result": daemon_upgrade::unknown()}),
+        },
+        (_, Some(outcome)) => json!({"result": outcome}),
     });
     let _ = settled.send(Some(answer));
+    committed == Some(true)
 }
 
 /// Wait for the late result of `record`'s call, which an earlier run of the module sent,
@@ -1946,7 +2048,12 @@ pub async fn await_late(
     // A held call's answer is its provider's terminal late entry, and the provider owns
     // when that comes (a person may take minutes to consent), so while the feed can be
     // read only a call still `dispatched` gives up at its deadline.
-    let deadline = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
+    let kept = matches!(recovery, Recovery::KeptHost);
+    let deadline = instant_at(if kept {
+        record.deadline_at
+    } else {
+        record.deadline_at.saturating_sub(RELAY_MARGIN_MS)
+    });
     let lapses = (record.state == CallState::Dispatched).then_some(deadline);
     let overdue = async {
         match lapses {
@@ -1958,14 +2065,29 @@ pub async fn await_late(
     let scope = serde_json::from_str::<SessionScope>(&record.scope).ok();
     let source = scope
         .as_ref()
-        .and_then(|scope| late_source(&runner, &reference, &record.provider, scope));
+        .and_then(|scope| late_source(&runner, &reference, &record.provider, scope, kept));
     if scope.is_none() || source.is_none() {
         tracing::info!(target: "head_tools", session = %reference, provider = %record.provider,
             call_key = %record.call_key,
             reason = if scope.is_none() { "missing_scope" } else { "missing_source" },
             "an inherited call cannot attach to its provider's late-results feed");
     }
+    let stored = |scope: &SessionScope| {
+        stored_late_result(
+            &ledger,
+            &record.provider,
+            &record.provider_key,
+            scope,
+            carrier,
+        )
+    };
+    let local = if kept {
+        scope.as_ref().and_then(stored)
+    } else {
+        None
+    };
     let result = match (scope, source) {
+        _ if local.is_some() => local,
         _ if matches!(
             recovery,
             Recovery::Upgrade {
@@ -1978,13 +2100,7 @@ pub async fn await_late(
         (Some(scope), Some(source)) => {
             let waiter = late_waiter(&ledger, &record.provider, &record.provider_key, source);
             loop {
-                if let Some(result) = stored_late_result(
-                    &ledger,
-                    &record.provider,
-                    &record.provider_key,
-                    &scope,
-                    carrier,
-                ) {
+                if let Some(result) = stored(&scope) {
                     break Some(result);
                 }
                 tokio::select! {
@@ -1995,7 +2111,7 @@ pub async fn await_late(
         }
         // The feed can't be read for the session any more, so no answer can arrive, held
         // or not: the answer is lost at the deadline.
-        _ if matches!(recovery, Recovery::Restart) => {
+        _ if kept || matches!(recovery, Recovery::Restart) => {
             tokio::time::sleep_until(deadline).await;
             None
         }
@@ -2020,7 +2136,7 @@ pub async fn await_late(
         }
         None => None,
     };
-    settle_recovered(
+    let committed = settle_recovered(
         &runner,
         &reference,
         &record,
@@ -2030,6 +2146,7 @@ pub async fn await_late(
     )
     .await;
     if missing
+        && (!kept || committed)
         && !matches!(
             recovery,
             Recovery::Upgrade {
@@ -2061,7 +2178,7 @@ fn watch_recovered_late(
     let Ok(scope) = serde_json::from_str::<SessionScope>(&record.scope) else {
         return;
     };
-    let source = late_source(runner, reference, &record.provider, &scope);
+    let source = late_source(runner, reference, &record.provider, &scope, false);
     let call = HandedBack {
         call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
             carrier,

@@ -670,7 +670,7 @@ impl HeadTools {
         // result, which decides how a queued send may go out (`runner::dispatched_calls`).
         runner.plan_call_dispatched(&reference, &key);
         tokio::spawn(async move {
-            let late_ready = Arc::new(tokio::sync::Notify::new());
+            let (late_published, late_ready) = tokio::sync::watch::channel(false);
             let dispatch = |module: &str, pin: &str| {
                 transport
                     .record_call_dispatch(&reference, &key, module, pin)
@@ -689,7 +689,7 @@ impl HeadTools {
                         log: None,
                         cancelled: Some(&cancelled),
                         upgrade: Some(&runner.daemon_upgrade),
-                        late_ready: Some(late_ready.clone()),
+                        late_ready: Some(late_ready),
                     },
                     args,
                 )
@@ -710,7 +710,7 @@ impl HeadTools {
             drop(move_activity);
             let known = crate::runner::shutdown_tools::known(&result);
             let _ = settled.send(Some(json!({"result": result})));
-            late_ready.notify_one();
+            late_published.send_replace(true);
             // Make the answer available before the shutdown wait can report readiness.
             dispatch_guard.finished(known, false);
             // The host collects the answer with its next request; one it never asks for
