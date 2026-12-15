@@ -263,7 +263,10 @@ pub(super) async fn observe(
         .to_owned();
     let capture =
         std::env::var_os("KIT_BLOCK_ORDER_CAPTURE").filter(|_| name == "block_order_storage");
-    let hold_for_capture = subject.host == Host::ClaudeCode && capture.is_some();
+    let declared_capture = std::env::var_os("KIT_BLOCK_ORDER_DECLARED_CAPTURE")
+        .filter(|_| name == "block_order_storage");
+    let hold_for_capture =
+        subject.host == Host::ClaudeCode && (capture.is_some() || declared_capture.is_some());
     // OpenCode 2 stores its assistant and tool result together, after the tool
     // returns. Claude Code can replay the stored call while it is still running.
     if !hold_for_capture {
@@ -308,6 +311,12 @@ pub(super) async fn observe(
         replays.push(unstored_reset(subject, handle, &opts).await?);
         if subject.resets_stored_messages() {
             replays.extend(stored_reset(subject, handle, &opts).await?);
+        }
+    }
+    if let Some(directory) = declared_capture {
+        capture_declared(&route, subject.host, &observed, directory.into()).await?;
+        if hold_for_capture && capture.is_none() {
+            subject.release_tool_call(&arguments).await?;
         }
     }
     if let Some(directory) = capture {
@@ -383,6 +392,52 @@ pub(super) async fn observe(
         }
     }
     Ok(Observation::new(live_events(&frames), observed, replays))
+}
+
+async fn capture_declared(
+    route: &Route,
+    host: Host,
+    stored: &StoredMessage,
+    dir: std::path::PathBuf,
+) -> Result<(), HarnessError> {
+    if std::env::var_os("THALAMUS_TEST_BLOCK_ORDER").is_some() {
+        return Err(error(
+            "declared samples must not use the test declaration switch",
+        ));
+    }
+    let describe = request(route, "role.describe", json!({})).await?;
+    if !describe["capabilities"]
+        .as_array()
+        .is_some_and(|groups| groups.iter().any(|group| group == "block_order"))
+    {
+        return Err(error("the runner did not declare block_order"));
+    }
+    // Request just the ordered assistant entry, leaving out earlier prompt or
+    // system rows (Pi's system row describes the fixture's working directory).
+    let read = request(
+        route,
+        "session.read",
+        json!({"from_ordinal":stored.entry.ordinal,"limit":1,
+            "include_display_facts":true,"media":"descriptors"}),
+    )
+    .await?;
+    let page: ReadPage = serde_json::from_value(read.clone()).map_err(error)?;
+    if page.messages.len() != 1
+        || page.messages[0].mid != stored.entry.mid
+        || page.messages[0].part_orders.is_empty()
+    {
+        return Err(error(
+            "the sample read did not return the ordered assistant entry",
+        ));
+    }
+    std::fs::create_dir_all(&dir).map_err(error)?;
+    for (name, value) in [("role.describe", describe), ("session.read", read)] {
+        let output = dir.join(format!("{}-{name}.json", host.harness()));
+        let mut bytes = serde_json::to_vec_pretty(&value).map_err(error)?;
+        bytes.push(b'\n');
+        std::fs::write(output, bytes).map_err(error)?;
+    }
+    Ok(())
 }
 
 async fn completed_read(route: &Route, frames: &[Value]) -> Result<Value, HarnessError> {
