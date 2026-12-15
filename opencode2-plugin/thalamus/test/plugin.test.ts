@@ -706,6 +706,23 @@ test("a prompt's admission hands the auth plugin its run's cache policy before t
   assert.deepEqual(handle.cache(), policy);
 });
 
+test("a steer keeps the account's chosen tier, a new turn clears it", async () => {
+  const { rememberChosenTier, tierFrame } = await import("../service-tier.ts");
+  const sessionID = "ses_speed_prompt";
+  const ctx = context();
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
+  const frame = () => ({ sessionID, kind: "primary", model: { providerID: "openai", id: "gpt-5.5" }, frame: '{"type":"response.create"}' }) as Parameters<typeof tierFrame>[0];
+  rememberChosenTier(sessionID, "gpt-5.5", "fast");
+  await thalamus.prompt(ctx, prompted({ sessionID, prompt: { text: "steer" }, metadata: { [DELIVERY_KEY]: { mode: "steer" } } }));
+  const joined = frame();
+  tierFrame(joined);
+  assert.equal(JSON.parse(joined.frame).service_tier, "priority");
+  await thalamus.prompt(ctx, prompted({ sessionID, prompt: { text: "new" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } }));
+  const fresh = frame();
+  tierFrame(fresh);
+  assert.equal(fresh.frame, '{"type":"response.create"}');
+});
+
 test("a request's cache policy reaches the routing accessor, and a plan tool call running in the module is a tool wait", async () => {
   const ctx = context();
   const policy = { ttl: "long", keep_warm: "auto" };

@@ -1946,9 +1946,9 @@ export function createThalamus({
   // such hooks, so this holds for every session the module hosts; admitting the prompt
   // just above needs the module anyway.
   async function prompt(ctx: HostContext, event: SessionPrompt) {
-    clearChosenTier(event.sessionID);
     await admit(ctx, event.sessionID);
-    const delivery = event?.metadata?.[DELIVERY_KEY] as { run_id?: unknown } | undefined;
+    const delivery = event?.metadata?.[DELIVERY_KEY] as { mode?: unknown; run_id?: unknown } | undefined;
+    if (delivery?.mode !== "steer" && event.delivery !== "steer") clearChosenTier(event.sessionID);
     if (typeof delivery?.run_id === "string") {
       forkRuns.set(event.sessionID, { run_id: delivery.run_id, question: event.messageID });
     } else {
