@@ -736,7 +736,7 @@ impl Runner {
         let notes_supported = session.turn_notes.supports(model);
         let describe = self.delivery_describe(&session.harness);
         // Only sends still waiting can land.
-        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
+        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         let waiting = waiting_for_a_result(
             &session.lineage,
             &sends,
@@ -814,10 +814,9 @@ impl Runner {
             r.lineage == session.lineage && matches!(r.state.as_str(), "active" | "pending")
         });
         let mut changed = Vec::new();
-        let mut landed: Vec<(Landing, Value)> = Vec::new();
-        let mut joined: BTreeMap<String, RunRecord> = BTreeMap::new();
+        let mut landed = Vec::new();
         for (index, mode) in waiting {
-            let send = &mut sends[index];
+            let mut send = sends[index].clone();
             let Some(ordered) = send.ordered.as_mut() else {
                 continue;
             };
@@ -839,7 +838,7 @@ impl Runner {
                 forms: Some(ride_forms(&ordered.modes)),
             };
             ordered.landed_as = Some(mode);
-            ordered.tool_result = Some(landing.clone());
+            ordered.tool_result = Some(landing);
             send.delivery = mode.as_str().into();
             // The receipt names the carrying call by the key the call is served under.
             let mut delivered = Delivered::new(delivered_as::STEP)
@@ -849,26 +848,8 @@ impl Runner {
                 delivered = delivered.with_call_carrier(carrier);
             }
             send.delivered = Some(delivered.clone());
-            // It joins the run whose request carries it, as a steer does.
-            if let Some(run) = carrying {
-                if !joined.contains_key(&run.run_id) {
-                    if let Some(record) = self
-                        .store
-                        .read(session_ref, |tx| tx.run::<RunRecord>(&run.run_id))?
-                    {
-                        joined.insert(run.run_id.clone(), record);
-                    }
-                }
-                if let Some(record) = joined.get_mut(&run.run_id) {
-                    send.run_id = record.run_id.clone();
-                    record.steers.push(send.send_id.clone());
-                }
-            }
-            landed.push((
-                landing,
-                json!({"event": "delivered", "send_id": send.send_id, "as": delivered.r#as, "ref": delivered.r#ref}),
-            ));
-            changed.push(index);
+            landed.push(json!({"event": "delivered", "send_id": send.send_id, "as": delivered.r#as, "ref": delivered.r#ref}));
+            changed.push(send);
         }
         if changed.is_empty() {
             return Ok(false);
@@ -884,7 +865,7 @@ impl Runner {
         // carried it, on Pi the `toolResult` entry Pi stored for that call, already
         // recorded, since the extension asks only once the session's entries are in, and
         // where a host that named the carrier says the result stands.
-        let carrying = match (carried, &message) {
+        let result_at = match (carried, &message) {
             (Carried::Named(Some(named)) | Carried::Answered(named), _) => {
                 Some(named.result.clone())
             }
@@ -900,11 +881,10 @@ impl Runner {
             }
             _ => Some((mid.clone(), part)),
         };
-        let notices: Vec<Value> = match &carrying {
+        let notices: Vec<Value> = match &result_at {
             Some((at, part)) => changed
                 .iter()
-                .filter_map(|index| {
-                    let send = &sends[*index];
+                .filter_map(|send| {
                     let landing = send.ordered.as_ref()?.tool_result.as_ref()?;
                     let fact = super::notices::fact(send, landing, *part, &served);
                     Some(super::notices::delivered_event(&fact, at))
@@ -918,17 +898,12 @@ impl Runner {
         // message of its own, so nothing is added to the transcript.
         self.store.write(session_ref, |tx| {
             tx.put_session(&*session, now)?;
-            for index in &changed {
-                tx.put_send(&sends[*index].send_id, &sends[*index])?;
+            tx.put_ride_sends(carrying.map(|run| run.run_id.as_str()), &mut changed)?;
+            for delivered in landed {
+                tx.event(delivered);
             }
-            for run in joined.values() {
-                tx.put_run(&run.run_id, run)?;
-            }
-            for (_, delivered) in &landed {
-                tx.event(delivered.clone());
-            }
-            for notice in &notices {
-                tx.event(notice.clone());
+            for notice in notices {
+                tx.event(notice);
             }
             Ok(())
         })?;

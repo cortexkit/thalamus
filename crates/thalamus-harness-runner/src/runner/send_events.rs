@@ -26,11 +26,8 @@ fn wire_id(send: &SendRecord) -> String {
 }
 
 /// What every send of one session reads alike to build its notice: the session's harness
-/// and baseline, and each send's run without its tool calls, each read once for a whole
-/// batch. A run that changes marks all of its sends (`Tx::flush`), and a long turn's run
-/// carries hundreds of sends (tool results they rode), so this is read on every write to
-/// a run, inside the store's writer. Neither the whole session record (a head's holds its
-/// plan, several hundred kilobytes) nor the run's calls are read: a notice uses neither.
+/// and baseline, and each send's run header, each read once for a whole batch. A notice
+/// uses neither the whole session record nor the run's calls and steer membership.
 #[derive(Default)]
 struct Shared {
     session: Option<Option<NoticeSession>>,
@@ -83,7 +80,7 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
         return Ok(());
     };
     if !shared.runs.contains_key(&send.run_id) {
-        let run = tx.run_summary(&send.run_id)?;
+        let run = tx.run_state(&send.run_id)?;
         shared.runs.insert(send.run_id.clone(), run);
     }
     let run = shared.runs[&send.run_id].as_ref();
@@ -147,6 +144,31 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
         tx.tx,
         &Notice::fact(&kind, format!("{}:{wire_id}:{seq}", tx.session_ref), body),
     )
+}
+
+/// Send IDs to recheck after rides are appended without rewriting the active run.
+pub(super) fn ride_notice_repairs(tx: &Tx<'_>, run_id: &str) -> rusqlite::Result<Vec<String>> {
+    // Send and run writes already track their projections, but a session baseline
+    // can change independently of its first send, pending replies read the harness,
+    // and ledger admission can insert a receipt without the transition observer.
+    // Recheck those sends even if a position exists. For the others an unchanged
+    // active run needs only the historical repair of missing positions.
+    tx.tx
+        .prepare_cached(
+            "SELECT s.send_id FROM harness_runner_send s
+             WHERE s.session_ref=?1 AND json_extract(s.record,'$.run_id')=?2
+               AND json_extract(s.record,'$.sender') IS NOT NULL
+               AND (json_extract(s.record,'$.first')=1
+                    OR (json_type(s.record,'$.ordered')='object'
+                        AND json_extract(s.record,'$.delivery') IN ('','steer')
+                        AND COALESCE(json_extract(s.record,'$.delivered.as'),'pending')='pending')
+                    OR EXISTS(SELECT 1 FROM harness_delivery d
+                              WHERE d.id=json_extract(s.record,'$.delivery_id'))
+                    OR NOT EXISTS(SELECT 1 FROM harness_send_notice_position p
+                                  WHERE p.session_ref=s.session_ref AND p.send_id=s.send_id))",
+        )?
+        .query_map(params![tx.session_ref, run_id], |r| r.get(0))?
+        .collect()
 }
 
 pub(crate) fn receipt_changed(tx: &Transaction<'_>, receipt: &Receipt) -> rusqlite::Result<()> {

@@ -1686,6 +1686,63 @@ impl Tx<'_> {
         if self.tx.execute("INSERT OR IGNORE INTO harness_runner_run_steer(session_ref,run_id,seq,send_id) SELECT ?1,?2,COALESCE(MAX(seq)+1,0),?3 FROM harness_runner_run_steer WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id,send])? > 0 { written(Kind::Run); }
         Ok(())
     }
+
+    /// Attribute newly landed rides in delivery order without rewriting an active run.
+    pub fn put_ride_sends(
+        &self,
+        carrying: Option<&str>,
+        sends: &mut [crate::runner::SendRecord],
+    ) -> rusqlite::Result<()> {
+        // Only a modern, consistent active header makes this a pure append. Keep the
+        // ordinary run write and its notice fan-out for pending or legacy headers,
+        // including a record whose projection differs from its stored summary.
+        let append_only = match carrying {
+            Some(id) => {
+                self.tx
+                    .prepare_cached(
+                        "SELECT record IS summary AND json_extract(record,'$.calls_external') IS 1
+                     AND json_extract(record,'$.state') IS 'active'
+                     AND json_extract(record,'$.run_id') IS run_id
+                 FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
+                    )?
+                    .query_row(params![self.session_ref, id], |r| r.get::<_, bool>(0))
+                    .optional()?
+                    == Some(true)
+            }
+            None => false,
+        };
+        let mut rewrite = if append_only {
+            None
+        } else if let Some(id) = carrying {
+            self.run::<crate::runner::RunRecord>(id)?
+        } else {
+            None
+        };
+        let run_id = rewrite
+            .as_ref()
+            .map(|run| run.run_id.as_str())
+            .or(carrying.filter(|_| append_only));
+        for send in sends.iter_mut() {
+            if let Some(id) = run_id {
+                send.run_id = id.to_owned();
+            }
+            self.put_send(&send.send_id, send)?;
+        }
+
+        if let Some(id) = carrying.filter(|_| append_only) {
+            for send in sends {
+                self.join_run(id, &send.send_id)?;
+            }
+            let repairs = super::super::send_events::ride_notice_repairs(self, id)?;
+            self.notice_sends.borrow_mut().extend(repairs);
+        } else if let Some(run) = &mut rewrite {
+            run.steers
+                .extend(sends.iter().map(|send| send.send_id.clone()));
+            self.put_run(&run.run_id, run)?;
+        }
+        Ok(())
+    }
+
     /// Take `send` off run `id`'s steers: a steer that became a run of its own no longer
     /// joins the run it was handed into. Writing a run's state only adds steers
     /// ([`Self::put_run_state`]), so leaving one takes this.
