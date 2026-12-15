@@ -348,13 +348,13 @@ async fn service_tier_examples_are_admitted_on_both_hosts() {
                 .await
                 .unwrap();
             let reference = binding.session_ref().unwrap();
-            let stored: RunRecord = f
+            let session = f.runner.session(&reference).unwrap().unwrap();
+            let stored = f
                 .runner
-                .store
-                .read(&reference, |tx| tx.run(reply["run_id"].as_str().unwrap()))
+                .existing_send(&binding, Some(&session), "example")
                 .unwrap()
                 .unwrap();
-            assert_eq!(stored.requested_tier, *tier);
+            assert_eq!(stored.requested_tier, Some(*tier));
             capture(
                 &format!("session.send-{harness}-{}", tier.as_str()),
                 &json!({"request":request,"result":reply}),
@@ -385,10 +385,7 @@ async fn service_tier_cold_launch_refusal_does_not_keep_a_send_or_host() {
     assert!(f.runner.session(&reference).unwrap().is_none());
     assert!(f
         .runner
-        .store
-        .read(&reference, |tx| tx.send::<crate::runner::SendRecord>(
-            &json!(["prefrontal-core", "first"]).to_string()
-        ))
+        .existing_send(&binding, None, "first")
         .unwrap()
         .is_none());
 }
@@ -403,17 +400,20 @@ async fn service_tier_cold_launch_accepts_and_starts_a_supported_run() {
     let mut binding = owner();
     binding.identity = subc_protocol::BindIdentity::new(host::PI, "s1");
     let reference = binding.session_ref().unwrap();
-    let reply = f
-        .call(
-            &binding,
-            "session.send",
-            send("first", Some(json!("ultrafast"))),
-        )
-        .await
-        .unwrap();
+    f.call(
+        &binding,
+        "session.send",
+        send("first", Some(json!("ultrafast"))),
+    )
+    .await
+    .unwrap();
     f.handover_finished(&reference).await;
     f.observe(&reference).await;
     assert!(f.host.session(|host| host.busy));
+    let reply = f
+        .call(&binding, "session.send_status", json!({"send_id":"first"}))
+        .await
+        .unwrap();
     let stored: RunRecord = f
         .runner
         .store
