@@ -959,6 +959,33 @@ impl Subject {
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
         self.launch_with_events(root, false).await
     }
+
+    fn list_pi_head(
+        &self,
+        handle: &Instance,
+        session: &str,
+        plan: &Map<String, Value>,
+        prompt: Option<&str>,
+        moved_journal: Option<&Path>,
+    ) -> Result<(), HarnessError> {
+        let listing = super::pi::list_native_head(
+            &handle.root,
+            &self.harness,
+            &native::bound_name(session),
+            &self.model(session),
+            plan,
+            prompt,
+            moved_journal,
+        )?;
+        handle
+            .state
+            .listed_pi_fixtures
+            .lock()
+            .unwrap()
+            .push(listing);
+        Ok(())
+    }
+
     pub(super) async fn launch_with_events(
         &self,
         root: &Path,
@@ -1940,20 +1967,7 @@ impl LlmRunnerSubject for Subject {
                     "the listed Pi fixture is available only for adoption",
                 ));
             }
-            let listing = super::pi::list_native_head(
-                &handle.root,
-                &self.harness,
-                &native::bound_name(session),
-                &self.model(session),
-                plan,
-                prompt,
-            )?;
-            handle
-                .state
-                .listed_pi_fixtures
-                .lock()
-                .unwrap()
-                .push(listing);
+            self.list_pi_head(handle, session, plan, prompt, None)?;
             let route = self.bound(handle, session, &self.owner_stamp()).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
             loop {

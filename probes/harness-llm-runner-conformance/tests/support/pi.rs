@@ -85,6 +85,7 @@ pub(super) fn list_native_head(
     model: &str,
     plan: &serde_json::Map<String, Value>,
     prompt: Option<&str>,
+    moved_journal: Option<&Path>,
 ) -> Result<PathBuf, HarnessError> {
     if name.is_empty()
         || !name
@@ -106,9 +107,21 @@ pub(super) fn list_native_head(
     let journals = root.join("pi-native-journals");
     private_dir(&journals)?;
     let journal = journals.join(format!("{name}.jsonl"));
-    let header = json!({"type":"session", "version":3, "id":name,
-        "timestamp":"2026-01-01T00:00:00.000Z", "cwd":root.join("project")});
-    std::fs::write(&journal, format!("{header}\n")).map_err(error)?;
+    if let Some(source) = moved_journal {
+        // Pi starts in the directory in the journal header. Move that directory
+        // with the project, without changing any of the conversation records.
+        let contents = std::fs::read_to_string(source).map_err(error)?;
+        let (header, rows) = contents
+            .split_once('\n')
+            .ok_or_else(|| error("the moved Pi journal has no complete header"))?;
+        let mut header: Value = serde_json::from_str(header).map_err(error)?;
+        header["cwd"] = json!(root.join("project"));
+        std::fs::write(&journal, format!("{header}\n{rows}")).map_err(error)?;
+    } else {
+        let header = json!({"type":"session", "version":3, "id":name,
+            "timestamp":"2026-01-01T00:00:00.000Z", "cwd":root.join("project")});
+        std::fs::write(&journal, format!("{header}\n")).map_err(error)?;
+    }
     json_file(&head_plans(root).join(format!("{name}.json")), &json!(plan))?;
     if let Some(prompt) = prompt {
         // The native extension takes the prompt once Pi has attached. The kit's
@@ -179,6 +192,14 @@ pub fn runner_commands(root: &Path, name: &str) -> Result<Vec<String>, HarnessEr
 }
 
 pub(super) fn journal(root: &Path, session: &Value) -> Result<Vec<Value>, HarnessError> {
+    let file = journal_path(root, session)?;
+    let text = std::fs::read_to_string(&file).map_err(error)?;
+    text.lines()
+        .map(|line| serde_json::from_str(line).map_err(error))
+        .collect()
+}
+
+pub(super) fn journal_path(root: &Path, session: &Value) -> Result<PathBuf, HarnessError> {
     let file = session["content"]["file"]
         .as_str()
         .filter(|_| session["content"]["harness"] == "pi")
@@ -187,10 +208,7 @@ pub(super) fn journal(root: &Path, session: &Value) -> Result<Vec<Value>, Harnes
     if !file.starts_with(root.canonicalize().map_err(error)?) {
         return Err(error("the Pi journal is outside the private kit root"));
     }
-    let text = std::fs::read_to_string(&file).map_err(error)?;
-    text.lines()
-        .map(|line| serde_json::from_str(line).map_err(error))
-        .collect()
+    Ok(file)
 }
 
 /// Pi gives a notice submitted through the extension's notice command its delivery

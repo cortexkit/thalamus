@@ -488,6 +488,44 @@ async fn messages(client: &Client, native: &str) -> Result<Vec<Value>, HarnessEr
     }
 }
 
+/// Import the settled native messages into the receiving server, leaving the
+/// receiving runner to discover them during adoption.
+pub(super) async fn stage_moved_history(
+    from: &Path,
+    to: &Path,
+    name: &str,
+    receiving_session: &str,
+    grants: &ReadGrants,
+) -> Result<(), HarnessError> {
+    let (source, id) = host(from, name, grants).await?;
+    let (receiver, _) = host(to, receiving_session, grants).await?;
+    let mut info = source
+        .session(&id)
+        .await
+        .map_err(error)?
+        .ok_or_else(|| error("OpenCode no longer has the source session"))?;
+    info["location"]["directory"] = json!(to.join("project"));
+    let mut rows = messages(&source, &id).await?;
+    for row in &mut rows {
+        if let Some(metadata) = row.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.remove(DELIVERY_KEY);
+        }
+    }
+    let imported = receiver
+        .request(
+            "POST",
+            "/api/experimental/session/import",
+            Some(json!({
+                "info": info, "messages": rows,
+            })),
+        )
+        .await?;
+    if !imported.is_some_and(|session| session["id"] == id) {
+        return Err(error("OpenCode did not import the source session"));
+    }
+    Ok(())
+}
+
 /// Read the child's native tool results, including the eighth call's refusal,
 /// which does not appear in any subsequent model request.
 pub async fn fork_tool_results(

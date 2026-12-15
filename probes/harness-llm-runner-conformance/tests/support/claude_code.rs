@@ -113,6 +113,30 @@ fn session_file(folder: &Path) -> Result<Option<PathBuf>, HarnessError> {
     Ok(None)
 }
 
+/// Stage the actual journal in the receiving project's native folder. Only the
+/// host file moves; adoption builds the runner's history index.
+pub(super) fn stage_moved_journal(from: &Path, to: &Path, name: &str) -> Result<(), HarnessError> {
+    let folder = session_folder(from, name)?;
+    let journal = session_file(&folder)?.ok_or_else(|| error("Claude Code wrote no journal"))?;
+    let id = folder
+        .file_name()
+        .and_then(|id| id.to_str())
+        .ok_or_else(|| error("Claude Code session has no native id"))?;
+    let target = thalamus_harness_module::claude_code::process::session_file(
+        &to.join("data/cortexkit/thalamus-harness/claude-code/sessions")
+            .join(id),
+        &to.join("project"),
+        id.parse().map_err(error)?,
+    );
+    super::rig::private_dir(
+        target
+            .parent()
+            .ok_or_else(|| error("journal has no folder"))?,
+    )?;
+    std::fs::copy(journal, target).map_err(error)?;
+    Ok(())
+}
+
 /// Claude Code stores the delivery's stdin UUID on its user row. Match that UUID,
 /// not the order or contents of other user prompts or gateway request records.
 pub(super) fn delivered_notice_texts(

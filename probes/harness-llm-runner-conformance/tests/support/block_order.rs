@@ -10,9 +10,12 @@ use cortexkit_role_llm_runner_conformance::{
     LlmRunnerSubject, Reply, RunnerRoute, Script, ScriptedPart, ScriptedToolCall, ScriptedTurn,
 };
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 use thalamus_harness_module::process_identity::PinnedProcess;
 use tokio::time::timeout;
+
+#[path = "block_order/history.rs"]
+mod history;
 
 const WORDS: &str = "Ordered reply";
 const FINAL: &str = "All done";
@@ -391,6 +394,11 @@ pub(super) async fn observe(
             ),
         }
     }
+    if let Some(directory) = std::env::var_os("KIT_BLOCK_ORDER_HISTORY_CAPTURE")
+        .filter(|_| name == "block_order_storage")
+    {
+        history::capture(subject, handle, session, &opts, Path::new(&directory)).await?;
+    }
     Ok(Observation::new(live_events(&frames), observed, replays))
 }
 
@@ -400,18 +408,7 @@ async fn capture_declared(
     stored: &StoredMessage,
     dir: std::path::PathBuf,
 ) -> Result<(), HarnessError> {
-    if std::env::var_os("THALAMUS_TEST_BLOCK_ORDER").is_some() {
-        return Err(error(
-            "declared samples must not use the test declaration switch",
-        ));
-    }
-    let describe = request(route, "role.describe", json!({})).await?;
-    if !describe["capabilities"]
-        .as_array()
-        .is_some_and(|groups| groups.iter().any(|group| group == "block_order"))
-    {
-        return Err(error("the runner did not declare block_order"));
-    }
+    let describe = declared(route).await?;
     // Request just the ordered assistant entry, leaving out earlier prompt or
     // system rows (Pi's system row describes the fixture's working directory).
     let read = request(
@@ -430,14 +427,34 @@ async fn capture_declared(
             "the sample read did not return the ordered assistant entry",
         ));
     }
-    std::fs::create_dir_all(&dir).map_err(error)?;
     for (name, value) in [("role.describe", describe), ("session.read", read)] {
-        let output = dir.join(format!("{}-{name}.json", host.harness()));
-        let mut bytes = serde_json::to_vec_pretty(&value).map_err(error)?;
-        bytes.push(b'\n');
-        std::fs::write(output, bytes).map_err(error)?;
+        write_sample(&dir, host, name, &value)?;
     }
     Ok(())
+}
+
+async fn declared(route: &Route) -> Result<Value, HarnessError> {
+    if std::env::var_os("THALAMUS_TEST_BLOCK_ORDER").is_some() {
+        return Err(error(
+            "declared samples must not use the test declaration switch",
+        ));
+    }
+    let describe = request(route, "role.describe", json!({})).await?;
+    if !describe["capabilities"]
+        .as_array()
+        .is_some_and(|groups| groups.iter().any(|group| group == "block_order"))
+    {
+        return Err(error("the runner did not declare block_order"));
+    }
+    Ok(describe)
+}
+
+fn write_sample(dir: &Path, host: Host, name: &str, value: &Value) -> Result<(), HarnessError> {
+    std::fs::create_dir_all(dir).map_err(error)?;
+    let output = dir.join(format!("{}-{name}.json", host.harness()));
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(error)?;
+    bytes.push(b'\n');
+    std::fs::write(output, bytes).map_err(error)
 }
 
 async fn completed_read(route: &Route, frames: &[Value]) -> Result<Value, HarnessError> {
