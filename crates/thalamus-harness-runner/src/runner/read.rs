@@ -755,6 +755,11 @@ pub struct ReadOptions {
 /// an entry only when its message ends. `None` for other roles and for a message the
 /// host hasn't finished. `time` is the row's time as the read serves it.
 fn completed_at(harness: &str, message: &Value, role: &str, time: &Value) -> Option<u64> {
+    if harness == super::host::ANTIGRAVITY {
+        return (message["kind"] == "model")
+            .then(|| message["finishedAt"].as_u64())
+            .flatten();
+    }
     if role != "assistant" {
         return None;
     }
@@ -772,6 +777,9 @@ fn completed_at(harness: &str, message: &Value, role: &str, time: &Value) -> Opt
 /// OpenCode's `time.created`, or the `timestamp` Pi gives a message when it is made,
 /// else the time Pi wrote the entry. `time` is the row's time as the read serves it.
 fn created_at(harness: &str, message: &Value, time: &Value) -> Option<u64> {
+    if harness == super::host::ANTIGRAVITY {
+        return message["createdAt"].as_u64();
+    }
     if harness == "pi" {
         if let Some(made) = message["message"]["timestamp"].as_u64() {
             return Some(made);
@@ -1043,6 +1051,8 @@ pub(super) struct RunMeta {
     #[serde(default)]
     restart: Option<super::restart::Restart>,
     pub run_id: String,
+    #[serde(default)]
+    pub model: Option<thalamus_harness::ledger::RunModel>,
     /// The send that started the run.
     #[serde(default)]
     pub send_id: String,
@@ -2216,6 +2226,24 @@ impl Runner {
         if beside.host_frame.is_none() && beside.host_frames.is_empty() {
             beside.host_parts =
                 self.host_parts_of(session_ref, session, mid, role, message, sent)?;
+        }
+        if session.harness == super::host::ANTIGRAVITY {
+            beside.tool_times = self.store.snapshot(session_ref, |tx| {
+                message["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part["functionCall"]["id"].as_str())
+                    .map(|id| {
+                        let times = tx.call_times(&format!("{mid}/{id}"))?;
+                        let mut call = cortexkit_role_llm_runner::read::ToolTime::new(id);
+                        call.started_at = times.dispatched_at;
+                        call.finished_at = times.answered_at;
+                        Ok(call)
+                    })
+                    .collect::<rusqlite::Result<_>>()
+            })?;
+            return Ok(beside);
         }
         if session.harness == crate::runner::host::CLAUDE_CODE {
             let facts = self.claude_display_facts(session_ref, mid)?;

@@ -184,6 +184,11 @@ impl AntigravityHost {
         };
         // A pending run is visible to admission only after its receipt reaches the host.
         let run = runner.admitted_run(&session.reference).ok().flatten();
+        if let Some(run) = &run {
+            if let Err(error) = runner.record_bound_model(&session.reference, &run.run_id, &model) {
+                tracing::warn!(target:"antigravity", %error, "could not record the model bound to the turn");
+            }
+        }
         let turn = Arc::new(Turn {
             id,
             run_id: run.as_ref().map(|run| run.run_id.clone()),

@@ -1,0 +1,81 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_42d05518a5384278891ba79280481f2b",
+  "messages": [
+    {
+      "mid": "step-0",
+      "ordinal": 1,
+      "row": {
+        "parts": [
+          {
+            "part": "0",
+            "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.",
+            "type": "text"
+          }
+        ],
+        "role": "user",
+        "sender": "prefrontal-core",
+        "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text."
+      },
+      "written_at": 1797315799290
+    },
+    {
+      "mid": "step-1",
+      "ordinal": 2,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "parts": [
+          {
+            "part": "0",
+            "text": "I will echo the sample text.",
+            "type": "text"
+          },
+          {
+            "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}",
+            "name": "mcp_thalamus_echo",
+            "part": "1",
+            "tool_call_id": "1607ad99-9dc6-44f2-ac3f-ba734f570103",
+            "type": "tool_call"
+          }
+        ],
+        "role": "assistant",
+        "text": "I will echo the sample text."
+      },
+      "written_at": 1797315799301
+    },
+    {
+      "mid": "step-2",
+      "ordinal": 3,
+      "row": {
+        "parts": [
+          {
+            "content": "ECHO_RECOVERED",
+            "part": "0",
+            "tool_call_id": "1607ad99-9dc6-44f2-ac3f-ba734f570103",
+            "type": "tool_result"
+          }
+        ],
+        "role": "tool",
+        "text": ""
+      },
+      "written_at": 1797315799307
+    },
+    {
+      "mid": "step-3",
+      "ordinal": 4,
+      "row": {
+        "model": "antigravity-gemini-4-neon",
+        "parts": [
+          {
+            "part": "0",
+            "text": "The echo is complete.",
+            "type": "text"
+          }
+        ],
+        "role": "assistant",
+        "text": "The echo is complete."
+      },
+      "written_at": 1797315799358
+    }
+  ]
+}

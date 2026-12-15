@@ -1,0 +1,51 @@
+{
+  "capabilities": [
+    "tool_routes",
+    "plans",
+    "structured_output",
+    "submit_streamed_siblings",
+    "queue",
+    "send_status",
+    "run_status",
+    "run_ops",
+    "run_cancel",
+    "run_cancel_by_interrupt",
+    "delivery_order",
+    "transcript_reads",
+    "host_history",
+    "history_display",
+    "read_display_facts",
+    "serves",
+    "agent-data/v1"
+  ],
+  "delivery_order_modes": [
+    "idle_start"
+  ],
+  "implementation_version": "0.1.0",
+  "majors": [
+    {
+      "ops": [
+        "role.describe",
+        "session.baseline",
+        "session.send",
+        "session.send_status",
+        "send.status",
+        "session.read",
+        "session.history",
+        "session.head",
+        "session.release",
+        "session.subscribe",
+        "run.result",
+        "run.status",
+        "run.cancel"
+      ],
+      "stability": "alpha",
+      "version": "llm-runner/v1"
+    }
+  ],
+  "max_bytes": {
+    "default": 1048576,
+    "maximum": 3145728
+  },
+  "session_capabilities_from": "admission"
+}

@@ -73,7 +73,18 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         ("fallback-all-limits", describe_with(all_limits).to_string()),
     ] {
         assert_eq!(unversioned(&now), recorded(name), "{name}");
+        check_describe(&serde_json::from_str(&now).unwrap())
+            .unwrap_or_else(|error| panic!("{name}'s describe is refused: {error:?}"));
     }
+}
+
+#[test]
+fn antigravity_describe_declares_history_display_and_read_facts() {
+    let value = serde_json::to_value(describe_antigravity_contract()).unwrap();
+    let describe = check_describe(&value).expect("Antigravity describe is valid");
+    assert!(describe.declares(groups::HISTORY_DISPLAY));
+    assert!(describe.declares(groups::READ_DISPLAY_FACTS));
+    assert!(!describe.declares(groups::SEND_IDS));
 }
 
 #[test]

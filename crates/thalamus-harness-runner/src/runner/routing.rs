@@ -946,6 +946,25 @@ impl Runner {
         self.store.snapshot(session, |tx| self.admitted_run_in(tx))
     }
 
+    /// Keep the model a host bound to this run when the run didn't already name one.
+    pub fn record_bound_model(
+        &self,
+        session: &str,
+        run_id: &str,
+        model: &thalamus_harness::ledger::RunModel,
+    ) -> Result<(), crate::Error> {
+        self.store.write(session, |tx| {
+            if let Some(mut run) = tx
+                .run_state::<RunRecord>(run_id)?
+                .filter(|run| !run.terminal() && run.model.is_none())
+            {
+                run.model = Some(model.clone());
+                tx.put_run_state(run_id, &run)?;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn admitted_run_in(
         &self,
         tx: &store::Tx<'_>,

@@ -526,16 +526,11 @@ async fn real_antigravity_records_chat_reader_pages() {
     assert_eq!(status["state"], "completed", "{status}");
 
     let describe = module.call(&binding, "role.describe", json!({})).await;
-    let capabilities = describe["capabilities"].as_array().unwrap();
-    assert!(capabilities.contains(&json!("host_history")), "{describe}");
-    assert!(
-        !capabilities.contains(&json!("history_display")),
-        "{describe}"
-    );
-    assert!(
-        !capabilities.contains(&json!("read_display_facts")),
-        "{describe}"
-    );
+    let checked = cortexkit_role_llm_runner::describe::check_describe(&describe).unwrap();
+    assert!(checked.declares("host_history"));
+    assert!(checked.declares("history_display"));
+    assert!(checked.declares("read_display_facts"));
+    assert!(!checked.declares("send_ids"));
 
     let head = module.call(&binding, "session.head", json!({})).await;
     let read = module.call(&binding, "session.read", json!({})).await;
@@ -547,6 +542,7 @@ async fn real_antigravity_records_chat_reader_pages() {
             .as_array()
             .expect("a reader page")
             .iter()
+            .filter(|row| row["message"]["kind"] != "checkpoint")
             .flat_map(|row| row["message"]["parts"].as_array().into_iter().flatten())
             .collect();
         let [prompt, reply, call, result, final_reply] = parts.as_slice() else {
@@ -568,22 +564,96 @@ async fn real_antigravity_records_chat_reader_pages() {
         br#"{"method":"session.read","params":{"form":"display"}}"#,
     ))
     .await
-    .expect_err("session.read does not accept a display form");
+    .expect_err("the published session.read request does not accept form");
     assert_eq!(
         refusal.code,
         cortexkit_role_llm_runner::errors::INVALID_PARAMS
     );
 
-    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_CHAT") {
+    let facts = module
+        .call(
+            &binding,
+            "session.read",
+            json!({"include_display_facts": true}),
+        )
+        .await;
+    let display = module
+        .call(&binding, "session.history", json!({"form": "display"}))
+        .await;
+    for page in [&facts, &display] {
+        assert_eq!(page["incarnation"], head["incarnation"], "{page}");
+        assert_eq!(page["history_version"], head["history_version"], "{page}");
+    }
+    let display_rows = display["messages"].as_array().unwrap();
+    let facts_rows = facts["messages"].as_array().unwrap();
+    let raw_rows = read["messages"].as_array().unwrap();
+    assert_eq!(display_rows.len(), raw_rows.len());
+    assert_eq!(facts_rows.len(), raw_rows.len());
+    for ((raw, fact), shown) in raw_rows.iter().zip(facts_rows).zip(display_rows) {
+        let body = &raw["message"];
+        let row = &shown["row"];
+        assert_eq!(shown["mid"], raw["mid"]);
+        assert_eq!(shown["ordinal"], raw["ordinal"]);
+        assert_eq!(fact["message"], *body);
+        assert_eq!(fact["created_at"], body["createdAt"]);
+        assert!(raw.get("created_at").is_none());
+        assert!(raw.get("completed_at").is_none());
+        assert!(raw.get("tool_times").is_none());
+
+        let mut projected = row.clone();
+        for field in ["sender", "client_message_id"] {
+            assert_eq!(
+                projected.as_object_mut().unwrap().remove(field).as_ref(),
+                fact.get(field),
+            );
+        }
+        if body["kind"] == "model" {
+            assert_eq!(fact["completed_at"], body["finishedAt"]);
+            assert_eq!(
+                projected.as_object_mut().unwrap().remove("model"),
+                Some(json!(AGENT_MODEL)),
+                "model for raw entry {raw}"
+            );
+        } else {
+            assert!(fact.get("completed_at").is_none());
+        }
+        for part in projected["parts"].as_array_mut().unwrap() {
+            if part["type"] == "tool_call" {
+                let [time] = fact["tool_times"].as_array().unwrap().as_slice() else {
+                    panic!("expected one opted-in call fact: {fact}");
+                };
+                assert_eq!(time["tool_call_id"], part["tool_call_id"]);
+                for field in ["started_at", "finished_at"] {
+                    assert_eq!(
+                        part.as_object_mut().unwrap().remove(field).as_ref(),
+                        time.get(field)
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            projected,
+            serde_json::to_value(
+                cortexkit_role_llm_runner::display::gemini_steps(body, None).unwrap()
+            )
+            .unwrap()
+        );
+    }
+
+    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_CHAT_V2") {
         let dir = PathBuf::from(dir);
         std::fs::create_dir(&dir).unwrap();
         for (name, body) in [
             ("role-describe.json", describe),
             ("session-head.json", head),
-            ("session-read.json", read),
-            ("session-history.json", history),
+            ("session-read.json", facts),
+            ("session-history.json", display),
         ] {
             let text = serde_json::to_string_pretty(&body).unwrap();
+            assert!(
+                crate::runner::tests::private(&text).is_none(),
+                "personal data in {name}"
+            );
             std::fs::write(dir.join(name), text + "\n").unwrap();
         }
     }

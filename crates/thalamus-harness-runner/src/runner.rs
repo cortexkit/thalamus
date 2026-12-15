@@ -1082,7 +1082,6 @@ const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "ste
 /// A session-scoped agent accepts only one prompt at a time.
 pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::TOOL_ROUTES,
-    groups::SEND_IDS,
     groups::PLANS,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
@@ -1095,6 +1094,8 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::DELIVERY_ORDER,
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
+    groups::HISTORY_DISPLAY,
+    groups::READ_DISPLAY_FACTS,
 ];
 
 pub const OPS_ANTIGRAVITY: &[&str] = &[
@@ -2021,8 +2022,8 @@ pub struct RunRecord {
     pub route_decision_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed_limits: Option<run_params::RoutedLimits>,
-    /// The model the run was started under, on a harness declaring `head_selection`,
-    /// fixed for the run: a send joining it may not name another one.
+    /// The run's model, fixed at admission on a `head_selection` harness or recorded
+    /// when the host binds the turn. A send joining the run may not name another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<thalamus_harness::ledger::RunModel>,
     /// The catalog answer fixed before the run starts. A run written by an older

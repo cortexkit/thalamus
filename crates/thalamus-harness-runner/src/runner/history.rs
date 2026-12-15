@@ -539,15 +539,27 @@ impl Runner {
         // Only a run's own assistant replies carry the stamp of the step that wrote them.
         if role == "assistant" {
             if let Some(run) = &entry.run {
-                row.rich_ui = self
-                    .store
-                    .snapshot(reference, |tx| {
-                        tx.run_summary::<super::read::RunMeta>(&run.run_id)
-                    })?
-                    .and_then(|run| run.rich_ui_at(entry.ordinal).cloned());
+                if let Some(run) = self.store.snapshot(reference, |tx| {
+                    tx.run_summary::<super::read::RunMeta>(&run.run_id)
+                })? {
+                    row.rich_ui = run.rich_ui_at(entry.ordinal).cloned();
+                    if profile == crate::compaction::GEMINI_SERIALIZER_PROFILE {
+                        row.model = run.model.map(|model| model.model);
+                    }
+                }
             }
         }
         let keys = super::call_identity::CallKeys::of(session);
+        if profile == crate::compaction::GEMINI_SERIALIZER_PROFILE && role == "assistant" {
+            self.store.snapshot(reference, |tx| {
+                for call in row.tool_calls_mut() {
+                    let times = tx.call_times(&format!("{}/{}", entry.mid, call.tool_call_id))?;
+                    call.started_at = times.dispatched_at;
+                    call.finished_at = times.answered_at;
+                }
+                Ok(())
+            })?;
+        }
         // Call keys, schema pins (the tool definition each call ran under) and output
         // references, for OpenCode 2 rows.
         if profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE {
@@ -977,6 +989,142 @@ mod tests {
     fn image(data: &str) -> Value {
         json!({"id": "photo", "type": "user", "time": {"created": 3}, "text": "A photo",
             "files": [{"data": data, "mime": "image/png", "name": "photo.png", "source": {"type": "inline"}}]})
+    }
+
+    fn antigravity_projection(body: &Value) -> Value {
+        serde_json::to_value(
+            super::super::block_order::project(
+                crate::compaction::GEMINI_SERIALIZER_PROFILE,
+                body,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn antigravity_display_projects_v1_journal_prompt_model_and_tool_steps() {
+        let v1: Value = serde_json::from_str(include_str!(
+            "../../../thalamus-harness-module/test-vectors/thalamus-antigravity-chat-v1/session-read.json"
+        ))
+        .unwrap();
+        let rows: Vec<_> = v1["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| antigravity_projection(&entry["message"]))
+            .collect();
+        let [prompt, model, tool, reply] = rows.as_slice() else {
+            panic!("expected the four steps of the recorded chat: {rows:?}");
+        };
+        assert_eq!(prompt["role"], "user");
+        assert_eq!(
+            prompt["parts"],
+            json!([{
+                "type": "text", "part": "0", "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text."
+            }])
+        );
+        assert_eq!(model["role"], "assistant");
+        assert_eq!(
+            model["parts"],
+            json!([
+                {"type": "text", "part": "0", "text": "I will echo the sample text."},
+                {"type": "tool_call", "part": "1", "tool_call_id": "f4a61f17-5197-4a71-9cae-962d18a2c9e8",
+                 "name": "mcp_thalamus_echo", "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}"}
+            ])
+        );
+        assert_eq!(tool["role"], "tool");
+        assert_eq!(
+            tool["parts"],
+            json!([{
+                "type": "tool_result", "part": "0", "tool_call_id": "f4a61f17-5197-4a71-9cae-962d18a2c9e8", "content": "ECHO_RECOVERED"
+            }])
+        );
+        assert_eq!(reply["role"], "assistant");
+        assert_eq!(
+            reply["parts"],
+            json!([
+                {"type": "text", "part": "0", "text": "The echo is complete."}
+            ])
+        );
+    }
+
+    #[test]
+    fn antigravity_display_projects_checkpoint_as_system_note_and_other_as_empty() {
+        // The v1 chat has neither step, so use the contract's constructed examples.
+        let vectors: Value = serde_json::from_str(
+            cortexkit_role_llm_runner::vectors::file("display-gemini-steps.json").unwrap(),
+        )
+        .unwrap();
+        for name in ["constructed-checkpoint", "constructed-other"] {
+            let case = vectors["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|case| case["name"] == name)
+                .unwrap();
+            assert_eq!(antigravity_projection(&case["body"]), case["row"], "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_display_names_the_run_model_only_when_bound() {
+        let f = fixture();
+        let binding = owner();
+        let reference = binding.session_ref().unwrap();
+        let accepted = f
+            .call(
+                &binding,
+                "session.send",
+                json!({"prompt": "hello", "send_id": "start"}),
+            )
+            .await
+            .unwrap();
+        let run_id = accepted["run_id"].as_str().unwrap();
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.harness = super::super::host::ANTIGRAVITY.into();
+        session.frozen.make_mut().insert(
+            "model".into(),
+            json!({"provider": "google", "model": "session-model"}),
+        );
+        let entry = HistoryEntry::new(
+            2,
+            "step-1",
+            1,
+            json!({"kind": "model", "parts": [{"text": "hello"}]}),
+        )
+        .with_run(cortexkit_role_llm_runner::read::RunAttribution {
+            run_id: run_id.to_owned(),
+            episode: "1".into(),
+            is_final: false,
+        });
+        let display = || {
+            f.runner
+                .display_row(
+                    &reference,
+                    &session,
+                    crate::compaction::GEMINI_SERIALIZER_PROFILE,
+                    "assistant",
+                    &entry,
+                    None,
+                )
+                .unwrap()
+        };
+        assert_eq!(display().model, None, "no model was bound to this run");
+
+        f.runner
+            .record_bound_model(
+                &reference,
+                run_id,
+                &thalamus_harness::ledger::RunModel {
+                    provider: "google".into(),
+                    model: "bound-model".into(),
+                    variant: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(display().model.as_deref(), Some("bound-model"));
     }
 
     #[tokio::test]
