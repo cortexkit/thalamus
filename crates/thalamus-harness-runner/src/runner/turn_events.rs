@@ -387,11 +387,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn antigravity_turn_notices_use_the_v1_harness_name() {
+    async fn antigravity_turn_notices_carry_the_bound_scope() {
         let mut session = session(HarnessIdentity::Antigravity).await;
         session.harness = "antigravity".into();
         session.session = "antigravity-demo".into();
-        session.launch.scope = None;
         let events = [
             json!({"event": "run_started", "run_id": "demo-run"}),
             json!({"event": "run_ended", "run_id": "demo-run", "state": "completed"}),
@@ -403,11 +402,15 @@ mod tests {
         assert_eq!(started.event_name, "turn_started");
         assert_eq!(ended.event_name, "turn_ended");
         for notice in &notices {
-            assert_eq!(body(notice)["harness"], "antigravity");
+            let body = body(notice);
+            assert_eq!(body["harness"], "antigravity");
+            assert_eq!(body["scope"]["owner"], "reserved:prefrontal-core");
+            assert_eq!(body["scope"]["ref"], "agent-scope");
+            assert_eq!(body["scope"]["epoch"], 1);
         }
         assert_eq!(body(started)["turn_id"], body(ended)["turn_id"]);
         assert_eq!(body(ended)["session"], session.session);
-        if let Some(output) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_SURFACES") {
+        if let Some(output) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_SURFACES_V2") {
             let output = std::path::PathBuf::from(output);
             std::fs::write(output.join("session-turn-started.json"), &started.body).unwrap();
             std::fs::write(output.join("session-turn-ended.json"), &ended.body).unwrap();

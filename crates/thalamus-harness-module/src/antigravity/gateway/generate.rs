@@ -46,6 +46,18 @@ pub(super) async fn serve(
     let deps = &state.deps;
     let session = &registration.session;
     let class = request::classify(&request.body);
+    if class == RequestClass::Planner
+        && deps
+            .render
+            .hold_submit_request(session, &request.body)
+            .await
+    {
+        return Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            "RUN_COMPLETED",
+            "the run ended with submit_result",
+        ));
+    }
     if class == RequestClass::Checkpoint {
         if let Some(answer) = deps.render.checkpoint_answer(session).await {
             tracing::info!(target: "antigravity", session = %session.session_ref,

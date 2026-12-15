@@ -1,5 +1,5 @@
 use super::*;
-use crate::bridge::shim_v4::{Batch, EventBatch, Message};
+use crate::bridge::shim_v4::{Batch, EventBatch, Message, Step, StepFacts};
 use std::time::Duration;
 use thalamus_harness::ledger::HostDeliveryMetadata;
 use tokio::sync::{mpsc, Notify};
@@ -10,6 +10,7 @@ const TURN_WAIT: Duration = Duration::from_secs(30 * 60);
 
 pub(super) struct Turn {
     pub id: DeliveryId,
+    run_id: Option<String>,
     native: Uuid,
     text: String,
     floor: i64,
@@ -61,6 +62,38 @@ impl Turn {
 }
 
 impl AntigravityHost {
+    pub(in crate::antigravity) async fn hold_submit_request(
+        &self,
+        reference: &str,
+        run_id: &str,
+        body: &Value,
+    ) -> bool {
+        if !tools::carries_submit_result(body) {
+            return false;
+        }
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .find(|session| session.reference == reference)
+            .cloned();
+        let Some(turn) = session.and_then(|session| session.turn.lock().unwrap().clone()) else {
+            return false;
+        };
+        if turn.run_id.as_deref() != Some(run_id) || !turn.live.gate.submitted() {
+            return false;
+        }
+        // The agent asks for another model step only after receiving its tool results.
+        // Cancel now, when it can keep those results in its journal, and never forward
+        // this request. The recorded tool results complete the run, not the cancellation.
+        let _ = turn.interrupt().await;
+        while turn.ending().is_none() {
+            tokio::time::sleep(JOURNAL_POLL).await;
+        }
+        true
+    }
+
     pub(super) async fn deliver_idle(
         &self,
         session: Arc<Session>,
@@ -133,17 +166,6 @@ impl AntigravityHost {
         }
         let id = request.delivery_id.clone();
         let text = request.text.clone();
-        let turn = Arc::new(Turn {
-            id: id.clone(),
-            native: session.native,
-            text,
-            floor,
-            live,
-            sent: Notify::new(),
-            interrupting: AtomicBool::new(false),
-            landed: AtomicBool::new(false),
-            outcome: Mutex::new(None),
-        });
         let receipt = {
             let mut ledger = self
                 .ledger
@@ -160,18 +182,27 @@ impl AntigravityHost {
                 .transition(&id, ReceiptState::HandedToHost, crate::now())
                 .map_err(|_| DeliverError::TransportUnavailable)?
         };
+        // A pending run is visible to admission only after its receipt reaches the host.
+        let run = runner.admitted_run(&session.reference).ok().flatten();
+        let turn = Arc::new(Turn {
+            id,
+            run_id: run.as_ref().map(|run| run.run_id.clone()),
+            native: session.native,
+            text,
+            floor,
+            live,
+            sent: Notify::new(),
+            interrupting: AtomicBool::new(false),
+            landed: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+        });
         *current = Some(turn.clone());
         if let Some(gateway) = turn.live.gateway.lock().unwrap().as_ref() {
-            let run = runner.admitted_run(&session.reference).ok().flatten();
             let hold = run
                 .as_ref()
                 .and_then(|run| run.budget_hold.as_ref())
                 .map(|hold| hold.admission_id.clone());
-            gateway.bind(
-                run.as_ref().map_or("", |run| run.run_id.as_str()),
-                &model,
-                hold,
-            );
+            gateway.bind(turn.run_id.as_deref().unwrap_or_default(), &model, hold);
         }
         turn.live.gate.start(floor);
         drop(current);
@@ -326,6 +357,9 @@ impl AntigravityHost {
                     .await;
             }
         }
+        let submit_active = runner
+            .structured_submit_active(&session.reference)
+            .map_err(|error| error.message)?;
         loop {
             let page = session.journal.page(after)?;
             if page.is_empty() {
@@ -333,6 +367,7 @@ impl AntigravityHost {
             }
             let count = page.len();
             let mut finished = Vec::new();
+            let mut step_facts = Vec::new();
             for (idx, body) in page {
                 if turn
                     .as_ref()
@@ -340,7 +375,7 @@ impl AntigravityHost {
                 {
                     // While a turn still writes its current model/tool row, do not
                     // claim that its transient digest has become history.
-                    if body["kind"] == "tool" && body["status"] != 3 {
+                    if body["kind"] == "tool" && !matches!(body["status"].as_u64(), Some(3 | 4)) {
                         break;
                     }
                     if body["kind"] == "prompt"
@@ -349,6 +384,15 @@ impl AntigravityHost {
                             .is_some_and(|turn| !turn.landed.load(Ordering::Acquire))
                     {
                         break;
+                    }
+                }
+                if submit_active && body["kind"] == "tool" {
+                    if let Some(submit_step) = tools::stored_submit(&session.journal, idx, &body)? {
+                        step_facts.push(StepFacts {
+                            mid: history::mid(idx),
+                            submit_step: Some(submit_step),
+                            ..Default::default()
+                        });
                     }
                 }
                 after = idx;
@@ -366,8 +410,15 @@ impl AntigravityHost {
             else {
                 break;
             };
+            let mut batch = batch(record.lineage, finished);
+            if !step_facts.is_empty() {
+                batch.steps.push(Step {
+                    step_facts,
+                    ..Default::default()
+                });
+            }
             runner
-                .batch_read_at(&session.reference, batch(record.lineage, finished), mark)
+                .batch_read_at(&session.reference, batch, mark)
                 .await?;
             if took < history::PAGE || took < count {
                 break;

@@ -314,6 +314,14 @@ struct HistoryPort {
 
 #[async_trait::async_trait]
 impl Compaction for HistoryPort {
+    async fn hold_submit_request(&self, session: &Session, body: &serde_json::Value) -> bool {
+        let Some(host) = self.host.upgrade() else {
+            return false;
+        };
+        host.hold_submit_request(&session.session_ref, &session.run.run_id, body)
+            .await
+    }
+
     async fn manages(&self, session: &Session) -> bool {
         self.runner.upgrade().is_some_and(|runner| {
             runner

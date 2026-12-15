@@ -51,9 +51,15 @@ class StandIn(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         echo = 'mcp_thalamus_echo'
+        submit = 'mcp_thalamus_submit_result'
         try:
             if system.startswith('You are a conversation title generator.'):
                 self.send_part({'text': 'Synthetic title'}, True)
+            elif 'ANTIGRAVITY_SUBMIT' in prompt and submit not in answers:
+                n = 'wrong' if 'ANTIGRAVITY_SUBMIT_INVALID' in prompt else 42
+                self.send_part({'functionCall': {'name': submit, 'args': {'n': n, 'toolSummary': 'Submit the answer'}}, 'thoughtSignature': 'YWd5U2lnU3VibWl0'}, True)
+            elif 'ANTIGRAVITY_FINAL_TEXT' in prompt:
+                self.send_part({'text': '{"n":43}'}, True)
             elif 'ANTIGRAVITY_TOOL_CASE' in prompt and 'manage_task' not in answers:
                 self.send_part({'functionCall': {'name': 'manage_task', 'args': {'Action': 'list'}}, 'thoughtSignature': 'YWd5U2lnU2luZ2xl'}, True)
             elif 'ANTIGRAVITY_TOOL_CASE' in prompt and echo not in answers:

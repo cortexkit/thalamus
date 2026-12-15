@@ -79,9 +79,15 @@ impl Module {
         prompt: &str,
         plan: Value,
     ) -> Value {
+        self.start_run_with(binding, json!({
+            "send_id":id,"prompt":prompt,"model":{"provider":"google","model":"antigravity-gemini-4-neon"},"plan":plan,
+        })).await
+    }
+
+    async fn start_run_with(&self, binding: &crate::runner::Binding, send: Value) -> Value {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let accepted = self.send_planned(binding, id, prompt, plan.clone()).await;
+                let accepted = self.call(binding, "session.send", send.clone()).await;
                 if accepted["run_id"].is_string() {
                     return accepted["run_id"].clone();
                 }
@@ -101,6 +107,10 @@ impl Module {
 
 impl Rig {
     fn new() -> Self {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .try_init();
         let path = std::env::var_os("THALAMUS_ANTIGRAVITY_BIN")
             .expect("set THALAMUS_ANTIGRAVITY_BIN to Antigravity 1.5.29");
         assert!(
@@ -241,6 +251,176 @@ fn plan() -> Value {
     )
     .unwrap());
     plan
+}
+
+const AGENT_MODEL: &str = "antigravity-gemini-4-neon";
+
+fn structured(mode: &str) -> Value {
+    json!({"mode":mode,"schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false}})
+}
+
+async fn run_structured(rig: &Rig, module: &Module, prompt: &str, mode: &str) -> Value {
+    let binding = rig.binding();
+    let mut plan = plan();
+    if mode == "final_text" {
+        plan["tool_items"] = json!([]);
+        plan["system_text_items"] = json!([]);
+        plan["composition"]["providers"] = json!([]);
+        plan["composition_digest"] = json!(
+            cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"])
+                .unwrap()
+        );
+    }
+    let send = json!({
+        "send_id":"structured", "prompt":prompt,
+        "model":{"provider":"google","model":AGENT_MODEL}, "plan":plan,
+        "structured_output":structured(mode),
+    });
+    let run = module.start_run_with(&binding, send).await;
+    let status = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = module
+                .call(&binding, "run.status", json!({"run_id":run}))
+                .await;
+            if !matches!(status["state"].as_str(), Some("active" | "paused")) {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let journal = module.host.journal(&binding.session_ref().unwrap());
+        panic!(
+            "run {run} did not end; native steps: {:?}; upstream requests: {:?}",
+            journal.as_ref().map(|journal| journal.newest(8)),
+            rig.requests()
+        );
+    });
+    assert_eq!(status["state"], "completed", "{status}");
+    let result = module
+        .call(&binding, "run.result", json!({"run_id":run}))
+        .await;
+    assert_eq!(
+        result["structured_output"], status["structured_output"],
+        "{result}"
+    );
+    result
+}
+
+async fn check_submit(prompt: &str, validation: &str) {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let result = run_structured(&rig, &module, prompt, "submit_tool").await;
+    let output = &result["structured_output"];
+    assert_eq!(output["mode"], "submit_tool", "{result}");
+    let reference = rig.binding().session_ref().unwrap();
+    let session = module
+        .host
+        .sessions
+        .lock()
+        .unwrap()
+        .values()
+        .find(|session| session.reference == reference)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        output["validation"],
+        validation,
+        "{result}; native steps: {:?}",
+        session.journal.newest(8).unwrap()
+    );
+    if validation == "passed" {
+        assert_eq!(output["value"], json!({"n":42}), "{output}");
+    } else {
+        assert!(!output["errors"].as_array().unwrap().is_empty(), "{output}");
+    }
+    // The result is durable before ACP becomes idle. Wait for the process to finish
+    // the turn before claiming that it did not send a second request to the upstream.
+    let turn = session.turn.lock().unwrap().clone().unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while turn.ending().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Antigravity did not finish the submit turn");
+    let requests = rig.requests();
+    let planner = planners_from(&rig, 0);
+    let first = planner.first().expect("the prompt reached the upstream");
+    if validation == "passed" {
+        assert_eq!(
+            planner.len(),
+            1,
+            "submit started another model step: {requests:?}"
+        );
+    } else {
+        // The agent refuses schema-invalid arguments before calling MCP. Its next step
+        // sees that refusal and can retry; this script replies with text instead.
+        assert_eq!(planner.len(), 2, "{requests:?}");
+        let replay = planner[1]["contents"].to_string();
+        assert!(
+            replay.contains("invalid arguments") && replay.contains("want integer"),
+            "{replay}"
+        );
+        assert_eq!(output["value"], json!({"n":"wrong"}), "{output}");
+    }
+    let submit = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| {
+            group["functionDeclarations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .find(|tool| tool["name"] == "mcp_thalamus_submit_result")
+        .expect("the first model request offered submit_result");
+    assert!(
+        submit.to_string().contains("integer") || submit.to_string().contains("INTEGER"),
+        "{submit}"
+    );
+    module.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Antigravity agent and holder image"]
+async fn real_antigravity_structured_submit_ends_at_the_tool_step() {
+    check_submit("ANTIGRAVITY_SUBMIT", "passed").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Antigravity agent and holder image"]
+async fn real_antigravity_structured_submit_reports_schema_failure() {
+    check_submit("ANTIGRAVITY_SUBMIT_INVALID", "failed").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Antigravity agent and holder image"]
+async fn real_antigravity_structured_final_text_uses_the_stored_reply() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let result = run_structured(&rig, &module, "ANTIGRAVITY_FINAL_TEXT", "final_text").await;
+    assert_eq!(result["final_message"]["text"], "{\"n\":43}", "{result}");
+    assert_eq!(
+        result["structured_output"]["validation"], "passed",
+        "{result}"
+    );
+    assert_eq!(
+        result["structured_output"]["value"],
+        json!({"n":43}),
+        "{result}"
+    );
+    let requests = planners_from(&rig, 0);
+    let request = requests.first().expect("the prompt reached the planner");
+    assert!(
+        request["systemInstruction"]
+            .to_string()
+            .contains("Return only a JSON value matching this JSON Schema"),
+        "{request}"
+    );
+    module.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,15 +1,30 @@
 use super::history::{self, Journal};
 use crate::claude_code::mcp::{self, CallKey, CallKeys, CallStep, PlanTools, Unkeyed};
+use crate::runner::structured::SubmitOrder;
+use cortexkit_role_llm_runner::structured_output::SUBMIT_RESULT_TOOL;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+mod structured;
+pub(super) use structured::{carries_submit_result, refused_submits, stored_submit};
+
+const MCP_PREFIX: &str = "mcp_thalamus_";
 
 pub(super) struct Gate {
     pub listing: Vec<Value>,
     pub ready: OnceLock<Ready>,
     pub floor: AtomicI64,
-    calls: Mutex<HashMap<String, (i64, i64)>>,
+    calls: Mutex<HashMap<String, Call>>,
+    submitted: AtomicBool,
+    offers_submit: bool,
+}
+
+struct Call {
+    model: i64,
+    result: i64,
+    order: SubmitOrder,
 }
 
 pub(super) struct Ready {
@@ -21,20 +36,29 @@ pub(super) struct Ready {
 impl Gate {
     pub fn new(listing: Vec<Value>) -> Self {
         Self {
+            offers_submit: listing
+                .iter()
+                .any(|tool| tool["name"] == SUBMIT_RESULT_TOOL),
             listing,
             ready: OnceLock::new(),
             floor: AtomicI64::new(i64::MAX),
             calls: Mutex::default(),
+            submitted: AtomicBool::new(false),
         }
     }
 
     pub fn start(&self, after: i64) {
         self.calls.lock().unwrap().clear();
+        self.submitted.store(false, Ordering::Release);
         self.floor.store(after, Ordering::Release);
     }
 
     pub fn end(&self) {
         self.floor.store(i64::MAX, Ordering::Release);
+    }
+
+    pub fn submitted(&self) -> bool {
+        self.submitted.load(Ordering::Acquire)
     }
 
     fn identify(&self, params: &Value) -> Option<String> {
@@ -59,7 +83,7 @@ impl Gate {
         if row["kind"] != "tool"
             || row["trajectoryId"] != trajectory
             || id.is_empty()
-            || row["toolName"].as_str()?.strip_prefix("mcp_thalamus_") != Some(name)
+            || row["toolName"].as_str()?.strip_prefix(MCP_PREFIX) != Some(name)
         {
             return None;
         }
@@ -74,12 +98,11 @@ impl Gate {
                 if row["kind"] == "prompt" {
                     return None;
                 }
-                let matched = row["parts"].as_array().into_iter().flatten().any(|part| {
-                    let call = &part["functionCall"];
+                let matched = structured::calls(&row).any(|call| {
                     if call["id"] != id
                         || call["name"]
                             .as_str()
-                            .and_then(|n| n.strip_prefix("mcp_thalamus_"))
+                            .and_then(|n| n.strip_prefix(MCP_PREFIX))
                             != Some(name)
                     {
                         return false;
@@ -94,7 +117,14 @@ impl Gate {
                     }
                 });
                 if matched {
-                    self.calls.lock().unwrap().insert(id.to_owned(), (at, idx));
+                    self.calls.lock().unwrap().insert(
+                        id.to_owned(),
+                        Call {
+                            model: at,
+                            result: idx,
+                            order: structured::order(&row, id)?,
+                        },
+                    );
                     return Some(id.to_owned());
                 }
             }
@@ -110,15 +140,15 @@ pub(super) struct Keys(pub std::sync::Weak<Gate>);
 impl CallKeys for Keys {
     async fn key(&self, id: &str) -> Result<String, Unkeyed> {
         let gate = self.0.upgrade().ok_or(Unkeyed::NotFound)?;
-        let mut calls = gate.calls.lock().unwrap();
-        let (model, _) = calls.get_mut(id).ok_or(Unkeyed::NotFound)?;
-        Ok(format!("{}/{}", history::mid(*model), id))
+        let calls = gate.calls.lock().unwrap();
+        let call = calls.get(id).ok_or(Unkeyed::NotFound)?;
+        Ok(format!("{}/{}", history::mid(call.model), id))
     }
 
     async fn result_stored(&self, key: &str) -> Result<bool, ()> {
         let gate = self.0.upgrade().ok_or(())?;
         let (_, id) = key.split_once('/').ok_or(())?;
-        let (_, result) = gate.calls.lock().unwrap().get(id).copied().ok_or(())?;
+        let result = gate.calls.lock().unwrap().get(id).ok_or(())?.result;
         let ready = gate.ready.get().ok_or(())?;
         Ok(ready
             .journal
@@ -129,6 +159,20 @@ impl CallKeys for Keys {
                     .as_array()
                     .is_some_and(|parts| !parts.is_empty())
             }))
+    }
+
+    fn submit_order(&self, key: &str) -> Option<SubmitOrder> {
+        let (mid, id) = key.split_once('/')?;
+        let gate = self.0.upgrade()?;
+        let calls = gate.calls.lock().unwrap();
+        let call = calls.get(id)?;
+        (gate.offers_submit && history::index(mid) == Some(call.model)).then_some(call.order)
+    }
+
+    fn accepted_submit(&self, _key: &str) {
+        if let Some(gate) = self.0.upgrade() {
+            gate.submitted.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -148,6 +192,18 @@ impl PlanTools for Gate {
             .ok_or("session_missing")?
             .lane
             .key(tool_use)
+            .await
+    }
+
+    async fn structured(&self, call: &Value) -> Result<Option<Value>, &'static str> {
+        if !self.offers_submit {
+            return Ok(None);
+        }
+        self.ready
+            .get()
+            .ok_or("session_missing")?
+            .lane
+            .structured(call)
             .await
     }
 

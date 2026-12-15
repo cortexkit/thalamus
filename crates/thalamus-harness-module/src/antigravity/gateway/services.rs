@@ -91,6 +91,10 @@ pub struct StepPlan {
 /// The session's compaction, as the gateway renders a planner request's history from it.
 #[async_trait]
 pub trait Compaction: Send + Sync {
+    async fn hold_submit_request(&self, _session: &Session, _body: &serde_json::Value) -> bool {
+        false
+    }
+
     /// Whether the session's plan names a compaction provider.
     async fn manages(&self, session: &Session) -> bool;
     /// The render plan of the session's next planner request. `None` when its plan names

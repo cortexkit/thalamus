@@ -73,6 +73,9 @@ pub fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
     raw.into_iter()
         .map(|raw| {
             let value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+            if gemini_body(&value) {
+                return gemini_row(raw, &value);
+            }
             if anthropic_body(&value) {
                 return anthropic_row(raw, &value, String::new());
             }
@@ -108,7 +111,56 @@ pub fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
 /// Whether `value` is an `anthropic-messages` body: a bare `{role, content}` message, with
 /// no `type` (Pi, OpenCode 2).
 fn anthropic_body(value: &Value) -> bool {
-    value.get("type").is_none() && value["role"].is_string()
+    value.get("type").is_none() && value["role"].is_string() && !gemini_body(value)
+}
+
+fn gemini_body(value: &Value) -> bool {
+    value["stepDigest"].is_string() && value["parts"].is_array()
+}
+
+fn gemini_row(raw: Box<RawValue>, value: &Value) -> Row {
+    let role = match value["role"].as_str().unwrap_or_default() {
+        "model" => "assistant",
+        role => role,
+    };
+    let parts = value["parts"].as_array().into_iter().flatten();
+    let tool_calls: Vec<_> = parts
+        .clone()
+        .filter_map(|part| part["functionCall"]["id"].as_str().map(str::to_owned))
+        .collect();
+    Row {
+        id: value["id"].as_str().unwrap_or_default().into(),
+        role: role.into(),
+        parent: None,
+        time: json!({"created":value["createdAt"],"completed":value["finishedAt"]}),
+        finish: None,
+        error: None,
+        completed: value["status"] == 3 && value["finishedAt"].is_u64(),
+        summary: false,
+        marker: value["kind"] == "checkpoint",
+        text: parts
+            .filter(|part| part["thought"] != true)
+            .filter_map(|part| part["text"].as_str().map(str::to_owned))
+            .collect(),
+        calls_host_tools: !tool_calls.is_empty(),
+        tool_calls,
+        raw,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn antigravity_final_text_uses_only_visible_gemini_parts() {
+    let body = json!({"id":"step-5","kind":"model","role":"model","stepDigest":"digest",
+    "status":3,"finishedAt":2,"parts":[
+        {"text":"hidden","thought":true}, {"text":"{\"n\":43}","thoughtSignature":"signed"},
+        {"functionCall":{"id":"x","name":"echo"}}
+    ]});
+    let raw = RawValue::from_string(body.to_string()).unwrap();
+    let rows = parse_indexed(vec![("step-5".into(), raw)]);
+    let row = &rows[0];
+    assert_eq!(row.role, "assistant");
+    assert_eq!(row.text, ["{\"n\":43}"]);
 }
 
 /// An `anthropic-messages` body as a row. The body names no id, so the row takes `id`,

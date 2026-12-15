@@ -318,11 +318,7 @@ impl AntigravityHost {
         route_id: &'static str,
     ) -> Result<Arc<Live>, String> {
         let runner = self.runner().ok_or("the runner is not attached")?;
-        let record = runner
-            .session(&session.reference)
-            .map_err(|error| error.message)?
-            .ok_or("session is not recorded")?;
-        let surface = Surface::from_record(&runner, &session.reference, &record.launch)?;
+        let surface = Surface::from_record(&runner, &session.reference)?;
         let mut current = session.live.lock().await;
         if let Some(live) = current.as_ref() {
             if live.surface == surface
@@ -388,12 +384,12 @@ impl GatewaySession {
 }
 
 impl Surface {
-    fn from_record(runner: &Runner, reference: &str, launch: &Launch) -> Result<Self, String> {
+    fn from_record(runner: &Runner, reference: &str) -> Result<Self, String> {
         let surface = runner
             .surface_on_record(reference)
             .map_err(|error| error.message)?;
         Ok(Self {
-            system: launch.bootstrap.system.clone().unwrap_or_default(),
+            system: surface["system_text"].as_str().unwrap_or_default().into(),
             tools: surface["tools"].as_array().cloned().unwrap_or_default(),
         })
     }
@@ -493,6 +489,35 @@ impl Host for AntigravityHost {
     /// starts the agent's process again.
     fn serves_admitted_tools(&self) -> bool {
         true
+    }
+
+    fn journal_ordered_submits(&self, _reference: &str, _launch: Option<&Launch>) -> bool {
+        self.config.gateway
+    }
+
+    async fn journal_submit_attempts(
+        &self,
+        content: Option<&ContentLocator>,
+        start: &str,
+    ) -> Result<Vec<crate::runner::structured::JournalSubmit>, crate::Error> {
+        let Some(ContentLocator::Antigravity {
+            file,
+            version,
+            sha256,
+            ..
+        }) = content
+        else {
+            return Ok(Vec::new());
+        };
+        let (digest, decoder) = self.decoder().await?;
+        if digest != sha256 || version != &self.config.version {
+            return Err("Antigravity's pinned executable differs from the recorded session".into());
+        }
+        let journal = history::Journal::new(file.clone(), decoder.clone());
+        let Some(start) = history::index(start) else {
+            return Ok(Vec::new());
+        };
+        Ok(tokio::task::spawn_blocking(move || tools::refused_submits(&journal, start)).await??)
     }
 
     fn starts_sessions(&self) -> bool {
@@ -620,7 +645,7 @@ impl Host for AntigravityHost {
                     tools: surface.tools.clone(),
                 }
             } else if let Some(runner) = self.runner().filter(|_| native.is_some()) {
-                Surface::from_record(&runner, reference, launch).map_err(refused)?
+                Surface::from_record(&runner, reference).map_err(refused)?
             } else {
                 Surface {
                     system: launch.bootstrap.system.clone().unwrap_or_default(),

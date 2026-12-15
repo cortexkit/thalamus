@@ -774,6 +774,10 @@ fn thinking_mode(body: &Value) -> crate::runner::ThinkingMode {
 
 #[async_trait::async_trait]
 impl super::Render for HistoryRender {
+    async fn hold_submit_request(&self, session: &super::Session, body: &Value) -> bool {
+        self.compaction.hold_submit_request(session, body).await
+    }
+
     async fn render(
         &self,
         mut request: super::ModelRequest,

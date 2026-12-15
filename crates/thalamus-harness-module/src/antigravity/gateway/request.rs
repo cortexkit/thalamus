@@ -42,6 +42,11 @@ pub trait Render: Send + Sync {
     async fn checkpoint_answer(&self, _session: &Session) -> Option<&'static str> {
         None
     }
+
+    /// Keep a follow-up to a completed submit inside the gateway while the ACP turn ends.
+    async fn hold_submit_request(&self, _session: &Session, _body: &Value) -> bool {
+        false
+    }
 }
 
 /// Relay the parsed request without edits.

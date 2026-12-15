@@ -1084,6 +1084,8 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::TOOL_ROUTES,
     groups::SEND_IDS,
     groups::PLANS,
+    groups::STRUCTURED_OUTPUT,
+    groups::SUBMIT_STREAMED_SIBLINGS,
     groups::QUEUE,
     groups::SEND_STATUS,
     groups::RUN_STATUS,
