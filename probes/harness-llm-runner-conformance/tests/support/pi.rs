@@ -547,9 +547,21 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
     )?;
     std::fs::write(
         auth.join("index.js"),
-        include_str!("pi-plan-notes-auth.mjs"),
+        if super::rig::speed_fixture() {
+            include_str!("pi-speed-auth.mjs")
+        } else {
+            include_str!("pi-plan-notes-auth.mjs")
+        },
     )
     .map_err(error)?;
+    if super::rig::speed_fixture() {
+        let ai = repo.join("pi-extension/thalamus/node_modules/@earendil-works/pi-ai");
+        let models = (0..1024).map(|n| format!("script-{n}")).collect::<Vec<_>>();
+        json_file(
+            &auth.join("speed.json"),
+            &json!({"baseUrl":format!("http://{address}/backend-api"), "ai":ai, "models":models}),
+        )?;
+    }
     // The module refuses a shared agent folder whose auth.json holds anything but
     // anthropic-auth's vault placeholder, so stage exactly the one it writes itself.
     json_file(

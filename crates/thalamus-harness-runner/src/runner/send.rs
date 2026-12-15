@@ -150,6 +150,7 @@ const ACCEPTED_FIELDS: &[&str] = &[
     "retention",
     "retention_policy",
     "route_decision_id",
+    "service_tier",
     "model",
     "template",
     "expires_at_ms",
@@ -1160,6 +1161,10 @@ impl Runner {
         if object.get("send_id").is_none_or(Value::is_null) {
             return Err(unkeyed(binding, self.session(&session_ref)?.as_ref()));
         }
+        super::service_tier::require_declared(
+            super::service_tier::parse(&object)?,
+            &self.delivery_describe(binding.harness()),
+        )?;
         let policy = super::retention::decode_policy(binding, &object)?;
         super::attachments::upload_ids(&object)?;
         let media_only_send =
@@ -2171,6 +2176,17 @@ impl Runner {
                 model: model.id.clone(),
                 variant: variant.clone(),
             });
+        let tier = super::service_tier::parse(&object)?;
+        self.check_start_tier(
+            session_ref,
+            guard,
+            binding.harness(),
+            &project_root,
+            model.as_ref(),
+            tier.or_else(|| plan_model.as_ref().and_then(|model| model.service_tier))
+                .unwrap_or_default(),
+        )
+        .await?;
         // Structured output is checked against the tools the run is offered: none with
         // `tools: []`, otherwise the plan's.
         let structured = super::structured::parse(&object)?;
@@ -2625,6 +2641,7 @@ impl Runner {
             super::directives::requested(&object)?,
             client_message_id(&object)?,
             route_decision_id(&object)?,
+            tier,
             binding.spend_agent(),
             first_model,
             structured,
@@ -2829,6 +2846,7 @@ impl Runner {
             super::directives::requested(&object)?,
             client_message_id(&object)?,
             route_decision_id(&object)?,
+            super::service_tier::parse(&object)?,
             binding.spend_agent(),
             send_model,
             structured,
@@ -2862,6 +2880,7 @@ impl Runner {
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
+        tier: Option<super::service_tier::ServiceTier>,
         agent_id: Option<String>,
         send_model: Option<RunModel>,
         structured_request: Option<super::structured::Frozen>,
@@ -2885,6 +2904,7 @@ impl Runner {
             directives,
             client_message_id,
             route_decision_id,
+            tier,
             agent_id,
             send_model,
             structured_request,
@@ -3043,6 +3063,7 @@ impl Runner {
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
+        tier: Option<super::service_tier::ServiceTier>,
         agent_id: Option<String>,
         send_model: Option<RunModel>,
         structured_request: Option<super::structured::Frozen>,
@@ -3225,6 +3246,18 @@ impl Runner {
         // The model a run started now runs under: the send's own, else the session's
         // selection (both only on a harness with head selection).
         let run_model = starting_model(&session, send_model.as_ref());
+        let requested_tier = match active
+            .as_ref()
+            .filter(|_| may_join || super::service_tier::has_joining_mode(ordered.as_ref()))
+        {
+            Some(run) => super::service_tier::joining(tier, run.requested_tier)?,
+            None if first => tier.unwrap_or_else(|| session.head_selection.default_tier()),
+            None if ordered.is_some() && tier.is_none() => Default::default(),
+            None => {
+                self.check_follow_tier(session_ref, guard, &session, run_model.as_ref(), tier)
+                    .await?
+            }
+        };
         // The run a legacy steer could join at preflight may have ended in observation.
         if session.harness == crate::runner::host::OPENCODE2
             && !joins
@@ -3308,6 +3341,7 @@ impl Runner {
             prompt: Some(prompt.clone()),
             client_message_id,
             route_decision_id: route_decision_id.clone(),
+            requested_tier: tier,
             agent_id,
             structured_request: structured_request.clone(),
             routing_checked: None,
@@ -3447,6 +3481,8 @@ impl Runner {
                         rich_ui: None,
                         rich_ui_steps: Vec::new(),
                         route_decision_id: route_decision_id.clone(),
+                        requested_tier,
+                        applied_tier: Default::default(),
                         routed_limits: None,
                         model: run_model.clone(),
                         effort_change_cache: None,
@@ -3493,6 +3529,8 @@ impl Runner {
                         rich_ui: super::rich_ui::for_start(session),
                         rich_ui_steps: Vec::new(),
                         route_decision_id: route_decision_id.clone(),
+                        requested_tier,
+                        applied_tier: Default::default(),
                         routed_limits: None,
                         model: run_model.clone(),
                         effort_change_cache: None,

@@ -1052,6 +1052,11 @@ pub trait Host: std::any::Any + Send + Sync {
     fn has_configured_model(&self) -> bool {
         false
     }
+
+    /// The launch default, when known before opening a native session.
+    fn configured_model(&self) -> Option<OpenModel> {
+        None
+    }
     /// The wire API this host would drive `model` with for a session in `directory`, or
     /// `None` when it can't select or serve that model there. Read without changing any
     /// session: a selected model is checked against it before it is accepted. Only a host

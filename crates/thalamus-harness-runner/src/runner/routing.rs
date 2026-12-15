@@ -171,6 +171,9 @@ impl Runner {
                     }
                 }
                 let mut reply = json!({"choice": selection.admission.choice()});
+                if let Some(tier) = selection.tier_chosen.and_then(super::service_tier::applied) {
+                    reply["service_tier_chosen"] = json!(tier);
+                }
                 if let Some(refused) = selection
                     .spend_stop
                     .as_ref()
@@ -518,8 +521,19 @@ impl Runner {
         // the run's provider is the one sent. A question about any other model is the
         // plugin's own business and keeps the plugin's name.
         let requested_provider = provider;
+        let requested_tier = if matches!(spend_ask, SpendAsk::Main | SpendAsk::Legacy)
+            && run.model.as_ref().is_none_or(|route| route.model == model)
+        {
+            run.requested_tier
+        } else {
+            Default::default()
+        };
         let provider = match &run.model {
-            Some(route) if route.model == model => route.provider.as_str(),
+            // On a speed-capable route the sign-in stream names routing's provider,
+            // which can differ from the host's provider id for the same model.
+            Some(route) if route.model == model && requested_tier.is_standard() => {
+                route.provider.as_str()
+            }
             _ => provider,
         };
         let warm_credential = warm_credential
@@ -541,6 +555,7 @@ impl Runner {
             revision: run.spend_revision(),
             side: spend_ask == SpendAsk::Side,
             held: run.budget_hold.is_some(),
+            requested_tier,
         };
         let protected_side = fence.side && fence.held;
         let ask = |deadline| async move {
@@ -645,7 +660,7 @@ impl Runner {
                 .recorded_choice(session, &run.run_id, provider, model)
                 .is_some()
         };
-        let selection = if let Some(abort) = abort {
+        let mut selection = if let Some(abort) = abort {
             relay.wait_for_capacity(
                 session,
                 &run.run_id,
@@ -719,6 +734,19 @@ impl Runner {
         }
         if protected_side || selection.side_admission {
             return selection;
+        }
+        if !fence.requested_tier.is_standard()
+            && matches!(selection.admission, Admission::Chosen(_))
+        {
+            match self.freeze_applied_tier(session, run, selection.tier_chosen) {
+                Ok(tier) => selection.tier_chosen = tier,
+                Err(reason) => {
+                    if let Some(ask) = selection.admission_id.as_deref() {
+                        relay.unused(session, ask);
+                    }
+                    return Selection::of(Admission::Refused(reason.into()));
+                }
+            }
         }
         // Noted before the run is read again below: a run that ended meanwhile is
         // released there, which drops the note with it.

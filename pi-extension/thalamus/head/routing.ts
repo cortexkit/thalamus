@@ -33,6 +33,7 @@ import type { HeadSession } from "./bootstrap.ts";
 import type { HeadConnection } from "./connect.ts";
 import type { HeldPlanNote, PlanNotes } from "./plan-notes.ts";
 import type { CachePolicy, RoutingChoice, TurnNote } from "../wire.ts";
+import { rememberChosenTier } from "./service-tier.ts";
 
 export const MAX_DEADLINE_MS = 2000;
 
@@ -239,7 +240,12 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
             return null;
           }
           if (!served()) return gone(asks);
-          if (valid(reply?.choice)) return reply!.choice!;
+          if (valid(reply?.choice)) {
+            if (!forked && request?.provider === "openai" && typeof request.modelId === "string") {
+              rememberChosenTier(sessionId, request.modelId, reply!.service_tier_chosen);
+            }
+            return reply!.choice!;
+          }
           return asks ? refusal(reply?.refused) : null;
         } catch {
           return null;

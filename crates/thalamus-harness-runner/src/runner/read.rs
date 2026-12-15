@@ -1101,6 +1101,10 @@ fn display_tool_times(
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct RunMeta {
     #[serde(default)]
+    pub requested_tier: super::service_tier::ServiceTier,
+    #[serde(default)]
+    pub applied_tier: Option<super::service_tier::ServiceTier>,
+    #[serde(default)]
     pub held_calls: Vec<cortexkit_role_llm_runner::run::HeldCall>,
     #[serde(default)]
     restart: Option<super::restart::Restart>,
@@ -2818,6 +2822,12 @@ impl Runner {
         if let Some(model) = self.head_model(&session)? {
             meta = meta.with_model(model);
         }
+        if self
+            .delivery_describe(&session.harness)
+            .declares(groups::SERVICE_TIER)
+        {
+            meta = meta.with_service_tier(session.head_selection.default_tier().as_str());
+        }
         let declared = self
             .delivery_describe(&session.harness)
             .delivery_order_modes
@@ -3013,7 +3023,10 @@ impl Runner {
         let facts = self.run_facts(session_ref, session, &run.run_id)?;
         // `run.result` reads the same stored summary, so a run's status and its result
         // always report identical token counts.
-        status = status.with_usage(facts.usage.clone());
+        status = status.with_usage(super::service_tier::run_usage(
+            facts.usage.clone(),
+            run.applied_tier.unwrap_or_default(),
+        ));
         let final_row = match facts.final_assistant {
             Some(ordinal) if super::directives::wants_final_row(run) => {
                 Some(self.entry_row(session_ref, session, ordinal).await?)
@@ -3093,7 +3106,10 @@ impl Runner {
             result = result.with_awaits(wait);
         }
         let facts = self.run_facts(session_ref, session, &run.run_id)?;
-        result = result.with_usage(facts.usage.clone());
+        result = result.with_usage(super::service_tier::run_usage(
+            facts.usage.clone(),
+            run.applied_tier.unwrap_or_default(),
+        ));
         if run.terminal() {
             if let Some(finish) = normalized_finish(session, &facts) {
                 result = result.with_finish(finish);

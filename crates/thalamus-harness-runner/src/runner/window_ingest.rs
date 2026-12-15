@@ -1308,6 +1308,8 @@ fn person_run(
         // A run the person started in the host carries no decision, and runs under
         // whatever model the host has in use.
         route_decision_id: None,
+        requested_tier: Default::default(),
+        applied_tier: Default::default(),
         routed_limits: None,
         model: None,
         effort_change_cache,

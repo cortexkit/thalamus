@@ -268,7 +268,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port)).await?;
     authenticate_client(&mut stream, &config, Duration::from_secs(3)).await?;
     let flags = Flags::new(false, Priority::Interactive, false);
-    let provides = if matches!(
+    let provides = if id == "conformance-routing" {
+        json!([{"role":"management_surface","operations":[{"name":"role.describe","kind":"query"},{"name":"route.account_for","kind":"query"},{"name":"route.account_observe","kind":"action"}],
+            "config_schema":{"type":"object"},"observability":[],"identity_scope":[],"concurrency":"module_managed"}])
+    } else if matches!(
         id.as_str(),
         "conformance-compaction" | "conformance-stop-outsider"
     ) {
@@ -284,7 +287,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         json!([])
     };
-    let capabilities = if matches!(
+    let capabilities = if id == "conformance-routing" {
+        vec!["routing/v1"]
+    } else if matches!(
         id.as_str(),
         "conformance-tools"
             | "conformance-compaction"
@@ -320,6 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             | "conformance-compaction"
             | "conformance-stop-outsider"
             | "conformance-route-target"
+            | "conformance-routing"
             | "prefrontal-core"
     );
     if owner {
@@ -327,7 +333,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // new session's folder only from its scope, so the owner's scope names it.
         let workdir = std::env::var("CONFORMANCE_WORKDIR")?;
         let mut carriers = vec![
-            json!({"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction","conformance-stop-outsider","conformance-route-target"]}),
+            json!({"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction","conformance-stop-outsider","conformance-route-target","conformance-routing"]}),
         ];
         // The owner's scope also admits one other module as a carrier to the harness, so
         // a case can open a non-owner's route under the owner's plain scope (the adapter's
@@ -445,6 +451,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 json!({"op":"route.bind"})
             } else if body["op"] == "health.check" {
                 json!({"status":"ok","reason":null,"metrics":{}})
+            } else if id == "conformance-routing" {
+                let params = &body["params"];
+                match body["method"].as_str() {
+                    Some("role.describe") => {
+                        json!({"result":{"role":"routing","version":1,"capabilities":["service_tier"],"ops":["role.describe","route.account_for","route.account_observe"]}})
+                    }
+                    Some("route.account_for") => {
+                        let mut answer = json!({"account":{"account_id":"kit-account","credential_id":"kit-credential","method":"chatgpt","provider":"openai"},"admission":{"state":"committed","id":params["admission_id"]}});
+                        if let Some(tier) = params.get("service_tier") {
+                            answer["service_tier_chosen"] = tier.clone();
+                        }
+                        json!({"result":answer})
+                    }
+                    _ => json!({"result":{}}),
+                }
             } else if id == "prefrontal-core" && body["method"] == "runner_head.attach" {
                 match native_pi_head_plan(&body["params"]["session"]) {
                     Ok(reply) => reply,

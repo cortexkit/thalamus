@@ -3252,7 +3252,14 @@ impl Host for PiHeadHost {
             models
                 .iter()
                 .find(|found| found["provider"] == model.provider && found["id"] == model.id)
-                .map(|found| found["api"].as_str().unwrap_or("pi").to_owned())
+                .map(|found| {
+                    match found["api"].as_str() {
+                        Some("openai-codex-responses") => "openai.chatgpt_responses",
+                        Some(api) => api,
+                        None => "pi",
+                    }
+                    .to_owned()
+                })
         };
         let mut read = false;
         for rpc in pis {

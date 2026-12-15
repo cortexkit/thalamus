@@ -205,6 +205,10 @@ const SCOPE_CARRIER: &str = "conformance-sender";
 /// `compaction_answer`), so those sessions' model requests show part numbers.
 const COMPACTION_PROVIDER: &str = "conformance-compaction";
 
+pub(super) fn speed_fixture() -> bool {
+    std::env::var_os("THALAMUS_TEST_SERVICE_TIER").as_deref() == Some("1".as_ref())
+}
+
 /// The preset every plan naming [`COMPACTION_PROVIDER`] gives its compaction item.
 const COMPACTION_PRESET: &str = "conformance";
 
@@ -849,6 +853,21 @@ impl Subject {
         plan
     }
     fn model_provider(&self, session: &str, model: &str) -> &'static str {
+        if self
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .service_tier_sessions
+            .contains(session)
+        {
+            return if self.host == Host::Pi {
+                "kit-codex"
+            } else {
+                "openai"
+            };
+        }
         if self.host == Host::Pi {
             return super::pi::model_provider(&self.current_case.lock().unwrap());
         }
@@ -930,6 +949,21 @@ impl Subject {
             });
         }
         opencode2["hosts"]["cache_policy"] = json!(["conformance"]);
+        if speed_fixture() {
+            opencode2["providers"]["provider"]["openai"] = json!({
+                "npm":"@ai-sdk/openai","name":"Conformance ChatGPT Responses",
+                "options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused","transport":"http"},
+                "models":opencode2["providers"]["provider"]["conformance"]["models"],
+            });
+            let plugins = opencode2["hosts"]
+                .as_object_mut()
+                .unwrap()
+                .entry("plugins")
+                .or_insert(json!([]));
+            plugins.as_array_mut().unwrap().push(json!(self
+                .repo
+                .join("probes/harness-llm-runner-conformance/tests/support/speed-auth")));
+        }
         // A run with KIT_LOADER set puts the plugin behind its fixed loader, the way a
         // production build staged with STAGE_LOADERS=1 runs it: the server loads the
         // loader, and the loader loads the plugin folder as the version the module names.
@@ -946,6 +980,12 @@ impl Subject {
         if self.host == Host::OpenCode2 {
             settings["opencode2"] =
                 json!({"enabled_providers": ["conformance", ANTHROPIC_PROVIDER]});
+            if speed_fixture() {
+                settings["opencode2"]["enabled_providers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("openai"));
+            }
         }
         if self.host == Host::Pi {
             settings["pi"] = json!({"fork_tools":false});
@@ -1030,6 +1070,9 @@ impl Subject {
         // daemon's own subc.jsonc sits in; the daemon gives a module no environment of its
         // own, so the folder is named here.
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"XDG_CONFIG_HOME":root.join("config"),"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
+        if speed_fixture() {
+            harness_env["THALAMUS_TEST_SERVICE_TIER"] = json!("1");
+        }
         harness_env["THALAMUS_TEST_RETENTION_CLOCK_FILE"] = json!(root.join(RETENTION_CLOCK_FILE));
         harness_env["THALAMUS_TEST_READER_WATERMARK_FILE"] =
             json!(root.join(READER_WATERMARK_FILE));
@@ -1106,6 +1149,10 @@ impl Subject {
                 "program":self.provider, "reserved":true, "args":[],
                 "env":{"CONFORMANCE_HEAD_PLANS":plans},
             });
+        }
+        if speed_fixture() {
+            daemon_config["modules"]["conformance-routing"] =
+                json!({"program":self.provider,"reserved":true,"args":[],"env":{}});
         }
         json_file(&root.join("config/cortexkit/subc.jsonc"), &daemon_config)?;
         if let Some(bus) = &bus {
@@ -1339,6 +1386,25 @@ impl Harness for Subject {
 
 #[async_trait::async_trait]
 impl LlmRunnerSubject for Subject {
+    async fn configure_service_tier(
+        &self,
+        session: &str,
+        case: &str,
+    ) -> Result<bool, HarnessError> {
+        if !speed_fixture() || self.host == Host::ClaudeCode {
+            return Ok(false);
+        }
+        if case != "service_tier_unsupported_before_model" {
+            self.model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .service_tier_sessions
+                .insert(session.into());
+        }
+        Ok(true)
+    }
     async fn block_order_observation(
         &self,
         handle: &Instance,

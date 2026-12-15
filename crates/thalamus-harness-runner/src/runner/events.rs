@@ -1437,6 +1437,24 @@ impl Runner {
                     continue;
                 }
                 let busy = state != host::HostState::Idle || starting.is_some();
+                if busy
+                    && send.requested_tier.is_some()
+                    && runs
+                        .iter()
+                        .rev()
+                        .find(|run| {
+                            run.lineage == session.lineage
+                                && (run.state == "active"
+                                    || starting.as_ref().is_some_and(|(_, id)| id == &run.run_id))
+                        })
+                        .is_some_and(|run| {
+                            !super::service_tier::may_join(send.requested_tier, run.requested_tier)
+                        })
+                {
+                    // This run cannot take any joining mode in the list. An idle start
+                    // still gets its chance when the running turn ends.
+                    continue;
+                }
                 if ordered.staged
                     && !ordered.tool_result_passed
                     && ordered.modes.first()
@@ -1581,6 +1599,8 @@ impl Runner {
                         rich_ui: super::rich_ui::for_start(&session),
                         rich_ui_steps: Vec::new(),
                         route_decision_id: send.route_decision_id.clone(),
+                        requested_tier: super::service_tier::starting(send, &session),
+                        applied_tier: Default::default(),
                         routed_limits: None,
                         model: send.model.clone(),
                         effort_change_cache: None,
@@ -3656,6 +3676,8 @@ impl Runner {
                 rich_ui: super::rich_ui::for_start(&session),
                 rich_ui_steps: Vec::new(),
                 route_decision_id: send.route_decision_id.clone(),
+                requested_tier: super::service_tier::starting(send, &session),
+                applied_tier: Default::default(),
                 routed_limits: None,
                 model: send.model.clone(),
                 effort_change_cache: None,
@@ -4783,6 +4805,8 @@ pub(super) fn pending_ordered_run(session: &SessionRecord, send: &SendRecord) ->
         rich_ui: super::rich_ui::for_start(session),
         rich_ui_steps: Vec::new(),
         route_decision_id: send.route_decision_id.clone(),
+        requested_tier: super::service_tier::starting(send, session),
+        applied_tier: Default::default(),
         routed_limits: None,
         model: send.model.clone(),
         effort_change_cache: None,

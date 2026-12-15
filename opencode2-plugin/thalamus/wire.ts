@@ -323,7 +323,7 @@ export type RoutingChoice = {
 };
 // `ask` names routing's reservation of the account for `choice` (its admission), so a
 // choice nobody used can be handed back.
-export type RoutingAnswer = { choice?: RoutingChoice | null; refused?: unknown; ask?: string };
+export type RoutingAnswer = { choice?: RoutingChoice | null; refused?: unknown; ask?: string; service_tier_chosen?: unknown };
 
 // Each route's body and answer, so `ModuleCall` types both from the path.
 export type Routes = {

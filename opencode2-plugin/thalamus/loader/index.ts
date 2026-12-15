@@ -17,7 +17,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import type { Plugin } from "@opencode/plugin";
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission";
-import type { SessionCompaction, SessionContext, SessionPrompt } from "@opencode/plugin/promise/session";
+import type { SessionCompaction, SessionContext, SessionHttpRequest, SessionPrompt, SessionWebSocketHandshake, SessionWebSocketSend } from "@opencode/plugin/promise/session";
 
 type Context = Plugin.Context;
 type ToolCallEvent = { readonly sessionID: string; tool: string };
@@ -44,6 +44,9 @@ export type Version = {
   prompt(event: SessionPrompt): Promise<unknown>;
   compaction(event: SessionCompaction): Promise<unknown>;
   gate(event: ToolCallEvent): unknown;
+  tierHttp?(event: SessionHttpRequest): Promise<void>;
+  tierHandshake?(event: SessionWebSocketHandshake): void;
+  tierFrame?(event: SessionWebSocketSend): void;
   hydrate(sessions: readonly Registered[]): Promise<void>;
   retire(): Promise<void>;
   // The questions this version is answering in fork sessions, which a newer version takes
@@ -309,6 +312,8 @@ export function createLoader(ctx: Context, {
 
   return {
     using,
+    // Transport overrides use the version that rendered the request. They never poll the module.
+    loaded: () => current?.instance,
     // Called once at setup; never throws, so OpenCode always keeps the hooks.
     start: () => settle(start).catch((error) => onError(`first load failed: ${(error as Error | undefined)?.message ?? error}`)),
     version: () => current?.version,
@@ -333,6 +338,9 @@ export function setupLoader(ctx: Context, options?: LoaderOptions) {
     ctx.session.hook("context", async (event) => { await (await loader.using()).context(event); }),
     ctx.session.hook("prompt", async (event) => { await (await loader.using()).prompt(event); }),
     ctx.session.hook("compaction", async (event) => { await (await loader.using()).compaction(event); }),
+    ctx.session.hook("http.request", (event) => loader.loaded()?.tierHttp?.(event)),
+    ctx.session.hook("experimental.ws.handshake", (event) => loader.loaded()?.tierHandshake?.(event)),
+    ctx.session.hook("experimental.ws.send", (event) => loader.loaded()?.tierFrame?.(event)),
     ctx.tool.hook("execute.before", async (event) => { await (await loader.using()).gate(event); }),
     ctx.permission.hook("evaluate", (event) => answerPermission(event)),
     // Auxiliary model requests have no plan: a title or summary run would send the

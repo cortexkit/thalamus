@@ -424,6 +424,15 @@ impl Tx<'_> {
             for row in &mut rows {
                 row.attribute_run(self.session_ref, run_id);
             }
+            if matches!(rows[selected].harness.as_str(), OPENCODE | PI) {
+                let run: Option<crate::runner::read::RunMeta> = self.run_summary(run_id)?;
+                if let Some(tier) = run
+                    .and_then(|run| run.applied_tier)
+                    .and_then(crate::runner::service_tier::applied)
+                {
+                    rows[selected].record_applied_tier(tier)?;
+                }
+            }
         }
         self.payer_out(&rows)?;
         self.tx.execute(

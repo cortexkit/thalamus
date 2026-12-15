@@ -3805,11 +3805,17 @@ impl Host for Opencode2Host {
     }
 
     fn has_configured_model(&self) -> bool {
+        self.configured_model().is_some()
+    }
+
+    fn configured_model(&self) -> Option<OpenModel> {
         self.config.providers["model"]
             .as_str()
             .and_then(|model| model.split_once('/'))
-            .is_some_and(|(provider, model)| {
-                !provider.trim().is_empty() && !model.trim().is_empty()
+            .filter(|(provider, model)| !provider.trim().is_empty() && !model.trim().is_empty())
+            .map(|(provider, model)| OpenModel {
+                provider: provider.into(),
+                id: model.into(),
             })
     }
 

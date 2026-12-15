@@ -364,6 +364,59 @@ async fn routing_reply_names_the_admission_only_on_a_choice() {
 }
 
 #[tokio::test]
+async fn service_tier_routing_sends_the_request_only_when_declared_and_applies_the_choice() {
+    use cortexkit_role_llm_runner::service_tier::ServiceTier;
+
+    for (declares, requested, chosen, expected) in [
+        (true, "ultrafast", Some("fast"), Some(ServiceTier::Fast)),
+        (true, "fast", None, Some(ServiceTier::Standard)),
+        (false, "fast", Some("fast"), Some(ServiceTier::Standard)),
+        (true, "standard", Some("fast"), None),
+    ] {
+        let f = super::super::stand_in::fixture();
+        f.runner.set_service_tier_for_test(true);
+        let binding = super::super::stand_in::owner();
+        let session = binding.session_ref().unwrap();
+        let router = Arc::new(Scripted::default());
+        *router.capabilities.lock().unwrap() = Some(if declares {
+            ["service_tier".to_owned()].into()
+        } else {
+            Default::default()
+        });
+        let mut answer = json!({"account":{"account_id":"selected","credential_id":"key","method":"chatgpt","provider":"openai"}});
+        if let Some(chosen) = chosen {
+            answer["service_tier_chosen"] = json!(chosen);
+        }
+        router.answers.lock().unwrap().push_back(Ok(answer));
+        f.runner.set_routing(Relay::new(router.clone()));
+        let sent = f.call(&binding, "session.send", json!({"send_id":"tier","prompt":"answer", "model":{"provider":"openai","model":"gpt-5.5"}, "service_tier":requested})).await.unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        let reply = f.runner.route_account_reply(&session, &json!({"op":"account_for","provider":"openai","model":"gpt-5.5","request_id":"ask","refusals":true})).await;
+        assert_eq!(reply["choice"]["account_id"], "selected", "{reply}");
+        assert_eq!(
+            reply.get("service_tier_chosen").and_then(Value::as_str),
+            expected
+                .filter(|tier| !tier.is_standard())
+                .map(|tier| tier.as_str())
+        );
+        let asked = router.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(
+            asked[0].get("service_tier").and_then(Value::as_str),
+            (declares && requested != "standard").then_some(requested)
+        );
+        let stored: RunRecord = f
+            .runner
+            .store
+            .read(&session, |tx| tx.run(sent["run_id"].as_str().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.applied_tier, expected);
+    }
+}
+
+#[tokio::test]
 async fn routing_unused_returns_only_the_named_unused_admission_once() {
     let (f, _, session, fake) = started(true).await;
     let initial = fake.observations(1).await;

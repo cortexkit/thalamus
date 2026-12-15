@@ -14,6 +14,7 @@ import { createKeptRequests, modelRoute, registerForks } from "./forks.ts";
 import type { MediaLimits } from "./media.ts";
 import { capPayload } from "./output-cap.ts";
 import { copyCachePolicy, installRouting, validCachePolicy, validOutputCap, validTurnNotes } from "./routing.ts";
+import { clearChosenTier, tierPayload } from "./service-tier.ts";
 import { createStep, loadPiHelpers, renderRestored } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
 import { parameters, registerPlanTools } from "./tools.ts";
@@ -195,6 +196,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   const marked = () => typeof (headOptions?.env ?? process.env)[MANAGED_HEAD_ENV] === "string";
   pi.on("before_agent_start", async (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
+    clearChosenTier(id);
     await managed.started(id);
     if (!marked() || managed.session(id)) return undefined;
     ctx.abort();
@@ -215,8 +217,10 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // uncapped run, or a session this composition doesn't manage, keeps Pi's request as it is.
   pi.on("before_provider_request", (event, ctx) => {
     const id = ctx?.sessionManager?.getSessionId?.();
-    const cap = managed.session(id) ? outputCaps.get(id!) : undefined;
-    return cap === undefined ? undefined : capPayload(event.payload, cap, exactCaps.has(id!));
+    if (!id || !managed.session(id)) return undefined;
+    const cap = outputCaps.get(id);
+    const capped = cap === undefined ? undefined : capPayload(event.payload, cap, exactCaps.has(id));
+    return tierPayload(id, ctx.model, capped ?? event.payload) ?? capped;
   });
 
   function create(session: HeadSession & { sessionID: string }) {
@@ -406,6 +410,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     turnNotes.delete(id);
     planNotes.delete(id);
     caches.delete(id);
+    clearChosenTier(id);
     outputCaps.delete(id);
     exactCaps.delete(id);
     mediaLimits.delete(id);

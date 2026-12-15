@@ -511,6 +511,18 @@ pub struct Row {
 pub const NO_COUNTS: &str = r#"{"usage":{}}"#;
 
 impl Row {
+    pub(crate) fn record_applied_tier(&mut self, tier: &str) -> rusqlite::Result<()> {
+        let mut usage: Map<String, Value> = self
+            .usage_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
+            .unwrap_or_default();
+        usage.insert("service_tier_applied".into(), Value::String(tier.into()));
+        self.usage_json = Some(Value::Object(usage).to_string());
+        Ok(())
+    }
     fn from_report(report: &Report, harness: &str, session: &str, kind: &str) -> Self {
         Self {
             attempt_id: report.attempt_id.clone(),

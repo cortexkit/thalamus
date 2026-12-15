@@ -17,6 +17,7 @@
 // may also pass `signal`: once that aborts, the ask answers `null` at once, and a choice
 // the module answers after the abort, or in the same moment, goes unused.
 import type { CachePolicy, ModuleCall, RoutingBody, RoutingChoice, TurnNote } from "./wire.ts";
+import { rememberChosenTier } from "./service-tier.ts";
 
 export const MAX_DEADLINE_MS = 2000;
 
@@ -275,7 +276,12 @@ export function installRouting(call: ModuleCall) {
             }, () => {});
             return null;
           }
-          if (valid(reply?.choice)) return reply.choice;
+          if (valid(reply?.choice)) {
+            if (request?.provider === "openai" && typeof request.modelId === "string") {
+              rememberChosenTier(sessionId, request.modelId, reply.service_tier_chosen);
+            }
+            return reply.choice;
+          }
           return asks ? refusal(reply?.refused) : null;
         } catch {
           return null;

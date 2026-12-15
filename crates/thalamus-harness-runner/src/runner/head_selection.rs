@@ -8,13 +8,13 @@
 //!   host's own interface.
 //!
 //! A send may still name a model for the run it starts; that choice holds for that run
-//! only and records no switch. This runner declares no `service_tier`, so the only tier
-//! a selection may carry is `standard` (the contract's check refuses any other).
+//! only and records no switch, just as a send tier never changes the default tier.
 use cortexkit_role_llm_runner::head_selection::{PlanModel, PlanModelProblem};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thalamus_harness::ledger::RunModel;
 
+use super::service_tier::ServiceTier;
 use super::Refusal;
 use cortexkit_role_llm_runner::errors;
 
@@ -25,6 +25,8 @@ pub struct Choice {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "ServiceTier::is_standard")]
+    pub service_tier: ServiceTier,
     pub at_ms: u64,
 }
 
@@ -63,6 +65,12 @@ pub struct HeadSelection {
 }
 
 impl HeadSelection {
+    pub fn default_tier(&self) -> ServiceTier {
+        self.current
+            .as_ref()
+            .map_or_else(ServiceTier::default, |choice| choice.service_tier)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.plan.is_none() && self.current.is_none() && self.asked.is_none()
     }
@@ -91,6 +99,7 @@ impl HeadSelection {
             provider: model.provider.clone(),
             model: model.model.clone(),
             variant: model.variant.clone(),
+            service_tier: model.service_tier.unwrap_or_default(),
             at_ms: now,
         });
         self.plan = Some(model);
@@ -118,6 +127,7 @@ impl HeadSelection {
             provider: provider.to_owned(),
             model: model.to_owned(),
             variant: variant.map(str::to_owned),
+            service_tier: self.default_tier(),
             at_ms: now,
         });
         true
@@ -210,6 +220,34 @@ impl super::Runner {
             current.variant.as_deref(),
             self.now(),
         ) {
+            let tier = session.head_selection.default_tier();
+            if !tier.is_standard() {
+                let model = crate::management::OpenModel {
+                    provider: current.provider.clone(),
+                    id: current.model.clone(),
+                };
+                let wire = self
+                    .session_io_host(
+                        session_ref,
+                        guard,
+                        host.model_route(&model, &session.launch.project_root),
+                    )
+                    .await?
+                    .map_err(models_unknown)?;
+                let describe = self.delivery_describe(&session.harness);
+                if cortexkit_role_llm_runner::service_tier::check_send(
+                    Some(tier),
+                    None,
+                    wire.as_deref().unwrap_or_default(),
+                    describe.service_tiers.as_ref(),
+                )
+                .is_err()
+                {
+                    if let Some(choice) = &mut session.head_selection.current {
+                        choice.service_tier = ServiceTier::Standard;
+                    }
+                }
+            }
             tracing::info!(target: "runner", session = %session.session, provider = %current.provider, model = %current.model, "the host switched the session's model; it is the selection now");
         }
         session.head_selection.asked = Some(current);

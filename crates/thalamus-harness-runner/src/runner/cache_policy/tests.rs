@@ -705,6 +705,7 @@ async fn a_touch_on_another_model_proves_no_expiry() {
         provider: "anthropic".into(),
         model: "another-model".into(),
         variant: None,
+        service_tier: Default::default(),
         at_ms: now,
     });
     f.runner
@@ -739,6 +740,7 @@ async fn a_markerless_response_does_not_replace_a_cache_touch() {
         provider: LISTED.into(),
         model: "claude-opus-5-5".into(),
         variant: None,
+        service_tier: Default::default(),
         at_ms: f.runner.now(),
     });
     f.runner

@@ -75,6 +75,7 @@ pub mod reattach_evidence;
 mod record_patch;
 pub mod recovery;
 mod restart;
+mod service_tier;
 #[cfg(any(test, feature = "test-seams"))]
 pub use restart::{RestartOfferGate, RESTART_OFFER_GATES};
 mod tool_discovery;
@@ -492,8 +493,8 @@ pub const GROUPS_PI: &[&str] = &[
     // runs; until one does, the selection is the model Pi reported at attach. Before a
     // run's first prompt goes out, the module has Pi switch to the run's model over RPC
     // (`set_model`, and `set_thinking_level` for a variant) while Pi is idle, as OpenCode
-    // 2 switches its session's model (`runner::head_selection`). Only the standard tier
-    // is taken: no `service_tier`.
+    // 2 switches its session's model (`runner::head_selection`). Speed is declared
+    // separately, only when enabled (`runner::service_tier`).
     groups::HEAD_SELECTION,
     // The person's steer hands back the waiting calls of providers that can hand back
     // (`native_tools::call_yield`): the call ends on its interim content, the steer goes
@@ -748,7 +749,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A plan's `model` selects the model of later runs, as does a model a person picks in
     // the server's own interface; a send may name its run's model. OpenCode 2 keeps the
     // model on the session, so a run-starting delivery switches it first
-    // (`runner::head_selection`). Only the standard tier is taken: no `service_tier`.
+    // (`runner::head_selection`). Speed is declared separately, only when enabled.
     groups::HEAD_SELECTION,
     // A send that rode a tool result is served as a notice on the message holding that
     // result, from the ride record the runner keeps, and announced live when it lands.
@@ -1203,7 +1204,8 @@ const OPENCODE2_FORK_PROVIDERS: &[&str] = &["anthropic", "openai", "google", "go
 
 /// [`describe_opencode2`] with turn notes named as `cleared` says ([`TURN_SYSTEM_CLEARED`]).
 pub fn describe_opencode2_with(cleared: bool) -> Value {
-    serde_json::to_value(describe_opencode2_contract(cleared)).expect("role.describe is JSON")
+    serde_json::to_value(delivery_describe_for(host::OPENCODE2, cleared))
+        .expect("role.describe is JSON")
 }
 
 fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::RoleDescribe {
@@ -1235,7 +1237,8 @@ pub fn describe_pi() -> Value {
 
 /// [`describe_pi`] with turn notes named as `cleared` says ([`TURN_SYSTEM_CLEARED`]).
 pub fn describe_pi_with(cleared: bool) -> Value {
-    serde_json::to_value(describe_pi_contract(cleared)).expect("Pi role.describe is JSON")
+    serde_json::to_value(delivery_describe_for(host::PI, cleared))
+        .expect("Pi role.describe is JSON")
 }
 
 fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::RoleDescribe {
@@ -1314,6 +1317,17 @@ fn describe_antigravity_contract() -> cortexkit_role_llm_runner::describe::RoleD
 /// `harness`: which delivery modes the runner takes, with turn notes named as `cleared`
 /// says ([`TURN_SYSTEM_CLEARED`], which [`Runner::delivery_describe`] passes).
 pub fn delivery_describe_for(
+    harness: &str,
+    cleared: bool,
+) -> cortexkit_role_llm_runner::describe::RoleDescribe {
+    service_tier::describe(
+        base_delivery_describe(harness, cleared),
+        harness,
+        service_tier::enabled(),
+    )
+}
+
+fn base_delivery_describe(
     harness: &str,
     cleared: bool,
 ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
@@ -1877,6 +1891,9 @@ pub struct SendRecord {
     /// even when that run starts later than the send (an ordered send).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_decision_id: Option<String>,
+    /// An explicit tier. An absent request stays unresolved until a waiting send lands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_tier: Option<service_tier::ServiceTier>,
     /// The agent the daemon attributed this send to, even if it starts a run later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -2023,6 +2040,16 @@ pub struct RunRecord {
     /// and a send joining the run may not name another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_decision_id: Option<String>,
+    /// The joining-send check compares with the request, not the router's choice.
+    #[serde(
+        default,
+        skip_serializing_if = "service_tier::ServiceTier::is_standard"
+    )]
+    pub requested_tier: service_tier::ServiceTier,
+    /// The first routing answer for a non-standard request. An explicit Standard here
+    /// means routing chose no upgrade, rather than that it has not answered yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_tier: Option<service_tier::ServiceTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed_limits: Option<run_params::RoutedLimits>,
     /// The run's model, fixed at admission on a `head_selection` harness or recorded
@@ -2148,6 +2175,7 @@ pub struct Runner {
     /// [`TURN_SYSTEM_CLEARED`] as this runner applies it: the constant, unless a unit test
     /// set it otherwise (`Runner::set_turn_system_cleared`).
     turn_system_cleared: std::sync::atomic::AtomicBool,
+    service_tier: std::sync::atomic::AtomicBool,
     /// Defaults to [`HOST_PARTS`]; unit tests can override it with `Runner::set_host_parts`.
     host_parts: std::sync::atomic::AtomicBool,
     resume_after_restart: std::sync::atomic::AtomicBool,
@@ -2544,6 +2572,7 @@ impl Runner {
             history_read_retries: std::sync::atomic::AtomicU64::new(0),
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
+            service_tier: std::sync::atomic::AtomicBool::new(service_tier::enabled()),
             host_parts: std::sync::atomic::AtomicBool::new(HOST_PARTS),
             resume_after_restart: std::sync::atomic::AtomicBool::new(restart::RESUME_AFTER_RESTART),
             restart_shutdown: std::sync::atomic::AtomicBool::new(false),
@@ -2725,7 +2754,18 @@ impl Runner {
         &self,
         harness: &str,
     ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
-        delivery_describe_for(harness, self.turn_system_cleared())
+        service_tier::describe(
+            base_delivery_describe(harness, self.turn_system_cleared()),
+            harness,
+            self.service_tier.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Enables the service-tier declaration only on this test runner.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_service_tier_for_test(&self, on: bool) {
+        self.service_tier
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
     /// Advertise and admit tool-aware forks together. No roster means they are off.
     pub fn set_opencode2_fork_tools(&self, providers: Option<Vec<String>>) {
@@ -3410,7 +3450,8 @@ impl Runner {
                 if binding.harness() == crate::runner::host::PI
                     && self.hosts.contains_key(crate::runner::host::PI)
                 {
-                    let mut description = describe_pi_with(self.turn_system_cleared());
+                    let mut description = serde_json::to_value(self.delivery_describe(host::PI))
+                        .expect("role.describe is JSON");
                     if let Some(tools) =
                         self.fork_tools_description(crate::runner::host::PI, PI_FORK_PROVIDERS)
                     {
@@ -3445,7 +3486,9 @@ impl Runner {
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::runner::host::OPENCODE2) {
-                    let mut description = describe_opencode2_with(self.turn_system_cleared());
+                    let mut description =
+                        serde_json::to_value(self.delivery_describe(host::OPENCODE2))
+                            .expect("role.describe is JSON");
                     let mut providers = OPENCODE2_FORK_PROVIDERS.to_vec();
                     if let Some(configured) = self.opencode2_fork_providers.get() {
                         providers.extend(configured.iter().map(String::as_str));
@@ -3597,9 +3640,15 @@ impl Runner {
     ) -> Result<RequestRoute, Error> {
         use cortexkit_role_compaction::setup::ModelRef;
         let run = self.request_run(session_ref, session)?;
-        let (run_model, effort_change_cache, run_id) = run.map_or((None, None, None), |run| {
-            (run.model, run.effort_change_cache, Some(run.run_id))
-        });
+        let (run_model, effort_change_cache, run_id, applied_tier) =
+            run.map_or((None, None, None, Default::default()), |run| {
+                (
+                    run.model,
+                    run.effort_change_cache,
+                    Some(run.run_id),
+                    run.applied_tier,
+                )
+            });
         let model = run_model
             .map(|model| {
                 let mut reference = ModelRef::new(model.provider, model.model);
@@ -3647,6 +3696,12 @@ impl Runner {
                             );
                         reference
                     })
+            })
+            .map(|mut model| {
+                model.service_tier = applied_tier
+                    .and_then(service_tier::provider_value)
+                    .map(str::to_owned);
+                model
             });
         Ok(RequestRoute {
             model,

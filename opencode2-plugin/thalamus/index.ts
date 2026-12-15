@@ -43,6 +43,7 @@ import type { Conversion } from "./restore.ts";
 import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
 import { withOutputCap } from "./limits.ts";
+import { clearChosenTier, tierFrame, tierHandshake, tierHttp } from "./service-tier.ts";
 import { added, inventory, limitsKey, measure, overLimits, requestBytes, withNotes } from "./media.ts";
 import type { MediaAnswer, MediaLimits, MediaSummary } from "./media.ts";
 import { load } from "./vendor/compaction-view/index.mjs";
@@ -1945,6 +1946,7 @@ export function createThalamus({
   // such hooks, so this holds for every session the module hosts; admitting the prompt
   // just above needs the module anyway.
   async function prompt(ctx: HostContext, event: SessionPrompt) {
+    clearChosenTier(event.sessionID);
     await admit(ctx, event.sessionID);
     const delivery = event?.metadata?.[DELIVERY_KEY] as { run_id?: unknown } | undefined;
     if (typeof delivery?.run_id === "string") {
@@ -2071,6 +2073,9 @@ export function setupWith(ctx: HostContext, makeCall: () => ModuleCall) {
     ctx.session.hook("context", (event) => ready().context(ctx, event)),
     ctx.session.hook("prompt", (event) => ready().prompt(ctx, event)),
     ctx.session.hook("compaction", (event) => ready().compaction(event)),
+    ctx.session.hook("http.request", tierHttp),
+    ctx.session.hook("experimental.ws.handshake", tierHandshake),
+    ctx.session.hook("experimental.ws.send", tierFrame),
     ctx.tool.hook("execute.before", (event) => ready().gate(event)),
     ctx.tool.hook("execute.after", (event) => thalamus?.namePlanTool(event)),
     // Answered by rule even when the module can't be reached: a prompt would wait unseen.
@@ -2130,6 +2135,7 @@ export function instance(ctx: HostContext, host: VersionHost) {
     context: (event: SessionContext) => thalamus.context(ctx, event),
     prompt: (event: Parameters<typeof thalamus.prompt>[1]) => thalamus.prompt(ctx, event),
     compaction: (event: Parameters<typeof thalamus.compaction>[0]) => thalamus.compaction(event),
+    tierHttp, tierHandshake, tierFrame,
     gate: (event: ToolCallEvent) => thalamus.gate(event),
     async hydrate(sessions: readonly Registered[]) {
       await thalamus.hydrate(ctx, sessions);

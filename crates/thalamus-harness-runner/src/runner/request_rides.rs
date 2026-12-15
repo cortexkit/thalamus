@@ -817,6 +817,12 @@ impl Runner {
         let mut landed = Vec::new();
         for (index, mode) in waiting {
             let mut send = sends[index].clone();
+            if !super::service_tier::may_join(
+                send.requested_tier,
+                carrying.map_or_else(Default::default, |run| run.requested_tier),
+            ) {
+                continue;
+            }
             let Some(ordered) = send.ordered.as_mut() else {
                 continue;
             };

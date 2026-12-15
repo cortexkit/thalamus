@@ -666,6 +666,7 @@ enum AccountForError {
 pub struct Selection {
     pub admission: Admission,
     pub admission_id: Option<String>,
+    pub tier_chosen: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>,
     pub spend_revision: Option<u64>,
     pub spend_stop: Option<Value>,
     pub spend_denial: Option<RoutingSpendDenial>,
@@ -729,6 +730,7 @@ pub(crate) struct SelectionFence {
     pub revision: u64,
     pub side: bool,
     pub held: bool,
+    pub requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
 }
 
 /// A routing reservation and the admission that placed it. A continuation can change
@@ -868,6 +870,7 @@ impl Selection {
         Self {
             admission,
             admission_id: None,
+            tier_chosen: None,
             spend_revision: None,
             spend_stop: None,
             spend_denial: None,
@@ -1994,6 +1997,8 @@ impl Relay {
         self.wait_for_prior_observations(session, run, deadline)
             .await;
         let mut spend_denial = None;
+        let requested_tier = fence.map(|fence| fence.requested_tier).unwrap_or_default();
+        let mut tier_sent = false;
         let result = tokio::time::timeout_at(deadline, async {
             let (module, mut capabilities) =
                 self.provider.target().await.map_err(|why| match why {
@@ -2005,7 +2010,7 @@ impl Relay {
             });
             // The runner learned head status from the session's daemon-stamped scope.
             // Readers come first: an older router refuses unknown request members.
-            if head_scope {
+            if head_scope || !requested_tier.is_standard() {
                 if capabilities.is_none() {
                     let bound = deadline.min(tokio::time::Instant::now() + WARM_HINT_WAIT);
                     capabilities =
@@ -2014,10 +2019,20 @@ impl Relay {
                             .ok()
                             .flatten();
                 }
-                if capabilities.as_ref().is_some_and(|names| {
-                    names.contains(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN)
-                }) {
+                if head_scope
+                    && capabilities.as_ref().is_some_and(|names| {
+                        names.contains(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN)
+                    })
+                {
                     params["head_turn"] = json!(true);
+                }
+                if !requested_tier.is_standard()
+                    && capabilities
+                        .as_ref()
+                        .is_some_and(|names| names.contains("service_tier"))
+                {
+                    params["service_tier"] = json!(requested_tier);
+                    tier_sent = true;
                 }
             }
             // How long routing may hold this conversation on a blocked account. The auth
@@ -2122,6 +2137,7 @@ impl Relay {
         let mut recorded_id = None;
         let mut committed_revision = None;
         let mut side_admission = false;
+        let mut tier_chosen = None;
         let (outcome, counter, admission) = match result {
             // Routing answered an admission id it committed earlier and that expired
             // unstarted: the caller asks again under a new one.
@@ -2145,6 +2161,24 @@ impl Relay {
                     account["credential_id"].as_str(),
                 ) {
                     (Some(account_id), Some(credential_id)) => {
+                        if !requested_tier.is_standard() {
+                            use cortexkit_role_llm_runner::service_tier::{
+                                parse_request, ServiceTier,
+                            };
+                            tier_chosen = if tier_sent {
+                                match parse_request(answer.get("service_tier_chosen")) {
+                                    Ok(tier) if tier.is_none_or(|tier| tier <= requested_tier) => {
+                                        Some(tier.unwrap_or_default())
+                                    }
+                                    _ => {
+                                        counters.malformed.fetch_add(1, Ordering::Relaxed);
+                                        return Selection::of(Admission::Unavailable("malformed"));
+                                    }
+                                }
+                            } else {
+                                Some(ServiceTier::Standard)
+                            };
+                        }
                         let Ok(budget_hold) = PlacedHold::from_answer(&answer, &id) else {
                             counters.malformed.fetch_add(1, Ordering::Relaxed);
                             return Selection::of(Admission::Unavailable("malformed"));
@@ -2361,6 +2395,7 @@ impl Relay {
         Selection {
             admission,
             admission_id: recorded_id,
+            tier_chosen,
             spend_revision: committed_revision,
             spend_stop: None,
             spend_denial,

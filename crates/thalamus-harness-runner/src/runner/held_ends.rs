@@ -765,6 +765,8 @@ fn hand_over_withdrawn(
                     rich_ui: super::rich_ui::for_start(session),
                     rich_ui_steps: Vec::new(),
                     route_decision_id: send.route_decision_id.clone(),
+                    requested_tier: super::service_tier::starting(send, session),
+                    applied_tier: Default::default(),
                     routed_limits: None,
                     model: send.model.clone(),
                     effort_change_cache: None,

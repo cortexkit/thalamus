@@ -162,6 +162,7 @@ async fn a_lapsed_opencode_cache_is_proven_across_equivalent_default_variants() 
             provider: "anthropic".into(),
             model: "claude-opus-5-5".into(),
             variant: Some("default".into()),
+            service_tier: Default::default(),
             at_ms: now,
         });
     });

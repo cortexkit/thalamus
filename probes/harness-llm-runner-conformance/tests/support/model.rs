@@ -25,6 +25,7 @@ pub mod stop_all;
 
 #[derive(Default)]
 pub struct State {
+    pub service_tier_sessions: std::collections::BTreeSet<String>,
     /// Start of each configured case's provider observations. The kit runs one case at a time.
     pub fork_tools_sessions: BTreeMap<String, usize>,
     pub fork_tool_calls: Vec<Value>,
@@ -699,7 +700,9 @@ pub fn turn_index(state: &State, model: &str, fork: bool, request: &Value) -> Op
     if fork {
         return Some(state.answered.get(model).map_or(0, |last| last + 1));
     }
-    let messages = request["messages"].as_array()?;
+    let messages = request["messages"]
+        .as_array()
+        .or_else(|| request["input"].as_array())?;
     Some(messages.iter().filter(|m| m["role"] == "assistant").count())
 }
 
@@ -1223,7 +1226,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         let turn = match state.scripts.get(&model) {
             _ if timed_out => Err("held model step timed out without release".into()),
             None => Err(format!("unknown scripted model: {}", body["model"])),
-            Some(_) if !body["messages"].is_array() => Err("model request lacks messages".into()),
+            Some(_) if index.is_none() => Err("model request lacks messages".into()),
             Some(script) => index
                 .ok_or_else(|| "model request lacks messages".to_owned())
                 .and_then(|index| {
@@ -1243,6 +1246,12 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             // Anthropic Messages requests: OpenCode's provider posts to `/v1/messages`, and
             // Claude Code's gateway to `/v1/messages?beta=true`.
             let path = request.url().split('?').next().unwrap_or_default();
+            if path.ends_with("/responses") {
+                return (
+                    speed_response(turn, &model, state.requests.len()),
+                    "text/event-stream",
+                );
+            }
             if path.ends_with("/messages") {
                 // Pi and Claude Code use the malformed JSON bytes even with a block
                 // stop. OpenCode needs the missing marker to distinguish a cut block
@@ -1313,6 +1322,58 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         .with_status_code(status)
         .with_header(tiny_http::Header::from_bytes("Content-Type", content_type).unwrap());
     let _ = request.respond(response);
+}
+
+fn speed_response(turn: &ScriptedTurn, model: &str, step: usize) -> String {
+    let text = turn
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ScriptedPart::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let mid = format!("msg_kit_{step}");
+    let rid = format!("resp_kit_{step}");
+    let item = json!({"id":mid,"type":"message","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":text,"annotations":[]}]});
+    let empty_item =
+        json!({"id":mid,"type":"message","role":"assistant","status":"in_progress","content":[]});
+    let mut response = json!({"id":rid,"object":"response","created_at":120,"model":model,
+        "status":"in_progress","output":[]});
+    let mut events = vec![
+        ("response.created", json!({"response":response})),
+        (
+            "response.output_item.added",
+            json!({"output_index":0,"item":empty_item}),
+        ),
+        (
+            "response.content_part.added",
+            json!({"item_id":mid,"output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+        ),
+        (
+            "response.output_text.delta",
+            json!({"item_id":mid,"output_index":0,"content_index":0,"delta":text}),
+        ),
+        (
+            "response.output_item.done",
+            json!({"output_index":0,"item":item}),
+        ),
+    ];
+    response["status"] = json!("completed");
+    response["output"] = json!([item]);
+    response["service_tier"] = json!("default");
+    response["usage"] = json!({"input_tokens":17,"output_tokens":4,"total_tokens":21,
+        "input_tokens_details":{"cached_tokens":2},"output_tokens_details":{"reasoning_tokens":0}});
+    events.push(("response.completed", json!({"response":response})));
+    events
+        .into_iter()
+        .map(|(kind, mut data)| {
+            data["type"] = json!(kind);
+            format!("event: {kind}\ndata: {data}\n\n")
+        })
+        .collect()
 }
 
 #[path = "midstream.rs"]
