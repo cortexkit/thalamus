@@ -691,6 +691,20 @@ impl Runner {
                     .unwrap_or(Err(super::spend_check::Stop::RunEnded))
             };
             if let Err(stop) = valid {
+                // A terminal write can release the run before the relay records the
+                // new grant. Retire that unused admission here: no later terminal
+                // write is guaranteed, and the host won't be given the choice.
+                if matches!(stop, super::spend_check::Stop::RunEnded) {
+                    if let Some(ask) = selection.admission_id.as_deref() {
+                        if self
+                            .store
+                            .snapshot(session, |tx| tx.run_state::<RunRecord>(&run.run_id))
+                            .is_ok_and(|record| record.is_none_or(|run| run.terminal()))
+                        {
+                            relay.unused(session, ask);
+                        }
+                    }
+                }
                 return stopped(stop);
             }
             if !protected_side && !selection.side_admission {

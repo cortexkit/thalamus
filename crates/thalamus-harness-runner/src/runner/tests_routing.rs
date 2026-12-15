@@ -284,6 +284,15 @@ async fn routed_limits_freeze_the_router_numbers_before_account_reply() {
 /// The host's final attempt failed with `error`, an OpenCode 2 session error: the turn
 /// ends on a failed reply at runner time [`FAILED_AT`], and the runner records the end.
 async fn fail(f: &super::super::stand_in::Fixture, session: &str, error: Value) -> RunRecord {
+    fail_at(f, session, error, FAILED_AT).await
+}
+
+async fn fail_at(
+    f: &super::super::stand_in::Fixture,
+    session: &str,
+    error: Value,
+    failed_at: u64,
+) -> RunRecord {
     let run_id = f
         .runner
         .store
@@ -294,7 +303,7 @@ async fn fail(f: &super::super::stand_in::Fixture, session: &str, error: Value) 
         .find(|run| run.state == "active")
         .expect("the send's run is active")
         .run_id;
-    f.clock.store(FAILED_AT, SeqCst);
+    f.clock.store(failed_at, SeqCst);
     f.host.push(json!({"id": "m_failed", "type": "assistant",
         "time": {"created": 9_000, "completed": 9_001}, "finish": "error", "content": [],
         "error": error}));
@@ -307,7 +316,7 @@ async fn fail(f: &super::super::stand_in::Fixture, session: &str, error: Value) 
         .unwrap()
         .expect("the run is stored");
     assert_eq!(ended.state, "error", "{ended:?}");
-    assert_eq!(ended.ended_at, Some(FAILED_AT));
+    assert_eq!(ended.ended_at, Some(failed_at));
     ended
 }
 
@@ -553,6 +562,131 @@ async fn a_rate_limit_is_reported_as_account_limit_exhausted_only() {
         ],
         "{o:?}"
     );
+}
+
+#[tokio::test]
+async fn chatgpt_usage_limit_reaches_readers_and_releases_the_admission() {
+    const RESET: u64 = 1_797_653_100_000;
+    const REFUSED_AT: u64 = RESET - 319_256_000;
+    for already_reported in [false, true] {
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        let fake = Fake::new();
+        *fake.answer.lock().unwrap() = Ok(json!({"account": {"provider":"openai",
+            "account_id":"a", "credential_id":"c", "method":"chatgpt"}}));
+        f.runner.set_routing(Relay::new(fake.clone()));
+        f.clock.store(REFUSED_AT - 1000, SeqCst);
+        f.call(
+            &binding,
+            "session.send",
+            json!({"prompt":"hello", "send_id":"first",
+            "model":{"provider":"openai", "model":"gpt-6.3-astra"}}),
+        )
+        .await
+        .unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        let admission = f
+            .runner
+            .admit_account(&session, "openai", "gpt-6.3-astra", None, None, false)
+            .await;
+        assert!(matches!(admission, Admission::Chosen(_)), "{admission:?}");
+        if already_reported {
+            // The real refusal's header reset is a second later than the body reset.
+            f.runner
+                .route_account(
+                    &session,
+                    &json!({"op":"report","sequence":1,
+                "report":{"account_id":"a","credential_id":"c","outcome":"exhausted",
+                "window":"7d","resets_at":RESET + 1000}}),
+                )
+                .await;
+        }
+        let ended = fail_at(
+            &f,
+            &session,
+            read::recorded_chatgpt_usage_limit(),
+            REFUSED_AT,
+        )
+        .await;
+        let id = ended.run_id;
+        let status = f
+            .call(&binding, "run.status", json!({"run_id":id}))
+            .await
+            .unwrap();
+        let error = &status["error"];
+        assert_eq!(error["class"], "provider_unavailable", "{status}");
+        assert_eq!(
+            error["provider_code"], "account_limit_exhausted",
+            "{status}"
+        );
+        assert_eq!(error["limit_window"], "seven_day", "{status}");
+        assert_eq!(error["resets_at_ms"], RESET, "{status}");
+        assert_eq!(status["awaits"]["next_ms"], RESET, "{status}");
+
+        let head = f.call(&binding, "session.head", json!({})).await.unwrap();
+        assert_eq!(
+            head["last_run_error"],
+            json!({"class":"provider_unavailable",
+            "provider_code":"account_limit_exhausted", "limit_window":"seven_day", "resets_at_ms":RESET}),
+            "{head}"
+        );
+        let mut subscription = f
+            .runner
+            .subscribe(&binding, &json!({"from":"start"}))
+            .await
+            .unwrap();
+        let frames = f.runner.poll_later(&mut subscription).await.unwrap();
+        let finished = frames
+            .iter()
+            .map(|frame| &frame["event"])
+            .find(|event| event["type"] == "run_finished" && event["run_id"] == id)
+            .unwrap_or_else(|| panic!("the end of {id} is missing: {frames:?}"));
+        assert_eq!(finished["awaits"], status["awaits"], "{finished}");
+
+        let o = observed(&fake, 3).await;
+        assert_eq!(
+            kinds(&o),
+            [
+                "admission_started",
+                "account_limit_exhausted",
+                "run_finished"
+            ],
+            "{o:?}"
+        );
+        assert_eq!(o[1]["limit_window"], "seven_day");
+        assert_eq!(
+            o[1]["resets_at_ms"],
+            RESET + u64::from(already_reported) * 1000
+        );
+        assert_eq!(
+            o[1]["resets_at_source"],
+            if already_reported { "header" } else { "body" }
+        );
+        assert!(o[1].get("pool").is_none());
+        assert!(o[1].get("retry_at_ms").is_none());
+        assert_eq!(o[1]["admission_id"], o[0]["admission_id"]);
+        assert_eq!(o[2]["admission_id"], o[0]["admission_id"]);
+        assert_eq!(o[2]["run_id"], id);
+        if !already_reported {
+            if let Some(dir) = std::env::var_os("THALAMUS_CHATGPT_USAGE_LIMIT_VECTORS") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                for (file, body) in [
+                    ("run-status.json", &status),
+                    ("run-finished.json", finished),
+                    ("session-head.json", &head),
+                ] {
+                    std::fs::write(
+                        dir.join(file),
+                        format!("{}\n", serde_json::to_string_pretty(body).unwrap()),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
 }
 
 /// A rate limit routing never heard of as `account_limit_exhausted`, as when the host's

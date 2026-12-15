@@ -214,6 +214,9 @@ pub trait Provider: Send + Sync {
     async fn wait_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
         self.capabilities(module)
     }
+
+    #[cfg(test)]
+    async fn before_recording_admission(&self) {}
 }
 
 async fn call(
@@ -440,6 +443,25 @@ pub(crate) struct RunEnd {
 }
 
 impl RunEnd {
+    /// An auth plugin may not have recognized ChatGPT's usage-limit body. If the host
+    /// kept it on the run error, routing can still use the provider's evidence to keep
+    /// the account off new admissions before releasing the run's admission.
+    fn chatgpt_limit(&self) -> Option<Value> {
+        let error = self.error.as_ref()?;
+        if self.state != "error" || !crate::runner::read::is_chatgpt_usage_limit(error) {
+            return None;
+        }
+        let mut fields = json!({});
+        if let Some(window) = error["limit_window"].as_str() {
+            fields["limit_window"] = json!(window);
+        }
+        if let Some(reset) = error["resets_at_ms"].as_u64() {
+            fields["resets_at_ms"] = json!(reset);
+            fields["resets_at_source"] = json!(ResetSource::Body.as_str());
+        }
+        Some(fields)
+    }
+
     /// Until when routing should keep the run's account off new admissions, when the run
     /// ended on a transient provider failure; `None` for a failure known to have no HTTP
     /// answer, or for any other ending. Only structured error fields are read, never the
@@ -2147,6 +2169,8 @@ impl Relay {
                                 return Selection::of(Admission::Unavailable(why));
                             }
                         };
+                        #[cfg(test)]
+                        self.provider.before_recording_admission().await;
                         let choice = Choice {
                             account_id: account_id.to_owned(),
                             credential_id: credential_id.to_owned(),
@@ -3062,11 +3086,9 @@ impl Relay {
     }
 
     /// `run` ended as `end` says, its terminal record committed. Routing first hears why
-    /// on the run's most recent admission, the one its final attempt went out on. A run
-    /// that ended on a transient provider failure sends `transient_backoff` unless the
-    /// provider is known not to have answered. So does a run that ended on a rate limit
-    /// routing hasn't heard of as `account_limit_exhausted` for that admission. The account
-    /// stays off new admissions until the wait is over. A run whose API
+    /// on the admission its final attempt went out on. A proved ChatGPT usage limit is
+    /// reported if routing has not already heard of it for that admission. A transient
+    /// provider failure or an ordinary rate limit can send `transient_backoff`. A run whose API
     /// key the provider refused sends `credential_refused`, so routing stops handing that
     /// key out to anyone. Then the run's admissions are released as
     /// [`Relay::run_finished`] does. A run routing admitted nothing for, such as one
@@ -3151,7 +3173,9 @@ impl Relay {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(&last.id);
-            if let Some(retry_at_ms) = end
+            if let Some(fields) = end.chatgpt_limit().filter(|_| !limit_reported) {
+                ending = Some(("account_limit_exhausted", fields));
+            } else if let Some(retry_at_ms) = end
                 .backoff_until()
                 .filter(|_| !matches!(last.gateway_attempt, Some(GatewayAttempt::AwaitingResponse)))
             {

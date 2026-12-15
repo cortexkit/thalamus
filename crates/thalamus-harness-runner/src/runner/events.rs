@@ -3403,6 +3403,11 @@ impl Runner {
                 let Some(event) = relay.account_wait(session_ref, &run.run_id) else {
                     continue;
                 };
+                // The ChatGPT refusal already supplies the account-wait code and the
+                // provider's body reset, which can differ from a report's header reset.
+                if run.error.as_ref().is_some_and(read::is_chatgpt_usage_limit) {
+                    continue;
+                }
                 let Some(host_error) = run.error.take() else {
                     continue;
                 };

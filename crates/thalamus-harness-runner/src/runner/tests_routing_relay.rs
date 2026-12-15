@@ -15,6 +15,9 @@ struct Router {
     paused_kind: Option<&'static str>,
     entered_observation: Notify,
     answer_observation: Notify,
+    pause_admission: std::sync::atomic::AtomicBool,
+    entered_admission: Notify,
+    record_admission: Notify,
 }
 
 impl Router {
@@ -25,6 +28,13 @@ impl Router {
 
 #[async_trait::async_trait]
 impl crate::routing::Provider for Router {
+    async fn before_recording_admission(&self) {
+        if self.pause_admission.swap(false, SeqCst) {
+            self.entered_admission.notify_one();
+            self.record_admission.notified().await;
+        }
+    }
+
     async fn call_scoped(
         &self,
         _scope: &crate::management::SessionScope,
@@ -107,12 +117,64 @@ async fn rig(
         paused_kind,
         entered_observation: Notify::new(),
         answer_observation: Notify::new(),
+        pause_admission: Default::default(),
+        entered_admission: Notify::new(),
+        record_admission: Notify::new(),
     });
     let relay = Relay::new(router.clone());
     f.runner.set_routing(relay.clone());
     f.runner.set_account_reuse(true);
     send(&f, &binding, &session, "first").await;
     (f, session, relay, router)
+}
+
+#[tokio::test]
+async fn routing_releases_a_grant_recorded_after_its_run_ends() {
+    let (f, session, relay, router) = rig(None, vec![chosen("a"), chosen("b")], None).await;
+    let run = f.runner.active_run_id(&session).unwrap();
+    let mut ask = account_for("racing-ask");
+    ask["refusals"] = json!(true);
+    router.pause_admission.store(true, SeqCst);
+    let runner = f.runner.clone();
+    let session_for_ask = session.clone();
+    let pending =
+        tokio::spawn(async move { runner.route_account_reply(&session_for_ask, &ask).await });
+    tokio::time::timeout(Duration::from_secs(2), router.entered_admission.notified())
+        .await
+        .expect("routing's grant passed the first liveness check");
+    fail(
+        &f,
+        &session,
+        json!({"type":"provider.quota","message":"credit spent"}),
+    )
+    .await;
+    router.record_admission.notify_one();
+    let refused = pending.await.unwrap();
+    assert_eq!(refused["refused"]["routing_code"], "run_ended", "{refused}");
+    assert!(refused["choice"].is_null(), "{refused}");
+
+    let binding = super::super::super::tests::owner();
+    send(&f, &binding, &session, "second").await;
+    let next = f
+        .runner
+        .route_account_reply(&session, &account_for("next-ask"))
+        .await;
+    assert_eq!(next["choice"]["account_id"], "b", "{next}");
+    relay.drain(Instant::now() + Duration::from_secs(2)).await;
+    let wire = router.wire();
+    let admission = &wire[0]["body"]["admission_id"];
+    let finish = wire.iter().find(|frame| {
+        frame["body"]["kind"] == "run_finished" && frame["body"]["admission_id"] == *admission
+    });
+    assert_eq!(
+        finish.map(|frame| &frame["body"]),
+        Some(&json!({
+            "kind": "run_finished", "admission_id": admission, "run_id": run,
+            "event_id": format!("{}:end:run_finished", admission.as_str().unwrap()),
+            "terminal_reason": "not_sent"
+        })),
+        "the refused late grant must not leave an admission open: {wire:?}"
+    );
 }
 
 fn candidates(accounts: &[(&str, &str)]) -> Value {

@@ -504,11 +504,20 @@ pub fn provider_status_error(
 pub fn host_error(error: &Value) -> RunError {
     let name = error["name"].as_str().unwrap_or("error");
     let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
-    if let Some(media) = (|| {
-        let status = u16::try_from(error["data"]["status"].as_u64()?).ok()?;
-        let body = error["data"]["response_body"].as_str().unwrap_or(&message);
-        crate::neutral::media_refusal::parse(status, body.as_bytes())
-    })() {
+    let status = error["data"]["status"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok());
+    let body = error["data"]["response_body"].as_str();
+    if matches!(name, "provider.quota" | "provider.rate-limit")
+        || (error["data"]["pi_ai_1_6"] == true && status == Some(429))
+    {
+        if let Some(run) = body.and_then(|body| chatgpt_usage_limit(body, status, &message)) {
+            return run;
+        }
+    }
+    if let Some(media) =
+        (|| crate::neutral::media_refusal::parse(status?, body.unwrap_or(&message).as_bytes()))()
+    {
         let mut run = provider_status_error(media.status, message, Some(name.to_owned()), None);
         media.classify(&mut run);
         return run;
@@ -530,9 +539,6 @@ pub fn host_error(error: &Value) -> RunError {
         }
     }
     if !length_refused && error["data"]["pi_ai_1_6"] == true {
-        let status = error["data"]["status"]
-            .as_u64()
-            .and_then(|status| u16::try_from(status).ok());
         let retry = error["data"]["retry_after_ms"].as_u64();
         if status.is_some() || retry.is_some() {
             let detail = error["data"]["provider_detail_code"]
@@ -571,13 +577,61 @@ pub fn host_error(error: &Value) -> RunError {
         }
         run
     };
-    run.status = error["data"]["status"]
-        .as_u64()
-        .and_then(|status| u16::try_from(status).ok());
+    run.status = status;
     run.retry_after_secs = error["data"]["retry_after_ms"]
         .as_u64()
         .map(|wait| wait as f64 / 1000.0);
     run
+}
+
+const CHATGPT_USAGE_LIMIT_REACHED: &str = "usage_limit_reached";
+
+pub(crate) fn is_chatgpt_usage_limit(run_error: &Value) -> bool {
+    run_error["provider_code"]
+        == cortexkit_role_llm_runner::errors::provider_codes::ACCOUNT_LIMIT_EXHAUSTED
+        && run_error["provider_detail_code"] == CHATGPT_USAGE_LIMIT_REACHED
+        && run_error["routing_code"].is_null()
+}
+
+#[cfg(test)]
+pub(crate) fn recorded_chatgpt_usage_limit() -> Value {
+    serde_json::from_str(include_str!(
+        "test-fixtures/opencode2-chatgpt-usage-limit-error.json"
+    ))
+    .unwrap()
+}
+
+/// OpenCode can tag a ChatGPT subscription limit as quota (normally spent credit).
+/// Pi keeps the same provider body in its HTTP error text. Trust the structured type
+/// and absolute reset, not the message, countdown, or the provider's internal pool name.
+fn chatgpt_usage_limit(body: &str, status: Option<u16>, message: &str) -> Option<RunError> {
+    use cortexkit_role_llm_runner::{errors::provider_codes, run::limit_windows};
+    let body: Value = serde_json::from_str(body).ok()?;
+    let error = &body["error"];
+    if error["type"] != CHATGPT_USAGE_LIMIT_REACHED {
+        return None;
+    }
+    let status = status.or_else(|| u16::try_from(body["status_code"].as_u64()?).ok());
+    if status.is_some_and(|status| status != 429) {
+        return None;
+    }
+    let mut run = RunError::new(
+        "provider_unavailable",
+        error["message"].as_str().unwrap_or(message),
+        provider_codes::ACCOUNT_LIMIT_EXHAUSTED,
+    );
+    run.status = status;
+    run.provider_detail_code = Some(CHATGPT_USAGE_LIMIT_REACHED.to_owned());
+    run.resets_at_ms = error["resets_at"]
+        .as_u64()
+        .filter(|&seconds| seconds > 0)
+        .and_then(|seconds| seconds.checked_mul(1000));
+    run.limit_window = match error["limit_window_minutes"].as_u64() {
+        Some(10080) => Some(limit_windows::SEVEN_DAY.to_owned()),
+        Some(300) => Some(limit_windows::FIVE_HOUR.to_owned()),
+        _ => None,
+    };
+    Some(run)
 }
 
 /// The usage limit an OpenCode Go refusal names: OpenCode Console's error body
@@ -3363,6 +3417,11 @@ mod loop_tests {
                 "metadata":{"limitName":"weekly"}}).to_string()}}),
         );
         assert_eq!(rate.limit_window, None);
+        let quota = failed(json!({"type":"provider.quota","message":"credit spent"}));
+        assert_eq!(quota.class, "permanent");
+        assert_eq!(quota.provider_code, "billing_exhausted");
+        assert_eq!(quota.resets_at_ms, None);
+        assert_eq!(quota.limit_window, None);
         let filtered = failed(json!({"type":"provider.content-filter","message":"blocked"}));
         assert_eq!(filtered.class, "permanent");
         assert_eq!(filtered.provider_code, "content_filter");
@@ -3375,6 +3434,52 @@ mod loop_tests {
         let newer = failed(json!({"type":"provider.something-new","message":"new"}));
         assert_eq!(newer.class, "provider");
         assert_eq!(newer.provider_code, "provider.something-new");
+    }
+
+    #[test]
+    fn opencode2_chatgpt_usage_limit_is_not_spent_credit() {
+        let mut captured = recorded_chatgpt_usage_limit();
+        for kind in ["provider.quota", "provider.rate-limit"] {
+            captured["type"] = json!(kind);
+            let error = host_error(&opencode2_error(&captured));
+            assert_eq!(error.provider_code, "account_limit_exhausted", "{kind}");
+            assert_eq!(error.class, "provider_unavailable");
+            assert_eq!(error.resets_at_ms, Some(1_797_653_100_000));
+            assert_eq!(error.limit_window.as_deref(), Some("seven_day"));
+            assert_eq!(error.status, Some(429));
+            assert_eq!(error.retry_after_secs, None);
+        }
+    }
+
+    #[test]
+    fn pi_chatgpt_usage_limit_uses_the_body_reset_and_known_window() {
+        let captured = recorded_chatgpt_usage_limit();
+        let body = captured["response"]["body"].as_str().unwrap();
+        let mut body: Value = serde_json::from_str(body).unwrap();
+        for (minutes, reset, want_window, want_reset) in [
+            (
+                10080,
+                json!(1_797_653_100),
+                Some("seven_day"),
+                Some(1_797_653_100_000),
+            ),
+            (
+                300,
+                json!(1_797_653_100),
+                Some("five_hour"),
+                Some(1_797_653_100_000),
+            ),
+            (1440, json!(u64::MAX), None, None),
+        ] {
+            body["error"]["limit_window_minutes"] = json!(minutes);
+            body["error"]["resets_at"] = reset;
+            let error = host_error(&pi_error(&format!("OpenAI API error (429): {body}")).unwrap());
+            assert_eq!(error.provider_code, "account_limit_exhausted");
+            assert_eq!(error.class, "provider_unavailable");
+            assert_eq!(error.resets_at_ms, want_reset);
+            assert_eq!(error.limit_window.as_deref(), want_window);
+            assert_eq!(error.status, Some(429));
+        }
     }
 
     /// A model provider's length refusal ends the run `permanent` / `context_overflow`

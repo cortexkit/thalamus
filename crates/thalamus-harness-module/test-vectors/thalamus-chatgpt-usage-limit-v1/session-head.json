@@ -1,0 +1,59 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "00e01c18b76c0892",
+    "sub_index": 0,
+    "wal_seq": 5
+  },
+  "history_version": 0,
+  "incarnation": "inc_daf86a9ab9bf412f807b909eda661170",
+  "input": {
+    "attachments": "unknown"
+  },
+  "last_ordinal": 2,
+  "last_run_error": {
+    "class": "provider_unavailable",
+    "limit_window": "seven_day",
+    "provider_code": "account_limit_exhausted",
+    "resets_at_ms": 1797653100000
+  },
+  "last_run_state": {
+    "awaits": {
+      "next_ms": 1797653100000,
+      "party": "caller",
+      "since_ms": 1797333844000
+    },
+    "run_id": "run_3e23cafd5945de8e60b80dbb",
+    "state": "error"
+  },
+  "model": {
+    "model": "gpt-6.3-astra",
+    "provider": "openai"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "updated_at": 1797333844000,
+  "usage": {
+    "by_model": [],
+    "since": "run_3e23cafd5945de8e60b80dbb",
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}
