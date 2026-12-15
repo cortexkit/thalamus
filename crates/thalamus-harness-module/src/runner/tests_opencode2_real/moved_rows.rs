@@ -344,6 +344,12 @@ fn same_index(
     a: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
     b: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
 ) {
+    assert!(
+        [a, b]
+            .iter()
+            .all(|index| !index.contains_key("thalamus_block_order")),
+        "neither intake announces blocks for stored history"
+    );
     let mut differ = Vec::new();
     for table in a
         .keys()

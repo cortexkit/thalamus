@@ -244,6 +244,19 @@ impl PendingDisplay {
 }
 
 impl store::Tx<'_> {
+    /// Like `session.head`, treat a pending run as live once its prompt may be
+    /// at the host. A send still waiting in the delivery ledger cannot stream.
+    pub(super) fn send_can_have_live_reply(&self, send_id: &str) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_send s JOIN harness_delivery d
+             ON d.id=json_extract(s.record,'$.delivery_id')
+             WHERE s.session_ref=?1 AND s.send_id=?2
+             AND d.state IN ('handed_to_host','landed','outcome_unknown'))",
+            params![self.session_ref, send_id],
+            |row| row.get(0),
+        )
+    }
+
     pub(super) fn pending_displays(&self) -> rusqlite::Result<PendingDisplays> {
         let (_, mut transport) = self.transport()?;
         let Some(pending) = transport
@@ -448,9 +461,8 @@ pub(super) type OrderRow = (String, String);
 /// the row didn't describe this body.
 pub(super) fn resolve(row: Option<&OrderRow>, parts: &Stored) -> (Option<Vec<u32>>, bool) {
     let Some((orders, recorded)) = row else {
-        // Never announced: stored before block order was declared, moved here, or on an unordered
-        // path. Its stored order is the only order a reader could have seen.
-        return (Some(identity(parts.len()).collect()), false);
+        // A message without a seal has no announced orders to serve.
+        return (None, false);
     };
     let current = signature(parts);
     match parse_row(orders, recorded) {
@@ -674,6 +686,9 @@ impl Runner {
         let Some(page) = page.filter(|_| role == "assistant") else {
             return Vec::new();
         };
+        let Some(row) = page.rows.get(mid).filter(|_| !page.pending.contains(mid)) else {
+            return Vec::new();
+        };
         let parts = match stored(page.profile, message) {
             Ok(parts) => parts,
             Err(error) => {
@@ -683,11 +698,7 @@ impl Runner {
             }
         };
         let keys: Vec<_> = parts.iter().map(|(key, _)| key.as_str()).collect();
-        let row = page.rows.get(mid);
-        if page.pending.contains(mid) {
-            return Vec::new();
-        }
-        let (orders, stale) = resolve(row, &parts);
+        let (orders, stale) = resolve(Some(row), &parts);
         if stale {
             // Reads do not repair the row; only a write that seals the body can do that.
             self.block_order_mismatch(reference, mid, &session.harness);

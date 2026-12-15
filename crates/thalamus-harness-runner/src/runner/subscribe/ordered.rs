@@ -264,21 +264,33 @@ impl Runner {
                 let mut display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
                 let state = display.entry(session.to_owned()).or_default();
                 let mut pending = tx.pending_displays()?;
-                // A reply with no transcript owner can still belong to the display
-                // lane of the active turn. Remember it for the drain backstop only.
-                let active = if messages.iter().any(|(_, run, _)| run.is_none()) {
-                    tx.live_runs::<super::RunRecord>()?
-                        .into_iter()
-                        .rev()
-                        .find(|run| run.state == "active")
-                        .map(|run| run.run_id)
-                } else {
-                    None
-                };
+                let live_runs = tx.live_runs::<super::RunRecord>()?;
+                let active = live_runs.iter().rfind(|run| run.state == "active");
+                let mut able_to_stream = BTreeSet::new();
+                for run in &live_runs {
+                    if run.state == "active" || tx.send_can_have_live_reply(&run.send_id)? {
+                        able_to_stream.insert(run.run_id.as_str());
+                    }
+                }
                 let mut seals = Vec::new();
                 for (mid, run, WindowBlocks { parts, error }) in messages {
+                    // A reply with no transcript owner can still belong to a turn whose
+                    // prompt reached the host. Without such a turn or display evidence,
+                    // the reply is unordered history and needs neither a seal nor a
+                    // pending entry.
+                    let live = match &run {
+                        Some(id) => able_to_stream.contains(id.as_str()),
+                        None => !able_to_stream.is_empty(),
+                    };
+                    if !live
+                        && !pending.contains_key(&mid)
+                        && !state.ordered.messages.contains_key(&mid)
+                    {
+                        continue;
+                    }
                     let evidence = pending.entry(mid.clone()).or_default();
-                    evidence.note_stored(&parts, run.or_else(|| active.clone()));
+                    evidence
+                        .note_stored(&parts, run.or_else(|| active.map(|run| run.run_id.clone())));
                     let seal = state.plan_seal(&mid, parts, evidence, error.map(|e| e.to_string()));
                     seal.write(tx)?;
                     if !seal.pending {
@@ -286,8 +298,10 @@ impl Runner {
                     }
                     seals.push(seal);
                 }
-                tx.put_pending_displays(pending)?;
-                publish = Some((display, seals));
+                if !seals.is_empty() {
+                    tx.put_pending_displays(pending)?;
+                    publish = Some((display, seals));
+                }
             }
             Ok(written)
         })?;

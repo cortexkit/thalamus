@@ -872,12 +872,7 @@ async fn block_order_rewrite_leaves_a_message_without_a_row_unordered() {
         .store
         .snapshot(&reference, |tx| tx.has_block_orders(REPLY))
         .unwrap());
-    assert_eq!(
-        reply_orders(&f, &owner),
-        json!([
-            {"part":"0", "order":0}, {"part":"1", "order":1}
-        ])
-    );
+    assert_eq!(reply_orders(&f, &owner), json!([]));
     assert_eq!(f.runner.block_order_mismatches(), 0);
 }
 
@@ -1664,6 +1659,89 @@ async fn block_order_historical_rows_are_not_sealed_or_announced() {
     assert!(events(&f, &mut follow)
         .iter()
         .all(|e| e["type"] != "block_started"));
+    assert_eq!(reply_orders(&f, &owner), json!([]));
+}
+
+async fn idle_opencode() -> (stand_in::Fixture, Binding) {
+    let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+    set_block_order(&f, false);
+    f.host.answer(&f.host.only(), "the previous turn is done");
+    let reference = owner.session_ref().unwrap();
+    f.observe(&reference).await;
+    assert!(f
+        .runner
+        .store
+        .snapshot(&reference, |tx| Ok(tx.live_runs::<RunRecord>()?.is_empty()))
+        .unwrap());
+    (f, owner)
+}
+
+async fn ingest_server_history(
+    f: &stand_in::Fixture,
+    reference: &str,
+    range: std::ops::Range<usize>,
+) {
+    let lineage = f.runner.session(reference).unwrap().unwrap().lineage;
+    let messages: Vec<_> = range
+        .map(|index| {
+            let mid = format!("history-{index:06}");
+            let body = assistant(&mid, json!([{"type":"text", "text":"stored answer"}]));
+            f.host.push(body.clone());
+            json!({"mid":mid, "digest":store::transcript::digest(&body), "message":body, "tags":[]})
+        })
+        .collect();
+    // The server publishes message starts and finishes even for old rows. Unlike
+    // moved-file intake it doesn't mark the batch `historical`.
+    let batch = serde_json::from_value(json!({"lineage":lineage, "steps":[], "messages":messages}))
+        .unwrap();
+    let ack = f
+        .runner
+        .batch_read_at(reference, batch, f.runner.dispatch_mark())
+        .await
+        .unwrap();
+    assert_eq!(ack.assigned.len(), messages.len());
+}
+
+#[tokio::test]
+async fn block_order_server_history_does_not_accumulate_pending_display() {
+    let (f, owner) = idle_opencode().await;
+    let reference = owner.session_ref().unwrap();
+    let mut follow = ordered(&f, &owner, json!({"block_order":true})).await;
+    for batch in 0..3 {
+        let start = batch * 4;
+        ingest_server_history(&f, &reference, start..start + 4).await;
+        let pending = f
+            .runner
+            .store
+            .snapshot(&reference, |tx| tx.pending_displays())
+            .unwrap();
+        assert_eq!(
+            pending.len(),
+            0,
+            "stored history cannot gain a live display"
+        );
+        assert!(f.runner.live_events.lock().unwrap()[&reference]
+            .ordered
+            .pending
+            .is_empty());
+        let events = events(&f, &mut follow);
+        for index in start..start + 4 {
+            let mid = format!("history-{index:06}");
+            assert!(events
+                .iter()
+                .any(|e| e["mid"] == mid && e["type"] == "message_finished"));
+            assert!(!events
+                .iter()
+                .any(|e| e["mid"] == mid && e["type"] == "block_started"));
+            assert_eq!(
+                f.runner
+                    .store
+                    .snapshot(&reference, |tx| tx.block_orders(&mid))
+                    .unwrap(),
+                None
+            );
+        }
+    }
 }
 
 #[tokio::test]
