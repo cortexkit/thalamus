@@ -1198,13 +1198,9 @@ impl Runner {
         // pass ends it by a refused step, its owner cancels it, a tool call is handed
         // back. So the runs are also kept as stored (`stored_runs`), and each write of
         // this pass's runs below first requires the store to hold them unchanged.
-        let (mut runs, mut stored_runs): (Vec<RunRecord>, _) =
-            self.store.read(session_ref, |tx| {
-                Ok((
-                    tx.live_runs_on(&session.lineage)?,
-                    tx.live_run_rows_on(&session.lineage)?,
-                ))
-            })?;
+        let (mut runs, mut stored_runs) = self.store.read(session_ref, |tx| {
+            tx.live_runs_with_rows_on::<RunRecord>(&session.lineage)
+        })?;
         // Before any landing below is read: a steer that becomes a run of its own must
         // land on that run, not on the stopped one it was handed into.
         self.start_runs_for_untaken_steers(

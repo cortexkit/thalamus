@@ -533,6 +533,60 @@ async fn the_sweep_starts_an_ordered_queue_on_an_idle_session() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn sweep_delivers_a_queue_after_host_idle_before_intake() {
+    let rig = stand_in::fixture();
+    let reference = running(&rig, 1).await;
+    let queued = waiting_send(&rig, &reference, &[Mode::IdleStart]);
+    store_send(&rig, &reference, &queued);
+    rig.runner.sweep().await;
+    let scope = super::store::session_facts::without_shadow();
+    let initial_observations = rig.host.observations.load(Ordering::SeqCst);
+    let initial_body_reads = rig.host.point_reads.load(Ordering::SeqCst);
+    let pending = super::tests_sweep_cost::measure_visits([reference.clone()].into(), async {
+        for _ in 0..30 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            rig.clock.fetch_add(1_000, Ordering::SeqCst);
+            drop(rig.runner.lock(&reference).await);
+            rig.runner.sweep().await;
+        }
+    })
+    .await;
+    let observations = rig.host.observations.load(Ordering::SeqCst) - initial_observations;
+    let body_reads = rig.host.point_reads.load(Ordering::SeqCst) - initial_body_reads;
+    println!("30 busy ticks: {observations} stand-in host observations, {body_reads} point reads");
+    let state_reads = pending.count_of("host state");
+    let locked = pending.count_of("now/locked");
+    let run_queries = pending.count_of("live run summary queries");
+    super::tests_sweep_cost::print_profile(pending, 30);
+    drop(scope);
+    assert_eq!(state_reads, 30, "{locked} visits skipped a locked session");
+    assert_eq!(
+        run_queries, 90,
+        "each tick reads live runs for the sweep, the restart gate, and observation"
+    );
+    assert_eq!(stored_send(&rig, &reference, &queued.send_id).delivery, "");
+
+    // Let the watcher see the host's idle status before intake reports the reply.
+    rig.host.answer(&rig.host.only(), "done");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    rig.clock.fetch_add(1_000, Ordering::SeqCst);
+    drop(rig.runner.lock(&reference).await);
+    rig.runner.sweep().await;
+
+    let send = stored_send(&rig, &reference, &queued.send_id);
+    assert_eq!(send.ordered.unwrap().landed_as, Some(Mode::IdleStart));
+    let receipt = rig
+        .runner
+        .receipts
+        .record(&DeliveryId(send.delivery_id))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(receipt.state, ReceiptState::Landed { .. }));
+    assert!(rig.host.session(|host| host.busy));
+    rig.runner.host_reported(&reference).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_handed_send_without_a_live_run_is_observed_each_tick() {
     let rig = stand_in::fixture();
     let reference = running(&rig, 1).await;

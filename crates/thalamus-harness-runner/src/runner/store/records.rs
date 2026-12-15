@@ -6,6 +6,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+type LiveRunRows = Vec<(String, String)>;
+
 impl super::entries::Entry {
     pub(crate) fn runner_entry(&self) -> Option<cortexkit_role_llm_runner::display::RunnerEntry> {
         use cortexkit_role_llm_runner::display::RunnerEntry;
@@ -1219,7 +1221,7 @@ impl Tx<'_> {
         kind: Kind,
         lineage: &str,
     ) -> rusqlite::Result<Vec<T>> {
-        let mut query = self.tx.prepare(sql)?;
+        let mut query = self.tx.prepare_cached(sql)?;
         let raw = query.query_map(rusqlite::params![self.session_ref, lineage], |row| {
             row.get::<_, String>(0)
         })?;
@@ -1372,6 +1374,8 @@ impl Tx<'_> {
         self.record_rows("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq",Kind::Run)
     }
     pub fn live_runs_on<T: DeserializeOwned>(&self, lineage: &str) -> rusqlite::Result<Vec<T>> {
+        #[cfg(any(test, feature = "test-seams"))]
+        crate::runner::tests_sweep_cost::count("live run summary queries", 1);
         self.record_rows_on("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2 AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq", Kind::Run, lineage)
     }
 
@@ -1410,15 +1414,24 @@ impl Tx<'_> {
         let rows = query.query_map([self.session_ref], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect()
     }
-    pub(crate) fn live_run_rows_on(
+    /// Decode the same summaries the observer retains for its write check. One query
+    /// supplies both, so there is no second index walk or copy from SQLite.
+    pub(crate) fn live_runs_with_rows_on<T: DeserializeOwned>(
         &self,
         lineage: &str,
-    ) -> rusqlite::Result<Vec<(String, String)>> {
+    ) -> rusqlite::Result<(Vec<T>, LiveRunRows)> {
+        #[cfg(any(test, feature = "test-seams"))]
+        crate::runner::tests_sweep_cost::count("live run summary queries", 1);
         let mut query = self.tx.prepare_cached("SELECT run_id,summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2 AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq")?;
         let rows = query.query_map(params![self.session_ref, lineage], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
-        rows.collect()
+        let rows: LiveRunRows = rows.collect::<rusqlite::Result<_>>()?;
+        let runs = rows
+            .iter()
+            .map(|(_, summary)| parse(summary, Kind::Run))
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((runs, rows))
     }
     pub fn run_state<T: DeserializeOwned>(&self, id: &str) -> rusqlite::Result<Option<T>> {
         self.tx
