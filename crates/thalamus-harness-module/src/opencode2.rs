@@ -459,7 +459,6 @@ enum Adoption {
 }
 
 struct Server {
-    checked_model_paths: Option<crate::model_facts::Paths>,
     held: held::Held,
     ready: bool,
 }
@@ -711,7 +710,6 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
         };
         let watch = host.watch();
         let now = tokio::time::Instant::now();
-        host.maybe_begin_model_drain().await;
         host.maybe_replace_drained().await;
         host.maybe_stop_idle().await;
         let client = match host.seen().await {
@@ -2679,7 +2677,6 @@ impl Opencode2Host {
         *server = Some(Server {
             held,
             ready: !ending,
-            checked_model_paths: None,
         });
         self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
         self.reset_idle();

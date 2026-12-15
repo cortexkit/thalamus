@@ -19,36 +19,6 @@ impl Opencode2Host {
         config
     }
 
-    pub(super) async fn maybe_begin_model_drain(&self) {
-        let Some(paths) = self.compat().model_paths() else {
-            return;
-        };
-        let mut server = self.server.lock().await;
-        let Some(current) = server
-            .as_mut()
-            .filter(|s| s.ready && s.held.ended().is_none())
-        else {
-            return;
-        };
-        if current.checked_model_paths.as_ref() == Some(&paths) {
-            return;
-        }
-        let record = &current.held.record;
-        let config = self.config_with_model_paths(Some(&paths));
-        let Ok(facts) = launch_facts(&config, self.module.vault_relay.get().is_some()) else {
-            return;
-        };
-        current.checked_model_paths = Some(paths);
-        let expected = crate::holder_launch::digest::launch_digest(&facts);
-        let sidecar = auth_plugins::read(&self.data_root, record);
-        let held = sidecar
-            .as_ref()
-            .map_or(record.launch_digest.as_str(), |s| s.held_digest());
-        if held != expected && sidecar.as_ref().is_none_or(|s| !s.needs_update(&facts)) {
-            self.begin_drain_with_reason(format!("{}: model facts launch changed", record.host_id));
-        }
-    }
-
     pub(super) fn begin_drain(&self, record: &HolderRecord) {
         if let Verdict::Drain(reason) = self.compat().verdict(record) {
             self.begin_drain_with_reason(reason);

@@ -99,41 +99,6 @@ impl Watch<'_> {
         }
     }
 
-    pub(super) fn check_model_update(
-        &self,
-        found: &HolderRecord,
-        checked: &mut Option<crate::model_facts::Paths>,
-    ) {
-        let Some(paths) = self.settings.compat.model_paths() else {
-            return;
-        };
-        if checked.as_ref() == Some(&paths) {
-            return;
-        }
-        let listed = self.listed;
-        let mut hosted = self.settings.hosted.clone();
-        paths.apply(&mut hosted.env);
-        let Ok(facts) = super::launch_facts(
-            listed,
-            &hosted,
-            &self.settings.home,
-            self.settings.vault_relay.is_some(),
-        ) else {
-            return;
-        };
-        *checked = Some(paths);
-        if crate::holder_launch::digest::launch_digest(&facts) != found.launch_digest {
-            if let Some(runner) = self.settings.update.runner.upgrade() {
-                runner.begin_host_drain(
-                    &found.host_id,
-                    HeldHost::PiHead(ran_on(found, listed)),
-                    format!("{}: model facts launch changed", found.host_id),
-                    self.settings.update.max,
-                );
-            }
-        }
-    }
-
     pub(super) fn outcome(&self, rpc: &Arc<PiRpc>) -> Option<RunEnd> {
         let runner = self.settings.update.runner.upgrade()?;
         let id = host_id(&self.listed.name);
