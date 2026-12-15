@@ -310,6 +310,18 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// The current provider's description slot, without opening a route or waiting for discovery.
+    fn late_results_declaration(&self, _module_id: &str) -> Option<Arc<LateResultsDeclaration>> {
+        None
+    }
+
+    /// Learn the declaration on a route already opened for another purpose.
+    async fn learn_late_results(&self, module_id: &str, route: &dyn Route) {
+        if let Some(declaration) = self.late_results_declaration(module_id) {
+            declaration.learn(route).await;
+        }
+    }
+
     /// Modules whose manifest declares `system-text-default/v1`: they answer a
     /// `system_text` item that names no preset with their default text. A provider
     /// without daemon access knows of none.
@@ -374,6 +386,48 @@ pub trait Provider: Send + Sync {
     ) -> Result<OpenedRoute, RouteOpenError> {
         self.open_detailed(module_id, bind, scope).await
     }
+}
+
+/// Whether one incarnation describes both operations of the late-results feed.
+#[derive(Default)]
+pub struct LateResultsDeclaration(tokio::sync::OnceCell<bool>);
+
+impl LateResultsDeclaration {
+    fn serves(&self) -> Option<bool> {
+        self.0.get().copied()
+    }
+
+    async fn learn(&self, route: &dyn Route) {
+        use cortexkit_role_tool_provider::{describe::check_describe, ops, PROVIDES};
+
+        let _ = self
+            .0
+            .get_or_try_init(|| async {
+                let reply = route
+                    .request(
+                        json!({"name": ops::ROLE_DESCRIBE, "arguments": {}}),
+                        LATE_DESCRIBE_BUDGET,
+                    )
+                    .await
+                    .map_err(|_| ())?;
+                let body = reply.get("result").unwrap_or(&reply);
+                let describe = check_describe(body).map_err(|_| ())?;
+                let major = describe.major(PROVIDES).ok_or(())?;
+                Ok::<_, ()>(major.serves(ops::LATE_RESULTS) && major.serves(ops::LATE_RESULTS_ACK))
+            })
+            .await;
+    }
+}
+
+const LATE_DESCRIBE_BUDGET: Duration = Duration::from_millis(500);
+
+async fn learn_late_results(provider: &dyn Provider, module_id: &str, route: &dyn Route) {
+    // Missing or slow discovery must not turn a successful catalog read into a refusal.
+    let _ = tokio::time::timeout(
+        LATE_DESCRIBE_BUDGET,
+        provider.learn_late_results(module_id, route),
+    )
+    .await;
 }
 
 /// The harness name a tool route binds with when its session's identity isn't recorded:
@@ -556,6 +610,28 @@ impl Provider for SubcProvider {
         let generation = self.upgrade.generation();
         let listed = self.catalog.tool_provider_listed(generation, module_id)?;
         (!self.upgrade.cut_off(generation)).then_some(listed)
+    }
+
+    fn late_results_declaration(&self, module_id: &str) -> Option<Arc<LateResultsDeclaration>> {
+        let generation = self.upgrade.generation();
+        let declaration = self
+            .catalog
+            .late_results_declaration(generation, module_id)?;
+        (!self.upgrade.cut_off(generation)).then_some(declaration)
+    }
+
+    async fn learn_late_results(&self, module_id: &str, route: &dyn Route) {
+        let declaration = match self.late_results_declaration(module_id) {
+            Some(declaration) => Some(declaration),
+            None => {
+                // A recovered session may open a route before the listing watch is running.
+                let _ = self.catalog().await;
+                self.late_results_declaration(module_id)
+            }
+        };
+        if let Some(declaration) = declaration {
+            declaration.learn(route).await;
+        }
     }
 
     async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
@@ -1038,10 +1114,18 @@ async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
                 unavailable()
             }
         })?;
-    fetch_catalog_answer(opened, module_id, request, preserve_refusal).await
+    fetch_catalog_answer(
+        provider.as_ref(),
+        opened,
+        module_id,
+        request,
+        preserve_refusal,
+    )
+    .await
 }
 
 async fn fetch_catalog_answer<T: serde::de::DeserializeOwned>(
+    provider: &dyn Provider,
     opened: OpenedRoute,
     module_id: &str,
     request: CatalogRequest,
@@ -1050,13 +1134,14 @@ async fn fetch_catalog_answer<T: serde::de::DeserializeOwned>(
     let unavailable = || OpenSessionError::NativeCatalogUnavailable {
         module_id: module_id.into(),
     };
-    let answer = opened
-        .route
-        .request(
-            json!({"name":"tool.catalog","arguments":request}),
-            Duration::from_millis(DISCOVERY_MS),
-        )
-        .await;
+    let read = opened.route.request(
+        json!({"name":"tool.catalog","arguments":request}),
+        Duration::from_millis(DISCOVERY_MS),
+    );
+    let (answer, ()) = tokio::join!(
+        read,
+        learn_late_results(provider, module_id, opened.route.as_ref()),
+    );
     opened.route.close().await;
     let answer = answer.map_err(|outcome| match outcome {
         Outcome::ProviderError { code, detail, .. }
@@ -1101,7 +1186,7 @@ async fn cached_catalog(
         return answer.clone();
     }
     let answer = match provider.open_catalog(module_id, bind, scope).await {
-        Ok(opened) => fetch_catalog_answer(opened, module_id, request, false)
+        Ok(opened) => fetch_catalog_answer(provider.as_ref(), opened, module_id, request, false)
             .await
             .map(Arc::new)
             .map_err(Into::into),
@@ -1301,6 +1386,10 @@ pub mod test_log;
 /// reads all of it.
 #[async_trait]
 pub trait LateSource: Send + Sync {
+    fn serves_idle_reads(&self) -> bool {
+        true
+    }
+
     /// Acquire a route for a page, or skip a new open when the idle feed can wait.
     async fn open(self: Arc<Self>, idle: bool) -> Result<Option<LateRoute>, LateReadError>;
 
@@ -1409,6 +1498,13 @@ impl RouteSource {
 }
 #[async_trait]
 impl LateSource for RouteSource {
+    fn serves_idle_reads(&self) -> bool {
+        self.provider
+            .late_results_declaration(&self.module_id)
+            .and_then(|declaration| declaration.serves())
+            != Some(false)
+    }
+
     fn bind_scope(
         &self,
     ) -> Option<(
@@ -1430,15 +1526,24 @@ impl LateSource for RouteSource {
         // Provider restarts close their old routes. The late-result log belongs
         // to this module's authenticated identity and the same session scope,
         // not to a connection, so reopening never dispatches the tool again.
-        tokio::time::timeout(
+        let opened = tokio::time::timeout(
             LATE_BUDGET,
             self.provider
                 .open_detailed(&self.module_id, Some(&self.bind), Some(&self.scope)),
         )
         .await
         .unwrap_or_else(|_| Err(Outcome::DeadlineExceeded.into()))
-        .map(|opened| Some(LateRoute::Owned(opened)))
-        .map_err(LateReadError::opening)
+        .map_err(LateReadError::opening)?;
+        if idle {
+            // After a restart the first optional open may precede any catalog probe.
+            learn_late_results(
+                self.provider.as_ref(),
+                &self.module_id,
+                opened.route.as_ref(),
+            )
+            .await;
+        }
+        Ok(Some(LateRoute::Owned(opened)))
     }
 }
 
@@ -1887,8 +1992,8 @@ fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
 
 /// Offer session `key`'s route to `provider` until `key` hasn't offered it again for
 /// [`LATE_SOURCE_KEPT`]. A different bind or scope replaces the old offer.
-/// A hosted session offers its route this way for every provider its plan names, so
-/// each feed is read while none of the module's calls or commands waits on it too.
+/// A hosted session offers its route this way for every provider its plan names.
+/// The feed checks the provider's declaration before using the offer for an idle read.
 pub(crate) fn keep_late_source(
     ledger: &SharedLedger,
     provider: &str,
@@ -2116,7 +2221,11 @@ impl LateFeed {
         key: &str,
         source: &Arc<dyn LateSource>,
         idle: bool,
+        no_cursor: bool,
     ) -> Result<Option<Arc<PageRoute>>, LateReadError> {
+        if idle && no_cursor && !source.serves_idle_reads() {
+            return Ok(None);
+        }
         {
             let mut state = self.state();
             self.discard_stale_lease(&mut state);
@@ -2150,6 +2259,9 @@ impl LateFeed {
             }
             idle && state.idle()
         };
+        if idle && no_cursor && !source.serves_idle_reads() {
+            return Ok(None);
+        }
         if hosted
             && self
                 .open_retries
@@ -2172,6 +2284,11 @@ impl LateFeed {
             }
             None => return Ok(None),
         };
+        // An unknown declaration can become known on the route that just opened.
+        if idle && no_cursor && !source.serves_idle_reads() && self.state().idle() {
+            let _ = tokio::time::timeout(Duration::from_millis(250), route.close()).await;
+            return Ok(None);
+        }
         let page = Arc::new(PageRoute { route, owned: true });
         let (stop, stopped) = oneshot::channel();
         {
@@ -2308,12 +2425,22 @@ impl LateFeed {
         offers: ReadOffers,
         health: &mut ReadHealth,
     ) -> Result<LatePage, LateReadError> {
+        // A stored cursor can still need an ACK or have results after it. Only a read
+        // with no waiter, explicit request, or saved cursor is optional.
+        let no_cursor = offers.idle
+            && matches!(
+                self.ledger
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .late_cursor(&self.provider),
+                Ok(None)
+            );
         let mut last = Outcome::Cancelled.into();
         for (key, source) in offers.sources {
             if !self.source_live(&self.state(), &key, &source) {
                 continue;
             }
-            let read = match self.route_for(&key, &source, offers.idle).await {
+            let read = match self.route_for(&key, &source, offers.idle, no_cursor).await {
                 Ok(Some(route)) => {
                     pull_late(&self.ledger, &self.provider, &self.stream, |body| {
                         self.page_request(&key, &source, &route, body)
@@ -2884,6 +3011,7 @@ impl Lane {
         }
     }
     pub(crate) fn has_late_results(&self, module: &str) -> bool {
+        // A frozen catalog's session capability governs individual calls, not idle reads.
         self.entries
             .iter()
             .chain(self.routed.lock().unwrap().values())
@@ -3006,6 +3134,10 @@ impl OwnerLane {
                 scope: self.scope.clone(),
             }),
         );
+        let declaration =
+            learn_late_results(self.provider.as_ref(), &self.module_id, route.as_ref());
+        tokio::pin!(declaration);
+        let mut learning = true;
         loop {
             // The call's result may already be stored, read by any session's reader.
             if let Some(result) = stored_late_result(
@@ -3021,7 +3153,10 @@ impl OwnerLane {
                     .remove(call_id);
                 return result;
             }
-            waiter.woken().await;
+            tokio::select! {
+                _ = waiter.woken() => {},
+                _ = &mut declaration, if learning => learning = false,
+            }
         }
     }
 

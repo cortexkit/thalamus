@@ -6,7 +6,7 @@
 //! through `hm`.
 use super::hm::{
     management::SessionScope,
-    native_tools::{OpenedRoute, Outcome, Provider, Route, RouteOpenError},
+    native_tools::{LateResultsDeclaration, OpenedRoute, Outcome, Provider, Route, RouteOpenError},
 };
 use async_trait::async_trait;
 use cortexkit_role_tool_provider::{
@@ -112,6 +112,9 @@ pub struct FakeProvider {
     pub stop_session: Mutex<BTreeSet<String>>,
     /// Modules whose catalog declares the `late_results` session capability.
     pub late_results: Mutex<BTreeSet<String>>,
+    /// Scripted `role.describe` replies for tests that exercise role discovery.
+    pub role_descriptions: Mutex<BTreeMap<String, Value>>,
+    learned_descriptions: Mutex<BTreeMap<String, Arc<LateResultsDeclaration>>>,
     /// Per module and tool, the final frame a call of it waiting on `tool_gate` gets once
     /// a `tool.yield` hands it back, such as a held reply marked `yielded`. A tool without
     /// one keeps waiting on the gate.
@@ -326,6 +329,16 @@ impl Route for FakeRoute {
                 provider: self.module.clone(),
                 message: "down".into(),
             });
+        }
+        if body["name"] == "role.describe" {
+            return self
+                .provider
+                .role_descriptions
+                .lock()
+                .unwrap()
+                .get(&self.module)
+                .cloned()
+                .ok_or(Outcome::Cancelled);
         }
         let arguments = &body["arguments"];
         if body["name"] == "tool.withdraw" {
@@ -658,6 +671,26 @@ pub struct ProviderHandle(pub Arc<FakeProvider>);
 impl Provider for ProviderHandle {
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(self.0.modules.lock().unwrap().iter().cloned().collect())
+    }
+    fn late_results_declaration(&self, module_id: &str) -> Option<Arc<LateResultsDeclaration>> {
+        if !self
+            .0
+            .role_descriptions
+            .lock()
+            .unwrap()
+            .contains_key(module_id)
+        {
+            return None;
+        }
+        Some(
+            self.0
+                .learned_descriptions
+                .lock()
+                .unwrap()
+                .entry(module_id.into())
+                .or_default()
+                .clone(),
+        )
     }
     async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(self

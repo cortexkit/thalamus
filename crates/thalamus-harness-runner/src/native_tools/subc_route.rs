@@ -65,7 +65,7 @@ fn present(module: &CatalogEntry) -> bool {
 }
 
 /// The part of the daemon catalog the module reads: each module's id, the capabilities it
-/// provides, its role names, and each tool provider's tool names and execution modes.
+/// provides, its spawn identity, its role names, and tool names and execution modes.
 /// Everything else in an entry, tool schemas above all, is dropped before the snapshot is
 /// cached, so the cache holds a few kilobytes instead of every provider's parsed schemas.
 /// Each entry is converted on its own, so only one module's schemas are parsed at a time.
@@ -94,6 +94,8 @@ pub(super) fn project_catalog(modules: impl IntoIterator<Item = impl serde::Seri
             // refuses such a catalog as it did on the whole entry.
             json!({
                 "module_id": module["module_id"],
+                "incarnation": module["incarnation"],
+                "spawn": module["spawn"],
                 "capabilities": {"provides": module["capabilities"]["provides"]},
                 "roles": roles,
             })
@@ -104,26 +106,98 @@ pub(super) fn project_catalog(modules: impl IntoIterator<Item = impl serde::Seri
 
 #[derive(Default)]
 pub struct CatalogCache {
-    watched: Mutex<Option<(u64, watch::Receiver<CatalogSnapshot>)>>,
+    watched: Mutex<Option<CatalogWatch>>,
 }
+
+struct CatalogWatch {
+    generation: u64,
+    watched: watch::Receiver<CatalogSnapshot>,
+    late_results: HashMap<String, WatchedDeclaration>,
+}
+
+struct WatchedDeclaration {
+    identity: Option<(String, u64)>,
+    declaration: Arc<LateResultsDeclaration>,
+}
+
+impl CatalogWatch {
+    fn new(generation: u64, watched: watch::Receiver<CatalogSnapshot>) -> Self {
+        Self {
+            generation,
+            watched,
+            late_results: HashMap::new(),
+        }
+    }
+}
+
+fn spawn_identity(row: &Value) -> Option<(&str, u64)> {
+    Some((row["incarnation"].as_str()?, row["spawn"].as_u64()?))
+}
+
 impl CatalogCache {
     pub(super) fn tool_provider_listed(&self, generation: u64, module_id: &str) -> Option<bool> {
         // An idle feed must not wait for discovery or use a listing from a closed watch.
         let slot = self.watched.try_lock().ok()?;
-        let (previous, watched) = slot.as_ref()?;
-        if *previous != generation || watched.has_changed().is_err() {
+        let watch = slot.as_ref()?;
+        if watch.generation != generation || watch.watched.has_changed().is_err() {
             return None;
         }
-        let snapshot = watched.borrow();
+        let snapshot = watch.watched.borrow();
         let catalog = snapshot.as_ref()?.as_ref().ok()?;
         let modules = provider_modules(catalog).ok()?;
         Some(modules.iter().any(|id| id == module_id))
     }
 
+    pub(super) fn late_results_declaration(
+        &self,
+        generation: u64,
+        module: &str,
+    ) -> Option<Arc<LateResultsDeclaration>> {
+        let mut slot = self.watched.try_lock().ok()?;
+        let watch = slot.as_mut()?;
+        let changed = watch.watched.has_changed().ok()?;
+        if watch.generation != generation {
+            return None;
+        }
+        let snapshot = if changed {
+            watch.watched.borrow_and_update()
+        } else {
+            watch.watched.borrow()
+        };
+        let rows = snapshot.as_ref()?.as_ref().ok()?["modules"].as_array()?;
+        if changed {
+            // Without a spawn identity, even an identical listing could hide a restart.
+            watch.late_results.retain(|module, entry| {
+                entry.identity.as_ref().is_some_and(|(incarnation, spawn)| {
+                    rows.iter().any(|row| {
+                        row["module_id"] == module.as_str()
+                            && spawn_identity(row) == Some((incarnation.as_str(), *spawn))
+                    })
+                })
+            });
+        }
+        let row = rows.iter().find(|row| row["module_id"] == module)?;
+        let identity = spawn_identity(row).map(|(incarnation, spawn)| (incarnation.into(), spawn));
+        let entry = watch
+            .late_results
+            .entry(module.into())
+            .or_insert_with(|| WatchedDeclaration {
+                identity: identity.clone(),
+                declaration: Arc::default(),
+            });
+        if entry.identity != identity {
+            *entry = WatchedDeclaration {
+                identity,
+                declaration: Arc::default(),
+            };
+        }
+        Some(entry.declaration.clone())
+    }
+
     #[cfg(any(test, feature = "test-seams"))]
     pub(super) fn watch_for_test(&self) -> watch::Sender<CatalogSnapshot> {
         let (updated, watched) = watch::channel(None);
-        *self.watched.try_lock().unwrap() = Some((0, watched));
+        *self.watched.try_lock().unwrap() = Some(CatalogWatch::new(0, watched));
         updated
     }
 
@@ -138,8 +212,8 @@ impl CatalogCache {
     ) -> Result<Value, Outcome> {
         timeout(Duration::from_millis(DISCOVERY_MS), async {
             let mut slot = self.watched.lock().await;
-            if slot.as_ref().is_none_or(|(previous, watched)| {
-                *previous != generation || watched.has_changed().is_err()
+            if slot.as_ref().is_none_or(|watch| {
+                watch.generation != generation || watch.watched.has_changed().is_err()
             }) {
                 let consumer =
                     subc_client_rs::SubcConsumer::connect(connection, Default::default())
@@ -173,9 +247,13 @@ impl CatalogCache {
                     }
                     consumer.close().await;
                 });
-                *slot = Some((generation, watched));
+                *slot = Some(CatalogWatch::new(generation, watched));
             }
-            let mut watched = slot.as_ref().expect("catalog watch installed").1.clone();
+            let mut watched = slot
+                .as_ref()
+                .expect("catalog watch installed")
+                .watched
+                .clone();
             drop(slot);
             loop {
                 if let Some(answer) = watched.borrow().clone() {

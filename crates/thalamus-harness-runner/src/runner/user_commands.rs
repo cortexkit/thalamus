@@ -319,10 +319,9 @@ impl Runner {
     }
 
     /// Offer this session's routes for reading the late-results feed of every provider
-    /// its plan names, its tools' and its commands', so the module reads each feed now and
-    /// then even while none of its calls or commands waits on it: a provider keeps an
-    /// entry until the module acknowledges it, also one for a call nobody waits for any
-    /// more (the module restarted, or the call gave up).
+    /// its plan names for tools or commands. The feed can then drain supported providers
+    /// even when nobody is waiting: a provider keeps unacknowledged results after the
+    /// module restarts or the call gives up.
     fn offer_late_sources(&self, session_ref: &str, session: &SessionRecord) {
         let providers: std::collections::BTreeSet<&str> = session
             .launch

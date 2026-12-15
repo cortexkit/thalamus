@@ -444,6 +444,7 @@ fn refusing(code: &'static str) -> Arc<RefusingSource> {
 pub(super) struct ScopedProvider {
     feed: Arc<Feed>,
     catalog: subc_route::CatalogCache,
+    declaration: Option<Arc<LateResultsDeclaration>>,
     refusals: std::sync::Mutex<std::collections::BTreeMap<u64, &'static str>>,
     opens: std::sync::Mutex<Vec<u64>>,
     routes: std::sync::Mutex<Vec<Arc<ScopedRoute>>>,
@@ -503,6 +504,10 @@ impl Provider for ScopedProvider {
     }
     fn tool_provider_listed(&self, module_id: &str) -> Option<bool> {
         self.catalog.tool_provider_listed(0, module_id)
+    }
+
+    fn late_results_declaration(&self, _: &str) -> Option<Arc<LateResultsDeclaration>> {
+        self.declaration.clone()
     }
 
     async fn open(
@@ -609,6 +614,32 @@ fn aft_listing(provides_tools: bool) -> Value {
     json!({"modules":[{"module_id":"aft","roles":roles}]})
 }
 
+#[test]
+fn late_results_declaration_cache_does_not_outlive_a_provider_spawn() {
+    let catalog = subc_route::CatalogCache::default();
+    let watch = catalog.watch_for_test();
+    let mut listing = aft_listing(true);
+    listing["modules"][0]["incarnation"] = json!("daemon");
+    listing["modules"][0]["spawn"] = json!(1);
+    watch.send_replace(Some(Ok(listing.clone())));
+    let first = catalog.late_results_declaration(0, "aft").unwrap();
+    first.0.set(false).unwrap();
+
+    watch.send_replace(Some(Ok(listing.clone())));
+    assert_eq!(
+        catalog.late_results_declaration(0, "aft").unwrap().serves(),
+        Some(false)
+    );
+
+    listing["modules"][0]["spawn"] = json!(2);
+    watch.send_replace(Some(Ok(listing)));
+    assert_eq!(
+        catalog.late_results_declaration(0, "aft").unwrap().serves(),
+        None
+    );
+    assert!(catalog.late_results_declaration(1, "aft").is_none());
+}
+
 async fn wait_for_feed_pass(feed: &LateFeed, pass: u64) {
     let mut finished = feed.finished.subscribe();
     tokio::time::timeout(
@@ -674,6 +705,67 @@ async fn idle_feed_opens_without_a_successful_catalog_listing() {
     watch.send_replace(Some(Err(Outcome::unavailable())));
     wait_for_feed_pass(&feed, 3).await;
     assert_eq!(provider.opens(1), 2, "a failed catalog must allow the open");
+}
+
+fn provider_without_late_results() -> Arc<ScopedProvider> {
+    let declaration = Arc::new(LateResultsDeclaration::default());
+    declaration.0.set(false).unwrap();
+    Arc::new(ScopedProvider {
+        declaration: Some(declaration),
+        ..ScopedProvider::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_results_held_waiter_keeps_reading_even_without_the_ops_declaration() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = provider_without_late_results();
+    let feed = late_feed(&ledger, "aft");
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    wait_for_feed_pass(&feed, 1).await;
+    assert_eq!(provider.opens(1), 0);
+
+    let waiter = feed.wait("held", provider.source(1));
+    wait_for_feed_pass(&feed, 2).await;
+    assert_eq!(provider.feed.reads().len(), 1);
+    provider.feed.add("held", "terminal", "settled");
+    tokio::time::timeout(LATE_SLOW, waiter.woken())
+        .await
+        .unwrap();
+    assert_eq!(provider.feed.reads().len(), 2);
+    assert_eq!(provider.feed.acks(), vec![1]);
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap()
+            .late_entries("aft", "held")
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_results_stored_cursor_keeps_reading_even_without_the_ops_declaration() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = provider_without_late_results();
+    ledger
+        .lock()
+        .unwrap()
+        .store_late_page(
+            "aft",
+            &[],
+            r#"{"provider_incarnation":"first","seq":0}"#,
+            crate::now().0,
+        )
+        .unwrap();
+    provider.feed.add("unclaimed", "terminal", "settled");
+    let feed = late_feed(&ledger, "aft");
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    wait_for_feed_pass(&feed, 1).await;
+    assert_eq!(provider.opens(1), 1);
+    assert_eq!(provider.feed.reads().len(), 1);
+    assert_eq!(provider.feed.acks(), vec![0, 1]);
 }
 
 #[tokio::test(start_paused = true)]
