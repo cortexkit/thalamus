@@ -2177,16 +2177,22 @@ impl Runner {
                 variant: variant.clone(),
             });
         let tier = super::service_tier::parse(&object)?;
-        self.check_start_tier(
-            session_ref,
-            guard,
-            binding.harness(),
-            &project_root,
-            model.as_ref(),
-            tier.or_else(|| plan_model.as_ref().and_then(|model| model.service_tier))
-                .unwrap_or_default(),
-        )
-        .await?;
+        let starting_tier = tier
+            .or_else(|| plan_model.as_ref().and_then(|model| model.service_tier))
+            .unwrap_or_default();
+        let tier_after_launch =
+            !starting_tier.is_standard() && selected_host.checks_launch_model(session_ref);
+        if !tier_after_launch {
+            self.check_start_tier(
+                session_ref,
+                guard,
+                binding.harness(),
+                &project_root,
+                model.as_ref(),
+                starting_tier,
+            )
+            .await?;
+        }
         // Structured output is checked against the tools the run is offered: none with
         // `tools: []`, otherwise the plan's.
         let structured = super::structured::parse(&object)?;
@@ -2302,6 +2308,19 @@ impl Runner {
             (Err(error), _) => return Err(error.into()),
             (Ok(()), None) => unreachable!("session_io awaits the launch to its end"),
         };
+        if tier_after_launch {
+            self.check_launched_tier(
+                session_ref,
+                guard,
+                binding.harness(),
+                selected_host,
+                &key,
+                &launch,
+                &launched,
+                starting_tier,
+            )
+            .await?;
+        }
         // A host that serves admission's own tools (`serves_admitted_tools`) runs them in
         // the module: there is no second fetch to drift.
         let mut launched = launched;
@@ -3955,27 +3974,6 @@ impl Runner {
                 .await;
         }
         Ok(())
-    }
-
-    /// Undo `launched` for a start refused before its record was written, so the refusal
-    /// leaves no host session behind ([`host::Host::abandon`]). The host is asked without
-    /// the session's lock, as every call to it is; a failure is only logged, since the
-    /// refusal stands either way.
-    async fn abandon_launch(
-        &self,
-        session_ref: &str,
-        guard: &mut Option<super::session_lock::SessionGuard>,
-        selected_host: &Arc<dyn host::Host>,
-        key: &str,
-        launched: &host::Launched,
-    ) {
-        if let Err(error) = self
-            .session_io_host(session_ref, guard, selected_host.abandon(key, launched))
-            .await
-        {
-            tracing::info!(target: "runner", session = %session_ref, %error,
-                "the session changed while a refused start's host session was undone");
-        }
     }
 
     /// `harness.host_start {send_id, plan, model}`: start the head instance for

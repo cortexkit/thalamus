@@ -531,6 +531,11 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
     // The stand-in places plan notes on the kit's loopback requests without using
     // real credentials. The hosted lookup expects the anthropic-auth package name.
     let auth = root.join(AUTH_FIXTURE);
+    let model_count = if super::rig::speed_fixture() {
+        16
+    } else {
+        1024
+    };
     let user_agent = root.join("home/.pi/agent");
     private_dir(&auth)?;
     private_dir(&root.join(AUTH_STATE))?;
@@ -556,7 +561,9 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
     .map_err(error)?;
     if super::rig::speed_fixture() {
         let ai = repo.join("pi-extension/thalamus/node_modules/@earendil-works/pi-ai");
-        let models = (0..1024).map(|n| format!("script-{n}")).collect::<Vec<_>>();
+        let models = (0..model_count)
+            .map(|n| format!("script-{n}"))
+            .collect::<Vec<_>>();
         json_file(
             &auth.join("speed.json"),
             &json!({"baseUrl":format!("http://{address}/backend-api"), "ai":ai, "models":models}),
@@ -579,7 +586,7 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
             "compat":{"sendSessionAffinityHeaders":true}})
     };
     // The attachment cases switch the scripted request to a media or text-only twin.
-    let models: Vec<_> = (0..1024)
+    let models: Vec<_> = (0..model_count)
         .flat_map(|n| {
             [
                 ("", &["text"][..]),
@@ -590,7 +597,7 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
             .map(move |(suffix, input)| loopback_model(format!("script-{n}{suffix}"), input))
         })
         .collect();
-    let messages_models: Vec<_> = (0..1024)
+    let messages_models: Vec<_> = (0..model_count)
         .map(|n| loopback_model(format!("script-{n}"), &["text"]))
         .collect();
     json_file(

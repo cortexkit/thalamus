@@ -332,8 +332,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Under protocol 0.34 a route bind carries no project, and the runner takes a
         // new session's folder only from its scope, so the owner's scope names it.
         let workdir = std::env::var("CONFORMANCE_WORKDIR")?;
+        let mut targets = vec![
+            "conformance-tools",
+            "conformance-compaction",
+            "conformance-stop-outsider",
+            "conformance-route-target",
+        ];
+        if std::env::var_os("CONFORMANCE_SERVICE_TIER").is_some() {
+            targets.push("conformance-routing");
+        }
         let mut carriers = vec![
-            json!({"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction","conformance-stop-outsider","conformance-route-target","conformance-routing"]}),
+            json!({"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":targets}),
         ];
         // The owner's scope also admits one other module as a carrier to the harness, so
         // a case can open a non-owner's route under the owner's plain scope (the adapter's

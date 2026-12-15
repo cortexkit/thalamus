@@ -2582,6 +2582,20 @@ impl PiHeadHost {
     }
 }
 
+fn pi_model_route(models: &[Value], model: &OpenModel) -> Option<String> {
+    models
+        .iter()
+        .find(|found| found["provider"] == model.provider && found["id"] == model.id)
+        .map(|found| {
+            match found["api"].as_str() {
+                Some("openai-codex-responses") => "openai.chatgpt_responses",
+                Some(api) => api,
+                None => "pi",
+            }
+            .to_owned()
+        })
+}
+
 #[async_trait]
 impl Host for PiHeadHost {
     async fn tool_position(
@@ -3248,19 +3262,7 @@ impl Host for PiHeadHost {
             .filter(|current| current.cwd == directory)
             .filter_map(Attached::rpc)
             .collect();
-        let named = |models: &[Value]| {
-            models
-                .iter()
-                .find(|found| found["provider"] == model.provider && found["id"] == model.id)
-                .map(|found| {
-                    match found["api"].as_str() {
-                        Some("openai-codex-responses") => "openai.chatgpt_responses",
-                        Some(api) => api,
-                        None => "pi",
-                    }
-                    .to_owned()
-                })
-        };
+        let named = |models: &[Value]| pi_model_route(models, model);
         let mut read = false;
         for rpc in pis {
             let models = match rpc.available_models().await {
@@ -3288,6 +3290,28 @@ impl Host for PiHeadHost {
             Some(models) => Ok(named(models)),
             None => Err(ModelsUnknown::Unavailable),
         }
+    }
+
+    async fn launched_model_route(
+        &self,
+        key: &str,
+        launched: &Launched,
+        model: &OpenModel,
+        _directory: &str,
+    ) -> Result<Option<String>, ModelsUnknown> {
+        let rpc = self
+            .attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|current| current.session == launched.session.id)
+            .and_then(Attached::rpc)
+            .ok_or(ModelsUnknown::Unavailable)?;
+        let models = rpc
+            .available_models()
+            .await
+            .map_err(|_| ModelsUnknown::Unavailable)?;
+        Ok(pi_model_route(&models, model))
     }
 
     async fn message(

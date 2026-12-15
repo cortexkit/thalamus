@@ -918,7 +918,8 @@ impl Subject {
                 "plugin": self.repo.join("claude-code-plugin/thalamus"),
             }});
         }
-        let models: Map<String, Value> = (0..1024).flat_map(|n| {
+        let model_count = if speed_fixture() { 16 } else { 1024 };
+        let models: Map<String, Value> = (0..model_count).flat_map(|n| {
             [None,Some(true),Some(false)].into_iter().map(move |media| {
                 let suffix = match media {None => "",Some(true) => "-media",Some(false) => "-text"};
                 let mut model = json!({"name":format!("Script {n}{suffix}"),"limit":{"context":1048576,"output":32768}});
@@ -929,7 +930,7 @@ impl Subject {
         // The Anthropic-protocol provider also lists each script under a Claude 5 id, which
         // the plan-note cases run on (`model::model_id`).
         let mut anthropic_models = models.clone();
-        for n in 0..1024 {
+        for n in 0..model_count {
             anthropic_models.insert(
                 model::claude_id(n),
                 json!({"name":format!("Claude script {n}"),"limit":{"context":1048576,"output":32768}}),
@@ -1065,7 +1066,13 @@ impl Subject {
             &root.join("config/cortexkit/thalamus-harness.jsonc"),
             &self.harness_settings(),
         )?;
-        let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
+        let owner_env = |id: &str| {
+            let mut env = json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
+            if speed_fixture() {
+                env["CONFORMANCE_SERVICE_TIER"] = json!("1");
+            }
+            env
+        };
         // The module reads its user settings from the configuration folder, the one the
         // daemon's own subc.jsonc sits in; the daemon gives a module no environment of its
         // own, so the folder is named here.

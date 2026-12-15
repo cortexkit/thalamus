@@ -260,6 +260,7 @@ fn waiting_for_a_result(
     describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
     boundary: Boundary,
     now: u64,
+    running_tier: Option<super::service_tier::ServiceTier>,
 ) -> Vec<(usize, Mode)> {
     sends
         .iter()
@@ -269,6 +270,8 @@ fn waiting_for_a_result(
                 && send.state == SendState::Accepted
                 && send.delivery.is_empty()
                 && send.prompt.is_some()
+                && running_tier
+                    .is_none_or(|tier| super::service_tier::may_join(send.requested_tier, tier))
         })
         .filter_map(|(index, send)| {
             let ordered = send.ordered.as_ref()?;
@@ -299,6 +302,30 @@ fn waiting_for_a_result(
 }
 
 impl Runner {
+    // A waiting send with no explicit choice can join any run, so ordinary requests
+    // need no run read just to find out whether such a send is waiting.
+    fn waiting_join_tier(
+        &self,
+        reference: &str,
+        lineage: &str,
+        sends: &[SendRecord],
+    ) -> Result<Option<super::service_tier::ServiceTier>, Error> {
+        if sends.iter().all(|send| send.requested_tier.is_none()) {
+            return Ok(None);
+        }
+        let runs: Vec<super::read::RunMeta> = self.store.read(reference, |tx| tx.live_runs())?;
+        Ok(Some(
+            runs.iter()
+                .rev()
+                .find(|run| run.lineage == lineage && run.state == "active")
+                .or_else(|| {
+                    runs.iter()
+                        .find(|run| run.lineage == lineage && run.state == "pending")
+                })
+                .map_or_else(Default::default, |run| run.requested_tier),
+        ))
+    }
+
     /// Whether a send of the session waits to join a running turn as a steer: one the
     /// next run's start can't deliver itself (it lists no `idle_start`, or another send
     /// starts the run), so the run's first model step delivers it, at the boundary
@@ -317,11 +344,13 @@ impl Runner {
         };
         let describe = self.delivery_describe(&harness);
         let now = self.now();
+        let tier = self.waiting_join_tier(session_ref, &lineage, &sends)?;
         Ok(sends.iter().any(|send| {
             send.lineage == lineage
                 && send.state == SendState::Accepted
                 && send.delivery.is_empty()
                 && send.prompt.is_some()
+                && tier.is_none_or(|tier| super::service_tier::may_join(send.requested_tier, tier))
                 && send.ordered.as_ref().is_some_and(|ordered| {
                     !ordered.withdraw_requested
                         && !ordered.expires_at_ms.is_some_and(|at| now >= at)
@@ -353,8 +382,10 @@ impl Runner {
             .with_run_in_progress();
         let describe = self.delivery_describe(&harness);
         let now = self.now();
+        let tier = self.waiting_join_tier(session_ref, &lineage, &sends)?;
         Ok([false, true].into_iter().any(|notes| {
-            !waiting_for_a_result(&lineage, &sends, notes, &describe, boundary, now).is_empty()
+            !waiting_for_a_result(&lineage, &sends, notes, &describe, boundary, now, tier)
+                .is_empty()
         }))
     }
 
@@ -737,6 +768,7 @@ impl Runner {
         let describe = self.delivery_describe(&session.harness);
         // Only sends still waiting can land.
         let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
+        let tier = self.waiting_join_tier(session_ref, &session.lineage, &sends)?;
         let waiting = waiting_for_a_result(
             &session.lineage,
             &sends,
@@ -744,6 +776,7 @@ impl Runner {
             &describe,
             boundary,
             now,
+            tier,
         );
         if waiting.is_empty() {
             return Ok(false);

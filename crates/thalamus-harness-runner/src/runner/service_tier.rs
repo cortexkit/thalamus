@@ -93,6 +93,48 @@ pub(super) fn starting(send: &super::SendRecord, session: &SessionRecord) -> Ser
 }
 
 impl Runner {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn check_launched_tier(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        harness: &str,
+        host: &std::sync::Arc<dyn host::Host>,
+        key: &str,
+        launch: &host::Launch,
+        launched: &host::Launched,
+        tier: ServiceTier,
+    ) -> Result<(), Refusal> {
+        let checked = async {
+            let model = launched
+                .model
+                .as_ref()
+                .or(launch.model.as_ref())
+                .ok_or_else(|| refusal(TierProblem::UnsupportedTier))?;
+            let route = self
+                .session_io_host(
+                    reference,
+                    guard,
+                    host.launched_model_route(key, launched, model, &launch.project_root),
+                )
+                .await?
+                .map_err(super::head_selection::models_unknown)?;
+            service_tier::check_send(
+                Some(tier),
+                None,
+                route.as_deref().unwrap_or_default(),
+                self.delivery_describe(harness).service_tiers.as_ref(),
+            )
+            .map_err(refusal)?;
+            Ok(())
+        }
+        .await;
+        if checked.is_err() {
+            self.abandon_launch(reference, guard, host, key, launched)
+                .await;
+        }
+        checked
+    }
     /// Record the chosen level before giving it to the host. A cached admission has no
     /// new tier answer; it uses the one already fixed for the run.
     pub(super) fn freeze_applied_tier(

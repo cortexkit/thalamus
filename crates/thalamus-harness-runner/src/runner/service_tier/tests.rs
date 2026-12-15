@@ -364,6 +364,66 @@ async fn service_tier_examples_are_admitted_on_both_hosts() {
 }
 
 #[tokio::test]
+async fn service_tier_cold_launch_refusal_does_not_keep_a_send_or_host() {
+    use std::sync::atomic::Ordering;
+
+    let f = fixture_for(host::PI);
+    f.runner.set_service_tier_for_test(true);
+    f.host.cold_models.store(true, Ordering::SeqCst);
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(host::PI, "s1");
+    let reference = binding.session_ref().unwrap();
+    let mut request = send("first", Some(json!("fast")));
+    request["model"]["provider"] = json!("anthropic");
+    let error = f.call(&binding, "session.send", request).await.unwrap_err();
+    assert_eq!(
+        error.detail,
+        Some(json!({"field":"service_tier","reason":"unsupported_tier"}))
+    );
+    assert_eq!(f.host.launches.lock().unwrap().len(), 1);
+    assert_eq!(f.host.live_session_count(), 0);
+    assert!(f.runner.session(&reference).unwrap().is_none());
+    assert!(f
+        .runner
+        .store
+        .read(&reference, |tx| tx.send::<crate::runner::SendRecord>(
+            &json!(["prefrontal-core", "first"]).to_string()
+        ))
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn service_tier_cold_launch_accepts_and_starts_a_supported_run() {
+    use std::sync::atomic::Ordering;
+
+    let f = fixture_for(host::PI);
+    f.runner.set_service_tier_for_test(true);
+    f.host.cold_models.store(true, Ordering::SeqCst);
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(host::PI, "s1");
+    let reference = binding.session_ref().unwrap();
+    let reply = f
+        .call(
+            &binding,
+            "session.send",
+            send("first", Some(json!("ultrafast"))),
+        )
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    assert!(f.host.session(|host| host.busy));
+    let stored: RunRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.run(reply["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.requested_tier, ServiceTier::Ultrafast);
+}
+
+#[tokio::test]
 async fn service_tier_run_reads_report_applied_not_requested() {
     let f = fixture();
     f.runner.set_service_tier_for_test(true);

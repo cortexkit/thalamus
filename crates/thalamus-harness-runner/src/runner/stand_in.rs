@@ -60,6 +60,7 @@ pub struct StandInHost {
     /// Session id per runner key: which host session each runner lineage holds.
     pub keys: Mutex<BTreeMap<String, String>>,
     pub launches: Mutex<Vec<Launch>>,
+    pub cold_models: AtomicBool,
     pub retirement_reader_ready: std::sync::atomic::AtomicBool,
     pub fail_retirement_delete: std::sync::atomic::AtomicBool,
     /// The reply the next launch refuses with, if any.
@@ -252,6 +253,7 @@ impl StandInHost {
             sessions: Mutex::default(),
             keys: Mutex::default(),
             launches: Mutex::default(),
+            cold_models: AtomicBool::new(false),
             retirement_reader_ready: std::sync::atomic::AtomicBool::new(true),
             fail_retirement_delete: std::sync::atomic::AtomicBool::new(false),
             refuse: Mutex::default(),
@@ -336,6 +338,15 @@ impl StandInHost {
             })
             .cloned()
             .unwrap()
+    }
+
+    pub fn live_session_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|session| !session.deleted)
+            .count()
     }
     /// Read the newest session. `f` runs with the session map locked and must not call
     /// back into it.
@@ -637,6 +648,10 @@ impl host::Host for StandInHost {
         self.configured_model.load(Ordering::SeqCst)
     }
 
+    fn checks_launch_model(&self, _reference: &str) -> bool {
+        self.cold_models.load(Ordering::SeqCst)
+    }
+
     /// Every model is selectable in the stand-in. Return a fixed route for each of the
     /// providers the tests distinguish.
     async fn model_route(
@@ -644,6 +659,9 @@ impl host::Host for StandInHost {
         model: &OpenModel,
         _directory: &str,
     ) -> Result<Option<String>, host::ModelsUnknown> {
+        if self.cold_models.load(Ordering::SeqCst) && self.live_session_count() == 0 {
+            return Err(host::ModelsUnknown::Unavailable);
+        }
         Ok(Some(
             match model.provider.as_str() {
                 "anthropic" => "anthropic.messages",

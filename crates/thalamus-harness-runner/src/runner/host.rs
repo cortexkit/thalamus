@@ -244,6 +244,27 @@ pub struct Launched {
     pub commit: LaunchCommit,
 }
 
+impl super::Runner {
+    /// Undo a launch refused before its record was written. Ask without the session lock;
+    /// a failed cleanup does not turn the refused start into an accepted send.
+    pub(super) async fn abandon_launch(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        selected_host: &std::sync::Arc<dyn Host>,
+        key: &str,
+        launched: &Launched,
+    ) {
+        if let Err(error) = self
+            .session_io_host(session_ref, guard, selected_host.abandon(key, launched))
+            .await
+        {
+            tracing::info!(target: "runner", session = %session_ref, %error,
+                "the session changed while a refused start's host session was undone");
+        }
+    }
+}
+
 /// Which per-send run limits the host can enforce for a new run. A limit the host
 /// cannot enforce is refused naming its member, never run without it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1069,6 +1090,16 @@ pub trait Host: std::any::Any + Send + Sync {
         _directory: &str,
     ) -> Result<Option<String>, ModelsUnknown> {
         Ok(None)
+    }
+    /// Like `model_route`, but for the newly launched idle instance before it gets a prompt.
+    async fn launched_model_route(
+        &self,
+        _key: &str,
+        _launched: &Launched,
+        model: &OpenModel,
+        directory: &str,
+    ) -> Result<Option<String>, ModelsUnknown> {
+        self.model_route(model, directory).await
     }
     /// Whether this host can run `model` in `variant`, for a model [`Host::model_route`]
     /// can select: asked before a selection naming a variant is accepted, which is refused
