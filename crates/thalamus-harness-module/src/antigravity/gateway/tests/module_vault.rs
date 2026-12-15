@@ -7,14 +7,17 @@ use super::*;
 use crate::antigravity::{gateway::native_forward::NativeForward, ports::vault::ModuleVault};
 
 #[derive(Default)]
-struct FakeResolver {
+pub(in crate::antigravity) struct FakeResolver {
     results: Mutex<VecDeque<ResolvedCredential>>,
     reads: Mutex<Vec<(String, u64)>>,
     reports: Mutex<Vec<(String, u64, u16)>>,
+    pub(in crate::antigravity) conditions: Mutex<Vec<(String, u64, String, u16)>>,
 }
 
 impl FakeResolver {
-    fn new(results: impl IntoIterator<Item = ResolvedCredential>) -> Arc<Self> {
+    pub(in crate::antigravity) fn new(
+        results: impl IntoIterator<Item = ResolvedCredential>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             results: Mutex::new(results.into_iter().collect()),
             ..Self::default()
@@ -77,9 +80,33 @@ impl CredentialResolver for FakeResolver {
             Ok(true)
         })
     }
+
+    fn report_condition<'a>(
+        &'a self,
+        id: &'a str,
+        version: u64,
+        reason: &'a str,
+        status: u16,
+        action_url: Option<&'a str>,
+        enrollment_token: Option<&'a str>,
+    ) -> CredentialResolverFuture<'a, Result<bool, CredentialResolverError>> {
+        Box::pin(async move {
+            assert_eq!(action_url, None);
+            assert_eq!(enrollment_token, None);
+            self.conditions
+                .lock()
+                .unwrap()
+                .push((id.into(), version, reason.into(), status));
+            Ok(true)
+        })
+    }
 }
 
-fn credential(version: u64, project: Option<&str>, token: &str) -> ResolvedCredential {
+pub(in crate::antigravity) fn credential(
+    version: u64,
+    project: Option<&str>,
+    token: &str,
+) -> ResolvedCredential {
     let mut credential = ResolvedCredential::new(
         token.as_bytes().to_vec(),
         version.to_string(),
@@ -186,32 +213,27 @@ async fn vault_aligns_the_receipt_once_if_the_token_rotates_before_send() {
     }
 }
 
-#[tokio::test]
-async fn vault_reports_only_401_auth_failures() {
-    let resolver = FakeResolver::new([]);
-    let vault = ModuleVault::new(resolver.clone());
-    let receipt = Receipt {
+fn report_receipt() -> Receipt {
+    Receipt {
         account: Account {
             account_id: "selected-account".into(),
             credential_id: "antigravity:google:fixture".into(),
         },
         project: "fixture-project".into(),
         record_version: 37,
-    };
+    }
+}
+
+#[tokio::test]
+async fn vault_reports_401_and_ignores_other_auth_failures() {
+    let resolver = FakeResolver::new([]);
+    let vault = ModuleVault::new(resolver.clone());
+    let receipt = report_receipt();
     for status in [403, 429, 500, 503] {
         vault
             .report(&receipt, VaultReport::AuthFailure { status })
             .await;
     }
-    vault
-        .report(
-            &receipt,
-            VaultReport::Condition {
-                reason: "provider_suspended",
-                status: 403,
-            },
-        )
-        .await;
     assert!(resolver.reports.lock().unwrap().is_empty());
     vault
         .report(&receipt, VaultReport::AuthFailure { status: 401 })
@@ -220,4 +242,33 @@ async fn vault_reports_only_401_auth_failures() {
         *resolver.reports.lock().unwrap(),
         [("antigravity:google:fixture".into(), 37, 401)]
     );
+    assert!(resolver.conditions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn vault_reports_all_provider_conditions_for_the_receipt() {
+    let resolver = FakeResolver::new([]);
+    let vault = ModuleVault::new(resolver.clone());
+    let receipt = report_receipt();
+    let reasons = [
+        "provider_suspended",
+        "provider_verification_required",
+        "provider_ineligible",
+    ];
+    for reason in reasons {
+        vault
+            .report(
+                &receipt,
+                VaultReport::Condition {
+                    reason,
+                    status: 403,
+                },
+            )
+            .await;
+    }
+    assert_eq!(
+        *resolver.conditions.lock().unwrap(),
+        reasons.map(|reason| ("antigravity:google:fixture".into(), 37, reason.into(), 403))
+    );
+    assert!(resolver.reports.lock().unwrap().is_empty());
 }

@@ -45,6 +45,20 @@ class StandIn(BaseHTTPRequestHandler):
                     answers.clear()
                 if 'functionResponse' in part:
                     answers.add(part['functionResponse']['name'])
+        is_title = system.startswith('You are a conversation title generator.')
+        if not is_title and 'ANTIGRAVITY_TOS_VIOLATION' in prompt:
+            body = json.dumps({'error': {
+                'code': 403,
+                'status': 'PERMISSION_DENIED',
+                'details': [{'@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                             'reason': 'TOS_VIOLATION'}],
+            }}).encode()
+            self.send_response(403)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.send_header('Connection', 'close')
@@ -53,7 +67,7 @@ class StandIn(BaseHTTPRequestHandler):
         echo = 'mcp_thalamus_echo'
         submit = 'mcp_thalamus_submit_result'
         try:
-            if system.startswith('You are a conversation title generator.'):
+            if is_title:
                 self.send_part({'text': 'Synthetic title'}, True)
             elif 'ANTIGRAVITY_SUBMIT' in prompt and submit not in answers:
                 n = 'wrong' if 'ANTIGRAVITY_SUBMIT_INVALID' in prompt else 42

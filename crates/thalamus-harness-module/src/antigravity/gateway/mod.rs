@@ -30,7 +30,7 @@ pub mod services;
 mod stream;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 pub use forward::{Forward, ForwardCall, SyntheticForward};
 pub use history::{HistoryRender, Step as HistoryStep};

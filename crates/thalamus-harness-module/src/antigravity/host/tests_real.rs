@@ -2,9 +2,11 @@
 //! Cloud Code stand-in; the process never receives a Google credential.
 
 use super::*;
+use crate::antigravity::gateway::tests::module_vault::{credential, FakeResolver};
 use crate::runner::tests::fakes::{FakeProvider, ProviderHandle};
 use crate::runner::tests::{owner, settle};
 use crate::RunnerAssembly;
+use cortexkit_claustrum_client::CredentialResolver;
 use std::io::BufRead;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
@@ -173,6 +175,10 @@ impl Rig {
     }
 
     async fn start(&self) -> Module {
+        self.start_with_vault(None).await
+    }
+
+    async fn start_with_vault(&self, resolver: Option<Arc<dyn CredentialResolver>>) -> Module {
         let host = AntigravityHost::new(self.ledger.clone(), self.config.clone(), &self.root);
         let runner = Runner::with_hosts(
             self.store.clone(),
@@ -186,9 +192,9 @@ impl Rig {
         runner.enable_payer(self.payer.clone()).unwrap();
         let upstream = crate::antigravity::ports::Upstream::Loopback {
             addr: self.addr,
-            synthetic_account: true,
+            synthetic_account: resolver.is_none(),
         };
-        let deps = crate::antigravity::ports::deps(&runner, &host, upstream, None).unwrap();
+        let deps = crate::antigravity::ports::deps(&runner, &host, upstream, resolver).unwrap();
         let running =
             crate::wire::start_antigravity_with_deps(&runner, &self.ledger, host.clone(), deps)
                 .await
@@ -419,6 +425,56 @@ async fn real_antigravity_structured_final_text_uses_the_stored_reply() {
             .to_string()
             .contains("Return only a JSON value matching this JSON Schema"),
         "{request}"
+    );
+    module.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_reports_a_suspended_login_to_the_vault() {
+    let rig = Rig::new();
+    let vault = FakeResolver::new(
+        (0..4).map(|_| credential(37, Some("fixture-project"), "stand-in-token")),
+    );
+    let module = rig.start_with_vault(Some(vault.clone())).await;
+    let routes = crate::routing::tests::Fake::new();
+    *routes.answer.lock().unwrap() = Ok(json!({"account": {
+        "account_id": "fixture-account", "credential_id": "fixture-credential"
+    }}));
+    module
+        .runner
+        .set_routing(crate::routing::Relay::new(routes.clone()));
+
+    let binding = rig.binding();
+    let run = module
+        .start_run(&binding, "suspended-login", "ANTIGRAVITY_TOS_VIOLATION")
+        .await;
+    let reported = tokio::time::timeout(Duration::from_secs(45), async {
+        while vault.conditions.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    if reported.is_err() {
+        let status = module
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await;
+        panic!(
+            "no vault condition for run {run} ({status}); account requests: {:?}; upstream requests: {:?}",
+            routes.account_requests(),
+            rig.requests()
+        );
+    }
+    assert_eq!(
+        *vault.conditions.lock().unwrap(),
+        [(
+            "fixture-credential".into(),
+            37,
+            "provider_suspended".into(),
+            403
+        )],
+        "upstream requests: {:?}",
+        rig.requests()
     );
     module.stop().await;
 }

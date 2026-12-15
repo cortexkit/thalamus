@@ -9,7 +9,7 @@ use thalamus_harness_runner::payer::report::Row;
 
 use super::*;
 
-mod module_vault;
+pub(in crate::antigravity) mod module_vault;
 
 const KEY: &str = "synthetic-session-key";
 const MODELS: &str = "/v1beta/models?pageSize=1000";

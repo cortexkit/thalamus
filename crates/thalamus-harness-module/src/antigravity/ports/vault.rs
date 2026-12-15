@@ -98,6 +98,23 @@ impl Vault for ModuleVault {
     }
 
     async fn report(&self, receipt: &Receipt, observation: VaultReport) {
+        if let VaultReport::Condition { reason, status } = observation {
+            let report = self.0.report_condition(
+                &receipt.account.credential_id,
+                receipt.record_version,
+                reason,
+                status,
+                None,
+                None,
+            );
+            if !matches!(
+                tokio::time::timeout(VAULT_BUDGET, report).await,
+                Ok(Ok(true))
+            ) {
+                tracing::warn!(target: "antigravity", reason, status, "the vault did not take the upstream's account condition");
+            }
+            return;
+        }
         let VaultReport::AuthFailure { status: 401 } = observation else {
             return;
         };

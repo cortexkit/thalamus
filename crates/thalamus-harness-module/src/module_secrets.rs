@@ -180,6 +180,31 @@ impl CredentialResolver for LiveVault {
             CredentialResolverError::is_transport,
         ))
     }
+
+    fn report_condition<'a>(
+        &'a self,
+        credential_id: &'a str,
+        record_version: u64,
+        reason: &'a str,
+        provider_status: u16,
+        action_url: Option<&'a str>,
+        enrollment_token: Option<&'a str>,
+    ) -> CredentialResolverFuture<'a, Result<bool, CredentialResolverError>> {
+        Box::pin(self.call(
+            false,
+            move || {
+                self.resolver.report_condition(
+                    credential_id,
+                    record_version,
+                    reason,
+                    provider_status,
+                    action_url,
+                    enrollment_token,
+                )
+            },
+            CredentialResolverError::is_transport,
+        ))
+    }
 }
 
 #[derive(Clone)]
