@@ -106,6 +106,7 @@ mod tests {
         assert!(config("2.1.341").check().is_ok());
         assert!(config("2.1.346").check().is_ok());
         assert!(config("2.1.347").check().is_ok());
+        assert!(config("2.1.348").check().is_ok());
         assert!(config("2.1.318").check().unwrap_err().contains("2.1.332"));
         let relative = Config {
             executable: "claude".into(),

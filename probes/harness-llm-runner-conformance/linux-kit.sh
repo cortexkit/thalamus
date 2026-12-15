@@ -38,6 +38,7 @@ opencode2)
 claude-code)
     export THALAMUS_CLAUDE_CODE_BIN="$host_binary"
     case $("$host_binary" --version) in
+        '2.1.348 (Claude Code)') rollback_version=2.1.347 ;;
         '2.1.347 (Claude Code)') rollback_version=2.1.346 ;;
         '2.1.346 (Claude Code)') rollback_version=2.1.341 ;;
         '2.1.341 (Claude Code)') rollback_version=2.1.337 ;;
@@ -45,7 +46,7 @@ claude-code)
         '2.1.336 (Claude Code)') rollback_version=2.1.335 ;;
         '2.1.335 (Claude Code)') rollback_version=2.1.332 ;;
         '2.1.332 (Claude Code)') rollback_version=2.1.331 ;;
-        *) echo "Expected Claude Code 2.1.347, 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335 or 2.1.332: $host_binary" >&2; exit 2 ;;
+        *) echo "Expected Claude Code 2.1.348, 2.1.347, 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335 or 2.1.332: $host_binary" >&2; exit 2 ;;
     esac
     real_tests='test(/^runner::tests_claude_code_real::/) and not test(/::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model$/)'
     real_label=Claude-Code
@@ -93,7 +94,7 @@ if [[ $KIT_HOST == claude-code ]]; then
     THALAMUS_OPENCODE2_BIN="$opencode_dir/opencode"
     export THALAMUS_OPENCODE2_BIN
 else
-    claude_code_dir="$root/target/claude-code-linux-2.1.347"
+    claude_code_dir="$root/target/claude-code-linux-2.1.348"
     bash "$root/probes/claude-code-linux/fetch.sh" "$claude_code_dir"
     export THALAMUS_CLAUDE_CODE_BIN="$claude_code_dir/claude"
 fi

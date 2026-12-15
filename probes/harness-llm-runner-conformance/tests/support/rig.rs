@@ -535,7 +535,7 @@ fn claude_code_executable() -> PathBuf {
     let claude = PathBuf::from(
         std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap_or_else(|| {
             panic!(
-                "set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.347, 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335 or 2.1.332"
+                "set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.348, 2.1.347, 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335 or 2.1.332"
             )
         }),
     );
@@ -543,7 +543,8 @@ fn claude_code_executable() -> PathBuf {
     assert!(
         matches!(
             version.as_str(),
-            "2.1.347 (Claude Code)"
+            "2.1.348 (Claude Code)"
+                | "2.1.347 (Claude Code)"
                 | "2.1.346 (Claude Code)"
                 | "2.1.341 (Claude Code)"
                 | "2.1.337 (Claude Code)"
@@ -551,7 +552,7 @@ fn claude_code_executable() -> PathBuf {
                 | "2.1.335 (Claude Code)"
                 | "2.1.332 (Claude Code)"
         ),
-        "expected Claude Code 2.1.347, 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335 or 2.1.332, got {version}"
+        "expected Claude Code 2.1.348, 2.1.347, 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335 or 2.1.332, got {version}"
     );
     claude
 }

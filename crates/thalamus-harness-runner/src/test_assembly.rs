@@ -41,10 +41,10 @@ use thalamus_high_water::HighWater;
 use uuid::Uuid;
 
 /// The host versions a move falls back to when a file names none: the same pinned
-/// versions the module passes in (Pi 1.10.0, Claude Code 2.1.347).
+/// versions the module passes in (Pi 1.10.0, Claude Code 2.1.348).
 pub const TEST_MOVE_FALLBACKS: MoveFallbacks = MoveFallbacks {
     pi: "1.10.0",
-    claude_code: "2.1.347",
+    claude_code: "2.1.348",
 };
 
 fn unavailable(what: &str) -> ! {
