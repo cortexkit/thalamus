@@ -437,9 +437,10 @@ async fn daemon_route_close_settles_held_call_without_waiting_for_deadline() {
         write_frame(&mut owner, &push).await.unwrap();
         assert_eq!(
             held.await.unwrap(),
-            Err(Outcome::unknown(
+            Err(Outcome::unknown_with_route_end(
                 "provider_route_closed",
-                json!({"cause": "route_closed"})
+                json!({"cause": "route_closed"}),
+                Some(subc_client_rs::consumer::RouteEndReason::Unknown),
             ))
         );
         assert!(opened.route.is_closed());
@@ -1254,7 +1255,11 @@ async fn a_lost_reply_is_never_retried_and_module_reloading_is_retried_once() {
     for (mode, expected, sent, opens) in [
         (
             6,
-            Outcome::unknown("provider_route_closed", json!({"cause": "transport"})),
+            Outcome::unknown_with_route_end(
+                "provider_route_closed",
+                json!({"cause": "transport"}),
+                Some(subc_client_rs::consumer::RouteEndReason::ConnectionLost),
+            ),
             1,
             2,
         ),
