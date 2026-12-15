@@ -601,14 +601,68 @@ async fn a_failed_opencode2_run_ends_when_its_waiting_steer_starts_another_turn(
 }
 
 #[tokio::test]
-async fn a_new_opencode2_run_seals_an_unexplained_earlier_run_before_its_start() {
+async fn a_successor_prompt_does_not_preempt_the_earlier_turns_late_failure() {
     let rig = stand_in::fixture();
     let owner = stand_in::owner();
     let reference = owner.session_ref().unwrap();
     let earlier = steer_waiting_in_the_inbox(&rig, &owner).await;
+    let run: RunRecord = rig
+        .runner
+        .store
+        .read(&reference, |tx| tx.run_state(&earlier))
+        .unwrap()
+        .unwrap();
+    *rig.host.failed_turn_prompt.lock().unwrap() = Some(run.start_message.unwrap());
+
     rig.host.stop_turn(&rig.host.only());
     let successor = start_the_waiting_steer(&rig, &reference).await;
+    let status = rig
+        .call(&owner, "run.status", json!({"run_id":successor}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "active", "{status}");
+    let status = rig
+        .call(&owner, "run.status", json!({"run_id":earlier}))
+        .await
+        .unwrap();
+    assert_eq!(
+        status["state"], "active",
+        "only a newer prompt is stored: {status}"
+    );
+
+    // The host can report the earlier turn's failure after the next prompt lands.
+    *rig.host.failed_turn.lock().unwrap() = Some(json!({
+        "type": "provider.rate-limit", "message": "The usage limit has been reached", "status": 429
+    }));
+    rig.observe(&reference).await;
+    let status = rig
+        .call(&owner, "run.status", json!({"run_id":earlier}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["provider_code"], "provider.rate-limit");
+    assert_eq!(status["error"]["status"], 429);
+    assert!(status.get("reason").is_none(), "{status}");
+}
+
+#[tokio::test]
+async fn a_new_opencode2_run_seals_an_unexplained_earlier_run_before_its_start() {
+    use std::sync::atomic::Ordering;
+
+    let rig = stand_in::fixture();
+    let owner = stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    let earlier = steer_waiting_in_the_inbox(&rig, &owner).await;
+    let native = rig.host.only();
+    rig.host.stop_turn(&native);
+    // Let the host start the new turn, but fold its receipt and its first answer in
+    // the same pass so the earlier end can still precede the new start in the log.
+    rig.runner.hold_run_starts.store(true, Ordering::SeqCst);
+    let successor = start_the_waiting_steer(&rig, &reference).await;
     assert_ne!(earlier, successor);
+    rig.host.answer(&native, "Output from the newer turn");
+    rig.runner.hold_run_starts.store(false, Ordering::SeqCst);
+    rig.observe(&reference).await;
 
     let ended = rig
         .call(&owner, "run.status", json!({"run_id":earlier}))

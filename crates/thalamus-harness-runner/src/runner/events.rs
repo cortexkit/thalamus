@@ -2629,11 +2629,13 @@ impl Runner {
             && super::run_params::of_session(&session.frozen)
                 .max_output_tokens
                 .is_some();
-        // These hosts run at most one turn at a time in a native session.
-        let serial = matches!(
-            session.harness.as_str(),
-            host::OPENCODE2 | host::PI | host::CLAUDE_CODE
-        );
+        // OpenCode 2 can retry a failed reply within its turn, but not after it has
+        // started producing replies for a different turn in this native session.
+        let seals_superseded = session.harness == host::OPENCODE2
+            && runs
+                .iter()
+                .any(|r| r.lineage == session.lineage && r.state == "active")
+            && self.host_for(&session)?.retries_failed_replies();
         let (
             replies,
             entries,
@@ -2644,14 +2646,14 @@ impl Runner {
             turn_prompts,
             cut_runs,
             open_calls,
-            serial_starts,
+            successor_replies,
         ) =
             self.store.snapshot(session_ref, |tx| {
                 let mut replies = Vec::new();
                 let mut entries = Vec::new();
                 let mut steps = BTreeMap::new();
                 let mut starts = Vec::new();
-                let mut serial_starts = Vec::new();
+                let mut successor_replies = Vec::new();
                 let mut latest_users = BTreeMap::new();
                 let mut turn_prompts = BTreeMap::new();
                 let mut cut_runs = BTreeSet::new();
@@ -2669,9 +2671,6 @@ impl Runner {
                     }
                     if let Some(start) = facts.start {
                         starts.push((run.run_id.clone(), start));
-                        if serial && run.state == "active" {
-                            serial_starts.push((run.run_id.clone(), start));
-                        }
                     }
                     if run.state != "active" {
                         continue;
@@ -2708,25 +2707,29 @@ impl Runner {
                     if let Some(entry) =
                         tx.last_assistant_index_of_run(&session.lineage, &run.run_id)?
                     {
+                        // The runner can store a new prompt before it records the previous
+                        // turn's ending. Only attributed host output proves the host moved on.
+                        if let Some(start) = facts.start.filter(|_| seals_superseded && entry.origin == "host") {
+                            successor_replies.push((run.run_id.clone(), start));
+                        }
                         replies.push((run.run_id.clone(), asked));
                         entries.push(entry);
                     }
                 }
                 let read = tx.body_read(&mut entries)?;
-                if serial_starts.len() == 1 {
+                if seals_superseded && !starts.is_empty() {
                     // A successor may already have finished when an observation was
-                    // discarded. Its indexed turn still proves the older one is over.
-                    if let Some(id) = tx.entry_catalog(&session.lineage)?.latest_attributed_run {
-                        if !runs.iter().any(|run| run.run_id == id)
-                            && tx.run_state::<RunRecord>(&id)?.is_some_and(|run| {
-                                run.started_at.is_some() && run.lineage == session.lineage
-                            })
-                        {
-                            if let Some(start) = tx
-                                .run_facts(&session.lineage, &id)?
-                                .and_then(|facts| facts.start)
-                            {
-                                serial_starts.push((id, start));
+                    // discarded. Look at host output, not the latest prompt, which
+                    // could belong to yet another turn.
+                    if let Some(id) = tx.newest_assistant_index(&session.lineage)?
+                        .and_then(|entry| entry.run_id)
+                        .filter(|id| !runs.iter().any(|run| run.run_id == *id))
+                    {
+                        if tx.run_state::<RunRecord>(&id)?.is_some_and(|run| {
+                            run.started_at.is_some() && run.lineage == session.lineage
+                        }) {
+                            if let Some(start) = tx.run_facts(&session.lineage, &id)?.and_then(|facts| facts.start) {
+                                successor_replies.push((id, start));
                             }
                         }
                     }
@@ -2745,7 +2748,7 @@ impl Runner {
                     turn_prompts,
                     cut_runs,
                     open_calls,
-                    serial_starts,
+                    successor_replies,
                 ))
             })?;
         let mut rows = Vec::new();
@@ -3003,13 +3006,15 @@ impl Runner {
                 .iter()
                 .find(|(id, _)| *id == run.run_id)
                 .map(|(_, ordinal)| *ordinal);
-            let successor = serial_starts
+            let successor = successor_replies
                 .iter()
                 .filter(|(id, ordinal)| *id != run.run_id && start.is_some_and(|at| *ordinal > at))
                 .min_by_key(|(_, ordinal)| *ordinal)
                 .map(|(id, _)| id);
             let mut runner_made = false;
-            let ended = if state == host::HostState::Ended && successor.is_none() {
+            let mut inferred_supersession = false;
+            let host_ended = state == host::HostState::Ended;
+            let ended = if host_ended && !seals_superseded {
                 Some((
                     if run.cancel_requested {
                         "cancelled"
@@ -3024,7 +3029,7 @@ impl Runner {
                 // ending that doesn't depend on what that reply says applies.
                 let unreadable = unreadable_runs.contains(&run.run_id);
                 let later_started = successor.is_some()
-                    || (!serial
+                    || (!seals_superseded
                         && start.is_some_and(|s| {
                             starts.iter().any(|(id, i)| *id != run.run_id && *i > s)
                         }));
@@ -3056,8 +3061,10 @@ impl Runner {
                     let waiting = open_calls
                         .get(&run.run_id)
                         .is_some_and(|calls| !calls.is_empty());
-                    let no_ending =
-                        !host_endings.contains_key(&run.run_id) && idle_stall_ms.is_none();
+                    let no_ending = !host_ended
+                        && successor.is_none()
+                        && !host_endings.contains_key(&run.run_id)
+                        && idle_stall_ms.is_none();
                     // A host that tries a continuation after receiving the refusals
                     // writes those results before its turn ends. Wait for that record.
                     let waiting_for_host = no_ending
@@ -3093,8 +3100,8 @@ impl Runner {
                     // A host that retries a failed reply in the same turn may look idle
                     // between attempts, so a failed reply ends nothing by itself: the run
                     // waits for a later reply or the host's own word that the turn
-                    // failed (`host_endings`). Once a serial host starts a different
-                    // turn, it cannot retry the failed reply in the old turn.
+                    // failed (`host_endings`). Once a serial host writes output for a
+                    // different turn, it cannot retry the failed reply in the old turn.
                     // Pi can stop during backoff without storing an aborted reply. Its
                     // abort report outranks the failure that led to the retry.
                     let pi_aborted = session.harness == crate::runner::host::PI
@@ -3102,11 +3109,12 @@ impl Runner {
                             host_endings.get(&run.run_id),
                             Some(host::TurnEnding::Interrupted)
                         );
-                    let failed_reply_waits = ((retries_failed_replies && successor.is_none())
-                        || pi_aborted)
-                        && reply_outcome
-                            .as_ref()
-                            .is_some_and(|(state, _)| state == "error");
+                    let failed_reply_waits =
+                        ((retries_failed_replies && successor.is_none() && !host_ended)
+                            || pi_aborted)
+                            && reply_outcome
+                                .as_ref()
+                                .is_some_and(|(state, _)| state == "error");
                     match reply_outcome.filter(|(outcome, _)| {
                         !failed_reply_waits
                             && !(outcome == "interrupted"
@@ -3118,13 +3126,15 @@ impl Runner {
                                     .as_ref()
                                     .is_some_and(|(id, _)| *id == run.run_id))
                     }) {
-                        Some(found) if state == host::HostState::Idle || later_started => {
+                        Some(found)
+                            if state == host::HostState::Idle || host_ended || later_started =>
+                        {
                             Some(found)
                         }
                         // A later run's start says only that this run's turn is over, not
                         // how it ended: a turn the host reports it failed ends with its
                         // error below, not `interrupted` as if the host had gone away.
-                        None if !serial
+                        None if !seals_superseded
                             && later_started
                             && !failed_reply_waits
                             && !unreadable
@@ -3179,10 +3189,12 @@ impl Runner {
                                 refusal_error.as_ref().map(|(_, error)| error.clone()),
                             ))
                         }
-                        // The host reported how the run's turn ended: that wins over a
-                        // later run's start (above) and the idle backstop (below), which
-                        // only infer that the turn is over.
-                        None if host_endings.contains_key(&run.run_id) => {
+                        // The host reported how this turn ended. Take that evidence
+                        // even if the session is busy again or has since exited.
+                        reply
+                            if (seals_superseded || reply.is_none())
+                                && host_endings.contains_key(&run.run_id) =>
+                        {
                             Some(match &host_endings[&run.run_id] {
                                 host::TurnEnding::Completed => ("completed".to_owned(), None),
                                 host::TurnEnding::Interrupted | host::TurnEnding::HostExited => {
@@ -3193,9 +3205,13 @@ impl Runner {
                                 }
                             })
                         }
-                        // The serial host moved on without evidence of this turn's
-                        // outcome. Skip idle and restart inference in favor of that proof.
-                        None if successor.is_some() => None,
+                        // The serial host moved on, and this turn has no stored outcome
+                        // or report. An unreadable reply may still contain its outcome.
+                        None if successor.is_some() && !unreadable => {
+                            inferred_supersession = true;
+                            Some(("interrupted".to_owned(), None))
+                        }
+                        _ if host_ended => Some(("interrupted".to_owned(), None)),
                         None if failed_reply_waits => None,
                         None if recovering
                             && !unreadable
@@ -3224,9 +3240,6 @@ impl Runner {
             } else {
                 None
             };
-            let inferred_supersession = ended.is_none() && successor.is_some();
-            let ended =
-                ended.or_else(|| inferred_supersession.then(|| ("interrupted".to_owned(), None)));
             // A run whose step was refused for want of a compaction view ends with that
             // refusal, whatever the host made of the refused step.
             let ended = match ended {
@@ -3766,7 +3779,7 @@ impl Runner {
             }
             for (earlier, successor, state) in superseded {
                 tracing::warn!(target: "runner", session = session_ref, run = %earlier,
-                    next_run = %successor, %state, "ended an active run after its host started a newer turn");
+                    next_run = %successor, %state, "ended an active run after its host wrote output for a newer turn");
             }
             if reserved_pi_promotion {
                 self.store.window_changed(session_ref);
