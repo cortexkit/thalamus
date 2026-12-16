@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { createHeadConnector } from "../head/connect.ts";
-import { callKey, registerPlanTools } from "../head/tools.ts";
+import { callKey, piResult, registerPlanTools } from "../head/tools.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
 import type { ExtensionAPI, SessionEntry, ToolInfo } from "../host.ts";
 import type { ConfirmBody, DivergedBody, OpenBody, PiToolOrder, StepRefusedBody, SurfaceBody, ToolCallKey, ToolExecuteBody } from "../wire.ts";
@@ -90,6 +90,15 @@ function rig({ surface, confirm, override, model, toolConnection }: {
 
 const changed = { generation: 1, system_text: "NEW SYSTEM", tools: [tool("read")], install: true };
 const effective = { generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
+
+test("tool result text prefers output to content and serializes the whole fallback", () => {
+  assert.deepEqual(piResult({ content: [{ type: "text", text: "not shown" }], output: "é" }).content,
+    [{ type: "text", text: "é" }]);
+  assert.deepEqual(piResult({ extra: "x", result: "ok" }).content,
+    [{ type: "text", text: '{"extra":"x","result":"ok"}' }]);
+  assert.deepEqual(piResult({ extra: "x", result: [1e-6, 1.0] }).content,
+    [{ type: "text", text: '{"extra":"x","result":[0.000001,1]}' }]);
+});
 
 test("delivered tool errors set Pi's flag without replacing result content", async () => {
   const content = [

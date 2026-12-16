@@ -515,7 +515,7 @@ pub async fn deliver_late_notice(
         waiter.woken().await;
     };
     drop(waiter);
-    let outcome = bounded_late(result);
+    let outcome = bounded_notice(result);
     let notice = ProviderNotice {
         send_id: format!("call_yield:{key}"),
         text: notice_text(&call.tool, &key, &outcome),
@@ -587,7 +587,7 @@ pub async fn deliver_uncertain_notice(
                 return;
             }
         }
-        let (_, body) = notice_content(&bounded_late(outcome));
+        let (_, body) = notice_content(&bounded_notice(outcome));
         let notice = ProviderNotice {
             send_id: format!("late_tool_result:{key}"),
             text: format!("[LATE TOOL RESULT]\nThe `{}` call {key} was answered as outcome_unknown. The provider later reported:\n\n{body}", call.tool),
@@ -624,6 +624,20 @@ pub(crate) fn notice_text(tool: &str, call_key: &str, outcome: &Outcome) -> Stri
          back early so a new message could go in. It kept running, and {ending}\n\n\
          {body}\n</system-reminder>"
     )
+}
+
+fn bounded_notice(outcome: Outcome) -> Outcome {
+    use cortexkit_role_tool_provider::result;
+
+    // A notice reads the inner body and does not prefer the output alias, unlike
+    // a result returned to the calling tool. Keep the provider-format measure here.
+    bounded_as(outcome, |reply| {
+        let body = reply.get("result").unwrap_or(reply);
+        match serde_json::from_value::<result::ToolResult>(body.clone()) {
+            Ok(decoded) => result::model_visible_bytes(&decoded),
+            Err(_) => result::legacy_model_visible_bytes(body),
+        }
+    })
 }
 
 fn notice_content(outcome: &Outcome) -> (bool, String) {

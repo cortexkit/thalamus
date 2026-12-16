@@ -515,6 +515,12 @@ test("tool results take OpenCode 2's content shape", () => {
   ] });
 });
 
+test("tool result text prefers output to content and serializes the whole fallback", () => {
+  assert.deepEqual(toolResult({ content: [{ type: "text", text: "not shown" }], output: "é" }), { content: "é" });
+  assert.deepEqual(toolResult({ extra: "x", result: "ok" }), { content: '{"extra":"x","result":"ok"}' });
+  assert.deepEqual(toolResult({ extra: "x", result: [1e-6, 1.0] }), { content: '{"extra":"x","result":[0.000001,1]}' });
+});
+
 test("a request carries the module's rides after their calls' results", async () => {
   const ctx = context();
   ctx.rows = [

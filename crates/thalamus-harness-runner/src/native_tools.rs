@@ -1,5 +1,6 @@
 //! Frozen owner catalogs and the module-owned execution/Push route.
 use crate::management::SharedLedger;
+use crate::tool_result;
 use async_trait::async_trait;
 use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
 use cortexkit_role_tool_provider::{
@@ -556,39 +557,29 @@ fn held_reason<'a>(tool: &CatalogTool, reply: &'a Value) -> Option<&'a str> {
 /// result's size error, it doesn't say the tool ran: a refusal claims no execution.
 const REFUSAL_DISCARDED: &str = "The tool call was refused, and the refusal's message exceeded 64 KiB and was discarded. The call must not be repeated just to see the message.";
 
-/// A provider's answer as the model may see it, under tool-provider's 64 KiB limit
-/// (`result::MAX_MODEL_VISIBLE_BYTES`, inclusive). The size is measured on the body as
-/// the provider returned it, before any rendering, with the measure its negotiated
-/// format names. An oversized result is discarded whole and the call ends as a
+/// A provider's answer as the model may see it, under the inclusive 64 KiB limit.
+/// Count the text selected by the tool adapters, leaving the reply untouched.
+/// An oversized result is discarded whole and the call ends as a
 /// `tool_result_too_large` error, carrying the measured bytes and the limit, whose text
 /// says the tool ran and must not be run again just to see the output. An oversized
 /// refusal keeps its code and only its message is replaced. Nothing is shortened and the
 /// call is never sent again.
-fn bounded(tool: &CatalogTool, outcome: Outcome) -> Outcome {
-    bounded_as(tool.result_format.as_ref(), outcome)
+fn bounded(outcome: Outcome) -> Outcome {
+    bounded_as(outcome, |reply| {
+        tool_result::Content::of(reply).text_bytes()
+    })
 }
 
-/// A held call's late result as the model may see it ([`bounded`]). Only a tool that
-/// answers in `tool-result/v1` can hold a call ([`held_reason`]), so a late result is
-/// measured as one.
+/// A held call's late result delivered through the tool adapters.
 pub(crate) fn bounded_late(outcome: Outcome) -> Outcome {
-    bounded_as(Some(&ResultFormat::ToolResultV1), outcome)
+    bounded(outcome)
 }
 
-/// [`bounded`], for a tool whose catalog entry declares `format`.
-fn bounded_as(format: Option<&ResultFormat>, outcome: Outcome) -> Outcome {
+fn bounded_as(outcome: Outcome, text_bytes: impl FnOnce(&Value) -> usize) -> Outcome {
     use cortexkit_role_llm_runner::tool_result_limit as limit;
-    use cortexkit_role_tool_provider::result;
     match outcome {
         Outcome::Completed { result: reply } => {
-            let body = reply.get("result").unwrap_or(&reply);
-            let decoded = (format == Some(&ResultFormat::ToolResultV1))
-                .then(|| serde_json::from_value::<result::ToolResult>(body.clone()).ok())
-                .flatten();
-            let bytes = match &decoded {
-                Some(decoded) => result::model_visible_bytes(decoded),
-                None => result::legacy_model_visible_bytes(body),
-            };
+            let bytes = text_bytes(&reply);
             if bytes <= limit::MAX_MODEL_VISIBLE_BYTES {
                 return Outcome::Completed { result: reply };
             }
@@ -3126,7 +3117,7 @@ impl OwnerLane {
         };
         let call_id = identity.call_key;
         let log = identity.log.as_deref();
-        let outcome = finish_withdrawal(reply, log, |outcome| bounded(tool, outcome)).await;
+        let outcome = finish_withdrawal(reply, log, bounded).await;
         let unknown = matches!(outcome, Outcome::OutcomeUnknown { .. });
         if unknown {
             self.watch_late(route, session, tool, identity, target, None);
@@ -3700,7 +3691,7 @@ impl OwnerLane {
                             // reply deadline was met by the held reply itself, so the wait
                             // here has no deadline of its own.
                             outcome = self.await_held_result(&route, &session, call_id) => {
-                                let outcome = bounded(tool, outcome);
+                                let outcome = bounded(outcome);
                                 match &identity.log {
                                     Some(log) => log.late(&outcome),
                                     None => self.forget_late(call_id),
@@ -3733,7 +3724,7 @@ impl OwnerLane {
             }
         };
         // A held call is measured on its late result, the payload the model sees.
-        let mut outcome = bounded(tool, outcome);
+        let mut outcome = bounded(outcome);
         if let (Some(choice), Outcome::ProviderError { message, .. }) =
             (answered_route, &mut outcome)
         {
@@ -3768,12 +3759,9 @@ impl OwnerLane {
             tool: tool.name.clone(),
             scope: self.scope.clone(),
         };
-        let outcome = bounded(
-            tool,
-            Outcome::Completed {
-                result: call_yield::interim(reply),
-            },
-        );
+        let outcome = bounded(Outcome::Completed {
+            result: call_yield::interim(reply),
+        });
         let done = match log {
             Some(log) => log.yielded(&call, &outcome).await,
             None => None,

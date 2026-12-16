@@ -68,6 +68,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_offers_an_object_without_properties_as_a_no_argument_tool",
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_offers_and_runs_a_tool_without_properties",
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_plan_tool_output_obeys_the_lane_limit",
+    "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_plan_tool_output_alias_obeys_the_lane_limit",
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_delivered_tool_result_errors",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_offers_and_runs_a_tool_without_properties",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_delivered_tool_result_errors",

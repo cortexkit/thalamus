@@ -54,6 +54,7 @@ function deadline(tool: PlanTool, args: unknown) {
 // A provider's result in Pi's tool-result shape: text and images stay in order.
 // `result` is whatever the provider answered (`native_tools::Outcome::Completed`), so
 // each shape is checked before it is used.
+// Keep the selection in sync with the runner's `tool_result::Content::of` byte count.
 export function piResult(result: unknown): PiToolResult {
   const given = result as {
     output?: unknown; content?: unknown; structuredContent?: unknown; isError?: unknown; error?: unknown;

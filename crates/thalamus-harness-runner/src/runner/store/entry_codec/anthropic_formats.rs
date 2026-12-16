@@ -1,4 +1,5 @@
 use crate::native_tools::OUTCOME_UNKNOWN_MESSAGE;
+use crate::tool_result::{visible_parts, Content, Part};
 use cortexkit_role_llm_runner::attribution::host_frames::{
     CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
     CLAUDE_CODE_MID_TURN_TAIL_FOLLOWED,
@@ -150,35 +151,25 @@ fn completed(result: &Value) -> Value {
 }
 
 fn completed_content(result: &Value) -> Value {
-    if let Some(text) = result.as_str() {
-        return json!({"content": [{"type": "text", "text": text}]});
-    }
-    if let Some(text) = result["output"].as_str() {
-        return json!({"content": [{"type": "text", "text": text}]});
-    }
-    if let Some(parts) = result["content"].as_array() {
-        let content: Vec<Value> = parts
-            .iter()
-            .filter_map(|part| match part["type"].as_str() {
-                Some("text") => part["text"]
-                    .as_str()
-                    .map(|text| json!({"type": "text", "text": text})),
-                Some("image") => match (part["data"].as_str(), part["mimeType"].as_str()) {
-                    (Some(data), Some(mime)) => {
-                        Some(json!({"type": "image", "data": data, "mimeType": mime}))
+    match Content::of(result) {
+        Content::Text(text) => json!({"content": [{"type": "text", "text": text}]}),
+        Content::Parts(parts) => {
+            let content: Vec<Value> = visible_parts(parts)
+                .map(|part| match part {
+                    Part::Text(text) => json!({"type": "text", "text": text}),
+                    Part::Image { data, mime } => {
+                        json!({"type": "image", "data": data, "mimeType": mime})
                     }
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        let mut answer = json!({"content": content});
-        if let Some(structured) = result.get("structuredContent") {
-            answer["structuredContent"] = structured.clone();
+                })
+                .collect();
+            let mut answer = json!({"content": content});
+            if let Some(structured) = result.get("structuredContent") {
+                answer["structuredContent"] = structured.clone();
+            }
+            answer
         }
-        return answer;
+        Content::Json(reply) => json!({"content": [{"type": "text", "text": reply.to_string()}]}),
     }
-    json!({"content": [{"type": "text", "text": result.to_string()}]})
 }
 
 /// What a call is refused with, unrun, when two responses made a `tool_use` with its id:

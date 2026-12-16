@@ -184,6 +184,57 @@ async fn real_opencode2_plan_tool_output_obeys_the_lane_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plan_tool_output_alias_obeys_the_lane_limit() {
+    let rig = Rig::start("real-opencode2-output-alias-limit").await;
+    let mut plan = plan(&["aft", "prefrontal-core"]);
+    rig.provider.no_argument_probes(&mut plan, "aft");
+    let key = ("aft".into(), "probe_no_properties".into());
+    rig.provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(key.clone(), "tool-result/v1".into());
+
+    let fits = "é".repeat(32_768);
+    for (case, text) in [("fits", fits.clone()), ("oversized", format!("{fits}!"))] {
+        let binding = rig.binding(&format!("ses_output_alias_{case}"));
+        rig.provider.tool_replies.lock().unwrap().insert(
+            key.clone(),
+            json!({"content":[{"type":"text","text":"not shown"}],"output":text}),
+        );
+        let prompt = format!("NO_PROPERTIES_PROBE output-alias-{case}");
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt":prompt,"send_id":"output-alias","plan":plan,"model":model()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let requests = rig.captures();
+        let results = requests
+            .iter()
+            .rev()
+            .filter(|request| request["body"]["messages"].to_string().contains(&prompt))
+            .map(|request| model_tool_results(request, false))
+            .find(|results| results.len() == 1)
+            .expect("a model request containing the tool response");
+        let received = results[0]["content"].as_str().expect("tool result text");
+        if case == "oversized" {
+            assert!(received.contains("tool_result_too_large"));
+            assert!(!received.contains("ééé"), "oversized output leaked");
+        } else {
+            assert!(
+                received == text,
+                "the output changed ({} bytes)",
+                received.len()
+            );
+        }
+    }
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_offers_and_runs_a_tool_without_properties() {
     let rig = Rig::start("real-opencode2-no-properties").await;
     let binding = rig.binding("ses_noproperties01");

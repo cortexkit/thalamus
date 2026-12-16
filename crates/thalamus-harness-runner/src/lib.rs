@@ -56,6 +56,7 @@ pub mod runner_snapshot;
 pub mod session_events;
 pub mod store_schema;
 pub mod stream_digest;
+mod tool_result;
 
 pub(crate) use thalamus_harness_support::{
     absent, management, module_identity, now, private_fs, sqlite_integer, Error, MODULE_ID,

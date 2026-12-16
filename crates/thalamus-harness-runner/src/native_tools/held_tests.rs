@@ -272,27 +272,22 @@ fn a_held_reply_holds_the_call_only_for_a_tool_result_v1_tool() {
     );
 }
 
-/// Tool-provider's limit is 65,536 model-visible bytes, inclusive, measured as the
-/// provider sent the body with its format's measure: a result over it is discarded
+/// The tool-result limit is 65,536 model-visible bytes, inclusive: an oversized result is discarded
 /// whole as a `tool_result_too_large` error that says the tool ran; a refusal over it
 /// keeps its code and only loses its message.
 #[test]
 fn a_provider_answer_over_64_kib_is_discarded_whole() {
-    let legacy = tool_with_format(None);
     let fits = Outcome::Completed {
         result: json!("x".repeat(65_536)),
     };
-    assert_eq!(bounded(&legacy, fits.clone()), fits);
+    assert_eq!(bounded(fits.clone()), fits);
     let Outcome::ProviderError {
         code,
         message,
         detail,
-    } = bounded(
-        &legacy,
-        Outcome::Completed {
-            result: json!("x".repeat(65_537)),
-        },
-    )
+    } = bounded(Outcome::Completed {
+        result: json!("x".repeat(65_537)),
+    })
     else {
         panic!("an oversized result was kept");
     };
@@ -303,19 +298,19 @@ fn a_provider_answer_over_64_kib_is_discarded_whole() {
         json!({"reason": "tool_result_too_large", "bytes": 65_537, "limit": 65_536})
     );
 
-    // A tool-result/v1 reply counts its text parts only: an image and
-    // structuredContent never reach the model, so they don't count.
-    let v1 = tool_with_format(Some("tool-result/v1"));
+    // The adapters render image parts as media, skip unknown parts, and do not
+    // render structuredContent as result text.
     let with_media = Outcome::Completed {
         result: json!({"content": [
             {"type": "text", "text": "y".repeat(60_000)},
             {"type": "image", "data": "A".repeat(80_000), "mimeType": "image/png",
              "width": 1, "height": 1},
+            {"type": "other", "text": "q".repeat(80_000)},
         ], "structuredContent": {"big": "z".repeat(80_000)}}),
     };
-    assert_eq!(bounded(&v1, with_media.clone()), with_media);
+    assert_eq!(bounded(with_media.clone()), with_media);
     assert!(matches!(
-        bounded(&v1, Outcome::Completed {
+        bounded(Outcome::Completed {
             result: json!({"content": [
                 {"type": "text", "text": "y".repeat(40_000)},
                 {"type": "text", "text": "y".repeat(40_000)},
@@ -324,14 +319,11 @@ fn a_provider_answer_over_64_kib_is_discarded_whole() {
         Outcome::ProviderError { code, .. } if code == "tool_result_too_large"
     ));
 
-    let refusal = bounded(
-        &v1,
-        Outcome::ProviderError {
-            code: "quota_exceeded".into(),
-            message: "q".repeat(70_000),
-            detail: json!({"kept": true}),
-        },
-    );
+    let refusal = bounded(Outcome::ProviderError {
+        code: "quota_exceeded".into(),
+        message: "q".repeat(70_000),
+        detail: json!({"kept": true}),
+    });
     let Outcome::ProviderError {
         code,
         message,
@@ -343,6 +335,64 @@ fn a_provider_answer_over_64_kib_is_discarded_whole() {
     assert_eq!(code, "quota_exceeded");
     assert!(message.len() < 1_000 && !message.contains("ran"));
     assert_eq!(detail, json!({"kept": true}));
+}
+
+#[test]
+fn result_limit_counts_output_before_content() {
+    let reply = |output: &str| Outcome::Completed {
+        result: json!({"content":[{"type":"text","text":"not shown"}],"output":output}),
+    };
+    let fits = "é".repeat(32_768);
+    let control = reply(&fits);
+    assert_eq!(bounded(control.clone()), control);
+    assert_completed_text(&control, &fits);
+
+    assert_size_error(bounded(reply(&format!("{fits}!"))), 65_537);
+}
+
+#[test]
+fn result_limit_counts_the_whole_fallback_reply() {
+    let reply = |extra: &str| Outcome::Completed {
+        result: json!({"result":"ok","extra":extra}),
+    };
+    let fits = "x".repeat(65_510);
+    let control = reply(&fits);
+    assert_eq!(bounded(control.clone()), control);
+    assert_completed_text(&control, &format!(r#"{{"extra":"{fits}","result":"ok"}}"#));
+
+    assert_size_error(bounded(reply(&format!("{fits}!"))), 65_537);
+}
+
+#[test]
+fn result_limit_counts_the_larger_json_encoding() {
+    for (number, longer) in [(1e-6, "0.000001"), (1.0, "1.0")] {
+        let overhead = r#"{"extra":"","result":[0]}"#.len() - 1 + longer.len();
+        let reply = |len| Outcome::Completed {
+            result: json!({"extra":"x".repeat(len),"result":[number]}),
+        };
+        let control = reply(65_536 - overhead);
+        assert_eq!(bounded(control.clone()), control);
+        assert_size_error(bounded(reply(65_537 - overhead)), 65_537);
+    }
+}
+
+fn assert_completed_text(outcome: &Outcome, expected: &str) {
+    use crate::runner::store::entry_codec::anthropic_formats::outcome_result;
+    assert_eq!(
+        outcome_result(&serde_json::to_value(outcome).unwrap(), None),
+        json!({"content":[{"type":"text","text":expected}]})
+    );
+}
+
+fn assert_size_error(outcome: Outcome, bytes: usize) {
+    let Outcome::ProviderError { code, detail, .. } = outcome else {
+        panic!("the lane admitted {bytes} bytes of rendered result text");
+    };
+    assert_eq!(code, "tool_result_too_large");
+    assert_eq!(
+        detail,
+        json!({"reason":"tool_result_too_large","bytes":bytes,"limit":65_536})
+    );
 }
 
 /// A provider's late-results feed that a test adds entries to while calls wait. It

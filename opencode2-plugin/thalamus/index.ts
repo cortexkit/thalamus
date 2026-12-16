@@ -688,6 +688,7 @@ type HostToolContent = Exclude<NonNullable<HostToolResult["content"]>, string>[n
 // order. OpenCode 2's `output` field means structured output, so text goes in `content`.
 // `result` is whatever the provider answered (`native_tools::Outcome::Completed`), so
 // each shape is checked before it is used.
+// Keep the selection in sync with the runner's `tool_result::Content::of` byte count.
 export function toolResult(result: unknown): HostToolResult {
   const given = result as { output?: unknown; content?: unknown } | null | undefined;
   if (typeof result === "string") return { content: result };
