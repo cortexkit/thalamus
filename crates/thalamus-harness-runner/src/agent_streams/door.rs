@@ -181,19 +181,32 @@ impl ReadReply {
 /// The door's methods over a [`Transport`], each checking its reply's shape.
 pub struct Door<T: ?Sized> {
     transport: std::sync::Arc<T>,
+    read_slots: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 impl<T: ?Sized> Clone for Door<T> {
     fn clone(&self) -> Self {
         Self {
             transport: self.transport.clone(),
+            read_slots: self.read_slots.clone(),
         }
     }
 }
 
 impl<T: Transport + ?Sized> Door<T> {
     pub fn new(transport: std::sync::Arc<T>) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            read_slots: None,
+        }
+    }
+
+    /// A handle whose clones share a limit on simultaneous read pages, not other calls.
+    pub(super) fn with_read_limit(&self, max_reads: usize) -> Self {
+        Self {
+            transport: self.transport.clone(),
+            read_slots: Some(std::sync::Arc::new(tokio::sync::Semaphore::new(max_reads))),
+        }
     }
 
     async fn call<R: serde::de::DeserializeOwned>(
@@ -279,6 +292,10 @@ impl<T: Transport + ?Sized> Door<T> {
 
     /// One page of at most `limit` bytes from `from`.
     pub async fn read(&self, container: &str, from: u64, limit: u64) -> Result<Page, DoorError> {
+        let _slot = match &self.read_slots {
+            Some(slots) => Some(slots.acquire().await.expect("read slots are never closed")),
+            None => None,
+        };
         let limit = limit.clamp(1, PAYLOAD_CAP as u64);
         let reply: ReadReply = self
             .call(

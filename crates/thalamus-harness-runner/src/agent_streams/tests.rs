@@ -103,8 +103,18 @@ impl Rig {
         restored: bool,
         naming: ContainerNaming,
     ) -> Driver {
+        Driver::new(self.parts(door, pacing, restored, naming)).unwrap()
+    }
+
+    fn parts(
+        &self,
+        door: Arc<dyn Transport>,
+        pacing: Pacing,
+        restored: bool,
+        naming: ContainerNaming,
+    ) -> Parts {
         let stops = self.stops.clone();
-        Driver::new(Parts {
+        Parts {
             store: self.store.clone(),
             door,
             heads: self.heads.clone(),
@@ -113,8 +123,7 @@ impl Rig {
             restored,
             naming,
             stops: Arc::new(move |reason| stops.lock().unwrap().push(reason)),
-        })
-        .unwrap()
+        }
     }
 
     /// A Pi-like session streaming the file `name` in the rig's folder.
@@ -1253,6 +1262,204 @@ async fn a_restored_store_reads_the_stream_back_before_admitting() {
     assert!(rig.stored("s1").end > engram_end);
 }
 
+enum ReadFault {
+    None,
+    BadDigest,
+    TimeoutSecondPage,
+    HoldPage,
+}
+
+struct ReadProbe {
+    door: Arc<StandInDoor>,
+    fault: ReadFault,
+    reads: Mutex<Vec<(u64, u64)>>,
+    started: tokio::sync::Notify,
+    allow_healthy_check: tokio::sync::Notify,
+    healthy_verified: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+    healthy_admitted: tokio::sync::Notify,
+}
+
+impl ReadProbe {
+    fn new(rig: &Rig, fault: ReadFault) -> Arc<Self> {
+        Arc::new(Self {
+            door: rig.door.clone(),
+            fault,
+            reads: Mutex::default(),
+            started: Default::default(),
+            allow_healthy_check: Default::default(),
+            healthy_verified: false.into(),
+            release: Default::default(),
+            healthy_admitted: Default::default(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for ReadProbe {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        if method == "session.read" {
+            let count = {
+                let mut reads = self.reads.lock().unwrap();
+                reads.push((
+                    params["fromOffset"].as_u64().unwrap(),
+                    params["limit"].as_u64().unwrap(),
+                ));
+                reads.len()
+            };
+            match self.fault {
+                ReadFault::TimeoutSecondPage if count == 2 => {
+                    tokio::time::timeout(Duration::from_millis(1), std::future::pending::<()>())
+                        .await
+                        .unwrap_err();
+                    return Err(DoorError::new("unavailable", "read page deadline elapsed"));
+                }
+                ReadFault::HoldPage if count == 1 => {
+                    self.started.notify_one();
+                    self.allow_healthy_check.notify_one();
+                    self.release.notified().await;
+                }
+                _ => {}
+            }
+        }
+        use std::sync::atomic::Ordering;
+        let healthy = matches!(self.fault, ReadFault::HoldPage)
+            && params["sessionRef"] == container_ref("healthy");
+        if healthy && method == "session.digest" {
+            self.allow_healthy_check.notified().await;
+            self.healthy_verified.store(true, Ordering::Relaxed);
+        }
+        let mut reply = self.door.call(method, params).await?;
+        if method == "session.digest" && matches!(self.fault, ReadFault::BadDigest) {
+            reply["digest"] = Value::String("0".repeat(64));
+        }
+        if healthy && method == "session.admit" {
+            assert!(self.healthy_verified.load(Ordering::Relaxed));
+            self.healthy_admitted.notify_one();
+        }
+        Ok(reply)
+    }
+}
+
+/// A multi-page file stream with a few small frames Engram admitted but our cursor didn't record.
+async fn file_stream_ahead() -> (Rig, std::path::PathBuf, cursor::Cursor, u64) {
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head("repair", "repair.jsonl", 1);
+    let line = format!(r#"{{"text":"{}"}}"#, "x".repeat(2 * door::PAYLOAD_CAP));
+    append(&path, &[&line]);
+    rig.driver(pacing(), false).settle().await;
+    let before = rig.stored("repair");
+    assert!(before.end > 2 * door::PAYLOAD_CAP as u64);
+    assert!(before.partial.is_none());
+    let eng = Door::new(rig.door.clone());
+    let mut end = before.end;
+    for line in [r#"{"next":1}"#, r#"{"next":2}"#, r#"{"next":3}"#] {
+        append(&path, &[line]);
+        let bytes = frame::encode(Kind::FileAppend, format!("{line}\n").as_bytes());
+        end = eng
+            .admit(&before.container, end, &bytes)
+            .await
+            .unwrap()
+            .durable_offset;
+    }
+    (rig, path, before, end)
+}
+
+#[tokio::test]
+async fn recovery_reads_only_the_gap_past_a_saved_cursor() {
+    let (rig, path, before, end) = file_stream_ahead().await;
+    append(&path, &[r#"{"next":4}"#]);
+    let probe = ReadProbe::new(&rig, ReadFault::None);
+    let admits = rig.door.calls("session.admit");
+    // Not marked as restored: the first new admit discovers the mismatch.
+    let mut driver = rig.driver_with(probe.clone(), pacing(), false);
+    driver.settle().await;
+    assert_eq!(driver.stopped("repair"), None);
+    assert_eq!(
+        *probe.reads.lock().unwrap(),
+        [(before.end, end - before.end)]
+    );
+    // One rejected admit at the old end, then the new line at the verified end.
+    assert_eq!(rig.door.calls("session.admit"), admits + 2);
+    assert_eq!(rig.door.records(&before.container).last().unwrap().0, end);
+    assert_eq!(rig.replay("repair").file, std::fs::read(path).unwrap());
+}
+
+#[tokio::test]
+async fn recovery_digest_mismatch_stops_without_saving_or_admitting() {
+    let (rig, _path, before, _) = file_stream_ahead().await;
+    let probe = ReadProbe::new(&rig, ReadFault::BadDigest);
+    let admits = rig.door.calls("session.admit");
+    let mut driver = rig.driver_with(probe, pacing(), true);
+    driver.settle().await;
+    assert_eq!(
+        driver.stopped("repair").unwrap().0,
+        "agent_stream_read_digest_mismatch"
+    );
+    assert_eq!(rig.stored("repair"), before);
+    assert_eq!(rig.door.calls("session.admit"), admits);
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_recovery_resumes_a_split_frame_after_a_page_timeout() {
+    let (rig, path, mut before, end) = file_stream_ahead().await;
+    before.hash.clear();
+    cursor::Cursors::open(rig.store.clone())
+        .unwrap()
+        .rewound(&before)
+        .unwrap();
+    let probe = ReadProbe::new(&rig, ReadFault::TimeoutSecondPage);
+    let admits = rig.door.calls("session.admit");
+    let mut driver = rig.driver_with(probe.clone(), pacing(), true);
+    driver.round().await;
+    assert_eq!(
+        rig.stored("repair"),
+        before,
+        "a page does not commit an unverified cursor"
+    );
+    driver.settle().await;
+    let cap = door::PAYLOAD_CAP as u64;
+    assert_eq!(
+        *probe.reads.lock().unwrap(),
+        [(0, cap), (cap, cap), (cap, cap), (2 * cap, end - 2 * cap)]
+    );
+    assert_eq!(driver.stopped("repair"), None);
+    assert_eq!(rig.stored("repair").end, end);
+    assert_eq!(rig.door.calls("session.admit"), admits);
+    assert_eq!(rig.replay("repair").file, std::fs::read(path).unwrap());
+}
+
+#[tokio::test]
+async fn a_held_recovery_read_does_not_block_another_streams_admit() {
+    let (rig, _, before, end) = file_stream_ahead().await;
+    // Cover the healthy stream without starting recovery of the other head yet.
+    let repair_head = rig.heads.0.lock().unwrap().pop().unwrap();
+    let healthy = rig.file_head("healthy", "healthy.jsonl", 2);
+    append(&healthy, &[r#"{"already_covered":true}"#]);
+    rig.driver(pacing(), false).settle().await;
+    rig.heads.0.lock().unwrap().push(repair_head);
+    append(&healthy, &[r#"{"unrelated":true}"#]);
+    let probe = ReadProbe::new(&rig, ReadFault::HoldPage);
+    let _producer =
+        producer::spawn(rig.parts(probe.clone(), pacing(), true, ContainerNaming::Legacy)).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        probe.started.notified().await;
+        probe.healthy_admitted.notified().await;
+    })
+    .await
+    .expect("the healthy cursor could not verify and admit while the read was held");
+    assert_eq!(rig.stored("repair"), before);
+    assert_eq!(rig.replay("healthy").file, std::fs::read(healthy).unwrap());
+    probe.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.stored("repair").end != end {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("recovery did not finish after releasing the read");
+}
+
 /// The restore lists what it would rebuild before doing anything, rebuilds a missing
 /// session file byte for byte from its stream, and leaves present data alone.
 #[tokio::test]
@@ -1471,6 +1678,51 @@ async fn a_record_stream_follows_puts_edits_and_removals() {
         .ids("oc")
         .unwrap();
     assert_eq!(ids, ["msg_1".to_string(), "msg_2".to_string()].into());
+}
+
+#[tokio::test]
+async fn forward_recovery_updates_the_index_without_losing_earlier_records() {
+    let (rig, db) = record_rig();
+    let old = r#"{"time":{"created":1},"text":"original"}"#;
+    let new = r#"{"time":{"created":1},"text":"edited"}"#;
+    for (id, seq) in [("kept", 1), ("edited", 2), ("removed", 3)] {
+        db.put(id, "user", seq, seq, old);
+    }
+    rig.driver(pacing(), false).settle().await;
+    let before = rig.stored("oc");
+    db.put("edited", "user", 2, 4, new);
+    db.0.execute("DELETE FROM session_message WHERE id = 'removed'", [])
+        .unwrap();
+    let edited = records::record("edited", "user", new);
+    let eng = Door::new(rig.door.clone());
+    let gap: Vec<_> = [
+        frame::encode(Kind::RecordPut, &edited),
+        frame::encode(Kind::RecordRemove, br#"{"ids":["removed"]}"#),
+    ]
+    .concat();
+    let end = eng
+        .admit(&before.container, before.end, &gap)
+        .await
+        .unwrap()
+        .durable_offset;
+    let probe = ReadProbe::new(&rig, ReadFault::None);
+    let admits = rig.door.calls("session.admit");
+    let mut driver = rig.driver_with(probe.clone(), pacing(), true);
+    driver.settle().await;
+    assert_eq!(driver.stopped("oc"), None);
+    assert_eq!(
+        *probe.reads.lock().unwrap(),
+        [(before.end, end - before.end)]
+    );
+    assert_eq!(rig.stored("oc").end, end);
+    assert_eq!(rig.door.calls("session.admit"), admits);
+    let puts = driver.cursors().active_puts("oc").unwrap();
+    let expected = db.expected();
+    assert_eq!(puts.len(), expected.len());
+    for (id, payload) in expected {
+        assert_eq!(puts[&id].bytes, payload.len() as u64);
+        assert_eq!(puts[&id].digest, hash::digest_hex(&payload));
+    }
 }
 
 #[tokio::test]

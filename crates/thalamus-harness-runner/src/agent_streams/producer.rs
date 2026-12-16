@@ -8,6 +8,7 @@
 use super::cursor::{Cursor, Cursors, IdChanges, Position, Unconfirmed};
 use super::door::{Digest, Door, DoorError, Offsets, Transport, OFFSETS_WATCH};
 use super::frame::Kind;
+use super::restore::{self, Recovery};
 use super::runner_state::RunnerFrame;
 use super::sources::{Out, Produced, Source, SourceError};
 use super::writer::{Outcome, PendingFrame, Writer};
@@ -26,6 +27,7 @@ const OFFSET_WATCH_LIMIT: usize = 24;
 // pacing or retention is actually waiting for coverage.
 const OFFSET_BACKSTOP: Duration = Duration::from_secs(60);
 const WATCH_SLOT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+const RECOVERY_READ_LIMIT: usize = 2;
 
 /// One session the producer streams.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,7 +78,9 @@ struct Stream {
     backoff: Duration,
     stopped: Option<(String, String)>,
     pending: Option<PendingFrame>,
+    /// A cover, export, or cursor check owns the cursor until its result is applied.
     covering: bool,
+    recovery: Option<Box<Recovery>>,
     move_version: Option<String>,
     /// When `session.offsets` was last read for this stream.
     polled: Option<Instant>,
@@ -99,6 +103,7 @@ impl Stream {
             stopped: None,
             pending: None,
             covering: false,
+            recovery: None,
             move_version: None,
             polled: None,
             offsets_watch: None,
@@ -322,6 +327,7 @@ async fn append_runner_state(
 }
 
 type CoverResult = (String, Cursor, Outcome, u64, Duration);
+type CheckResult = (String, Cursor, Outcome, Option<Box<Recovery>>);
 
 impl Drop for Producer {
     fn drop(&mut self) {
@@ -407,9 +413,11 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
     let export_journal = Journal(parts.store);
     let suspended_exports = export_journal.suspended()?;
     let (inbox, wake) = super::subscribe();
+    let door = Door::new(parts.door);
     Ok(Task {
+        check_door: door.with_read_limit(RECOVERY_READ_LIMIT),
         writer: Writer {
-            door: Door::new(parts.door),
+            door,
             cursors: cursors.clone(),
         },
         cursors,
@@ -423,6 +431,7 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
         filling: None,
         restored: parts.restored,
         recheck: BTreeSet::new(),
+        checks: tokio::task::JoinSet::new(),
         covers: tokio::task::JoinSet::new(),
         cover_requests: None,
         move_covers: BTreeMap::new(),
@@ -456,7 +465,11 @@ impl Driver {
         {
             self.task.covered(&session, cursor, outcome, bytes, took);
         }
-        self.task.round().await
+        let worked = self.task.round().await;
+        while let Some(Ok(result)) = self.task.checks.join_next().await {
+            self.task.checked(result);
+        }
+        worked
     }
 
     /// Rounds until one runs nothing.
@@ -515,6 +528,9 @@ struct Task {
     restored: bool,
     /// Streams whose cursor is checked against Engram before their next pass.
     recheck: BTreeSet<String>,
+    /// Cursor checks run off the admit loop, including while other cursors are checked.
+    checks: tokio::task::JoinSet<CheckResult>,
+    check_door: Door<dyn Transport>,
     covers: tokio::task::JoinSet<CoverResult>,
     cover_requests: Option<tokio::sync::mpsc::Receiver<Request>>,
     move_covers: BTreeMap<String, Vec<Waiter>>,
@@ -543,6 +559,7 @@ impl Task {
                 Some(Ok((session, cursor, outcome, bytes, took))) = self.covers.join_next() => {
                     self.covered(&session, cursor, outcome, bytes, took);
                 }
+                Some(Ok(result)) = self.checks.join_next() => self.checked(result),
                 Some(request) = async {
                     match &mut self.cover_requests {
                         Some(requests) => requests.recv().await,
@@ -566,6 +583,9 @@ impl Task {
             !waiters.is_empty()
         });
         self.drain_completed_covers();
+        while let Some(Ok(result)) = self.checks.try_join_next() {
+            self.checked(result);
+        }
         if !self.suspended_exports.is_empty() {
             if let Ok(on_disk) = self.export_journal.suspended() {
                 self.suspended_exports.retain(|key| {
@@ -594,8 +614,8 @@ impl Task {
             self.request_export(request);
         }
         self.take_notes();
-        self.check(now).await;
-        let mut worked = self.ended_watches();
+        let mut worked = self.check(now);
+        worked |= self.ended_watches();
         // Steady streams first, most recently active first.
         let mut steady: Vec<(u64, String)> = self
             .streams
@@ -635,8 +655,8 @@ impl Task {
                 for waiter in self.move_covers.remove(&key).unwrap_or_default() {
                     let _ = waiter.send(Err(stream_discarded()));
                 }
-                // An export can append from a separate task. Wait for its completion
-                // instead of dropping a future whose admit might already be at Engram.
+                // A background export or cursor check can still write. Drain it before
+                // the stream's cursor and Engram container are discarded.
                 let drained = !self.streams.get(&key).is_some_and(|stream| stream.covering);
                 if drained {
                     self.streams.remove(&key);
@@ -674,6 +694,7 @@ impl Task {
             let _ = request.waiter.send(Err(error));
             return;
         }
+        let checking = self.recheck.contains(&request.head.session_ref);
         let MoveStream {
             key,
             cursors,
@@ -694,7 +715,7 @@ impl Task {
                 return;
             }
         };
-        if stream.covering {
+        if stream.covering || checking {
             self.move_exports.push(request);
             return;
         }
@@ -1590,12 +1611,9 @@ impl Task {
             Outcome::Reread => {
                 stream.dirty = true;
                 stream.pending = None;
-                // Our cursor is behind Engram: verify the stream from Engram's bytes before
-                // anything is admitted. Run on the next round so this one stays short.
+                // Verify Engram's bytes before admitting again at its newer end.
                 stream.retry_at = None;
-                let key = key.to_owned();
-                self.recheck.insert(key.clone());
-                tracing::warn!(target: "agent_streams", session = %key, "Engram holds more of the stream than our store records; reading it back");
+                self.recheck.insert(key.to_owned());
                 true
             }
         }
@@ -1627,7 +1645,7 @@ impl Task {
     /// each cursor against Engram's offsets and digest, and where they disagree read the
     /// stream back and stand the cursor at Engram's end, verified. Never admits at a
     /// guessed offset.
-    async fn check(&mut self, now: Instant) {
+    fn check(&mut self, now: Instant) -> bool {
         self.recheck.retain(|key| self.streams.contains_key(key));
         let keys: Vec<_> = self
             .recheck
@@ -1635,33 +1653,62 @@ impl Task {
             .filter(|key| !self.suspended_exports.contains(*key) && self.streams[*key].ready(now))
             .cloned()
             .collect();
+        let worked = !keys.is_empty();
         for key in keys {
-            let Some(mut cursor) = self.streams[&key].cursor.clone() else {
+            let stream = self.streams.get_mut(&key).expect("present");
+            let Some(mut cursor) = stream.cursor.clone() else {
                 self.recheck.remove(&key);
                 continue;
             };
-            let outcome = super::restore::verify(&self.writer, &mut cursor).await;
-            let outcome = match outcome {
-                Outcome::Reread => {
-                    let source = self.streams[&key].head.source.clone();
-                    super::restore::reread(&self.writer, &mut cursor, &source).await
-                }
-                other => other,
+            stream.covering = true;
+            stream.retry_at = None;
+            stream.offsets_watch = None;
+            let mut recovery = stream.recovery.take();
+            let source = stream.head.source.clone();
+            let writer = Writer {
+                door: self.check_door.clone(),
+                cursors: self.cursors.clone(),
             };
-            let stream = self.streams.get_mut(&key).expect("present");
-            stream.cursor = Some(cursor);
-            stream.full_scan = true;
-            stream.removals = true;
-            match &outcome {
-                Outcome::Done | Outcome::Rewound | Outcome::Stop { .. } => {
-                    self.recheck.remove(&key);
-                    stream.retry_at = None;
-                    stream.backoff = Duration::ZERO;
-                }
-                _ => {}
-            }
-            self.settle(&key, outcome);
+            self.checks.spawn(async move {
+                let outcome = if recovery.is_some() {
+                    Outcome::Reread
+                } else {
+                    restore::verify(&writer, &mut cursor).await
+                };
+                let outcome = match outcome {
+                    Outcome::Reread => {
+                        restore::reread(&writer, &mut cursor, &source, &mut recovery).await
+                    }
+                    other => other,
+                };
+                (key, cursor, outcome, recovery)
+            });
         }
+        worked
+    }
+
+    fn checked(&mut self, (key, cursor, outcome, recovery): CheckResult) {
+        if self.fenced.contains(&key) {
+            self.streams.remove(&key);
+            return;
+        }
+        let Some(stream) = self.streams.get_mut(&key) else {
+            return;
+        };
+        stream.covering = false;
+        stream.recovery = recovery;
+        stream.cursor = Some(cursor);
+        stream.full_scan = true;
+        stream.removals = true;
+        if matches!(
+            outcome,
+            Outcome::Done | Outcome::Rewound | Outcome::Stop { .. }
+        ) {
+            self.recheck.remove(&key);
+            stream.retry_at = None;
+            stream.backoff = Duration::ZERO;
+        }
+        self.settle(&key, outcome);
     }
 }
 
