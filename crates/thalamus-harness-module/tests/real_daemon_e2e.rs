@@ -282,10 +282,11 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["module_id"] == MODULE_ID)
+            .find(|m| m["module_id"] == MODULE_ID && !m["display_name"].is_null())
         {
             // The daemon took the manifest's display name and lists the module under
-            // it, as the CortexKit apps show it.
+            // it, as the CortexKit apps show it. It lists a module that is still
+            // starting before its HELLO, without the name, so wait for the name.
             assert_eq!(entry["display_name"], "Third-Party Harnesses", "{entry}");
             break;
         }
