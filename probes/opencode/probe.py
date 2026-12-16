@@ -368,6 +368,11 @@ class Mock(BaseHTTPRequestHandler):
                     "name": "bash", "arguments": json.dumps({"command": f"printf LOAD_{step}",
                         "description": "Print a probe marker"})}}]}
             answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif "NO_PROPERTIES_PROBE" in text and not any(m.get("role") == "tool" for m in messages):
+            answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                "tool_calls": [{"id": "call_no_properties", "type": "function", "function": {
+                    "name": "probe_no_properties", "arguments": "{}"}}]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif "MISSING_NOTE_CONTENT" in text and not any(m.get("role") == "tool" for m in messages):
             answer["choices"][0]["message"] = {"role": "assistant", "content": None,
                 "tool_calls": [{"id": "call_note", "type": "function", "function": {

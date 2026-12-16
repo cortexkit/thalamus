@@ -567,10 +567,19 @@ async fn a_session_is_told_on_its_event_stream_that_its_tools_changed() {
 async fn the_plans_tools_are_listed_under_their_own_names_and_schemas() {
     let served = serve().await;
     let bare = json!({"name": "note", "description": "Take a note."});
+    let no_properties = json!({"name": "status", "description": "Read status.", "schema_digest": "a".repeat(64),
+        "input_schema": {"type": "object", "additionalProperties": false}});
+    let submit = json!({"name": "submit_result", "input_schema": {"type": "object"}});
     let token = served.server.admit(
         "s1",
         Fake::new(
-            vec![echo_tool(), bare, json!({"description": "no name"})],
+            vec![
+                echo_tool(),
+                bare,
+                no_properties,
+                submit,
+                json!({"description": "no name"}),
+            ],
             None,
             json!({}),
         ),
@@ -583,6 +592,11 @@ async fn the_plans_tools_are_listed_under_their_own_names_and_schemas() {
              "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
              "_meta": {"anthropic/maxResultSizeChars": RESULT_CHARS}},
             {"name": "note", "description": "Take a note.", "inputSchema": {"type": "object", "properties": {}},
+             "_meta": {"anthropic/maxResultSizeChars": RESULT_CHARS}},
+            {"name": "status", "description": "Read status.",
+             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+             "_meta": {"anthropic/maxResultSizeChars": RESULT_CHARS}},
+            {"name": "submit_result", "description": "", "inputSchema": {"type": "object"},
              "_meta": {"anthropic/maxResultSizeChars": RESULT_CHARS}},
         ])
     );

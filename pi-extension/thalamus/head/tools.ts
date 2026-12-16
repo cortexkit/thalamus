@@ -74,7 +74,11 @@ export function piResult(result: unknown): PiToolResult {
 
 // The schema Pi is given for a plan tool.
 export function parameters(tool: PlanTool) {
-  return tool.input_schema ?? { type: "object", properties: {} };
+  const schema = tool.input_schema ?? { type: "object", properties: {} };
+  // Only catalog tools have a schema digest; leave caller-authored submit_result alone.
+  return typeof tool.schema_digest === "string" && schema.type === "object" && !Object.hasOwn(schema, "properties")
+    ? { ...schema, properties: {} }
+    : schema;
 }
 
 // Whether Pi now offers exactly `surface`'s tools, as registered, and will send its

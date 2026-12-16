@@ -3285,7 +3285,10 @@ impl OwnerLane {
                 || tool.name.is_empty()
                 || tool.description.is_none()
                 || tool.input_schema["type"] != "object"
-                || !tool.input_schema["properties"].is_object()
+                || tool
+                    .input_schema
+                    .get("properties")
+                    .is_some_and(|properties| !properties.is_object())
                 || check_reply(tool).is_err()
                 || tool.schema_pin().encode().is_err()
             {

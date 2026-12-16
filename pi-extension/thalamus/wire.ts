@@ -17,6 +17,7 @@ export type PlanTool = {
   name: string;
   description?: string;
   input_schema?: Record<string, unknown>;
+  schema_digest?: string;
   module_id?: string;
   // How long the module may hold a call before it answers (the provider's declared
   // reply limit), and the argument a call names its own wait in.

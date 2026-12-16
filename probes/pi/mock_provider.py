@@ -215,6 +215,11 @@ class Mock(BaseHTTPRequestHandler):
                 "index": 0, "id": "call_probe_%d" % len(Mock.requests), "type": "function",
                 "function": {"name": "bash", "arguments": json.dumps(arguments)}}]}
             finish = "tool_calls"
+        if "NO_PROPERTIES_PROBE" in newest_user and messages and messages[-1].get("role") == "user":
+            delta = {"role": "assistant", "content": None, "tool_calls": [{
+                "index": 0, "id": "call_no_properties", "type": "function",
+                "function": {"name": "probe_no_properties", "arguments": "{}"}}]}
+            finish = "tool_calls"
         if "EDIT_TURN" in newest_user and messages and messages[-1].get("role") == "user":
             arguments = {"path": "notes.txt", "oldText": "draft", "newText": "final"}
             delta = {"role": "assistant", "content": None, "tool_calls": [{

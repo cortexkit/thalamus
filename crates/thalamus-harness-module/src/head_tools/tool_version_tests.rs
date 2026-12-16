@@ -60,6 +60,38 @@ fn assert_pin(hosted: &Hosted, key: &str, pin: &str) {
 }
 
 #[tokio::test]
+async fn a_head_dispatches_a_no_properties_tool_with_the_served_schema_pin() {
+    let schema = json!({"type":"object","additionalProperties":false});
+    let hosted = hosted_with_catalog(
+        |provider| Arc::new(Slow(provider)),
+        |provider| {
+            version(provider, "bash", 2, 3);
+            provider
+                .tool_schemas
+                .lock()
+                .unwrap()
+                .insert(("aft".into(), "bash".into()), schema.clone());
+        },
+    )
+    .await;
+    let digest = schema_digest(&schema).unwrap();
+    let tool = definition(&hosted.surface, "bash");
+    assert_eq!(tool["input_schema"], schema);
+    assert_eq!(tool["schema_digest"], digest);
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let result = hosted
+        .execute(bash("no-properties", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(result["result"]["outcome"], "completed", "{result}");
+    assert_pin(
+        &hosted,
+        "msg_1/no-properties",
+        &format!("tp2:bash:{digest}:2"),
+    );
+}
+
+#[tokio::test]
 async fn a_mixed_catalog_chooses_the_pin_per_tool_and_keeps_legacy_pins() {
     let hosted = hosted_with_catalog(
         |provider| Arc::new(Slow(provider)),

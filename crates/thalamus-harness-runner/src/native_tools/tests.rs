@@ -826,6 +826,80 @@ async fn native_zero_tools_is_not_an_error() {
 }
 
 #[tokio::test]
+async fn native_catalog_accepts_object_schemas_without_properties() {
+    if let Some(path) = std::env::var_os("THALAMUS_TEST_PLEXUS_CATALOG") {
+        let body = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_catalog_frozen(body).await;
+    }
+
+    let mut body = catalog(1000);
+    body["tools"][0]["input_schema"] = json!({"type":"object"});
+    body["tools"][1]["input_schema"] = json!({"type":"object","additionalProperties":false});
+    assert_catalog_frozen(body).await;
+}
+
+async fn assert_catalog_frozen(body: Value) {
+    let expected: CatalogAnswer = serde_json::from_value(body.clone()).unwrap();
+    let (_root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    provider
+        .catalogs
+        .lock()
+        .unwrap()
+        .insert("plexus".into(), body);
+    let policy = serde_json::from_value(json!({"module_id":"plexus"})).unwrap();
+    let lane = Lane::freeze(provider, ledger, scope(), &[policy], test_bind())
+        .await
+        .expect("an object schema without properties must not sink the provider catalog");
+    let frozen = &lane.entries[0].tools;
+    assert_eq!(frozen.len(), expected.tools.len());
+    for (frozen, served) in frozen.iter().zip(expected.tools) {
+        assert_eq!(frozen.name, served.name);
+        assert_eq!(frozen.input_schema, served.input_schema);
+        assert_eq!(
+            frozen.schema_pin().encode().unwrap(),
+            served.schema_pin().encode().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_catalog_refuses_invalid_object_schemas_and_undeclared_hold_arguments() {
+    let policy = serde_json::from_value(json!({"module_id":"aft"})).unwrap();
+    for (schema, reply) in [
+        (json!({"type":"array"}), Value::Null),
+        (json!({"type":"object","properties":null}), Value::Null),
+        (json!({"type":"object","properties":[]}), Value::Null),
+        (
+            json!({"type":"object"}),
+            json!({"max_ms":3000,"hold_argument":{"name":"wait_ms","default_ms":1000,"grace_ms":100}}),
+        ),
+    ] {
+        let (_root, ledger) = freeze_ledger();
+        let provider = FakeAft::new(1000);
+        let mut body = catalog(1000);
+        body["tools"][0]["input_schema"] = schema;
+        body["tools"][0]["reply"] = reply;
+        provider.catalogs.lock().unwrap().insert("aft".into(), body);
+        assert_eq!(
+            Lane::freeze(
+                provider,
+                ledger,
+                scope(),
+                std::slice::from_ref(&policy),
+                test_bind()
+            )
+            .await
+            .err()
+            .unwrap(),
+            OpenSessionError::NativeCatalogUnavailable {
+                module_id: "aft".into()
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn native_catalog_accepts_result_envelopes_from_other_tool_providers() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);

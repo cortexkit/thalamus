@@ -91,6 +91,25 @@ function rig({ surface, confirm, override, model, toolConnection }: {
 const changed = { generation: 1, system_text: "NEW SYSTEM", tools: [tool("read")], install: true };
 const effective = { generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
 
+test("an object without properties is registered and verified as a no-argument tool", async () => {
+  const input = { type: "object", additionalProperties: false };
+  const submit = { ...tool("submit_result"), input_schema: { type: "object" } };
+  const update = { ...changed, tools: [
+    { ...tool("read"), input_schema: input, schema_digest: "a".repeat(64) },
+    submit,
+  ] };
+  const r = rig({ surface: () => update, confirm: () => ({ ...update, install: undefined }) });
+  await r.start();
+  await r.run();
+  const expected = { type: "object", additionalProperties: false, properties: {} };
+  assert.deepEqual(r.definitions.get("read")!.parameters, expected);
+  assert.equal(JSON.stringify(r.definitions.get("submit_result")!.parameters), '{"type":"object"}');
+  await r.request([{ ...tool("read"), input_schema: expected }, submit]);
+  assert.deepEqual(r.confirmed, [{ generation: 1, verified: true, tool_names: ["read", "submit_result"] }]);
+  assert.equal(r.aborted(), 0);
+  assert.deepEqual(input, { type: "object", additionalProperties: false });
+});
+
 test("an_attached_plan_without_system_text_never_inherits_the_pi_prompt", async () => {
   const empty = { ...effective, system_text: null };
   const r = rig({ surface: () => empty, confirm: () => empty });

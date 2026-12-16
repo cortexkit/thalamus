@@ -12,6 +12,55 @@ async fn test_rig() -> Rig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_offers_and_runs_a_tool_without_properties() {
+    let rig = test_rig().await;
+    let mut plan = open_tests::head_plan(false, false, false);
+    open_tests::provider(&rig.f).no_argument_probes(&mut plan, "aft");
+    let (hosted, owner) = super::on_demand::start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let (_, result) = completed(
+        &runner,
+        &owner,
+        json!({
+            "send_id":"no-properties", "prompt":"NO_PROPERTIES_PROBE",
+        "plan":plan,
+            "model":{"provider":MODEL,"model":MODEL},
+        }),
+    )
+    .await;
+    rig.requested("NO_ARGUMENT_TOOL_RAN").await;
+    let requests = open_tests::captures(rig.mock.1);
+    let request = requests
+        .iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .to_string()
+                            .contains("NO_PROPERTIES_PROBE")
+                })
+        })
+        .expect("the hosted probe prompt reached the model");
+    crate::runner::test_fakes::assert_no_argument_chat_tools(&request["body"]);
+    let calls = call(
+        &runner,
+        &owner,
+        "run.tool_calls",
+        json!({"run_id":result["run_id"]}),
+    )
+    .await;
+    assert_eq!(calls["calls"][0]["name"], "probe_no_properties", "{calls}");
+    assert_eq!(calls["calls"][0]["args"], json!({}), "{calls}");
+    assert_eq!(calls["calls"][0]["outcome"], "succeeded", "{calls}");
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
 async fn real_pi_tool_routes_reach_the_model() {
     let rig = test_rig().await;
     let provider = open_tests::provider(&rig.f);

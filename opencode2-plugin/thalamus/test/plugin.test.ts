@@ -113,6 +113,25 @@ test("a prompt registers the plan's tools once, top level", async () => {
   assert.equal(ctx.reloads, 1);
 });
 
+test("an object without properties is registered and offered as a no-argument tool", async () => {
+  const input = { type: "object", additionalProperties: false };
+  const submit = { type: "object" };
+  const surface = { ...plan, tools: [
+    { ...plan.tools[0]!, input_schema: input, schema_digest: "a".repeat(64) },
+    { name: "submit_result", input_schema: submit },
+  ] };
+  const ctx = context();
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": surface }).call });
+  await thalamus.prompt(ctx, delivered());
+  const expected = { type: "object", additionalProperties: false, properties: {} };
+  assert.deepEqual(ctx.registered.get(registryKey("board"))!.input, expected);
+  const event = request({ sessionID: "ses_1", tools: Object.fromEntries(ctx.registered) });
+  await thalamus.context(ctx, event);
+  assert.deepEqual(event.tools?.board?.input, expected);
+  assert.equal(JSON.stringify(event.tools?.submit_result?.input), '{"type":"object"}');
+  assert.deepEqual(input, { type: "object", additionalProperties: false });
+});
+
 // A tool registry that works as OpenCode 2.2.3's does: each registration is a callback
 // the server applies, in the order they were added, whenever it builds its tool list,
 // until the registration is disposed. `fail(step)` makes the next `transform` or

@@ -1,5 +1,47 @@
 use super::*;
-use crate::runner::test_fakes::{record_tool_routes_sample, ROUTED_TEST_PROVIDER};
+use crate::runner::test_fakes::{
+    assert_no_argument_chat_tools, record_tool_routes_sample, ROUTED_TEST_PROVIDER,
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_offers_and_runs_a_tool_without_properties() {
+    let rig = Rig::start("real-opencode2-no-properties").await;
+    let binding = rig.binding("ses_noproperties01");
+    let mut plan = plan(&["aft", "prefrontal-core"]);
+    rig.provider.no_argument_probes(&mut plan, "aft");
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({
+                    "prompt":"NO_PROPERTIES_PROBE", "send_id":"no-properties", "model":model(),
+            "plan":plan,
+                }),
+        )
+        .await;
+    let run_id = &started["run_id"];
+    assert!(run_id.is_string(), "{started}");
+    let status = settle(&rig.runner, &binding, run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = rig.captures();
+    assert_no_argument_chat_tools(&requests[0]["body"]);
+    assert!(
+        requests.iter().any(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("NO_ARGUMENT_TOOL_RAN")
+        }),
+        "{requests:?}"
+    );
+    let calls = rig
+        .call(&binding, "run.tool_calls", json!({"run_id":run_id}))
+        .await;
+    assert_eq!(calls["calls"][0]["name"], "probe_no_properties", "{calls}");
+    assert_eq!(calls["calls"][0]["args"], json!({}), "{calls}");
+    assert_eq!(calls["calls"][0]["outcome"], "succeeded", "{calls}");
+    rig.running.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]

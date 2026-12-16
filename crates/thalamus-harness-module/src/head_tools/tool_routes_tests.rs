@@ -103,6 +103,35 @@ async fn tool_routes_changes_only_the_marked_schema_and_keeps_the_off_surface_by
 }
 
 #[tokio::test]
+async fn tool_routes_adds_its_property_to_a_schema_that_declares_none() {
+    let hosted = hosted_with_plan(
+        |provider| Arc::new(provider),
+        |provider| {
+            setup(provider);
+            provider.tool_schemas.lock().unwrap().insert(
+                ("aft".into(), "bash".into()),
+                json!({"type":"object","additionalProperties":false}),
+            );
+        },
+        &Routed,
+    )
+    .await;
+    let tool = hosted.surface["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap();
+    assert_eq!(
+        tool["input_schema"],
+        json!({
+            "type":"object","additionalProperties":false,
+            "properties":{"machine":{"type":"string","description":ROUTE_TEXT}},
+        })
+    );
+}
+
+#[tokio::test]
 async fn tool_routes_uses_the_frozen_default_pin_and_strips_the_machine_argument() {
     let hosted = routed().await;
     hosted.bash_answers(json!({"output":"local reply"}));

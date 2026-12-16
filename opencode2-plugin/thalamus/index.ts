@@ -707,7 +707,11 @@ export function toolResult(result: unknown): HostToolResult {
 }
 
 function inputSchema(tool: PlanTool) {
-  return tool.input_schema ?? { type: "object", properties: {} };
+  const schema = tool.input_schema ?? { type: "object", properties: {} };
+  // Only catalog tools have a schema digest; leave caller-authored submit_result alone.
+  return typeof tool.schema_digest === "string" && schema.type === "object" && !Object.hasOwn(schema, "properties")
+    ? { ...schema, properties: {} }
+    : schema;
 }
 
 // The view library's `clean_reply`, which removes from a reply the numbers the model
@@ -1349,7 +1353,6 @@ export function createThalamus({
     const offered: SessionContext["tools"] = event.tools ?? {};
     const planned = requestTools(offered, surface.tools.map((tool) => [tool.name, {
       description: typeof tool.description === "string" ? tool.description : "",
-      // The provider's own JSON schema for the tool's input, passed through.
       input: structuredClone(inputSchema(tool)) as OfferedTool["input"],
     }]));
     if (!planned) {

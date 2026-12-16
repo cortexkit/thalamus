@@ -667,11 +667,18 @@ fn initialize(params: &Value) -> Value {
 /// A plan tool as MCP lists it: the plan's name, description and schema.
 pub(super) fn listed(tool: &Value) -> Option<Value> {
     let name = tool["name"].as_str().filter(|name| !name.is_empty())?;
-    let schema = tool
+    let mut schema = tool
         .get("input_schema")
         .filter(|schema| schema.is_object())
         .cloned()
         .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+    // Only catalog tools have a schema digest; leave caller-authored submit_result alone.
+    if tool["schema_digest"].is_string()
+        && schema["type"] == "object"
+        && schema.get("properties").is_none()
+    {
+        schema["properties"] = json!({});
+    }
     let listed = json!({
         "name": name,
         "description": tool["description"].as_str().unwrap_or_default(),

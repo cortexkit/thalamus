@@ -272,6 +272,24 @@ mod tests {
     }
 
     #[test]
+    fn object_without_properties_keeps_the_no_argument_request_bytes() {
+        let body = br#"{ "tools" : [{"name":"echo","description":"Read status.","input_schema":{"type":"object", "properties": {}, "additionalProperties": false}}], "messages": [] }"#;
+        let plan = [
+            json!({"name": "echo", "description": "Read status.", "schema_digest": "a".repeat(64),
+            "input_schema": {"type": "object", "additionalProperties": false}}),
+        ];
+        assert_eq!(render(body, &plan, &BTreeSet::new()).unwrap(), body);
+    }
+
+    #[test]
+    fn an_unpinned_submit_result_keeps_the_callers_no_properties_request_bytes() {
+        let body = br#"{ "tools" : [{"name":"submit_result","description":"Submit.","input_schema":{ "type": "object" }}], "messages": [] }"#;
+        let plan = [json!({"name": "submit_result", "description": "Submit.",
+            "input_schema": {"type": "object"}})];
+        assert_eq!(render(body, &plan, &BTreeSet::new()).unwrap(), body);
+    }
+
+    #[test]
     fn the_applied_definitions_replace_only_their_value_spans() {
         let body = br#"{ "tools" : [{"name":"echo", "description" : "Old echo.", "input_schema" : {"type":"object"}, "defer_loading":true,"cache_control":{"type":"ephemeral"}},{"name":"removed","description":"Keep these bytes.","input_schema":{}}],"messages": [] }"#;
         let expected = String::from_utf8(body.to_vec())

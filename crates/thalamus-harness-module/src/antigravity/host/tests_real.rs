@@ -642,6 +642,51 @@ async fn check_terminal_refusal(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_offers_an_object_without_properties_as_a_no_argument_tool() {
+    let rig = Rig::new();
+    let mut plan = plan();
+    rig.provider
+        .no_argument_probes(&mut plan, "prefrontal-core");
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module
+        .start_run_planned(&binding, "no-properties", "ANTIGRAVITY_SECOND", plan)
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let planner = planners_from(&rig, 0);
+    let declarations: Vec<_> = planner[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| {
+            group["functionDeclarations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .collect();
+    let shape = |name| {
+        let mut declaration = declarations
+            .iter()
+            .copied()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("planner did not offer {name}: {declarations:?}"))
+            .clone();
+        let fields = declaration.as_object_mut().unwrap();
+        fields.remove("name");
+        fields.remove("description");
+        declaration
+    };
+    assert_eq!(
+        shape("mcp_thalamus_probe_no_properties"),
+        shape("mcp_thalamus_probe_empty_properties")
+    );
+    module.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
     let rig = Rig::new();
     let module = rig.start().await;

@@ -141,6 +141,37 @@ pub struct FakeProvider {
 }
 
 impl FakeProvider {
+    pub fn no_argument_probes(&self, plan: &mut Value, module: &str) {
+        let tools = plan["composition"]["providers"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|provider| provider["provider"] == module)
+            .unwrap()["tools"]
+            .as_array_mut()
+            .unwrap();
+        tools.extend([
+            json!({"name":"probe_empty_properties","capabilities":[]}),
+            json!({"name":"probe_no_properties","capabilities":[]}),
+        ]);
+        tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        plan["composition_digest"] = json!(digest(&plan["composition"]));
+        self.tool_schemas.lock().unwrap().extend([
+            (
+                (module.into(), "probe_no_properties".into()),
+                json!({"type":"object","additionalProperties":false}),
+            ),
+            (
+                (module.into(), "probe_empty_properties".into()),
+                json!({"type":"object","additionalProperties":false,"properties":{}}),
+            ),
+        ]);
+        self.tool_replies.lock().unwrap().insert(
+            (module.into(), "probe_no_properties".into()),
+            json!({"content":[{"type":"text","text":"NO_ARGUMENT_TOOL_RAN"}]}),
+        );
+    }
+
     pub fn routed_tool(&self, plan: &mut Value, default: &str, tool: &str, caps: &[&str]) {
         self.modules
             .lock()
@@ -232,6 +263,24 @@ impl FakeProvider {
             woken.await;
         }
     }
+}
+
+pub fn assert_no_argument_chat_tools(body: &Value) {
+    let tools = body["tools"].as_array().expect("model request tools");
+    let parameters = |name| {
+        &tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == name)
+            .unwrap_or_else(|| panic!("model request did not offer {name}: {tools:?}"))["function"]
+            ["parameters"]
+    };
+    let explicit = parameters("probe_empty_properties");
+    assert_eq!(explicit["type"], "object", "{explicit}");
+    assert_eq!(explicit["properties"], json!({}), "{explicit}");
+    assert_eq!(
+        parameters("probe_no_properties").to_string(),
+        explicit.to_string()
+    );
 }
 
 pub const ROUTED_TEST_PROVIDER: &str = "fed:0123456789abcdef0123456789abcdef:test-tools";
