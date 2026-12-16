@@ -1265,6 +1265,9 @@ LOCAL_BENCHMARKS = {
     # Writer occupancy for one billing publication over 900 synthetic 14 KB session
     # records; run alone on Linux with --ignored --nocapture, with no timing assertion.
     "thalamus-harness-module runner_tests::runner_billing_tests::writer_hold_for_900_sessions",
+    # Snapshot reads, installs, byte sizes and timing of isolated and overlapping billing
+    # changes at several store sizes; run alone on Linux with --ignored --nocapture.
+    "thalamus-harness-runner runner::billing::tests::billing_publication_workload",
     # Process CPU per watcher tick with 1,300 settled sessions and five running ones on
     # the stand-in host, over one whole backstop pass; release mode with --nocapture.
     "thalamus-harness-runner runner::tests_sweep_sets::sweep_cost_with_1300_idle_and_5_busy_sessions",

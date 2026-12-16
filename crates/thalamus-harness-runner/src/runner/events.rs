@@ -3763,7 +3763,7 @@ impl Runner {
             .as_ref()
             .map(|pending| pending.generation);
         let mut reserved_pi_promotion = false;
-        if changed {
+        let billing_change = if changed {
             let mut declared_before = Some(billing::declared_part(&original));
             // Held while the write below retires deliveries in the ledger, which keeps its
             // receipts in the same store: taken first, as every ledger change takes it before
@@ -3934,9 +3934,13 @@ impl Runner {
             for notice in retired {
                 notice.publish();
             }
-            self.publish_billing_change(declared_before, &session)?;
-        }
-        if changed {
+            Some(declared_before)
+        } else {
+            None
+        };
+        if let Some(declared_before) = billing_change {
+            self.publish_billing_change(declared_before, &session)
+                .await?;
             if let Some(run_id) = no_surface_start {
                 // The model input is unchanged, so a crash between these two writes
                 // can safely leave the generation pending until the next run starts.

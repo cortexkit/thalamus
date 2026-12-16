@@ -860,6 +860,7 @@ impl Runner {
                 None,
                 Some((applied, step_ordinal)),
             )
+            .await
             .map_err(|error| Refusal::transient(&error.to_string()))?;
         Ok(Some(MidRunApplied {
             generation: pending.generation,
@@ -1841,7 +1842,8 @@ impl Runner {
             declared_before,
             None,
             None,
-        )?;
+        )
+        .await?;
         self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
     }
@@ -2022,7 +2024,7 @@ impl Runner {
     /// ([`billing::declared_part`]). The list is published again only if the recorded
     /// session differs from that prior declaration.
     #[allow(clippy::too_many_arguments)]
-    fn commit_change(
+    async fn commit_change(
         &self,
         session_ref: &str,
         mut session: SessionRecord,
@@ -2225,7 +2227,8 @@ impl Runner {
         if mid_run.is_some() && self.stops_at(session_ref, AFTER_MID_RUN_WRITE) {
             return Err("the module stopped after applying the plan".into());
         }
-        self.publish_billing_change(Some(declared_before), &session)?;
+        self.publish_billing_change(Some(declared_before), &session)
+            .await?;
         if let Some(floor) = floored {
             tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
                 through = %floor.through_mid,
@@ -2301,6 +2304,7 @@ impl Runner {
             None,
             None,
         )
+        .await
         .map_err(|error| Refusal::transient(&error.to_string()))?;
         Ok(())
     }
@@ -2753,6 +2757,7 @@ impl Runner {
                 catalog.as_ref(),
                 None,
             )
+            .await
             .map_err(|error| Refusal::transient(&error.to_string()))?;
             if let Some(names) = pi_names {
                 self.pi_tool_orders.lock().unwrap().insert(
@@ -2945,7 +2950,8 @@ impl Runner {
             }
             Ok(())
         })?;
-        self.publish_billing_change(Some(declared_before), session)?;
+        self.publish_billing_change(Some(declared_before), session)
+            .await?;
         Ok(())
     }
 }

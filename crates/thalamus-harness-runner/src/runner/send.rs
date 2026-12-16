@@ -2620,7 +2620,7 @@ impl Runner {
                     .await;
                 return Err(rejected.unwrap_or_else(|| error.into()));
             }
-            self.publish_billing_change(None, &session)?;
+            self.publish_billing_change(None, &session).await?;
             return Ok(json!({"started": true}));
         }
         // The session need not be stored to open its scoped provider routes. Use the
@@ -3594,7 +3594,8 @@ impl Runner {
         {
             self.rescope_lane(session_ref);
         }
-        self.publish_billing_change(base.as_deref().map(billing::declared_part), &session)?;
+        self.publish_billing_change(base.as_deref().map(billing::declared_part), &session)
+            .await?;
         super::send_clock::mark("write");
         // The conformance kit's Admitted and SendRecorded crash points both fire here:
         // after the transaction above has durably written the session, this send and its
@@ -4234,7 +4235,7 @@ impl Runner {
             Ok(())
         })?;
         if bound {
-            self.publish_billing_change(Some(before), &record)?;
+            self.publish_billing_change(Some(before), &record).await?;
         }
         Ok(serde_json::to_value(adoption.reply).expect("adopt reply is JSON"))
     }

@@ -24,6 +24,9 @@ const REQUEST_BUDGET: Duration = Duration::from_secs(2);
 /// can take until the next lookup to be seen.
 const WATERMARK_REUSE_MS: u64 = GRACE_MS;
 
+#[cfg(test)]
+mod tests;
+
 /// The kit owns a file-driven Astrocyte stand-in. It exercises the ordinary billing
 /// publication and watermark decoder without a live reader or live data.
 #[cfg(feature = "test-support")]
@@ -160,6 +163,14 @@ struct Published {
     missing_worker_store: bool,
 }
 
+type RefreshResult = Result<(), Arc<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Default)]
+struct RefreshQueue {
+    running: bool,
+    waiting: Vec<tokio::sync::oneshot::Sender<RefreshResult>>,
+}
+
 /// The folder the published roots file lives in, created owner-only on first use.
 fn sessions_directory(root: &Path) -> std::io::Result<PathBuf> {
     let directory = root.join("opencode-sessions");
@@ -185,10 +196,13 @@ pub struct Billing {
     heads: SharedStore,
     workers: SharedStore,
     publication: Mutex<()>,
+    refreshes: Mutex<RefreshQueue>,
     transport: Option<Arc<dyn Transport>>,
     watermark: tokio::sync::Mutex<(Option<u64>, Option<u64>)>,
     #[cfg(any(test, feature = "test-seams"))]
     pub publish_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, feature = "test-seams"))]
+    publish_writes: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-seams"))]
     pub after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(any(test, feature = "test-seams"))]
@@ -283,10 +297,13 @@ impl Billing {
                 missing_worker_store: false,
             }),
             publication: Mutex::new(()),
+            refreshes: Mutex::new(RefreshQueue::default()),
             transport,
             watermark: tokio::sync::Mutex::new((None, None)),
             #[cfg(any(test, feature = "test-seams"))]
             publish_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-seams"))]
+            publish_writes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-seams"))]
             after_read: Mutex::new(None),
             #[cfg(any(test, feature = "test-seams"))]
@@ -303,6 +320,46 @@ impl Billing {
             .into_iter()
             .find(|store| store.server == Path::new(server))
             .map(|store| store.path.as_path())
+    }
+
+    async fn refresh(self: Arc<Self>, store: &Store, clock: &Clock) -> Result<(), Error> {
+        let (complete, receipt) = tokio::sync::oneshot::channel();
+        {
+            let mut queue = self.refreshes.lock().unwrap_or_else(|p| p.into_inner());
+            queue.waiting.push(complete);
+            if !queue.running {
+                queue.running = true;
+                tokio::spawn(self.clone().drain_refreshes(store.clone(), clock.clone()));
+            }
+        }
+        receipt.await?.map_err(|error| Box::new(error) as Error)
+    }
+
+    async fn drain_refreshes(self: Arc<Self>, store: Store, clock: Clock) {
+        loop {
+            let batch = {
+                let mut queue = self.refreshes.lock().unwrap_or_else(|p| p.into_inner());
+                if queue.waiting.is_empty() {
+                    queue.running = false;
+                    return;
+                }
+                // Take the waiters before reading. Commits submitted from now on need
+                // a follow-up snapshot even if they happen to land before this read.
+                std::mem::take(&mut queue.waiting)
+            };
+            let (billing, store, clock) = (self.clone(), store.clone(), clock.clone());
+            let outcome: RefreshResult = match tokio::task::spawn_blocking(move || {
+                store.publish_billing(&billing, None, None, clock.as_ref())
+            })
+            .await
+            {
+                Ok(result) => result.map(|_| ()).map_err(Arc::from),
+                Err(error) => Err(Arc::new(error)),
+            };
+            for complete in batch {
+                let _ = complete.send(outcome.clone());
+            }
+        }
     }
 
     /// Serialize publications before taking their read snapshots, so an earlier
@@ -630,6 +687,9 @@ impl Billing {
         });
         if document != next || !self.directory.join("roots.json").exists() {
             self.write(&serde_json::to_vec(&next)?, install)?;
+            #[cfg(any(test, feature = "test-seams"))]
+            self.publish_writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         *self.published.lock().unwrap_or_else(|p| p.into_inner()) = Published {
             document: next,
@@ -827,16 +887,25 @@ impl Runner {
         }
     }
 
-    /// Publish after a write changes a declaration input; writes of any new input
-    /// must call this helper too. Retention sweeps reconcile missed write sites:
-    /// a missed change delays the declaration until the next sweep, never loses it.
-    pub(super) fn publish_billing_change(
+    /// With the session lock still held, wait for the publication covering this write.
+    /// Different sessions can share a snapshot, but the lock keeps a later change to
+    /// the same session from overtaking a declaration the next publication may need.
+    /// Retention sweeps reconcile writes that missed this call.
+    pub(super) async fn publish_billing_change(
         &self,
         before: Option<DeclaredPart>,
         session: &SessionRecord,
     ) -> Result<(), Error> {
-        if before != Some(declared_part(session)) {
-            self.publish_billing(None)?;
+        if before == Some(declared_part(session)) {
+            return Ok(());
+        }
+        let billing = self
+            .billing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(billing) = billing {
+            billing.refresh(&self.store, &self.clock).await?;
         }
         Ok(())
     }

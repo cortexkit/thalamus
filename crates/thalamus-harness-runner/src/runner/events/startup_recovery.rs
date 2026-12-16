@@ -284,7 +284,8 @@ impl Runner {
             .write_patch(session_ref, &patch, |_, _| Ok(()))?
             .map(|(written, ())| written)
             .ok_or("session vanished during crash reconciliation")?;
-        self.publish_billing_change(Some(declared_before), &session)?;
+        self.publish_billing_change(Some(declared_before), &session)
+            .await?;
         if session.parked_recovery {
             self.store
                 .write(session_ref, |tx| tx.clear_parked_recovery())?
@@ -331,7 +332,8 @@ impl Runner {
                 // The resume can name the session's host anew, which is part of what the
                 // billing reader is told about the session.
                 if let Some((written, ())) = self.write_patch(session_ref, &patch, |_, _| Ok(()))? {
-                    self.publish_billing_change(Some(billing::declared_part(&read)), &written)?;
+                    self.publish_billing_change(Some(billing::declared_part(&read)), &written)
+                        .await?;
                 }
                 // Reattached: what the host was handed before the restart and hasn't
                 // shown landing is settled from the host's evidence within a bound.
