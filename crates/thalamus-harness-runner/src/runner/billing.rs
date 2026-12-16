@@ -890,24 +890,29 @@ impl Runner {
     /// With the session lock still held, wait for the publication covering this write.
     /// Different sessions can share a snapshot, but the lock keeps a later change to
     /// the same session from overtaking a declaration the next publication may need.
-    /// Retention sweeps reconcile writes that missed this call.
-    pub(super) async fn publish_billing_change(
-        &self,
+    /// Retention sweeps reconcile writes that missed this call. The comparison runs
+    /// before the future is built, and the wait is boxed, so the large send and install
+    /// futures that await it don't grow by the publication's state (a Pi install test
+    /// overflowed its 2 MiB test stack when they did).
+    pub(super) fn publish_billing_change<'a>(
+        &'a self,
         before: Option<DeclaredPart>,
         session: &SessionRecord,
-    ) -> Result<(), Error> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'a>> {
         if before == Some(declared_part(session)) {
-            return Ok(());
+            return Box::pin(std::future::ready(Ok(())));
         }
         let billing = self
             .billing
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        if let Some(billing) = billing {
-            billing.refresh(&self.store, &self.clock).await?;
-        }
-        Ok(())
+        Box::pin(async move {
+            if let Some(billing) = billing {
+                billing.refresh(&self.store, &self.clock).await?;
+            }
+            Ok(())
+        })
     }
 
     pub fn enable_billing(
