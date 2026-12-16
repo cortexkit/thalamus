@@ -1,14 +1,16 @@
 //! Reading a stream back from Engram: to check a cursor after our store was restored, and
 //! to rebuild a session's missing harness data (`agent_streams.restore`).
 use super::cursor::{Cursor, Cursors, Partial, Position, Put, Unconfirmed, WINDOW};
-use super::door::{Door, DoorError, Transport, PAYLOAD_CAP};
+use super::door::{Digest, Door, DoorError, Transport, PAYLOAD_CAP};
 use super::frame::{self, Decoder, Frame, Kind};
 use super::hash;
 use super::sources::{Source, SourceError};
 use super::writer::{Outcome, Writer};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Weak};
+use tokio::time::Instant;
 
 /// A stream read back and verified against Engram's digest.
 pub struct ReadBack {
@@ -28,75 +30,105 @@ pub async fn read_stream<T: Transport + ?Sized>(
     container: &str,
     sink: impl FnMut(Frame) -> Result<(), String>,
 ) -> Result<ReadBack, Outcome> {
-    let (read, decoder, _) = read_frames(door, container, sink).await?;
-    decoder
+    let digest = stream_digest(door, container).await?;
+    let mut read = FrameRead::from_floor(digest)?;
+    read.read(door, container, sink).await?;
+    read.decoder
         .finish()
         .map_err(|error| Outcome::stop(error.code(), error.to_string()))?;
-    Ok(read)
+    Ok(ReadBack {
+        end: read.digest.end,
+        floor: read.digest.floor,
+        state: read.state,
+    })
 }
 
-/// Verify all durable bytes, retaining the incomplete tail and the hash state just
-/// before it. Only cursor recovery may use an incomplete frame.
-async fn read_frames<T: Transport + ?Sized>(
+async fn stream_digest<T: Transport + ?Sized>(
     door: &Door<T>,
     container: &str,
-    mut sink: impl FnMut(Frame) -> Result<(), String>,
-) -> Result<(ReadBack, Decoder, hash::State), Outcome> {
-    let digest = door
-        .digest(container, None)
+) -> Result<Digest, Outcome> {
+    door.digest(container, None)
         .await
-        .map_err(|error| Outcome::refused("session.digest", error))?;
-    let mut state = hash::from_midstate(&digest.midstate, digest.floor)
-        .map_err(|error| Outcome::stop("agent_stream_midstate_invalid", error.to_string()))?;
-    let mut boundary_state = state.clone();
-    let mut decoder = Decoder::new(digest.floor);
-    let mut from = digest.floor;
-    while from < digest.end {
-        let limit = (digest.end - from).min(PAYLOAD_CAP as u64);
-        let page = door
-            .read(container, from, limit)
-            .await
-            .map_err(|error| Outcome::refused("session.read", error))?;
-        if page.bytes.is_empty() {
-            return Err(Outcome::Retry(DoorError::new(
-                "unavailable",
-                "a read page made no progress",
-            )));
-        }
-        for frame in decoder
-            .feed(&page.bytes)
-            .map_err(|error| Outcome::stop(error.code(), error.to_string()))?
-        {
-            sink(frame).map_err(|why| Outcome::stop("agent_stream_replay_refused", why))?;
-        }
-        // A newly completed frame ends in this page. Keep a hash there in case
-        // Engram later loses the following, incomplete frame.
-        let boundary = decoder.offset().saturating_sub(from) as usize;
-        if boundary != 0 {
-            state.update(&page.bytes[..boundary]);
-            boundary_state = state.clone();
-        }
-        state.update(&page.bytes[boundary..]);
-        from = page.end_offset;
+        .map_err(|error| Outcome::refused("session.digest", error))
+}
+
+/// A read pinned to one digest. Only cursor recovery can keep an incomplete frame.
+struct FrameRead {
+    digest: Digest,
+    start: u64,
+    state: hash::State,
+    boundary_state: hash::State,
+    decoder: Decoder,
+    pages: u64,
+}
+
+impl FrameRead {
+    fn from_floor(digest: Digest) -> Result<Self, Outcome> {
+        let state = hash::from_midstate(&digest.midstate, digest.floor)
+            .map_err(|error| Outcome::stop("agent_stream_midstate_invalid", error.to_string()))?;
+        Ok(Self::at(digest, state))
     }
-    if state.hex() != digest.digest {
-        return Err(Outcome::stop(
-            "agent_stream_read_digest_mismatch",
-            format!(
-                "the bytes read through {} don't match Engram's digest",
-                digest.end
-            ),
-        ));
-    }
-    Ok((
-        ReadBack {
-            end: digest.end,
-            floor: digest.floor,
+
+    fn at(digest: Digest, state: hash::State) -> Self {
+        let start = state.len();
+        Self {
+            digest,
+            start,
+            boundary_state: state.clone(),
             state,
-        },
-        decoder,
-        boundary_state,
-    ))
+            decoder: Decoder::new(start),
+            pages: 0,
+        }
+    }
+
+    async fn read<T: Transport + ?Sized>(
+        &mut self,
+        door: &Door<T>,
+        container: &str,
+        mut sink: impl FnMut(Frame) -> Result<(), String>,
+    ) -> Result<(), Outcome> {
+        while self.state.len() < self.digest.end {
+            let from = self.state.len();
+            let limit = (self.digest.end - from).min(PAYLOAD_CAP as u64);
+            let page = door
+                .read(container, from, limit)
+                .await
+                .map_err(|error| Outcome::refused("session.read", error))?;
+            if page.stream_end < self.digest.end {
+                // A shortened stream no longer holds the digest we are reading towards.
+                return Err(Outcome::Retry(DoorError::new(
+                    "unavailable",
+                    "Engram's stream shortened during read-back",
+                )));
+            }
+            for frame in self
+                .decoder
+                .feed(&page.bytes)
+                .map_err(|error| Outcome::stop(error.code(), error.to_string()))?
+            {
+                sink(frame).map_err(|why| Outcome::stop("agent_stream_replay_refused", why))?;
+            }
+            // Save the last complete frame's hash in case Engram loses the incomplete tail.
+            let boundary = self.decoder.offset().saturating_sub(from) as usize;
+            if boundary != 0 {
+                self.state.update(&page.bytes[..boundary]);
+                self.boundary_state = self.state.clone();
+            }
+            self.state.update(&page.bytes[boundary..]);
+            self.pages += 1;
+            tokio::task::yield_now().await;
+        }
+        if self.state.hex() != self.digest.digest {
+            return Err(Outcome::stop(
+                "agent_stream_read_digest_mismatch",
+                format!(
+                    "the bytes read through {} don't match Engram's digest",
+                    self.digest.end
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// What a stream's frames rebuild.
@@ -127,58 +159,25 @@ impl Replay {
             }
             Kind::SessionInfo => self.info = Some(frame.payload),
             Kind::RecordPut => {
-                #[derive(serde::Deserialize)]
-                struct Id {
-                    id: String,
-                }
-                let id = serde_json::from_slice::<Id>(&frame.payload)
-                    .map_err(|error| format!("record_put frame at {}: {error}", frame.start))?
-                    .id;
+                let id = put_id(&frame)?;
                 self.put(id, frame.payload);
             }
             Kind::RecordRemove => {
-                #[derive(serde::Deserialize)]
-                struct Ids {
-                    ids: Vec<String>,
-                }
-                let ids = serde_json::from_slice::<Ids>(&frame.payload)
-                    .map_err(|error| format!("record_remove frame at {}: {error}", frame.start))?
-                    .ids;
-                let gone: BTreeSet<String> = ids.into_iter().collect();
+                let gone: BTreeSet<String> = removed_ids(&frame)?.into_iter().collect();
                 self.records.retain(|(id, _)| !gone.contains(id));
                 self.reindex();
             }
             Kind::Blob => {
-                #[derive(serde::Deserialize)]
-                struct Blob {
-                    hash: String,
-                }
-                let blob = serde_json::from_slice::<Blob>(&frame.payload)
-                    .map_err(|error| format!("blob frame at {}: {error}", frame.start))?;
-                self.blobs.insert(blob.hash);
+                self.blobs.insert(blob_hash(&frame)?);
             }
             Kind::RecordSnapshot => {
-                #[derive(serde::Deserialize)]
-                struct Snapshot<'a> {
-                    #[serde(borrow)]
-                    info: &'a serde_json::value::RawValue,
-                    #[serde(borrow)]
-                    messages: Vec<&'a serde_json::value::RawValue>,
-                }
-                let snapshot =
-                    serde_json::from_slice::<Snapshot<'_>>(&frame.payload).map_err(|error| {
-                        format!("record_snapshot frame at {}: {error}", frame.start)
-                    })?;
+                let snapshot = snapshot(&frame)?;
                 self.info = Some(snapshot.info.get().as_bytes().to_vec());
                 self.records.clear();
                 self.index.clear();
                 self.blobs.clear();
                 for message in snapshot.messages {
-                    #[derive(serde::Deserialize)]
-                    struct Id {
-                        id: String,
-                    }
-                    let id = serde_json::from_str::<Id>(message.get())
+                    let id = serde_json::from_str::<RecordId>(message.get())
                         .map_err(|error| format!("record_snapshot message: {error}"))?
                         .id;
                     self.put(id, message.get().as_bytes().to_vec());
@@ -215,6 +214,50 @@ impl Replay {
             .map(|(at, (id, _))| (id.clone(), at))
             .collect();
     }
+}
+
+#[derive(serde::Deserialize)]
+struct RecordId {
+    id: String,
+}
+
+fn put_id(frame: &Frame) -> Result<String, String> {
+    serde_json::from_slice::<RecordId>(&frame.payload)
+        .map(|record| record.id)
+        .map_err(|error| format!("record_put frame at {}: {error}", frame.start))
+}
+
+fn removed_ids(frame: &Frame) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Ids {
+        ids: Vec<String>,
+    }
+    serde_json::from_slice::<Ids>(&frame.payload)
+        .map(|removed| removed.ids)
+        .map_err(|error| format!("record_remove frame at {}: {error}", frame.start))
+}
+
+fn blob_hash(frame: &Frame) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Blob {
+        hash: String,
+    }
+    serde_json::from_slice::<Blob>(&frame.payload)
+        .map(|blob| blob.hash)
+        .map_err(|error| format!("blob frame at {}: {error}", frame.start))
+}
+
+#[derive(serde::Deserialize)]
+struct Snapshot<'a> {
+    #[serde(borrow)]
+    info: &'a serde_json::value::RawValue,
+    #[serde(borrow)]
+    messages: Vec<&'a serde_json::value::RawValue>,
+}
+
+fn snapshot(frame: &Frame) -> Result<Snapshot<'_>, String> {
+    serde_json::from_slice(&frame.payload)
+        .map_err(|error| format!("record_snapshot frame at {}: {error}", frame.start))
 }
 
 /// Check a cursor against Engram: `Done` when Engram's end and digest are ours, `Rewound`
@@ -258,42 +301,273 @@ pub(crate) async fn verify<T: Transport + ?Sized>(
     }
 }
 
-/// Stand the cursor at Engram's verified end. Rebuild the producer's position from
-/// complete frames, and recover a partial file frame only if the source still matches.
-pub(crate) async fn reread<T: Transport + ?Sized>(
+/// Only what the producer needs to resume: a file hash and window, or the active record
+/// versions and their metadata. Recovery doesn't need to retain the frame payloads.
+#[derive(Default)]
+struct CursorReplay {
+    file: hash::State,
+    window: Vec<u8>,
+    puts: HashMap<String, Put>,
+    info: Option<String>,
+    blobs: BTreeSet<String>,
+    snapshot_at: u64,
+}
+
+impl CursorReplay {
+    fn seed(
+        cursors: &Cursors,
+        cursor: &Cursor,
+        source: &Source,
+    ) -> Result<Option<Self>, crate::Error> {
+        match (&cursor.position, source) {
+            (
+                Position::File {
+                    offset,
+                    prefix,
+                    window,
+                },
+                Source::File { path },
+            ) => {
+                let Ok(file) = hash::load(prefix) else {
+                    return Ok(None);
+                };
+                let tail = || -> std::io::Result<Vec<u8>> {
+                    let start = offset.saturating_sub(WINDOW);
+                    let mut tail = vec![0; (offset - start) as usize];
+                    if !tail.is_empty() {
+                        let mut local = std::fs::File::open(path)?;
+                        local.seek(SeekFrom::Start(start))?;
+                        local.read_exact(&mut tail)?;
+                    }
+                    Ok(tail)
+                };
+                Ok(tail()
+                    .ok()
+                    .filter(|tail| file.len() == *offset && hash::digest_hex(tail) == *window)
+                    .map(|window| Self {
+                        file,
+                        window,
+                        ..Self::default()
+                    }))
+            }
+            (
+                Position::Records {
+                    count,
+                    info,
+                    since_snapshot,
+                    blobs,
+                    ..
+                },
+                Source::Records { .. },
+            ) => {
+                let puts = cursors.active_puts(&cursor.session_ref)?;
+                Ok((puts.len() as u64 == *count).then(|| Self {
+                    puts,
+                    info: info.clone(),
+                    blobs: blobs.clone(),
+                    snapshot_at: cursor.end.saturating_sub(*since_snapshot),
+                    ..Self::default()
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn apply(&mut self, frame: Frame) -> Result<(), String> {
+        match frame.kind {
+            Kind::Header => {
+                serde_json::from_slice::<Value>(&frame.payload)
+                    .map_err(|error| format!("header frame: {error}"))?;
+            }
+            Kind::SessionInfo => self.info = Some(hash::digest_hex(&frame.payload)),
+            Kind::RecordPut => self.put(put_id(&frame)?, &frame.payload),
+            Kind::RecordRemove => {
+                for id in removed_ids(&frame)? {
+                    self.puts.remove(&id);
+                }
+            }
+            Kind::Blob => {
+                self.blobs.insert(blob_hash(&frame)?);
+            }
+            Kind::RecordSnapshot => {
+                let snapshot = snapshot(&frame)?;
+                self.info = Some(hash::digest_hex(snapshot.info.get().as_bytes()));
+                self.puts.clear();
+                self.blobs.clear();
+                self.snapshot_at = frame.start;
+                for message in snapshot.messages {
+                    let id = serde_json::from_str::<RecordId>(message.get())
+                        .map_err(|error| format!("record_snapshot message: {error}"))?
+                        .id;
+                    self.put(id, message.get().as_bytes());
+                }
+            }
+            Kind::FileAppend | Kind::FileSnapshot => {
+                if frame.kind == Kind::FileSnapshot {
+                    self.file = hash::State::default();
+                    self.window.clear();
+                    self.snapshot_at = frame.start;
+                }
+                self.file.update(&frame.payload);
+                let tail = &frame.payload[frame.payload.len().saturating_sub(WINDOW as usize)..];
+                let drop = (self.window.len() + tail.len()).saturating_sub(WINDOW as usize);
+                self.window.drain(..drop);
+                self.window.extend_from_slice(tail);
+            }
+            Kind::RunnerState => {}
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, id: String, payload: &[u8]) {
+        let put = Put {
+            id: id.clone(),
+            bytes: payload.len() as u64,
+            digest: hash::digest_hex(payload),
+        };
+        self.puts.insert(id, put);
+    }
+}
+
+/// In-memory recovery progress. Until the pinned digest matches, none of it reaches the cursor.
+pub(super) struct Recovery {
+    read: FrameRead,
+    replay: CursorReplay,
+    mode: &'static str,
+    started: Instant,
+}
+
+impl Recovery {
+    async fn start<T: Transport + ?Sized>(
+        writer: &Writer<T>,
+        cursor: &Cursor,
+        source: &Source,
+    ) -> Result<Self, Outcome> {
+        let started = Instant::now();
+        let digest = stream_digest(&writer.door, &cursor.container).await?;
+        let boundary =
+            digest.end > cursor.end && digest.floor <= cursor.end && cursor.partial.is_none();
+        let saved = if boundary {
+            hash::load(&cursor.hash)
+                .ok()
+                .filter(|state| state.len() == cursor.end)
+        } else {
+            None
+        };
+        if let Some(state) = saved {
+            let (cursors, cursor, source) =
+                (writer.cursors.clone(), cursor.clone(), source.clone());
+            let seed =
+                tokio::task::spawn_blocking(move || CursorReplay::seed(&cursors, &cursor, &source))
+                    .await
+                    .map_err(recovery_unavailable)?
+                    .map_err(recovery_unavailable)?;
+            if let Some(replay) = seed {
+                return Ok(Self {
+                    read: FrameRead::at(digest, state),
+                    replay,
+                    mode: "forward",
+                    started,
+                });
+            }
+        }
+        let replay = CursorReplay {
+            snapshot_at: digest.floor,
+            ..CursorReplay::default()
+        };
+        Ok(Self {
+            read: FrameRead::from_floor(digest)?,
+            replay,
+            mode: "full",
+            started,
+        })
+    }
+
+    fn log(&self, cursor: &Cursor, outcome: &Outcome) {
+        tracing::info!(target: "agent_streams", session = %cursor.session_ref, mode = self.mode,
+            from = self.read.start, to = self.read.digest.end, pages = self.read.pages,
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            stop_code = match outcome { Outcome::Stop { code, .. } => code.as_str(), _ => "" },
+            "stream read-back recovery finished");
+    }
+}
+
+fn recovery_unavailable(error: impl std::fmt::Display) -> Outcome {
+    Outcome::Retry(DoorError::new("unavailable", error.to_string()))
+}
+
+/// Stand the cursor at Engram's verified end, retaining progress on a retryable refusal.
+pub(super) async fn reread<T: Transport + ?Sized>(
     writer: &Writer<T>,
     cursor: &mut Cursor,
     source: &Source,
+    recovery: &mut Option<Box<Recovery>>,
 ) -> Outcome {
     let offsets = match writer.door.offsets(&cursor.container).await {
         Ok(offsets) => offsets,
-        Err(error) => return Outcome::refused("session.offsets", error),
-    };
-    let mut replay = Replay::default();
-    let (read, decoder, boundary_state) =
-        match read_frames(&writer.door, &cursor.container, |frame| replay.apply(frame)).await {
-            Ok(read) => read,
-            Err(outcome) => return outcome,
-        };
-    let since_snapshot = read.end - replay.snapshot_at.unwrap_or(read.floor);
-    let (position, puts) = match source {
-        Source::File { .. } => {
-            let mut state = hash::State::default();
-            state.update(&replay.file);
-            let tail = replay.file.len().saturating_sub(WINDOW as usize);
-            (
-                Position::File {
-                    offset: replay.file.len() as u64,
-                    prefix: hash::save(&state),
-                    window: hash::digest_hex(&replay.file[tail..]),
-                },
-                Vec::new(),
-            )
+        Err(error) => {
+            let outcome = Outcome::refused("session.offsets", error);
+            if matches!(outcome, Outcome::Stop { .. }) {
+                if let Some(progress) = recovery.take() {
+                    progress.log(cursor, &outcome);
+                }
+            }
+            return outcome;
         }
+    };
+    if recovery
+        .as_ref()
+        .is_some_and(|progress| offsets.durable_offset < progress.read.digest.end)
+    {
+        // A lost suffix invalidates the target digest, not a page timeout.
+        *recovery = None;
+    }
+    if recovery.is_none() {
+        match Recovery::start(writer, cursor, source).await {
+            Ok(progress) => *recovery = Some(Box::new(progress)),
+            Err(outcome) => return outcome,
+        }
+    }
+    let progress = recovery.as_mut().expect("recovery initialized");
+    let outcome = match progress
+        .read
+        .read(&writer.door, &cursor.container, |frame| {
+            progress.replay.apply(frame)
+        })
+        .await
+    {
+        Ok(()) => finish_recovery(writer, cursor, source, progress, offsets.covered()).await,
+        Err(outcome) => outcome,
+    };
+    if !matches!(outcome, Outcome::Retry(_)) {
+        progress.log(cursor, &outcome);
+        *recovery = None;
+    }
+    outcome
+}
+
+async fn finish_recovery<T: Transport + ?Sized>(
+    writer: &Writer<T>,
+    cursor: &mut Cursor,
+    source: &Source,
+    progress: &Recovery,
+    covered: u64,
+) -> Outcome {
+    let Recovery { read, replay, .. } = progress;
+    let end = read.digest.end;
+    let (position, puts) = match source {
+        Source::File { .. } => (
+            Position::File {
+                offset: replay.file.len(),
+                prefix: hash::save(&replay.file),
+                window: hash::digest_hex(&replay.window),
+            },
+            Vec::new(),
+        ),
         Source::Records {
             database, native, ..
         } => {
-            let puts = record_index(&replay);
+            let puts: Vec<Put> = replay.puts.values().cloned().collect();
             let digests: HashMap<String, String> = puts
                 .iter()
                 .map(|put| (put.id.clone(), put.digest.clone()))
@@ -308,29 +582,29 @@ pub(crate) async fn reread<T: Transport + ?Sized>(
                     seq,
                     time_updated,
                     count: puts.len() as u64,
-                    info: replay.info.as_deref().map(hash::digest_hex),
-                    since_snapshot,
+                    info: replay.info.clone(),
+                    since_snapshot: end - replay.snapshot_at,
                     blobs: replay.blobs.clone(),
                 },
                 puts,
             )
         }
     };
-    let boundary = decoder.offset();
-    let partial = match recover_partial(source, &position, cursor.partial.as_ref(), decoder).await {
-        Ok(partial) => partial,
-        Err(outcome) => return outcome,
-    };
+    let partial =
+        match recover_partial(source, &position, cursor.partial.as_ref(), &read.decoder).await {
+            Ok(partial) => partial,
+            Err(outcome) => return outcome,
+        };
     let mut next = cursor.clone();
-    next.end = read.end;
+    next.end = end;
     next.hash = hash::save(&read.state);
     next.position = position.clone();
     next.unconfirmed = vec![Unconfirmed {
-        end: boundary,
-        hash: hash::save(&boundary_state),
+        end: read.decoder.offset(),
+        hash: hash::save(&read.boundary_state),
         position,
     }];
-    next.cloud = offsets.covered().min(read.end);
+    next.cloud = covered.min(end);
     next.forget_uncovered_fill();
     next.partial = partial;
     next.retention = None;
@@ -340,8 +614,6 @@ pub(crate) async fn reread<T: Transport + ?Sized>(
             format!("cursor write failed: {error}"),
         ));
     }
-    tracing::warn!(target: "agent_streams", session = %cursor.session_ref, from = cursor.end, to = read.end,
-        "a stream's cursor now stands at Engram's end, read back and verified");
     *cursor = next;
     Outcome::Done
 }
@@ -350,7 +622,7 @@ async fn recover_partial(
     source: &Source,
     position: &Position,
     known: Option<&Partial>,
-    decoder: Decoder,
+    decoder: &Decoder,
 ) -> Result<Option<Partial>, Outcome> {
     let Err(truncated) = decoder.finish() else {
         return Ok(None);
@@ -369,15 +641,9 @@ async fn recover_partial(
     }
     let path = path.clone();
     let position = position.clone();
+    let admitted = decoder.tail()[frame::HEADER_LEN..].to_vec();
     let partial = tokio::task::spawn_blocking(move || {
-        super::files::recover_partial(
-            &path,
-            &position,
-            start,
-            kind,
-            len,
-            &decoder.tail()[frame::HEADER_LEN..],
-        )
+        super::files::recover_partial(&path, &position, start, kind, len, &admitted)
     })
     .await
     .map_err(|error| Outcome::Retry(DoorError::new("unavailable", error.to_string())))?;

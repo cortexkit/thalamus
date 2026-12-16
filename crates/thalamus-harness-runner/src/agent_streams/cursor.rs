@@ -577,6 +577,27 @@ impl Cursors {
         Ok(())
     }
 
+    /// The active record versions at the saved cursor, used to replay a recovered suffix.
+    pub(crate) fn active_puts(&self, session_ref: &str) -> Result<HashMap<String, Put>, Error> {
+        Ok(self.store.with_read(|conn| {
+            conn.prepare_cached(&format!(
+                "SELECT record_id, bytes, digest FROM {}
+                 WHERE session_ref = ?1 AND removed_at IS NULL",
+                self.ids
+            ))?
+            .query_map([session_ref], |row| {
+                let id: String = row.get(0)?;
+                let put = Put {
+                    id: id.clone(),
+                    bytes: row.get::<_, i64>(1)? as u64,
+                    digest: row.get(2)?,
+                };
+                Ok((id, put))
+            })?
+            .collect()
+        })?)
+    }
+
     /// The SHA-256 of the active record versions among the IDs under review.
     pub(crate) fn digests(
         &self,
