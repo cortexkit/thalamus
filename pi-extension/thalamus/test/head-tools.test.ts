@@ -115,6 +115,22 @@ test("delivered tool errors set Pi's flag without replacing result content", asy
   assert.deepEqual(await execute(), { content, details: undefined, isError: true });
 });
 
+test("a module-cancelled Pi tool returns an error with an unknown-outcome message", async () => {
+  const r = rig({ toolConnection: fake<HeadSession["connection"]>({
+    tool: async () => ({ pending: true }),
+    waitTool: async () => ({ result: { outcome: "cancelled" } }),
+    outageMs: () => 0,
+    setToolOrder: () => {},
+  }) });
+  await r.start();
+  const result = await r.definitions.get("read")!.execute("c1", {}, undefined, undefined, r.ctx);
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.content, [{
+    type: "text",
+    text: "The call was cancelled before it finished, so it may have run partly or fully. Check its effects before repeating it.",
+  }]);
+});
+
 test("an object without properties is registered and verified as a no-argument tool", async () => {
   const input = { type: "object", additionalProperties: false };
   const submit = { ...tool("submit_result"), input_schema: { type: "object" } };

@@ -980,6 +980,9 @@ export function createThalamus({
           if (reply?.accepted === false) throw failure(reply.reason ?? "tool_refused");
           const outcome = reply?.result;
           if (outcome?.outcome === "completed") return completedToolResult(outcome.result);
+          if (outcome?.outcome === "cancelled" && !context?.signal?.aborted) {
+            throw Object.assign(new Error("The call was cancelled before it finished, so it may have run partly or fully. Check its effects before repeating it."), outcome);
+          }
           if (outcome?.outcome === "outcome_unknown" && outcome.code === "provider_route_closed") {
             throw Object.assign(new Error("The connection to the tool provider closed during the call. Its outcome is unknown; check its effects before repeating it."), outcome);
           }

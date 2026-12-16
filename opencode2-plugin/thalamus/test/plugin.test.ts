@@ -1316,6 +1316,22 @@ test("a tool call still running in the module is asked for again until it settle
   assert.equal(cancel?.body.call_key, "msg_2/call_2");
 });
 
+test("a module-cancelled OpenCode tool fails with an unknown-outcome message and keeps its metadata", async () => {
+  const ctx = context();
+  const outcome = { outcome: "cancelled", code: "host_replaced" };
+  const endpoint = module({
+    "/oc2/surface": plan,
+    "/oc2/tools/execute": { pending: true },
+    "/oc2/tools/wait": { result: outcome },
+  });
+  await createThalamus({ call: endpoint.call }).prompt(ctx, delivered());
+  const board = ctx.registered.get(registryKey("board"))!;
+  await assert.rejects(board.execute({}, { sessionID: "ses_1", id: "call_1", messageID: "msg_1" }), {
+    ...outcome,
+    message: "The call was cancelled before it finished, so it may have run partly or fully. Check its effects before repeating it.",
+  });
+});
+
 test("a held call waits as long as its own session's plan allows, whichever session registered the tool last", async () => {
   const ctx = context();
   // Two sessions' plans offer `board` with different reply limits: an hour for the

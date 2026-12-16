@@ -292,6 +292,12 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
               if (reply?.run_over === true && turn) turn.over = true;
               return piResult(outcome.result);
             }
+            if (outcome?.outcome === "cancelled" && !signal?.aborted) {
+              return piResult({
+                output: "The call was cancelled before it finished, so it may have run partly or fully. Check its effects before repeating it.",
+                isError: true,
+              });
+            }
             // The call ended without a result. Pi records the throw as a failed call,
             // and the model reads this text as the error result.
             if (outcome?.outcome === "provider_unavailable") throw new Error(`provider_unavailable: ${tool.module_id ?? "unknown"}`);
