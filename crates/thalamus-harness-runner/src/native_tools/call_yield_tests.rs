@@ -78,6 +78,10 @@ impl Yielding {
     /// A terminal late result for call `key`, in the harness module's custody under the
     /// test scope, as core would publish it once the handed-back work finished.
     fn finish(&self, key: &str, text: &str) {
+        self.finish_with_result(key, json!({"content": [{"type": "text", "text": text}]}));
+    }
+
+    fn finish_with_result(&self, key: &str, result: Value) {
         let mut late = self.late.lock().unwrap();
         let event = format!("event-{}", late.len() + 1);
         late.push(
@@ -91,7 +95,7 @@ impl Yielding {
                 event,
                 100,
             )
-            .with_result(json!({"content": [{"type": "text", "text": text}]})),
+            .with_result(result),
         );
     }
 }
@@ -770,6 +774,83 @@ fn the_notice_text_is_pinned() {
         "<system-reminder>\n[HANDED-BACK CALL FINISHED]\nThe `room_wait` call e1/call_2 was \
          handed back early so a new message could go in. It kept running, and has now \
          ended with an error:\n\nThe call never ran.\n</system-reminder>"
+    );
+}
+
+async fn late_notice_for(result: Value) -> String {
+    let rig = rig(Yielding::new(Answer::Accepted)).await;
+    let key = "msg_1/call_1";
+    let call = rig.start(key).await;
+    rig.hand_back().await;
+    assert!(matches!(call.await.unwrap(), Outcome::Completed { .. }));
+    rig.yielding.finish_with_result(key, result);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !rig.log.noticed.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the late result never reached the session");
+    let notices = rig.notices.0.lock().unwrap();
+    assert_eq!(notices.len(), 1);
+    notices[0].1.text.clone()
+}
+
+async fn assert_late_notice_discards(result: Value) {
+    let notice = late_notice_for(result).await;
+    let (heading, body) = notice.split_once("\n\n").unwrap();
+    let body = body.strip_suffix("\n</system-reminder>").unwrap();
+    assert!(
+        body.len() <= 65_536,
+        "late notice exposed {} bytes of result text",
+        body.len()
+    );
+    assert!(heading.ends_with("has now ended with an error:"));
+    assert_eq!(
+        body,
+        cortexkit_role_llm_runner::tool_result_limit::OUTPUT_DISCARDED
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_notice_limit_counts_the_newline_between_text_parts() {
+    assert_late_notice_discards(json!({"content": [
+        {"type": "text", "text": "a".repeat(32_768)},
+        {"type": "text", "text": "b".repeat(32_768)},
+    ]}))
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_notice_limit_counts_the_image_omission_label() {
+    assert_late_notice_discards(json!({"content": [
+        {"type": "text", "text": "x".repeat(65_535)},
+        {"type": "image", "data": "AA==", "mimeType": "image/png", "width": 1, "height": 1},
+    ]}))
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_notice_limit_counts_json_escaping_and_quotes() {
+    assert_late_notice_discards(json!("\n".repeat(32_768))).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_notice_limit_preserves_the_rendered_text_when_it_fits() {
+    let notice = late_notice_for(
+        json!({"output": "not the notice text", "result": {"content": [
+            {"type": "text", "text": "café"},
+            {"type": "image", "data": "AA==", "mimeType": "image/png", "width": 1, "height": 1},
+            {"type": "text", "text": "done"},
+        ]}}),
+    )
+    .await;
+    assert_eq!(
+        notice,
+        "<system-reminder>\n[HANDED-BACK CALL FINISHED]\nThe `work` call msg_1/call_1 was handed \
+         back early so a new message could go in. It kept running, and has now \
+         finished; this is its result:\n\ncafé\n[image content omitted]\ndone\n\
+         </system-reminder>"
     );
 }
 

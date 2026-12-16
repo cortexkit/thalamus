@@ -59,3 +59,31 @@ pub(crate) fn visible_parts(parts: &[Value]) -> impl Iterator<Item = Part<'_>> {
         _ => None,
     })
 }
+
+pub(crate) fn notice_text_bytes(reply: &Value) -> usize {
+    // The notice adds separators, omission labels, or JSON escaping that the
+    // tool adapters need not render. Count the notice's own result text.
+    render_notice_result(reply).1.len()
+}
+
+/// A notice uses the `result` field when present, otherwise the whole reply. It joins
+/// text parts with newlines, names other parts by type, and shows bodies without
+/// content lists as JSON.
+pub(crate) fn render_notice_result(reply: &Value) -> (bool, String) {
+    let body = reply.get("result").unwrap_or(reply);
+    let text = match body["content"].as_array() {
+        Some(parts) => parts
+            .iter()
+            .map(|part| match part["text"].as_str() {
+                Some(text) if part["type"] == "text" => text.to_owned(),
+                _ => format!(
+                    "[{} content omitted]",
+                    part["type"].as_str().unwrap_or("unknown")
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => body.to_string(),
+    };
+    (body["isError"] == true, text)
+}

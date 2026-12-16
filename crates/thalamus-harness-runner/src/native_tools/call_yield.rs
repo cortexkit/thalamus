@@ -627,48 +627,16 @@ pub(crate) fn notice_text(tool: &str, call_key: &str, outcome: &Outcome) -> Stri
 }
 
 fn bounded_notice(outcome: Outcome) -> Outcome {
-    use cortexkit_role_tool_provider::result;
-
-    // A notice reads the inner body and does not prefer the output alias, unlike
-    // a result returned to the calling tool. Keep the provider-format measure here.
-    bounded_as(outcome, |reply| {
-        let body = reply.get("result").unwrap_or(reply);
-        match serde_json::from_value::<result::ToolResult>(body.clone()) {
-            Ok(decoded) => result::model_visible_bytes(&decoded),
-            Err(_) => result::legacy_model_visible_bytes(body),
-        }
-    })
+    bounded_as(outcome, tool_result::notice_text_bytes)
 }
 
 fn notice_content(outcome: &Outcome) -> (bool, String) {
     match outcome {
-        Outcome::Completed { result } => {
-            let body = result.get("result").unwrap_or(result);
-            (body["isError"] == true, content_text(body))
-        }
+        Outcome::Completed { result } => tool_result::render_notice_result(result),
         Outcome::ProviderError { message, .. } => (true, message.clone()),
         other => (
             true,
             serde_json::to_string(other).unwrap_or_else(|_| "The call failed.".to_owned()),
         ),
-    }
-}
-
-/// A result's content as text: its text parts joined by newlines, each other part named
-/// by its type. A body with no content list is shown as its JSON.
-fn content_text(body: &Value) -> String {
-    match body["content"].as_array() {
-        Some(parts) => parts
-            .iter()
-            .map(|part| match part["text"].as_str() {
-                Some(text) if part["type"] == "text" => text.to_owned(),
-                _ => format!(
-                    "[{} content omitted]",
-                    part["type"].as_str().unwrap_or("unknown")
-                ),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        None => body.to_string(),
     }
 }
