@@ -85,6 +85,10 @@ pub struct MidRunRecord {
     /// old surface needs the specific removal message at the tool gate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<String>,
+    /// The removed catalog items, so a later apply in this run can check whether the
+    /// same item still lets the model call the tool from a program.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    former_items: std::collections::BTreeMap<String, (String, Option<String>)>,
 }
 
 /// A session advertises this at admission only when both the runner and its host can
@@ -343,9 +347,19 @@ pub struct PendingPlan {
     /// requests keep offering the old list until the change applies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<String>,
+    /// Removal instructions that differ from the plain sentence for the catalog name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) removal_texts: std::collections::BTreeMap<String, String>,
 }
 
 impl PendingPlan {
+    pub(crate) fn removal_text(&self, name: &str) -> String {
+        self.removal_texts
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| cortexkit_role_llm_runner::plan_notes::tool_removal(name))
+    }
+
     pub(super) fn reaches_view_point(&self, version: Option<u64>) -> bool {
         self.policy == ON_NEXT_VIEW && version > self.accepted_view_version
     }
@@ -357,6 +371,36 @@ impl PendingPlan {
         // metadata can set it even with identical model-facing definitions. Such a
         // change stays pending until the plan policy allows it to apply.
         changed_surfaces(self.tools_changed, self.system_changed)
+    }
+}
+
+fn removal_text(
+    name: &str,
+    offered_name: &str,
+    codemode: Option<&str>,
+    former_item: Option<(&str, &Option<String>)>,
+    selections: &[Selection],
+    arrived: bool,
+) -> String {
+    use cortexkit_role_llm_runner::plan_notes::{
+        program_only, tool_moved_to_programs, tool_removal,
+    };
+    if let Some(codemode) = codemode.filter(|_| {
+        arrived
+            && former_item.is_some_and(|(provider, preset)| {
+                selections.iter().any(|item| {
+                    item.module_id == provider
+                        && &item.preset == preset
+                        && item
+                            .params
+                            .as_ref()
+                            .is_some_and(|params| program_only(params, name))
+                })
+            })
+    }) {
+        tool_moved_to_programs(offered_name, name, codemode)
+    } else {
+        tool_removal(offered_name)
     }
 }
 
@@ -764,17 +808,31 @@ impl Runner {
         {
             return skip("already_applied_at_step");
         }
-        let removed = session
+        let earlier = session
             .change
             .mid_run
-            .iter()
-            .filter(|last| last.run_id == run_id)
+            .as_ref()
+            .filter(|last| last.run_id == run_id);
+        let removed: Vec<_> = earlier
+            .into_iter()
             .flat_map(|last| &last.removed)
             .chain(session.baseline.tool_names.iter())
             .filter(|name| !session.launch.no_tools && !pending.baseline.tool_names.contains(name))
             .cloned()
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
+            .collect();
+        let former_items = removed
+            .iter()
+            .filter_map(|name| {
+                session
+                    .registrations
+                    .iter()
+                    .find(|item| item.names.contains(name))
+                    .map(|item| (item.module_id.clone(), item.preset.clone()))
+                    .or_else(|| earlier?.former_items.get(name).cloned())
+                    .map(|item| (name.clone(), item))
+            })
             .collect();
         let applied = MidRunRecord {
             generation: pending.generation,
@@ -787,6 +845,7 @@ impl Runner {
             }
             .to_owned(),
             removed,
+            former_items,
         };
         let declared_before = billing::declared_part(&session);
         let session = self
@@ -1131,6 +1190,34 @@ impl Runner {
             .filter(|name| !offered.contains(name))
             .cloned()
             .collect();
+        let codemode = (!session.launch.no_tools
+            && offered.iter().any(|name| name.as_str() == "codemode"))
+        .then(|| self.model_tool_name(&session, "codemode"));
+        let removal_texts = removed
+            .iter()
+            .filter_map(|name| {
+                let item = session
+                    .registrations
+                    .iter()
+                    .find(|item| item.names.contains(name));
+                let arrived = item.is_some_and(|item| {
+                    admitted
+                        .tools
+                        .iter()
+                        .any(|(provider, _)| provider == &item.module_id)
+                });
+                let text = removal_text(
+                    name,
+                    &self.model_tool_name(&session, name),
+                    codemode.as_deref(),
+                    item.map(|item| (item.module_id.as_str(), &item.preset)),
+                    &admitted.selections,
+                    arrived,
+                );
+                (text != cortexkit_role_llm_runner::plan_notes::tool_removal(name))
+                    .then(|| (name.clone(), text))
+            })
+            .collect();
         let pending = PendingPlan {
             generation: request.generation,
             policy: request.policy.clone(),
@@ -1169,6 +1256,7 @@ impl Runner {
             system_note,
             system_changed,
             removed,
+            removal_texts,
         };
         let run_in_progress = !self.quiescent(&session_ref);
         if pending.policy == ON_NEXT_VIEW {
@@ -1328,6 +1416,7 @@ impl Runner {
                 system_note: None,
                 system_changed: false,
                 removed: Vec::new(),
+                removal_texts: Default::default(),
             });
         check_rung(&session, &request.policy, &pending.surfaces())?;
         if request.policy == ON_NEXT_VIEW {
@@ -2362,6 +2451,64 @@ impl Runner {
             .snapshot(session_ref, |tx| tx.lifetime())?
             .map(|lifetime| lifetime.mid_run_removed)
             .unwrap_or_default())
+    }
+
+    fn model_tool_name<'a>(
+        &self,
+        session: &SessionRecord,
+        name: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
+        self.host_for(session)
+            .map_or(name.into(), |host| host.model_tool_name(name))
+    }
+
+    pub(crate) fn applied_removal_text(&self, session: &SessionRecord, name: &str) -> String {
+        let item = session
+            .change
+            .mid_run
+            .as_ref()
+            .and_then(|last| last.former_items.get(name));
+        let codemode = (!session.launch.no_tools
+            && session
+                .baseline
+                .tool_names
+                .iter()
+                .any(|name| name == "codemode"))
+        .then(|| self.model_tool_name(session, "codemode"));
+        removal_text(
+            name,
+            &self.model_tool_name(session, name),
+            codemode.as_deref(),
+            item.map(|(provider, preset)| (provider.as_str(), preset)),
+            &session.launch.selections,
+            item.is_some_and(|(provider, _)| {
+                session
+                    .registrations
+                    .iter()
+                    .any(|item| &item.module_id == provider)
+            }),
+        )
+    }
+
+    /// The refusal for a tool removed during the active run, if the call still needs one.
+    pub fn mid_run_removal_reason(
+        &self,
+        session_ref: &str,
+        name: &str,
+    ) -> Result<Option<String>, Refusal> {
+        let session = self.store.snapshot(session_ref, |tx| {
+            if tx
+                .lifetime()?
+                .is_some_and(|lifetime| lifetime.mid_run_removed.iter().any(|tool| tool == name))
+            {
+                tx.session()
+            } else {
+                Ok(None)
+            }
+        })?;
+        Ok(session
+            .as_ref()
+            .map(|session| self.applied_removal_text(session, name)))
     }
 
     /// The run a host is starting: the one pending run whose starting prompt the host

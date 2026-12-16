@@ -412,6 +412,15 @@ async fn finish_note_run(f: &Fixture, reference: &str) {
 
 #[tokio::test]
 async fn opencode2_lists_a_pending_plan_removal_as_refused() {
+    check_pending_tool_removal(false).await;
+}
+
+#[tokio::test]
+async fn program_move_survives_replay_and_corrects_when_reach_ends_or_direct_returns() {
+    check_pending_tool_removal(true).await;
+}
+
+async fn check_pending_tool_removal(programs: bool) {
     use crate::bridge::shim_v4::Transport;
     use crate::head_tools::{HeadTools, ToolOp};
     use crate::native_tools::NoticeTarget;
@@ -419,7 +428,11 @@ async fn opencode2_lists_a_pending_plan_removal_as_refused() {
     let f = fixture();
     let binding = owner();
     let reference = binding.session_ref().unwrap();
-    let plan = worker_plan();
+    let plan = if programs {
+        program_plan(true, true)
+    } else {
+        worker_plan()
+    };
     let mut params = send("before the removal", "first");
     params["plan"] = plan.clone();
     let first = f.call(&binding, "session.send", params).await.unwrap();
@@ -474,7 +487,11 @@ async fn opencode2_lists_a_pending_plan_removal_as_refused() {
     );
     f.observe(&reference).await;
 
-    let mut changed = plan;
+    let mut changed = if programs {
+        program_plan(false, true)
+    } else {
+        plan
+    };
     changed["composition"]["providers"][0]["tools"]
         .as_array_mut()
         .unwrap()
@@ -501,7 +518,12 @@ async fn opencode2_lists_a_pending_plan_removal_as_refused() {
         .deliver_plan_note(&reference, Some(ROUTE), Some("system"))
         .await
         .unwrap();
-    let removal = "Tool \"bash\" is no longer available. Do not call it.";
+    let plain = "Tool \"bash\" is no longer available. Do not call it.";
+    let removal = if programs {
+        "Tool \"bash\" is now available only inside code programs. Call it as tools.bash from codemode, not directly."
+    } else {
+        plain
+    };
     assert_eq!(
         f.runner.listed_plan_notes(&reference).unwrap()[0].texts,
         [removal]
@@ -571,6 +593,24 @@ async fn opencode2_lists_a_pending_plan_removal_as_refused() {
     assert_eq!(refused["args"], blocked["args"]);
     assert_eq!(calls["calls"][1]["outcome"], "succeeded", "{calls}");
     assert_eq!(calls["calls"][1]["dispatched_to"], "aft", "{calls}");
+
+    if programs {
+        let before = f.runner.listed_plan_notes(&reference).unwrap();
+        refresh_note(&f, program_plan(false, false), 2, None).await;
+        note_run(&f, &reference, "reach ended").await;
+        let notes = f.runner.listed_plan_notes(&reference).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&notes[0]).unwrap(),
+            serde_json::to_vec(&before[0]).unwrap()
+        );
+        assert_eq!(notes[1].texts[0], plain);
+        finish_note_run(&f, &reference).await;
+
+        refresh_note(&f, program_plan(true, false), 3, None).await;
+        note_run(&f, &reference, "direct again").await;
+        let notes = f.runner.listed_plan_notes(&reference).unwrap();
+        assert_eq!(notes[2].texts, ["Tool \"bash\" is now available."]);
+    }
 }
 
 #[tokio::test]

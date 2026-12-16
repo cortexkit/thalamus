@@ -41,9 +41,12 @@
 //! removals are refused at the per-call gate.
 use cortexkit_compaction_view::render::PlanItem;
 use cortexkit_role_llm_runner::content_digest::sha256_hex;
-use cortexkit_role_llm_runner::plan_notes::{tool_addition, tool_removal, NOTES_UNTIL_REBUILD};
+use cortexkit_role_llm_runner::plan_notes::{
+    tool_addition, tool_moved_to_programs, tool_removal, NOTES_UNTIL_REBUILD,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 use super::session_change::{ChangeState, PendingPlan};
 use super::{Error, Refusal, RunRecord, Runner, SessionRecord};
@@ -349,6 +352,19 @@ pub struct NotedSurface {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     system: Option<String>,
     removed: Vec<String>,
+    /// Non-default removal text actually delivered, keyed by catalog name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    removal_texts: BTreeMap<String, String>,
+}
+
+/// A stored refusal or note can outlive the plan that chose its codemode alias.
+/// Extract the alias and check the whole sentence using the contract's formatter.
+pub(super) fn is_moved_removal(name: &str, program_name: &str, text: &str) -> bool {
+    text.strip_suffix(", not directly.")
+        .and_then(|text| text.rsplit_once(" from "))
+        .is_some_and(|(_, codemode)| {
+            !codemode.is_empty() && tool_moved_to_programs(name, program_name, codemode) == text
+        })
 }
 
 fn system_digest(text: Option<&str>) -> String {
@@ -385,6 +401,7 @@ pub(super) fn recover_noted_surface(session: &mut SessionRecord) {
     let mut noted = NotedSurface {
         system: Some(system_digest(session.launch.bootstrap.system.as_deref())),
         removed: Vec::new(),
+        removal_texts: BTreeMap::new(),
     };
     let pending = session.change.pending.as_ref();
     for note in &session.change.notes {
@@ -399,6 +416,15 @@ pub(super) fn recover_noted_surface(session: &mut SessionRecord) {
             for name in &pending.removed {
                 if !noted.removed.contains(name) {
                     noted.removed.push(name.clone());
+                }
+                if let Some(text) = pending
+                    .removal_texts
+                    .get(name)
+                    .filter(|text| note.texts.contains(text))
+                {
+                    noted.removal_texts.insert(name.clone(), text.clone());
+                } else if note.texts.contains(&tool_removal(name)) {
+                    noted.removal_texts.remove(name);
                 }
             }
         } else {
@@ -415,14 +441,18 @@ pub(super) fn recover_noted_surface(session: &mut SessionRecord) {
                 texts = &texts[1..];
             }
             for text in texts {
-                if let Some(name) = session
-                    .baseline
-                    .tool_names
-                    .iter()
-                    .find(|name| tool_removal(name) == *text)
+                if let Some(name) =
+                    session.baseline.tool_names.iter().find(|name| {
+                        tool_removal(name) == *text || is_moved_removal(name, name, text)
+                    })
                 {
                     if !noted.removed.contains(name) {
                         noted.removed.push(name.clone());
+                    }
+                    if is_moved_removal(name, name, text) {
+                        noted.removal_texts.insert(name.clone(), text.clone());
+                    } else {
+                        noted.removal_texts.remove(name);
                     }
                 } else {
                     noted.system = None;
@@ -621,8 +651,8 @@ pub(crate) fn check_refresh_policy(
     )
 }
 
-/// The new changes to announce: a system note if needed, newly removed tools, then
-/// restorations of still-offered tools previously announced as removed.
+/// The changes to announce: a system note if needed, new or corrected removals,
+/// then restorations of still-offered tools previously announced as removed.
 fn note_texts(change: &ChangeState, pending: &PendingPlan) -> Vec<String> {
     let mut texts = Vec::new();
     if pending_system_differs(change, pending) {
@@ -636,8 +666,15 @@ fn note_texts(change: &ChangeState, pending: &PendingPlan) -> Vec<String> {
         pending
             .removed
             .iter()
-            .filter(|name| !removed.contains(name))
-            .map(|name| tool_removal(name)),
+            .filter(|name| {
+                !removed.contains(name)
+                    || pending.removal_texts.get(*name)
+                        != change
+                            .noted
+                            .as_ref()
+                            .and_then(|noted| noted.removal_texts.get(*name))
+            })
+            .map(|name| pending.removal_text(name)),
     );
     texts.extend(
         removed
@@ -1219,11 +1256,13 @@ impl Runner {
         let noted = change.noted.get_or_insert_with(|| NotedSurface {
             system: Some(system_digest(session.launch.bootstrap.system.as_deref())),
             removed: Vec::new(),
+            removal_texts: BTreeMap::new(),
         });
         if updates_system {
             noted.system = Some(system_digest(pending.system.as_deref().map(String::as_str)));
         }
         noted.removed.clone_from(&pending.removed);
+        noted.removal_texts.clone_from(&pending.removal_texts);
         if let Some(index) = unreplayed_loss(change) {
             change.replayed_notes.extend(
                 change

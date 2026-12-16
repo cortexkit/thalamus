@@ -133,9 +133,9 @@ pub trait PlanTools: Send + Sync {
     async fn native_call_id(&self, params: &Value) -> Option<String> {
         params["_meta"][TOOL_USE_ID].as_str().map(str::to_owned)
     }
-    /// Whether this run previously offered a tool that its current plan removed.
-    fn removed_mid_run(&self, _name: &str) -> Result<bool, &'static str> {
-        Ok(false)
+    /// What to tell the model about a tool this run offered before the current plan removed it.
+    fn mid_run_removal_reason(&self, _name: &str) -> Result<Option<String>, &'static str> {
+        Ok(None)
     }
     /// The key of the call the model names `tool_use`, or the text the call is refused
     /// with, unrun. Asked before the plan is, so a call that already has a record is
@@ -949,14 +949,17 @@ impl Admitted {
             // A recorded call of a tool the plan no longer offers is still answered from
             // its record, within the default timeout.
             None if keyed.recorded => json!({"name": name}),
-            None if self.tools.removed_mid_run(name)? => {
+            None => {
+                let reason = self
+                    .tools
+                    .mid_run_removal_reason(name)?
+                    .ok_or(TOOL_NOT_SELECTED)?;
                 return Ok(PreparedCall::Answer(json!({
                     "accepted": false,
                     "code": TOOL_NOT_SELECTED,
-                    "reason": cortexkit_role_llm_runner::plan_notes::tool_removal(name),
+                    "reason": reason,
                 })));
             }
-            None => return Err(TOOL_NOT_SELECTED),
         };
         Ok(PreparedCall::Dispatch {
             call,

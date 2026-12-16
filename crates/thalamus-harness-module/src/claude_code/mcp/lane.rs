@@ -244,11 +244,10 @@ struct SessionLane {
 
 #[async_trait::async_trait]
 impl PlanTools for SessionLane {
-    fn removed_mid_run(&self, name: &str) -> Result<bool, &'static str> {
+    fn mid_run_removal_reason(&self, name: &str) -> Result<Option<String>, &'static str> {
         self.lane
             .runner
-            .mid_run_removed_tools(&self.reference)
-            .map(|removed| removed.iter().any(|tool| tool == name))
+            .mid_run_removal_reason(&self.reference, name)
             .map_err(|_| "shim_unavailable")
     }
 

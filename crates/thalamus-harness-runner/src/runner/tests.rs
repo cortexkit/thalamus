@@ -186,6 +186,34 @@ pub fn worker_plan() -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
+pub(super) fn program_plan(direct: bool, codemode: bool) -> Value {
+    let mut plan = worker_plan();
+    plan["tool_items"][0]["params"]["tools"] = json!(["bash", "edit", "read", "codemode"]);
+    let mut names = vec!["edit", "read"];
+    if direct {
+        names.insert(0, "bash");
+    }
+    if codemode {
+        names.push("codemode");
+    }
+    plan["tool_items"][0]["params"]["direct"] = json!(names);
+    let tools = plan["composition"]["providers"][0]["tools"]
+        .as_array_mut()
+        .unwrap();
+    tools.retain(|tool| names.contains(&tool["name"].as_str().unwrap()));
+    if codemode {
+        tools.insert(
+            usize::from(direct),
+            json!({"name": "codemode", "capabilities": []}),
+        );
+    }
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
 /// Wait up to `seconds` for `run_id` to reach a terminal state, reading it the way a
 /// consumer does.
 pub async fn settle(runner: &Runner, binding: &Binding, run_id: &Value, seconds: u64) -> Value {

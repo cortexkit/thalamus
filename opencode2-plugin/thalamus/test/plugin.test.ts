@@ -810,6 +810,33 @@ test("plan notes follow the user message that started their run, on every reques
   assert.deepEqual(report.plan_notes_missing, ["msg_gone"]);
 });
 
+test("OpenCode sends the program-move note and refusal verbatim", async () => {
+  const ctx = context();
+  const moved = 'Tool "board" is now available only inside code programs. Call it as tools.board from codemode, not directly.';
+  const plain = 'Tool "old" is no longer available. Do not call it.';
+  const notes = [{ after: "msg_u1", texts: [plain] }];
+  const endpoint = module({
+    "/oc2/surface": () => ({ ...plan, plan_notes: notes }),
+    "/oc2/tools/execute": { accepted: false, reason: moved },
+    "/oc2/step/rendered": {},
+  });
+  const thalamus = createThalamus({ call: endpoint.call });
+  await thalamus.prompt(ctx, delivered("ses_1"));
+  const render = async () => {
+    const event = request({ sessionID: "ses_1", tools: { board: {} }, model: { providerID: "anthropic", id: "claude-opus-5-5" },
+      messages: [{ role: "user", id: "msg_u1", content: "first" }, { role: "user", id: "msg_u2", content: "second" }] });
+    await thalamus.context(ctx, event);
+    return event.messages.filter((message) => message.role === "system").map((message) => JSON.stringify(message.content));
+  };
+  const before = await render();
+  assert.deepEqual(before, [JSON.stringify([{ type: "text", text: plain }])]);
+  notes.push({ after: "msg_u2", texts: [moved] });
+  assert.deepEqual(await render(), [...before, JSON.stringify([{ type: "text", text: moved }])]);
+
+  const board = ctx.registered.get(registryKey("board"))!;
+  await assert.rejects(board.execute({}, { sessionID: "ses_1", id: "call_1", messageID: "msg_a" }), { message: moved });
+});
+
 test("each rendered request reports its timing once, after the hook returns and without waiting on the report", async () => {
   let clock = 1_000;
   const endpoint = module({

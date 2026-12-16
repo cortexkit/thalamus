@@ -44,10 +44,13 @@ fn call(stored: &StoredCall, outcome: &str, ordinal: u64) -> RunToolCall {
     call
 }
 
-/// The tool admission gate refuses a tool removed by a pending plan with this fixed
-/// sentence. Match it against the requested tool, and only trust it without a dispatch.
+/// Match the admission gate's removal sentences against the requested tool. Only trust
+/// them without a dispatch, since a dispatched tool may return any text.
 fn plan_removal_refusal(name: &str, text: Option<&str>) -> bool {
-    text.is_some_and(|text| text == cortexkit_role_llm_runner::plan_notes::tool_removal(name))
+    text.is_some_and(|text| {
+        text == cortexkit_role_llm_runner::plan_notes::tool_removal(name)
+            || super::plan_notes::is_moved_removal(name, name, text)
+    })
 }
 
 /// The calls of a finished message the runner has ingested, at transcript `ordinal`,

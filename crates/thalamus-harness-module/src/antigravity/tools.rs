@@ -12,6 +12,10 @@ pub(super) use structured::{carries_submit_result, refused_submits, stored_submi
 
 const MCP_PREFIX: &str = "mcp_thalamus_";
 
+pub(super) fn model_tool_name(name: &str) -> String {
+    format!("{MCP_PREFIX}{name}")
+}
+
 pub(super) struct Gate {
     pub listing: Vec<Value>,
     pub ready: OnceLock<Ready>,

@@ -822,7 +822,7 @@ impl HeadTools {
         if mid_run_removed.contains(&tool) {
             return Ok(Admitted::Answer(
                 json!({"accepted": false, "code": "tool_not_selected",
-                "reason": cortexkit_role_llm_runner::plan_notes::tool_removal(&tool)}),
+                "reason": self.runner.applied_removal_text(&record, &tool)}),
             ));
         }
         // A tool a pending `notes_until_rebuild` change removes is still offered until the
@@ -830,8 +830,12 @@ impl HeadTools {
         // on with the contract's removal sentence, which the model reads as the call's
         // error (`plan_notes`).
         if removed.contains(&tool) {
+            let reason = record.change.pending.as_ref().map_or_else(
+                || cortexkit_role_llm_runner::plan_notes::tool_removal(&tool),
+                |pending| pending.removal_text(&tool),
+            );
             return Ok(Admitted::Answer(json!({"accepted": false,
-                "reason": cortexkit_role_llm_runner::plan_notes::tool_removal(&tool)})));
+                "reason": reason})));
         }
         if withheld.contains(&tool) {
             return Ok(Admitted::Answer(json!({"result": Outcome::ProviderError {

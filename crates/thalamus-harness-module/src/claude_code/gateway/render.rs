@@ -1557,6 +1557,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn program_move_note_preserves_the_old_removal_request_bytes() {
+        let launch = serde_json::to_string(LAUNCH).unwrap();
+        let first = json!({"role":"user","content":"first"});
+        let second = json!({"role":"user","content":"second"});
+        let body = format!(r#"{{"system":{launch},"messages":[{first},{second}]}}"#);
+        let plain = "Tool \"old\" is no longer available. Do not call it.";
+        let moved = "Tool \"read\" is now available only inside code programs. Call it as tools.read from codemode, not directly.";
+        let mut rendering = rendering(
+            LAUNCH,
+            vec![Note {
+                after: id(&first),
+                texts: vec![plain.into()],
+            }],
+        );
+        let (before, missing) = rendered(&body, &rendering).unwrap();
+        assert!(missing.is_empty());
+        // A system note cannot stand between two user messages, so the first note
+        // follows the first prompt inside its content instead.
+        let prior = r#"{"content":[{"type":"text","text":"first"},{"type":"text","text":"Tool \"old\" is no longer available. Do not call it."}],"role":"user"}"#;
+        assert_eq!(
+            before,
+            format!(r#"{{"system":{launch},"messages":[{prior},{second}]}}"#)
+        );
+
+        rendering.notes.push(Note {
+            after: id(&second),
+            texts: vec![moved.into()],
+        });
+        let (after, missing) = rendered(&body, &rendering).unwrap();
+        assert!(missing.is_empty());
+        let new = r#"{"role":"system","content":[{"type":"text","text":"Tool \"read\" is now available only inside code programs. Call it as tools.read from codemode, not directly."}]}"#;
+        assert_eq!(
+            after,
+            format!(r#"{{"system":{launch},"messages":[{prior},{second},{new}]}}"#)
+        );
+        assert_eq!(
+            rendered(&body, &rendering).unwrap().0.as_bytes(),
+            after.as_bytes()
+        );
+    }
+
     /// A request whose answer `msg_a` called `toolu_1`, followed by that call's result
     /// whose `content` member is `content` (or none), and then `after`, more messages.
     fn tool_step(content: Option<&str>, after: &[&str]) -> String {

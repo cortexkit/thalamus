@@ -41,12 +41,25 @@ fn text(text: &str) -> Value {
 
 #[tokio::test]
 async fn mid_run_removed_tool_returns_the_code_and_removal_sentence() {
+    check_mid_run_refusal("Tool \"bash\" is no longer available. Do not call it.").await;
+}
+
+#[tokio::test]
+async fn mid_run_removed_tool_returns_the_move_into_code_programs_sentence() {
+    check_mid_run_refusal("Tool \"bash\" is now available only inside code programs. Call it as tools.bash from codemode, not directly.").await;
+}
+
+async fn check_mid_run_refusal(reason: &'static str) {
     let hosted = hosted("claude-session-1").await;
     let served = serve().await;
     let keys = Arc::new(Keys::default());
     let token = served.server.admit(
         &hosted.session,
-        Arc::new(Without(hosted.tools(&hosted.lane, &keys), "bash", true)),
+        Arc::new(Without(
+            hosted.tools(&hosted.lane, &keys),
+            "bash",
+            Some(reason),
+        )),
     );
     assert_eq!(
         answer_of(
@@ -56,19 +69,19 @@ async fn mid_run_removed_tool_returns_the_code_and_removal_sentence() {
             bash_call("toolu_new", "deploy")
         )
         .await,
-        json!({"content": [{"type": "text", "text": "Tool \"bash\" is no longer available. Do not call it."}],
+        json!({"content": [{"type": "text", "text": reason}],
             "isError": true, "_meta": {"code": "tool_not_selected"}}),
     );
     assert_eq!(hosted.runs("bash"), 0);
 }
 
 /// A session's plan tools once a plan change dropped `tool` from its plan.
-struct Without(Arc<dyn PlanTools>, &'static str, bool);
+struct Without(Arc<dyn PlanTools>, &'static str, Option<&'static str>);
 
 #[async_trait::async_trait]
 impl PlanTools for Without {
-    fn removed_mid_run(&self, name: &str) -> Result<bool, &'static str> {
-        Ok(self.2 && self.1 == name)
+    fn mid_run_removal_reason(&self, name: &str) -> Result<Option<String>, &'static str> {
+        Ok(self.2.filter(|_| self.1 == name).map(str::to_owned))
     }
 
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
@@ -298,7 +311,7 @@ async fn a_repeated_call_key_runs_once_and_is_answered_its_stored_result() {
     // new call of the tool is refused.
     let dropped = served.server.admit(
         &hosted.session,
-        Arc::new(Without(hosted.tools(&restarted, &keys), "bash", false)),
+        Arc::new(Without(hosted.tools(&restarted, &keys), "bash", None)),
     );
     assert_eq!(
         answer_of(

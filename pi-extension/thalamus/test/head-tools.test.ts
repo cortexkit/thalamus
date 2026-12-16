@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { createHeadConnector } from "../head/connect.ts";
 import { callKey, registerPlanTools } from "../head/tools.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
@@ -342,7 +342,14 @@ for (const fault of ["outage", "undecodable reply", "module refusal"] as const) 
 // sentence, not a code. Pi writes a refused call's error message as its result, so the
 // message must be that sentence, not a protocol failure the model can't act on.
 test("a_call_refused_with_a_sentence_reaches_the_model_as_that_sentence", async (t) => {
-  const sentence = 'Tool "read" is no longer available. Do not call it.';
+  await checkRefusalSentence(t, 'Tool "read" is no longer available. Do not call it.');
+});
+
+test("Pi sends the program-move refusal verbatim", async (t) => {
+  await checkRefusalSentence(t, 'Tool "read" is now available only inside code programs. Call it as tools.read from codemode, not directly.');
+});
+
+async function checkRefusalSentence(t: TestContext, sentence: string) {
   const connection = createHeadConnector({
     link: { origin: "http://module.test", token: "a".repeat(64) },
     fetchImpl: async (url, init) => {
@@ -359,7 +366,7 @@ test("a_call_refused_with_a_sentence_reaches_the_model_as_that_sentence", async 
   await r.start();
   await assert.rejects(r.definitions.get("read").execute("c1", {}, undefined, undefined, r.ctx),
     { code: "tool_refused", message: sentence });
-});
+}
 
 // A call's own reply limit counts only time the module could answer: a call the module
 // still runs (`pending`) across an outage is not ended by its limit while the outage

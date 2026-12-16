@@ -498,6 +498,75 @@ async fn mid_run_does_not_install_a_catalog_only_offer() {
 }
 
 #[tokio::test]
+async fn mid_run_applied_program_move_refuses_with_program_instructions() {
+    use crate::runner::tests::program_plan;
+
+    let f = fixture();
+    let run = active(&f, program_plan(true, true)).await;
+    refresh(&f, program_plan(false, true), rungs::ON_HISTORY_REBUILD).await;
+    assert!(run.apply(&f, Riding::History).await.is_some());
+    assert_eq!(
+        f.runner.mid_run_removal_reason(&run.reference, "bash").unwrap().as_deref(),
+        Some("Tool \"bash\" is now available only inside code programs. Call it as tools.bash from codemode, not directly.")
+    );
+    assert_eq!(
+        f.runner
+            .mid_run_removal_reason(&run.reference, "codemode")
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn program_move_uses_the_offered_aliases_only_for_the_same_arrived_item() {
+    let mut selection: Selection = serde_json::from_value(json!({
+        "module_id": "provider-a", "preset": "selected",
+        "params": {"tools": ["lookup"], "direct": []}
+    }))
+    .unwrap();
+    let preset = Some("selected".into());
+    let reason = |item: &Selection, arrived, codemode| {
+        removal_text(
+            "lookup",
+            "mcp_lookup",
+            codemode,
+            Some(("provider-a", &preset)),
+            std::slice::from_ref(item),
+            arrived,
+        )
+    };
+    assert_eq!(reason(&selection, true, Some("mcp_codemode")),
+        "Tool \"mcp_lookup\" is now available only inside code programs. Call it as tools.lookup from mcp_codemode, not directly.");
+
+    let plain = "Tool \"mcp_lookup\" is no longer available. Do not call it.";
+    assert_eq!(reason(&selection, true, None), plain);
+    assert_eq!(reason(&selection, false, Some("mcp_codemode")), plain);
+    selection.preset = None;
+    assert_eq!(reason(&selection, true, Some("mcp_codemode")), plain);
+    selection.preset = preset.clone();
+    selection.module_id = "provider-b".into();
+    assert_eq!(reason(&selection, true, Some("mcp_codemode")), plain);
+    selection.module_id = "provider-a".into();
+    selection
+        .params
+        .as_mut()
+        .unwrap()
+        .insert("direct".into(), json!(["lookup"]));
+    assert_eq!(reason(&selection, true, Some("mcp_codemode")), plain);
+    selection
+        .params
+        .as_mut()
+        .unwrap()
+        .insert("tools".into(), json!([]));
+    selection
+        .params
+        .as_mut()
+        .unwrap()
+        .insert("direct".into(), json!([]));
+    assert_eq!(reason(&selection, true, Some("mcp_codemode")), plain);
+}
+
+#[tokio::test]
 async fn mid_run_removal_refuses_new_calls_but_an_in_flight_call_finishes() {
     use crate::bridge::shim_v4::Transport;
     use crate::head_tools::{HeadTools, ToolOp};

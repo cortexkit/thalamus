@@ -458,6 +458,11 @@ impl ToolPosition {
 
 #[async_trait]
 pub trait Host: std::any::Any + Send + Sync {
+    /// The name the model sees for a tool from the plan's catalog.
+    fn model_tool_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        name.into()
+    }
+
     /// The assistant message and lower tool-call positions the host knows for `key`.
     /// An older host that cannot identify the message or position returns nothing.
     async fn tool_position(
