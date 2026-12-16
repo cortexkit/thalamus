@@ -3516,7 +3516,17 @@ impl Runner {
                         max_steps: a.max_steps && b.max_steps,
                     })
                     .unwrap_or_default();
-                describe(describe_with(limits))
+                let mut contract = describe_contract(limits);
+                // Routing reads service tiers once per module, with no harness. A module
+                // without OpenCode 2 names the tiers its Pi sessions serve here.
+                if self.hosts.contains_key(host::PI) {
+                    contract = service_tier::describe(
+                        contract,
+                        host::PI,
+                        self.service_tier.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                }
+                describe(serde_json::to_value(contract).expect("role.describe is JSON"))
             }),
             ops::SESSION_BASELINE => {
                 Box::pin(async move { text(self.baseline(binding, &params).await?) })

@@ -290,6 +290,31 @@ async fn service_tier_is_declared_only_for_the_chatgpt_wire_on_supported_hosts()
     }
 }
 
+/// Routing asks `role.describe` once per module, bound to its own name rather than a
+/// harness. A module hosting Pi without OpenCode 2 must still name Pi's tiers there.
+#[tokio::test]
+async fn service_tier_harness_less_describe_names_pi_tiers_without_opencode2() {
+    for (harness, declared) in [
+        (host::PI, true),
+        (host::OPENCODE2, true),
+        (host::CLAUDE_CODE, false),
+    ] {
+        let f = fixture_for(harness);
+        let mut binding = owner();
+        binding.identity = subc_protocol::BindIdentity::new("striatum", "runner-service-tiers");
+        f.runner.set_service_tier_for_test(true);
+        let on = f.call(&binding, "role.describe", json!({})).await.unwrap();
+        assert_eq!(
+            on.get("service_tiers").is_some(),
+            declared,
+            "{harness}: {on}"
+        );
+        f.runner.set_service_tier_for_test(false);
+        let off = f.call(&binding, "role.describe", json!({})).await.unwrap();
+        assert!(off.get("service_tiers").is_none(), "{harness}");
+    }
+}
+
 #[test]
 fn service_tier_usage_never_claims_the_chatgpt_served_level() {
     let usage = cortexkit_role_llm_runner::run::RunUsage::new();
