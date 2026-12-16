@@ -35,7 +35,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_retirement_erase', 'thalamus_delivery_session_index',
                                   'thalamus_import', 'thalamus_budget_release', 'thalamus_held_steps',
                                   'thalamus_payer_pending_run', 'thalamus_block_order',
-                                  'thalamus_stopped_steps')
+                                  'thalamus_stopped_steps', 'thalamus_submit_call_index')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -109,6 +109,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_payer_pending_run".into(), 1),
         ("thalamus_block_order".into(), 1),
         ("thalamus_stopped_steps".into(), 1),
+        ("thalamus_submit_call_index".into(), 1),
     ])
 }
 
@@ -128,7 +129,84 @@ async fn stopped_steps_chain_opens_on_a_fresh_store() {
     assert!(schema
         .iter()
         .any(|(kind, name, _)| kind == "table" && name == "harness_runner_stopped_step"));
+    for index in ["harness_runner_call_message", "harness_runner_submit_run"] {
+        assert!(schema
+            .iter()
+            .any(|(kind, name, _)| kind == "index" && name == index));
+    }
     assert_eq!(versions(&Connection::open(store).unwrap()), new_chains());
+}
+
+#[test]
+fn submit_call_indexes_adopt_existing_rows_and_allow_rollback_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let descriptor = serde_json::from_value(tests::ack(&path).storage.unwrap()).unwrap();
+    let store = crate::removals::open(&descriptor).unwrap();
+    let chain = "thalamus_submit_call_index";
+    let previous = crate::store_schema::CHAINS
+        .iter()
+        .filter(|(name, _)| *name != chain);
+    for (name, migrations) in previous.clone() {
+        thalamus_high_water::restore_install::apply(&store, name, migrations).unwrap();
+    }
+    let write_submit = |store: &cortexkit_store::SqliteStore, session: &str| {
+        store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
+                     VALUES (?1,'run',1,'{}',?2)",
+                    params![session, r#"{"structured_request":{"mode":"submit_tool"}}"#],
+                )?;
+                tx.execute(
+                    "INSERT INTO harness_runner_call
+                     (session_ref,run_id,slot,native_mid,position,tool_call_id,outcome,record)
+                     VALUES (?1,'run',0,'reply',0,'submit','succeeded','{}')",
+                    [session],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    write_submit(&store, "before-upgrade");
+    let versions_before = store.with_read(|conn| Ok(versions(conn))).unwrap();
+    assert!(!versions_before.contains_key(chain));
+
+    crate::store_schema::migrate(&store).unwrap();
+    write_submit(&store, "after-upgrade");
+    drop(store);
+
+    // Reopen using only the chains the previous binary knows, then use its unchanged
+    // writes to both tables. SQLite maintains the new indexes on those writes too.
+    let rollback = crate::removals::open(&descriptor).unwrap();
+    for (name, migrations) in previous {
+        thalamus_high_water::restore_install::apply(&rollback, name, migrations).unwrap();
+    }
+    write_submit(&rollback, "after-rollback");
+    rollback
+        .with_read(|conn| {
+            let mut found = versions(conn);
+            assert_eq!(found.remove(chain), Some(1));
+            assert_eq!(found, versions_before);
+            for session in ["before-upgrade", "after-upgrade", "after-rollback"] {
+                let run: String = conn.query_row(
+                    "SELECT run_id FROM harness_runner_call INDEXED BY harness_runner_call_message
+                     WHERE session_ref=?1 AND native_mid='reply'",
+                    [session],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(run, "run");
+                let found: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM harness_runner_run INDEXED BY harness_runner_submit_run
+                     WHERE session_ref=?1 AND json_extract(summary,'$.structured_request.mode')='submit_tool')",
+                    [session],
+                    |row| row.get(0),
+                )?;
+                assert!(found, "{session}");
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -300,6 +378,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_payer_pending_run");
     previous.remove("thalamus_block_order");
     previous.remove("thalamus_stopped_steps");
+    previous.remove("thalamus_submit_call_index");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -378,6 +457,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                     "harness_delivery_session"
                         | "harness_runner_budget_release"
                         | "harness_runner_budget_release_due"
+                        | "harness_runner_call_message"
                         | "harness_runner_imported_display"
                         | "harness_runner_imported_media"
                         | "harness_runner_media_boundary"
@@ -385,6 +465,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_move_stream_id"
                         | "harness_runner_payer_pending_run"
                         | "harness_runner_pending_import"
+                        | "harness_runner_submit_run"
                         | "harness_runner_tool_call_prune"
                         | "harness_runner_retirement_erase"
                         | "thalamus_block_order"
@@ -400,6 +481,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
         [
             "harness_delivery_session",
             "harness_runner_budget_release_due",
+            "harness_runner_call_message",
             "harness_runner_held_step_number",
             "harness_runner_held_step_ref",
             "harness_runner_legacy_discard_attempted",
@@ -411,6 +493,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_stream_discard_confirmed",
             "harness_runner_stream_discard_due",
             "harness_runner_stream_discard_warning",
+            "harness_runner_submit_run",
             "harness_runner_tool_call_prune",
             "runner_move_freeze_cut",
             "runner_move_receive_cut",

@@ -201,6 +201,9 @@ impl Runner {
         let run = self
             .store
             .snapshot(reference, |tx| {
+                if !tx.session_has_submit_run()? {
+                    return Ok(None);
+                }
                 // A retried call can belong to an already stored step, even after the
                 // next run starts. Its message key identifies the original run.
                 if let Some(mid) = value["call_key"]

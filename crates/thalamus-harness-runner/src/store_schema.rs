@@ -57,6 +57,10 @@ const STOPPED_STEPS_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/stopped_steps.sql"),
 }];
+const SUBMIT_CALL_INDEX_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/submit_call_index.sql"),
+}];
 /// Agent moves: cut, reply and freeze state, the receiver's staging journal and pending
 /// runner records, and the session-ref stream cursors.
 /// They first ship in the same build, so they share one chain.
@@ -75,7 +79,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 17] = [
+pub const CHAINS: [(&str, &[Migration]); 18] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -102,6 +106,7 @@ pub const CHAINS: [(&str, &[Migration]); 17] = [
     ("thalamus_payer_pending_run", PAYER_PENDING_RUN_MIGRATIONS),
     ("thalamus_block_order", BLOCK_ORDER_MIGRATIONS),
     ("thalamus_stopped_steps", STOPPED_STEPS_MIGRATIONS),
+    ("thalamus_submit_call_index", SUBMIT_CALL_INDEX_MIGRATIONS),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

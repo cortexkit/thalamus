@@ -80,6 +80,38 @@ async fn start(f: &Fixture, mode: &str) -> (String, String) {
 }
 
 #[tokio::test]
+async fn sessions_without_submit_runs_skip_the_call_table() {
+    for mode in [None, Some("final_text")] {
+        let f = fixture();
+        let reference = if let Some(mode) = mode {
+            start(&f, mode).await.0
+        } else {
+            let binding = owner();
+            let reference = binding.session_ref().unwrap();
+            f.call(
+                &binding,
+                ops::SESSION_SEND,
+                json!({"prompt":"ordinary", "send_id":"ordinary"}),
+            )
+            .await
+            .unwrap();
+            f.handover_finished(&reference).await;
+            f.observe(&reference).await;
+            reference
+        };
+        // Make an accidental call-table query fail instead of returning no matching row.
+        f.store
+            .with_conn(|conn| conn.execute_batch("DROP TABLE harness_runner_call"))
+            .unwrap();
+        let call = json!({"tool":"read", "call_key":"reply/read", "args":{}});
+        assert_eq!(
+            f.runner.structured_tool_call(&reference, &call).await,
+            Ok(None)
+        );
+    }
+}
+
+#[tokio::test]
 async fn ordered_submit_gates_by_emission_order_even_when_calls_arrive_out_of_order() {
     let f = fixture();
     let (reference, _) = start(&f, "submit_tool").await;
@@ -324,6 +356,71 @@ fn tool(id: &str, name: &str, input: Value, skipped: bool) -> Value {
     json!({"type":"tool","id":id,"name":name,"state": if skipped {
         json!({"status":"error","input":input,"error":{"message":"skipped_after_submit"}})
     } else { json!({"status":"completed","input":input,"content":[{"type":"text","text":"recorded"}]}) }})
+}
+
+#[tokio::test]
+async fn a_stored_submit_retry_resolves_to_its_original_run_after_the_next_run_starts() {
+    let f = fixture();
+    let (reference, first) = start(&f, "submit_tool").await;
+    f.host.reply(
+        &f.host.only(),
+        json!([
+            tool("counted", SUBMIT_RESULT_TOOL, json!({"n":3}), false),
+            tool("skipped", SUBMIT_RESULT_TOOL, json!({"n":9}), true)
+        ]),
+    );
+    f.observe(&reference).await;
+    let stored = |run: &str| {
+        f.runner
+            .store
+            .snapshot(&reference, |tx| tx.run::<RunRecord>(run))
+            .unwrap()
+            .unwrap()
+    };
+    let ended = stored(&first);
+    assert_eq!(ended.state, "completed");
+    let key = ended.calls[0].call_key.as_deref().unwrap();
+    let (mid, id) = key.rsplit_once('/').unwrap();
+    assert_eq!(id, "counted");
+
+    let next = f
+        .call(
+            &owner(),
+            ops::SESSION_SEND,
+            json!({"prompt":"ordinary", "send_id":"ordinary"}),
+        )
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let next = next["run_id"].as_str().unwrap();
+    let active = stored(next);
+    assert_eq!(active.state, "active");
+    assert!(active.structured_request.is_none());
+
+    let retry = json!({"tool":SUBMIT_RESULT_TOOL, "call_key":key, "args":{"n":99}});
+    let reply = f
+        .runner
+        .structured_tool_call(&reference, &retry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply["run_over"], true);
+    assert_eq!(reply["result"]["result"]["value"], json!({"n":3}));
+    assert!(f.runner.is_committed_submit(&reference, mid, id));
+    assert!(!f.runner.is_committed_submit(&reference, mid, "skipped"));
+    assert!(!f.runner.is_committed_submit(&reference, "missing", id));
+
+    f.host.reply(
+        &f.host.only(),
+        json!([tool("ordinary", SUBMIT_RESULT_TOOL, json!({"n":0}), false)]),
+    );
+    f.observe(&reference).await;
+    let ordinary = stored(next);
+    let key = ordinary.calls[0].call_key.as_deref().unwrap();
+    let (mid, id) = key.rsplit_once('/').unwrap();
+    assert_eq!(id, "ordinary");
+    assert!(!f.runner.is_committed_submit(&reference, mid, id));
 }
 
 #[tokio::test]

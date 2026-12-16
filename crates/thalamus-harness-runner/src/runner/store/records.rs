@@ -8,6 +8,12 @@ use std::collections::BTreeSet;
 
 type LiveRunRows = Vec<(String, String)>;
 
+const SESSION_HAS_SUBMIT_RUN: &str = "SELECT EXISTS(
+    SELECT 1 FROM harness_runner_run WHERE session_ref=?1
+    AND json_extract(summary,'$.structured_request.mode')='submit_tool')";
+const RUN_OF_CALL_MESSAGE: &str =
+    "SELECT run_id FROM harness_runner_call WHERE session_ref=?1 AND native_mid=?2 LIMIT 1";
+
 impl super::entries::Entry {
     pub(crate) fn runner_entry(&self) -> Option<cortexkit_role_llm_runner::display::RunnerEntry> {
         use cortexkit_role_llm_runner::display::RunnerEntry;
@@ -1127,18 +1133,21 @@ impl Tx<'_> {
             )
             .optional()
     }
+    /// Include runs from earlier lineages: a stored call can still name one of them.
+    pub(crate) fn session_has_submit_run(&self) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached(SESSION_HAS_SUBMIT_RUN)?
+            .query_row([self.session_ref], |row| row.get(0))
+    }
+
     /// The run whose calls include one made in message `mid`, as intake recorded it when
     /// it took the message in ([`Tx::upsert_call`]), or `None` when intake recorded no
     /// call of that message. A run's recorded calls outlive an undo that removes their
-    /// message, so this still answers for a message that is gone. The table has no index
-    /// by message, so the session's call rows are walked: for an occasional lookup only.
+    /// message, so this still answers for a message that is gone.
     pub(crate) fn run_of_call_message(&self, mid: &str) -> rusqlite::Result<Option<String>> {
         self.tx
-            .query_row(
-                "SELECT run_id FROM harness_runner_call WHERE session_ref=?1 AND native_mid=?2 LIMIT 1",
-                params![self.session_ref, mid],
-                |row| row.get(0),
-            )
+            .prepare_cached(RUN_OF_CALL_MESSAGE)?
+            .query_row(params![self.session_ref, mid], |row| row.get(0))
             .optional()
     }
     pub(super) fn record_rows<T: DeserializeOwned>(
@@ -1816,6 +1825,118 @@ fn stored_call(call: &Value) -> Value {
         record.insert("args".into(), Value::Null);
     }
     call
+}
+
+#[cfg(test)]
+mod submit_call_index_tests {
+    use super::*;
+
+    #[test]
+    fn query_plans_seek_the_submit_run_and_call_message_indexes() {
+        let fixture = crate::runner::stand_in::fixture();
+        fixture
+            .store
+            .with_read(|conn| {
+                let plan = |sql, args: &[&dyn rusqlite::ToSql]| {
+                    conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                        .query_map(args, |row| row.get::<_, String>(3))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                };
+                let guard = plan(SESSION_HAS_SUBMIT_RUN, &[&"session"])?;
+                assert!(
+                    guard
+                        .iter()
+                        .any(|step| step.starts_with("SEARCH harness_runner_run")
+                            && step.contains("harness_runner_submit_run (session_ref=?)")),
+                    "{guard:?}"
+                );
+                let owner = plan(RUN_OF_CALL_MESSAGE, &[&"session", &"message"])?;
+                assert!(
+                    owner
+                        .iter()
+                        .any(|step| step.starts_with("SEARCH harness_runner_call")
+                            && step.contains(
+                                "harness_runner_call_message (session_ref=? AND native_mid=?)"
+                            )),
+                    "{owner:?}"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual warm-cache benchmark, with --nocapture"]
+    fn submit_call_lookup_cost_at_170000_calls() {
+        use std::{hint::black_box, time::Instant};
+
+        let fixture = crate::runner::stand_in::fixture();
+        fixture
+            .store
+            .with_conn_fenced(|tx| {
+                tx.execute_batch(
+                    "DROP INDEX harness_runner_call_message;
+                 DROP INDEX harness_runner_submit_run;
+                 WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<169999)
+                 INSERT INTO harness_runner_call
+                 SELECT 'session','run',n,printf('message-%06d',min(n,169993)),n,
+                        printf('call-%06d',n),'succeeded','{}' FROM seq;",
+                )
+            })
+            .unwrap();
+
+        let measure = |label: &str, check_guard: bool, expected_owner: Option<&str>| {
+            for calls in [1, 7] {
+                let step = || {
+                    for _ in 0..calls {
+                        let owner = fixture
+                            .runner
+                            .store
+                            .snapshot("session", |tx| {
+                                if check_guard && !tx.session_has_submit_run()? {
+                                    return Ok(None);
+                                }
+                                tx.run_of_call_message("message-169993")
+                            })
+                            .unwrap();
+                        assert_eq!(black_box(owner).as_deref(), expected_owner);
+                    }
+                };
+                step(); // Warm the SQLite page and statement caches before measuring.
+                let mut samples = (0..21)
+                    .map(|_| {
+                        let start = Instant::now();
+                        step();
+                        start.elapsed()
+                    })
+                    .collect::<Vec<_>>();
+                samples.sort_unstable();
+                println!(
+                    "{label}, {calls} call(s): median {:?}",
+                    samples[samples.len() / 2]
+                );
+            }
+        };
+        // All seven calls in a reply share its message key. Use an end-of-table hit
+        // for the scan; a new reply whose calls aren't stored yet scans the same rows.
+        measure("before: scan", false, Some("run"));
+        fixture
+            .store
+            .with_conn_fenced(|tx| tx.execute_batch(include_str!("submit_call_index.sql")))
+            .unwrap();
+        measure("after: ordinary guard", true, None);
+        fixture
+            .store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
+                 VALUES ('session','run',1,'{}',?1)",
+                    [r#"{"structured_request":{"mode":"submit_tool"}}"#],
+                )
+            })
+            .unwrap();
+        measure("after: submit guard + indexed lookup", true, Some("run"));
+    }
 }
 
 #[cfg(test)]

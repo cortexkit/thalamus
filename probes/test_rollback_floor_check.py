@@ -418,6 +418,22 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("rollback applies 5: safe", out)
 
+    def test_submit_call_indexes_preserve_the_main_store_rollback_floor(self) -> None:
+        before = {"thalamus": 1, "thalamus_ledger": 1, "thalamus_high_water": 1}
+        chain = "thalamus_submit_call_index"
+        store = self.store(before)
+        staged = self.binary("staged-submit-call-index", {**before, chain: 1})
+        rollback = self.binary("rollback-before-submit-call-index", before)
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{chain}: staged 1, not in store (new chain", out)
+
+        with sqlite3.connect(store) as conn:
+            conn.execute("INSERT INTO cortexkit_schema_version VALUES (?, 1)", (chain,))
+        code, out = self.run_probe("--staged", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{chain}: store 1, not applied by staged (leftover", out)
+
     def test_a_staged_build_below_the_store_is_refused(self) -> None:
         store = self.store(self.PRODUCTION)
         staged = self.binary("staged", {"mid": 3, "deferred_commands": 2, "descent_edges": 1})

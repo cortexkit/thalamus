@@ -711,6 +711,7 @@ mod tests {
                     ("thalamus_payer_pending_run", 1_u32),
                     ("thalamus_block_order", 1_u32),
                     ("thalamus_stopped_steps", 1_u32),
+                    ("thalamus_submit_call_index", 1_u32),
                     ("thalamus_import", 1_u32),
                 ]
                 .into_iter()

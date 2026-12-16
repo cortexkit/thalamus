@@ -1274,6 +1274,8 @@ LOCAL_BENCHMARKS = {
     # Process CPU and store-read accounting with frozen tool plans and 200ms intake
     # writes, over a backstop pass; run alone in release mode with --nocapture.
     "thalamus-harness-module runner_tests::runner_tests_sweep_cost_module::sweep_cost_with_frozen_plans_and_intake",
+    # Warm-cache scan and indexed lookup timings over 170,000 calls; no timing threshold.
+    "thalamus-harness-runner runner::store::records::submit_call_index_tests::submit_call_lookup_cost_at_170000_calls",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
