@@ -55,9 +55,13 @@ function deadline(tool: PlanTool, args: unknown) {
 // `result` is whatever the provider answered (`native_tools::Outcome::Completed`), so
 // each shape is checked before it is used.
 export function piResult(result: unknown): PiToolResult {
-  const given = result as { output?: unknown; content?: unknown; structuredContent?: unknown } | null | undefined;
+  const given = result as {
+    output?: unknown; content?: unknown; structuredContent?: unknown; isError?: unknown; error?: unknown;
+  } | null | undefined;
+  const failed = given?.isError === true || (given?.error != null && typeof given.error === "object" && !Array.isArray(given.error));
+  const status = failed ? { isError: true } : {};
   if (typeof result === "string") return { content: [{ type: "text", text: result }], details: undefined };
-  if (typeof given?.output === "string") return { content: [{ type: "text", text: given.output }], details: undefined };
+  if (typeof given?.output === "string") return { content: [{ type: "text", text: given.output }], details: undefined, ...status };
   if (Array.isArray(given?.content)) {
     const content = (given.content as unknown[]).flatMap((item): PiToolResult["content"] => {
       const part = item as { type?: unknown; text?: unknown; data?: unknown; mimeType?: unknown } | null | undefined;
@@ -67,9 +71,9 @@ export function piResult(result: unknown): PiToolResult {
       }
       return [];
     });
-    return { content, details: undefined, ...(given.structuredContent !== undefined ? { structuredContent: given.structuredContent as PiToolResult["structuredContent"] } : {}) };
+    return { content, details: undefined, ...(given.structuredContent !== undefined ? { structuredContent: given.structuredContent as PiToolResult["structuredContent"] } : {}), ...status };
   }
-  return { content: [{ type: "text", text: JSON.stringify(result) }], details: undefined };
+  return { content: [{ type: "text", text: JSON.stringify(result) }], details: undefined, ...status };
 }
 
 // The schema Pi is given for a plan tool.

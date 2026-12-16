@@ -965,6 +965,21 @@ fn launch_settings_preserve_tool_output_limits() {
     assert_eq!(settings["tool_output"], limits);
 }
 
+#[test]
+fn launch_settings_put_the_lane_before_opencode_25_truncation() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let mut bridge = fixture.bridge();
+    bridge.providers["tool_output"] = serde_json::json!({"max_bytes": 51_200, "max_lines": 2_000});
+    for version in ["2.5.0", "2.5.1"] {
+        let settings = launch_settings(Some(&bridge), version).unwrap();
+        assert_eq!(settings["tool_output"]["max_bytes"], 131_072, "{version}");
+        assert_eq!(
+            settings["tool_output"]["max_lines"], 9_007_199_254_740_991_u64,
+            "{version}"
+        );
+    }
+}
+
 /// A runner-managed host's history belongs to the runner: OpenCode 2 never compacts it.
 #[test]
 fn own_compaction_turns_off_the_hosts_compaction() {

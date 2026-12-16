@@ -1191,6 +1191,32 @@ test("a provider route closing mid-call tells the model to check before repeatin
 
 const toolOutcomeUnknown = "this call may have run; check its effects before repeating it";
 
+test("delivered tool errors reject with the model-visible text", async () => {
+  const ctx = context();
+  const content = [
+    { type: "text", text: "Approval needed 🪄" },
+    { type: "image", mimeType: "image/png", data: "dGVzdA==" },
+    { type: "text", text: "Try again after approval." },
+  ];
+  let result: unknown;
+  const thalamus = createThalamus({ call: async (route) => route === "/oc2/surface" ? plan :
+    { result: { outcome: "completed", result } } });
+  await thalamus.prompt(ctx, delivered("ses_1"));
+  await thalamus.hydrate(ctx, [{ session_id: "ses_fork", tools: plan.tools, allowed: ["board"] }]);
+  thalamus.adoptForks([["ses_fork", { run_id: "run_fork", question: "msg_q", step: 1 }]]);
+  const board = ctx.registered.get(registryKey("board"))!;
+  for (const sessionID of ["ses_1", "ses_fork"]) {
+    const execute = () => board.execute({ path: "a" }, { sessionID, id: "call_1", messageID: "msg_1" });
+    result = { content, isError: false };
+    assert.deepEqual(await execute(), { content: [content[0],
+      { type: "file", mime: "image/png", uri: "data:image/png;base64,dGVzdA==" }, content[2]] });
+    for (const failure of [{ isError: true }, { error: { code: "spend_approval_pending" } }]) {
+      result = { content, ...failure };
+      await assert.rejects(execute(), { message: "Approval needed 🪄\nTry again after approval." });
+    }
+  }
+});
+
 for (const fault of ["outage", "undecodable reply"] as const) {
   test(`a keyed OpenCode tool returns an unknown result after an ${fault}`, async () => {
     const ctx = context();

@@ -91,6 +91,30 @@ function rig({ surface, confirm, override, model, toolConnection }: {
 const changed = { generation: 1, system_text: "NEW SYSTEM", tools: [tool("read")], install: true };
 const effective = { generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
 
+test("delivered tool errors set Pi's flag without replacing result content", async () => {
+  const content = [
+    { type: "text", text: "Approval needed 🪄\nTry again after approval." },
+    { type: "image", mimeType: "image/png", data: "dGVzdA==" },
+    { type: "text", text: "Use the same reference." },
+  ];
+  const structuredContent = { resume_id: "call-2" };
+  let result: unknown;
+  const r = rig({ toolConnection: fake<HeadSession["connection"]>({
+    tool: async () => ({ result: { outcome: "completed", result } }),
+    outageMs: () => 0,
+    setToolOrder: () => {},
+  }) });
+  await r.start();
+  const execute = () => r.definitions.get("read")!.execute("c1", {}, undefined, undefined, r.ctx);
+  result = { content, structuredContent, isError: false };
+  const success = { content, structuredContent, details: undefined };
+  assert.deepEqual(await execute(), success);
+  result = { content, structuredContent, isError: true };
+  assert.deepEqual(await execute(), { ...success, isError: true });
+  result = { content, error: { code: "spend_approval_pending" } };
+  assert.deepEqual(await execute(), { content, details: undefined, isError: true });
+});
+
 test("an object without properties is registered and verified as a no-argument tool", async () => {
   const input = { type: "object", additionalProperties: false };
   const submit = { ...tool("submit_result"), input_schema: { type: "object" } };

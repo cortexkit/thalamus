@@ -1220,6 +1220,15 @@ fn launch_settings(
             settings[key] = value.clone();
         }
     }
+    if matches!(version, "2.5.0" | "2.5.1") {
+        // Thalamus counts up to 64 KiB of tool text without separators. OpenCode can
+        // add one newline per counted byte when measuring separate text parts;
+        // file parts do not count. Its line threshold accepts safe integers.
+        settings["tool_output"] = serde_json::json!({
+            "max_bytes": 2 * 65_536,
+            "max_lines": 9_007_199_254_740_991_u64,
+        });
+    }
     settings["plugin"] = serde_json::json!([file_uri(&plugin)?]);
     if launch.own_compaction {
         settings["compaction"] = serde_json::json!({"auto": false});

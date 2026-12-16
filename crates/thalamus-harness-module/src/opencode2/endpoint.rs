@@ -2085,9 +2085,14 @@ impl Endpoint {
         if mid.is_empty() || call.is_empty() || request["call_id"] != call {
             return;
         }
-        let ok = answer["accepted"] != false && answer["result"]["outcome"] == "completed";
+        // A delivered provider answer can fail as a tool result. The bridge can publish
+        // this finish before OpenCode records the plugin's rejection in its transcript.
+        let result = &answer["result"]["result"];
+        let ok = answer["accepted"] != false
+            && answer["result"]["outcome"] == "completed"
+            && result["isError"] != true
+            && !result["error"].is_object();
         let output_bytes = if ok {
-            let result = &answer["result"]["result"];
             // These are the text forms the plugin passes to OpenCode as tool content.
             result
                 .as_str()

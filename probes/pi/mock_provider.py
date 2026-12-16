@@ -215,7 +215,7 @@ class Mock(BaseHTTPRequestHandler):
                 "index": 0, "id": "call_probe_%d" % len(Mock.requests), "type": "function",
                 "function": {"name": "bash", "arguments": json.dumps(arguments)}}]}
             finish = "tool_calls"
-        if "NO_PROPERTIES_PROBE" in newest_user and messages and messages[-1].get("role") == "user":
+        if ("NO_PROPERTIES_PROBE" in newest_user or "RESULT_STATUS_PROBE" in newest_user) and messages and messages[-1].get("role") == "user":
             delta = {"role": "assistant", "content": None, "tool_calls": [{
                 "index": 0, "id": "call_no_properties", "type": "function",
                 "function": {"name": "probe_no_properties", "arguments": "{}"}}]}
@@ -361,6 +361,13 @@ class Mock(BaseHTTPRequestHandler):
                                [{"type": "input_json_delta", "partial_json": "{}"}]))
             stop = "tool_use" if calls else "end_turn"
             input_tokens, output_tokens = 20 + step, 4 + step
+        elif ("NO_PROPERTIES_PROBE" in newest_user or "RESULT_STATUS_PROBE" in newest_user) and not any(
+            b.get("type") == "tool_result" for b in users[-1].get("content", []) if isinstance(b, dict)
+        ):
+            blocks.append(({"type": "tool_use", "id": f"toolu_probe_{len(Mock.requests)}",
+                            "name": "probe_no_properties", "input": {}},
+                           [{"type": "input_json_delta", "partial_json": "{}"}]))
+            stop = "tool_use"
         elif "LIMIT_TOOL_TURN" in newest_user and not any(
             isinstance(m.get("content"), list) and any(b.get("type") == "tool_result" for b in m["content"])
             for m in users[-1:]

@@ -368,7 +368,7 @@ class Mock(BaseHTTPRequestHandler):
                     "name": "bash", "arguments": json.dumps({"command": f"printf LOAD_{step}",
                         "description": "Print a probe marker"})}}]}
             answer["choices"][0]["finish_reason"] = "tool_calls"
-        elif "NO_PROPERTIES_PROBE" in text and not any(m.get("role") == "tool" for m in messages):
+        elif "NO_PROPERTIES_PROBE" in asked or "RESULT_STATUS_PROBE" in asked:
             answer["choices"][0]["message"] = {"role": "assistant", "content": None,
                 "tool_calls": [{"id": "call_no_properties", "type": "function", "function": {
                     "name": "probe_no_properties", "arguments": "{}"}}]}
@@ -490,6 +490,11 @@ class Mock(BaseHTTPRequestHandler):
                 ({"type": "tool_use", "id": "call_unrun", "name": "bash", "input": {}},
                  [{"type": "input_json_delta", "partial_json": '{"command": "printf '}]),
             ]
+            stop = "tool_use"
+        elif ('NO_PROPERTIES_PROBE' in asked or 'RESULT_STATUS_PROBE' in asked) and '"tool_result"' not in asked:
+            blocks.append(({"type": "tool_use", "id": "toolu_probe_%d" % len(Mock.requests),
+                            "name": "probe_no_properties", "input": {}},
+                           [{"type": "input_json_delta", "partial_json": "{}"}]))
             stop = "tool_use"
         elif named and '"tool_result"' not in asked:
             blocks.append(({"type": "tool_use", "id": "toolu_probe_%d" % len(Mock.requests), "name": named.group(1),

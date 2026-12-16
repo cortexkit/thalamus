@@ -298,6 +298,73 @@ pub fn record_tool_routes_sample(name: &str, body: &Value) {
     .unwrap();
 }
 
+pub const PROBE_RESULT_TEXT: &str =
+    "Approval needed 🪄\nCall again with {\"resume_id\":\"probe\"}.";
+
+pub fn plan_tool_size_cases() -> [String; 5] {
+    let prefix = "line has a marker\n".repeat(1_336);
+    [
+        "x".repeat(40 * 1024),
+        format!("{prefix}{}END", "x".repeat(56_320 - prefix.len() - 3)),
+        "short\n".repeat(3_000).trim_end().to_owned(),
+        "x".repeat(65_490),
+        "x".repeat(160 * 1024),
+    ]
+}
+
+pub fn answer_plan_result_probe(provider: &FakeProvider, failed: bool, legacy: bool) {
+    let key = ("aft".into(), "probe_no_properties".into());
+    let mut reply = json!({"content":[{"type":"text","text": PROBE_RESULT_TEXT}]});
+    if legacy {
+        reply["error"] = json!({"code":"spend_approval_pending","message":PROBE_RESULT_TEXT});
+    } else {
+        reply["isError"] = json!(failed);
+    }
+    provider.tool_replies.lock().unwrap().insert(key, reply);
+}
+
+pub fn model_tool_results(request: &Value, anthropic: bool) -> Vec<Value> {
+    request["body"]["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|message| {
+            if anthropic {
+                message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "tool_result")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else if message["role"] == "tool" {
+                vec![message.clone()]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+pub fn model_tool_result_bytes(result: &Value) -> String {
+    let mut result = result.clone();
+    // Anthropic's cache breakpoint can move as new result blocks are appended.
+    // Compare the old result itself, including its text, identity and error flag.
+    result.as_object_mut().unwrap().remove("cache_control");
+    result.to_string()
+}
+
+pub fn record_tool_result_sample(name: &str, body: &Value) {
+    let Some(directory) = std::env::var_os("THALAMUS_TOOL_RESULT_ERROR_SAMPLES") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut bytes = serde_json::to_vec_pretty(body).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(directory.join(name), bytes).unwrap();
+}
+
 /// The `system_text` item a catalog request carries, as JSON, or `None` for a tool request.
 ///
 /// A real provider serves a system-text item only to a request that asks for one

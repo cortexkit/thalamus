@@ -706,6 +706,16 @@ export function toolResult(result: unknown): HostToolResult {
   return { content: JSON.stringify(result) };
 }
 
+function completedToolResult(result: unknown): HostToolResult {
+  const given = result as { isError?: unknown; error?: unknown } | null | undefined;
+  const answer = toolResult(result);
+  if (given?.isError !== true && !(given?.error != null && typeof given.error === "object" && !Array.isArray(given.error))) return answer;
+  // OpenCode's plugin API marks a tool as failed on rejection. Its failed tool
+  // state has an error message, not the content and file fields of a success.
+  const content = answer.content;
+  throw new Error(typeof content === "string" ? content : content?.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n"));
+}
+
 function inputSchema(tool: PlanTool) {
   const schema = tool.input_schema ?? { type: "object", properties: {} };
   // Only catalog tools have a schema digest; leave caller-authored submit_result alone.
@@ -900,18 +910,19 @@ export function createThalamus({
         const fork = session_id === undefined ? undefined : forkRuns.get(session_id);
         if (fork) {
           if (!fork.step) return toolResult(FORK_TOOL_REFUSAL);
+          let answer;
           try {
-            const answer = await call("/oc2/tools/execute", {
+            answer = await call("/oc2/tools/execute", {
               session_id, call_id, message_id: context?.messageID, tool: tool.name, args: input ?? {},
               run_id: fork.run_id, step: fork.step,
             }, UNDECLARED_CALL_MS + REPLY_MARGIN_MS);
-            if (answer?.accepted === false) return toolResult(FORK_TOOL_REFUSAL);
-            if (answer?.result?.outcome === "completed") return toolResult(answer.result.result);
-            if (answer?.result?.outcome === "outcome_unknown") return toolResult(TOOL_OUTCOME_UNKNOWN);
-            return toolResult(FORK_TOOL_REFUSAL);
           } catch (error) {
             return toolResult(toolReplyLost(error) ? TOOL_OUTCOME_UNKNOWN : FORK_TOOL_REFUSAL);
           }
+          if (answer?.accepted === false) return toolResult(FORK_TOOL_REFUSAL);
+          if (answer?.result?.outcome === "completed") return completedToolResult(answer.result.result);
+          if (answer?.result?.outcome === "outcome_unknown") return toolResult(TOOL_OUTCOME_UNKNOWN);
+          return toolResult(FORK_TOOL_REFUSAL);
         }
         // The call's durable key: OpenCode 2 has no id of its own for a call, and a model
         // may reuse a call id in a later step, so the key names the assistant message too.
@@ -968,7 +979,7 @@ export function createThalamus({
           if (session_id !== undefined && reply?.run_over === true) runOver.add(session_id);
           if (reply?.accepted === false) throw failure(reply.reason ?? "tool_refused");
           const outcome = reply?.result;
-          if (outcome?.outcome === "completed") return toolResult(outcome.result);
+          if (outcome?.outcome === "completed") return completedToolResult(outcome.result);
           if (outcome?.outcome === "outcome_unknown" && outcome.code === "provider_route_closed") {
             throw Object.assign(new Error("The connection to the tool provider closed during the call. Its outcome is unknown; check its effects before repeating it."), outcome);
           }

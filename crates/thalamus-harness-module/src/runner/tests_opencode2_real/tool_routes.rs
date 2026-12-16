@@ -1,7 +1,186 @@
 use super::*;
 use crate::runner::test_fakes::{
-    assert_no_argument_chat_tools, record_tool_routes_sample, ROUTED_TEST_PROVIDER,
+    answer_plan_result_probe, assert_no_argument_chat_tools, model_tool_result_bytes,
+    model_tool_results, plan_tool_size_cases, record_tool_result_sample, record_tool_routes_sample,
+    PROBE_RESULT_TEXT, ROUTED_TEST_PROVIDER,
 };
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.0 or 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_delivered_tool_result_errors() {
+    let rig = Rig::start_claude("real-opencode2-result-errors").await;
+    for (wire, selection, anthropic) in [
+        ("chat", model(), false),
+        (
+            "messages",
+            json!({"provider":"claude","model":"claude-sonnet-4-5"}),
+            true,
+        ),
+    ] {
+        let binding = rig.binding(&format!("ses_result_errors_{wire}"));
+        let mut plan = plan(&["aft", "prefrontal-core"]);
+        rig.provider.no_argument_probes(&mut plan, "aft");
+        if anthropic {
+            rig.provider.result_formats.lock().unwrap().insert(
+                ("aft".into(), "probe_no_properties".into()),
+                "tool-result/v1".into(),
+            );
+        }
+        let mut before = None;
+        for failed in [false, true] {
+            answer_plan_result_probe(&rig.provider, failed, failed && !anthropic);
+            let prompt = format!("RESULT_STATUS_PROBE {wire}-{failed}");
+            let mut send =
+                json!({"prompt":prompt,"send_id":format!("result-{failed}"),"model":selection});
+            if !failed {
+                send["plan"] = plan.clone();
+            }
+            let run = rig.start_run_within(&binding, send, 30).await;
+            let status = settle(&rig.runner, &binding, &run, 120).await;
+            assert_eq!(status["state"], "completed", "{status}");
+            let requests = rig.captures();
+            let results = requests
+                .iter()
+                .rev()
+                .filter(|request| request["body"]["messages"].to_string().contains(&prompt))
+                .map(|request| model_tool_results(request, anthropic))
+                .find(|results| results.len() == if failed { 2 } else { 1 })
+                .expect("the model saw the complete sequence of tool results");
+            let result = results.last().unwrap();
+            if let Some(old) = &before {
+                assert_eq!(
+                    &model_tool_result_bytes(&results[0]),
+                    old,
+                    "the prior result changed in the stitched request"
+                );
+            } else {
+                before = Some(model_tool_result_bytes(result));
+            }
+            if anthropic {
+                assert_eq!(result["is_error"] == true, failed, "{result}");
+            }
+            if failed {
+                let expected = format!(
+                    r#"{{"error":{{"type":"unknown","message":{}}},"content":[]}}"#,
+                    serde_json::to_string(PROBE_RESULT_TEXT).unwrap(),
+                );
+                assert_eq!(result["content"], expected, "{result}");
+            } else {
+                assert_eq!(result["content"], PROBE_RESULT_TEXT, "{result}");
+            }
+            let calls = rig
+                .call(&binding, "run.tool_calls", json!({"run_id":run}))
+                .await;
+            assert_eq!(
+                calls["calls"][0]["outcome"],
+                if failed { "failed" } else { "succeeded" },
+                "{calls}"
+            );
+            let mut subscription = rig
+                .runner
+                .subscribe(&binding, &json!({"from":"start"}))
+                .await
+                .unwrap();
+            let frame = rig
+                .runner
+                .poll(&mut subscription)
+                .unwrap()
+                .into_iter()
+                .find(|frame| {
+                    frame["event"]["type"] == "tool_finished"
+                        && frame["event"]["call_key"] == calls["calls"][0]["call_key"]
+                })
+                .expect("tool_finished frame");
+            assert_eq!(
+                frame["event"]["outcome"],
+                if failed { "error" } else { "ok" },
+                "{frame}"
+            );
+            let read = rig
+                .call(
+                    &binding,
+                    "session.read",
+                    json!({"from_ordinal":1,"include_display_facts":true}),
+                )
+                .await;
+            let display = rig
+                .call(&binding, "session.history", json!({"form":"display"}))
+                .await;
+            record_tool_result_sample(
+                &format!("opencode2-{wire}-{failed}.json"),
+                &json!({
+                    "model_tool_result":result,"session_read":read,"display_rows":display,"run_tool_calls":calls,"tool_finished":frame,
+                }),
+            );
+        }
+    }
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.0 or 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_plan_tool_output_obeys_the_lane_limit() {
+    let rig = Rig::start("real-opencode2-result-limit").await;
+    let first = "x".repeat(32_768);
+    let second = "y".repeat(32_768);
+    let multipart = format!("{first}\n{second}");
+    let legacy = plan_tool_size_cases();
+    let multipart_index = legacy.len();
+    for (i, text) in legacy.into_iter().chain([multipart]).enumerate() {
+        let binding = rig.binding(&format!("ses_result_limit_{i}"));
+        let mut plan = plan(&["aft", "prefrontal-core"]);
+        rig.provider.no_argument_probes(&mut plan, "aft");
+        let key = ("aft".into(), "probe_no_properties".into());
+        let reply = if i == multipart_index {
+            // Thalamus counts both text blocks, but not the newline OpenCode inserts.
+            rig.provider
+                .result_formats
+                .lock()
+                .unwrap()
+                .insert(key.clone(), "tool-result/v1".into());
+            json!({"content":[{"type":"text","text":first},{"type":"text","text":second}]})
+        } else {
+            json!({"content":[{"type":"text","text":text}]})
+        };
+        rig.provider.tool_replies.lock().unwrap().insert(key, reply);
+        let prompt = format!("NO_PROPERTIES_PROBE case-{i}");
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt":prompt,"send_id":"limit","plan":plan,"model":model()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let requests = rig.captures();
+        let output = requests
+            .iter()
+            .find_map(|request| {
+                let messages = request["body"]["messages"].as_array()?;
+                if !messages.iter().any(|message| {
+                    message["role"] == "user" && message["content"].to_string().contains(&prompt)
+                }) {
+                    return None;
+                }
+                messages.iter().find(|message| message["role"] == "tool")?["content"].as_str()
+            })
+            .expect("a model request containing the tool response");
+        assert!(
+            !output.contains("full output saved"),
+            "case {i} was truncated"
+        );
+        if i == 4 {
+            assert!(output.contains("tool_result_too_large"), "{output}");
+        } else {
+            assert!(
+                output == text,
+                "case {i} changed: expected {} bytes, got {}",
+                text.len(),
+                output.len()
+            );
+        }
+    }
+    rig.running.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]

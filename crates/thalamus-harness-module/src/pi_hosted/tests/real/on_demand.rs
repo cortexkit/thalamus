@@ -470,7 +470,10 @@ pub(super) fn start_sessions(rig: &Rig) -> (Hosted, crate::runner::Binding) {
     start_sessions_with_models(rig, probe_models(rig.mock.1))
 }
 
-fn start_sessions_with_models(rig: &Rig, models: Value) -> (Hosted, crate::runner::Binding) {
+pub(super) fn start_sessions_with_models(
+    rig: &Rig,
+    models: Value,
+) -> (Hosted, crate::runner::Binding) {
     assert_eq!(
         run(args(&[
             "remove",

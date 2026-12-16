@@ -1,4 +1,8 @@
 use super::*;
+use crate::runner::test_fakes::{
+    answer_plan_result_probe, model_tool_result_bytes, model_tool_results, plan_tool_size_cases,
+    record_tool_result_sample, PROBE_RESULT_TEXT,
+};
 use crate::runner::{Binding, Runner};
 
 const MODEL: &str = "probe";
@@ -8,6 +12,145 @@ const PROVIDER: &str = "prefrontal-core";
 // a dirty worktree as well as a clean build.
 async fn test_rig() -> Rig {
     rig_with_commit("012345678".into()).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_plan_tool_output_obeys_the_lane_limit() {
+    let rig = test_rig().await;
+    let provider = open_tests::provider(&rig.f);
+    let mut plan = open_tests::head_plan(false, false, false);
+    provider.no_argument_probes(&mut plan, "aft");
+    let (hosted, owner) = super::on_demand::start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    for (i, text) in plan_tool_size_cases().into_iter().enumerate() {
+        provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "probe_no_properties".into()),
+            json!({"content":[{"type":"text","text":text}]}),
+        );
+        let prompt = format!("NO_PROPERTIES_PROBE case-{i}");
+        let mut send = json!({"prompt":prompt,"send_id":format!("limit-{i}"),"model":{"provider":MODEL,"model":MODEL}});
+        if i == 0 {
+            send["plan"] = plan.clone();
+        }
+        completed(&runner, &owner, send).await;
+        let requests = open_tests::captures(rig.mock.1);
+        let results = model_tool_results(requests.last().expect("model request"), false);
+        assert_eq!(results.len(), i + 1);
+        let output = results[i]["content"].as_str().expect("tool result text");
+        if i == 4 {
+            assert!(output.contains("tool_result_too_large"), "{output}");
+        } else {
+            assert!(
+                output == text,
+                "case {i} changed: expected {} bytes, got {}",
+                text.len(),
+                output.len()
+            );
+        }
+    }
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_delivered_tool_result_errors() {
+    for (wire, anthropic) in [("chat", false), ("messages", true)] {
+        let rig = test_rig().await;
+        let mut models = probe_models(rig.mock.1);
+        if anthropic {
+            models["providers"][MODEL]["api"] = json!("anthropic-messages");
+        }
+        let provider = open_tests::provider(&rig.f);
+        let mut plan = open_tests::head_plan(false, false, false);
+        provider.no_argument_probes(&mut plan, "aft");
+        if anthropic {
+            provider.result_formats.lock().unwrap().insert(
+                ("aft".into(), "probe_no_properties".into()),
+                "tool-result/v1".into(),
+            );
+        }
+        let (hosted, owner) = super::on_demand::start_sessions_with_models(&rig, models);
+        let runner = open_tests::runner(&rig.f);
+        let mut before = None;
+        for failed in [false, true] {
+            answer_plan_result_probe(&provider, failed, failed && !anthropic);
+            let prompt = format!("RESULT_STATUS_PROBE {wire}-{failed}");
+            let mut send = json!({"prompt":prompt,"send_id":format!("result-{failed}"),"model":{"provider":MODEL,"model":MODEL}});
+            if !failed {
+                send["plan"] = plan.clone();
+            }
+            let (_, ended) = completed(&runner, &owner, send).await;
+            let run = &ended["run_id"];
+            let requests = open_tests::captures(rig.mock.1);
+            let results = requests
+                .iter()
+                .rev()
+                .filter(|request| request["body"]["messages"].to_string().contains(&prompt))
+                .map(|request| model_tool_results(request, anthropic))
+                .find(|results| results.len() == if failed { 2 } else { 1 })
+                .expect("the model saw the complete sequence of tool results");
+            let result = results.last().unwrap();
+            if let Some(old) = &before {
+                assert_eq!(
+                    &model_tool_result_bytes(&results[0]),
+                    old,
+                    "the prior result changed in the stitched request"
+                );
+            } else {
+                before = Some(model_tool_result_bytes(result));
+            }
+            if anthropic {
+                assert_eq!(result["is_error"] == true, failed, "{result}");
+            }
+            assert_eq!(result["content"], PROBE_RESULT_TEXT, "{result}");
+            let calls = call(&runner, &owner, "run.tool_calls", json!({"run_id":run})).await;
+            assert_eq!(
+                calls["calls"][0]["outcome"],
+                if failed { "failed" } else { "succeeded" },
+                "{calls}"
+            );
+            let mut subscription = runner
+                .subscribe(&owner, &json!({"from":"start"}))
+                .await
+                .unwrap();
+            let frame = runner
+                .poll(&mut subscription)
+                .unwrap()
+                .into_iter()
+                .find(|frame| {
+                    frame["event"]["type"] == "tool_finished"
+                        && frame["event"]["call_key"] == calls["calls"][0]["call_key"]
+                })
+                .expect("tool_finished frame");
+            assert_eq!(
+                frame["event"]["outcome"],
+                if failed { "error" } else { "ok" },
+                "{frame}"
+            );
+            let read = call(
+                &runner,
+                &owner,
+                "session.read",
+                json!({"from_ordinal":1,"include_display_facts":true}),
+            )
+            .await;
+            let display = call(
+                &runner,
+                &owner,
+                "session.history",
+                json!({"form":"display"}),
+            )
+            .await;
+            record_tool_result_sample(
+                &format!("pi-{wire}-{failed}.json"),
+                &json!({
+                    "model_tool_result":result,"session_read":read,"display_rows":display,"run_tool_calls":calls,"tool_finished":frame,
+                }),
+            );
+        }
+        hosted.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
