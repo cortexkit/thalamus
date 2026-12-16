@@ -956,21 +956,28 @@ async fn v2_launch_uses_api_info_and_pins_environment_and_config() {
 }
 
 #[test]
-fn launch_settings_preserve_tool_output_limits() {
+fn launch_settings_leave_legacy_tool_output_unchanged() {
     let fixture = Fixture::new(serde_json::json!({}));
     let mut bridge = fixture.bridge();
+    let unchanged = launch_settings(Some(&bridge), "2.0.26").unwrap();
+    assert!(unchanged.get("tool_output").is_none());
     let limits = serde_json::json!({"max_bytes":3_000_000,"max_lines":300_000});
     bridge.providers["tool_output"] = limits.clone();
-    let settings = launch_settings(Some(&bridge), "2.3.2").unwrap();
+    let settings = launch_settings(Some(&bridge), "2.0.26").unwrap();
     assert_eq!(settings["tool_output"], limits);
 }
 
 #[test]
-fn launch_settings_put_the_lane_before_opencode_25_truncation() {
+fn launch_settings_put_the_lane_before_host_truncation() {
     let fixture = Fixture::new(serde_json::json!({}));
     let mut bridge = fixture.bridge();
     bridge.providers["tool_output"] = serde_json::json!({"max_bytes": 51_200, "max_lines": 2_000});
-    for version in ["2.5.0", "2.5.1"] {
+    for version in ACCEPTED
+        .iter()
+        .copied()
+        .filter(|version| *version != "2.0.26")
+        .chain(["2.5.2"])
+    {
         let settings = launch_settings(Some(&bridge), version).unwrap();
         assert_eq!(settings["tool_output"]["max_bytes"], 131_072, "{version}");
         assert_eq!(
@@ -2099,7 +2106,7 @@ fn the_server_loads_the_vault_accessor_first_and_lists_nothing_new_without_one()
     assert_eq!(
         written(&config).unwrap(),
         format!(
-            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"experimental":{{"automations":false,"part_rows":false}},"plugin":["{}","{}"]}}"#,
+            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"experimental":{{"automations":false,"part_rows":false}},"plugin":["{}","{}"],"tool_output":{{"max_bytes":131072,"max_lines":9007199254740991}}}}"#,
             uri(&auth),
             uri(&bridge.plugin)
         ),
@@ -2109,7 +2116,7 @@ fn the_server_loads_the_vault_accessor_first_and_lists_nothing_new_without_one()
     assert_eq!(
         written(&config).unwrap(),
         format!(
-            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"experimental":{{"automations":false,"part_rows":false}},"plugin":["{}","{}","{}"]}}"#,
+            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"experimental":{{"automations":false,"part_rows":false}},"plugin":["{}","{}","{}"],"tool_output":{{"max_bytes":131072,"max_lines":9007199254740991}}}}"#,
             uri(&accessor),
             uri(&auth),
             uri(&bridge.plugin)

@@ -1220,7 +1220,9 @@ fn launch_settings(
             settings[key] = value.clone();
         }
     }
-    if matches!(version, "2.5.0" | "2.5.1") {
+    // Leave the privately distributed 2.0.26 release on its existing configuration.
+    // Later releases inherit the limits so admission does not restore the default cut.
+    if version != "2.0.26" {
         // Thalamus counts up to 64 KiB of tool text without separators. OpenCode can
         // add one newline per counted byte when measuring separate text parts;
         // file parts do not count. Its line threshold accepts safe integers.
