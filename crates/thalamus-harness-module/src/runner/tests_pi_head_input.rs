@@ -3,10 +3,10 @@
 //! Three scratch Pi sessions on one runner with a real [`PiHeadHost`](crate::pi_head::PiHeadHost),
 //! driven by the RPC stand-in ([`FakePi`](crate::pi_hosted::rpc::tests::FakePi)): a model Pi
 //! lists with `image` input, one Pi lists as text-only, and one Pi lists no input facts for
-//! at all. Each `session.head` runs through the real dispatch path, so the committed bodies
-//! are exactly what the encoder serves; the test pins them byte for byte under
-//! `test-vectors/pi-head-input-v1`, and asserts each `input` member's facts outright so a
-//! semantic change fails by name, not just by bytes.
+//! at all. Each `session.head` runs through the real dispatch path. The test checks the
+//! default speed separately and pins the rest byte for byte to `test-vectors/pi-head-input-v1`.
+//! It also asserts each `input` member's facts outright so a semantic change fails by name,
+//! not just by bytes.
 //!
 //! The sessions are transplanted from one scratch stand-in admission, with fixed
 //! incarnations and a fixed clock, so the bodies are byte-stable and hold no personal
@@ -209,29 +209,6 @@ async fn pi_head_input_bodies_are_pinned() {
     pi.until_busy(Some(false)).await;
     pi.rpc.available_models().await.unwrap();
 
-    let mut bodies = Vec::new();
-    for (case, binding) in &heads {
-        let request = json!({"method": "session.head", "params": {}}).to_string();
-        let body = runner
-            .dispatch(binding, request.as_bytes())
-            .await
-            .unwrap_or_else(|refusal| panic!("session.head refused: {refusal:?}"));
-        let head: Value = serde_json::from_str(&body).unwrap();
-        // The body is a real head: it decodes through the wire type, and its `input`
-        // member is the case's facts outright, not just bytes that happen to match.
-        let _: HeadMeta = serde_json::from_value(head.clone()).unwrap();
-        assert_eq!(
-            head["input"], case.expected,
-            "{}: input facts changed",
-            case.session
-        );
-        let stem = case.session.strip_prefix("pi-head-").unwrap();
-        let name = format!("pi-{stem}-session-head.json");
-        let pretty = serde_json::to_string_pretty(&head).unwrap() + "\n";
-        bodies.push((name, pretty));
-    }
-
-    let published = Path::new(VECTORS);
     let record_dir = std::env::var_os(RECORD_DIR).map(|dir| {
         Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -240,6 +217,39 @@ async fn pi_head_input_bodies_are_pinned() {
         .join("../..")
         .join(dir)
     });
+    let mut bodies = Vec::new();
+    for (case, binding) in &heads {
+        let request = json!({"method": "session.head", "params": {}}).to_string();
+        let body = runner
+            .dispatch(binding, request.as_bytes())
+            .await
+            .unwrap_or_else(|refusal| panic!("session.head refused: {refusal:?}"));
+        let mut head: Value = serde_json::from_str(&body).unwrap();
+        // The body is a real head: it decodes through the wire type, and its `input`
+        // member is the case's facts outright, not just bytes that happen to match.
+        let _: HeadMeta = serde_json::from_value(head.clone()).unwrap();
+        assert_eq!(
+            head["input"], case.expected,
+            "{}: input facts changed",
+            case.session
+        );
+        assert_eq!(
+            head["service_tier"], "standard",
+            "{}: default speed changed",
+            case.session
+        );
+        // Speed declaration was switched on after v1 was published. Compare the rest
+        // to v1 without changing what the recording path captures.
+        if record_dir.is_none() {
+            head.as_object_mut().unwrap().remove("service_tier");
+        }
+        let stem = case.session.strip_prefix("pi-head-").unwrap();
+        let name = format!("pi-{stem}-session-head.json");
+        let pretty = serde_json::to_string_pretty(&head).unwrap() + "\n";
+        bodies.push((name, pretty));
+    }
+
+    let published = Path::new(VECTORS);
     if let Some(dir) = &record_dir {
         std::fs::create_dir_all(dir).unwrap();
     }

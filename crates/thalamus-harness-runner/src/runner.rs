@@ -2768,7 +2768,7 @@ impl Runner {
         )
     }
 
-    /// Enables the service-tier declaration only on this test runner.
+    /// Overrides the service-tier declaration only on this test runner.
     #[cfg(any(test, feature = "test-seams"))]
     pub fn set_service_tier_for_test(&self, on: bool) {
         self.service_tier

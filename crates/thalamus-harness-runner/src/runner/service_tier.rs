@@ -12,12 +12,15 @@ use thalamus_harness::ledger::RunModel;
 
 pub(super) use service_tier::ServiceTier;
 
-const DECLARE_SERVICE_TIER: bool = false;
+/// Declare the supported harnesses' speed levels in `role.describe`.
+const DECLARE_SERVICE_TIER: bool = true;
 
 pub(super) fn enabled() -> bool {
     #[cfg(feature = "test-support")]
-    if std::env::var_os("THALAMUS_TEST_SERVICE_TIER").as_deref() == Some("1".as_ref()) {
-        return true;
+    match std::env::var_os("THALAMUS_TEST_SERVICE_TIER").as_deref() {
+        Some(value) if value == "0" => return false,
+        Some(value) if value == "1" => return true,
+        _ => {}
     }
     DECLARE_SERVICE_TIER
 }

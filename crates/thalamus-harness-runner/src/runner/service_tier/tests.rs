@@ -302,16 +302,19 @@ async fn service_tier_harness_less_describe_names_pi_tiers_without_opencode2() {
         let f = fixture_for(harness);
         let mut binding = owner();
         binding.identity = subc_protocol::BindIdentity::new("striatum", "runner-service-tiers");
-        f.runner.set_service_tier_for_test(true);
         let on = f.call(&binding, "role.describe", json!({})).await.unwrap();
-        assert_eq!(
-            on.get("service_tiers").is_some(),
-            declared,
-            "{harness}: {on}"
-        );
         f.runner.set_service_tier_for_test(false);
         let off = f.call(&binding, "role.describe", json!({})).await.unwrap();
         assert!(off.get("service_tiers").is_none(), "{harness}");
+        let mut expected = off;
+        if declared {
+            expected["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("service_tier"));
+            expected["service_tiers"] = json!({"openai.chatgpt_responses":{"levels":["fast","ultrafast"],"served":"unknown"}});
+        }
+        assert_eq!(on, expected, "{harness}");
     }
 }
 

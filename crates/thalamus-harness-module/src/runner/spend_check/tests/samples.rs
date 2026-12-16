@@ -59,6 +59,12 @@ async fn spend_pause_reader_samples_match_all_four_projections() {
     assert_eq!(status, sample!("run-status.json"));
     assert_eq!(result, sample!("run-result.json"));
     assert_eq!(event, sample!("run-paused.json"));
+    // Speed declaration was switched on after v1 was published. Assert the new member
+    // separately so the rest of the head still matches the published sample.
+    assert_eq!(
+        head.as_object_mut().unwrap().remove("service_tier"),
+        Some(json!("standard"))
+    );
     assert_eq!(head, sample!("session-head.json"));
 }
 
