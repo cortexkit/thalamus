@@ -62,6 +62,8 @@ pub struct FakeProvider {
     pub tool_descriptions: Mutex<BTreeMap<(String, String), String>>,
     /// Per module and tool, a replacement catalog input schema.
     pub tool_schemas: Mutex<BTreeMap<(String, String), Value>>,
+    /// Per module and tool, the catalog's declared maximum reply time in milliseconds.
+    pub tool_reply_max_ms: Mutex<BTreeMap<(String, String), u64>>,
     /// Per module and tool, the version its catalog and call admission use.
     pub tool_versions: Mutex<BTreeMap<(String, String), ToolVersion>>,
     /// Catalog entries declared read-only for fork dispatch.
@@ -649,6 +651,15 @@ impl Route for FakeRoute {
                     }
                     if let Some(format) = formats.get(&(self.module.clone(), name.clone())) {
                         tool["result_format"] = json!(format);
+                    }
+                    if let Some(max_ms) = self
+                        .provider
+                        .tool_reply_max_ms
+                        .lock()
+                        .unwrap()
+                        .get(&(self.module.clone(), name.clone()))
+                    {
+                        tool["reply"] = json!({"max_ms": max_ms});
                     }
                     if read_only.contains(&(self.module.clone(), name.clone())) {
                         tool["read_only"] = json!(true);

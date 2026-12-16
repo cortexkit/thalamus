@@ -1,10 +1,7 @@
 //! NDJSON ACP over the owned agent's stdio. Only cancellation writes while a request
 //! is in flight: a second prompt would let the agent end the first RPC early.
 
-use crate::claude_code::{
-    mcp,
-    process::{ChildStdin, ChildStdout},
-};
+use crate::claude_code::process::{ChildStdin, ChildStdout};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
@@ -22,15 +19,6 @@ pub(super) enum Auth<'a> {
         secret: &'a str,
     },
     OauthPersonal,
-}
-
-pub(super) struct Mcp<'a> {
-    pub url: &'a str,
-    pub token: &'a str,
-}
-
-impl Mcp<'_> {
-    const NAME: &str = "thalamus";
 }
 
 struct Read {
@@ -74,10 +62,9 @@ impl Connection {
         &self,
         cwd: &Path,
         auth: Auth<'_>,
-        mcp: Mcp<'_>,
         native: Option<uuid::Uuid>,
     ) -> Result<uuid::Uuid, String> {
-        tokio::time::timeout(STARTUP, self.open_inner(cwd, auth, mcp, native))
+        tokio::time::timeout(STARTUP, self.open_inner(cwd, auth, native))
             .await
             .map_err(|_| "Antigravity ACP startup timed out".to_owned())?
     }
@@ -86,7 +73,6 @@ impl Connection {
         &self,
         cwd: &Path,
         auth: Auth<'_>,
-        mcp: Mcp<'_>,
         native: Option<uuid::Uuid>,
     ) -> Result<uuid::Uuid, String> {
         let capabilities = match auth {
@@ -128,11 +114,9 @@ impl Connection {
         self.call("authenticate", credentials, None, |_| {}).await?;
         let mut params = json!({
             "cwd": cwd.to_str().ok_or("Antigravity ACP needs a UTF-8 working directory")?,
-            "mcpServers":[{
-                "name":Mcp::NAME,"type":"http","url":mcp.url,
-                "headers":[{"name":mcp::TOKEN_HEADER,"value":mcp.token}],
-            }],
-            "_meta":{"antigravity":{"eagerMcpServers":[Mcp::NAME]}},
+            // ACP requires the array, but an inline server would override the
+            // private file's timeout and eager-tool settings.
+            "mcpServers":[],
         });
         let method = if let Some(native) = native {
             params["sessionId"] = json!(native);
@@ -307,22 +291,13 @@ def exchange(method, result):
 assert exchange('initialize', {'protocolVersion':1, 'agentInfo':{'version':'1.5.29'}, 'authMethods':[{'id':'oauth-personal'}]})['clientCapabilities'] == {}
 assert exchange('authenticate', {}) == {'methodId':'oauth-personal'}
 session = exchange('session/new', {'sessionId':'11111111-1111-4111-8111-111111111111'})
-assert session['mcpServers'][0]['type'] == 'http'
-assert 'sessionId' not in session
+assert session == {'cwd':'/private/workspace', 'mcpServers':[]}
 "#])
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true);
         let mut child = fake.spawn().unwrap();
         let client = Connection::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let opened = client
-            .open(
-                Path::new("/private/workspace"),
-                Auth::OauthPersonal,
-                Mcp {
-                    url: "http://127.0.0.1:99/mcp",
-                    token: "test-only",
-                },
-                None,
-            )
+            .open(Path::new("/private/workspace"), Auth::OauthPersonal, None)
             .await
             .unwrap();
         assert_eq!(opened.to_string(), "11111111-1111-4111-8111-111111111111");

@@ -235,17 +235,15 @@ impl AntigravityHost {
         let module = std::env::var_os("THALAMUS_TEST_HOLDER_IMAGE")
             .map(PathBuf::from)
             .unwrap_or(module);
-        let names = surface
-            .tools
-            .iter()
-            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-            .collect::<Vec<_>>();
+        let url = format!("{}{}", services.tools.url, mcp::PATH);
         let spec = process::Spec {
             executable: &self.config.executable,
             folder: &folder,
             id: launch_id,
             system: &surface.system,
-            tools: &names,
+            tools: &surface.tools,
+            mcp_url: &url,
+            mcp_token: &mcp.token,
             module: &module,
             gateway: selected == Mode::Gateway,
         };
@@ -260,18 +258,7 @@ impl AntigravityHost {
             },
             _ => acp::Auth::OauthPersonal,
         };
-        let url = format!("{}{}", services.tools.url, mcp::PATH);
-        let opened = acp
-            .open(
-                &process::cwd(&folder),
-                auth,
-                acp::Mcp {
-                    url: &url,
-                    token: &mcp.token,
-                },
-                native,
-            )
-            .await;
+        let opened = acp.open(&process::cwd(&folder), auth, native).await;
         let native = match opened {
             Ok(native) => native,
             Err(error) => {

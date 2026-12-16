@@ -1,4 +1,9 @@
-use crate::claude_code::process::{self as contained, Child, ChildStdin, ChildStdout};
+use crate::claude_code::{
+    mcp,
+    process::{self as contained, Child, ChildStdin, ChildStdout},
+};
+use crate::native_tools::UNDECLARED_REPLY_MS;
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -77,7 +82,9 @@ pub(super) struct Spec<'a> {
     pub folder: &'a Path,
     pub id: uuid::Uuid,
     pub system: &'a str,
-    pub tools: &'a [String],
+    pub tools: &'a [Value],
+    pub mcp_url: &'a str,
+    pub mcp_token: &'a str,
     pub module: &'a Path,
     pub gateway: bool,
 }
@@ -87,7 +94,7 @@ impl Spec<'_> {
         format!("thalamus-{}", self.id.simple())
     }
 
-    fn prepare(&self) -> io::Result<()> {
+    fn prepare(&self) -> io::Result<McpConfigFile> {
         private_dir(self.folder)?;
         for dir in directories(self.folder).values() {
             private_dir(dir)?;
@@ -95,7 +102,10 @@ impl Spec<'_> {
         // ACP discovers workspace customizations independently of the global config.
         // Keep its workspace private; only the module's tools see the project scope.
         private_dir(&cwd(self.folder))?;
+        // The agent loads MCP settings at startup, from its private GEMINI_HOME.
+        // Build them from the admitted tools whenever the host launches a process.
         let config = home(self.folder).join(".gemini/config");
+        private_dir(&config)?;
         let agents = config.join("agents");
         private_dir(&agents)?;
         let name = self.agent();
@@ -104,7 +114,39 @@ impl Spec<'_> {
             self.system
         );
         contained::write_private(&agents.join(format!("{name}.md")), agent.as_bytes())?;
-        hook::install(&config, self.module, self.tools)
+        let names: Vec<_> = self
+            .tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect();
+        hook::install(&config, self.module, &names)?;
+
+        let eager: Map<_, _> = names
+            .into_iter()
+            .map(|name| (name, json!({"eager": true})))
+            .collect();
+        // Thalamus never waits past reply.max_ms for a declared tool, even when
+        // an argument sets the wait. Leave time for the result to reach the agent.
+        let longest_ms = self
+            .tools
+            .iter()
+            .map(|tool| {
+                tool["reply"]["max_ms"]
+                    .as_u64()
+                    .unwrap_or(UNDECLARED_REPLY_MS)
+            })
+            .max()
+            .unwrap_or(UNDECLARED_REPLY_MS);
+        let timeout_seconds = (longest_ms.div_ceil(1_000) + 30).max(600);
+        let registration = json!({"mcpServers": {"thalamus": {
+            "serverUrl": self.mcp_url,
+            "headers": {(mcp::TOKEN_HEADER): self.mcp_token},
+            "timeoutSeconds": timeout_seconds,
+            "tools": eager,
+        }}});
+        let mcp_config = McpConfigFile(config.join("mcp_config.json"));
+        contained::write_private(&mcp_config.0, registration.to_string().as_bytes())?;
+        Ok(mcp_config)
     }
 
     pub async fn start(&self) -> Result<(Process, ChildStdin, ChildStdout), String> {
@@ -119,7 +161,7 @@ impl Spec<'_> {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
-        self.prepare().map_err(|error| error.to_string())?;
+        let mcp_config = self.prepare().map_err(|error| error.to_string())?;
         let agent = self.agent();
         let args = [
             "acp",
@@ -165,17 +207,37 @@ impl Spec<'_> {
                 contained::record_launch(self.folder, identity)
             })
             .map_err(|error| error.to_string())?;
-        Ok((Process(child), stdin, stdout))
+        Ok((
+            Process {
+                child,
+                _mcp_config: mcp_config,
+            },
+            stdin,
+            stdout,
+        ))
     }
 }
 
-pub(super) struct Process(Child);
+// The token is only useful for this launch. Don't leave its file behind on a
+// normal stop or failed startup; a later launch writes a fresh registration.
+struct McpConfigFile(PathBuf);
+
+impl Drop for McpConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+pub(super) struct Process {
+    child: Child,
+    _mcp_config: McpConfigFile,
+}
 
 impl Process {
     #[cfg(all(test, target_os = "linux"))]
     pub async fn kill(&mut self) {
-        self.0.start_kill().unwrap();
-        let _ = self.0.wait().await;
+        self.child.start_kill().unwrap();
+        let _ = self.child.wait().await;
     }
 
     pub async fn stop(self) {
@@ -184,18 +246,18 @@ impl Process {
         #[cfg(unix)]
         {
             let mut process = self;
-            if tokio::time::timeout(contained::STOP_GRACE, process.0.wait())
+            if tokio::time::timeout(contained::STOP_GRACE, process.child.wait())
                 .await
                 .is_err()
             {
-                let _ = process.0.start_kill();
-                let _ = process.0.wait().await;
+                let _ = process.child.start_kill();
+                let _ = process.child.wait().await;
             }
         }
         #[cfg(windows)]
         {
-            let _ = self.0.stop(|| {}).await;
-            let _ = self.0.wait().await;
+            let _ = self.child.stop(|| {}).await;
+            let _ = self.child.wait().await;
         }
     }
 }
@@ -203,7 +265,7 @@ impl Process {
 #[cfg(unix)]
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.0.start_kill();
+        let _ = self.child.start_kill();
     }
 }
 
@@ -219,11 +281,13 @@ mod tests {
             folder: root.path(),
             id: uuid::Uuid::nil(),
             system: "Test plan\n\nDo not read project customizations.",
-            tools: &["submit_answer".into()],
+            tools: &[json!({"name": "submit_answer"})],
+            mcp_url: "http://127.0.0.1:99/mcp",
+            mcp_token: "test-only-token",
             module: Path::new("ck-thalamus-harness"),
             gateway: true,
         };
-        spec.prepare().unwrap();
+        let mcp_config = spec.prepare().unwrap();
         let config = home(root.path()).join(".gemini/config");
         let agent =
             std::fs::read_to_string(config.join("agents").join(format!("{}.md", spec.agent())))
@@ -231,6 +295,12 @@ mod tests {
         assert!(agent.contains("mainAgent: true\nsubagent: false\ntools: []\nmodel: inherit"));
         assert!(agent.ends_with(spec.system));
         assert!(config.join("hooks.json").is_file());
+        let registration: Value =
+            serde_json::from_slice(&std::fs::read(&mcp_config.0).unwrap()).unwrap();
+        assert_eq!(
+            registration["mcpServers"]["thalamus"]["timeoutSeconds"],
+            600
+        );
         assert!(std::fs::read_dir(cwd(root.path()))
             .unwrap()
             .next()
@@ -240,5 +310,55 @@ mod tests {
             "1"
         );
         assert!(!environment(root.path(), false).contains_key("AGY_ACP_ENABLE_GATEWAY_AUTH"));
+    }
+
+    #[test]
+    fn mcp_config_is_private_and_sets_every_tool_eager_with_time_for_the_longest_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = Spec {
+            executable: Path::new("unused"),
+            folder: root.path(),
+            id: uuid::Uuid::nil(),
+            system: "Test plan",
+            tools: &[
+                json!({"name": "undeclared"}),
+                json!({"name": "short", "reply": {"max_ms": 300_000}}),
+                json!({"name": "long", "reply": {"max_ms": 650_001,
+                    "hold_argument": {"name": "wait_ms", "default_ms": 120_000, "grace_ms": 1_000}}}),
+            ],
+            mcp_url: "http://127.0.0.1:99/mcp",
+            mcp_token: "test-only-token",
+            module: Path::new("ck-thalamus-harness"),
+            gateway: true,
+        };
+        let written = spec.prepare().unwrap();
+        let path = root.path().join("home/.gemini/config/mcp_config.json");
+        assert_eq!(written.0, path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            for dir in [root.path(), path.parent().unwrap()] {
+                assert_eq!(
+                    std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
+        let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            config,
+            json!({"mcpServers": {"thalamus": {
+                "serverUrl": "http://127.0.0.1:99/mcp",
+                "headers": {"x-thalamus-session-token": "test-only-token"},
+                "timeoutSeconds": 681,
+                "tools": {"undeclared": {"eager": true}, "short": {"eager": true}, "long": {"eager": true}},
+            }}})
+        );
+        drop(written);
+        assert!(!path.exists());
     }
 }

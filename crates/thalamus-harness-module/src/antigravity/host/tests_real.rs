@@ -7,6 +7,7 @@ use crate::runner::tests::fakes::{FakeProvider, ProviderHandle};
 use crate::runner::tests::{owner, settle};
 use crate::RunnerAssembly;
 use cortexkit_claustrum_client::CredentialResolver;
+use sha2::{Digest, Sha256};
 use std::io::BufRead;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
@@ -229,6 +230,31 @@ impl Rig {
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .map(|row| row["request"].clone())
             .collect()
+    }
+
+    fn first_tool_declarations(&self) -> Box<RawValue> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            request: Request,
+        }
+        #[derive(serde::Deserialize)]
+        struct Request {
+            #[serde(rename = "systemInstruction", default)]
+            system_instruction: Value,
+            tools: Option<Box<RawValue>>,
+        }
+        std::fs::read_to_string(self.out.join("requests.jsonl"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Envelope>(line).ok())
+            .map(|envelope| envelope.request)
+            .find(|request| {
+                request.system_instruction["parts"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("<System Prompt>"))
+            })
+            .and_then(|request| request.tools)
+            .expect("the first planner request must declare its tools")
     }
 
     async fn held(&self) {
@@ -625,6 +651,13 @@ async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
         .await;
     let status = settle(&module.runner, &binding, &run, 45).await;
     assert_eq!(status["state"], "completed", "{status}");
+    let declarations = rig.first_tool_declarations();
+    // The pinned agent's first Cloud Code request with inline ACP registration.
+    assert_eq!(
+        format!("{:x}", Sha256::digest(declarations.get().as_bytes())),
+        "4ae9a8e079cb3ddb9e44eda83964c2979ff0d678528a976d26573d5678ac791a",
+        "the first planner request's tool declarations changed: {declarations}"
+    );
     let requests = rig.requests();
     let planner = requests
         .iter()
@@ -702,6 +735,86 @@ async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
         .await;
     assert!(read.to_string().contains("ANTIGRAVITY_TOOL_CASE"), "{read}");
     assert!(read.to_string().contains("ECHO_RECOVERED"), "{read}");
+    module.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "300-second MCP probe; opt in with THALAMUS_ANTIGRAVITY_LONG_MCP=1 and the offline agent rig"]
+async fn real_antigravity_delivers_a_300_second_mcp_reply() {
+    assert_eq!(
+        std::env::var("THALAMUS_ANTIGRAVITY_LONG_MCP").as_deref(),
+        Ok("1"),
+        "set THALAMUS_ANTIGRAVITY_LONG_MCP=1 to run the five-minute MCP probe"
+    );
+    let rig = Rig::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    rig.provider
+        .tool_reply_max_ms
+        .lock()
+        .unwrap()
+        .insert(("prefrontal-core".into(), "echo".into()), 360_000);
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module
+        .start_run(&binding, "long-mcp", "ANTIGRAVITY_TOOL_CASE")
+        .await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !rig
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(owner, request)| owner == "prefrontal-core" && request["name"] == "echo")
+        {
+            rig.provider.requests_wake.notified().await;
+        }
+    })
+    .await
+    .expect("the agent never called echo through MCP");
+    let started = tokio::time::Instant::now();
+    let (elapsed, status) = {
+        let settled = settle(&module.runner, &binding, &run, 345);
+        tokio::pin!(settled);
+        tokio::select! {
+            status = &mut settled => (started.elapsed(), status),
+            _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                gate.add_permits(1);
+                (started.elapsed(), settled.await)
+            }
+        }
+    };
+    let replies: Vec<_> = rig
+        .requests()
+        .into_iter()
+        .flat_map(|request| request["contents"].as_array().cloned().unwrap_or_default())
+        .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
+        .filter(|part| part["functionResponse"]["name"] == "mcp_thalamus_echo")
+        .map(|mut part| part["functionResponse"].take())
+        .collect();
+    assert!(elapsed >= Duration::from_secs(300), "run ended at {elapsed:?} while the MCP call was still held: {status}; model's echo replies: {replies:?}");
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply["response"].to_string().contains("ECHO_RECOVERED")),
+        "the model did not get the tool's reply: {replies:?}"
+    );
+    {
+        let requests = rig.provider.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, request)| request["name"] == "echo")
+                .count(),
+            1,
+            "the tool must complete on its original call"
+        );
+        assert!(!requests
+            .iter()
+            .any(|(_, request)| request["name"] == "tool.withdraw"));
+    }
     module.stop().await;
 }
 
@@ -1003,7 +1116,11 @@ async fn real_antigravity_holds_a_second_send_interrupts_and_resumes_after_resta
     let module = rig.start().await;
     module.runner.background_recovery().await;
     let resumed = module
-        .start_run(&binding, "resume-case", "ANTIGRAVITY_AFTER_RESTART")
+        .start_run(
+            &binding,
+            "resume-case",
+            "ANTIGRAVITY_AFTER_RESTART ANTIGRAVITY_TOOL_CASE",
+        )
         .await;
     let status = settle(&module.runner, &binding, &resumed, 45).await;
     assert_eq!(status["state"], "completed", "{status}");
@@ -1020,7 +1137,9 @@ async fn real_antigravity_holds_a_second_send_interrupts_and_resumes_after_resta
     );
     assert!(rig.requests().iter().any(|request| {
         let body = request.to_string();
-        body.contains("ANTIGRAVITY_SECOND") && body.contains("ANTIGRAVITY_AFTER_RESTART")
+        body.contains("ANTIGRAVITY_SECOND")
+            && body.contains("ANTIGRAVITY_AFTER_RESTART")
+            && body.contains("ECHO_RECOVERED")
     }));
     module.stop().await;
 }

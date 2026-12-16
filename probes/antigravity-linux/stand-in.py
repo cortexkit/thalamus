@@ -56,8 +56,9 @@ class StandIn(BaseHTTPRequestHandler):
             })
         with self.lock:
             requests = self.out / 'requests.jsonl'
-            with requests.open('a') as log:
-                log.write(json.dumps(envelope) + '\n')
+            # The gateway emits compact JSON. Keep the exact tool-declaration bytes.
+            with requests.open('ab') as log:
+                log.write(data + b'\n')
             marker = self.out / 'refused'
             if refusal and not marker.exists():
                 # Publish the log boundary together with the refusal marker.
