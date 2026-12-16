@@ -25,26 +25,26 @@ fn snapshot_and_health_do_not_wait_for_an_enqueue_blocked_on_the_writer() {
             .unwrap();
     });
     entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    // The enqueue waits for the writer before it takes the memory queue; a write holds
+    // the queue only from the end of its transaction through its commit. Hold the queue
+    // here as such a write would, while the enqueue waits on the writer.
     let enqueue = {
         let publisher = publisher.clone();
         std::thread::spawn(move || publisher.enqueue(notice()))
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while publisher.buffer.try_lock().is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "enqueue never took the buffer"
-        );
-        std::thread::yield_now();
-    }
+    let held = publisher.buffer.lock().unwrap();
     let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
-    let report = std::thread::spawn(move || {
-        snapshot_tx
-            .send((publisher.snapshot(), health.report().2))
-            .unwrap();
-    });
+    let report = {
+        let publisher = publisher.clone();
+        std::thread::spawn(move || {
+            snapshot_tx
+                .send((publisher.snapshot(), health.report().2))
+                .unwrap();
+        })
+    };
     let result = snapshot_rx.recv_timeout(Duration::from_millis(100));
     // Release and join even on a failed assertion, so a regression cannot hang the suite.
+    drop(held);
     release_tx.send(()).unwrap();
     writer.join().unwrap();
     enqueue.join().unwrap();
