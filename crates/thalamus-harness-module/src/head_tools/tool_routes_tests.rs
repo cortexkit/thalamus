@@ -386,3 +386,100 @@ async fn tool_routes_schema_refusal_raises_tool_changed_only_for_default_dispatc
         assert_eq!(emitted, provider == "aft", "tool_changed for {machine}");
     }
 }
+
+#[tokio::test]
+async fn a_schema_refusal_raises_tool_changed_only_for_the_pin_the_call_carried() {
+    let hosted = routed().await;
+    hosted.bash_answers(json!({"output":"local reply"}));
+    hosted.runner.enable_tool_versions_for_test();
+    let call_row = |machine: &str, column: &str| -> Option<String> {
+        hosted
+            .store
+            .with_read(|conn| {
+                use rusqlite::OptionalExtension;
+                conn.query_row(
+                    &format!("SELECT {column} FROM harness_runner_tool_call WHERE call_key=?1"),
+                    [&format!("msg_1/{machine}")],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map(Option::flatten)
+            })
+            .unwrap()
+    };
+    let tool_change = |machine: &str| -> Option<Value> {
+        hosted
+            .store
+            .with_read(|conn| {
+                use rusqlite::OptionalExtension;
+                conn.query_row(
+                    "SELECT event FROM harness_runner_tool_change WHERE call_key=?1",
+                    [&format!("msg_1/{machine}")],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+            })
+            .unwrap()
+            .map(|event| serde_json::from_str(&event).unwrap())
+    };
+    // A first call learns the pin the session dispatches bash with.
+    hosted
+        .execute(bash("first", json!({"command":"example","machine":"here"})))
+        .await
+        .unwrap();
+    let pin = call_row("first", "schema_pin").expect("bash is dispatched with a pin");
+    let digest = pin.split(':').nth(2).unwrap().to_owned();
+    for (machine, code, tool, expected, raises) in [
+        (
+            "full-pin",
+            "tool_schema_changed",
+            "bash",
+            pin.as_str(),
+            true,
+        ),
+        (
+            "bare-digest",
+            "tool_schema_changed",
+            "bash",
+            digest.as_str(),
+            true,
+        ),
+        ("other-pin", "tool_schema_changed", "bash", "0000", false),
+        (
+            "other-tool",
+            "tool_schema_changed",
+            "read",
+            pin.as_str(),
+            false,
+        ),
+        (
+            "semantics",
+            "tool_semantics_changed",
+            "bash",
+            pin.as_str(),
+            false,
+        ),
+    ] {
+        let detail = json!({"tool": tool, "expected": expected, "current": "changed-pin"});
+        refuse_bash(&hosted, "aft", code, &detail);
+        let result = hosted
+            .execute(bash(machine, json!({"command":"example","machine":"here"})))
+            .await
+            .unwrap();
+        // Every refusal is the call's error result, whether or not it raises a change.
+        assert_eq!(result["result"]["outcome"], "provider_error", "{machine}");
+        assert_eq!(result["result"]["code"], code, "{machine}");
+        let event = tool_change(machine);
+        if raises {
+            // One `tool_changed` per refused call, with the refusal's pins spelled as it sent them.
+            assert_eq!(
+                event.expect("a tool_changed")["event"],
+                json!({"type":"tool_changed","provider":"aft","tool":"bash",
+                    "expected": expected, "current":"changed-pin"}),
+                "{machine}"
+            );
+        } else {
+            assert_eq!(event, None, "{machine}");
+        }
+    }
+}

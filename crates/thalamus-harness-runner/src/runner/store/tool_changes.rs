@@ -12,7 +12,15 @@ impl Tx<'_> {
         outcome: &Value,
         enabled: impl FnOnce(&str) -> bool,
     ) -> rusqlite::Result<()> {
-        if outcome["outcome"] != "provider_error" || outcome["code"] != "tool_major_changed" {
+        // A schema change under the same major is reported too, so the owner can refresh
+        // the definition at once (llm-runner 0.10.37 §10.2): one control per refused call,
+        // with the refusal's pins. The session's owner coalesces repeats when it refreshes.
+        if outcome["outcome"] != "provider_error"
+            || !matches!(
+                outcome["code"].as_str(),
+                Some("tool_major_changed" | "tool_schema_changed")
+            )
+        {
             return Ok(());
         }
         let detail = &outcome["detail"];
@@ -26,12 +34,21 @@ impl Tx<'_> {
         if !self.entry_harness()?.as_deref().is_some_and(enabled) {
             return Ok(());
         }
-        let (provider, routed): (String, bool) = self.tx.query_row(
-            "SELECT provider, COALESCE(json_extract(tool_route,'$.remote'),0) \
+        let (provider, routed, called, pin): (String, bool, String, Option<String>) = self
+            .tx
+            .query_row(
+            "SELECT provider, COALESCE(json_extract(tool_route,'$.remote'),0), tool, schema_pin \
              FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
             params![self.session_ref, key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
+        if outcome["code"] == "tool_schema_changed"
+            && !(tool == called && pin.as_deref().is_some_and(|pin| pins_match(expected, pin)))
+        {
+            // A schema refusal that names another tool, or a pin this call didn't carry,
+            // is recorded as the call's error and raises nothing.
+            return Ok(());
+        }
         if routed {
             // The target refused the pin, but the default provider's catalog did not change.
             return Ok(());
@@ -65,5 +82,29 @@ impl Tx<'_> {
             ],
         )? == 1;
         Ok(())
+    }
+}
+
+/// Whether a schema refusal's `expected` names the pin the call carried: the full pin,
+/// or the bare schema digest inside it (`tp1:<tool>:<schema_digest>:<semantics>` and
+/// `tp2:<tool>:<schema_digest>:<major>`; the tool is percent-encoded, so `:` only
+/// separates fields). Providers may spell either.
+fn pins_match(expected: &str, pin: &str) -> bool {
+    expected == pin || pin.split(':').nth(2) == Some(expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pins_match;
+
+    #[test]
+    fn a_schema_refusal_matches_the_full_pin_or_its_digest() {
+        let pin = "tp1:bash:3082b5b766:1";
+        assert!(pins_match(pin, pin));
+        assert!(pins_match("3082b5b766", pin));
+        assert!(!pins_match("bash", pin));
+        assert!(!pins_match("tp1", pin));
+        assert!(!pins_match("1", pin));
+        assert!(!pins_match("0000", pin));
     }
 }

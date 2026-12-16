@@ -95,7 +95,8 @@ enabled. The `fork_tools` member lists providers with their framing placement.
 
 OpenCode 2, Pi and Claude Code always declare `tool_versions` alongside `session_change`
 and `live_events`. They install compatible newer tool definitions at run-start reconcile
-points, report default-provider major-version refusals as `tool_changed` on `session.subscribe`, and
+points, report default-provider major-version and schema refusals (`tool_major_changed`,
+`tool_schema_changed`) as `tool_changed` on `session.subscribe`, one per refused call, and
 accept `session.refresh` with `refetch` to reload named providers. On Claude Code a
 version keeps the tool's name, so the run's first request carries it: the gateway renders
 the new definition, and the module's tool lane runs the call on it. A plan change that
