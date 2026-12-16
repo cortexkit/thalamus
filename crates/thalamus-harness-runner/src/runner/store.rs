@@ -268,6 +268,8 @@ mod native_sessions;
 pub(crate) mod number_fill;
 pub mod number_unknown;
 pub(crate) mod output_refs;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod pause;
 // Payer records waiting for their row or for the payer store (`crate::payer`).
 pub mod payer_queue;
 pub(crate) mod projections;
@@ -361,6 +363,16 @@ impl std::ops::Sub for HeldReads {
             free: self.free - before.free,
         }
     }
+}
+
+/// Whether the calling thread is running the body of a [`Store::write`] or
+/// [`Store::remove`], holding the store's writer. Tests check it where a lock that must
+/// never be taken with the writer held is locked; outside test builds it is always false.
+pub(crate) fn holds_writer() -> bool {
+    #[cfg(any(test, feature = "test-seams"))]
+    return HOLDING.with(|held| held.get().0 > 0);
+    #[cfg(not(any(test, feature = "test-seams")))]
+    false
 }
 
 #[cfg(any(test, feature = "test-seams"))]
@@ -1918,12 +1930,43 @@ impl Store {
     }
     /// Run `f` in one immediate transaction on `session_ref`'s records. The events it
     /// queues are appended before the commit.
+    ///
+    /// Lock rule: no lock guard taken inside the transaction outlives the commit into
+    /// the work that follows it. That work, the tail, holds no guard the transaction or
+    /// its caller took, so it may take the store's writer again, as routing's outbox
+    /// does when a write ends a run. The guards this write takes inside its own
+    /// transaction are released in the step right after the commit, which never takes
+    /// the store. A caller that must keep a guard it took inside the transaction until
+    /// after the commit (`Runner::live_events`, so a poll can't pass a committed
+    /// finish before its announcements are published) returns it in its value and
+    /// releases it in [`Self::write_then`]'s `after_commit`, never after `write` returns.
     #[track_caller]
     pub fn write<T>(
         &self,
         session_ref: &str,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
+        self.count_write_site();
+        self.transact(session_ref, false, f, |value| value)
+    }
+
+    /// [`Self::write`], then `after_commit` on the transaction's value as soon as the
+    /// transaction has committed and released its own guards, before the tail runs.
+    /// `after_commit` releases whatever guard the value carries out of the transaction,
+    /// and must never take the store.
+    #[track_caller]
+    pub fn write_then<T, U>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+        after_commit: impl FnOnce(T) -> U,
+    ) -> Result<U, Error> {
+        self.count_write_site();
+        self.transact(session_ref, false, f, after_commit)
+    }
+
+    #[track_caller]
+    fn count_write_site(&self) {
         #[cfg(any(test, feature = "test-seams"))]
         {
             let at = std::panic::Location::caller();
@@ -1934,7 +1977,6 @@ impl Store {
                 .entry(format!("{}:{}", at.file(), at.line()))
                 .or_default() += 1;
         }
-        self.transact(session_ref, false, f)
     }
 
     pub(super) fn write_harness_release<T>(
@@ -1942,15 +1984,16 @@ impl Store {
         session_ref: &str,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
-        self.transact(session_ref, true, f)
+        self.transact(session_ref, true, f, |value| value)
     }
     #[track_caller]
-    fn transact<T>(
+    fn transact<T, U>(
         &self,
         session_ref: &str,
         harness_release: bool,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
-    ) -> Result<T, Error> {
+        after_commit: impl FnOnce(T) -> U,
+    ) -> Result<U, Error> {
         #[cfg(any(test, feature = "test-seams"))]
         {
             self.write_transactions.fetch_add(1, Ordering::SeqCst);
@@ -2076,13 +2119,28 @@ impl Store {
                         next,
                     )
                 });
+                // The session-event notices' bodies are stored here, in this transaction,
+                // so nothing after the commit stores them; the publisher's queue stays
+                // locked until they are queued after the commit (`Publisher::stage`).
+                // Taken last, so the commit is all it waits behind.
+                let notices = match (&publisher, hints) {
+                    (Some(publisher), Some(hints)) => {
+                        let (hints, missing): (Vec<_>, Vec<_>) = hints
+                            .into_iter()
+                            .map(|hint| (hint.notice, hint.missing_cache))
+                            .unzip();
+                        let ordered = super::event_publish::order(turns, hints);
+                        let staged = (!ordered.is_empty()).then(|| publisher.stage(tx, ordered));
+                        Some((staged, missing))
+                    }
+                    _ => None,
+                };
 
                 Ok((
                     value,
                     appended || lifetime,
                     (answered, finished, !ending_ids.is_empty()),
-                    hints,
-                    turns,
+                    notices,
                     native,
                     refusal,
                     session_records,
@@ -2097,12 +2155,16 @@ impl Store {
             value,
             appended,
             (answered, finished, ended),
-            hints,
-            turns,
+            notices,
             native,
             refusal,
             session_records,
         ) = result?;
+        #[cfg(any(test, feature = "test-seams"))]
+        pause::at(pause::Point::WriteCommitted);
+        // The step right after the commit: it releases every guard this transaction
+        // took (`session_records`, `native`, `refusal` and the publisher's queue) and
+        // never takes the store. Its order is the order these took effect in before.
         for (mid, harness) in block_order_mismatches.into_inner() {
             self.block_order_mismatch(session_ref, &mid, harness);
         }
@@ -2128,13 +2190,11 @@ impl Store {
         for lease in launch_commits.into_inner() {
             lease.committed();
         }
-        // The transaction has committed. Queueing never waits on the bus.
-        if let (Some(publisher), Some(hints)) = (publisher, hints) {
-            let (hints, missing): (Vec<_>, Vec<_>) = hints
-                .into_iter()
-                .map(|hint| (hint.notice, hint.missing_cache))
-                .unzip();
-            super::event_publish::queue(&publisher, turns, hints);
+        // The transaction has committed. Queueing never waits on the bus or the store.
+        if let Some((staged, missing)) = notices {
+            if let Some(staged) = staged {
+                staged.queue();
+            }
             if let Some(payer) = &payer {
                 for reason in missing.into_iter().flatten() {
                     tracing::debug!(target: "payer", session = %session_ref, reason = reason.as_str(),
@@ -2143,6 +2203,10 @@ impl Store {
                 }
             }
         }
+        // The caller releases the guards it carried out of the transaction.
+        let value = after_commit(value);
+        // The tail: no guard taken in the transaction is held from here on, so this may
+        // take the store's writer again (routing's outbox, when a run ended).
         self.finish_routing(session_ref, answered, finished);
         self.prepare_next_fold(session_ref, ended);
         if let Some(payer) = &payer {
@@ -2306,6 +2370,8 @@ impl Store {
         }
         refusal_index.update(session_ref, refusal);
         drop(refusal_index);
+        // Every guard the removal took inside its transaction is released above, so the
+        // tail may take the store's writer again, as [`Store::write`]'s does.
         self.finish_routing(session_ref, answered, finished);
         self.prepare_next_fold(session_ref, ended);
         if let Some(payer) = &payer {
@@ -2588,6 +2654,11 @@ impl Store {
         self.block_order_mismatches.fetch_add(1, Ordering::Relaxed);
         tracing::warn!(target: "thalamus-harness.display", session, mid, harness,
             "recorded block order does not match stored parts");
+    }
+    /// Whether `publisher` keeps its notices' bodies in this store, where a write stores
+    /// them in its own transaction.
+    pub(super) fn holds_bodies_of(&self, publisher: &crate::session_events::Publisher) -> bool {
+        publisher.stores_in(&self.db)
     }
     fn finish_routing(
         &self,

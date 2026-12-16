@@ -1,6 +1,8 @@
 use super::*;
 use crate::bridge::shim_v4::{block_started, BlockMessage, EventBatch};
 
+mod lock_order;
+
 const REPLY: &str = "m_reply";
 
 async fn ready(harness: &'static str) -> (stand_in::Fixture, Binding) {

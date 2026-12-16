@@ -2136,6 +2136,12 @@ pub struct Runner {
     /// Each moved head whose first history intake is running, by session ([`Intake`]).
     intakes: Mutex<BTreeMap<String, Intake>>,
     host_drains: host_drain::Drains,
+    /// Each session's live display. Taken inside a store write only by writes that must
+    /// keep a poll from passing what they commit (`Runner::write_sealed_window` and the
+    /// display writes beside it, and live intake's control write); they release it
+    /// right after the commit (`Store::write_then`), never later. Otherwise never
+    /// locked with the store's writer held. Code that may take the writer (a
+    /// `Store::write`, routing's outbox) must not run while it is held.
     pub live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     #[cfg(any(test, feature = "test-seams"))]
     block_order_for_test: Mutex<Option<bool>>,

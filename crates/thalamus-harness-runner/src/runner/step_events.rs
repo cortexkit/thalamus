@@ -58,7 +58,14 @@ pub(super) struct HintQueue {
 }
 
 impl Runner {
+    /// Publish this runner's session events through `publisher`. A write stores its
+    /// notices' bodies in its own transaction (`Publisher::stage`), so `publisher` must
+    /// keep them in this runner's store.
     pub fn set_step_publisher(&self, publisher: Arc<Publisher>) {
+        assert!(
+            self.store.holds_bodies_of(&publisher),
+            "the session events publisher must store its bodies in the runner's store"
+        );
         *self
             .store
             .step_publisher

@@ -41,16 +41,17 @@ impl Bodies {
     /// Store `notice`'s body unless one with its key is stored already, and nothing else:
     /// no pruning, so queueing a notice costs one insert.
     pub(super) fn insert(&self, notice: &Notice, now: u64) -> Result<(), Error> {
-        let scope = notice
-            .scope
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        self.0.with_conn_fenced(|conn| {
-            conn.execute("INSERT OR IGNORE INTO harness_event_body(event_key,event_name,body,digest,session_ref,agent,scope,retained_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![notice.event_key, notice.event_name, notice.body, notice.digest, notice.session_ref, notice.agent, scope, sql_i64(now)?])?;
-            Ok(())
-        })?;
+        self.0
+            .with_conn_fenced(|conn| insert_body(conn, notice, now))?;
         Ok(())
+    }
+    /// Whether these bodies live in `store`, so a write on `store` can store them in its
+    /// own transaction ([`super::Publisher::stage`]).
+    pub(crate) fn stored_in(&self, store: &Arc<SqliteStore>) -> bool {
+        Arc::ptr_eq(&self.0, store)
+    }
+    pub(super) fn store(&self) -> &SqliteStore {
+        &self.0
     }
     pub fn save(&self, notice: &Notice, now: u64) -> Result<Notice, Error> {
         self.insert(notice, now)?;
@@ -154,6 +155,23 @@ impl Bodies {
             json!({"body":notice.body,"digest":notice.digest,"event_key":notice.event_key,"event_name":notice.event_name,"published_at":published_at}),
         )
     }
+}
+
+/// Store `notice`'s body on `conn`, inside whatever transaction `conn` has open, unless one
+/// with its key is stored already.
+pub(super) fn insert_body(
+    conn: &rusqlite::Connection,
+    notice: &Notice,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let scope = notice
+        .scope
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    conn.execute("INSERT OR IGNORE INTO harness_event_body(event_key,event_name,body,digest,session_ref,agent,scope,retained_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![notice.event_key, notice.event_name, notice.body, notice.digest, notice.session_ref, notice.agent, scope, sql_i64(now)?])?;
+    Ok(())
 }
 
 fn visible_to_module(notice: &Notice, principal: Option<&Principal>) -> bool {

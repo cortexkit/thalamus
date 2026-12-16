@@ -220,10 +220,10 @@ pub struct Buffer {
     step_positions: VecDeque<cortexkit_role_llm_runner::step_events::StepRef>,
 }
 
-/// The figures [`Publisher::snapshot`] reports, kept outside `buffer`: `enqueue` holds
-/// `buffer` while it writes a notice's body to the store, and a health report must not
-/// wait behind that write. Code that changes `buffer.notices` stores its new length in
-/// `queued`.
+/// The figures [`Publisher::snapshot`] reports, kept outside `buffer`: a write holds
+/// `buffer` from the end of its transaction until its notices are queued
+/// ([`Publisher::stage`]), commit included, and a health report must not wait behind that
+/// commit. Code that changes `buffer.notices` stores its new length in `queued`.
 #[derive(Default)]
 struct Snapshot {
     queued: AtomicUsize,
@@ -368,37 +368,67 @@ impl Publisher {
             }
         });
     }
-    /// Store the notice's body, then queue it for the bus. The stored body is the copy of
-    /// record: a notice the memory queue has no room for waits in the store, and
-    /// [`Self::flush_one`] reads it back once the notices ahead of it have gone out. So a
-    /// burst longer than the queue loses nothing and keeps its order, and a notice still
-    /// queued when the module stops goes out after the next start. Storing waits on
-    /// SQLite, never on the bus. Only a notice whose body the store refused lives in
-    /// memory alone, where the queue's bound drops the oldest.
+    /// Store the notice's body in a transaction of its own, then queue it for the bus, as
+    /// [`Self::stage`] and [`Staged::queue`] do for a runner write's notices. When the
+    /// store refuses the transaction itself, the notice lives in memory alone.
     pub fn enqueue(&self, notice: Notice) {
-        let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
-        // Stored and queued under one lock, so the store's order of arrival and the
-        // memory queue's agree.
-        let stored = self.bodies.insert(&notice, crate::now().0).is_ok();
-        if stored && (buffer.spilled || buffer.notices.len() == self.capacity) {
-            buffer.spilled = true;
-            buffer.spills = buffer.spills.wrapping_add(1);
-        } else {
-            if buffer.notices.len() == self.capacity {
-                buffer.notices.pop_front();
-                self.snapshot.dropped.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "session_events", reason = "buffer_drop_oldest", "session event unavailable");
+        let staged = self
+            .bodies
+            .store()
+            .with_conn_fenced(|tx| Ok(self.stage(tx, vec![notice.clone()])));
+        match staged {
+            Ok(staged) => staged.queue(),
+            Err(_) => Staged {
+                publisher: self,
+                buffer: self.buffer.lock().unwrap_or_else(|p| p.into_inner()),
+                notices: vec![(notice, false)],
             }
-            buffer.notices.push_back(notice);
+            .queue(),
         }
-        self.snapshot
-            .queued
-            .store(buffer.notices.len(), Ordering::Relaxed);
-        drop(buffer);
-        if !stored {
-            self.failure_reporter.report("body_store_failed");
+    }
+    /// Store the bodies of `notices` on `conn`, in the store transaction that produced
+    /// them, in the order given, and lock the memory queue for [`Staged::queue`] to fill
+    /// once that transaction has committed.
+    ///
+    /// The stored body is the copy of record: a notice the memory queue has no room for
+    /// waits in the store, and [`Self::flush_one`] reads it back once the notices ahead
+    /// of it have gone out. So a burst longer than the queue loses nothing and keeps its
+    /// order, and a notice still queued when the module stops goes out after the next
+    /// start. Only a notice whose body the store refused lives in memory alone, where the
+    /// queue's bound drops the oldest. A body is stored before its notice can go out: the
+    /// notice joins the memory queue only after its transaction commits, and a
+    /// transaction that doesn't commit drops its staged notices with their bodies.
+    ///
+    /// The memory queue stays locked from here through the commit until
+    /// [`Staged::queue`], so the store's order of arrival and the memory queue's agree:
+    /// writes commit one at a time, and one that commits later queues later. Holding the
+    /// lock across the commit also keeps [`Self::refill`] from reading a just-committed
+    /// body back while its writer is about to queue it, which would queue it twice. No
+    /// holder of `buffer` ever takes the store, so the lock can't close a cycle with
+    /// the store's writer.
+    pub(crate) fn stage<'a>(
+        &'a self,
+        conn: &rusqlite::Connection,
+        notices: Vec<Notice>,
+    ) -> Staged<'a> {
+        let now = crate::now().0;
+        let notices = notices
+            .into_iter()
+            .map(|notice| {
+                let stored = store::insert_body(conn, &notice, now).is_ok();
+                (notice, stored)
+            })
+            .collect();
+        Staged {
+            publisher: self,
+            buffer: self.buffer.lock().unwrap_or_else(|p| p.into_inner()),
+            notices,
         }
-        self.notify.notify_one();
+    }
+    /// Whether this publisher stores its bodies in `store`, as a runner write on `store`
+    /// needs ([`Self::stage`]).
+    pub(crate) fn stores_in(&self, store: &Arc<cortexkit_store::SqliteStore>) -> bool {
+        self.bodies.stored_in(store)
     }
     /// Once the memory queue has drained, queue the stored notices it had no room for,
     /// oldest first. False when the store could not be read.
@@ -554,6 +584,52 @@ impl Publisher {
     }
     pub fn get(&self, request: &Get, caller: Viewer<'_>) -> Result<Value, Refusal> {
         self.bodies.get(request, caller, crate::now().0)
+    }
+}
+
+/// Notices whose bodies a store transaction has written, with the memory queue locked
+/// until that transaction commits ([`Publisher::stage`]).
+pub(crate) struct Staged<'a> {
+    publisher: &'a Publisher,
+    buffer: std::sync::MutexGuard<'a, Buffer>,
+    /// Each notice, and whether its body was stored.
+    notices: Vec<(Notice, bool)>,
+}
+
+impl Staged<'_> {
+    /// Queue the notices for the bus, in order, once their transaction has committed.
+    /// This takes no lock but the memory queue's, which it already holds, and never
+    /// touches the store; queueing never waits on the bus.
+    pub(crate) fn queue(self) {
+        let Staged {
+            publisher,
+            mut buffer,
+            notices,
+        } = self;
+        let mut refused = 0;
+        for (notice, stored) in notices {
+            if stored && (buffer.spilled || buffer.notices.len() == publisher.capacity) {
+                buffer.spilled = true;
+                buffer.spills = buffer.spills.wrapping_add(1);
+            } else {
+                if buffer.notices.len() == publisher.capacity {
+                    buffer.notices.pop_front();
+                    publisher.snapshot.dropped.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(target: "session_events", reason = "buffer_drop_oldest", "session event unavailable");
+                }
+                buffer.notices.push_back(notice);
+            }
+            refused += usize::from(!stored);
+        }
+        publisher
+            .snapshot
+            .queued
+            .store(buffer.notices.len(), Ordering::Relaxed);
+        drop(buffer);
+        for _ in 0..refused {
+            publisher.failure_reporter.report("body_store_failed");
+        }
+        publisher.notify.notify_one();
     }
 }
 

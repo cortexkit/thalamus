@@ -230,7 +230,7 @@ impl Relay {
         choice: &ReaskedChoice,
         commit: impl FnOnce() -> Result<(bool, usize), crate::Error>,
     ) -> Result<bool, crate::Error> {
-        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        let _order = self.order();
         self.store_starts();
         let installed = self.outbox.commit_external(commit)?;
         if installed {

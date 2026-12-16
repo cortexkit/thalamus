@@ -228,7 +228,7 @@ impl Relay {
         let scope = scope.cloned();
         let started = Instant::now();
         tokio::task::spawn_blocking(move || {
-            let _order = relay.order.lock().unwrap_or_else(|p| p.into_inner());
+            let _order = relay.order();
             if started.elapsed() >= Duration::from_millis(valid_for) {
                 return Selection::of(Admission::Unavailable("expired"));
             }

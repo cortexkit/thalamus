@@ -216,7 +216,14 @@ impl Outbox {
         Ok(outbox)
     }
 
+    /// Lock the queue. Its holder stores rows, which takes the store's writer, so it is
+    /// never locked inside a store write: a thread there waiting for it while its holder
+    /// waits for the writer would deadlock.
     fn lock(&self) -> MutexGuard<'_, Pending> {
+        debug_assert!(
+            !crate::runner::store::holds_writer(),
+            "the routing outbox's queue locked inside a store write"
+        );
         self.pending.lock().unwrap_or_else(|p| p.into_inner())
     }
 

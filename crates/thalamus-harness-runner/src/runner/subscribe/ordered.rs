@@ -140,31 +140,38 @@ impl Runner {
         if !any {
             return Ok(0);
         }
-        let mut publish = None;
-        let abandoned = self.store.write(session, |tx| {
-            let mut pending = tx.pending_displays()?;
-            let abandoned: Vec<_> = pending
-                .iter()
-                .filter(|(mid, evidence)| select(mid, evidence))
-                .map(|(mid, _)| mid.clone())
-                .collect();
-            for mid in &abandoned {
-                if let Some(evidence) = pending.remove(mid) {
-                    evidence.abandon(tx, mid)?;
+        // The display lock is taken before the commit, so no poll sees the abandonment
+        // committed before readers are told, and released right after the commit
+        // (`Store::write_then`), before anything can take the store again.
+        let abandoned = self.store.write_then(
+            session,
+            |tx| {
+                let mut pending = tx.pending_displays()?;
+                let abandoned: Vec<_> = pending
+                    .iter()
+                    .filter(|(mid, evidence)| select(mid, evidence))
+                    .map(|(mid, _)| mid.clone())
+                    .collect();
+                for mid in &abandoned {
+                    if let Some(evidence) = pending.remove(mid) {
+                        evidence.abandon(tx, mid)?;
+                    }
                 }
-            }
-            tx.put_pending_displays(pending)?;
-            publish = Some(self.live_events.lock().unwrap_or_else(|p| p.into_inner()));
-            Ok(abandoned)
-        })?;
-        if let Some(state) = publish.as_mut().and_then(|states| states.get_mut(session)) {
-            state.withdraw_ordered(&abandoned);
-            for mid in &abandoned {
-                state.ordered.pending.remove(mid);
-                state.finish_legacy(mid);
-            }
-        }
-        drop(publish);
+                tx.put_pending_displays(pending)?;
+                let display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                Ok((abandoned, display))
+            },
+            |(abandoned, mut display)| {
+                if let Some(state) = display.get_mut(session) {
+                    state.withdraw_ordered(&abandoned);
+                    for mid in &abandoned {
+                        state.ordered.pending.remove(mid);
+                        state.finish_legacy(mid);
+                    }
+                }
+                abandoned
+            },
+        )?;
         self.store.window_changed(session);
         Ok(abandoned.len() as u64)
     }
@@ -206,44 +213,54 @@ impl Runner {
                 Ok(block_order::stored(codec.profile(), &served)?)
             },
         );
-        let mut publish = None;
         self.store
-            .write(session, |tx| {
-                let mut pending = tx.pending_displays()?;
-                let evidence = pending.entry(mid.to_owned()).or_default();
-                evidence.ended = true;
-                let mut display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-                let state = display.get_mut(session).expect("session display state");
-                state
-                    .ordered
-                    .messages
-                    .entry(mid.to_owned())
-                    .or_default()
-                    .ended = true;
-                if let Some(projected) = projected {
-                    let (parts, error) = match projected {
-                        Ok(parts) => (parts, None),
-                        Err(error) => (Vec::new(), Some(error.to_string())),
-                    };
-                    let seal = state.plan_seal(mid, parts, evidence, error);
-                    seal.write(tx)?;
-                    pending.remove(mid);
-                    publish = Some((display, seal));
-                }
-                tx.put_pending_displays(pending)
-            })
+            .write_then(
+                session,
+                |tx| {
+                    let mut pending = tx.pending_displays()?;
+                    let evidence = pending.entry(mid.to_owned()).or_default();
+                    evidence.ended = true;
+                    let mut display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                    let state = display.get_mut(session).expect("session display state");
+                    state
+                        .ordered
+                        .messages
+                        .entry(mid.to_owned())
+                        .or_default()
+                        .ended = true;
+                    let mut publish = None;
+                    if let Some(projected) = projected {
+                        let (parts, error) = match projected {
+                            Ok(parts) => (parts, None),
+                            Err(error) => (Vec::new(), Some(error.to_string())),
+                        };
+                        let seal = state.plan_seal(mid, parts, evidence, error);
+                        seal.write(tx)?;
+                        pending.remove(mid);
+                        publish = Some((display, seal));
+                    }
+                    tx.put_pending_displays(pending)?;
+                    Ok(publish)
+                },
+                // Seal while the display lock taken before the commit is still held, and
+                // release it before anything can take the store again.
+                |publish| {
+                    if let Some((mut display, seal)) = publish {
+                        let state = display.get_mut(session).expect("session display state");
+                        let at = state.next_order();
+                        state.seal(self, session, harness, seal, at);
+                        state.finish_legacy(mid);
+                    }
+                },
+            )
             .map_err(unreadable!())?;
-        if let Some((mut display, seal)) = publish {
-            let state = display.get_mut(session).expect("session display state");
-            let at = state.next_order();
-            state.seal(self, session, harness, seal, at);
-            state.finish_legacy(mid);
-        }
         Ok(())
     }
 
     /// Keep a poll from passing a committed finish before its announcements reach the
-    /// display queue. Hold the display lock only from the last writes through publish.
+    /// display queue. Hold the display lock only from the last writes through publish,
+    /// which happens right after the commit (`Store::write_then`), before anything can
+    /// take the store again.
     #[track_caller]
     pub(in crate::runner) fn write_sealed_window<T>(
         &self,
@@ -257,61 +274,69 @@ impl Runner {
                 .store
                 .write(session, |tx| write(tx).map(|(value, _)| value));
         };
-        let mut publish = None;
-        let written = self.store.write(session, |tx| {
-            let (written, messages) = write(tx)?;
-            if !messages.is_empty() {
-                let mut display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-                let state = display.entry(session.to_owned()).or_default();
-                let mut pending = tx.pending_displays()?;
-                let live_runs = tx.live_runs::<super::RunRecord>()?;
-                let active = live_runs.iter().rfind(|run| run.state == "active");
-                let mut able_to_stream = BTreeSet::new();
-                for run in &live_runs {
-                    if run.state == "active" || tx.send_can_have_live_reply(&run.send_id)? {
-                        able_to_stream.insert(run.run_id.as_str());
+        self.store.write_then(
+            session,
+            |tx| {
+                let (written, messages) = write(tx)?;
+                let mut publish = None;
+                if !messages.is_empty() {
+                    let mut display = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                    let state = display.entry(session.to_owned()).or_default();
+                    let mut pending = tx.pending_displays()?;
+                    let live_runs = tx.live_runs::<super::RunRecord>()?;
+                    let active = live_runs.iter().rfind(|run| run.state == "active");
+                    let mut able_to_stream = BTreeSet::new();
+                    for run in &live_runs {
+                        if run.state == "active" || tx.send_can_have_live_reply(&run.send_id)? {
+                            able_to_stream.insert(run.run_id.as_str());
+                        }
+                    }
+                    let mut seals = Vec::new();
+                    for (mid, run, WindowBlocks { parts, error }) in messages {
+                        // A reply with no transcript owner can still belong to a turn whose
+                        // prompt reached the host. Without such a turn or display evidence,
+                        // the reply is unordered history and needs neither a seal nor a
+                        // pending entry.
+                        let live = match &run {
+                            Some(id) => able_to_stream.contains(id.as_str()),
+                            None => !able_to_stream.is_empty(),
+                        };
+                        if !live
+                            && !pending.contains_key(&mid)
+                            && !state.ordered.messages.contains_key(&mid)
+                        {
+                            continue;
+                        }
+                        let evidence = pending.entry(mid.clone()).or_default();
+                        evidence.note_stored(
+                            &parts,
+                            run.or_else(|| active.map(|run| run.run_id.clone())),
+                        );
+                        let seal =
+                            state.plan_seal(&mid, parts, evidence, error.map(|e| e.to_string()));
+                        seal.write(tx)?;
+                        if !seal.pending {
+                            pending.remove(&mid);
+                        }
+                        seals.push(seal);
+                    }
+                    if !seals.is_empty() {
+                        tx.put_pending_displays(pending)?;
+                        publish = Some((display, seals));
                     }
                 }
-                let mut seals = Vec::new();
-                for (mid, run, WindowBlocks { parts, error }) in messages {
-                    // A reply with no transcript owner can still belong to a turn whose
-                    // prompt reached the host. Without such a turn or display evidence,
-                    // the reply is unordered history and needs neither a seal nor a
-                    // pending entry.
-                    let live = match &run {
-                        Some(id) => able_to_stream.contains(id.as_str()),
-                        None => !able_to_stream.is_empty(),
-                    };
-                    if !live
-                        && !pending.contains_key(&mid)
-                        && !state.ordered.messages.contains_key(&mid)
-                    {
-                        continue;
+                Ok((written, publish))
+            },
+            |(written, publish)| {
+                if let Some((mut display, seals)) = publish {
+                    let state = display.get_mut(session).expect("session display state");
+                    for seal in seals {
+                        state.seal(self, session, harness, seal, at);
                     }
-                    let evidence = pending.entry(mid.clone()).or_default();
-                    evidence
-                        .note_stored(&parts, run.or_else(|| active.map(|run| run.run_id.clone())));
-                    let seal = state.plan_seal(&mid, parts, evidence, error.map(|e| e.to_string()));
-                    seal.write(tx)?;
-                    if !seal.pending {
-                        pending.remove(&mid);
-                    }
-                    seals.push(seal);
                 }
-                if !seals.is_empty() {
-                    tx.put_pending_displays(pending)?;
-                    publish = Some((display, seals));
-                }
-            }
-            Ok(written)
-        })?;
-        if let Some((mut display, seals)) = publish {
-            let state = display.get_mut(session).expect("session display state");
-            for seal in seals {
-                state.seal(self, session, harness, seal, at);
-            }
-        }
-        Ok(written)
+                written
+            },
+        )
     }
 }
 

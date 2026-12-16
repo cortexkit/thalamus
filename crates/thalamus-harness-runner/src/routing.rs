@@ -1236,7 +1236,8 @@ pub struct Relay {
     /// their switch under it before replying. Lock order is `order`, then
     /// `admissions`, then `starts`/`limited`/outbox internals, never the reverse.
     /// A start is queued before its admission is published. An observer drains
-    /// starts after it has read the admission and before it pushes.
+    /// starts after it has read the admission and before it pushes. Never locked
+    /// inside a store write ([`Relay::order`]).
     order: Mutex<()>,
     /// Starts decided but not yet stored, locked only to append or drain, never for
     /// I/O. A process crash loses these starts, and routing lets their unstarted
@@ -1778,6 +1779,17 @@ impl Relay {
             AccountEvent::Selection(wait) => Some(*wait),
             _ => None,
         }
+    }
+
+    /// Lock [`Relay::order`]. Its holder pushes to the outbox, which takes the store's
+    /// writer, so it is never locked with the writer held: a thread inside a store write
+    /// waiting for `order` while `order`'s holder waits for the writer would deadlock.
+    pub(super) fn order(&self) -> std::sync::MutexGuard<'_, ()> {
+        debug_assert!(
+            !crate::runner::store::holds_writer(),
+            "routing's order lock taken inside a store write"
+        );
+        self.order.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn set_account_event(&self, session: &str, run: &str, event: Option<AccountEvent>) {
@@ -2444,7 +2456,7 @@ impl Relay {
     }
 
     fn flush_starts(&self) {
-        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        let _order = self.order();
         // Clear before draining: a start appended during the drain schedules another
         // flusher rather than being left waiting for a later report or stop.
         self.start_flusher_pending.store(false, Ordering::Release);
@@ -2625,7 +2637,7 @@ impl Relay {
     }
 
     fn report_inner(&self, session: &str, sequence: u64, report: &Value, owned_gateway: bool) {
-        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        let _order = self.order();
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
         // One line for every report routing doesn't hear, and for every one it hears that
@@ -3005,7 +3017,7 @@ impl Relay {
     /// admission, under a report's checks (the refused account is that admission's, and
     /// its run still holds it). It counts among the reports, as `exhausted`.
     pub(crate) fn rate_limited(&self, session: &str, sequence: u64, limit: &RateLimited) {
-        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        let _order = self.order();
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
         let Some(admission) = self
@@ -3086,7 +3098,7 @@ impl Relay {
         sequence: u64,
         refusal: &GatewayCredentialRefused,
     ) {
-        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        let _order = self.order();
         let Some(admission) = self
             .latest
             .lock()
@@ -3141,7 +3153,7 @@ impl Relay {
 
     /// Release one abandoned choice, even if a start has already been queued.
     pub(crate) fn unused(&self, session: &str, ask: &str) {
-        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        let _order = self.order();
         let released = {
             let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
             let Some((key, index)) = admissions.iter().find_map(|(key, record)| {
@@ -3186,7 +3198,7 @@ impl Relay {
     }
 
     fn release(&self, session: &str, run: &str, end: Option<&RunEnd>) {
-        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        let _order = self.order();
         let run_key = (session.to_owned(), run.to_owned());
         self.no_choice_logged
             .lock()
@@ -3863,7 +3875,7 @@ impl Relay {
     }
 
     fn finish_fork_admission(&self, module: &str, admission_id: &str, run_id: &str, unused: bool) {
-        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        let _order = self.order();
         let admitted = Admitted {
             gateway_attempt: None,
             id: admission_id.to_owned(),

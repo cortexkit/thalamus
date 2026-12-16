@@ -1,12 +1,12 @@
-//! Queueing a committed write's session-event notices on the publisher, in the order the
-//! session's event log stores the events they come from.
-use crate::session_events::{Notice, Publisher};
+//! The order a committed write's session-event notices go to the publisher in: the order
+//! the session's event log stores the events they come from.
+use crate::session_events::Notice;
 use serde_json::Value;
 use thalamus_harness::session_events::{SessionRef, TurnToken};
 
-/// Queue the notices of one committed write: `turns`, the notices of the run starts and
-/// ends the write logged, in the order it logged them (`turn_events::notices` keeps that
-/// order), and `hints`, its step hints.
+/// The notices of one write in the order they are stored and queued: `turns`, the notices
+/// of the run starts and ends the write logged, in the order it logged them
+/// (`turn_events::notices` keeps that order), and `hints`, its step hints.
 ///
 /// The bus publishes in queue order, and a listener that follows one busy flag takes the
 /// last turn notice it saw as the session's state: busy after a start, idle after an
@@ -16,22 +16,20 @@ use thalamus_harness::session_events::{SessionRef, TurnToken};
 /// run works. A step hint belongs to a run that has started and not yet ended: it goes
 /// just before its run's end when this write logged that end, and after every turn
 /// notice otherwise.
-pub(super) fn queue(publisher: &Publisher, turns: Vec<Notice>, mut hints: Vec<Notice>) {
+pub(super) fn order(turns: Vec<Notice>, mut hints: Vec<Notice>) -> Vec<Notice> {
     hints.sort_by_key(Notice::step_position);
+    let mut ordered = Vec::with_capacity(turns.len() + hints.len());
     for turn in turns {
         if turn.event_name == "turn_ended" {
             let (steps, later): (Vec<_>, Vec<_>) =
                 hints.into_iter().partition(|hint| ends_run_of(&turn, hint));
             hints = later;
-            for step in steps {
-                publisher.enqueue(step);
-            }
+            ordered.extend(steps);
         }
-        publisher.enqueue(turn);
+        ordered.push(turn);
     }
-    for hint in hints {
-        publisher.enqueue(hint);
-    }
+    ordered.extend(hints);
+    ordered
 }
 
 /// Whether `turn`, a `turn_ended` notice, ends the run step hint `hint` belongs to. A turn
@@ -184,7 +182,8 @@ mod tests {
     }
 
     /// Each step hint goes just before the end of its own run, after that run's start; a
-    /// hint whose run this write didn't end follows every turn notice.
+    /// hint whose run this write didn't end follows every turn notice. The publisher
+    /// queues a write's notices in this order.
     #[tokio::test]
     async fn a_step_hint_goes_just_before_its_own_runs_end() {
         let root = tempfile::tempdir().unwrap();
@@ -198,11 +197,12 @@ mod tests {
             step(&ended_a, "run_b"),
             step(&ended_a, "run_a"),
         ];
-        super::queue(
-            &publisher,
+        for notice in super::order(
             vec![ended_a.clone(), started_b.clone(), ended_b.clone()],
             hints.clone(),
-        );
+        ) {
+            publisher.enqueue(notice);
+        }
         let queued: Vec<String> = publisher
             .pending_for_test(6)
             .await

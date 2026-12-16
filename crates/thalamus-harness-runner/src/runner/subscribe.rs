@@ -2975,129 +2975,142 @@ impl Runner {
                         })
                         .collect()
                 };
-                let mut display_commit = None;
-                self.store
-                    .write(session, |tx| {
-                        let (_, mut transport) = tx.transport()?;
-                        if transport["lineage"].is_null() {
-                            transport["lineage"] = json!(record.lineage);
-                            tx.put_transport(&transport)?;
-                        }
-                        for (frame, (order, _)) in run.iter().zip(&orders) {
-                            record_canonical(
-                                tx,
-                                &record.harness,
-                                &frame["event"],
-                                frame["role"].as_str(),
-                                *order,
-                            )?;
-                        }
-                        if !block_order {
-                            return Ok(());
-                        }
-                        let mut pending = tx.pending_displays()?;
-                        let mut rekeyed = false;
-                        let plans = run
-                            .iter()
-                            .map(|frame| {
-                                let event = &frame["event"];
-                                let Some(mid) = event["mid"].as_str() else {
-                                    return false;
-                                };
-                                if event["type"] == "message_started" {
-                                    if let Some(live) = canonical_live_id(event) {
-                                        if let Some(provisional) = pending.remove(live) {
-                                            // A replay of an old link may follow an already sealed
-                                            // reply. Do not put that reply back into the pending set.
-                                            if tx
-                                                .message_assignment(mid)
-                                                .is_ok_and(|stored| stored.is_none())
-                                                || pending.contains_key(mid)
-                                            {
-                                                let evidence =
-                                                    pending.entry(mid.to_owned()).or_default();
-                                                evidence.blocks.extend(provisional.blocks);
-                                                evidence.lost |= provisional.lost;
-                                                if evidence.run.is_none() {
-                                                    evidence.run = provisional.run;
+                #[cfg(any(test, feature = "test-seams"))]
+                store::pause::at(store::pause::Point::IngestBeforeWrite);
+                // With block order on, the display lock is taken before the commit and
+                // released right after it (`Store::write_then`), before anything can take
+                // the store again.
+                let (ended, drained) = self
+                    .store
+                    .write_then(
+                        session,
+                        |tx| {
+                            let (_, mut transport) = tx.transport()?;
+                            if transport["lineage"].is_null() {
+                                transport["lineage"] = json!(record.lineage);
+                                tx.put_transport(&transport)?;
+                            }
+                            for (frame, (order, _)) in run.iter().zip(&orders) {
+                                record_canonical(
+                                    tx,
+                                    &record.harness,
+                                    &frame["event"],
+                                    frame["role"].as_str(),
+                                    *order,
+                                )?;
+                            }
+                            if !block_order {
+                                return Ok(None);
+                            }
+                            let mut pending = tx.pending_displays()?;
+                            let mut rekeyed = false;
+                            let plans = run
+                                .iter()
+                                .map(|frame| {
+                                    let event = &frame["event"];
+                                    let Some(mid) = event["mid"].as_str() else {
+                                        return false;
+                                    };
+                                    if event["type"] == "message_started" {
+                                        if let Some(live) = canonical_live_id(event) {
+                                            if let Some(provisional) = pending.remove(live) {
+                                                // A replay of an old link may follow an already sealed
+                                                // reply. Do not put that reply back into the pending set.
+                                                if tx
+                                                    .message_assignment(mid)
+                                                    .is_ok_and(|stored| stored.is_none())
+                                                    || pending.contains_key(mid)
+                                                {
+                                                    let evidence =
+                                                        pending.entry(mid.to_owned()).or_default();
+                                                    evidence.blocks.extend(provisional.blocks);
+                                                    evidence.lost |= provisional.lost;
+                                                    if evidence.run.is_none() {
+                                                        evidence.run = provisional.run;
+                                                    }
                                                 }
+                                                rekeyed = true;
                                             }
-                                            rekeyed = true;
                                         }
                                     }
+                                    matches!(
+                                        event["type"].as_str(),
+                                        Some("message_started" | "tool_started")
+                                    ) && frame["role"]
+                                        .as_str()
+                                        .is_none_or(|role| role == "assistant")
+                                        && tx
+                                            .message_assignment(mid)
+                                            .is_ok_and(|assignment| assignment.is_none())
+                                })
+                                .collect::<Vec<_>>();
+                            if rekeyed {
+                                tx.put_pending_displays(pending)?;
+                            }
+                            #[cfg(any(test, feature = "test-seams"))]
+                            store::pause::at(store::pause::Point::IngestBeforeDisplayLock);
+                            let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+                            Ok(Some((states, plans)))
+                        },
+                        |display_commit| {
+                            let (mut states, plans) = display_commit.unwrap_or_else(|| {
+                                (
+                                    self.live_events.lock().unwrap_or_else(|p| p.into_inner()),
+                                    Vec::new(),
+                                )
+                            });
+                            let state = states.entry(session.to_owned()).or_default();
+                            state.block_order = block_order;
+                            let mut plans = plans.into_iter();
+                            let mut ended = Vec::new();
+                            let mut drained = std::collections::BTreeSet::new();
+                            for (frame, (_, moved)) in run.iter().zip(&orders) {
+                                let unstored_assistant = plans.next().unwrap_or_default();
+                                let event = &frame["event"];
+                                if block_order && event["type"] == "display_drained" {
+                                    drained.extend(
+                                        event["mids"]
+                                            .as_array()
+                                            .into_iter()
+                                            .flatten()
+                                            .filter_map(Value::as_str),
+                                    );
                                 }
-                                matches!(
-                                    event["type"].as_str(),
-                                    Some("message_started" | "tool_started")
-                                ) && frame["role"]
-                                    .as_str()
-                                    .is_none_or(|role| role == "assistant")
-                                    && tx
-                                        .message_assignment(mid)
-                                        .is_ok_and(|assignment| assignment.is_none())
-                            })
-                            .collect::<Vec<_>>();
-                        if rekeyed {
-                            tx.put_pending_displays(pending)?;
-                        }
-                        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
-                        display_commit = Some((states, plans));
-                        Ok(())
-                    })
-                    .map_err(super::window::unreadable!())?;
-                let (mut states, plans) = display_commit.unwrap_or_else(|| {
-                    (
-                        self.live_events.lock().unwrap_or_else(|p| p.into_inner()),
-                        Vec::new(),
+                                let Some(mid) = event["mid"].as_str() else {
+                                    continue;
+                                };
+                                match event["type"].as_str() {
+                                    Some("message_started") => {
+                                        if let (Some(live_id), Some(order)) =
+                                            (canonical_live_id(event), moved)
+                                        {
+                                            state.rekey(live_id, mid, *order);
+                                        }
+                                    }
+                                    Some("message_finished") => {
+                                        if block_order {
+                                            state.hold_ordered_finish(mid);
+                                        }
+                                        state.finish_legacy(mid);
+                                    }
+                                    _ => {}
+                                }
+                                if block_order
+                                    && (event["type"] == "display_ended"
+                                        || (event["type"] == "message_finished"
+                                            && event["display_ended"] == true))
+                                {
+                                    ended.push(mid);
+                                }
+                                if unstored_assistant {
+                                    state.note_message(mid);
+                                }
+                            }
+                            drop(states);
+                            (ended, drained)
+                        },
                     )
-                });
-                let state = states.entry(session.to_owned()).or_default();
-                state.block_order = block_order;
-                let mut plans = plans.into_iter();
-                let mut ended = Vec::new();
-                let mut drained = std::collections::BTreeSet::new();
-                for (frame, (_, moved)) in run.iter().zip(&orders) {
-                    let unstored_assistant = plans.next().unwrap_or_default();
-                    let event = &frame["event"];
-                    if block_order && event["type"] == "display_drained" {
-                        drained.extend(
-                            event["mids"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(Value::as_str),
-                        );
-                    }
-                    let Some(mid) = event["mid"].as_str() else {
-                        continue;
-                    };
-                    match event["type"].as_str() {
-                        Some("message_started") => {
-                            if let (Some(live_id), Some(order)) = (canonical_live_id(event), moved)
-                            {
-                                state.rekey(live_id, mid, *order);
-                            }
-                        }
-                        Some("message_finished") => {
-                            if block_order {
-                                state.hold_ordered_finish(mid);
-                            }
-                            state.finish_legacy(mid);
-                        }
-                        _ => {}
-                    }
-                    if block_order
-                        && (event["type"] == "display_ended"
-                            || (event["type"] == "message_finished"
-                                && event["display_ended"] == true))
-                    {
-                        ended.push(mid);
-                    }
-                    if unstored_assistant {
-                        state.note_message(mid);
-                    }
-                }
-                drop(states);
+                    .map_err(super::window::unreadable!())?;
                 for mid in ended {
                     self.finish_ordered_display(session, &record.harness, &record.lineage, mid)?;
                 }
