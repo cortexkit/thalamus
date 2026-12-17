@@ -121,6 +121,7 @@ pub(crate) struct Settings {
     pub stdin_unknown: Option<Arc<tokio::sync::Notify>>,
 }
 
+mod catalog;
 #[path = "drain.rs"]
 pub(super) mod drain;
 #[path = "on_demand.rs"]
@@ -282,39 +283,51 @@ pub fn start(
         tracing::warn!(target: "pi_hosted", "HOME is not set; hosted Pi is not started");
         return Hosted::idle();
     };
-    start_with(Settings {
-        data,
-        secrets,
-        hosted,
-        home: home.into(),
-        commit: build_commit(),
-        poll: POLL,
-        sessions_max,
-        idle_stop_minutes,
-        host,
-        attach_within: ATTACH_WITHIN,
-        vault_relay,
-        generation,
-        endpoint: Some(endpoint),
-        health: Some(health),
-        hello_wait: thalamus_holder::hello_wait(),
-        reask: thalamus_holder::reask_every(),
-        serve_wait: thalamus_holder::hello_wait(),
-        compat,
-        update: drain::Settings::new(
-            runner.clone(),
-            crate::config::host_drain_max(drain_max_minutes),
-        ),
-        end_runs: Some(runner_ends(runner)),
-        session_files: SessionFiles::default(),
-        #[cfg(test)]
-        test_hook: None,
-        #[cfg(test)]
-        stdin_unknown: None,
-    })
+    let serves = runner.upgrade().map(|runner| runner.serves.clone());
+    start_with_catalog(
+        Settings {
+            data,
+            secrets,
+            hosted,
+            home: home.into(),
+            commit: build_commit(),
+            poll: POLL,
+            sessions_max,
+            idle_stop_minutes,
+            host,
+            attach_within: ATTACH_WITHIN,
+            vault_relay,
+            generation,
+            endpoint: Some(endpoint),
+            health: Some(health),
+            hello_wait: thalamus_holder::hello_wait(),
+            reask: thalamus_holder::reask_every(),
+            serve_wait: thalamus_holder::hello_wait(),
+            compat,
+            update: drain::Settings::new(
+                runner.clone(),
+                crate::config::host_drain_max(drain_max_minutes),
+            ),
+            end_runs: Some(runner_ends(runner)),
+            session_files: SessionFiles::default(),
+            #[cfg(test)]
+            test_hook: None,
+            #[cfg(test)]
+            stdin_unknown: None,
+        },
+        serves,
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn start_with(settings: Settings) -> Hosted {
+    start_with_catalog(settings, None)
+}
+
+pub(in crate::pi_hosted) fn start_with_catalog(
+    settings: Settings,
+    serves: Option<Arc<crate::runner::serves::State>>,
+) -> Hosted {
     drain::begin_listed(&settings);
     let (stop, stopped) = watch::channel(Halt::Run);
     let settings = Arc::new(settings);
@@ -324,7 +337,17 @@ pub(crate) fn start_with(settings: Settings) -> Hosted {
         stopped.clone(),
     ));
     settings.host.set_session_supervisor(&sessions);
-    let task = tokio::spawn(supervise(settings, stopped, sessions));
+    let task = tokio::spawn(async move {
+        // The legacy launch only names Anthropic. Keep its default without polling the
+        // person's Pi settings to discover a roster.
+        let catalog = serves
+            .filter(|_| settings.hosted.plugins.is_some())
+            .map(|serves| tokio::spawn(catalog::watch(settings.clone(), serves, stopped.clone())));
+        supervise(settings, stopped, sessions).await;
+        if let Some(catalog) = catalog {
+            let _ = catalog.await;
+        }
+    });
     Hosted {
         stop: Some(stop),
         task: Some(task),
@@ -650,8 +673,18 @@ pub(crate) fn launch_facts(
     home: &Path,
     relay: bool,
 ) -> Result<Value, String> {
+    let program = program_facts(hosted, home)?;
+    Ok(head_facts(program, record, hosted, home, relay))
+}
+
+fn head_facts(
+    mut facts: Value,
+    record: &HeadRecord,
+    hosted: &HostedHeadsConfig,
+    home: &Path,
+    relay: bool,
+) -> Value {
     use crate::holder_launch::digest::file_digest;
-    let mut facts = program_facts(hosted, home)?;
     let rest = serde_json::json!({
         "kind": "pi",
         // A head whose Pi runs without Node (a test's stand-in) has none to cover.
@@ -669,7 +702,7 @@ pub(crate) fn launch_facts(
         .as_object_mut()
         .unwrap()
         .extend(rest.as_object().unwrap().clone());
-    Ok(facts)
+    facts
 }
 
 /// The digests a launch of `record`'s head records, and a start expects of it held: its
@@ -1332,11 +1365,29 @@ async fn spawn_holder(
     spec: &thalamus_holder::LaunchSpec,
     model_paths: Option<crate::model_facts::Paths>,
 ) -> Result<HolderRecord, String> {
+    spawn_holder_at(
+        settings,
+        &settings.data,
+        &settings.secrets,
+        hosted,
+        spec,
+        model_paths,
+    )
+    .await
+}
+
+async fn spawn_holder_at(
+    settings: &Settings,
+    data: &Path,
+    secrets: &crate::module_secrets::Secrets,
+    hosted: &HostedHeadsConfig,
+    spec: &thalamus_holder::LaunchSpec,
+    model_paths: Option<crate::model_facts::Paths>,
+) -> Result<HolderRecord, String> {
     let image = crate::holder_launch::image().map_err(|error| error.to_string())?;
-    let launched = settings
-        .secrets
+    let launched = secrets
         .launch_with_relay(
-            &settings.data,
+            data,
             &image,
             spec,
             settings

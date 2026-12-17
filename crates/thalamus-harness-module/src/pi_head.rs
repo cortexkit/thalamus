@@ -1002,6 +1002,14 @@ impl PiHeadHost {
         })
     }
 
+    #[cfg(any(unix, windows))]
+    pub(crate) fn attached_pi_rpc(&self, hash: &str) -> Option<Arc<PiRpc>> {
+        self.attached.lock().unwrap().values().find_map(|current| {
+            let (bound, rpc) = current.rpc.as_ref()?;
+            (bound == hash).then(|| rpc.clone())
+        })
+    }
+
     /// Whether Pi session `session` is the one in the session file of the Pi, adopted by
     /// this instance, whose launch token hashes to `hash`: what that Pi may speak for before
     /// its session is attached again.

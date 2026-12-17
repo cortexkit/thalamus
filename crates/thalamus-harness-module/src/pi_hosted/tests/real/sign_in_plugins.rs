@@ -109,20 +109,58 @@ fn refresh_usage(vault: &StandIn) {
     *usage = body.to_string();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs real Pi 1.10.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
-async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
+fn auth_packages() -> [PathBuf; 4] {
     let packages = PathBuf::from(std::env::var_os("THALAMUS_TEST_PI_AUTH_PACKAGES").expect(
         "THALAMUS_TEST_PI_AUTH_PACKAGES must name node_modules/@cortexkit with all four Pi sign-in packages",
     ));
-    let plugins = [
+    [
         "pi-anthropic-auth",
         "pi-openai-auth",
         "pi-claustrum-auth",
         "pi-antigravity-auth",
     ]
-    .map(|name| packages.join(name).canonicalize().unwrap());
+    .map(|name| packages.join(name).canonicalize().unwrap())
+}
 
+fn loopback_fetch(rig: &Rig, settings: &mut Settings, folder: &Path, port: u16) -> PathBuf {
+    let trace = folder.join("fetch.log");
+    let extension = settings
+        .hosted
+        .loader
+        .clone()
+        .unwrap_or_else(|| rig.data.join(format!("pi-extension-{}", rig.commit)))
+        .join("index.ts");
+    let wrapper = folder.join("thalamus");
+    std::fs::create_dir(&wrapper).unwrap();
+    std::fs::write(
+        wrapper.join("loopback-fetch.mjs"),
+        include_str!("sign_in_plugins/loopback-fetch.mjs"),
+    )
+    .unwrap();
+    std::fs::write(
+        wrapper.join("index.ts"),
+        format!(
+            "import './loopback-fetch.mjs';\nexport {{ default }} from {};\n",
+            json!(extension)
+        ),
+    )
+    .unwrap();
+    settings.hosted.loader = Some(wrapper);
+    let origin = format!("http://127.0.0.1:{port}");
+    settings.hosted.env.extend([
+        ("PI_TEST_UPSTREAM".into(), origin.clone()),
+        ("PI_TEST_FETCH_LOG".into(), trace.display().to_string()),
+        (
+            "CORTEXKIT_OPENAI_AUTH_CODEX_ENDPOINT".into(),
+            format!("{origin}/codex/responses"),
+        ),
+    ]);
+    trace
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi 1.10.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
+async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
     let fixture = tempfile::tempdir().unwrap();
     let upstream = fixture.path().join("upstream.py");
     std::fs::write(&upstream, include_str!("sign_in_plugins/upstream.py")).unwrap();
@@ -149,40 +187,9 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
     refresh_usage(&vault);
     let relay = Relay::start(&rig.data, vault.clone()).unwrap();
     let mut settings = rig.settings(open_tests::host(&rig.f));
-    settings.hosted.plugins = Some(plugins.into());
+    settings.hosted.plugins = Some(auth_packages().into());
     settings.vault_relay = Some(HostVault::Relay(relay.hosted()));
-    let trace = fixture.path().join("fetch.log");
-    let extension = settings
-        .hosted
-        .loader
-        .clone()
-        .unwrap_or_else(|| rig.data.join(format!("pi-extension-{}", rig.commit)))
-        .join("index.ts");
-    let wrapper = fixture.path().join("thalamus");
-    std::fs::create_dir(&wrapper).unwrap();
-    std::fs::write(
-        wrapper.join("loopback-fetch.mjs"),
-        include_str!("sign_in_plugins/loopback-fetch.mjs"),
-    )
-    .unwrap();
-    std::fs::write(
-        wrapper.join("index.ts"),
-        format!(
-            "import './loopback-fetch.mjs';\nexport {{ default }} from {};\n",
-            json!(extension)
-        ),
-    )
-    .unwrap();
-    settings.hosted.loader = Some(wrapper);
-    let origin = format!("http://127.0.0.1:{}", mock.1);
-    settings.hosted.env.extend([
-        ("PI_TEST_UPSTREAM".into(), origin.clone()),
-        ("PI_TEST_FETCH_LOG".into(), trace.display().to_string()),
-        (
-            "CORTEXKIT_OPENAI_AUTH_CODEX_ENDPOINT".into(),
-            format!("{origin}/codex/responses"),
-        ),
-    ]);
+    let trace = loopback_fetch(&rig, &mut settings, fixture.path(), mock.1);
 
     let runner = open_tests::runner(&rig.f);
     let routing = crate::routing::tests::Fake::new();
@@ -300,4 +307,127 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
             .any(|read| read["params"]["credential_id"] == id));
     }
     hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi 1.10.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
+async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
+
+    let rig = rig_with_commit("012345678".into()).await;
+    std::fs::remove_file(rig.home.join(".pi/agent/settings.json")).unwrap();
+    std::fs::remove_file(rig.data.join("hosted-heads/demo.json")).unwrap();
+    let vault = StandIn::new();
+    const GOOGLE: &str = "antigravity:google";
+    {
+        let mut listing = vault.listing.lock().unwrap();
+        let mut body: Value = serde_json::from_str(&listing).unwrap();
+        body["result"]["credentials"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| {
+                row["id"]
+                    .as_str()
+                    .is_some_and(|id| [ANTHROPIC, OPENAI, GOOGLE, DEEPSEEK].contains(&id))
+            });
+        *listing = body.to_string();
+    }
+    for (id, placeholder) in [
+        (ANTHROPIC, "anthropic-vault-fixture-token"),
+        (OPENAI, "openai-vault-fixture-token"),
+        (GOOGLE, "antigravity-vault-fixture-token"),
+        (DEEPSEEK, DEEPSEEK_KEY),
+    ] {
+        receipt(&vault, id, placeholder);
+    }
+    refresh_usage(&vault);
+    let relay = Relay::start(&rig.data, vault.clone()).unwrap();
+    let runner = open_tests::runner(&rig.f);
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    settings.hosted.plugins = Some(auth_packages().into());
+    settings.vault_relay = Some(HostVault::Relay(relay.hosted()));
+    let fetch = tempfile::tempdir().unwrap();
+    loopback_fetch(&rig, &mut settings, fetch.path(), rig.mock.1);
+    let start = tokio::time::Instant::now();
+    let hosted =
+        crate::pi_hosted::supervise::start_with_catalog(settings, Some(runner.serves.clone()));
+
+    let request = br#"{"method":"role.describe","params":{"serves":true}}"#;
+    let frame = Frame::build(
+        FrameType::Request,
+        Flags::new(false, Priority::Passive, false),
+        7,
+        1,
+        99,
+        request.to_vec(),
+    )
+    .unwrap();
+    let mut unbound = crate::runner::stand_in::owner();
+    unbound.identity.harness.clear();
+    unbound.identity.session.clear();
+    let mut pi = unbound.clone();
+    pi.identity.harness = "pi".into();
+    pi.identity.session = "serves-fixture".into();
+
+    let described = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let raw = runner.dispatch(&unbound, request).await.unwrap();
+            let answer: Value = serde_json::from_str(&raw).unwrap();
+            if answer["serves"]["harnesses"]["pi"]
+                .as_array()
+                .unwrap()
+                .len()
+                > 1
+            {
+                break (raw, answer);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let elapsed = start.elapsed();
+    hosted.shutdown().await;
+
+    let (raw, answer) = described.expect("Pi must list the installed sign-ins through the relay");
+    assert!(!open_tests::attached(&rig.f, &rig.session));
+    assert!(
+        !rig.data.join("pi.catalog").exists(),
+        "the probe's holder, keeper and Pi must be gone before publication"
+    );
+    assert!(!vault
+        .sent(Service::Claustrum, "credential.list_scoped")
+        .is_empty());
+    let serves = &answer["serves"];
+    let roster = serves["harnesses"]["pi"].as_array().unwrap();
+    assert_eq!(
+        roster
+            .iter()
+            .map(|entry| entry["provider"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["anthropic", "google", "openai-codex"]
+    );
+    assert_eq!(roster[0]["models"], "all");
+    assert!(roster[1]["models"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("antigravity-gemini-4-carbon")));
+    assert!(roster[2]["models"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("gpt-5.6-luna")));
+    println!("Pi catalog published after holder stop in {elapsed:?}");
+
+    let pi_raw = runner.dispatch(&pi, request).await.unwrap();
+    let pi_answer: Value = serde_json::from_str(&pi_raw).unwrap();
+    assert_eq!(&pi_answer["serves"], serves);
+    if let Some(output) = std::env::var_os("THALAMUS_RECORD_PI_SERVES") {
+        let output = PathBuf::from(output);
+        for (file, raw) in [("harness-less.reply.json", raw), ("pi.reply.json", pi_raw)] {
+            std::fs::write(
+                output.join(file),
+                crate::wire::runner_reply(&frame, &raw).unwrap().body,
+            )
+            .unwrap();
+        }
+    }
 }
