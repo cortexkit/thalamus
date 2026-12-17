@@ -393,11 +393,10 @@ impl Billing {
             }
         };
         let safe_at = done.saturating_add(DELETE_AFTER_MS);
-        let Some(acknowledged) = acknowledged else {
-            return Ok(now >= safe_at);
-        };
-        // The test reader's watermark stands in for acknowledgement and elapsed grace.
-        // Shipping builds require the session acknowledgement and elapsed wall time.
+        // The test reader's watermark stands in for acknowledgement and elapsed grace,
+        // and for elapsed grace alone when no Tracker is installed: the conformance
+        // kit advances retention through it, not through the wall clock. Shipping builds
+        // use the session acknowledgement and elapsed wall time.
         #[cfg(feature = "test-support")]
         if let Some(path) = &self.test_reader_watermark {
             return Ok(std::fs::read_to_string(path)
@@ -405,6 +404,9 @@ impl Billing {
                 .and_then(|text| text.trim().parse::<u64>().ok())
                 .is_some_and(|watermark| watermark >= safe_at));
         }
+        let Some(acknowledged) = acknowledged else {
+            return Ok(now >= safe_at);
+        };
         Ok(acknowledged.contains(&root.session) && now >= safe_at)
     }
 
