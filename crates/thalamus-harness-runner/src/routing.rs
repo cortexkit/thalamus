@@ -738,7 +738,6 @@ pub(crate) struct SelectionFence {
     pub revision: u64,
     pub side: bool,
     pub held: bool,
-    pub requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
 }
 
 /// A routing reservation and the admission that placed it. A continuation can change
@@ -1940,6 +1939,7 @@ impl Relay {
 
     /// Use the account question's absolute deadline, shared with its capability wait
     /// and any expired-admission retry, rather than starting another routing budget.
+    #[cfg(any(test, feature = "test-seams"))]
     #[allow(clippy::too_many_arguments)]
     pub async fn select_with_hint_until(
         self: &Arc<Self>,
@@ -1970,6 +1970,7 @@ impl Relay {
             head_scope,
             scope,
             None,
+            Default::default(),
             deadline,
             now,
         )
@@ -1991,6 +1992,7 @@ impl Relay {
         head_scope: bool,
         scope: Option<&SessionScope>,
         fence: Option<SelectionFence>,
+        requested_tier: cortexkit_role_llm_runner::service_tier::ServiceTier,
         deadline: tokio::time::Instant,
         now: impl Fn() -> u64,
     ) -> Selection {
@@ -2017,7 +2019,6 @@ impl Relay {
         self.wait_for_prior_observations(session, run, deadline)
             .await;
         let mut spend_denial = None;
-        let requested_tier = fence.map(|fence| fence.requested_tier).unwrap_or_default();
         let mut tier_sent = false;
         let result = tokio::time::timeout_at(deadline, async {
             let (module, mut capabilities) =

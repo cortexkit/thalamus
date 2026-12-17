@@ -4668,7 +4668,7 @@ impl Runner {
             .session_io(
                 session_ref,
                 guard,
-                relay.select_with_hint_until(
+                relay.select_with_fence_until(
                     session_ref,
                     &run.run_id,
                     &provider,
@@ -4680,11 +4680,26 @@ impl Runner {
                     None,
                     false,
                     run.scope.as_ref(),
+                    // The spending check needs a run the host has already taken.
+                    // This prompt is still pending, but its speed is already known.
+                    None,
+                    run.requested_tier,
                     tokio::time::Instant::now() + crate::routing::TIMEOUT,
                     || self.now(),
                 ),
             )
             .await?;
+        // The plugin can reuse this admission without another routing answer.
+        // Record even a downgrade to Standard before making it reusable.
+        if let Some(tier) = selection.tier_chosen {
+            if let Err(reason) = self.freeze_applied_tier(session_ref, run, Some(tier)) {
+                if let Some(id) = selection.admission_id.as_deref() {
+                    relay.unused(session_ref, id);
+                }
+                tracing::warn!(target: "routing", session_ref, reason, "could not record the preflight service tier");
+                return Ok(true);
+            }
+        }
         relay.remember_selection(session_ref, &run.run_id, &provider, &model, &selection);
         if selection.refused.as_deref() != Some(UNKNOWN_DECISION) {
             return Ok(false);

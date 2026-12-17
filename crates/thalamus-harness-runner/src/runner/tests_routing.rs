@@ -419,6 +419,57 @@ async fn service_tier_routing_sends_the_request_only_when_declared_and_applies_t
     }
 }
 
+/// A worker arrives with a routing decision. Its account is chosen before the host
+/// takes the prompt, so the first plugin ask can already be a cache hit.
+#[tokio::test]
+async fn service_tier_preflight_keeps_the_choice_for_the_first_plugin_ask() {
+    for (requested, chosen, reuse) in [
+        ("fast", Some("fast"), true),
+        ("ultrafast", Some("ultrafast"), true),
+        ("ultrafast", Some("fast"), false),
+        ("fast", None, true),
+    ] {
+        let f = super::super::stand_in::fixture();
+        f.runner.set_service_tier_for_test(true);
+        let binding = super::super::stand_in::owner();
+        let session = binding.session_ref().unwrap();
+        let router = Arc::new(Scripted::default());
+        *router.capabilities.lock().unwrap() = Some(["service_tier".to_owned()].into());
+        let account = json!({"account_id":"selected","credential_id":"key","method":"chatgpt","provider":"openai"});
+        let mut answer = json!({"account":account});
+        if let Some(chosen) = chosen {
+            answer["service_tier_chosen"] = json!(chosen);
+        }
+        router.answers.lock().unwrap().push_back(Ok(answer));
+        f.runner.set_routing(Relay::new(router.clone()));
+        f.runner.set_account_reuse(reuse);
+        let sent = f.call(&binding, "session.send", json!({"send_id":"decided","prompt":"answer", "model":{"provider":"openai","model":"gpt-5.5"}, "service_tier":requested,"route_decision_id":"d1"})).await.unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        let mut ask = json!({"op":"account_for","provider":"openai","model":"gpt-5.5","request_id":"ask","refusals":true});
+        if reuse {
+            ask["candidates"] = json!({"accounts":[account]});
+        }
+        let reply = f.runner.route_account_reply(&session, &ask).await;
+        let asked = router.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["decision_id"], "d1");
+        assert_eq!(asked[0]["service_tier"], requested);
+        assert_eq!(reply["choice"]["account_id"], "selected");
+        assert_eq!(reply["service_tier_chosen"].as_str(), chosen);
+        let stored: RunRecord = f
+            .runner
+            .store
+            .read(&session, |tx| tx.run(sent["run_id"].as_str().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.applied_tier.unwrap().as_str(),
+            chosen.unwrap_or("standard")
+        );
+    }
+}
+
 #[tokio::test]
 async fn routing_unused_returns_only_the_named_unused_admission_once() {
     let (f, _, session, fake) = started(true).await;

@@ -579,7 +579,6 @@ impl Runner {
             revision: run.spend_revision(),
             side: spend_ask == SpendAsk::Side,
             held: run.budget_hold.is_some(),
-            requested_tier,
         };
         let protected_side = fence.side && fence.held;
         let ask = |deadline| async move {
@@ -637,6 +636,7 @@ impl Runner {
                         request_id,
                         head_scope,
                         fence,
+                        requested_tier,
                         deadline,
                     )
                     .await
@@ -662,6 +662,7 @@ impl Runner {
                             head_scope,
                             run.scope.as_ref(),
                             Some(fence),
+                            requested_tier,
                             deadline,
                             || self.now(),
                         )
@@ -756,9 +757,7 @@ impl Runner {
                 );
             }
         }
-        if !fence.requested_tier.is_standard()
-            && matches!(selection.admission, Admission::Chosen(_))
-        {
+        if !requested_tier.is_standard() && matches!(selection.admission, Admission::Chosen(_)) {
             match self.freeze_applied_tier(session, run, selection.tier_chosen) {
                 Ok(tier) => selection.tier_chosen = tier,
                 Err(reason) => {
@@ -881,6 +880,7 @@ impl Runner {
         request_id: &str,
         head_scope: bool,
         fence: SelectionFence,
+        requested_tier: super::service_tier::ServiceTier,
         deadline: tokio::time::Instant,
     ) -> crate::routing::Selection {
         // A restarted module has unknown capabilities again. Replaying an admission
@@ -949,6 +949,7 @@ impl Runner {
                     head_scope,
                     run.scope.as_ref(),
                     Some(fence),
+                    requested_tier,
                     deadline,
                     || self.now(),
                 )
