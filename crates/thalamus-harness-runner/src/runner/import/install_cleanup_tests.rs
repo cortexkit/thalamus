@@ -43,6 +43,7 @@ fn commit_direct(f: &Fixture) -> (String, Destination) {
             folder: "/work".into(),
             list_bytes: 4,
             ranges: Vec::new(),
+            opencode_marker: None,
         },
         digests: Digests {
             image: "image".into(),
