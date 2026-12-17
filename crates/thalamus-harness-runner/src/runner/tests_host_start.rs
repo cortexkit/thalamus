@@ -26,6 +26,7 @@ fn recorded(name: &str) -> &'static str {
         "pi" => include_str!("fixtures/describe/pi.json"),
         "pi-cleared" => include_str!("fixtures/describe/pi-cleared.json"),
         "claude-code" => include_str!("fixtures/describe/claude-code.json"),
+        "antigravity" => include_str!("fixtures/describe/antigravity.json"),
         "fallback" => include_str!("fixtures/describe/fallback.json"),
         "fallback-all-limits" => include_str!("fixtures/describe/fallback-all-limits.json"),
         other => panic!("no recorded describe {other}"),
@@ -69,6 +70,12 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         ("pi", describe_pi_with(false).to_string()),
         ("pi-cleared", describe_pi_with(true).to_string()),
         ("claude-code", describe_claude_code().to_string()),
+        (
+            "antigravity",
+            serde_json::to_value(describe_antigravity_contract())
+                .unwrap()
+                .to_string(),
+        ),
         ("fallback", describe().to_string()),
         ("fallback-all-limits", describe_with(all_limits).to_string()),
     ] {
@@ -79,11 +86,12 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
 }
 
 #[test]
-fn antigravity_describe_declares_history_display_and_read_facts() {
+fn antigravity_describe_declares_history_display_read_facts_and_app_readers() {
     let value = serde_json::to_value(describe_antigravity_contract()).unwrap();
     let describe = check_describe(&value).expect("Antigravity describe is valid");
     assert!(describe.declares(groups::HISTORY_DISPLAY));
     assert!(describe.declares(groups::READ_DISPLAY_FACTS));
+    assert!(describe.declares(groups::APP_READERS));
     assert!(!describe.declares(groups::SEND_IDS));
 }
 

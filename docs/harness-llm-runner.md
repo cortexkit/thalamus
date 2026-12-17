@@ -44,6 +44,20 @@ Claude Code has the OpenCode 2 base declaration above with three fewer operation
 capability groups (`output_refs`, `refresh_relaunch`, `history_intake`, `service_tier`).
 Its delivery modes use `turn_system`, not `turn_system_cleared`.
 
+Antigravity sessions declare much less. Their ops are `role.describe`,
+`session.baseline`, `session.send`, `session.send_status`, `send.status`,
+`session.read`, `session.history`, `session.head`, `session.release`,
+`session.subscribe`, `run.result`, `run.status` and `run.cancel`. Their capabilities
+are `tool_routes`, `plans`, `structured_output`, `submit_streamed_siblings`, `queue`,
+`send_status`, `run_status`, `run_ops`, `run_cancel`, `run_cancel_by_interrupt`,
+`delivery_order`, `transcript_reads`, `host_history`, `history_display`,
+`read_display_facts`, `app_readers`, `serves` and `agent-data/v1`. With `app_readers`,
+the modules a plan names in `readers` (Chat Views, say) may read the session's head,
+its raw and display pages, a run's status and its subscription; any other module is
+refused `scope_owner_mismatch`, and a reader may not send. The only delivery mode is
+`idle_start`. `max_bytes` and `session_capabilities_from` are as above. Antigravity
+declares no `retention`, `fork_idle_s`, `step_events`, `step_hooks` or `extensions`.
+
 OpenCode 2 and Pi declare Fast and Ultrafast for models that use
 `openai.chatgpt_responses`. Standard is the default and does not need a declaration.
 Claude Code and Antigravity do not declare speed choices. A `role.describe` request

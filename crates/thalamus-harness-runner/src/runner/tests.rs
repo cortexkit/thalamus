@@ -6,6 +6,9 @@ use crate as hm;
 #[path = "tests_admission.rs"]
 mod admission;
 #[cfg(test)]
+#[path = "tests_antigravity_readers.rs"]
+mod antigravity_readers;
+#[cfg(test)]
 #[path = "tests_compaction.rs"]
 mod compaction_notices;
 #[cfg(test)]

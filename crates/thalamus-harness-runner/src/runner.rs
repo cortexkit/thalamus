@@ -1099,6 +1099,11 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::HOST_HISTORY,
     groups::HISTORY_DISPLAY,
     groups::READ_DISPLAY_FACTS,
+    // The plan's named readers (Chat Views, say) are admitted to the session's reads by
+    // the shared runner, as on every other host: the head, the journal's raw and display
+    // pages, a run's status and the live subscription. Any other module is refused, and a
+    // reader is never a sender.
+    groups::APP_READERS,
 ];
 
 pub const OPS_ANTIGRAVITY: &[&str] = &[

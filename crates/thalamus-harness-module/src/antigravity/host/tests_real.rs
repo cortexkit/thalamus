@@ -1011,6 +1011,167 @@ async fn real_antigravity_records_chat_reader_pages() {
     module.stop().await;
 }
 
+/// Plan-named readers on a real Antigravity session (llm-runner `app_readers`), the way
+/// Chat Views reads a worker's chat: the plan's `readers` list is admitted and frozen,
+/// the named reader does every read Antigravity serves (`session.head`, `session.read`,
+/// raw and display `session.history`, `run.status`, `session.subscribe`) and sees what
+/// the owner sees, but may not send, and a module the plan doesn't name is refused
+/// `scope_owner_mismatch` on every read without learning who owns the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_admits_plan_named_readers() {
+    const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
+    const READER: &str = "occipital";
+    let as_module = |binding: &crate::runner::Binding, module: &str| {
+        let mut binding = binding.clone();
+        binding.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: module.into(),
+        });
+        binding
+    };
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let reader = as_module(&binding, READER);
+    let stranger = as_module(&binding, "stranger");
+
+    let describe = module.call(&binding, "role.describe", json!({})).await;
+    let checked = cortexkit_role_llm_runner::describe::check_describe(&describe).unwrap();
+    assert!(checked.declares("app_readers"));
+
+    let mut planned = plan();
+    planned["readers"] = json!([READER]);
+    let send = json!({
+        "send_id": "readers-sample", "prompt": PROMPT,
+        "model": {"provider": "google", "model": AGENT_MODEL}, "plan": planned,
+    });
+    let accepted = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let accepted = module.call(&binding, "session.send", send.clone()).await;
+            if accepted["run_id"].is_string() {
+                return accepted;
+            }
+            assert_eq!(accepted["state"], "pending", "{accepted}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("Antigravity send never named its run");
+    let run = accepted["run_id"].clone();
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let session = module
+        .runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.readers, Some(vec![READER.to_owned()]));
+
+    // The reader reads what the owner reads.
+    let reads = [
+        ("session.head", json!({})),
+        ("session.read", json!({})),
+        ("session.read", json!({"include_display_facts": true})),
+        ("session.history", json!({})),
+        ("session.history", json!({"form": "display"})),
+        ("run.status", json!({"run_id": run})),
+    ];
+    for (method, params) in &reads {
+        let read = module.call(&reader, method, params.clone()).await;
+        let mut owners = module.call(&binding, method, params.clone()).await;
+        if *method == "session.head" {
+            // The head names the caller's own send grant, which only the owner has.
+            assert!(read.get("sender").is_none(), "{read}");
+            owners.as_object_mut().unwrap().remove("sender");
+        }
+        assert_eq!(read, owners, "{method} {params}");
+    }
+    let head = module.call(&reader, "session.head", json!({})).await;
+    let display = module
+        .call(&reader, "session.history", json!({"form": "display"}))
+        .await;
+    assert_eq!(display["history_version"], head["history_version"]);
+    let texts: Vec<_> = display["messages"]
+        .as_array()
+        .expect("a display page")
+        .iter()
+        .flat_map(|row| row["row"]["parts"].as_array().into_iter().flatten())
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    assert!(texts.contains(&PROMPT), "{display}");
+    assert!(texts.contains(&"The echo is complete."), "{display}");
+    let mut subscription = module
+        .runner
+        .subscribe(&reader, &json!({"from": "start"}))
+        .await
+        .expect("a reader the plan names may subscribe");
+    assert!(!module.runner.poll(&mut subscription).unwrap().is_empty());
+
+    // A reader is not a sender.
+    let refused = Box::pin(module.runner.dispatch(
+        &reader,
+        json!({"method": "session.send", "params": {"send_id": "reader", "prompt": "hi"}})
+            .to_string()
+            .as_bytes(),
+    ))
+    .await
+    .expect_err("a reader sent");
+    assert_eq!(refused.code, cortexkit_role_llm_runner::errors::SCOPE_OWNER_MISMATCH);
+
+    // A module the plan doesn't name reads nothing, and learns nothing of the owner.
+    let mut refusal = None;
+    for (method, params) in &reads {
+        let request = json!({"method": method, "params": params});
+        let refused = Box::pin(
+            module
+                .runner
+                .dispatch(&stranger, request.to_string().as_bytes()),
+        )
+        .await
+        .expect_err("a module the plan doesn't name read the session");
+        assert_eq!(
+            refused.code,
+            cortexkit_role_llm_runner::errors::SCOPE_OWNER_MISMATCH,
+            "{request}"
+        );
+        assert_eq!(refused.detail, None, "{request}");
+        refusal.get_or_insert(json!({"request": request, "error": refused}));
+    }
+    let refused = module
+        .runner
+        .subscribe(&stranger, &json!({"from": "start"}))
+        .await
+        .err()
+        .expect("a module the plan doesn't name subscribed");
+    assert_eq!(
+        refused.code,
+        cortexkit_role_llm_runner::errors::SCOPE_OWNER_MISMATCH
+    );
+
+    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_APP_READERS") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir(&dir).unwrap();
+        for (name, body) in [
+            ("role-describe.json", describe),
+            (
+                "session-send-with-readers.json",
+                json!({"request": send, "answer": accepted}),
+            ),
+            ("reader-session-head.json", head),
+            ("reader-session-history-display.json", display),
+            ("non-reader-refusal.json", refusal.unwrap()),
+        ] {
+            let text = serde_json::to_string_pretty(&body).unwrap();
+            assert!(
+                crate::runner::tests::private(&text).is_none(),
+                "personal data in {name}"
+            );
+            std::fs::write(dir.join(name), text + "\n").unwrap();
+        }
+    }
+    module.stop().await;
+}
+
 fn assert_replayed_tool_parts(replay: &Value, journal: &[(i64, Value)]) {
     let contents = replay["contents"].as_array().unwrap();
     let find_part = |field: &str, name: &str| {
