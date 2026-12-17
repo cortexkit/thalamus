@@ -163,6 +163,7 @@ fn agent_accepts_exact_claustrum_auth_placeholders() {
         "opencode-go": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-opencode-go"},
         "openrouter": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-openrouter"},
         "xai": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-xai"},
+        "a-later-provider": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-a-later-provider"},
     });
     std::fs::write(agent.join("auth.json"), auth.to_string()).unwrap();
     check_agent(&agent).unwrap();
@@ -185,10 +186,6 @@ fn agent_rejects_claustrum_auth_lookalikes_and_local_credentials() {
             json!({"type": "api_key", "key": format!("{placeholder}-suffix")}),
         ),
         ("openrouter", json!({"type": "api_key", "key": placeholder})),
-        (
-            "local-provider",
-            json!({"type": "api_key", "key": "cortexkit-claustrum-auth-v1-local-provider"}),
-        ),
     ] {
         let mut auth = json!({"anthropic": {"type": "api_key", "key": PLACEHOLDER}});
         auth[provider] = entry;

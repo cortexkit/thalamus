@@ -199,21 +199,11 @@ fn is_auth_placeholder(entry: &Value, key: &str) -> bool {
 }
 
 fn is_claustrum_auth_placeholder(provider: &str, entry: &Value) -> bool {
-    // These are the Pi slots supported by claustrum-auth. A caller-chosen provider
-    // name must not make an arbitrary entry look like a vault placeholder.
-    matches!(
-        provider,
-        "cerebras"
-            | "cline-pass"
-            | "deepseek"
-            | "fireworks-ai"
-            | "inception"
-            | "kimi-coding"
-            | "opencode"
-            | "opencode-go"
-            | "openrouter"
-            | "xai"
-    ) && is_auth_placeholder(entry, &format!("cortexkit-claustrum-auth-v1-{provider}"))
+    // claustrum-auth marks each Pi slot it serves with a placeholder naming that slot.
+    // The value carries no secret, and requiring it to name its own slot keeps it from
+    // standing in for another provider's entry. No slot list is kept here, so a provider
+    // a later claustrum-auth release adds doesn't refuse the next on-demand launch.
+    is_auth_placeholder(entry, &format!("cortexkit-claustrum-auth-v1-{provider}"))
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
