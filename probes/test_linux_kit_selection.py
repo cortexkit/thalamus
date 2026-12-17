@@ -72,7 +72,8 @@ class Selection(unittest.TestCase):
             opencode_251 = write("bin/opencode-2.5.1", "#!/bin/sh\necho 'opencode v2.5.1'\n", 0o755)
             opencode_245 = write("bin/opencode-2.4.5", "#!/bin/sh\necho 'opencode v2.4.5'\n", 0o755)
             opencode_244 = write("bin/opencode-2.4.4", "#!/bin/sh\necho 'opencode v2.4.4'\n", 0o755)
-            claude = write("bin/claude", "#!/bin/sh\necho '2.1.351 (Claude Code)'\n", 0o755)
+            claude = write("bin/claude", "#!/bin/sh\necho '2.1.352 (Claude Code)'\n", 0o755)
+            claude_351 = write("bin/claude-2.1.351", "#!/bin/sh\necho '2.1.351 (Claude Code)'\n", 0o755)
             claude_350 = write("bin/claude-2.1.350", "#!/bin/sh\necho '2.1.350 (Claude Code)'\n", 0o755)
             claude_349 = write("bin/claude-2.1.349", "#!/bin/sh\necho '2.1.349 (Claude Code)'\n", 0o755)
             claude_348 = write("bin/claude-2.1.348", "#!/bin/sh\necho '2.1.348 (Claude Code)'\n", 0o755)
@@ -88,8 +89,8 @@ printf '#!/bin/sh\necho "opencode v%s"\n' "${2:-2.4.6}" > "$1/opencode"
 chmod +x "$1/opencode"
 ''')
             write("probes/claude-code-linux/fetch.sh", '''mkdir -p "$1"
-printf '%s\n' "${2:-2.1.351}" >> "$CLAUDE_FETCH_CALLS"
-printf '#!/bin/sh\necho "%s (Claude Code)"\n' "${2:-2.1.351}" > "$1/claude"
+printf '%s\n' "${2:-2.1.352}" >> "$CLAUDE_FETCH_CALLS"
+printf '#!/bin/sh\necho "%s (Claude Code)"\n' "${2:-2.1.352}" > "$1/claude"
 chmod +x "$1/claude"
 ''')
             write("bin/cargo", r'''#!/bin/sh
@@ -120,12 +121,13 @@ esac
                 opencode_251: "2.5.0",
             }
             for host, binary, version, fetched, exclusions in [
-                ("opencode2", opencode, "2.1.351", "2.1.351", opencode_exclusions),
-                ("opencode2", opencode_251, "2.1.351", "2.1.351", opencode_exclusions),
-                ("opencode2", opencode_250, "2.1.351", "2.1.351", opencode_exclusions),
-                ("opencode2", opencode_245, "2.1.351", "2.1.351", opencode_exclusions),
-                ("opencode2", opencode_244, "2.1.351", "2.1.351", opencode_exclusions),
-                ("claude-code", claude, "2.1.351", "2.1.350", claude_exclusions),
+                ("opencode2", opencode, "2.1.352", "2.1.352", opencode_exclusions),
+                ("opencode2", opencode_251, "2.1.352", "2.1.352", opencode_exclusions),
+                ("opencode2", opencode_250, "2.1.352", "2.1.352", opencode_exclusions),
+                ("opencode2", opencode_245, "2.1.352", "2.1.352", opencode_exclusions),
+                ("opencode2", opencode_244, "2.1.352", "2.1.352", opencode_exclusions),
+                ("claude-code", claude, "2.1.352", "2.1.351", claude_exclusions),
+                ("claude-code", claude_351, "2.1.351", "2.1.350", claude_exclusions),
                 ("claude-code", claude_350, "2.1.350", "2.1.349", claude_exclusions),
                 ("claude-code", claude_349, "2.1.349", "2.1.348", claude_exclusions),
                 ("claude-code", claude_348, "2.1.348", "2.1.347", claude_exclusions),

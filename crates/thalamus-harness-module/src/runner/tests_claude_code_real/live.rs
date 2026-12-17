@@ -111,6 +111,8 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
             .unwrap();
         delta["usage"] = json!({"output_tokens": output, "output_tokens_details": {"thinking_tokens": reasoning}});
     }
+    second[0]["message"]["usage"]["cache_creation"] =
+        json!({"ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 5});
     let mut first_reply = streamed(&first);
     first_reply
         .headers
@@ -130,6 +132,27 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
     assert_eq!(hints.len(), 2, "{queued:?}");
     assert_eq!(routed.upstream.received.lock().unwrap().len(), 2);
     let transcript = session_rows(&rig, &binding);
+    let usage_rows: Vec<_> = transcript
+        .iter()
+        .filter(|row| {
+            row.get("usage").is_some()
+                || row.get("modelUsage").is_some()
+                || row.pointer("/message/usage").is_some()
+        })
+        .map(|row| {
+            json!({
+                "type": row["type"],
+                "requestId": row["requestId"],
+                "messageId": row["message"]["id"],
+                "messageUsage": row["message"]["usage"],
+                "usage": row["usage"],
+                "modelUsage": row["modelUsage"],
+            })
+        })
+        .collect();
+    assert!(!usage_rows.is_empty(), "the journal contains no usage rows");
+    assert!(usage_rows.iter().all(|row| row["type"] == "assistant"));
+    println!("CLAUDE_JOURNAL_USAGE {}", json!(usage_rows));
     for (hint, mid) in hints.iter().zip(["msg_hint_call", "msg_hint_final"]) {
         // The gateway records each request's cause facts as it forwards it: no view
         // applies (a known zero view), and both steps went out under one plan surface.
@@ -158,6 +181,24 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
             .rev()
             .find(|entry| entry["message"]["id"] == mid)
             .unwrap();
+        let usage = &entry["message"]["usage"];
+        let (input, read, write, write_5m, write_1h, output) = if mid == "msg_hint_call" {
+            (17, 23, 0, 0, 0, 9)
+        } else {
+            (0, 0, 7, 2, 5, 5)
+        };
+        assert_eq!(usage["input_tokens"], input);
+        assert_eq!(usage["cache_read_input_tokens"], read);
+        assert_eq!(usage["cache_creation_input_tokens"], write);
+        assert_eq!(
+            usage["cache_creation"]["ephemeral_5m_input_tokens"],
+            write_5m
+        );
+        assert_eq!(
+            usage["cache_creation"]["ephemeral_1h_input_tokens"],
+            write_1h
+        );
+        assert_eq!(usage["output_tokens"], output);
         let native_key = entry["requestId"]
             .as_str()
             .or_else(|| entry["message"]["id"].as_str())
@@ -1084,6 +1125,7 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
             | "2.1.349"
             | "2.1.350"
             | "2.1.351"
+            | "2.1.352"
     ) {
         use crate::claude_code::journal::{restart_continuation::CONTINUE, Journal};
         use crate::runner::store::harness_content::ContentLocator;
