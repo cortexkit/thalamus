@@ -586,7 +586,7 @@ pub(crate) const TURN_SYSTEM_CLEARED: bool = true;
 pub(crate) const HOST_PARTS: bool = true;
 
 /// Whether reads and display rows expose assistant facts from stored server fallback markers.
-/// Keep off until Occipital, core, the phone and desktop apps, and any compaction views
+/// Keep off until Chat Views, Agent Coordination, the phone and desktop apps, and any compaction views
 /// that quote message parts have confirmed they use the facts in the paired samples.
 /// Activation must invalidate affected sessions' cached history (see `store::display_rules`),
 /// so new facts are never served under a history version a reader already holds.

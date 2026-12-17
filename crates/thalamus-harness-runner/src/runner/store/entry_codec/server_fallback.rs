@@ -1,6 +1,8 @@
 use super::ServerFallbackFacts;
-use cortexkit_role_llm_runner::{display::host_codes, read::HostPart};
-use serde_json::json;
+use cortexkit_role_llm_runner::{
+    display::{host_codes, ModelFallback},
+    read::HostPart,
+};
 
 impl ServerFallbackFacts {
     /// The codec supplies only the documented signature fields of reasoning parts,
@@ -31,12 +33,7 @@ impl ServerFallbackFacts {
                 Some(provider) => format!("{provider}/{id}"),
                 None => String::from(id),
             };
-            // Decode as the shared ModelFallback so its validation applies to the wire fact.
-            facts.model_fallback = serde_json::from_value(json!({
-                "requested": qualify(requested),
-                "answered": qualify(answered),
-            }))
-            .ok();
+            facts.model_fallback = ModelFallback::new(qualify(requested), qualify(answered)).ok();
         }
         facts
     }
@@ -54,8 +51,7 @@ fn models(suffix: &str) -> Option<(&str, &str)> {
     }
 
     let (requested, answered) = suffix.split_once('|')?;
-    (requested != answered && is_claude_id(requested) && is_claude_id(answered))
-        .then_some((requested, answered))
+    (is_claude_id(requested) && is_claude_id(answered)).then_some((requested, answered))
 }
 
 #[cfg(test)]
