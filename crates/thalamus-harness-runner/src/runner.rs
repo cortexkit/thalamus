@@ -1162,7 +1162,10 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
         return fork::effort::declared(harness);
     }
     if group == groups::REPLY_METHOD {
-        return reply_method_declared(harness, declare_reply_method());
+        let groups = groups_for_harness(harness);
+        return declare_reply_method()
+            && groups.contains(&groups::PLANS)
+            && groups.contains(&groups::PLAN_VIEW);
     }
     groups_for_harness(harness).contains(&group)
 }
@@ -1211,14 +1214,6 @@ fn declare_reply_method() -> bool {
         return true;
     }
     DECLARE_REPLY_METHOD
-}
-
-fn reply_method_declared(harness: &str, enabled: bool) -> bool {
-    if !enabled || !matches!(harness, host::OPENCODE2 | host::PI | host::CLAUDE_CODE) {
-        return false;
-    }
-    let groups = groups_for_harness(harness);
-    groups.contains(&groups::PLANS) && groups.contains(&groups::PLAN_VIEW)
 }
 
 fn declared_host_groups_with_block_order(harness: &str, enabled: bool) -> Vec<&'static str> {
@@ -1782,7 +1777,7 @@ pub struct SessionRecord {
     /// the next plan applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_end_word: Option<String>,
-    /// The plan in force's display method, never part of a host request.
+    /// The applied plan's display method, never part of a host request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_method: Option<reply_method::ReplyMethod>,
     pub baseline: Baseline,
