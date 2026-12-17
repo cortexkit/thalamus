@@ -667,24 +667,20 @@ impl Endpoint {
             let admitted = arrived.elapsed();
             // The microseconds the route's own handler took, set when it returns.
             let handled = std::sync::atomic::AtomicU64::new(0);
-            // The replay gate wraps the handler so it can save the answer for retries.
-            // Keeping the handler on the heap makes that wrapper's future small.
-            let handle = || {
-                Box::pin(async {
-                    let started = std::time::Instant::now();
-                    #[cfg(any(unix, windows))]
-                    if let Some(generation) = generation.filter(|_| path == shim_v4::WATCH) {
-                        if value["after_seq"].as_u64().is_some() && generation.take_first_watch() {
-                            return self.committed_session_watch(&reference, &value).await;
-                        }
+            let handle = || async {
+                let started = std::time::Instant::now();
+                #[cfg(any(unix, windows))]
+                if let Some(generation) = generation.filter(|_| path == shim_v4::WATCH) {
+                    if value["after_seq"].as_u64().is_some() && generation.take_first_watch() {
+                        return self.committed_session_watch(&reference, &value).await;
                     }
-                    let answer = self.request(&reference, session, path, value.clone()).await;
-                    handled.store(
-                        micros(started.elapsed()),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    answer
-                })
+                }
+                let answer = self.request(&reference, session, path, value.clone()).await;
+                handled.store(
+                    micros(started.elapsed()),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                answer
             };
             let result =
                 match crate::runner::answers::request_id(&value).filter(|_| answered_once(path)) {
@@ -736,6 +732,19 @@ impl Endpoint {
     }
 
     async fn request(
+        &self,
+        reference: &str,
+        session: &str,
+        path: &str,
+        value: Value,
+    ) -> Result<Value, &'static str> {
+        // The dispatcher holds the state for journal intake and plan reconciliation
+        // even on routes that do neither. Box it below the replay gate so direct and
+        // replayed requests both keep that state off their callers' stacks.
+        Box::pin(self.dispatch_request(reference, session, path, value)).await
+    }
+
+    async fn dispatch_request(
         &self,
         reference: &str,
         session: &str,
@@ -1014,7 +1023,7 @@ impl Endpoint {
                             }
                             let mut report = entry;
                             report["session_id"] = json!(session);
-                            Box::pin(self.request(reference, session, path, report))
+                            self.request(reference, session, path, report)
                                 .await
                                 .map(|_| ())
                         }

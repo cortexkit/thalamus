@@ -848,20 +848,19 @@ impl Runner {
             former_items,
         };
         let declared_before = billing::declared_part(&session);
-        let session = self
-            .commit_change(
-                session_ref,
-                session,
-                &pending,
-                false,
-                Some(run_id.to_owned()),
-                None,
-                declared_before,
-                None,
-                Some((applied, step_ordinal)),
-            )
-            .await
-            .map_err(|error| Refusal::transient(&error.to_string()))?;
+        let session = Box::pin(self.commit_change(
+            session_ref,
+            session,
+            &pending,
+            false,
+            Some(run_id.to_owned()),
+            None,
+            declared_before,
+            None,
+            Some((applied, step_ordinal)),
+        ))
+        .await
+        .map_err(|error| Refusal::transient(&error.to_string()))?;
         Ok(Some(MidRunApplied {
             generation: pending.generation,
             surface: self.surface_for_active_run(session_ref, &session)?,
@@ -1832,7 +1831,7 @@ impl Runner {
             }
         }
         let run_id = self.active_run_id(session_ref);
-        self.commit_change(
+        Box::pin(self.commit_change(
             session_ref,
             session,
             &pending,
@@ -1842,7 +1841,7 @@ impl Runner {
             declared_before,
             None,
             None,
-        )
+        ))
         .await?;
         self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
@@ -2023,6 +2022,10 @@ impl Runner {
     /// one before the change touched it, a restart of its host included
     /// ([`billing::declared_part`]). The list is published again only if the recorded
     /// session differs from that prior declaration.
+    ///
+    /// Box this future at the call site: it owns a session record across the billing
+    /// wait, and embedding it in the reconcile futures makes even unrelated Pi routes
+    /// reserve its space on the stack.
     #[allow(clippy::too_many_arguments)]
     async fn commit_change(
         &self,
@@ -2293,7 +2296,7 @@ impl Runner {
             return Ok(());
         }
         let declared_before = billing::declared_part(&session);
-        self.commit_change(
+        Box::pin(self.commit_change(
             session_ref,
             session,
             &pending,
@@ -2303,7 +2306,7 @@ impl Runner {
             declared_before,
             None,
             None,
-        )
+        ))
         .await
         .map_err(|error| Refusal::transient(&error.to_string()))?;
         Ok(())
@@ -2746,7 +2749,7 @@ impl Runner {
                 return Err(Refusal::transient("the module stopped"));
             }
             // The change, its event and this answer are kept in one write.
-            self.commit_change(
+            Box::pin(self.commit_change(
                 session_ref,
                 session,
                 &pending,
@@ -2756,7 +2759,7 @@ impl Runner {
                 declared_before,
                 catalog.as_ref(),
                 None,
-            )
+            ))
             .await
             .map_err(|error| Refusal::transient(&error.to_string()))?;
             if let Some(names) = pi_names {
