@@ -491,9 +491,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.37"
+version = "0.10.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "310253484e3bf266bc766f77386ae492715e483774b6e4321fee857d47a820f7"
+checksum = "c24e6e4ed5dcadbe7a429877edb2d528cf18e99802f2aa326b3d26a50097cdc7"
 dependencies = [
  "cortexkit-rich-ui-syntax",
  "cortexkit-role-budget",
@@ -506,9 +506,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner-conformance"
-version = "0.19.39"
+version = "0.19.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb9ea076fb73610cfefc866149da3d44169a4103fb5d172c2e51c83a0823a48e"
+checksum = "ae49d1b56ac47497c37974b570d552c67edfb868f3b221db66a422bfe02dc1a6"
 dependencies = [
  "async-trait",
  "base64",

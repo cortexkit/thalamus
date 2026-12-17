@@ -296,6 +296,10 @@ impl Rig {
         Self::start_with(label, None).await
     }
 
+    pub(crate) async fn shutdown(&self) {
+        self.running.shutdown().await;
+    }
+
     /// A rig whose sessions' compaction provider is the scripted `mc`.
     async fn start_with(label: &str, mc: Option<Arc<super::test_providers::Mc>>) -> Self {
         Self::start_hosting(label, mc, Default::default()).await

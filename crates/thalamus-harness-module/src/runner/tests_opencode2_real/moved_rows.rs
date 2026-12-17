@@ -623,6 +623,61 @@ async fn real_opencode2_a_moved_rows_file_the_server_disagrees_with_is_refused()
     rig.running.shutdown().await;
 }
 
+fn stored_resumes(rig: &Rig, reference: &str) -> i64 {
+    rig.store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM harness_runner_event
+                 WHERE session_ref=?1 AND json_extract(event,'$.event')='resume'",
+                [reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+/// Let the first watcher sweep finish before background recovery starts, without a
+/// timer or other watcher sweep deciding the order.
+async fn restart_after_early_sweep(rig: &mut Rig, reference: &str) {
+    rig.running.shutdown().await;
+    rig._watcher.abort();
+    let _ = (&mut rig._watcher).await;
+    let (runner, running, watcher) = Rig::open_with_watcher(
+        &rig.store,
+        &rig.ledger,
+        &rig.config,
+        &rig.root,
+        &rig.provider,
+        rig.mc.as_ref(),
+        rig.generation,
+        None,
+        rig.vault.as_ref(),
+        &rig.secrets,
+        false,
+        false,
+    )
+    .await;
+    assert!(watcher.is_none());
+    running.host().start_server().await.unwrap();
+
+    assert_eq!(runner.recovery_status()["scanning"], true);
+    assert_eq!(stored_resumes(rig, reference), 0);
+    runner.sweep().await;
+    runner.recovery_ready(reference).unwrap();
+    assert_eq!(stored_resumes(rig, reference), 1, "resume after the sweep");
+    runner.background_recovery().await;
+    runner.recovery_ready(reference).unwrap();
+    assert_eq!(
+        stored_resumes(rig, reference),
+        1,
+        "background recovery repeated the watcher's durable resume"
+    );
+
+    rig._watcher = runner.spawn_watcher();
+    rig.runner = runner;
+    rig.running = running;
+}
+
 /// A module stopped in the middle of a file intake goes on after its restart: the next
 /// pass finds the file's first batches stored, checks the file again and takes the rest
 /// in after the newest stored line. The history index it ends with is the one a server
@@ -662,7 +717,7 @@ async fn real_opencode2_a_moved_rows_intake_stopped_midway_goes_on_after_a_resta
     let stopped_at = file.runner.newest_stored_mid(&reference).unwrap();
     assert!(stopped_at.is_some(), "the first batch is stored");
     assert!(file.root.join(format!("moved-rows/{ID}.jsonl")).is_file());
-    file.restart().await;
+    restart_after_early_sweep(&mut file, &reference).await;
     let recorder = recorded::session(ID);
     // As after any restart, the session's next operation (or server event) starts its
     // next pass.

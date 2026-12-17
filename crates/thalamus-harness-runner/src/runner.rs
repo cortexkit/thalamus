@@ -76,6 +76,7 @@ pub mod read;
 pub mod reattach_evidence;
 mod record_patch;
 pub mod recovery;
+pub(crate) mod reply_method;
 mod restart;
 mod service_tier;
 #[cfg(any(test, feature = "test-seams"))]
@@ -163,6 +164,8 @@ mod tests_head_tools;
 mod tests_message_marks;
 #[cfg(test)]
 mod tests_notices;
+#[cfg(all(test, feature = "test-support"))]
+mod tests_reply_method;
 #[cfg(test)]
 mod tests_steer_before_start;
 #[cfg(test)]
@@ -1158,6 +1161,12 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     if group == groups::FORK_EFFORT {
         return fork::effort::declared(harness);
     }
+    if group == groups::REPLY_METHOD {
+        let groups = groups_for_harness(harness);
+        return declare_reply_method()
+            && groups.contains(&groups::PLANS)
+            && groups.contains(&groups::PLAN_VIEW);
+    }
     groups_for_harness(harness).contains(&group)
 }
 
@@ -1176,8 +1185,7 @@ pub fn declared_host_groups(harness: &str) -> Vec<&'static str> {
     declared_host_groups_with_block_order(harness, declare_block_order())
 }
 
-// Off until intake holds no display lock across a store write's commit.
-const DECLARE_BLOCK_ORDER: bool = false;
+const DECLARE_BLOCK_ORDER: bool = true;
 
 fn declare_block_order() -> bool {
     #[cfg(feature = "test-support")]
@@ -1195,6 +1203,18 @@ fn block_order_declared(harness: &str, enabled: bool) -> bool {
     groups.contains(&groups::LIVE_EVENTS) && groups.contains(&groups::READ_DISPLAY_FACTS)
 }
 
+// Keep strict readers on the old wire shape until they accept the new members
+// and the live change event.
+const DECLARE_REPLY_METHOD: bool = false;
+
+fn declare_reply_method() -> bool {
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("THALAMUS_TEST_REPLY_METHOD").as_deref() == Some("1".as_ref()) {
+        return true;
+    }
+    DECLARE_REPLY_METHOD
+}
+
 fn declared_host_groups_with_block_order(harness: &str, enabled: bool) -> Vec<&'static str> {
     let mut capabilities = declared(groups_for_harness(harness));
     if fork::effort::declared(harness) {
@@ -1202,6 +1222,9 @@ fn declared_host_groups_with_block_order(harness: &str, enabled: bool) -> Vec<&'
     }
     if block_order_declared(harness, enabled) {
         capabilities.push(groups::BLOCK_ORDER);
+    }
+    if declares_group(harness, groups::REPLY_METHOD) {
+        capabilities.push(groups::REPLY_METHOD);
     }
     capabilities
 }
@@ -1753,6 +1776,9 @@ pub struct SessionRecord {
     /// the next plan applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_end_word: Option<String>,
+    /// The applied plan's display method, never part of a host request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_method: Option<reply_method::ReplyMethod>,
     pub baseline: Baseline,
     pub admission_send_id: String,
     /// Send members frozen at admission, which later sends must repeat or omit.
@@ -2062,6 +2088,14 @@ pub struct RunRecord {
     /// ignore it and can still decode the rest of the run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rich_ui_steps: Vec<rich_ui::StepStamp>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "reply_method::decode_optional"
+    )]
+    reply_method: Option<reply_method::ReplyMethod>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reply_method_steps: Vec<reply_method::StepStamp>,
     /// The caller's routing decision the run was started under (`route_decision_id`),
     /// fixed for the run: routing answers the run's account requests for that decision,
     /// and a send joining the run may not name another one.
@@ -3280,6 +3314,14 @@ impl Runner {
                     "this runner does not serve the requested reasoning mode",
                     Some(problem.detail()),
                 ));
+            }
+        }
+        if matches!(
+            method,
+            ops::SESSION_SEND | ops::SESSION_REFRESH | ops::SESSION_ADOPT | HOST_START_EXTENSION
+        ) {
+            if let Some(plan) = params.get("plan").and_then(Value::as_object) {
+                reply_method::check_plan(binding.harness(), plan)?;
             }
         }
         // A send status is exactly the currently stored receipt and run records.

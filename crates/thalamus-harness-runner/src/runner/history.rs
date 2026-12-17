@@ -135,6 +135,7 @@ impl DisplayRows<'_> {
             )
             .map(|mut row| {
                 row.runner_entry.clone_from(&read.runner_entry);
+                row.reply_method = read.reply_method;
                 row
             });
         self.projected.insert(read.ordinal, row);

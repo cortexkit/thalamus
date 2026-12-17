@@ -1,7 +1,7 @@
-use super::{blocking, clean, internal, prepared, Gate};
-use crate::{private_fs, runner::Refusal, runner::Runner, sqlite_integer::sql_i64};
-use rusqlite::{params, Connection};
-use std::{io, path::Path};
+use super::{blocking, clean, internal, prepared, Gate, Reply, INSTALL};
+use crate::{runner::Refusal, runner::Runner, sqlite_integer::sql_i64};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
 
 #[cfg(test)]
 #[path = "install_cleanup_tests.rs"]
@@ -23,7 +23,7 @@ pub(super) fn enqueue(
 }
 
 /// With the source's gate held, check that the pending digest still belongs to a
-/// committed direct install before using it as a staging directory name.
+/// committed direct install or refusal before using it as a staging directory name.
 pub(super) async fn clean_committed(
     runner: &Runner,
     root: &Path,
@@ -39,31 +39,40 @@ pub(super) async fn clean_committed(
         && runner
             .store
             .read("", |tx| {
-                tx.tx.query_row(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM thalamus_import_pending_cleanup p
-                        JOIN thalamus_import_claim c USING (harness, session)
-                        WHERE p.digest=?1 AND p.harness=?2 AND p.session=?3
-                        AND c.request_digest=p.digest AND c.phase='installed'
-                        AND NOT EXISTS (SELECT 1 FROM thalamus_import_preparation
-                                        WHERE install_key=c.request_key)
-                    )",
-                    params![digest, harness, session],
-                    |row| row.get::<_, bool>(0),
-                )
+                let pending = tx
+                    .tx
+                    .query_row(
+                        "SELECT p.refusal_key IS NULL AND EXISTS (
+                            SELECT 1 FROM thalamus_import_claim c
+                            WHERE c.harness=p.harness AND c.session=p.session
+                              AND c.request_digest=p.digest AND c.phase='installed'
+                              AND NOT EXISTS (SELECT 1 FROM thalamus_import_preparation
+                                              WHERE install_key=c.request_key)
+                        ), CASE WHEN p.refusal_key IS NOT NULL AND NOT EXISTS (
+                            SELECT 1 FROM thalamus_import_claim WHERE request_digest=p.digest
+                        ) THEN (
+                            SELECT reply FROM thalamus_import_receipt
+                            WHERE op=?4 AND request_key=p.refusal_key AND request_digest=p.digest
+                        ) END
+                        FROM thalamus_import_pending_cleanup p
+                        WHERE p.digest=?1 AND p.harness=?2 AND p.session=?3",
+                        params![digest, harness, session, INSTALL],
+                        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+                    )
+                    .optional()?;
+                Ok(pending.is_some_and(|(installed, refusal)| {
+                    installed
+                        || refusal.is_some_and(|reply| {
+                            matches!(serde_json::from_str::<Reply>(&reply),
+                            Ok(Err(refusal)) if refusal.code == "already_installed")
+                        })
+                }))
             })
             .map_err(internal)?;
 
     let (_gate, removed) = if recognized {
         let path = root.join("imports").join("staging").join(digest);
-        blocking(gate, move || -> io::Result<()> {
-            // Staging is private; never follow a redirected directory out of it.
-            if private_fs::directory_chain(&path)? {
-                clean(&path)?;
-            }
-            Ok(())
-        })
-        .await?
+        blocking(gate, move || clean(&path)).await?
     } else {
         // Forget stale or invalid records without looking at the filesystem.
         (gate, Ok(()))
@@ -83,7 +92,7 @@ pub(super) async fn clean_committed(
             .map_err(internal),
         Err(error) => {
             tracing::warn!(%error, %digest,
-                "the installed import's staging was not removed; a later cleanup pass retries");
+                "the import's staging was not removed; a later cleanup pass retries");
             let retry_at = runner
                 .now()
                 .saturating_add(prepared::CLEANUP_EVERY.as_millis() as u64);
@@ -120,7 +129,7 @@ pub(super) async fn sweep(runner: &Runner, root: &Path, now: u64) -> usize {
     let due = match due {
         Ok(due) => due,
         Err(error) => {
-            tracing::warn!(%error, "the installed imports with staging to clean were not listed");
+            tracing::warn!(%error, "the imports with staging to clean were not listed");
             return 0;
         }
     };

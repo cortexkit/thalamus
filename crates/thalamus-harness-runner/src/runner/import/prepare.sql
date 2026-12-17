@@ -50,12 +50,14 @@ CREATE INDEX thalamus_import_preparation_install_key
     ON thalamus_import_preparation (install_key) WHERE install_key IS NOT NULL;
 
 -- Direct installs use a bare digest for staging. The install adds this row in the
--- same transaction as its success receipt and keeps it until staging is gone.
+-- same transaction as its definitive reply and keeps it until staging is gone.
+-- A refusal has no installed claim, so refusal_key names the original install receipt.
 CREATE TABLE thalamus_import_pending_cleanup (
     digest TEXT PRIMARY KEY NOT NULL,
     harness TEXT NOT NULL,
     session TEXT NOT NULL,
-    retry_at_ms INTEGER NOT NULL
+    retry_at_ms INTEGER NOT NULL,
+    refusal_key TEXT
 ) WITHOUT ROWID;
 
 CREATE INDEX thalamus_import_pending_cleanup_due

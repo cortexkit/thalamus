@@ -302,6 +302,9 @@ pub struct PendingPlan {
     /// rest of the change: `session.plan_view` serves it only once the change applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_end_word: Option<String>,
+    /// The display method waits for the entire plan to apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_method: Option<super::reply_method::ReplyMethod>,
     /// The new plan's step-transform items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_items: Vec<super::step_transform::StepItem>,
@@ -961,7 +964,7 @@ impl Runner {
         let spec = plan::PlanSpec::decode_with(
             &request.plan,
             self.implements_compaction_for(&session.harness),
-            super::groups_for_harness(&session.harness),
+            &super::declared_host_groups(&session.harness),
             self.cache_declared(&session.harness),
         )?;
         let refetch = request.refetch.as_deref().unwrap_or_default();
@@ -1246,6 +1249,7 @@ impl Runner {
             senders: Shared::new(senders),
             readers: spec.readers.clone(),
             turn_end_word: spec.turn_end_word.clone(),
+            reply_method: spec.reply_method,
             step_items: spec.step_items.clone(),
             tools_changed,
             tools_digest: Some(admitted.tools_digest.clone()),
@@ -1417,6 +1421,7 @@ impl Runner {
                 readers: session.readers.clone(),
                 // The plans differ only in effort, so the word is the one in force.
                 turn_end_word: session.turn_end_word.clone(),
+                reply_method: session.reply_method,
                 step_items: session.step_items.clone(),
                 tools_changed: false,
                 tools_digest: session.change.tools_digest.clone(),
@@ -2091,6 +2096,7 @@ impl Runner {
         session.senders = pending.senders.clone();
         session.readers = pending.readers.clone();
         session.turn_end_word = pending.turn_end_word.clone();
+        session.reply_method = pending.reply_method;
         session.step_items = pending.step_items.clone();
         // A host that installs the plan's tools itself runs each on the provider whose
         // catalog answered it, as at admission; one that registers its tools at launch
@@ -2176,11 +2182,16 @@ impl Runner {
             &session.harness,
             cortexkit_role_llm_runner::capabilities::RICH_UI_STAMP,
         );
+        let reply_method_enabled = super::reply_method::enabled(&session.harness);
+        // Reserve the display position without holding the display lock across the
+        // store write. The next step cannot start until this apply returns.
         let order = mid_run
             .as_ref()
-            .filter(|_| rich_ui_enabled)
+            .filter(|_| rich_ui_enabled || reply_method_enabled)
             .map(|_| self.next_display_order(session_ref));
         let (floored, stamp_control) = self.store.write(session_ref, |tx| {
+            use cortexkit_role_llm_runner::live::{LiveEvent, ReplyMethodChanged, RichUiChanged};
+
             let mut stamp_control = None;
             if let Some((applied, ordinal)) = &mid_run {
                 let mut run = tx
@@ -2188,19 +2199,38 @@ impl Runner {
                     .filter(|run| run.state == "active")
                     .ok_or(rusqlite::Error::InvalidQuery)?;
                 let before = super::rich_ui::latest(run.rich_ui.as_ref(), &run.rich_ui_steps);
-                if before != pending.rich_ui.as_ref() {
+                let rich_ui_changed = before != pending.rich_ui.as_ref();
+                let method_changed =
+                    super::reply_method::latest(run.reply_method, &run.reply_method_steps)
+                        != pending.reply_method;
+                if rich_ui_changed {
                     run.rich_ui_steps.push(super::rich_ui::StepStamp {
                         after_ordinal: *ordinal,
                         rich_ui: pending.rich_ui.clone(),
                     });
-                    if let Some(order) = order {
-                        use cortexkit_role_llm_runner::live::{LiveEvent, RichUiChanged};
-                        let event =
-                            LiveEvent::RichUiChanged(RichUiChanged::new(pending.rich_ui.clone()));
-                        stamp_control =
-                            Some(tx.first_event(json!({"event": event, "_order": order}))?);
-                    }
+                }
+                if method_changed {
+                    run.reply_method_steps.push(super::reply_method::StepStamp {
+                        after_ordinal: *ordinal,
+                        reply_method: pending.reply_method,
+                    });
+                }
+                if rich_ui_changed || method_changed {
                     tx.put_run_state(&applied.run_id, &run)?;
+                }
+                if let Some(order) = order {
+                    let rich = (rich_ui_enabled && rich_ui_changed).then(|| {
+                        LiveEvent::RichUiChanged(RichUiChanged::new(pending.rich_ui.clone()))
+                    });
+                    let method = (reply_method_enabled && method_changed).then(|| {
+                        LiveEvent::ReplyMethodChanged(ReplyMethodChanged::new(pending.reply_method))
+                    });
+                    // These controls are the first events in the batch. Fence at the
+                    // last one so a page split cannot deliver words between them.
+                    for (index, event) in rich.into_iter().chain(method).enumerate() {
+                        let wal_seq = tx.first_event(json!({"event": event, "_order": order}))?;
+                        stamp_control = Some((wal_seq, index as u64));
+                    }
                 }
             }
             if drop_prefix {
@@ -2243,8 +2273,8 @@ impl Runner {
                 stamp_control,
             ))
         })?;
-        if let Some(wal_seq) = stamp_control {
-            self.fence_display_on_stamp_change(session_ref, wal_seq);
+        if let Some((wal_seq, sub_index)) = stamp_control {
+            self.fence_display_on_stamp_change(session_ref, wal_seq, sub_index);
         }
         #[cfg(any(test, feature = "test-seams"))]
         if mid_run.is_some() && self.stops_at(session_ref, AFTER_MID_RUN_WRITE) {

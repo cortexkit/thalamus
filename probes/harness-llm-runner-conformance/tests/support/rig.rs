@@ -543,7 +543,7 @@ fn claude_code_executable() -> PathBuf {
     let claude = PathBuf::from(
         std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap_or_else(|| {
             panic!(
-                "set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.351, 2.1.350, 2.1.349, 2.1.348, 2.1.347, 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335 or 2.1.332"
+                "set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.352, 2.1.351, 2.1.350, 2.1.349, 2.1.348, 2.1.347, 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335 or 2.1.332"
             )
         }),
     );
@@ -551,7 +551,8 @@ fn claude_code_executable() -> PathBuf {
     assert!(
         matches!(
             version.as_str(),
-            "2.1.351 (Claude Code)"
+            "2.1.352 (Claude Code)"
+                | "2.1.351 (Claude Code)"
                 | "2.1.350 (Claude Code)"
                 | "2.1.349 (Claude Code)"
                 | "2.1.348 (Claude Code)"
@@ -563,7 +564,7 @@ fn claude_code_executable() -> PathBuf {
                 | "2.1.335 (Claude Code)"
                 | "2.1.332 (Claude Code)"
         ),
-        "expected Claude Code 2.1.351, 2.1.350, 2.1.349, 2.1.348, 2.1.347, 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335 or 2.1.332, got {version}"
+        "expected Claude Code 2.1.352, 2.1.351, 2.1.350, 2.1.349, 2.1.348, 2.1.347, 2.1.346, 2.1.341, 2.1.337, 2.1.336, 2.1.335 or 2.1.332, got {version}"
     );
     claude
 }
@@ -1090,6 +1091,9 @@ impl Subject {
         harness_env["THALAMUS_TEST_RETENTION_CLOCK_FILE"] = json!(root.join(RETENTION_CLOCK_FILE));
         harness_env["THALAMUS_TEST_READER_WATERMARK_FILE"] =
             json!(root.join(READER_WATERMARK_FILE));
+        if std::env::var_os("THALAMUS_TEST_REPLY_METHOD").as_deref() == Some("1".as_ref()) {
+            harness_env["THALAMUS_TEST_REPLY_METHOD"] = json!("1");
+        }
         if std::env::var_os("THALAMUS_TEST_BLOCK_ORDER").as_deref() == Some("1".as_ref()) {
             harness_env["THALAMUS_TEST_BLOCK_ORDER"] = json!("1");
             if std::env::var_os("KIT_BLOCK_ORDER_CAPTURE").is_some() {

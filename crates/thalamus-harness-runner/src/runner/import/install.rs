@@ -6,6 +6,7 @@ use super::{
 use crate::{
     move_sessions::session_ref,
     neutral::mapping::{import_known, map_numbered_rows, MapError, MessageRanges},
+    private_fs,
     runner::{move_hosts::MoveHosts, Refusal, Runner},
     runner_snapshot::stage_import,
     sqlite_integer::sql_i64,
@@ -314,10 +315,8 @@ pub async fn serve_from(
     Ok(reply)
 }
 
-/// Refuse an install for good after it has claimed the source. An install of a
-/// preparation drops its claim and releases the preparation in one transaction, then
-/// removes the staging; the cleanup pass retries a removal that fails. The older flow
-/// removes its staging first, as it always has.
+/// Commit a definitive refusal before removing the prepared staging, so a retry can
+/// still finish the install if the transaction fails, or replay the refusal if it commits.
 async fn give_up(
     runner: &Runner,
     request: &Install,
@@ -326,23 +325,36 @@ async fn give_up(
     gate: Gate,
     refusal: Refusal,
 ) -> Reply {
-    let Some(id) = &request.prepare_id else {
-        let _gate = gate;
-        return abandon(runner, request, dest, digest, refusal);
-    };
     let root = runner.harness_move_root.get().ok_or_else(unavailable)?;
+    let native = &request.source.session;
+    let now = runner.now();
     runner
         .store
         .write("", |tx| {
             exactly_one(tx.tx.execute(
-                "DELETE FROM thalamus_import_claim WHERE request_key=?1 AND phase='prepared'",
-                [&request.request_key],
+                "DELETE FROM thalamus_import_claim WHERE request_key=?1 AND request_digest=?2
+                 AND harness=?3 AND session=?4 AND phase='prepared'",
+                params![request.request_key, digest, dest.harness, native],
             )?)?;
-            prepared::release(tx.tx, id, &request.request_key)?;
+            if let Some(id) = &request.prepare_id {
+                prepared::release(tx.tx, id, &request.request_key)?;
+            } else {
+                tx.tx.execute(
+                    "INSERT INTO thalamus_import_pending_cleanup
+                        (digest, harness, session, retry_at_ms, refusal_key) VALUES (?1,?2,?3,?4,?5)",
+                    params![digest, dest.harness, native, sql_i64(now)?, request.request_key],
+                )?;
+            }
             receipt_reply(tx.tx, &request.request_key, digest, &Err(refusal.clone()))
         })
         .map_err(internal)?;
-    prepared::clean_released(runner, root, gate, id).await;
+    match &request.prepare_id {
+        Some(id) => prepared::clean_released(runner, root, gate, id).await,
+        None => {
+            let _ =
+                cleanup::clean_committed(runner, root, gate, digest, dest.harness, native).await;
+        }
+    }
     Err(refusal)
 }
 
@@ -1035,6 +1047,10 @@ fn open_verified(path: &Path, expected: &str) -> io::Result<File> {
 }
 
 fn clean(path: &Path) -> io::Result<()> {
+    // Staging is private; never follow a redirected directory out of it.
+    if !private_fs::directory_chain(path)? {
+        return Ok(());
+    }
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,

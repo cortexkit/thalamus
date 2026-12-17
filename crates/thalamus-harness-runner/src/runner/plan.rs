@@ -114,6 +114,7 @@ pub struct PlanSpec {
     /// and served on `session.plan_view` once the plan applies, and never reaches the
     /// model, a run or a stored message.
     pub turn_end_word: Option<String>,
+    pub reply_method: Option<super::reply_method::ReplyMethod>,
 }
 
 /// What a plan admits to: the joined system text, one module-named native-tool
@@ -403,6 +404,7 @@ impl PlanSpec {
             // The display-only end-of-turn word (llm-runner `turn_end_word`): refused by
             // name below unless the session's host declares the group.
             "turn_end_word",
+            "reply_method",
         ];
         if let Some(name) = plan
             .keys()
@@ -421,6 +423,9 @@ impl PlanSpec {
         cortexkit_role_llm_runner::turn_end_word::check_plan(plan, groups).map_err(invalid)?;
         let turn_end_word =
             cortexkit_role_llm_runner::turn_end_word::plan_turn_end_word(plan).map_err(invalid)?;
+        cortexkit_role_llm_runner::reply_method::check_plan(plan, groups).map_err(invalid)?;
+        let reply_method =
+            cortexkit_role_llm_runner::reply_method::plan_reply_method(plan).map_err(invalid)?;
         cortexkit_role_llm_runner::app_readers::check_plan(plan, groups).map_err(invalid)?;
         let readers =
             cortexkit_role_llm_runner::app_readers::plan_readers(plan).map_err(invalid)?;
@@ -499,6 +504,7 @@ impl PlanSpec {
             readers,
             cache,
             turn_end_word,
+            reply_method,
         })
     }
 

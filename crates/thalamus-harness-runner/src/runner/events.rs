@@ -297,13 +297,28 @@ fn ends_before_starts(events: &mut Vec<Value>, superseded: &[(String, String, St
 
 #[derive(Default)]
 pub struct Recovery {
-    scan_needed: bool,
+    scan: RecoveryScan,
     running: bool,
     pending: BTreeSet<String>,
     active: BTreeSet<String>,
     priority: std::collections::VecDeque<String>,
     retries: BTreeMap<String, RecoveryRetry>,
 }
+
+#[derive(Default, PartialEq, Eq)]
+enum RecoveryScan {
+    #[default]
+    Unrequested,
+    Needed,
+    Complete,
+}
+
+impl Recovery {
+    fn scan_needed(&self) -> bool {
+        self.scan == RecoveryScan::Needed
+    }
+}
+
 struct RecoveryRetry {
     attempts: u32,
     last_error: String,
@@ -552,7 +567,7 @@ impl Runner {
                 "last_error":retry.map(|retry| retry.last_error.as_str()),
                 "retry_in_ms":retry.map_or(0, |retry| retry.next_attempt.saturating_duration_since(now).as_millis() as u64)})
         }).collect();
-        json!({"scanning":state.scan_needed,"running":state.running,"pending":pending,
+        json!({"scanning":state.scan_needed(),"running":state.running,"pending":pending,
             "late_landing_proofs":self.late_landing_proofs.load(std::sync::atomic::Ordering::Relaxed),
             "history_read_retries":self.history_read_retries.load(std::sync::atomic::Ordering::Relaxed),
             "history_changing_refusals":self.history_changing_refusals.load(std::sync::atomic::Ordering::Relaxed)})
@@ -762,10 +777,7 @@ impl Runner {
     pub fn background_recovery(
         self: &Arc<Self>,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        self.recovery
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .scan_needed = true;
+        self.expect_recovery();
         let runner = self.clone();
         async move {
             if let Err(error) = runner.recover_pending().await {
@@ -817,7 +829,7 @@ impl Runner {
     /// (llm-runner 0.3.2 CONTRACT.md §12.1, lines 1850 and 1856–1858).
     pub fn recovery_ready(&self, session_ref: &str) -> Result<(), Refusal> {
         let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
-        if state.scan_needed || state.pending.contains(session_ref) {
+        if state.scan_needed() || state.pending.contains(session_ref) {
             return Err(Refusal::transient(
                 "the session is recovering after a module restart",
             ));
@@ -825,15 +837,14 @@ impl Runner {
         Ok(())
     }
 
-    /// Marks the startup scan as needed before [`Self::background_recovery`] marks it, for
-    /// a start that adopts a held host first: requests for that host's sessions wait for
-    /// the scan instead of finding them neither recovered nor hosted. The scan
-    /// `background_recovery` runs clears the mark.
+    /// Marks the startup scan as needed so requests for sessions whose host survived the
+    /// restart wait until recovery can reattach them. If the watcher already scanned,
+    /// background recovery does not queue the same sessions again.
     pub fn expect_recovery(&self) {
-        self.recovery
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .scan_needed = true;
+        let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        if state.scan == RecoveryScan::Unrequested {
+            state.scan = RecoveryScan::Needed;
+        }
     }
 
     /// Whether a live stored `harness` session, the one whose host names it `native`, is
@@ -843,7 +854,7 @@ impl Runner {
     pub fn recovering_native(&self, harness: &str, native: &str) -> Result<bool, Error> {
         {
             let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
-            if !state.scan_needed && state.pending.is_empty() {
+            if !state.scan_needed() && state.pending.is_empty() {
                 return Ok(false);
             }
         }
@@ -895,7 +906,7 @@ impl Runner {
                 changed.as_mut().enable();
                 {
                     let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
-                    if !state.scan_needed && !state.pending.contains(session_ref) {
+                    if !state.scan_needed() && !state.pending.contains(session_ref) {
                         return;
                     }
                     if !requested
@@ -920,7 +931,7 @@ impl Runner {
             let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
             let retry = state.retries.get(session_ref);
             tracing::warn!(target: "runner", session_ref = %session_ref,
-                scan_needed = state.scan_needed, running = state.running,
+                scan_needed = state.scan_needed(), running = state.running,
                 pending = state.pending.contains(session_ref),
                 active = state.active.contains(session_ref),
                 attempts = retry.map(|retry| retry.attempts),
@@ -932,10 +943,7 @@ impl Runner {
 
     /// Explicit recovery is also used by restart tests without the wire loop.
     pub async fn recover(&self) -> Result<(), Error> {
-        self.recovery
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .scan_needed = true;
+        self.recovery.lock().unwrap_or_else(|p| p.into_inner()).scan = RecoveryScan::Needed;
         self.recover_pending().await
     }
 
@@ -1598,6 +1606,8 @@ impl Runner {
                         // its stamp then. Landing overwrites it from the plan in effect.
                         rich_ui: super::rich_ui::for_start(&session),
                         rich_ui_steps: Vec::new(),
+                        reply_method: None,
+                        reply_method_steps: Vec::new(),
                         route_decision_id: send.route_decision_id.clone(),
                         requested_tier: super::service_tier::starting(send, &session),
                         applied_tier: Default::default(),
@@ -2667,14 +2677,12 @@ impl Runner {
                             // The run's stamp is fixed now, from the plan in effect as it
                             // starts.
                             run.rich_ui = super::rich_ui::for_start(&session);
+                            run.reply_method = super::reply_method::for_start(&session);
                             // So is its cache policy: a refresh accepted since the send
                             // reaches this run, and none accepted from now on does.
                             run.cache = super::cache_policy::of_frozen(&session.frozen);
                             changed_runs.insert(run.run_id.clone());
-                            events.push(super::rich_ui::run_started(
-                                &run.run_id,
-                                run.rich_ui.as_ref(),
-                            ));
+                            events.push(run.started_event());
                         }
                         _ if not_sent => {
                             if let Some(error) = permanent_refusal {
@@ -3675,6 +3683,8 @@ impl Runner {
                 // effect as the run starts.
                 rich_ui: super::rich_ui::for_start(&session),
                 rich_ui_steps: Vec::new(),
+                reply_method: None,
+                reply_method_steps: Vec::new(),
                 route_decision_id: send.route_decision_id.clone(),
                 requested_tier: super::service_tier::starting(send, &session),
                 applied_tier: Default::default(),
@@ -3844,7 +3854,8 @@ impl Runner {
                         let run_id = event["run_id"].as_str().expect("run start names a run");
                         if let Some(run) = runs.iter_mut().find(|run| run.run_id == run_id) {
                             run.rich_ui = super::rich_ui::of_frozen(&session.frozen);
-                            *event = super::rich_ui::run_started(&run.run_id, run.rich_ui.as_ref());
+                            run.reply_method = super::reply_method::for_start(&session);
+                            *event = run.started_event();
                         }
                     }
                 }
@@ -4808,6 +4819,8 @@ pub(super) fn pending_ordered_run(session: &SessionRecord, send: &SendRecord) ->
         // Provisional: landing fixes the stamp and cache from the plan in effect at start.
         rich_ui: super::rich_ui::for_start(session),
         rich_ui_steps: Vec::new(),
+        reply_method: None,
+        reply_method_steps: Vec::new(),
         route_decision_id: send.route_decision_id.clone(),
         requested_tier: super::service_tier::starting(send, session),
         applied_tier: Default::default(),

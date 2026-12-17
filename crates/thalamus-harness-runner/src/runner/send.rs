@@ -1993,6 +1993,7 @@ impl Runner {
         let mut step_items = Vec::new();
         // The plan's display-only end-of-turn word, kept with the plan in force.
         let mut turn_end_word = None;
+        let mut reply_method = None;
         // The session's cache policy (`cache_policy`): a planless session's own `cache`,
         // or its plan's, taken from the plan below. Checked here too, since a head's host
         // start reaches admission without a send's checks.
@@ -2043,7 +2044,7 @@ impl Runner {
                 let spec = plan::PlanSpec::decode_with(
                     plan,
                     self.implements_compaction_for(&binding.identity.harness),
-                    super::groups_for_harness(&binding.identity.harness),
+                    &super::declared_host_groups(&binding.identity.harness),
                     cache_policy,
                 )?;
                 // A head started from its host (`host_start`) reaches here without a
@@ -2114,6 +2115,7 @@ impl Runner {
                 .await??;
                 step_items = spec.step_items.clone();
                 turn_end_word = spec.turn_end_word.clone();
+                reply_method = spec.reply_method;
                 bootstrap.system = admitted.system.clone();
                 (Some(admitted), Some(spec.identity))
             }
@@ -2477,6 +2479,7 @@ impl Runner {
             senders: senders.into(),
             readers,
             turn_end_word,
+            reply_method,
             baseline,
             admission_send_id: send_id.clone(),
             frozen: frozen.into(),
@@ -3503,6 +3506,8 @@ impl Runner {
                         accepted_submits: Vec::new(),
                         rich_ui: None,
                         rich_ui_steps: Vec::new(),
+                        reply_method: None,
+                        reply_method_steps: Vec::new(),
                         route_decision_id: route_decision_id.clone(),
                         requested_tier,
                         applied_tier: Default::default(),
@@ -3551,6 +3556,8 @@ impl Runner {
                         // Landing overwrites it from the plan in effect at that point.
                         rich_ui: super::rich_ui::for_start(session),
                         rich_ui_steps: Vec::new(),
+                        reply_method: None,
+                        reply_method_steps: Vec::new(),
                         route_decision_id: route_decision_id.clone(),
                         requested_tier,
                         applied_tier: Default::default(),

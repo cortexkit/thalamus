@@ -722,14 +722,9 @@ impl Runner {
                     if tx.run_state::<super::RunRecord>(run_id)?.is_none() {
                         started_person = Some(run_id.clone());
                         super::rich_ui::record_start(tx, &mut session, now)?;
-                        tx.put_run(
-                            run_id,
-                            &person_run(&session, run_id, mid, now, person_effort_fact),
-                        )?;
-                        tx.event(super::rich_ui::run_started(
-                            run_id,
-                            super::rich_ui::of_frozen(&session.frozen).as_ref(),
-                        ));
+                        let run = person_run(&session, run_id, mid, now, person_effort_fact);
+                        tx.put_run(run_id, &run)?;
+                        tx.event(run.started_event());
                     }
                 }
                 let mut seen = std::collections::BTreeSet::new();
@@ -1191,14 +1186,9 @@ impl Runner {
                             started_person = Some(run_id.clone());
                             let person_effort_fact = self.person_effort_fact(&session);
                             super::rich_ui::record_start(tx, &mut session, now)?;
-                            tx.put_run(
-                                &run_id,
-                                &person_run(&session, &run_id, mid, now, person_effort_fact),
-                            )?;
-                            tx.event(super::rich_ui::run_started(
-                                &run_id,
-                                super::rich_ui::of_frozen(&session.frozen).as_ref(),
-                            ));
+                            let run = person_run(&session, &run_id, mid, now, person_effort_fact);
+                            tx.put_run(&run_id, &run)?;
+                            tx.event(run.started_event());
                         }
                         active = Some(run_id.clone());
                         run_id
@@ -1305,6 +1295,8 @@ fn person_run(
         accepted_submits: Vec::new(),
         rich_ui: super::rich_ui::of_frozen(&session.frozen),
         rich_ui_steps: Vec::new(),
+        reply_method: super::reply_method::for_start(session),
+        reply_method_steps: Vec::new(),
         // A run the person started in the host carries no decision, and runs under
         // whatever model the host has in use.
         route_decision_id: None,

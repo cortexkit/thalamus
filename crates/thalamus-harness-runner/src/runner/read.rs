@@ -775,8 +775,9 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 }
 
 /// What a `session.read` asks for beside each entry, never inside its message: the
-/// writing run's rich UI stamp (`include_rich_ui`) and the entry's display facts
-/// (`include_display_facts`). `senders` serves the sender and display marks of the send
+/// writing run's rich UI stamp (`include_rich_ui`), the assistant's recorded method
+/// (`include_reply_method`) and the entry's display facts (`include_display_facts`).
+/// `senders` serves the sender and display marks of the send
 /// that wrote an entry without the other display facts, as raw `session.history` entries
 /// carry them. `marks` serves those display marks alone, for a runner that declares
 /// `message_marks` but not `message_senders`. `display_rows` says the
@@ -786,12 +787,15 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReadOptions {
     pub rich_ui: bool,
+    pub reply_method: bool,
     pub display_facts: bool,
     pub senders: bool,
     pub marks: bool,
     pub display_rows: bool,
     pub tool_media_refs: bool,
 }
+
+type ReadReplyMethods = std::sync::Mutex<BTreeMap<String, Option<super::reply_method::Recorded>>>;
 
 /// Each tool call's stored times, in call order (llm-runner `read_display_facts`). An
 /// OpenCode tool part keeps its call's start and end in `state.time`, keyed by the
@@ -1006,6 +1010,8 @@ pub(super) struct Entry<'a> {
     /// only when the read asks for it (`include_rich_ui`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_method: Option<super::reply_method::ReplyMethod>,
     /// The client id a sent user message carried, as on its display row, served only
     /// when the read asks for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1141,6 +1147,10 @@ pub(super) struct RunMeta {
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
     #[serde(default)]
     rich_ui_steps: Vec<super::rich_ui::StepStamp>,
+    #[serde(default, deserialize_with = "super::reply_method::decode_optional")]
+    reply_method: Option<super::reply_method::ReplyMethod>,
+    #[serde(default)]
+    reply_method_steps: Vec<super::reply_method::StepStamp>,
 }
 impl RunMeta {
     pub(super) fn rich_ui_at(
@@ -1441,12 +1451,16 @@ impl Runner {
                 "media",
                 "tool_media",
                 "include_rich_ui",
+                "include_reply_method",
                 "include_display_facts",
             ],
         )?;
         let declared = super::groups_for_harness(binding.harness());
         request
             .check_display_facts(declared)
+            .map_err(Refusal::invalid)?;
+        request
+            .check_reply_method(&super::declared_host_groups(binding.harness()))
             .map_err(Refusal::invalid)?;
         let tool_media_refs = request.tool_media.is_some();
         if tool_media_refs {
@@ -1512,6 +1526,7 @@ impl Runner {
                     request.media.unwrap_or_default(),
                     ReadOptions {
                         rich_ui: request.include_rich_ui,
+                        reply_method: request.include_reply_method,
                         display_facts: request.include_display_facts,
                         tool_media_refs,
                         ..ReadOptions::default()
@@ -1609,6 +1624,7 @@ impl Runner {
             Vec<super::rich_ui::StepStamp>,
         );
         let stamps: std::sync::Mutex<BTreeMap<String, RunStamps>> = Default::default();
+        let reply_methods = ReadReplyMethods::default();
         let stamp_of = |run_id: &str,
                         ordinal: u64|
          -> Result<
@@ -1793,6 +1809,14 @@ impl Runner {
                 stored.run_id.as_deref(),
                 options,
             )?;
+            let reply_method = self.read_reply_method(
+                session_ref,
+                stored,
+                &reply_methods,
+                (options.reply_method || options.display_rows)
+                    && super::reply_method::enabled(&session.harness)
+                    && beside.role.unwrap_or(&row.role) == "assistant",
+            )?;
             let completed_at = options
                 .display_facts
                 .then(|| completed_at(&session.harness, &message, &row.role, &row.time))
@@ -1832,6 +1856,7 @@ impl Runner {
                 })?,
                 run,
                 rich_ui,
+                reply_method,
                 client_message_id: beside.client_message_id,
                 sender: beside.sender,
                 send_id: beside.send_id,
@@ -1950,6 +1975,7 @@ impl Runner {
                             &stored,
                             &final_of,
                             &entry_stamp,
+                            &reply_methods,
                             options,
                             block_orders.as_ref(),
                         ),
@@ -2200,6 +2226,44 @@ impl Runner {
                     Refusal::transient("a transcript entry cannot be read right now")
                 }),
         }
+    }
+
+    fn read_reply_method(
+        &self,
+        reference: &str,
+        entry: &super::store::entries::Entry,
+        methods: &ReadReplyMethods,
+        requested: bool,
+    ) -> Result<Option<super::reply_method::ReplyMethod>, Refusal> {
+        if !requested || entry.origin != "host" || entry.role != "assistant" {
+            return Ok(None);
+        }
+        // A moved reply belongs to the source message. Never fall back to a
+        // destination run when the source explicitly recorded a method we don't know.
+        if let Some(method) = self.store.snapshot(reference, |tx| {
+            tx.imported_display::<String>("reply_method", &entry.mid)
+        })? {
+            return Ok(super::reply_method::known(&method));
+        }
+        let Some(run_id) = &entry.run_id else {
+            return Ok(None);
+        };
+        if let Some(found) = methods
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(run_id)
+        {
+            return Ok(found.as_ref().and_then(|run| run.at(entry.ordinal)));
+        }
+        let run = self.store.snapshot(reference, |tx| {
+            tx.run_summary::<super::reply_method::Recorded>(run_id)
+        })?;
+        let found = run.as_ref().and_then(|run| run.at(entry.ordinal));
+        methods
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(run_id.clone(), run);
+        Ok(found)
     }
 
     /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`,
@@ -2491,6 +2555,7 @@ impl Runner {
         stored: &super::store::entries::Entry,
         final_of: &dyn Fn(&str) -> Result<Option<u64>, Refusal>,
         entry_stamp: &EntryStamp<'_>,
+        reply_methods: &ReadReplyMethods,
         options: ReadOptions,
         block_orders: Option<&super::block_order::ReadOrders>,
     ) -> Result<String, Refusal> {
@@ -2553,6 +2618,14 @@ impl Runner {
             found.run_id.as_deref(),
             options,
         )?;
+        let reply_method = self.read_reply_method(
+            session_ref,
+            stored,
+            reply_methods,
+            options.reply_method
+                && super::reply_method::enabled(&session.harness)
+                && beside.role.unwrap_or(role) == "assistant",
+        )?;
         // OpenCode 2 keeps a message's time at the top level; a Pi entry's is the time Pi
         // wrote it, from its own `timestamp`. A Messages API message has none.
         let pi_time = (session.harness == "pi").then(|| {
@@ -2586,6 +2659,7 @@ impl Runner {
             })?,
             run,
             rich_ui,
+            reply_method,
             client_message_id: beside.client_message_id,
             sender: beside.sender,
             send_id: beside.send_id,
@@ -2813,6 +2887,12 @@ impl Runner {
             }
             if let Some(stamp) = super::rich_ui::latest(run.rich_ui.as_ref(), &run.rich_ui_steps) {
                 meta = meta.with_last_run_rich_ui(stamp.clone());
+            }
+            if let Some(method) =
+                super::reply_method::latest(run.reply_method, &run.reply_method_steps)
+                    .filter(|_| super::reply_method::enabled(&session.harness))
+            {
+                meta = meta.with_last_run_reply_method(method);
             }
             break;
         }

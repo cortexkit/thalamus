@@ -210,6 +210,9 @@ pub fn plan_view_of(
             Refusal::transient("the session's plan view can't be served right now")
         })?;
     }
+    if let Some(method) = super::reply_method::for_start(session) {
+        view = view.with_reply_method(method);
+    }
     if let Some(pending) = session
         .change
         .pending
