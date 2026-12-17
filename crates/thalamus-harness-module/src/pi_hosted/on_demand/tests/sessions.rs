@@ -6,6 +6,8 @@ use crate::StoreAssembly;
 
 #[path = "sessions/restart.rs"]
 mod restart;
+#[path = "sessions/turn_receipt.rs"]
+mod turn_receipt;
 
 const RESPONDING_PI: &str = r#"#!/bin/sh
 printf '%s\n' "$THALAMUS_HEAD_LAUNCH" > "$PWD/pi-$$"

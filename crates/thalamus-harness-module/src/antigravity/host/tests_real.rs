@@ -14,6 +14,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use subc_protocol::BindIdentity;
 
+mod turn_receipt;
+
 const SYSTEM: &str = "Antigravity sealed plan text.";
 const PROJECT_MARKER: &str = "PROJECT_CUSTOMIZATION_MUST_NOT_LEAK";
 

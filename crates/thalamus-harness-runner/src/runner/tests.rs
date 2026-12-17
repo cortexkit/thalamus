@@ -80,6 +80,9 @@ mod statement_seq_runner;
 #[path = "tests_subscribe.rs"]
 mod subscribe;
 #[cfg(test)]
+#[path = "tests_turn_receipt.rs"]
+mod turn_receipt;
+#[cfg(test)]
 #[path = "tests_undo.rs"]
 mod undo;
 #[cfg(test)]
