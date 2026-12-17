@@ -499,6 +499,10 @@ async fn reply_method_claude_code_mid_run_capture() {
             attached.iter().any(|frame| frame["event"]["delta"] == text),
             "{attached:?}"
         );
+        assert!(
+            !attached.iter().any(|frame| frame["event"]["mid"] == anchor),
+            "the previous reply is already stored: {attached:?}"
+        );
         assert!(!attached
             .iter()
             .any(|frame| frame["event"]["type"] == "reply_method_changed"));
@@ -528,6 +532,13 @@ async fn reply_method_claude_code_mid_run_capture() {
                 append_reader_row(tx, &session, mid, "assistant", text, Some("text-run"))
             })
             .unwrap();
+        // The fixture writes the row directly. Complete the same display handoff
+        // as live intake so the next attach cannot replay these words as new.
+        f.runner.finish_display(
+            &reference,
+            mid,
+            &body(host::CLAUDE_CODE, mid, "assistant", text),
+        );
     }
     finish_reader_run(&f, &reference);
     frames.extend(f.runner.poll(&mut sub).unwrap());
