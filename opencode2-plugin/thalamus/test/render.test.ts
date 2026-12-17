@@ -634,6 +634,9 @@ test("an Anthropic request carries only reasoning Anthropic signed", () => {
   assert.equal(withoutUnsignedReasoning(forOpenai, "openai"), forOpenai);
   const clean = withoutUnsignedReasoning(messages, "anthropic");
   assert.equal(withoutUnsignedReasoning(clean, "anthropic"), clean);
+  // OpenCode's native driver uses the same signature metadata on the API-key provider.
+  assert.deepEqual(withoutUnsignedReasoning(messages, "anthropic-platform"), clean);
+  assert.equal(withoutUnsignedReasoning(clean, "anthropic-platform"), clean);
 });
 
 // OpenCode 2.4.5 sends a thinking block that ended unsigned back with an empty signature

@@ -835,13 +835,12 @@ type ProviderStateKeys = { native?: ProviderStates; providerMetadata?: ProviderS
 const providerStates = (part: Part): ProviderStates | undefined =>
   (part as ProviderStateKeys).native ?? (part as ProviderStateKeys).providerMetadata;
 
-// Whether reasoning part `part` carries the block `provider` signed itself: an encrypted
-// payload, a signature, or redacted thinking under the request's provider key, the three
-// forms OpenCode's Anthropic adapter sends back as thinking (`anthropic-messages.ts`).
-function signedReasoning(part: Part, provider: string): boolean {
+// OpenCode checks the model and credential before replay. Its Anthropic adapter
+// uses the same metadata key for subscriptions and API keys.
+function signedReasoning(part: Part): boolean {
   const encrypted = (part as { encrypted?: unknown }).encrypted;
   if (typeof encrypted === "string" && encrypted !== "") return true;
-  const state = providerStates(part)?.[provider];
+  const state = providerStates(part)?.anthropic;
   return (typeof state?.signature === "string" && state.signature.trim() !== "") || typeof state?.redactedData === "string";
 }
 
@@ -883,8 +882,8 @@ function emptySignature(part: Part): boolean {
  */
 export function withoutUnsignedReasoning(messages: readonly Message[], provider: string | undefined): readonly Message[] {
   if (provider === undefined) return messages;
-  const keep = provider === "anthropic"
-    ? (part: Part) => part.type !== "reasoning" || signedReasoning(part, provider)
+  const keep = provider === "anthropic" || provider === "anthropic-platform"
+    ? (part: Part) => part.type !== "reasoning" || signedReasoning(part)
     : (part: Part) => part.type !== "reasoning" || !emptySignature(part);
   let changed = false;
   const out: Message[] = [];
