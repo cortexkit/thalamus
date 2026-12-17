@@ -532,10 +532,10 @@ impl Runner {
         serde_json::from_value::<ReadMessage>(entry.clone())
             .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
         let mut answer = json!({"entry": entry, "part": index});
-        // A part the host wrote is never a citation of the person: the answer says so
-        // (with its code, when it has one) while the runner's switch is on. The entry's
-        // facts name parts by the projection's keys, so the stored key is translated first.
-        if self.host_parts_on() {
+        // A part the host wrote is not a citation of the person or model. Assistant host
+        // facts are gated separately when the read builds the entry. The entry's facts
+        // name parts by the projection's keys, so the stored key is translated first.
+        if self.host_parts_on() || entry["role"] == "assistant" {
             let key = codec.display_part_key(&entry["message"], &stored[index as usize]);
             if let Some(code) = super::host_parts::tag_read_host(&entry, &key) {
                 answer["host"] = json!(true);

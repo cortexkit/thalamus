@@ -585,6 +585,13 @@ pub(crate) const TURN_SYSTEM_CLEARED: bool = true;
 /// a rollback build can't read.
 pub(crate) const HOST_PARTS: bool = true;
 
+/// Whether reads and display rows expose assistant facts from stored server fallback markers.
+/// Keep off until Occipital, core, the phone and desktop apps, and any compaction views
+/// that quote message parts have confirmed they use the facts in the paired samples.
+/// Activation must invalidate affected sessions' cached history (see `store::display_rules`),
+/// so new facts are never served under a history version a reader already holds.
+const SERVER_FALLBACK_DISPLAY: bool = false;
+
 /// The delivery list mode OpenCode 2 and Pi turn notes land as: `turn_system_cleared`
 /// when `cleared` (the switch [`TURN_SYSTEM_CLEARED`]), `turn_system` otherwise.
 fn turn_note_mode(cleared: bool) -> &'static str {
@@ -2246,6 +2253,7 @@ pub struct Runner {
     service_tier: std::sync::atomic::AtomicBool,
     /// Defaults to [`HOST_PARTS`]; unit tests can override it with `Runner::set_host_parts`.
     host_parts: std::sync::atomic::AtomicBool,
+    server_fallback_display: std::sync::atomic::AtomicBool,
     resume_after_restart: std::sync::atomic::AtomicBool,
     pub restart_shutdown: std::sync::atomic::AtomicBool,
     restarting_with_hosts: std::sync::atomic::AtomicBool,
@@ -2643,6 +2651,7 @@ impl Runner {
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             service_tier: std::sync::atomic::AtomicBool::new(service_tier::enabled()),
             host_parts: std::sync::atomic::AtomicBool::new(HOST_PARTS),
+            server_fallback_display: std::sync::atomic::AtomicBool::new(SERVER_FALLBACK_DISPLAY),
             resume_after_restart: std::sync::atomic::AtomicBool::new(restart::RESUME_AFTER_RESTART),
             restart_shutdown: std::sync::atomic::AtomicBool::new(false),
             restarting_with_hosts: std::sync::atomic::AtomicBool::new(false),
@@ -2774,6 +2783,11 @@ impl Runner {
         self.host_parts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn server_fallback_display_on(&self) -> bool {
+        self.server_fallback_display
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether sessions on `harness` serve llm-runner `tool_versions`
     /// ([`host::Host::declares_tool_versions`]).
     pub(crate) fn tool_versions_on(&self, harness: &str) -> bool {
@@ -2813,6 +2827,13 @@ impl Runner {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn set_host_parts(&self, on: bool) {
         self.host_parts
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Exercise both settings of the stored server fallback display declaration.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_server_fallback_display(&self, on: bool) {
+        self.server_fallback_display
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 

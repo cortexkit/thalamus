@@ -5,7 +5,7 @@ use crate::RunnerAssembly;
 use serde_json::json;
 use std::io::Write;
 
-struct Rig {
+pub(super) struct Rig {
     _dir: tempfile::TempDir,
     _f: stand_in::Fixture,
     runner: Arc<Runner>,
@@ -43,7 +43,7 @@ impl Rig {
 
     /// A Pi head whose journal holds `rows` in order, with `abandoned` written before the
     /// row at its index; the runner has indexed `rows`, numbered from 1.
-    async fn journal(rows: Vec<Value>, abandoned: Option<(usize, Value)>) -> Self {
+    pub(super) async fn journal(rows: Vec<Value>, abandoned: Option<(usize, Value)>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("session.jsonl");
         let mut out = std::fs::File::create(&file).unwrap();
@@ -138,6 +138,10 @@ impl Rig {
             runner,
             binding,
         }
+    }
+
+    pub(super) fn reader(&self) -> (&Runner, &Binding) {
+        (&self.runner, &self.binding)
     }
 
     async fn history(&self, params: Value) -> Result<Value, Refusal> {

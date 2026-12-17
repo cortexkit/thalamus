@@ -984,6 +984,7 @@ pub(super) struct Beside {
     cut_calls: BTreeMap<String, String>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
     host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
+    model_fallback: Option<cortexkit_role_llm_runner::display::ModelFallback>,
     host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
     host_frames: Vec<cortexkit_role_llm_runner::attribution::HostFrame>,
 }
@@ -1038,10 +1039,12 @@ pub(super) struct Entry<'a> {
     /// Each tool call's stored times, served only when the read asks for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_times: Vec<DisplayToolTime>,
-    /// The parts of a user message its host wrote, served only when the read asks for
-    /// display facts and the runner's switch is on (`runner::host_parts`).
+    /// Parts the host wrote, served only on a read that asks for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
+    /// The model handoff a stored assistant boundary identifies, also on the display row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_fallback: Option<cortexkit_role_llm_runner::display::ModelFallback>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub part_orders: Vec<cortexkit_role_llm_runner::read::PartOrder>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1866,6 +1869,7 @@ impl Runner {
                 notices: beside.notices,
                 tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
                 host_parts: beside.host_parts,
+                model_fallback: beside.model_fallback,
                 part_orders: self.read_part_orders(
                     session_ref,
                     session,
@@ -2267,9 +2271,8 @@ impl Runner {
     }
 
     /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`,
-    /// written by run `run_id`), never inside it, as `options` asks. Each is read from what
-    /// the runner keeps apart from the stored message: the send that wrote it, the call
-    /// dispatch and timing records, and records of sends carried in a tool result.
+    /// written by run `run_id`), never inside it, as `options` asks. These come from the
+    /// stored message and runner records such as send, call dispatch and timing records.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn beside(
         &self,
@@ -2345,7 +2348,11 @@ impl Runner {
                     .collect();
             }
         }
-        if beside.host_frame.is_none() && beside.host_frames.is_empty() {
+        if beside.role.unwrap_or(role) == "assistant" {
+            let facts = self.stored_server_fallback_facts(session, role, message)?;
+            beside.host_parts = facts.host_parts;
+            beside.model_fallback = facts.model_fallback;
+        } else if beside.host_frame.is_none() && beside.host_frames.is_empty() {
             beside.host_parts =
                 self.host_parts_of(session_ref, session, mid, role, message, sent)?;
         }
@@ -2669,6 +2676,7 @@ impl Runner {
             notices: beside.notices,
             tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
             host_parts: beside.host_parts,
+            model_fallback: beside.model_fallback,
             part_orders: self.read_part_orders(session_ref, session, mid, role, base, block_orders),
             host_frame: beside.host_frame,
             host_frames: beside.host_frames,

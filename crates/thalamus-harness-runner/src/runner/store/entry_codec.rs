@@ -7,16 +7,24 @@ pub mod opencode2;
 pub mod opencode2_protocol;
 pub mod pi;
 pub mod pi_delivery;
+mod server_fallback;
 
 pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
 pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
 
 use crate::runner::descriptor::Described;
 use crate::runner::{media, usage::EntryFacts, SessionRecord};
+use cortexkit_role_llm_runner::{display::ModelFallback, read::HostPart};
 use serde_json::Value;
 
 pub(crate) type Description =
     Result<(Described, Vec<media::StoredPart>, Vec<media::MediaPart>), String>;
+
+#[derive(Default)]
+pub struct ServerFallbackFacts {
+    pub(crate) host_parts: Vec<HostPart>,
+    pub(crate) model_fallback: Option<ModelFallback>,
+}
 
 pub trait EntryCodec: Sync {
     /// The serializer profile whose strip list gives this harness's served form.
@@ -65,6 +73,11 @@ pub trait EntryCodec: Sync {
         value: &Value,
     ) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
         self.host_parts(value)
+    }
+    /// Read and display facts from the host plugin's reserved signed reasoning parts.
+    /// Never used by intake or compaction.
+    fn server_fallback_facts(&self, _value: &Value) -> ServerFallbackFacts {
+        ServerFallbackFacts::default()
     }
     /// The display projection's key for a stored part. Most profiles use the same key;
     /// a native synthetic row's single display block can have a positional key instead.

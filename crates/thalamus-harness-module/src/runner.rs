@@ -76,6 +76,8 @@ mod tests_pi_history;
 mod tests_pi_identity;
 #[cfg(test)]
 mod tests_pi_step_cost;
+#[cfg(test)]
+mod tests_server_fallback;
 
 pub mod export {
     pub use thalamus_harness_runner::runner::export::*;

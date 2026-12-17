@@ -71,6 +71,25 @@ impl EntryCodec for Pi {
         Some(Vec::new())
     }
 
+    fn server_fallback_facts(&self, value: &Value) -> super::ServerFallbackFacts {
+        if pi::role(value) != Some("assistant") {
+            return super::ServerFallbackFacts::default();
+        }
+        let signatures = value["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, part)| {
+                if part["type"] != "thinking" {
+                    return None;
+                }
+                Some((index, part["thinkingSignature"].as_str()?))
+            });
+        // Pi's display model ID is already in its native, unqualified form.
+        super::ServerFallbackFacts::from_signatures(signatures, None)
+    }
+
     fn profile(&self) -> &'static str {
         crate::compaction::PI_SERIALIZER_PROFILE
     }
