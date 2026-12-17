@@ -539,12 +539,14 @@ async fn real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusa
         .unwrap();
     let mid = reply["id"].as_str().unwrap();
     assert!(reply.to_string().contains("SIG_PORTABLE"), "{reply}");
+    // The prompt endpoint decodes uploaded images; use a complete one-pixel PNG.
+    let paste = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
     let (blob_mid, _) = source_server
         .write_prompt(
             with_blob,
             "Keep the image",
             Some(json!([{
-                "mime":"image/png","name":"tiny.png","uri":format!("data:image/png;base64,{PNG}")
+                "mime":"image/png","name":"tiny.png","uri":format!("data:image/png;base64,{paste}")
             }])),
         )
         .await;
@@ -588,7 +590,7 @@ async fn real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusa
         },
         Row {
             mid,
-            numbered: &[(1, "PROBE_DONE")],
+            numbered: &[(1, "Said PORTABLE")],
         },
     ];
     let (chat, _) = Chat::install_with(&runner, &folder, "opencode2", clean, &rows, 2, |session| {

@@ -1506,7 +1506,7 @@ async fn import_install_opencode_excludes_children_and_its_own_db_and_refuses_un
             .code,
         "not_found"
     );
-    for (index, version) in [None, Some("2.3.8"), Some("2.4.6-a"), Some("2.6.0")]
+    for (index, version) in [None, Some("2.3.8"), Some("2.4.6-a"), Some("2.7.0")]
         .into_iter()
         .enumerate()
     {
