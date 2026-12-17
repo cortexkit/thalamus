@@ -1185,8 +1185,7 @@ pub fn declared_host_groups(harness: &str) -> Vec<&'static str> {
     declared_host_groups_with_block_order(harness, declare_block_order())
 }
 
-// Off until intake holds no display lock across a store write's commit.
-const DECLARE_BLOCK_ORDER: bool = false;
+const DECLARE_BLOCK_ORDER: bool = true;
 
 fn declare_block_order() -> bool {
     #[cfg(feature = "test-support")]

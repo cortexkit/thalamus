@@ -101,7 +101,11 @@ fn stamps(events: &[Value]) -> Vec<(&str, Option<u64>)> {
 #[tokio::test]
 async fn block_order_is_a_boolean_and_requires_the_declared_capability() {
     let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
-    assert!(!super::super::declared_host_groups(owner.harness()).contains(&groups::BLOCK_ORDER));
+    assert!(super::super::declared_host_groups(owner.harness()).contains(&groups::BLOCK_ORDER));
+    assert!(
+        !super::super::declared_host_groups_with_block_order(owner.harness(), false)
+            .contains(&groups::BLOCK_ORDER)
+    );
     assert!(
         super::super::declared_host_groups_with_block_order(owner.harness(), true)
             .contains(&groups::BLOCK_ORDER)
