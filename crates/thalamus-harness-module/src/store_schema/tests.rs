@@ -239,13 +239,18 @@ fn import_prepare_chain_allows_the_previous_build_to_open_and_install() {
                  VALUES ('prep_a', 'prepare', 'digest', 'import', 'pi', 'chat', 1, 'preparing')",
                 [],
             )?;
+            tx.execute(
+                "INSERT INTO thalamus_import_pending_cleanup (digest, harness, session, retry_at_ms)
+                 VALUES ('pending', 'pi', 'earlier', 1000)",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
     drop(store);
 
     // The previous build opens the upgraded store with only the chains it knows and
-    // keeps writing its own import tables; the preparation table is left alone.
+    // keeps writing its own import tables without disturbing local staging work.
     let rollback = crate::removals::open(&descriptor).unwrap();
     for (name, migrations) in previous {
         thalamus_high_water::restore_install::apply(&rollback, name, migrations).unwrap();
@@ -276,9 +281,26 @@ fn import_prepare_chain_allows_the_previous_build_to_open_and_install() {
                 |row| row.get(0),
             )?;
             assert_eq!(kept, "preparing");
+            let retry: i64 = conn.query_row(
+                "SELECT retry_at_ms FROM thalamus_import_pending_cleanup
+                 WHERE digest='pending' AND harness='pi' AND session='earlier'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(retry, 1000);
             let schema: Vec<_> = stored_schema(conn)
                 .into_iter()
-                .filter(|(_, name, _)| !name.starts_with("thalamus_import_preparation"))
+                .filter(|(_, name, _)| {
+                    !matches!(
+                        name.as_str(),
+                        "thalamus_import_preparation"
+                            | "thalamus_import_preparation_due"
+                            | "thalamus_import_preparation_install_key"
+                            | "thalamus_import_preparation_live"
+                            | "thalamus_import_pending_cleanup"
+                            | "thalamus_import_pending_cleanup_due"
+                    )
+                })
                 .collect();
             assert_eq!(schema, schema_before);
             Ok(())
@@ -575,7 +597,9 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_tool_call_prune",
             "runner_move_freeze_cut",
             "runner_move_receive_cut",
+            "thalamus_import_pending_cleanup_due",
             "thalamus_import_preparation_due",
+            "thalamus_import_preparation_install_key",
             "thalamus_import_preparation_live",
             "harness_runner_budget_release",
             "harness_runner_held_step",
@@ -598,6 +622,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "thalamus_block_order",
             "thalamus_import_claim",
             "thalamus_import_installed",
+            "thalamus_import_pending_cleanup",
             "thalamus_import_preparation",
             "thalamus_import_range",
             "thalamus_import_receipt",
