@@ -275,6 +275,16 @@ terminal (§3.3).
      file the staged build will start with.
    - The extension for hosted Pi processes: `pi-extension/thalamus/` as `<module data folder>/pi-extension-<first
      nine hex digits of the commit>/`, a folder of its own for each commit.
+   - In `pi.plugins`, list the absolute paths to the installed Pi sign-in packages, in
+     the order they should load after Thalamus. For each sign-in release listed in
+     `opencode2.hosts.plugins`, use its sibling `@cortexkit/pi-<name>` package when
+     present. Use `[]` if none is installed; omission opts into the legacy Anthropic
+     lookup in the user's Pi settings. A binary older than `pi.plugins` rejects the
+     key, so restore its matching deployment file when rolling back to that binary.
+     After stopping the new Pi processes and before starting that older build, remove
+     Antigravity's non-secret `google` placeholder (`{"type":"api_key", "key":"antigravity-vault-custody"}`)
+     from `<module data folder>/pi-sessions-agent/auth.json` if present. The old build
+     accepts only the `anthropic` placeholder there.
    - If Claude Code is enabled, stage `claude-code-plugin/thalamus/` and name its
      absolute path in `claude_code.plugin`. The module refuses Claude Code sessions
      without the plugin. Claude Code loads it at process launch; the held-host
@@ -288,8 +298,9 @@ terminal (§3.3).
    each version the same way, in a folder of its own; leave the loader folder as it is,
    since a change to its content replaces the hosts that load it (§2.2).
 
-For held hosts, the build compares the content of the folders they load, not their
-paths, so a new folder whose content is unchanged doesn't count as a plugin change.
+For held hosts, the build compares the content of Thalamus's own plugin or extension,
+not its folder path. Pi's sign-in package paths, order and contents are launch inputs:
+changing them replaces the process rather than switching an extension version in place.
 The deployment file itself is put in place with the binary (§3.2, §3.3): the running
 module read its own at start.
 

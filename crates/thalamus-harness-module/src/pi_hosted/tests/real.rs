@@ -24,6 +24,7 @@ mod say_live;
 mod seal;
 mod send_answers_early;
 mod shared_groups;
+mod sign_in_plugins;
 mod stopped_usage;
 mod tool_input_delta;
 mod turn_end;
@@ -570,6 +571,7 @@ impl Rig {
                 .map(|(name, value)| (name.to_owned(), value))
                 .collect(),
                 cache_policy: Vec::new(),
+                plugins: None,
             },
             home: self.home.clone(),
             commit: Some(self.commit.clone()),
@@ -2543,7 +2545,7 @@ async fn real_hosted_pi_head_refuses_a_variant_its_model_cant_run() {
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_relay() {
     use crate::vault_relay::{real_tests, stand_in::StandIn};
-    let rig = rig().await;
+    let rig = rig_with_commit("012345678".into()).await;
     // The stand-in anthropic-auth reads the vault through the accessor.
     let package = rig
         .home

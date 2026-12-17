@@ -366,6 +366,7 @@ LOCAL_HOST_BINARY = {
     # head's stand-in auth plugin reads its share through the accessor the extension
     # installs, gets the vault's receipt field for field and not_found outside its share.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_relay",
+    "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials",
     # The same setup with a stand-in auth plugin that reports a 429 as `exhausted` through
     # the extension's routing accessor: with no admission on Pi the relay drops the report,
     # and the run keeps Pi's own error.

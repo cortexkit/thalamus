@@ -530,6 +530,7 @@ pub(super) fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Se
             )]
             .into(),
             cache_policy: Vec::new(),
+            plugins: None,
         },
         home: home.to_path_buf(),
         commit: commit.map(str::to_owned),
@@ -627,6 +628,79 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     )
     .unwrap_err();
     assert!(error.contains("@cortexkit/pi-anthropic-auth"), "{error}");
+}
+
+#[test]
+#[cfg(unix)]
+fn pi_sign_in_plugins_set_launch_order_and_identity_without_user_settings() {
+    let layout = Layout::new("demo");
+    let head = check(&layout.data, "demo", &layout.session_file).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = settings(&layout, home.path(), Some("012345678"));
+    let extension = layout.data.join("pi-extension-012345678/index.ts");
+    for path in [&extension, &settings.hosted.pi] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "stand-in").unwrap();
+    }
+    let plugins = ["pi-openai-auth", "pi-anthropic-auth", "pi-antigravity-auth"]
+        .map(|name| layout.root.join("@cortexkit").join(name));
+    for package in &plugins {
+        std::fs::create_dir_all(package).unwrap();
+        std::fs::write(package.join("index.js"), "stand-in").unwrap();
+    }
+    settings.hosted.plugins = Some(plugins.to_vec());
+    assert_eq!(
+        launch_for(&head, &settings, "token").unwrap().extensions,
+        [
+            extension.clone(),
+            plugins[0].clone(),
+            plugins[1].clone(),
+            plugins[2].clone()
+        ]
+    );
+    let revision = |settings: &Settings| {
+        supervise::program_revision(&settings.hosted, &settings.home).unwrap()
+    };
+    let original = revision(&settings);
+    settings.hosted.plugins.as_mut().unwrap().swap(0, 1);
+    assert_ne!(original, revision(&settings));
+    settings.hosted.plugins.as_mut().unwrap().swap(0, 1);
+    std::fs::write(plugins[2].join("index.js"), "new plugin content").unwrap();
+    assert_ne!(original, revision(&settings));
+
+    settings.hosted.plugins = Some(vec![]);
+    assert_eq!(
+        launch_for(&head, &settings, "token").unwrap().extensions,
+        [extension]
+    );
+    settings.hosted.plugins = None;
+    let error = launch_for(&head, &settings, "token").unwrap_err();
+    assert!(error.contains("settings.json"), "{error}");
+}
+
+#[test]
+#[cfg(unix)]
+fn pi_sign_in_plugins_grant_only_configured_families() {
+    use crate::vault_relay::share::Plugin;
+    let layout = Layout::new("demo");
+    let mut hosted = settings(&layout, &layout.root, None).hosted;
+    assert_eq!(supervise::relay_plugins(&hosted), [Plugin::Anthropic]);
+    hosted.plugins = Some(vec![]);
+    assert!(supervise::relay_plugins(&hosted).is_empty());
+    hosted.plugins = Some(
+        [
+            "@cortexkit/pi-antigravity-auth",
+            "openai-auth-npm-1.28.2/node_modules/@cortexkit/pi-openai-auth",
+            "openai-auth-npm-1.28.2/node_modules/@cortexkit/pi-anthropic-auth",
+            "third-party",
+        ]
+        .map(|path| layout.root.join(path))
+        .into(),
+    );
+    assert_eq!(
+        supervise::relay_plugins(&hosted),
+        [Plugin::OpenAi, Plugin::Antigravity]
+    );
 }
 
 #[test]

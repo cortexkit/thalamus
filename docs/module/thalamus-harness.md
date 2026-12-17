@@ -71,7 +71,7 @@ A Pi head is a long-lived Pi session the module runs headless and keeps running.
 ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>
 ```
 
-The session file must be a Pi session file whose header names a working directory. The head's agent folder, `pi-heads/<name>/agent/` in the module's data folder, must already exist, with a `settings.json` that switches Pi's compaction and cache warming off (`"compaction": {"enabled": false}` and `"cacheWarming": "off"`) and an `auth.json` that holds only anthropic-auth's vault placeholder as its `anthropic` entry. A name is up to 40 lowercase letters, digits, `-` and `_`, starting with a letter or digit.
+The session file must be a Pi session file whose header names a working directory. The head's agent folder, `pi-heads/<name>/agent/` in the module's data folder, must already exist, with a `settings.json` that switches Pi's compaction and cache warming off (`"compaction": {"enabled": false}` and `"cacheWarming": "off"`) and an `auth.json` with anthropic-auth's vault placeholder as its `anthropic` entry, and no credentials. The only other entry allowed is the exact non-secret `"google": {"type": "api_key", "key": "antigravity-vault-custody"}` placeholder that Antigravity writes. A name is up to 40 lowercase letters, digits, `-` and `_`, starting with a letter or digit.
 
 The command works whether the module is running or not; a running module picks up the change within about two seconds. Use `pi-head list` to see listed heads and `pi-head remove` to unlist one, which stops it.
 
@@ -374,7 +374,7 @@ If the relay can't open, OpenCode 2 and Pi still start but their auth plugins ca
 
 ### Pi heads don't start
 
-`pi-head add` refuses a head, naming the file and setting, when the session file, the agent folder, its `settings.json` or its `auth.json` isn't as described above, or when the name or session file is already listed. A head also doesn't start when the `packages` in your `~/.pi/agent/settings.json` don't name exactly one `@cortexkit/pi-anthropic-auth` entry. An invalid shared agent folder for on-demand Pi processes degrades health with `pi_sessions_agent_invalid`, and new on-demand starts are refused until it is repaired.
+`pi-head add` refuses a head, naming the file and setting, when the session file, the agent folder, its `settings.json` or its `auth.json` isn't as described above, or when the name or session file is already listed. The module loads the sign-in packages listed in the deployment file's `pi.plugins`. Only if that list is missing does it look for exactly one `@cortexkit/pi-anthropic-auth` in your `~/.pi/agent/settings.json`; without that entry in an older deployment, Pi doesn't start. An invalid shared agent folder for on-demand Pi processes degrades health with `pi_sessions_agent_invalid`, and new on-demand starts are refused until it is repaired.
 
 ### A run shows as waiting after a restart
 

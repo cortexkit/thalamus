@@ -540,7 +540,7 @@ mod relay {
         let relay = Relay::start(dir.path(), vault.clone()).unwrap();
         let (launch, _grant) = relay
             .hosted()
-            .temporary(crate::pi_hosted::RELAY_PLUGINS.to_vec());
+            .temporary(vec![crate::vault_relay::share::Plugin::Anthropic]);
         for plugin in ["openai-auth", "someone-else-auth"] {
             let mut client = Client::connect(&launch, plugin).await;
             for op in [
@@ -1543,7 +1543,7 @@ mod relay {
 
         // A different Pi's connection stays live when this one is retired.
         let (other_launch, _other_grant) =
-            hosted.temporary(crate::pi_hosted::RELAY_PLUGINS.to_vec());
+            hosted.temporary(vec![crate::vault_relay::share::Plugin::Anthropic]);
         let mut other = Client::connect(&other_launch, "anthropic-auth").await;
         record_as_gone(dir.path(), &mut record);
         secrets.prune_gone(dir.path()).await.unwrap();

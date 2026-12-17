@@ -20,8 +20,8 @@
 //! - A hosted Pi head (`crate::pi_hosted::launch_facts`): Pi's executable and Node's
 //!   content; the head's session file and agent folder; the variables the configuration
 //!   gives its extensions (`pi.hosted_heads.env`, as the relay rewrites them); the person's
-//!   home and the anthropic-auth file path; and the anthropic-auth package's path and
-//!   content.
+//!   home and the anthropic-auth file path; and the sign-in packages' paths, contents and
+//!   load order.
 //!
 //! It never covers per-launch secrets and tokens (Pi's launch token, the vault relay's
 //! token and address), what a holder assigns (the plugin's link and its token's pipe, the

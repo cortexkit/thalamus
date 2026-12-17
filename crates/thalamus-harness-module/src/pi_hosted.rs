@@ -4,7 +4,7 @@
 //! the holder's bearer on the inherited token pipe, separate from Pi's RPC streams.
 //!
 //! For each listed head, the module starts `pi --mode rpc --session <file>
-//! --no-extensions -e <extension> -e <anthropic-auth>` under a holder (`thalamus_holder`),
+//! --no-extensions -e <extension> -e <sign-in package> ...` under a holder (`thalamus_holder`),
 //! which keeps Pi running across a module restart, and keeps it running. The module
 //! controls that Pi over Pi's RPC mode ([`rpc`]), carried by its holder attachment: it
 //! reads from Pi's own events whether a turn runs, stops turns, and has Pi run each run's
@@ -21,8 +21,8 @@
 //! The command works whether the module runs or not; a running module reads the folder
 //! every few seconds, starts heads that were added and stops heads that were removed.
 //! Each head has its own Pi agent folder, `<data>/pi-heads/<name>/agent`, whose settings
-//! turn Pi's compaction and cache warming off and whose `auth.json` holds only
-//! anthropic-auth's vault placeholder; `add` refuses a head whose folder doesn't.
+//! turn Pi's compaction and cache warming off. Its `auth.json` must have the Anthropic
+//! vault placeholder and may have the Antigravity placeholder, but no credentials.
 //!
 //! Pi is the only writer of a head's session file: nothing here creates or writes it.
 
@@ -125,10 +125,6 @@ pub const SUBCOMMAND: &str = "pi-head";
 /// an attach to the RPC pipe of the Pi that was started with it.
 pub const LAUNCH_ENV: &str = "THALAMUS_HEAD_LAUNCH";
 
-#[cfg(any(unix, windows))]
-pub(crate) const RELAY_PLUGINS: &[crate::vault_relay::share::Plugin] =
-    &[crate::vault_relay::share::Plugin::Anthropic];
-
 /// The folder of hosted-head records, under the module's data folder.
 pub fn folder(data: &Path) -> PathBuf {
     data.join("hosted-heads")
@@ -196,10 +192,10 @@ fn record_path(folder: &Path, name: &str) -> Result<PathBuf, String> {
 /// prompt as the head's own Claude login, and Pi then starts no turn.
 pub(crate) const AUTH_PLACEHOLDER: &str = "common-auth-placeholder.anthropic";
 
-fn is_auth_placeholder(entry: &Value) -> bool {
+fn is_auth_placeholder(entry: &Value, key: &str) -> bool {
     entry.as_object().is_some_and(|fields| fields.len() == 2)
         && entry["type"] == "api_key"
-        && entry["key"] == AUTH_PLACEHOLDER
+        && entry["key"] == key
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -211,7 +207,9 @@ fn read_json(path: &Path) -> Result<Value, String> {
 
 /// The head's agent folder must keep Pi from compacting or warming its cache (the
 /// session's compaction belongs to its provider, and the extension refuses to attach
-/// otherwise) and must hold no credential of its own.
+/// otherwise) and must hold no credential of its own. Antigravity writes a non-secret
+/// placeholder to Pi's Google slot in hosted mode. On-demand launches share an agent
+/// folder, so the exact placeholder must be accepted when the next launch checks it.
 fn check_agent(agent: &Path) -> Result<(), String> {
     let settings_path = agent.join("settings.json");
     let settings = read_json(&settings_path)?;
@@ -233,18 +231,24 @@ fn check_agent(agent: &Path) -> Result<(), String> {
         return Err(format!("{} must be a JSON object", auth_path.display()));
     };
     let others: Vec<&str> = entries
-        .keys()
-        .map(String::as_str)
-        .filter(|key| *key != "anthropic")
+        .iter()
+        .filter_map(|(provider, entry)| match provider.as_str() {
+            "anthropic" => None,
+            "google" if is_auth_placeholder(entry, "antigravity-vault-custody") => None,
+            other => Some(other),
+        })
         .collect();
     if !others.is_empty() {
         return Err(format!(
-            "{} must hold only the anthropic placeholder; it also holds {}",
+            "{} must hold only vault placeholders; it also holds {}",
             auth_path.display(),
             others.join(", ")
         ));
     }
-    if !entries.get("anthropic").is_some_and(is_auth_placeholder) {
+    if !entries
+        .get("anthropic")
+        .is_some_and(|entry| is_auth_placeholder(entry, AUTH_PLACEHOLDER))
+    {
         return Err(format!(
             "{} must hold anthropic-auth's vault placeholder as its anthropic entry",
             auth_path.display()
@@ -283,7 +287,7 @@ pub fn check(data: &Path, name: &str, session_file: &Path) -> Result<HeadRecord,
     let agent = agent_folder(data, name);
     if !agent.is_dir() {
         return Err(format!(
-            "no agent folder at {}; make it first, with a settings.json that sets \"compaction\": {{\"enabled\": false}} and \"cacheWarming\": \"off\", and an auth.json holding only anthropic-auth's vault placeholder as its anthropic entry",
+            "no agent folder at {}; make it first, with a settings.json that sets \"compaction\": {{\"enabled\": false}} and \"cacheWarming\": \"off\", and an auth.json with anthropic-auth's vault placeholder as its anthropic entry and no credentials",
             agent.display()
         ));
     }

@@ -1447,7 +1447,7 @@ impl Supervisor {
         if generation.state.borrow().phase == Phase::Retired {
             return Err("launch abandoned before starting its holder".into());
         }
-        let found = super::spawn_holder(settings, &spec, model_paths).await?;
+        let found = super::spawn_holder(settings, &hosted, &spec, model_paths).await?;
         let found = generation.holder.get_or_init(|| found);
         let (send, events) = tokio::sync::mpsc::unbounded_channel();
         let answer = super::plugin_answerer(settings, generation.id(), &request.key);

@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Value;
 
 pub(crate) fn at(root: &Path) -> std::sync::Arc<LaunchConfig> {
     std::sync::Arc::new(
@@ -94,6 +95,46 @@ fn resolve(card: &serde_json::Value, settings: Settings) -> LaunchConfig {
         Deployment::parse(card.to_string().as_bytes()).unwrap(),
         settings,
     )
+}
+
+#[test]
+fn pi_sign_in_plugins_are_deployment_paths_in_order() {
+    let exe = std::env::current_exe().unwrap();
+    let mut card = json!({"format": 2, "pi": {"hosted_heads": {
+        "pi": exe.with_file_name("cli.js"), "node": exe.parent().unwrap()
+    }}});
+    let resolved = |card: &Value| {
+        resolve(card, Settings::default())
+            .pi
+            .unwrap()
+            .hosted_heads
+            .unwrap()
+            .plugins
+    };
+    assert_eq!(resolved(&card), None);
+    let plugins = ["pi-openai-auth", "pi-anthropic-auth", "pi-antigravity-auth"]
+        .map(|name| exe.with_file_name(name));
+    card["pi"]["plugins"] = json!(plugins);
+    assert_eq!(resolved(&card), Some(plugins.into()));
+    card["pi"]["plugins"] = json!([]);
+    assert_eq!(resolved(&card), Some(vec![]));
+
+    for (invalid, pointer) in [
+        (Value::Null, "/pi/plugins"),
+        (json!(["relative"]), "/pi/plugins/0"),
+    ] {
+        card["pi"]["plugins"] = invalid;
+        let problem = Deployment::parse(card.to_string().as_bytes())
+            .err()
+            .unwrap();
+        assert_eq!(problem.pointer, pointer);
+    }
+    card["pi"].as_object_mut().unwrap().remove("plugins");
+    card["pi"]["hosted_heads"]["plugins"] = json!([]);
+    let problem = Deployment::parse(card.to_string().as_bytes())
+        .err()
+        .unwrap();
+    assert_eq!(problem.pointer, "/pi/hosted_heads/plugins");
 }
 
 #[test]

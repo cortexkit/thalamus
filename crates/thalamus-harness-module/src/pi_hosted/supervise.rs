@@ -34,6 +34,7 @@ use super::{
 };
 use crate::config::HostedHeadsConfig;
 use crate::pi_head::{AttachState, PiHeadHost};
+use crate::vault_relay::share::Plugin;
 use thalamus_holder::{
     attached::{Attached, End, HeldEvent, PluginAnswerer},
     classify::{classify_found, Classification},
@@ -67,8 +68,7 @@ pub(crate) struct Settings {
     pub data: PathBuf,
     pub secrets: crate::module_secrets::Secrets,
     pub hosted: HostedHeadsConfig,
-    /// The person's home folder: `HOME` for each head, and where the shared Pi settings
-    /// naming anthropic-auth live.
+    /// `HOME` for each Pi and the location of the legacy sign-in configuration.
     pub home: PathBuf,
     /// The first nine hex digits of this build's commit, which name the extension folder
     /// the staging script placed for it; `None` for a build that names no commit.
@@ -279,7 +279,7 @@ pub fn start(
         return Hosted::idle();
     };
     let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
-        tracing::warn!(target: "pi_hosted", "HOME is not set, so no hosted Pi head can find the person's Pi settings; none is started");
+        tracing::warn!(target: "pi_hosted", "HOME is not set; hosted Pi is not started");
         return Hosted::idle();
     };
     start_with(Settings {
@@ -440,6 +440,32 @@ pub(crate) fn anthropic_auth_package(home: &Path) -> Result<PathBuf, String> {
     Ok(package)
 }
 
+fn legacy_auth_package(home: &Path) -> Result<PathBuf, String> {
+    static MISSING_PLUGINS: std::sync::Once = std::sync::Once::new();
+    MISSING_PLUGINS.call_once(|| {
+        tracing::warn!(target: "pi_hosted", "pi.plugins is missing from the deployment config; using the Anthropic package from the user's Pi settings");
+    });
+    anthropic_auth_package(home)
+}
+
+pub(super) fn relay_plugins(hosted: &HostedHeadsConfig) -> Vec<Plugin> {
+    let Some(plugins) = &hosted.plugins else {
+        return vec![Plugin::Anthropic];
+    };
+    plugins
+        .iter()
+        .filter_map(|path| {
+            let family = Plugin::from_path(path);
+            if family.is_none() {
+                tracing::warn!(target: "vault_relay", path = %path.display(), "the configured Pi plugin path names no unambiguous vault plugin family; it gets no vault share");
+            }
+            family
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// A new launch token: 32 bytes from the operating system's generator, as 64 lowercase
 /// hex characters. A token names one start of one head's Pi.
 fn launch_token() -> String {
@@ -450,7 +476,7 @@ fn launch_token() -> String {
 }
 
 /// Everything one start of `record` needs, resolved now: the extension placed for this
-/// build, anthropic-auth from the person's settings, and the environment, which gives
+/// build, its sign-in packages, and the environment, which gives
 /// Pi `token`, the launch token its extension attaches with.
 #[cfg(test)]
 pub(crate) fn launch_for(
@@ -506,7 +532,21 @@ fn session_launch_for(
             extension_folder.display()
         ));
     }
-    let auth = anthropic_auth_package(&settings.home)?;
+    let mut extensions = vec![extension];
+    match &hosted.plugins {
+        Some(plugins) => {
+            for package in plugins {
+                if !package.is_dir() {
+                    return Err(format!(
+                        "the Pi plugin {} isn't a folder",
+                        package.display()
+                    ));
+                }
+            }
+            extensions.extend(plugins.iter().cloned());
+        }
+        None => extensions.push(legacy_auth_package(&settings.home)?),
+    }
     // No discovery file: a held head reaches the module only through its holder.
     let mut env: Vec<(String, OsString)> = vec![
         (LAUNCH_ENV.into(), token.into()),
@@ -525,7 +565,7 @@ fn session_launch_for(
         node_dir: hosted.node.clone(),
         home: settings.home.clone(),
         session_file: session_file.to_path_buf(),
-        extensions: vec![extension, auth],
+        extensions,
         env,
     })
 }
@@ -574,15 +614,25 @@ fn program_facts(hosted: &HostedHeadsConfig, home: &Path) -> Result<Value, Strin
         .find(|file| file.is_file())
         .map(|file| file_digest(&file).map_err(|error| error.to_string()))
         .transpose()?;
-    let auth = anthropic_auth_package(home)?;
-    let facts = serde_json::json!({
+    let mut facts = serde_json::json!({
         "executable": file_digest(&pi).map_err(|error| format!("Pi's executable: {error}"))?,
         "package": package,
-        "auth_package": {
-            "path": auth,
-            "content": content_digest(&auth).map_err(|error| format!("anthropic-auth: {error}"))?,
-        },
     });
+    let package_fact = |path: &Path| {
+        let content = content_digest(path)
+            .map_err(|error| format!("the Pi plugin {}: {error}", path.display()))?;
+        Ok::<_, String>(serde_json::json!({ "path": path, "content": content }))
+    };
+    if let Some(plugins) = &hosted.plugins {
+        facts["auth_plugins"] = plugins
+            .iter()
+            .map(|path| package_fact(path))
+            .collect::<Result<Vec<_>, _>>()?
+            .into();
+    } else {
+        // Keep the legacy launch digest so older deployments can adopt their held heads.
+        facts["auth_package"] = package_fact(&legacy_auth_package(home)?)?;
+    }
     #[cfg(windows)]
     let facts = {
         let mut facts = facts;
@@ -1260,7 +1310,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
             limit: held.stderr_limit,
         }),
     };
-    let found = spawn_holder(settings, &spec, model_paths).await?;
+    let found = spawn_holder(settings, &hosted, &spec, model_paths).await?;
     settings
         .host
         .recovering_pi(&hash, held.session_file.clone());
@@ -1278,6 +1328,7 @@ fn plugin_link() -> thalamus_holder::plugin::PluginLink {
 
 async fn spawn_holder(
     settings: &Settings,
+    hosted: &HostedHeadsConfig,
     spec: &thalamus_holder::LaunchSpec,
     model_paths: Option<crate::model_facts::Paths>,
 ) -> Result<HolderRecord, String> {
@@ -1291,7 +1342,7 @@ async fn spawn_holder(
             settings
                 .vault_relay
                 .as_ref()
-                .map(|relay| (relay, super::RELAY_PLUGINS.to_vec())),
+                .map(|relay| (relay, relay_plugins(hosted))),
             model_paths,
         )
         .await

@@ -501,6 +501,7 @@ async fn windows_pi_starts_its_hosted_supervisor_without_a_listed_head() {
             loader: None,
             env: Default::default(),
             cache_policy: Vec::new(),
+            plugins: None,
         }),
         ..Default::default()
     };

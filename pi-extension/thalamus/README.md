@@ -3,7 +3,7 @@
 TypeScript with no build step: Pi loads the `.ts` sources as they are, and
 `npm run typecheck` checks them against Pi 1.10.0's own declarations. Every Pi head that the `thalamus-harness` module runs loads it: the module
 starts each head headless as
-`pi --mode rpc --session <session file> --no-extensions -e <dir>/index.ts -e <anthropic-auth>`,
+`pi --mode rpc --session <session file> --no-extensions -e <dir>/index.ts -e <sign-in package> ...`,
 with this folder staged for the module's build as
 `<module data folder>/pi-extension-<first nine hex digits of the commit>/`. A module
 configured with a loader folder passes that folder's `index.ts` instead: the loader
@@ -11,6 +11,7 @@ configured with a loader folder passes that folder's `index.ts` instead: the loa
 run's start. The extension attaches the head's session to the module and, from then on,
 makes every model request carry only what the module plans for it. Pi 1.10.0 is pinned
 for hosted heads, with 1.9.1 for rollback. The extension still accepts Pi 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0.
+The module takes sign-in packages from [`pi.plugins`](../../docs/module-surface.md#32-hosted-heads).
 
 On Pi, as measured on Pi 1.3.0 (`test/live.py`), a handler that throws in `context` or
 `before_provider_request` does **not** stop the provider request; only `ctx.abort()`
@@ -35,7 +36,7 @@ mode. The module no longer starts Pi with launch variables.
 ### Who controls what
 
 The module starts each head as
-`pi --mode rpc --session <file> --no-extensions -e <this extension> -e <anthropic-auth>` and
+`pi --mode rpc --session <file> --no-extensions -e <this extension> -e <sign-in package> ...` and
 holds Pi's RPC pipe. The module reads from Pi's own RPC events whether a turn runs
 (`agent_start`, `agent_settled`, and `get_state` at attach), stops a turn (`clear_queue`,
 then `abort`), sets each run's model (`set_model`, `set_thinking_level`), and gives Pi the

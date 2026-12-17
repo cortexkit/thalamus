@@ -204,6 +204,7 @@ layer. A missing file means no host is installed. The format-2 file has only the
 | `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
 | `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
 | `model_facts.enabled` | Off by default. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. |
+| `pi.plugins` | Ordered list of absolute sign-in package folders for hosted heads and on-demand Pi. An empty list loads none; an omitted list uses the legacy Anthropic fallback (§3.2). |
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
 | `pi.hosted_heads.cache_policy`, `pi.hosted_heads.env` | Cache policy providers and deployment variables for hosted heads. |
 | `claude_code.executable`, `claude_code.version` | The Claude Code executable and version. Required in the `claude_code` section. |
@@ -327,7 +328,10 @@ them running.
 working directory, and that the head's agent folder `pi-heads/<name>/agent/` exists, with
 a `settings.json` that turns Pi's compaction and cache warming off
 (`"compaction": {"enabled": false}`, `"cacheWarming": "off"`) and an `auth.json` that
-holds only anthropic-auth's vault placeholder as its `anthropic` entry. It refuses,
+holds anthropic-auth's `anthropic` vault placeholder and no credentials. Antigravity
+can write `"google": {"type": "api_key", "key": "antigravity-vault-custody"}`;
+that exact non-secret placeholder is also allowed, including when a later on-demand
+launch reuses the shared agent folder. `pi-head add` refuses,
 naming the file and setting, when any of that fails, and also refuses a name already
 listed or a session file another head runs. A name is up to 40 lowercase letters, digits, `-` and
 `_`, starting with a letter or digit. The command works whether the module runs or
@@ -357,7 +361,7 @@ informational; a signal exit or an unexpected exit is a warning.
 For each listed head, the module runs
 
 ```
-<pi> --mode rpc --session <session file> --no-extensions -e <extension>/index.ts -e <anthropic-auth>
+<pi> --mode rpc --session <session file> --no-extensions -e <extension>/index.ts -e <sign-in package> ...
 ```
 
 where `<extension>` is `<data>/pi-extension-<commit>` when Pi loads the extension
@@ -374,10 +378,16 @@ head Unknown, named on health and asked again. A build that names no commit (a m
 tree) starts no head, with or without a loader, and logs why; so does one whose
 `<extension>` folder has no `index.ts`. With a loader but no extension folder placed for
 the build, Pi starts, but its loader finds no version to load, and Pi shuts down when its
-session starts. `<anthropic-auth>` is the single entry ending in
+session starts. Listed heads and on-demand sessions load `pi.plugins` in order after
+Thalamus's extension. The launch's vault relay gives each recognized sign-in package
+access to its provider's accounts. Hosted Pi gets the model facts path when enabled. The paths,
+order and package contents are part of the launch identity. A configured list, even
+an empty one, does not consult the user's Pi settings.
+
+If `pi.plugins` is missing, Thalamus logs the fallback once and loads only the single entry ending in
 `@cortexkit/pi-anthropic-auth` in the `packages` of the person's
 `~/.pi/agent/settings.json`, read again at every start; none, or more than one, starts
-no head. The environment is built from nothing: `PATH` (the configured Node folder,
+no Pi. The environment is built from nothing: `PATH` (the configured Node folder,
 then `/usr/bin:/bin`), `HOME` (the module process's own), `PI_CODING_AGENT_DIR` (the head's
 agent folder), `PI_ANTHROPIC_AUTH_FILE` (`~/.pi/agent/anthropic-auth.json`),
 `THALAMUS_HEAD_LAUNCH` (Pi's launch token) and the joined variables from
@@ -409,17 +419,20 @@ while it runs, and an extension question is answered as cancelled, since no pers
 there to answer it: by the module, or by the holder while no module is attached. Pi is the
 only writer of its session file. Hosted heads run on Unix and Windows.
 
-Example deployment `config.json` for installed Pi heads, with a deployment variable
-for a plugin that reads `AUTH_PLUGIN_STATE_DIR`:
+Example deployment `config.json` for installed Pi heads:
 
 ```json
 {
   "format": 2,
   "pi": {
+    "plugins": [
+      "/opt/openai-auth-npm-1.28.2/node_modules/@cortexkit/pi-openai-auth",
+      "/opt/anthropic-auth-npm-2.24.1/node_modules/@cortexkit/pi-anthropic-auth",
+      "/opt/antigravity-auth-npm-3.2.14/node_modules/@cortexkit/pi-antigravity-auth"
+    ],
     "hosted_heads": {
       "pi": "/opt/pi/node_modules/.bin/pi",
-      "node": "/opt/node/bin",
-      "env": { "AUTH_PLUGIN_STATE_DIR": "/var/lib/pi-auth" }
+      "node": "/opt/node/bin"
     }
   }
 }

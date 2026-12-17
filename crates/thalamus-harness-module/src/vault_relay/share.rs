@@ -67,7 +67,10 @@ impl Plugin {
                 let version = component
                     .strip_prefix(id)
                     .and_then(|rest| rest.strip_prefix('-'));
-                if component == id || version.is_some_and(is_release_version) {
+                if component == id
+                    || component.strip_prefix("pi-") == Some(id)
+                    || version.is_some_and(is_release_version)
+                {
                     if family.is_some_and(|previous| previous != plugin) {
                         return None;
                     }

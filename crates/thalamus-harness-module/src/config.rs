@@ -55,6 +55,9 @@ pub struct HostedHeadsConfig {
     pub env: Env,
     #[serde(default)]
     pub cache_policy: Vec<String>,
+    /// Resolved from `pi.plugins`, not from the nested `hosted_heads` object.
+    #[serde(skip)]
+    pub plugins: Option<Vec<PathBuf>>,
 }
 
 pub(crate) struct HeadLaunchEnv;
@@ -171,6 +174,8 @@ struct OpenCodeHosts {
 #[serde(deny_unknown_fields)]
 struct PiDeployment {
     hosted_heads: Option<HostedHeadsConfig>,
+    #[serde(default, deserialize_with = "present")]
+    plugins: Option<Vec<PathBuf>>,
 }
 
 #[derive(Deserialize)]
@@ -235,6 +240,16 @@ impl Deployment {
             .and_then(|pi| pi.hosted_heads.as_ref())
         {
             hosted.check()?;
+        }
+        if let Some(plugins) = deployment.pi.as_ref().and_then(|pi| pi.plugins.as_ref()) {
+            for (index, path) in plugins.iter().enumerate() {
+                if !path.is_absolute() {
+                    return Err(Problem::new(
+                        format!("/pi/plugins/{index}"),
+                        "path must be absolute",
+                    ));
+                }
+            }
         }
         if let Some(claude) = &deployment.claude_code {
             if !crate::claude_code::process::SUPPORTED_VERSIONS.contains(&claude.version.as_str()) {
@@ -420,6 +435,7 @@ impl LaunchConfig {
                 sessions_max: settings.pi.sessions_max,
                 idle_stop_minutes: settings.pi.idle_stop_minutes,
                 hosted_heads: config.hosted_heads.map(|mut hosted| {
+                    hosted.plugins = config.plugins;
                     hosted.env = join_env("/pi/env", &settings.pi.env, hosted.env, &mut warnings);
                     hosted
                 }),

@@ -147,6 +147,7 @@ impl Rig {
             pi,
             node: node.parent().unwrap().to_owned(),
             cache_policy: Vec::new(),
+            plugins: None,
             env: [
                 ("PI_OFFLINE", "1"),
                 ("PI_SKIP_VERSION_CHECK", "1"),

@@ -699,6 +699,43 @@ async fn pi_session_a_ready_but_uncommitted_launch_is_not_a_room_victim() {
 }
 
 #[tokio::test]
+async fn pi_session_a_second_launch_accepts_only_the_google_vault_placeholder() {
+    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let first = rig.pending(rig.request("first"), 2).await;
+    rig.process(first.generation()).await;
+
+    // The Antigravity package's hosted startup writes this non-secret slot in the
+    // shared agent folder. The next launch validates that same file again.
+    let path = first.generation().agent_dir.join("auth.json");
+    let mut auth: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let google = json!({"type": "api_key", "key": "antigravity-vault-custody"});
+    auth["google"] = google.clone();
+    std::fs::write(&path, auth.to_string()).unwrap();
+    let second = rig.pending(rig.request("second"), 2).await;
+    rig.process(second.generation()).await;
+    assert_eq!(first.generation().agent_dir, second.generation().agent_dir);
+
+    for (provider, entry) in [
+        ("google", json!({"type": "api_key", "key": "a-local-key"})),
+        (
+            "google",
+            json!({"type": "api_key", "key": "antigravity-vault-custody", "extra": true}),
+        ),
+        ("openai-codex", google),
+    ] {
+        let mut invalid = auth.clone();
+        invalid[provider] = entry;
+        std::fs::write(&path, invalid.to_string()).unwrap();
+        refused(
+            rig.supervisor.start(rig.request("third"), || 3).await,
+            "pi_sessions_agent_invalid",
+        );
+    }
+    drop((first, second));
+    rig.close().await;
+}
+
+#[tokio::test]
 async fn pi_session_same_key_relaunch_keeps_only_its_replacement_secret() {
     let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
     let first = rig.pending(rig.request("same"), 1).await;

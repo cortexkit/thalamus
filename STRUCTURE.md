@@ -141,6 +141,17 @@ stand-in model. Each needs its pinned version:
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. For the two-release
   tests, set `PI_ROLLBACK_BIN` to a separate Pi 1.9.1 executable. Hosted heads
   still accept Pi 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0 as well.
+  The all-sign-in test (`real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials`)
+  also needs the three published sign-in packages, staged outside the checkout:
+
+  ```sh
+  auth_dir=$(mktemp -d)
+  npm install --ignore-scripts --no-audit --no-fund --prefix "$auth_dir" \
+    @earendil-works/pi-coding-agent@1.10.0 @cortexkit/pi-openai-auth@1.28.2 \
+    @cortexkit/pi-anthropic-auth@2.24.1 @cortexkit/pi-antigravity-auth@3.2.14
+  export THALAMUS_TEST_PI_AUTH_PACKAGES="$auth_dir/node_modules/@cortexkit"
+  ```
+
 - **Claude Code 2.1.350:** `probes/claude-code-linux/fetch.sh <folder>`; set
   `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`. To run the two-binary resume tests,
   also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.349` and set
