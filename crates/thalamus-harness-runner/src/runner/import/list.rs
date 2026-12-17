@@ -14,7 +14,7 @@ pub mod pi;
 pub use opencode2::classify_native as classify_opencode2;
 pub(crate) use pi::classify as classify_pi;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
     Ok,
@@ -208,6 +208,7 @@ pub(super) async fn serve(
     after: Option<(u64, String)>,
     limit: u16,
 ) -> Result<Value, Refusal> {
+    let started = std::time::Instant::now();
     let location = match harness {
         Harness::Opencode2 => opencode2::location(),
         Harness::Pi => pi::location(),
@@ -226,16 +227,28 @@ pub(super) async fn serve(
     .map_err(|_| unavailable())?;
 
     // The host file and its read transaction are closed before touching the module store.
+    let name = match harness {
+        Harness::Opencode2 => "opencode2",
+        Harness::Pi => "pi",
+    };
     if !page.sessions.is_empty() {
-        let harness = match harness {
-            Harness::Opencode2 => "opencode2",
-            Harness::Pi => "pi",
-        };
         runner
             .store
-            .read("", |tx| page.attach_installed(tx.tx, harness))
+            .read("", |tx| page.attach_installed(tx.tx, name))
             .map_err(|_| unavailable())?;
     }
+    // A page reports what it found without any chat's title or text, so an importer that
+    // shows nothing can be told apart from a source with nothing to import.
+    let refused = page.sessions.iter().filter(|row| !row.supported).count();
+    let installed = page
+        .sessions
+        .iter()
+        .filter(|row| row.installed.is_some())
+        .count();
+    tracing::info!(target: "runner", harness = name, state = ?page.source.state,
+        rows = page.sessions.len(), refused, installed, skipped = page.source.skipped,
+        more = page.next.is_some(), elapsed_ms = started.elapsed().as_millis() as u64,
+        "import listing page served");
     serde_json::to_value(page).map_err(|_| unavailable())
 }
 
