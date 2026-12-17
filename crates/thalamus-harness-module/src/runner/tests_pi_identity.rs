@@ -117,6 +117,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "interrupt_reason",
         "fork_answer",
         "plan_view",
+        "turn_end_word",
         "tool_media_refs",
     ];
     assert_eq!(GROUPS_PI, declared);

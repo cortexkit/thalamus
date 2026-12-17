@@ -202,6 +202,14 @@ pub fn plan_view_of(
     if let Some(handed) = handed.filter(|handed| handed.generation == generation) {
         view = view.with_newest_step(NewestStep::new(handed.at_ms));
     }
+    // The word of the plan in force only: a pending plan's word waits in its change and
+    // is served once that change applies.
+    if let Some(word) = &session.turn_end_word {
+        view = view.with_turn_end_word(word.clone()).map_err(|member| {
+            tracing::warn!(target: "runner", member, "the plan in force holds a word its view refuses");
+            Refusal::transient("the session's plan view can't be served right now")
+        })?;
+    }
     if let Some(pending) = session
         .change
         .pending

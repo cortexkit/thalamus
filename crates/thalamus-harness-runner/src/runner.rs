@@ -167,6 +167,8 @@ mod tests_notices;
 mod tests_steer_before_start;
 #[cfg(test)]
 mod tests_tag_read;
+#[cfg(test)]
+mod tests_turn_end_word;
 #[cfg(all(test, feature = "test-support"))]
 mod tests_window_writer_cost;
 pub mod tool_calls;
@@ -524,6 +526,9 @@ pub const GROUPS_PI: &[&str] = &[
     groups::INTERRUPT_REASON,
     groups::FORK_ANSWER,
     groups::PLAN_VIEW,
+    // The plan's display-only end-of-turn word: kept with the plan in force and served on
+    // `session.plan_view` (`runner::plan_view`); never sent to the model or matched.
+    groups::TURN_END_WORD,
     // A tool result's pictures are listed under its call on an exact read that asks for
     // `tool_media: "refs"`; the bytes stay in the host's store and `session.media_read`
     // serves them.
@@ -748,6 +753,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // runner holds (`runner::plan_view`). OpenCode 2 offers the plan's tools in the
     // plan's order, and after an in-place change too.
     groups::PLAN_VIEW,
+    // The plan's display-only end-of-turn word, served on `session.plan_view` once its
+    // plan applies; never sent to the model or matched against a reply.
+    groups::TURN_END_WORD,
     // A plan's `model` selects the model of later runs, as does a model a person picks in
     // the server's own interface; a send may name its run's model. OpenCode 2 keeps the
     // model on the session, so a run-starting delivery switches it first
@@ -969,6 +977,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // The applied plan's system text and tools (`runner::plan_view`): the gateway forwards
     // the plan's tools in the plan's order, under the plan's names.
     groups::PLAN_VIEW,
+    // The plan's display-only end-of-turn word, served on `session.plan_view` once its
+    // plan applies; never sent to the model or matched against a reply.
+    groups::TURN_END_WORD,
     // A send that rode a tool result is served as a notice on the user message holding
     // that result, from the ride record the runner keeps, and announced live when it
     // lands. The gateway lands it before it forwards the request that first sends the
@@ -1734,6 +1745,14 @@ pub struct SessionRecord {
     /// `senders`. Absent keeps this runner's own read admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readers: Option<Vec<String>>,
+    /// The end-of-turn word of the plan in force (llm-runner `turn_end_word`), served on
+    /// `session.plan_view` and nowhere else: display data, never model input. Replaced
+    /// whenever a plan applies, by the new plan's word or by none. Absent when that plan
+    /// carries none. A build from before the group ignores it on read and drops it when it
+    /// rewrites the record, so after such a rollback the view leaves the word out until
+    /// the next plan applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_end_word: Option<String>,
     pub baseline: Baseline,
     pub admission_send_id: String,
     /// Send members frozen at admission, which later sends must repeat or omit.

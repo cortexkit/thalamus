@@ -185,6 +185,36 @@ async fn mid_run_applies_a_removal_at_a_history_riding_point() {
 }
 
 #[tokio::test]
+async fn mid_run_applies_the_plans_turn_end_word_with_the_rest_of_it() {
+    let f = fixture();
+    let mut first = worker_plan();
+    first["turn_end_word"] = json!("sent");
+    let run = active(&f, first).await;
+    let mut changed = without_bash();
+    changed["turn_end_word"] = json!("done");
+    refresh(&f, changed, rungs::ON_HISTORY_REBUILD).await;
+    // Accepted, the new word waits with its change; the word in force stays.
+    let session = run.session(&f);
+    assert_eq!(session.turn_end_word.as_deref(), Some("sent"));
+    assert_eq!(
+        session
+            .change
+            .pending
+            .as_ref()
+            .unwrap()
+            .turn_end_word
+            .as_deref(),
+        Some("done")
+    );
+    run.apply(&f, Riding::History)
+        .await
+        .expect("tool removal applies mid-run");
+    let session = run.session(&f);
+    assert!(session.change.pending.is_none());
+    assert_eq!(session.turn_end_word.as_deref(), Some("done"));
+}
+
+#[tokio::test]
 async fn next_view_retries_the_render_with_one_durable_plan_apply() {
     let mut f = fixture();
     f.host.held.store(true, Ordering::SeqCst);

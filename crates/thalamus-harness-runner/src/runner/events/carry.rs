@@ -25,6 +25,7 @@ pub(crate) fn carry_concurrent_writes(
         plan_identity: _,
         senders: _,
         readers: _,
+        turn_end_word: _,
         step_items: _,
         launch: _,
         frozen: _,
@@ -100,6 +101,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(plan_identity);
     carry!(senders);
     carry!(readers);
+    carry!(turn_end_word);
     carry!(step_items);
     carry!(launch);
     carry!(frozen);

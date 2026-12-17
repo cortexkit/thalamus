@@ -109,6 +109,11 @@ pub struct PlanSpec {
     /// The plan's session cache policy (`plan.cache`), taken only where the session's
     /// host declares `cache_policy`.
     pub cache: Option<cortexkit_role_llm_runner::cache::Cache>,
+    /// The plan's end-of-turn word (llm-runner `turn_end_word`), taken only where the
+    /// session's host declares the group. Display data for apps: it is kept with the plan
+    /// and served on `session.plan_view` once the plan applies, and never reaches the
+    /// model, a run or a stored message.
+    pub turn_end_word: Option<String>,
 }
 
 /// What a plan admits to: the joined system text, one module-named native-tool
@@ -395,6 +400,9 @@ impl PlanSpec {
             // dispatch on a harness that declares the group, and otherwise left
             // uninterpreted, as the contract asks.
             "fork_callers",
+            // The display-only end-of-turn word (llm-runner `turn_end_word`): refused by
+            // name below unless the session's host declares the group.
+            "turn_end_word",
         ];
         if let Some(name) = plan
             .keys()
@@ -408,6 +416,11 @@ impl PlanSpec {
             None
         };
         super::delivery::validate_senders(plan, groups)?;
+        // A word on a host that doesn't declare the group, or one of the wrong shape, is
+        // refused naming `plan.turn_end_word` before anything is fetched or written.
+        cortexkit_role_llm_runner::turn_end_word::check_plan(plan, groups).map_err(invalid)?;
+        let turn_end_word =
+            cortexkit_role_llm_runner::turn_end_word::plan_turn_end_word(plan).map_err(invalid)?;
         cortexkit_role_llm_runner::app_readers::check_plan(plan, groups).map_err(invalid)?;
         let readers =
             cortexkit_role_llm_runner::app_readers::plan_readers(plan).map_err(invalid)?;
@@ -485,6 +498,7 @@ impl PlanSpec {
             step_items,
             readers,
             cache,
+            turn_end_word,
         })
     }
 

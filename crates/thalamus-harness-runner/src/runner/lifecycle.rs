@@ -404,6 +404,7 @@ impl Runner {
                     plan_identity: Some(spec.identity),
                     senders: senders.into(),
                     readers: spec.readers.clone(),
+                    turn_end_word: spec.turn_end_word.clone(),
                     baseline,
                     admission_send_id: String::new(),
                     frozen: frozen.into(),

@@ -1991,6 +1991,8 @@ impl Runner {
         let mut serving_facts = None;
         let limits = super::run_params::parse(&object)?;
         let mut step_items = Vec::new();
+        // The plan's display-only end-of-turn word, kept with the plan in force.
+        let mut turn_end_word = None;
         // The session's cache policy (`cache_policy`): a planless session's own `cache`,
         // or its plan's, taken from the plan below. Checked here too, since a head's host
         // start reaches admission without a send's checks.
@@ -2111,6 +2113,7 @@ impl Runner {
                 )
                 .await??;
                 step_items = spec.step_items.clone();
+                turn_end_word = spec.turn_end_word.clone();
                 bootstrap.system = admitted.system.clone();
                 (Some(admitted), Some(spec.identity))
             }
@@ -2473,6 +2476,7 @@ impl Runner {
             plan_identity,
             senders: senders.into(),
             readers,
+            turn_end_word,
             baseline,
             admission_send_id: send_id.clone(),
             frozen: frozen.into(),

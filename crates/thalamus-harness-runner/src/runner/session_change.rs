@@ -298,6 +298,10 @@ pub struct PendingPlan {
     /// The new plan's readers (llm-runner `app_readers`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readers: Option<Vec<String>>,
+    /// The new plan's end-of-turn word (llm-runner `turn_end_word`). It waits with the
+    /// rest of the change: `session.plan_view` serves it only once the change applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_end_word: Option<String>,
     /// The new plan's step-transform items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_items: Vec<super::step_transform::StepItem>,
@@ -1232,6 +1236,7 @@ impl Runner {
             baseline: admitted.baseline.clone(),
             senders: Shared::new(senders),
             readers: spec.readers.clone(),
+            turn_end_word: spec.turn_end_word.clone(),
             step_items: spec.step_items.clone(),
             tools_changed,
             tools_digest: Some(admitted.tools_digest.clone()),
@@ -1401,6 +1406,8 @@ impl Runner {
                 baseline: session.baseline.clone(),
                 senders: session.senders.clone(),
                 readers: session.readers.clone(),
+                // The plans differ only in effort, so the word is the one in force.
+                turn_end_word: session.turn_end_word.clone(),
                 step_items: session.step_items.clone(),
                 tools_changed: false,
                 tools_digest: session.change.tools_digest.clone(),
@@ -2074,6 +2081,7 @@ impl Runner {
         session.plan_identity = Some(pending.plan_identity.clone());
         session.senders = pending.senders.clone();
         session.readers = pending.readers.clone();
+        session.turn_end_word = pending.turn_end_word.clone();
         session.step_items = pending.step_items.clone();
         // A host that installs the plan's tools itself runs each on the provider whose
         // catalog answered it, as at admission; one that registers its tools at launch
