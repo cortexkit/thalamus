@@ -791,7 +791,7 @@ fn launch_disables_automations_using_the_versions_config_schema() {
     assert!(older.get("automations").is_none());
     assert_eq!(older["experimental"]["automations"], false);
     for version in [
-        "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0",
+        "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.1",
     ] {
         let newer = launch_settings(None, version).unwrap();
         assert_eq!(newer["experimental"]["automations"], false);
@@ -803,6 +803,7 @@ fn launch_disables_automations_using_the_versions_config_schema() {
 fn launch_keeps_assistant_parts_inline_on_pinned_versions() {
     for version in [
         "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0",
+        "2.6.1",
     ] {
         let settings = launch_settings(None, version).unwrap();
         assert_eq!(settings["experimental"]["part_rows"], false, "{version}");
@@ -812,19 +813,22 @@ fn launch_keeps_assistant_parts_inline_on_pinned_versions() {
 }
 
 #[test]
-fn launch_pins_inline_media_and_catalog_window_only_on_2_6_0() {
+fn launch_pins_inline_media_and_catalog_window_only_on_2_6() {
     let unchanged = launch_settings(None, "2.5.1").unwrap();
     assert_eq!(
         unchanged.to_string(),
         r#"{"$schema":"https://opencode.ai/config.json","automations":false,"enabled_providers":[],"experimental":{"automations":false,"part_rows":false}}"#
     );
 
-    let current = launch_settings(None, "2.6.0").unwrap();
-    assert_eq!(current["experimental"]["media_blob"], false);
-    assert_eq!(
-        current["plugins"],
-        serde_json::json!(["-opencode.provider.claude-context-caps"])
-    );
+    for version in ["2.6.0", "2.6.1"] {
+        let current = launch_settings(None, version).unwrap();
+        assert_eq!(current["experimental"]["media_blob"], false, "{version}");
+        assert_eq!(
+            current["plugins"],
+            serde_json::json!(["-opencode.provider.claude-context-caps"]),
+            "{version}"
+        );
+    }
 }
 
 #[test]
@@ -841,6 +845,7 @@ fn version_output_is_accepted_only_in_its_measured_form() {
     assert_eq!(parse("opencode v2.5.0\n").unwrap(), "2.5.0");
     assert_eq!(parse("opencode v2.5.1\n").unwrap(), "2.5.1");
     assert_eq!(parse("opencode v2.6.0\n").unwrap(), "2.6.0");
+    assert_eq!(parse("opencode v2.6.1\n").unwrap(), "2.6.1");
     // OpenCode 1 printed a bare version; no OpenCode 1 build is accepted in any form.
     for refused in [
         "2.0.26",
@@ -851,7 +856,7 @@ fn version_output_is_accepted_only_in_its_measured_form() {
         "opencode v2.4.0",
         "opencode v2.4.7",
         "opencode v2.5.2",
-        "opencode v2.6.1",
+        "opencode v2.6.2",
         "2.4.1",
         "2.4.2",
         "2.4.3",

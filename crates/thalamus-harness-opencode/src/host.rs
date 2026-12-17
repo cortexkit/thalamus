@@ -49,7 +49,7 @@ pub enum HostLane {
 /// Exact executable versions this module accepts.
 pub const ACCEPTED: &[&str] = &[
     "2.0.26", "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1",
-    "2.6.0",
+    "2.6.0", "2.6.1",
 ];
 
 /// Whether `version` is exactly an accepted one. Any other version, including a newer patch,
@@ -1162,12 +1162,20 @@ fn windows_file_uri(path: &Path) -> Result<String, HostError> {
     Ok(uri)
 }
 
+/// The accepted releases that can store attachments as blobs and cap Claude's window in
+/// OpenCode itself. 2.6.1 changed only the desktop and web interface, so it gets the same
+/// launch pins as 2.6.0.
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+fn pins_inline_media(version: &str) -> bool {
+    matches!(version, "2.6.0" | "2.6.1")
+}
+
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 fn disable_automations(settings: &mut serde_json::Value, version: &str) {
     settings["experimental"] = serde_json::json!({"automations": false});
     // OpenCode 2.4 and later default automations on and ignore the old switch. Earlier
     // versions do not recognize the top-level key.
-    if version.starts_with("2.4.") || matches!(version, "2.5.0" | "2.5.1" | "2.6.0") {
+    if version.starts_with("2.4.") || matches!(version, "2.5.0" | "2.5.1") || pins_inline_media(version) {
         settings["automations"] = serde_json::json!(false);
     }
 }
@@ -1190,11 +1198,12 @@ fn launch_settings(
     // and the producer still refuses that message by name rather than stream half of it.
     if version.starts_with("2.3.")
         || version.starts_with("2.4.")
-        || matches!(version, "2.5.0" | "2.5.1" | "2.6.0")
+        || matches!(version, "2.5.0" | "2.5.1")
+        || pins_inline_media(version)
     {
         settings["experimental"]["part_rows"] = serde_json::json!(false);
     }
-    if version == "2.6.0" {
+    if pins_inline_media(version) {
         // Inline attachment rows can be replayed after rollback and do not depend on
         // a blob directory. The Claude window comes from the model catalog: reducing
         // it in OpenCode also lowers max_tokens before the context hook runs.
@@ -1500,7 +1509,7 @@ fn plugin_environment(command: &mut std::process::Command, config: &HostConfig, 
             // Environment flags win over the config. OpenCode keeps the last value for
             // a named flag and prefers that value to aliases and the `all` wildcard.
             "OPENCODE_FLAGS" => {
-                let pinned = if version == "2.6.0" {
+                let pinned = if pins_inline_media(version) {
                     "-automations,-media_blob"
                 } else {
                     "-automations"

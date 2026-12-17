@@ -262,7 +262,7 @@ async fn real_opencode2_plugin_environment_cannot_enable_automations() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.6.0 in THALAMUS_OPENCODE2_BIN; loopback Anthropic model"]
+#[ignore = "needs OpenCode 2.6.0 or 2.6.1 in THALAMUS_OPENCODE2_BIN; loopback Anthropic model"]
 async fn real_opencode2_260_preserves_the_catalog_claude_window_and_output_limit() {
     let rig = Rig::start_configured_host(
         "oc-wide-claude", None, Default::default(), true, None, (None, None), |root, cfg| {

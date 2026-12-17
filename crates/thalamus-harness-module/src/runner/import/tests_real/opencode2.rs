@@ -515,10 +515,16 @@ async fn real_opencode2_imports_inline_parts_unchanged() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.6.0 in THALAMUS_OPENCODE2_BIN and the holder image"]
+#[ignore = "needs OpenCode 2.6.0 or 2.6.1 in THALAMUS_OPENCODE2_BIN and the holder image"]
 async fn real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal() {
     let Some(source) = isolated("runner::import::tests_real::opencode2::real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal", "XDG_DATA_HOME") else { return };
     let binary = fs::canonicalize(std::env::var_os("THALAMUS_OPENCODE2_BIN").unwrap()).unwrap();
+    let output = std::process::Command::new(&binary).arg("--version").output().unwrap();
+    let writer = thalamus_harness_opencode::host::parse_version_output(
+        std::str::from_utf8(&output.stdout).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(writer.as_str(), "2.6.0" | "2.6.1"), "got OpenCode {writer}");
     let mut rig = Rig::new(binary.clone());
     rig.config.providers["provider"]["probe"]["npm"] = json!("@ai-sdk/anthropic");
     let folder = rig.root.path().join("project");
@@ -594,7 +600,7 @@ async fn real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusa
         },
     ];
     let (chat, _) = Chat::install_with(&runner, &folder, "opencode2", clean, &rows, 2, |session| {
-        assert_eq!(session["writer_version"], "2.6.0")
+        assert_eq!(session["writer_version"], writer.as_str())
     })
     .await;
     let client = running.host().running_client().await.unwrap();
