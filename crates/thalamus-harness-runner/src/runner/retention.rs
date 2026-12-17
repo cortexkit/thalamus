@@ -4,6 +4,7 @@ use crate::management::SessionScope;
 use cortexkit_role_llm_runner::{
     describe::SessionRetention,
     read::HeadMeta,
+    send::delivered_as,
     session_retention::{
         check_policy, Keep, ReleaseReply, ReleaseRequest, ReleaseState, Released, RetentionPolicy,
         RetentionSource, RetentionState, RevisionChangedDetail, RunActiveDetail, RunActiveState,
@@ -601,13 +602,20 @@ impl Runner {
         if !runs.is_empty() {
             return Ok(Some(RunActiveState::Queued));
         }
-        // An ordered send may be waiting without a run record of its own.
+        // A selected steer can still be waiting after its previous run ends.
+        // The outstanding-send query also keeps final receipts for reconciliation.
         let sends = self
             .store
             .snapshot(session_ref, |tx| tx.live_sends_on::<SendRecord>(lineage))?;
         Ok(sends
             .iter()
-            .any(|send| send.delivery.is_empty() && !self.handed(send))
+            .any(|send| {
+                send.not_delivered.is_none()
+                    && send
+                        .delivered
+                        .as_ref()
+                        .is_none_or(|delivery| delivery.r#as == delivered_as::PENDING)
+            })
             .then_some(RunActiveState::Queued))
     }
 

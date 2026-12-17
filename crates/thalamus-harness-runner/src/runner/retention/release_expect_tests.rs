@@ -549,3 +549,104 @@ async fn release_expect_refuses_active_paused_and_queued_without_writes() {
         before
     );
 }
+
+#[tokio::test]
+async fn release_expect_distinguishes_pending_steer_from_final_reconciliation() {
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    f.host.delivered_steers.store(true, SeqCst);
+    f.host.step_proven_landings.store(true, SeqCst);
+    let first = f
+        .call(&binding, ops::SESSION_SEND, send("in progress", "first"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let request = release_for(&head(&f, &binding).await);
+    let run_id = first["run_id"].as_str().unwrap();
+
+    *f.host.inbox_next_steer.lock().unwrap() = true;
+    let mut next = send("waiting steer", "second");
+    next["delivery"] = json!(["steer", "idle_start"]);
+    let queued = f.call(&binding, ops::SESSION_SEND, next).await.unwrap();
+    assert_eq!(queued["state"], "pending");
+    let submission_id = queued["submission_id"].as_str().unwrap();
+    f.handover_finished(&reference).await;
+    assert_eq!(f.host.session(|host| host.inbox.len()), 1);
+    f.host.stop_turn(&f.host.only());
+
+    // Stop at the durable run end, before another observation can requeue the
+    // steer. Status and release use that boundary without polling the host.
+    {
+        let _lock = f.runner.lock(&reference).await;
+        let selected = f
+            .runner
+            .store
+            .write(&reference, |tx| {
+                let mut active = tx.run::<RunRecord>(run_id)?.unwrap();
+                active.state = "cancelled".into();
+                active.ended_at = Some(f.runner.now());
+                tx.put_run_state(run_id, &active)?;
+                assert!(tx.live_runs::<RunRecord>()?.is_empty());
+                tx.send::<SendRecord>(submission_id)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.run_id, run_id);
+        assert_eq!(selected.delivery, "steer");
+        assert_eq!(selected.state, SendState::Accepted);
+        assert!(f.runner.handed(&selected));
+    }
+    let params = json!({"send_id":"second"});
+    let pending = f
+        .call(&binding, ops::SESSION_SEND_STATUS, params.clone())
+        .await
+        .unwrap();
+    assert_eq!(pending["state"], "pending");
+    let writes = f.runner.write_sites_for_test();
+    let refused = sample_release(
+        &f,
+        &binding,
+        "on-selected-steer-pending-after-run-end",
+        request.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, errors::RUN_ACTIVE);
+    assert_eq!(refused.detail, Some(json!({"state":"queued"})));
+    assert_eq!(f.runner.write_sites_for_test(), writes);
+
+    // A final receipt can still be selected by the outstanding-send query for
+    // reconciliation. It isn't an outstanding prompt and must not block release.
+    {
+        let _lock = f.runner.lock(&reference).await;
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut selected = tx.send::<SendRecord>(submission_id)?.unwrap();
+                selected.delivered =
+                    Some(Delivered::new(delivered_as::STEP).with_ref("synthetic-step"));
+                selected.reconcile_deadline_ms = Some(f.runner.now() + 10_000);
+                tx.put_send(submission_id, &selected)?;
+                assert!(tx
+                    .live_sends_on::<SendRecord>(&selected.lineage)?
+                    .iter()
+                    .any(|send| send.send_id == submission_id));
+                Ok(())
+            })
+            .unwrap();
+    }
+    let final_reply = f
+        .call(&binding, ops::SESSION_SEND_STATUS, params)
+        .await
+        .unwrap();
+    assert_eq!(final_reply["state"], "finished");
+    assert_eq!(final_reply["delivered"]["as"], "step");
+    assert_eq!(
+        f.call(&binding, ops::SESSION_RELEASE, request)
+            .await
+            .unwrap(),
+        json!({"state":"deleted"})
+    );
+}
