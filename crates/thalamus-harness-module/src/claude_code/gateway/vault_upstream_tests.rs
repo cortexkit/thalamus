@@ -199,7 +199,7 @@ async fn routed_gateway_vault_source_forwards_only_to_the_company_and_bills_its_
     assert_eq!(report["provider"], "anthropic");
     assert_eq!(report["credential_id"], KEY);
     assert_eq!(report["account_id"], KEY);
-    assert_eq!(report["charge_basis"], "metered_api");
+    assert!(report.get("charge_basis").is_none(), "{report}");
     rig.sessions.answer([chosen("acct-1", ONE)]);
     assert_eq!(
         rig.send_captured(&main_requests()[0], |_| {}).await.status,

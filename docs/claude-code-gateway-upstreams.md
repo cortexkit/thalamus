@@ -78,8 +78,8 @@ router, the gateway keeps the run's subscription or takes the first readable one
 checks no quota before a send.
 
 The payer row uses the served catalog provider **`anthropic`**, the model id as sent,
-`charge_basis: metered_api`, and the gateway credential id as `auth_selection`. A plan
-stated on that exact credential retains `subscription_included` instead. Pricing
+and the gateway credential id as `auth_selection`. It carries no `charge_basis`: the
+Spending Tracker values the call from the vault's record of that credential. Pricing
 and the transcript join use that catalog provider; `auth_selection` identifies the
 gateway key, so no second provider-id member is added. A missing
 request-id header retains the existing response-message-id fallback for the row.

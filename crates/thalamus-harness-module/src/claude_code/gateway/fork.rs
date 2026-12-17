@@ -19,7 +19,7 @@ use super::{
     credential,
     forward::{self, Sender},
     kept::{Assembler, Kept, KeptRequest, ReplyUsage},
-    payer, scan, State,
+    scan, State,
 };
 use crate::claude_code::fork::ToolAsk;
 use crate::payer::report::names;
@@ -126,10 +126,9 @@ pub(crate) struct ForkSent {
     pub blocks: Vec<Value>,
     pub usage: ReplyUsage,
     pub model: String,
-    /// The login the request went out with, and how it is paid for.
+    /// The login the request went out with.
     pub credential_id: String,
     pub account_id: String,
-    pub charge_basis: Option<&'static str>,
     /// The provider's `request-id` header and the reply's message id.
     pub request_id: Option<String>,
     pub message_id: Option<String>,
@@ -427,7 +426,6 @@ impl ForkLane {
             model: base.request.model.clone(),
             credential_id: account.credential_id.clone(),
             account_id: account.account_id.clone(),
-            charge_basis: payer::charge_basis(&lease),
             request_id: None,
             message_id: None,
             outcome: names::FAILED,

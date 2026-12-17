@@ -187,7 +187,7 @@ mod gateways {
             );
             assert_eq!(row.provider, "anthropic");
             assert_eq!(row.model, "claude-haiku-5-5");
-            assert_eq!(row.charge_basis.as_deref(), Some("metered_api"));
+            assert_eq!(row.charge_basis, None, "Thalamus states no charge basis");
             assert_eq!(row.auth_selection, ONE);
         }
     }
@@ -403,7 +403,7 @@ mod gateways {
     }
 
     #[tokio::test]
-    async fn gateway_credential_with_a_plan_keeps_the_plan_charge_basis() {
+    async fn gateway_credential_with_a_plan_sends_no_charge_basis() {
         let mut fake = FakeVault::new();
         fake.rows
             .iter_mut()
@@ -426,7 +426,7 @@ mod gateways {
             StatusCode::OK
         );
         let report = eventually(|| rig.sessions.billing_reports().pop()).await;
-        assert_eq!(report["charge_basis"], "subscription_included");
+        assert!(report.get("charge_basis").is_none(), "{report}");
         assert_eq!(report["provider"], "anthropic");
         assert_eq!(report["credential_id"], ONE);
     }

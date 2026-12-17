@@ -3843,7 +3843,7 @@ async fn real_claude_code_gateway_writes_a_payer_row_per_forwarded_request() {
             (crate::claude_code::gateway::tests::ONE, Some("acct-1")),
             "the login the gateway chose"
         );
-        assert_eq!(row.6, None, "the vault states no charge basis");
+        assert_eq!(row.6, None, "Thalamus states no charge basis");
         assert_eq!(row.7, None, "a main row's usage is the transcript's");
     }
     let declared: (Option<String>, i64) = payer
@@ -4273,11 +4273,12 @@ async fn wait_for_signed_floor_event(
 /// A company gateway credential, listed and served as the vault's pinned samples have it,
 /// goes through the real CLI, the plan renderer, routing's admission and the payer queue.
 /// Routing's answer names the gateway's own provider, as the routing contract's
-/// `account.provider` does, and the gateway checks the vault's row against it.
+/// `account.provider` does, and the gateway checks the vault's row against it. The payer
+/// row states no charge basis: the Spending Tracker values the call from the vault.
 #[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback company gateway"]
-async fn real_claude_code_uses_a_per_credential_company_gateway_and_metered_payer_row() {
+async fn real_claude_code_uses_a_per_credential_company_gateway_and_writes_its_payer_row() {
     use crate::claude_code::gateway::{self, tests as stand_in};
     use stand_in::vault_upstream_tests as samples;
     let rig = Rig::start("real-claude-code-company-gateway").await;
@@ -4324,7 +4325,7 @@ async fn real_claude_code_uses_a_per_credential_company_gateway_and_metered_paye
             .iter()
             .any(|tool| tool["name"] == "echo"));
     }
-    type Stored = (String, String, String, String);
+    type Stored = (String, String, Option<String>, String);
     let rows = || -> Vec<Stored> {
         payer.store().with_read(|c| {
         c.prepare("SELECT provider, model, charge_basis, auth_selection FROM payer_record ORDER BY seq")?
@@ -4344,10 +4345,20 @@ async fn real_claude_code_uses_a_per_credential_company_gateway_and_metered_paye
         [(
             "anthropic".into(),
             "claude-haiku-5-5".into(),
-            "metered_api".into(),
+            None,
             samples::KEY.into()
         )]
     );
+    // With THALAMUS_PAYER_NO_CHARGE_BASIS_SAMPLES set, the row is written there whole, as
+    // the sample of a Claude Code main row.
+    if let Some(dir) = std::env::var_os("THALAMUS_PAYER_NO_CHARGE_BASIS_SAMPLES") {
+        let attempt: String = payer
+            .store()
+            .with_read(|c| c.query_row("SELECT attempt_id FROM payer_record", [], |r| r.get(0)))
+            .unwrap();
+        let row = crate::runner::stopped_usage_samples::payer_row(&payer, &attempt, "main").await;
+        crate::runner::stopped_usage_samples::write_sample(dir, "claude-code-main.json", &row);
+    }
 }
 
 #[cfg(unix)]

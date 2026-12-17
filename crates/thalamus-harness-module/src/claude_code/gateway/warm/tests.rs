@@ -212,7 +212,8 @@ fn request() -> Arc<KeptRequest> {
         Account {
             credential_id: ONE.to_owned(),
             account_id: "acct-1".to_owned(),
-            plan_tier: None,
+            // A plan on the record never becomes a charge basis on the warm's payer row.
+            plan_tier: Some("max_20x".to_owned()),
             routing: None,
         },
     ))
@@ -322,12 +323,26 @@ async fn a_due_warm_resends_the_last_request_and_keeps_the_cache() {
     assert_eq!(billed[0]["request_kind"], "keep_warm");
     assert_eq!(billed[0]["outcome"], "completed");
     assert_eq!(billed[0]["credential_id"], ONE);
+    assert!(billed[0].get("charge_basis").is_none(), "{}", billed[0]);
     assert_eq!(*rig.sessions.billed_runs.lock().unwrap(), [None]);
     assert_eq!(billed[0]["usage"]["cache_read"], 100_000);
     assert_eq!(
         billed[0]["cache"],
         json!({"ttl_ms": LONG_MS, "warming": {"on": true}})
     );
+    // With THALAMUS_PAYER_NO_CHARGE_BASIS_SAMPLES set, the row the runner's intake makes of
+    // this report is written there whole, as the sample of a Claude Code keep-warm row.
+    if let Some(dir) = std::env::var_os("THALAMUS_PAYER_NO_CHARGE_BASIS_SAMPLES") {
+        let row = crate::runner::stopped_usage_samples::intake_row(
+            &billed[0],
+            "claude-code",
+            "6f1c2a4e-0000-4000-8000-000000000001",
+        )
+        .await;
+        assert!(row["charge_basis"].is_null(), "{row}");
+        assert_eq!(row["auth_selection"], ONE);
+        crate::runner::stopped_usage_samples::write_sample(dir, "claude-code-keep-warm.json", &row);
+    }
 }
 
 #[tokio::test]

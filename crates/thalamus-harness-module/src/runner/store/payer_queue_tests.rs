@@ -492,6 +492,29 @@ fn an_opencode2_row_takes_the_report_whose_usage_agrees() {
     );
 }
 
+/// A sign-in plugin's own charge basis is stored as the plugin sent it, through the
+/// runner's intake and the payer store. Only the rows Thalamus makes itself (Claude Code's
+/// gateway and every fork's) go without one.
+#[tokio::test]
+async fn a_plugin_reported_charge_basis_is_stored_as_sent() {
+    let rig = rig();
+    rig.session("oc", "opencode2", "ses_1");
+    let mut report = primary("p1", 1, "completed", Some(json!({"input": 5, "output": 6})));
+    report["charge_basis"] = json!("subscription_included");
+    rig.report("oc", report);
+    rig.stored("oc", "msg_1", opencode2_row(5, 6));
+    assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 1);
+    let row = crate::runner::stopped_usage_samples::payer_row(&rig.payer, "p1", "main").await;
+    assert_eq!(row["harness"], "opencode");
+    assert_eq!(row["step_ref"], "msg_1");
+    assert_eq!(row["charge_basis"], "subscription_included");
+    // With THALAMUS_PAYER_NO_CHARGE_BASIS_SAMPLES set, the row is written there whole, as
+    // the sample of a plugin-reported row.
+    if let Some(dir) = std::env::var_os("THALAMUS_PAYER_NO_CHARGE_BASIS_SAMPLES") {
+        crate::runner::stopped_usage_samples::write_sample(dir, "plugin-reported-main.json", &row);
+    }
+}
+
 /// A row no queued report agrees with sends the oldest report out unmatched, with
 /// neither `step_ref` nor usage, and the mismatch is counted.
 #[test]
@@ -1500,7 +1523,7 @@ fn a_claude_code_warm_is_its_own_payer_row() {
             "kind": "billing", "attempt_id": "warm-1", "request_kind": "keep_warm",
             "credential_id": "cred-1", "account_id": "acct-1", "provider": "anthropic",
             "model": "claude-opus-5-5", "status": 200, "attempt": 1, "outcome": "completed",
-            "provider_request_id": "req_warm1", "charge_basis": "subscription_included",
+            "provider_request_id": "req_warm1",
             "usage": {"input": 3, "output": 0, "cache_read": 100_000, "cache_write": 0},
             "cache": {"ttl_ms": 3_600_000, "warming": {"on": true}},
         }),

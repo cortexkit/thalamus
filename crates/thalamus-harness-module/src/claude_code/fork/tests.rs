@@ -22,7 +22,6 @@ fn sent(finish: ReplyFinish, usage: ReplyUsage) -> ForkSent {
         model: "claude-haiku-5-5".into(),
         credential_id: "oauth:anthropic:one".into(),
         account_id: "acct-1".into(),
-        charge_basis: Some("subscription_included"),
         request_id: Some("req_1".into()),
         message_id: Some("msg_1".into()),
         outcome: crate::payer::report::names::COMPLETED,
@@ -42,8 +41,8 @@ fn usage() -> ReplyUsage {
 
 /// A fork's request is billed as a `fork_answer` row of its own usage (no transcript row
 /// stands for it) under the fork's own session,
-/// with the login it went out on, its charge basis, and the reply's counts for its model,
-/// the cache writes split by lifetime as the reply split them.
+/// with the login it went out on and the reply's counts for its model,
+/// the cache writes split by lifetime as the reply split them. It states no charge basis.
 #[test]
 fn a_request_is_billed_under_the_forks_session_with_its_cache_writes_split() {
     let row = payer_row(&fork(), "fork_run_1", &sent(ReplyFinish::EndTurn, usage()));
@@ -53,7 +52,7 @@ fn a_request_is_billed_under_the_forks_session_with_its_cache_writes_split() {
     assert_eq!(row.attempt_id, "fork_run_1");
     assert_eq!(row.auth_selection, "oauth:anthropic:one");
     assert_eq!(row.account_ref.as_deref(), Some("acct-1"));
-    assert_eq!(row.charge_basis.as_deref(), Some("subscription_included"));
+    assert_eq!(row.charge_basis, None);
     assert_eq!(row.outcome.as_deref(), Some("completed"));
     assert_eq!(row.provider_request_id.as_deref(), Some("req_1"));
     assert_eq!(row.provider_response_id.as_deref(), Some("msg_1"));

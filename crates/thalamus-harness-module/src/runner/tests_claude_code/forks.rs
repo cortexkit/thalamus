@@ -714,6 +714,7 @@ async fn until_rows(payer: &crate::payer::Payer, count: usize) -> Vec<Value> {
 /// Each answered fork request is billed by exactly one `fork_answer` row under the fork's
 /// own session, declared before it (harness `claude-code`, the head's owner), with the
 /// login the request went out on and the reply's usage, cache writes split by lifetime.
+/// The row stores no charge basis, though the head's login names a plan.
 #[tokio::test]
 async fn each_answered_fork_request_is_billed_once_under_the_forks_declared_session() {
     let f = forked().await;
@@ -777,6 +778,7 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_declared_sess
         assert_eq!(row["account_ref"], "acct-1");
         assert_eq!(row["outcome"], "completed");
         assert_eq!(row["step_ref"], Value::Null);
+        assert_eq!(row["charge_basis"], Value::Null);
     }
     assert_eq!(
         serde_json::from_str::<Value>(rows[0]["usage_json"].as_str().unwrap()).unwrap(),
@@ -805,5 +807,13 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_declared_sess
             let text = serde_json::to_string_pretty(row).unwrap();
             std::fs::write(dir.join(name), format!("{text}\n")).unwrap();
         }
+    }
+    // With THALAMUS_PAYER_NO_CHARGE_BASIS_SAMPLES set, the first row is written there whole,
+    // as the payer store holds it, as the sample of a Claude Code fork row.
+    if let Some(dir) = std::env::var_os("THALAMUS_PAYER_NO_CHARGE_BASIS_SAMPLES") {
+        let attempt = rows[0]["attempt_id"].as_str().unwrap();
+        let row =
+            crate::runner::stopped_usage_samples::payer_row(&payer, attempt, "fork_answer").await;
+        crate::runner::stopped_usage_samples::write_sample(dir, "claude-code-fork.json", &row);
     }
 }

@@ -11,6 +11,10 @@
 //! `request-id` leaves that member out, and the runner then names the row by the
 //! reply's message id (`provider_response_id`). Everything here runs after the
 //! response, on its own task; it never delays or fails the request it reports.
+//!
+//! A row names the login that paid (`credential_id`, `account_id`) but no charge basis:
+//! the Spending Tracker values each call from the vault's own record of that login, so
+//! the gateway sends no guess of its own.
 use super::{
     credential::Chosen,
     stream::{Completed, Finish, Live, LiveFrame, ResponseOutcome},
@@ -70,9 +74,6 @@ pub(super) fn warm(
         .filter(|id| !id.is_empty())
     {
         report[names::PROVIDER_REQUEST_ID] = request_id.into();
-    }
-    if let Some(basis) = charge_basis(lease) {
-        report[names::CHARGE_BASIS] = basis.into();
     }
     if let Some(usage) = usage {
         report[names::USAGE] = counts(usage);
@@ -143,9 +144,6 @@ pub(super) fn answered<B>(
     if let Some(request_id) = request_id {
         report[names::PROVIDER_REQUEST_ID] = request_id.into();
     }
-    if let Some(basis) = charge_basis(&chosen.lease) {
-        report[names::CHARGE_BASIS] = basis.into();
-    }
     if let Some(token) = step_token {
         report[names::STEP_TOKEN] = token.into();
     }
@@ -157,20 +155,6 @@ pub(super) fn answered<B>(
         message: Mutex::default(),
         sent: Default::default(),
     })
-}
-
-/// How a request sent on `lease` is paid for, when the vault record says. A plan on the
-/// chosen vault record states a subscription basis. OAuth or the credential's category
-/// alone cannot: an OAuth login may be a metered Console one. A company gateway's
-/// credential is metered.
-pub(super) fn charge_basis(lease: &super::credential::Lease) -> Option<&'static str> {
-    if lease.account.plan_tier.is_some() {
-        Some("subscription_included")
-    } else if lease.upstream.gateway() {
-        Some("metered_api")
-    } else {
-        None
-    }
 }
 
 impl Attempt {

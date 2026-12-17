@@ -3004,7 +3004,7 @@ pub(crate) async fn compaction_step_body(
 async fn stored_charge_basis(plan_tier: Option<&str>) -> Option<String> {
     let mut vault = FakeVault::new();
     for row in &mut vault.rows {
-        // Another subscription's plan must never price the selected credential.
+        // The selected credential's plan, and another plan on every other record.
         row.plan_tier = if row.id == ONE {
             plan_tier.map(str::to_owned)
         } else {
@@ -3041,16 +3041,11 @@ async fn stored_charge_basis(plan_tier: Option<&str>) -> Option<String> {
         .unwrap()
 }
 
+/// A Claude Code main row states no charge basis, whatever plan the chosen vault record
+/// names: the Spending Tracker values the call from the vault's record of the login.
 #[tokio::test]
-async fn a_chosen_vault_plan_tier_writes_subscription_included() {
-    assert_eq!(
-        stored_charge_basis(Some("max_20x")).await.as_deref(),
-        Some("subscription_included")
-    );
-}
-
-#[tokio::test]
-async fn a_chosen_vault_record_without_a_plan_tier_writes_null_basis() {
+async fn a_claude_code_main_row_stores_no_charge_basis() {
+    assert_eq!(stored_charge_basis(Some("max_20x")).await, None);
     assert_eq!(stored_charge_basis(None).await, None);
     assert_eq!(stored_charge_basis(Some(" ")).await, None);
 }

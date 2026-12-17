@@ -103,6 +103,28 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
         );
     }
     assert_ne!(records[0]["attempt_id"], records[1]["attempt_id"]);
+    for row in &records {
+        // The vault's own credential id names the login; Thalamus states no charge basis.
+        assert!(row["charge_basis"].is_null(), "{row}");
+        assert!(
+            row["auth_selection"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("oauth:anthropic:")),
+            "{row}"
+        );
+    }
+    // With THALAMUS_PAYER_NO_CHARGE_BASIS_SAMPLES set, the refused request's row and its
+    // credited retry's are written there whole, as samples of refusal fallback rows.
+    if let Some(dir) = std::env::var_os("THALAMUS_PAYER_NO_CHARGE_BASIS_SAMPLES") {
+        for (row, name) in records
+            .iter()
+            .zip(["claude-code-refused.json", "claude-code-refusal-retry.json"])
+        {
+            let id = row["attempt_id"].as_str().unwrap();
+            let whole = crate::runner::stopped_usage_samples::payer_row(&payer, id, "main").await;
+            crate::runner::stopped_usage_samples::write_sample(&dir, name, &whole);
+        }
+    }
 
     // Stop the writer before taking the copy, so the journal and its siblings are final.
     rig.host.shutdown().await;
