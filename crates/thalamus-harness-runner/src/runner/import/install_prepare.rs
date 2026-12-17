@@ -8,8 +8,8 @@
 //! cleanup of expired preparations, holds that source's [`Gate`].
 
 use super::{
-    blocking, busy, clean, cleanup, exactly_one, internal, opencode2, preflight, prepare,
-    store_reply, stored_reply, Claim, Destination, Digests, Gate, Reply,
+    blocking, busy, clean, cleanup, exactly_one, internal, key_reply, opencode2, preflight,
+    prepare, store_reply, stored_reply, Claim, Destination, Digests, Gate, Reply,
 };
 use crate::{
     runner::{
@@ -25,7 +25,7 @@ use crate::{
     sqlite_integer::{read_optional_u64, read_u64, sql_i64},
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -86,6 +86,12 @@ impl Found {
             && self.harness == harness
             && self.session == request.source.session
             && self.tag_floor == request.tag_floor
+    }
+
+    /// Only unused preparations can expire or be discarded; a taken one still has an install.
+    pub(super) fn is_gone(&self, now: u64) -> bool {
+        self.state == "gone"
+            || (self.state == "ready" && self.expires_at_ms.is_some_and(|expires| now >= expires))
     }
 
     /// What an install that has no claim yet may do with this preparation at `now`.
@@ -163,11 +169,14 @@ pub(super) fn transfer(
     digest: &str,
     digests: &Digests,
     fingerprint: &str,
-) -> Result<(), Refusal> {
+) -> Result<Option<Value>, Refusal> {
     let id = request.prepare_id.as_deref().ok_or_else(unavailable)?;
     runner
         .store
         .write("", |tx| {
+            if let Some(reply) = key_reply(tx.tx, &request.request_key, digest)? {
+                return Ok(reply.map(Some));
+            }
             exactly_one(tx.tx.execute(
                 "UPDATE thalamus_import_preparation SET state='claimed', install_key=?2
                  WHERE prepare_id=?1 AND state='ready'",
@@ -191,9 +200,9 @@ pub(super) fn transfer(
                     fingerprint
                 ],
             )?;
-            Ok(())
+            Ok(Ok(None))
         })
-        .map_err(internal)
+        .map_err(internal)?
 }
 
 pub(in crate::runner::import) async fn serve(runner: &Runner, request: Prepare) -> Reply {

@@ -50,6 +50,7 @@ use std::{
     io::Read,
     sync::atomic::{AtomicBool, Ordering},
 };
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 pub(crate) const PI_ID: &str = "B41066F2-A457-4AF0-B448-84966AC0BAEB";
@@ -59,12 +60,15 @@ const OC_MARKER_KEY: &str = "io.cortexkit.thalamus.import_id";
 #[path = "prepare_tests.rs"]
 mod prepare_tests;
 
+type SessionLookupPause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
 #[derive(Default)]
 pub(crate) struct Hosts {
     posted: Mutex<Vec<String>>,
     destination: Mutex<Option<Value>>,
     post_reply: Mutex<Option<Value>>,
     lose_reply: AtomicBool,
+    session_lookup_pause: Mutex<Option<SessionLookupPause>>,
 }
 
 #[async_trait::async_trait]
@@ -76,6 +80,11 @@ impl MoveHosts for Hosts {
         crate::runner_assembly::test_move_hosts().hydrate_opencode(message, parts)
     }
     async fn opencode_session(&self, _: &str) -> Result<Option<Value>, Refusal> {
+        let pause = self.session_lookup_pause.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            entered.send(()).unwrap();
+            resume.await.unwrap();
+        }
         Ok(self.destination.lock().unwrap().clone())
     }
     async fn install_opencode(&self, mut body: File, bytes: u64) -> Result<Value, Refusal> {

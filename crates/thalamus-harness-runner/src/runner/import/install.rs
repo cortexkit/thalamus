@@ -221,14 +221,16 @@ pub async fn serve_from(
             if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest, native).await {
                 return refuse_unclaimed(runner, &request, &digest, refusal);
             }
-            prepared::transfer(
+            if let Some(reply) = prepared::transfer(
                 runner,
                 &request,
                 &dest,
                 &digest,
                 &prepared.digests,
                 &fingerprint,
-            )?;
+            )? {
+                return Ok(reply);
+            }
             (gate, prepared, false)
         }
         Claim::NewOrClaimed => {
@@ -377,10 +379,7 @@ pub fn claim(
     now: u64,
 ) -> rusqlite::Result<Claim> {
     let key = &request.request_key;
-    if store::key_conflicts(conn, INSTALL, key, digest)? {
-        return Ok(Claim::Answer(Err(key_conflict())));
-    }
-    if let Some(reply) = stored_reply(conn, INSTALL, key)? {
+    if let Some(reply) = key_reply(conn, key, digest)? {
         return Ok(Claim::Answer(reply));
     }
     let prior = conn.query_row(
@@ -413,6 +412,7 @@ pub fn claim(
             Some(found) if !found.binds(request, dest.harness) => {
                 return Ok(Claim::Answer(Err(prepared::mismatch())))
             }
+            Some(found) if found.is_gone(now) => return Ok(Claim::Answer(Err(prepared::gone()))),
             Some(found) => Some(found),
         },
         (None, _) => None,
@@ -457,6 +457,14 @@ fn key_conflict() -> Refusal {
     )
 }
 
+/// A conflict or replay must be decided in the transaction that would use the key.
+fn key_reply(conn: &Connection, key: &str, digest: &str) -> rusqlite::Result<Option<Reply>> {
+    if store::key_conflicts(conn, INSTALL, key, digest)? {
+        return Ok(Some(Err(key_conflict())));
+    }
+    stored_reply(conn, INSTALL, key)
+}
+
 /// The reply stored for `op`'s `key`, replayed as it was first sent.
 fn stored_reply(conn: &Connection, op: &str, key: &str) -> rusqlite::Result<Option<Reply>> {
     let receipt: Option<String> = conn
@@ -498,15 +506,21 @@ fn store_reply(
 /// An occupied destination is final for this request, as in the older flow; the
 /// preparation itself is left as it was.
 fn refuse_unclaimed(runner: &Runner, request: &Install, digest: &str, refusal: Refusal) -> Reply {
-    if refusal.code == "already_installed" {
-        runner
-            .store
-            .write("", |tx| {
-                receipt_reply(tx.tx, &request.request_key, digest, &Err(refusal.clone()))
-            })
-            .map_err(internal)?;
+    if refusal.code != "already_installed" {
+        return Err(refusal);
     }
-    Err(refusal)
+    runner
+        .store
+        .write("", |tx| {
+            let key = &request.request_key;
+            if let Some(reply) = key_reply(tx.tx, key, digest)? {
+                return Ok(reply);
+            }
+            let reply = Err(refusal);
+            receipt_reply(tx.tx, key, digest, &reply)?;
+            Ok(reply)
+        })
+        .map_err(internal)?
 }
 
 fn occupied(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {

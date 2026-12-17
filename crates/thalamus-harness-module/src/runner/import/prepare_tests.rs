@@ -565,6 +565,69 @@ async fn import_prepared_opencode_retry_refuses_an_unproven_session_before_post(
 }
 
 #[tokio::test]
+async fn import_prepared_transfer_rechecks_the_key_after_preflight() {
+    assert_prepared_preflight_key_conflict(false).await;
+}
+
+#[tokio::test]
+async fn import_prepared_refusal_rechecks_the_key_after_preflight() {
+    assert_prepared_preflight_key_conflict(true).await;
+}
+
+async fn assert_prepared_preflight_key_conflict(prepared_destination_occupied: bool) {
+    let mut rig = Rig::new();
+    let _source = opencode_db(&rig.location);
+    let id = rig.prepared_id("opencode2", OC_ID, "prepare").await;
+    rig.pi_source(&[pi_row("other source", None)]);
+    let prepared = install_of("opencode2", OC_ID, "shared", &id);
+    let direct = || request("pi", PI_ID, "shared");
+    if prepared_destination_occupied {
+        *rig.hosts.destination.lock().unwrap() = Some(json!({"id": OC_ID, "title": "existing"}));
+    } else {
+        // A refusal leaves a receipt but no claim that would stop a duplicate key on insert.
+        let target = rig.pi_destination(&direct());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, "occupied").unwrap();
+    }
+
+    let (entered, in_preflight) = oneshot::channel();
+    let (resume, wait_for_direct) = oneshot::channel();
+    *rig.hosts.session_lookup_pause.lock().unwrap() = Some((entered, wait_for_direct));
+    let finish_direct = async {
+        in_preflight.await.unwrap();
+        let reply = rig.serve(direct()).await;
+        if prepared_destination_occupied {
+            assert!(reply.is_ok(), "{reply:?}");
+        } else {
+            assert_eq!(reply, Err(destination_exists()));
+        }
+        resume.send(()).unwrap();
+        reply
+    };
+    let (loser, winner) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(rig.serve(prepared), finish_direct)
+    })
+    .await
+    .expect("the direct install should finish while prepared preflight is paused");
+
+    let posts = rig.hosts.posted.lock().unwrap().len();
+    let refusal = loser.unwrap_err();
+    assert_eq!((refusal.code.as_str(), posts), ("request_key_conflict", 0));
+    assert_eq!(rig.preparation(&id), state("ready", None, false));
+    assert!(rig.staging_of(&id).join("image").exists());
+    assert_eq!(rig.receipts(), 2);
+    assert_eq!(
+        rig.rows("thalamus_import_claim"),
+        i64::from(prepared_destination_occupied)
+    );
+    assert_eq!(encoded(&rig.serve(direct()).await), encoded(&winner));
+    *rig.hosts.destination.lock().unwrap() = None;
+    rig.serve(install_of("opencode2", OC_ID, "fresh", &id))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn import_discard_is_idempotent_and_a_discarded_id_stays_gone() {
     let mut rig = Rig::new();
     rig.pi_source(&[pi_row("first", None)]);
@@ -602,6 +665,8 @@ async fn import_discard_is_idempotent_and_a_discarded_id_stays_gone() {
         .serve(install_of("pi", PI_ID, "install-again", &fresh))
         .await
         .is_ok());
+    // Installing the same source from a fresh preparation does not revive the discarded id.
+    assert_eq!(rig.serve(install()).await.unwrap_err(), prepared::gone());
 }
 
 #[tokio::test]
@@ -636,6 +701,21 @@ async fn import_preparations_expire_and_their_staging_is_cleaned_once() {
         .serve(install_of("pi", PI_ID, "install-third", &third))
         .await
         .is_ok());
+}
+
+#[tokio::test]
+async fn import_expired_preparation_stays_gone_while_another_install_holds_the_source() {
+    let mut rig = Rig::new();
+    rig.pi_source(&[pi_row("first", None)]);
+    let id = rig.prepared_id("pi", PI_ID, "prepare").await;
+    rig.advance(LIFETIME_MS);
+    let direct = request("pi", PI_ID, "direct");
+    assert!(matches!(rig.begin(&direct), Claim::NewOrClaimed));
+    let expired = || install_of("pi", PI_ID, "expired-install", &id);
+    assert_eq!(rig.serve(expired()).await.unwrap_err(), prepared::gone());
+    rig.serve(direct).await.unwrap();
+    assert_eq!(rig.preparation(&id), state("ready", None, false));
+    assert_eq!(rig.serve(expired()).await.unwrap_err(), prepared::gone());
 }
 
 #[tokio::test]
