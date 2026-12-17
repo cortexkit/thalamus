@@ -198,10 +198,10 @@ impl CallLog for Log {
     fn held(&self) {
         self.held.store(true, Ordering::SeqCst);
     }
-    fn late(&self, _: &Outcome) {}
-    async fn withdrawal(&self, _: &Value, _: Option<&Outcome>) {}
-    async fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
-        *self.yielded.lock().unwrap() = Some((call.clone(), outcome.clone()));
+    fn late(&self, _: &Intake) {}
+    async fn withdrawal(&self, _: &Value, _: Option<&Intake>) {}
+    async fn yielded(&self, call: &HandedBack, intake: &Intake) -> Option<NoticeDone> {
+        *self.yielded.lock().unwrap() = Some((call.clone(), intake.outcome.clone()));
         let noticed = self.noticed.clone();
         Some(Box::new(move || noticed.store(true, Ordering::SeqCst)))
     }
@@ -299,6 +299,7 @@ impl Rig {
                 json!({}),
             )
             .await
+            .outcome
         });
         tokio::time::timeout(Duration::from_secs(5), self.yielding.called.notified())
             .await

@@ -70,7 +70,11 @@ pub(crate) fn notice_text_bytes(reply: &Value) -> usize {
 /// text parts with newlines, names other parts by type, and shows bodies without
 /// content lists as JSON.
 pub(crate) fn render_notice_result(reply: &Value) -> (bool, String) {
-    let body = reply.get("result").unwrap_or(reply);
+    render_notice_body(reply.get("result").unwrap_or(reply))
+}
+
+/// A bare provider result whose `result` member is data, not a relay envelope.
+pub(crate) fn render_notice_body(body: &Value) -> (bool, String) {
     let text = match body["content"].as_array() {
         Some(parts) => parts
             .iter()

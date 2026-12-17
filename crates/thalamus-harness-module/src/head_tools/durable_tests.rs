@@ -334,7 +334,7 @@ async fn yielded_outcome_retries_the_paired_write_before_answering() {
     let (started, writing) = tokio::sync::oneshot::channel();
     let commit = tokio::spawn(async move {
         let _ = started.send(());
-        log.yielded(&handed_back, &interim).await
+        log.yielded(&handed_back, &interim.into()).await
     });
     writing.await.unwrap();
     assert!(

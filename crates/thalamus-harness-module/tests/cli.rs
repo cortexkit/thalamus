@@ -163,6 +163,7 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_stopped_steps", 1_u32),
                 ("thalamus_submit_call_index", 1_u32),
                 ("thalamus_import_prepare", 1_u32),
+                ("thalamus_tool_result", 1_u32),
             ]
             .into_iter()
             .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))
@@ -253,6 +254,7 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
             ("thalamus_stream_discard".into(), 1),
             ("thalamus_submit_call_index".into(), 1),
             ("thalamus_tool_call_prune".into(), 1),
+            ("thalamus_tool_result".into(), 1),
         ]
     );
 }

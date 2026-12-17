@@ -61,6 +61,7 @@ struct Probe {
     let_withdraw_finish: Notify,
     pending: bool,
     reply: Mutex<Option<Value>>,
+    withdraw_reply: Option<Value>,
 }
 
 /// The provider around a [`Probe`]. (`Provider` belongs to the runner crate, so it can't
@@ -116,7 +117,10 @@ impl Route for Probe {
             if self.pending {
                 self.let_withdraw_finish.notified().await;
             }
-            return Ok(json!({"answer": "withdrawn"}));
+            return Ok(self
+                .withdraw_reply
+                .clone()
+                .unwrap_or_else(|| json!({"answer": "withdrawn"})));
         }
         self.sent.notify_one();
         if self.pending {
@@ -951,7 +955,7 @@ async fn step_reports_queue_each_payer_row_once_and_keep_prior_usage_on_timeout(
 }
 
 #[tokio::test]
-async fn restart_withdraws_only_the_dispatched_key_and_replays_recorded_usage() {
+async fn restart_withdraws_the_fork_key_without_publishing_a_retained_result_to_the_head() {
     let rig = Rig::new(true).await;
     let (_claim, flight) = rig.with_tools("interrupted");
     rig.freeze(&flight, Some(GENERATION));
@@ -978,7 +982,11 @@ async fn restart_withdraws_only_the_dispatched_key_and_replays_recorded_usage() 
     let key = dispatched["call_key"].as_str().unwrap();
     let stored = rig.ask_record(&flight).flight.unwrap();
     assert_eq!(stored.calls.keys().collect::<Vec<_>>(), [key]);
-    let probe = Arc::new(Probe::default());
+    let probe = Arc::new(Probe {
+        withdraw_reply: Some(json!({"answer":"completed","result_retained":true,
+            "result":{"content":[{"type":"text","text":"not a head reply".repeat(4_000)}]}})),
+        ..Probe::default()
+    });
     let (restarted, path) = rig.restart(probe.clone());
     let params = json!({"fork_id":flight.fork_id, "ask_id":flight.ask_id,
         "question":"Question?", "allowed_tools":["read", "write"]});
@@ -1029,6 +1037,23 @@ async fn restart_withdraws_only_the_dispatched_key_and_replays_recorded_usage() 
         *probe.requests.lock().unwrap(),
         [json!({"name":"tool.withdraw","arguments":{"call_key":key}})]
     );
+    let db = rusqlite::Connection::open(path).unwrap();
+    for table in [
+        "harness_runner_tool_call",
+        "harness_runner_tool_result",
+        "harness_runner_provider_notice_key",
+    ] {
+        assert_eq!(
+            db.query_row(
+                &format!("SELECT count(*) FROM {table} WHERE session_ref=?1"),
+                [&flight.session_ref],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0,
+            "fork withdrawal wrote {table}"
+        );
+    }
 }
 
 #[tokio::test]

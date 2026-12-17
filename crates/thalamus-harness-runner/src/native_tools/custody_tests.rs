@@ -324,6 +324,7 @@ impl Rig {
                 json!({}),
             )
             .await
+            .outcome
         })
     }
 

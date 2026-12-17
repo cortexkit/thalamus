@@ -370,6 +370,8 @@ impl Tx<'_> {
                 // A call's dispatched definition, under its key `<message id>/<call id>`:
                 // the keys from `<mid>/` up to, not including, `<mid>0` ('0' follows '/').
                 "DELETE FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
+                "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
+                "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND result_mid=?2",
             ] {
                 self.cut_execute(sql, of_mid)?;
             }

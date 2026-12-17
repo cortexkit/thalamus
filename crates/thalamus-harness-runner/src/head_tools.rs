@@ -671,7 +671,7 @@ impl HeadTools {
         runner.plan_call_dispatched(&reference, &key);
         tokio::spawn(async move {
             let (late_published, late_ready) = tokio::sync::watch::channel(false);
-            let dispatch = |module: &str, pin: &str| {
+            let dispatch = |module: &str, pin: &str, _format| {
                 transport
                     .record_call_dispatch(&reference, &key, module, pin)
                     .map_err(|_| ())
@@ -694,7 +694,8 @@ impl HeadTools {
                     },
                     args,
                 )
-                .await;
+                .await
+                .outcome;
             drop(calling);
             if matches!(outcome, Outcome::Cancelled) {
                 runner.plan_call_cancelled(&reference, &key);

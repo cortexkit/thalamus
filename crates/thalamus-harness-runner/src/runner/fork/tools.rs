@@ -544,7 +544,9 @@ impl CallRoute {
             Ok(reply) => native_tools::withdraw_answer_body(reply).clone(),
             Err(why) => json!({"unanswered": why}),
         };
-        let result = native_tools::finish_withdrawal(answer, None, |outcome| outcome).await;
+        let result = native_tools::finish_withdrawal(answer, None, None)
+            .await
+            .outcome;
         tracing::debug!(target: "runner", call_key = %key, outcome = ?result,
             "a stopped fork tool call's withdrawal settled");
         recorded
@@ -589,6 +591,10 @@ impl Call {
             }
         };
         let route = opened.route;
+        let declared = self.tool_result_v1.then_some(ResultFormat::ToolResultV1);
+        let format =
+            native_tools::result_intake::Format::at_dispatch(route.as_ref(), declared.as_ref());
+        let policy = native_tools::result_intake::Policy::current(format);
         let mut pushes = opened.pushes;
         // Forks neither subscribe to head events nor opt in to provider Push results.
         let drain = tokio::spawn(async move { while pushes.recv().await.is_some() {} });
@@ -606,9 +612,9 @@ impl Call {
                 }
             }
         }
-        let mut request = std::pin::pin!(
-            route.request_tool(body, run.deadline.saturating_duration_since(Instant::now()))
-        );
+        let mut request =
+            std::pin::pin!(route
+                .request_model_tool(body, run.deadline.saturating_duration_since(Instant::now())));
         let mut sent = false;
         // Close can take responsibility for withdrawal only once the request has
         // started. Poll it initially while holding the same lock close uses.
@@ -624,11 +630,11 @@ impl Call {
             // made it to the provider, but must never lose a key that did make it there.
             match self.update_route(true) {
                 Ok(true) => {}
-                Ok(false) => return Poll::Ready(Some(Err(Outcome::Cancelled))),
+                Ok(false) => return Poll::Ready(Some(Err(Outcome::Cancelled.into()))),
                 Err(error) => {
                     tracing::warn!(target: "runner", call_key = %self.key, code = %error.code,
                         "a fork tool call could not be recorded before dispatch");
-                    return Poll::Ready(Some(Err(Outcome::Cancelled)));
+                    return Poll::Ready(Some(Err(Outcome::Cancelled.into())));
                 }
             }
             let state = calls.by_key.get_mut(&self.key).expect("registered call");
@@ -646,23 +652,32 @@ impl Call {
         if let Some(reply) = reply {
             let result = match reply {
                 Ok(value) => {
-                    let result = value.get("result").cloned().unwrap_or(value);
-                    // A held (including yielded) reply is not a final tool result.
-                    // Forks cannot read the late-results feed to finish the call.
-                    if self.tool_result_v1 && result["held"]["reason"].is_string() {
-                        refused_tool()
+                    let result = if policy.cut {
+                        value
                     } else {
-                        Outcome::Completed { result }
+                        value.get("result").cloned().unwrap_or(value)
+                    };
+                    match policy.validate(&result) {
+                        Err(invalid) => invalid,
+                        // A fork cannot read the late-results feed to finish a hold.
+                        Ok(decoded)
+                            if decoded.as_ref().is_some_and(|reply| reply.held().is_some())
+                                || (!policy.cut
+                                    && self.tool_result_v1
+                                    && result["held"]["reason"].is_string()) =>
+                        {
+                            refused_tool()
+                        }
+                        Ok(decoded) => policy.validated(result, decoded).outcome,
                     }
                 }
-                Err(outcome) => outcome,
+                Err(failure) => {
+                    policy
+                        .failure(failure.outcome, failure.provider_refusal)
+                        .outcome
+                }
             };
-            run.result(
-                &run.fork_id,
-                &run.run_id,
-                &self.key,
-                native_tools::bounded_late(result),
-            );
+            run.result(&run.fork_id, &run.run_id, &self.key, result);
         }
         if !sent {
             close_route(route.clone()).await;
