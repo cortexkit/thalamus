@@ -1535,9 +1535,8 @@ impl Opencode2Host {
     /// Fleet model `model` under the provider name the server runs it by in `directory`.
     /// An auth plugin can register a fleet provider's models under a name of its own
     /// ([`crate::runner::provider_names`]): claustrum-auth's `google-platform` holds the
-    /// Gemini API-key models routing knows as `google`. A model the server lists under
-    /// the fleet name keeps it. The server's list is read when it lists the model under
-    /// neither name yet.
+    /// Gemini API-key models routing knows as `google`, even when the server also
+    /// lists the original model. Read the server's list if neither name is known yet.
     pub(crate) async fn native_model(
         &self,
         model: &OpenModel,

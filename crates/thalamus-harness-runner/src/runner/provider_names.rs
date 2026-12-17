@@ -4,8 +4,7 @@
 //! register some of those models inside a harness under a provider name of its own, so
 //! the runner translates in both directions, the same way on every host: a harness-local
 //! name becomes the fleet name before it reaches routing, a run record or a serves list,
-//! and a fleet model is selected under the harness-local name only when the harness lists
-//! it there and not under the fleet name.
+//! and the harness selects the name registered by the sign-in that serves the model.
 
 use crate::management::OpenModel;
 
@@ -15,15 +14,6 @@ pub struct Alias {
     pub fleet: &'static str,
     /// The provider the auth plugin registers the models under inside the harness.
     pub local: &'static str,
-    /// Which name a fleet model gets when the harness's model list couldn't be read.
-    without_inventory: Fallback,
-}
-
-enum Fallback {
-    /// The local name, unless the harness is seen running the model under the fleet name.
-    Local,
-    /// The fleet name, unless the harness is seen running the model under the local name.
-    Fleet,
 }
 
 /// claustrum-auth's provider for the Gemini API used with an API key, on OpenCode 2 and Pi.
@@ -33,6 +23,25 @@ pub const GOOGLE_PLATFORM: &str = "google-platform";
 pub const OPENAI_PLATFORM: &str = "openai-platform";
 pub const ANTHROPIC_PLATFORM: &str = "anthropic-platform";
 
+// Routing separates Google's paid and subscription models by ID. The sign-in plugin
+// mirrors the stock Gemini catalog without removing the originals. Neither a duplicate
+// nor a missing inventory entry lets a model switch to the other sign-in.
+fn google_provider(id: &str) -> &'static str {
+    if id.starts_with("antigravity-") {
+        "google"
+    } else {
+        GOOGLE_PLATFORM
+    }
+}
+
+/// Keep only models the named sign-in can serve before merging provider lists.
+pub fn serves_native_model(provider: &str, id: &str) -> bool {
+    match provider {
+        "google" | GOOGLE_PLATFORM => provider == google_provider(id),
+        _ => true,
+    }
+}
+
 /// Every harness-local provider name the runner translates.
 pub const ALIASES: &[Alias] = &[
     // openai-auth registers ChatGPT-login models on Pi as `openai-codex`; Pi's own `openai`
@@ -41,15 +50,12 @@ pub const ALIASES: &[Alias] = &[
     Alias {
         fleet: "openai",
         local: "openai-codex",
-        without_inventory: Fallback::Local,
     },
     // claustrum-auth registers the Gemini API's models, used with an API key, as
-    // `google-platform` on OpenCode 2 and Pi. `google` itself stays antigravity-auth's
-    // provider (its `antigravity-*` models), so without a model list a model stays there.
+    // `google-platform` on OpenCode 2 and Pi.
     Alias {
         fleet: "google",
         local: GOOGLE_PLATFORM,
-        without_inventory: Fallback::Fleet,
     },
 ];
 
@@ -92,10 +98,8 @@ pub fn local_alias(provider: &str) -> Option<&'static str> {
 /// The provider name a harness selects fleet model `provider`/`id` under.
 ///
 /// `listed` says whether the harness lists `id` under a given provider name, when its
-/// model list is known. A fleet provider keeps its own name when the harness lists the
-/// model there, and takes the local name only when the harness lists the model under the
-/// local name alone. Without a list, `current`, the model the harness is seen running,
-/// decides when it matches either name exactly, and otherwise the alias's own fallback.
+/// model list is known. Google's model ID determines its sign-in. For ChatGPT, prefer
+/// the fleet name if listed or, without an inventory, if the harness is using it now.
 pub fn native_provider<'a>(
     provider: &'a str,
     id: &str,
@@ -105,12 +109,12 @@ pub fn native_provider<'a>(
     let Some(alias) = ALIASES.iter().find(|alias| alias.fleet == provider) else {
         return provider;
     };
+    if alias.local == GOOGLE_PLATFORM {
+        return google_provider(id);
+    }
     let use_local = match listed {
         Some(listed) => !listed(alias.fleet) && listed(alias.local),
-        None => match alias.without_inventory {
-            Fallback::Local => current != Some((alias.fleet, id)),
-            Fallback::Fleet => current == Some((alias.local, id)),
-        },
+        None => current != Some((alias.fleet, id)),
     };
     if use_local {
         alias.local
@@ -173,25 +177,27 @@ mod tests {
     }
 
     #[test]
-    fn provider_names_select_google_platform_only_for_a_model_listed_there_alone() {
+    fn provider_names_select_the_google_sign_in_that_serves_the_model() {
         let rows = [
             ("google", "antigravity-gemini-fixture"),
             ("google-platform", "gemini-fixture"),
-            ("google", "shared"),
-            ("google-platform", "shared"),
+            ("google", "gemini-2.5-flash-lite"),
+            ("google-platform", "gemini-2.5-flash-lite"),
+            ("google-platform", "antigravity-gemini-fixture"),
         ];
         let native = |id| native_provider("google", id, Some(&listing(&rows, id)), None);
         assert_eq!(native("gemini-fixture"), "google-platform");
         assert_eq!(native("antigravity-gemini-fixture"), "google");
-        assert_eq!(native("shared"), "google");
-        assert_eq!(native("missing"), "google");
+        assert_eq!(native("gemini-2.5-flash-lite"), "google-platform");
+        assert_eq!(native("missing"), "google-platform");
     }
 
     #[test]
-    fn provider_names_without_a_model_list_follow_each_aliases_fallback() {
-        // A Gemini model stays on antigravity-auth's provider unless Pi is seen running
-        // it under the API-key provider.
-        assert_eq!(native_provider("google", "gemini", None, None), "google");
+    fn provider_names_without_a_model_list_keep_the_google_sign_ins_separate() {
+        assert_eq!(
+            native_provider("google", "gemini", None, None),
+            "google-platform"
+        );
         assert_eq!(
             native_provider(
                 "google",
@@ -202,7 +208,12 @@ mod tests {
             "google-platform"
         );
         assert_eq!(
-            native_provider("google", "other", None, Some(("google-platform", "gemini"))),
+            native_provider(
+                "google",
+                "antigravity-a",
+                None,
+                Some(("google-platform", "antigravity-a"))
+            ),
             "google"
         );
         // A ChatGPT model takes the ChatGPT provider unless seen running under `openai`.

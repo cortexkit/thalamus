@@ -386,7 +386,10 @@ fn entries(rows: &[Value]) -> Result<Vec<ServesEntry>, String> {
         let (Some(provider), Some(id)) = (row["provider"].as_str(), row["id"].as_str()) else {
             continue;
         };
-        if !provider.is_empty() && !id.is_empty() {
+        if !provider.is_empty()
+            && !id.is_empty()
+            && crate::runner::provider_names::serves_native_model(provider, id)
+        {
             providers
                 .entry(crate::runner::pi_model::fleet_provider(provider).into())
                 .or_default()
@@ -512,6 +515,9 @@ mod tests {
             Ok(vec![
                 json!({"provider": "openai-codex", "id": "second"}),
                 json!({"provider": "google", "id": "antigravity-one"}),
+                json!({"provider": "google", "id": "gemini-stock-only"}),
+                json!({"provider": "google-platform", "id": "antigravity-wrong"}),
+                json!({"provider": "google-platform", "id": "gemini-paid"}),
                 json!({"provider": "anthropic", "id": "one-claude"}),
                 json!({"provider": "stand-in", "id": "custom"}),
                 json!({"provider": "openai-codex", "id": "first"}),
@@ -526,7 +532,7 @@ mod tests {
             pi_list(&state),
             json!([
                 {"provider": "anthropic", "models": "all"},
-                {"provider": "google", "models": ["antigravity-one"]},
+                {"provider": "google", "models": ["antigravity-one", "gemini-paid"]},
                 {"provider": "openai", "models": ["api-key", "first", "second"]},
                 {"provider": "stand-in", "models": ["custom"]},
             ])
@@ -540,7 +546,9 @@ mod tests {
         for failure in [Err("Pi RPC timed out".into()), Ok(vec![])] {
             publish(
                 &state,
-                Ok(vec![json!({"provider": "google", "id": "available"})]),
+                Ok(vec![
+                    json!({"provider": "google-platform", "id": "available"}),
+                ]),
                 &mut warned,
             );
             assert_eq!(
@@ -684,7 +692,8 @@ mod tests {
 
         let pi = FakePi::start();
         let state = State::new(|harness| harness == HARNESS);
-        pi.state.lock().unwrap().models = vec![json!({"provider": "google", "id": "removed"})];
+        pi.state.lock().unwrap().models =
+            vec![json!({"provider": "google-platform", "id": "removed"})];
         let mut head = SelectedHead::new(&pi.rpc);
         let started = *head.revision.borrow_and_update();
         let obsolete = pi.rpc.model_roster().await;

@@ -57,7 +57,12 @@ async fn pi_model_inventory_uses_cache_until_exact_ready_even_when_models_are_re
 
     pi.emit(notice(MODELS_READY, "info"));
     pi.rpc.get_state().await.unwrap();
-    assert_eq!(pi.rpc.native_provider("google", "flash").await, "google");
+    // Removing a paid model must not move its requests to the subscription.
+    assert_eq!(
+        pi.rpc.native_provider("google", "flash").await,
+        "google-platform"
+    );
+    assert_eq!(reads(&pi), 2);
     assert_eq!(pi.rpc.available_models().await, Ok(vec![]));
     assert_eq!(reads(&pi), 2);
 }

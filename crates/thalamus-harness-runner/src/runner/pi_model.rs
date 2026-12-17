@@ -103,7 +103,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_model_selects_google_platform_only_for_a_model_pi_lists_there_alone() {
+    fn pi_model_selects_google_platform_even_when_stock_google_lists_the_model() {
         let inventory = [
             json!({"provider": "google", "id": "antigravity-gemini", "api": "google-gemini-cli"}),
             json!({"provider": "google-platform", "id": "gemini", "api": "google-generative-ai"}),
@@ -114,16 +114,21 @@ mod tests {
             available(&inventory, "google", "gemini").unwrap()["provider"],
             "google-platform"
         );
-        for id in ["antigravity-gemini", "shared"] {
-            assert_eq!(
-                available(&inventory, "google", id).unwrap()["provider"],
-                "google"
-            );
-        }
+        assert_eq!(
+            available(&inventory, "google", "antigravity-gemini").unwrap()["provider"],
+            "google"
+        );
+        assert_eq!(
+            available(&inventory, "google", "shared").unwrap()["provider"],
+            "google-platform"
+        );
         assert!(available(&inventory, "google", "missing").is_none());
-        // Without an inventory, Antigravity's provider keeps every model it isn't seen
-        // running under the API-key provider.
-        assert_eq!(native_provider("google", "gemini", None, None), "google");
+        assert!(available(&inventory[..1], "google", "gemini").is_none());
+        assert!(available(&inventory[2..3], "google", "shared").is_none());
+        assert_eq!(
+            native_provider("google", "gemini", None, None),
+            "google-platform"
+        );
         assert_eq!(
             native_provider(
                 "google",
