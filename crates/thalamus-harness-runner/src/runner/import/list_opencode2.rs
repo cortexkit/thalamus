@@ -12,6 +12,8 @@ pub(in crate::runner::import) fn location() -> Option<PathBuf> {
     Some(source_root("XDG_DATA_HOME", Path::new(".local/share"))?.join("opencode/opencode.db"))
 }
 
+/// List candidates by writer version. Install checks the full storage shape of
+/// converted OpenCode 1 chats; listing reads message bodies only for title fallback.
 pub fn list(location: &Path, own_root: Option<&Path>, after: Cursor<'_>, limit: u16) -> Page {
     let path = match location.canonicalize() {
         Ok(path) => path,
@@ -142,9 +144,9 @@ fn sessions(
         })
     })?;
     let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    // The extra row only signals another page. Probe storage shapes only for returned chats.
+    // The extra row only signals another page; it does not need a title or classification.
     for row in rows.iter_mut().take(usize::from(limit)) {
-        if classify(&tx, &row.session, row.writer_version.as_deref())?.is_none() {
+        if candidate_family(row.writer_version.as_deref()).is_none() {
             row.refuse(unproven_version());
         }
         if row.title.is_empty() {
@@ -197,49 +199,12 @@ fn stable_open_code_1(version: &str) -> bool {
     })
 }
 
-// Only inspect the row types that can carry the old fields. SQLite can stop at the
-// first match and never returns transcript data to the listing or install caller.
-// json_type distinguishes an absent field from a present JSON null.
-const OLD_CONVERTER_SHAPE_QUERY: &str = "
-    SELECT EXISTS (
-        SELECT 1 FROM session_message
-        WHERE session_id = ?1 AND type = 'compaction' AND CASE
-            WHEN json_valid(data) THEN json_type(data, '$.recent') IS NOT NULL
-            ELSE 1 END
-        UNION ALL
-        SELECT 1 FROM session_message AS message
-        WHERE session_id = ?1 AND type = 'assistant' AND CASE
-            WHEN json_valid(data) THEN EXISTS (
-                SELECT 1 FROM json_each(message.data, '$.content') AS part
-                WHERE CASE WHEN part.type = 'object' THEN
-                    CASE json_extract(part.value, '$.type')
-                        WHEN 'text' THEN json_type(part.value, '$.state') IS NOT NULL
-                        WHEN 'reasoning' THEN json_type(part.value, '$.state') IS NOT NULL
-                        WHEN 'tool' THEN json_type(part.value, '$.providerState') IS NOT NULL
-                    END END
-            ) ELSE 1 END
-        UNION ALL
-        SELECT 1 FROM session_part
-        WHERE session_id = ?1 AND type IN ('text', 'reasoning', 'tool') AND CASE
-            WHEN json_valid(data) THEN
-                CASE WHEN type = 'tool' THEN json_type(data, '$.providerState') IS NOT NULL
-                    ELSE json_type(data, '$.state') IS NOT NULL END
-            ELSE 1 END
-    )";
-
-pub(in crate::runner::import) fn classify(
-    conn: &rusqlite::Connection,
-    session: &str,
-    writer_version: Option<&str>,
-) -> rusqlite::Result<Option<Family>> {
+pub(in crate::runner::import) fn candidate_family(writer_version: Option<&str>) -> Option<Family> {
     if classify_native(writer_version).is_ok() {
-        return Ok(Some(Family::Native));
+        Some(Family::Native)
+    } else {
+        writer_version
+            .is_some_and(stable_open_code_1)
+            .then_some(Family::Converted)
     }
-    if !writer_version.is_some_and(stable_open_code_1) {
-        return Ok(None);
-    }
-    let old_shape: bool = conn
-        .prepare_cached(OLD_CONVERTER_SHAPE_QUERY)?
-        .query_row([session], |row| row.get(0))?;
-    Ok((!old_shape).then_some(Family::Converted))
 }

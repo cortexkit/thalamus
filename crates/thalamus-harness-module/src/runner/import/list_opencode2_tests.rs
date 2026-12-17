@@ -105,6 +105,35 @@ fn import_list_opencode_pages_main_sessions_without_reading_message_data() {
 }
 
 #[test]
+fn import_list_opencode_admits_converted_chat_without_reading_parts() {
+    let rig = tempfile::tempdir().unwrap();
+    let db_path = rig.path().join("opencode.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(crate::opencode2::stored_media::TEST_SCHEMA)
+        .unwrap();
+    conn.execute_batch(SCHEMA).unwrap();
+    // Make any query of the parts table fail, but leave the first prompt available.
+    conn.execute_batch(r#"
+        DROP TABLE session_part;
+        UPDATE session_v2 SET version = '1.2.21', title = NULL WHERE id = 'main_a';
+        UPDATE session_message SET data = '{"text":"First prompt"}' WHERE id = 'u1';
+        UPDATE session_message SET data = '{"content":[{"type":"text","state":{}}]}' WHERE id = 'a4';
+    "#).unwrap();
+
+    let page = serde_json::to_value(list(&db_path, None, None, 1)).unwrap();
+    assert_eq!(page["source"]["state"], "ok");
+    assert_eq!(
+        page["sessions"],
+        json!([{
+            "session":"main_a", "title":"First prompt", "folder":"/work/a",
+            "created_at_ms":1, "updated_at_ms":200, "message_count":2,
+            "subagent":"no", "writer_version":"1.2.21", "supported":true,
+            "unsupported":null, "installed":null
+        }])
+    );
+}
+
+#[test]
 fn import_list_opencode_empty_cleaned_titles_use_only_the_first_user_message() {
     let rig = tempfile::tempdir().unwrap();
     let db_path = rig.path().join("opencode.db");

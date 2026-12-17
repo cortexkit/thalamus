@@ -1,5 +1,5 @@
 use super::{
-    app::{request_digest, unavailable, Harness, Install, INSTALL},
+    app::{request_digest, unavailable, valid_prepare_id, Harness, Install, Source, INSTALL},
     list::{Code, Unsupported},
     store,
 };
@@ -31,6 +31,8 @@ use std::{
 mod opencode2;
 #[path = "install_pi.rs"]
 pub mod pi;
+#[path = "install_prepare.rs"]
+pub mod prepared;
 
 pub type Reply = Result<Value, Refusal>;
 
@@ -72,9 +74,30 @@ pub struct Destination {
 }
 
 impl Destination {
+    /// An install's destination. An install of a preparation publishes the snapshot
+    /// sealed in that preparation's staging folder.
     pub fn new(root: &Path, request: &Install, digest: &str) -> Self {
-        let native = &request.source.session;
-        let (harness, route) = match request.source.harness {
+        let dest = Self::at(root, &request.source, digest);
+        match &request.prepare_id {
+            Some(id) => dest.staged_as(id),
+            None => dest,
+        }
+    }
+
+    /// A preparation's destination: only its staging folder is written.
+    fn preparing(root: &Path, source: &Source, id: &str) -> Self {
+        Self::at(root, source, id).staged_as(id)
+    }
+
+    fn staged_as(mut self, id: &str) -> Self {
+        debug_assert!(valid_prepare_id(id));
+        self.staging = self.imports.join("staging").join(id);
+        self
+    }
+
+    fn at(root: &Path, source: &Source, digest: &str) -> Self {
+        let native = &source.session;
+        let (harness, route) = match source.harness {
             Harness::Opencode2 => ("opencode2", native.clone()),
             // An invalid UUID is still a source key, but cannot be installed.
             Harness::Pi => ("pi", pi::route(native).unwrap_or_else(|| native.clone())),
@@ -135,6 +158,9 @@ pub struct Prepared {
 pub enum Claim {
     NewOrClaimed,
     Prepared(Digests),
+    /// A ready preparation that this install may take: its sealed digests and the
+    /// source fingerprint it was checked against. Nothing is claimed yet.
+    FromPreparation(Digests, String),
     Answer(Reply),
 }
 
@@ -154,14 +180,22 @@ pub async fn serve_from(
     before_check: impl FnOnce() + Send + 'static,
 ) -> Reply {
     sql_i64(request.tag_floor).map_err(|_| Refusal::invalid("tag_floor"))?;
+    if request
+        .prepare_id
+        .as_deref()
+        .is_some_and(|id| !valid_prepare_id(id))
+    {
+        return Err(Refusal::invalid("prepare_id"));
+    }
     let root = runner.harness_move_root.get().ok_or_else(unavailable)?;
     root.to_str().ok_or_else(unavailable)?;
     let digest = request_digest(&request)?;
     let dest = Destination::new(root, &request, &digest);
     let gate = Gate::take(runner, dest.harness, &request.source.session)?;
+    let now = runner.now();
     let claim = runner
         .store
-        .write("", |tx| claim(tx.tx, &request, &dest, &digest))
+        .write("", |tx| claim(tx.tx, &request, &dest, &digest, now))
         .map_err(internal)?;
     let native = &request.source.session;
     let (mut gate, prepared, retry) = match claim {
@@ -170,6 +204,27 @@ pub async fn serve_from(
             let stage = dest.clone();
             let (gate, prepared) = blocking(gate, move || load_prepared(&stage, digests)).await?;
             (gate, prepared?, true)
+        }
+        Claim::FromPreparation(digests, fingerprint) => {
+            // Check the whole sealed snapshot, its image too, before anything is claimed
+            // or written to the host. The source itself is never read again.
+            let stage = dest.clone();
+            let (gate, prepared) = blocking(gate, move || load_sealed(&stage, digests)).await?;
+            let prepared = prepared?;
+            // An existing destination doesn't show that this preparation was installed:
+            // the install is refused and the preparation stays unused.
+            if let Err(refusal) = preflight(runner, hosts.as_ref(), root, &dest, native).await {
+                return refuse_unclaimed(runner, &request, &digest, refusal);
+            }
+            prepared::transfer(
+                runner,
+                &request,
+                &dest,
+                &digest,
+                &prepared.digests,
+                &fingerprint,
+            )?;
+            (gate, prepared, false)
         }
         Claim::NewOrClaimed => {
             if let (Harness::Opencode2, Some(location)) =
@@ -225,27 +280,66 @@ pub async fn serve_from(
         .read("", |tx| occupied(tx.tx, &dest.reference))
         .map_err(internal)?
     {
-        return abandon(runner, &request, &dest, &digest, destination_exists());
+        return give_up(runner, &request, &dest, &digest, gate, destination_exists()).await;
     }
     let (gate, outcome) = install_image(hosts, root, &dest, native, gate, &prepared, retry).await?;
-    let _gate = gate;
     if let Err(refusal) = outcome {
         // A Pi collision can be decided even after preparation. Every uncertain host
         // outcome keeps the prepared image, so retries never use newer source bytes.
         return if refusal.code == "already_installed" {
-            abandon(runner, &request, &dest, &digest, refusal)
+            give_up(runner, &request, &dest, &digest, gate, refusal).await
         } else {
             Err(refusal)
         };
     }
     let reply = match commit(runner, &request, &dest, &digest, &prepared) {
         Err(refusal) if refusal.code == "already_installed" => {
-            return abandon(runner, &request, &dest, &digest, refusal);
+            return give_up(runner, &request, &dest, &digest, gate, refusal).await;
         }
         reply => reply?,
     };
-    let _ = clean(&dest.staging).map_err(internal);
+    match &request.prepare_id {
+        // The commit released the preparation, so a removal that fails here is retried
+        // by the cleanup pass.
+        Some(id) => prepared::clean_released(runner, root, gate, id).await,
+        None => {
+            let _gate = gate;
+            let _ = clean(&dest.staging).map_err(internal);
+        }
+    }
     Ok(reply)
+}
+
+/// Refuse an install for good after it has claimed the source. An install of a
+/// preparation drops its claim and releases the preparation in one transaction, then
+/// removes the staging; the cleanup pass retries a removal that fails. The older flow
+/// removes its staging first, as it always has.
+async fn give_up(
+    runner: &Runner,
+    request: &Install,
+    dest: &Destination,
+    digest: &str,
+    gate: Gate,
+    refusal: Refusal,
+) -> Reply {
+    let Some(id) = &request.prepare_id else {
+        let _gate = gate;
+        return abandon(runner, request, dest, digest, refusal);
+    };
+    let root = runner.harness_move_root.get().ok_or_else(unavailable)?;
+    runner
+        .store
+        .write("", |tx| {
+            exactly_one(tx.tx.execute(
+                "DELETE FROM thalamus_import_claim WHERE request_key=?1 AND phase='prepared'",
+                [&request.request_key],
+            )?)?;
+            prepared::release(tx.tx, id, &request.request_key)?;
+            receipt_reply(tx.tx, &request.request_key, digest, &Err(refusal.clone()))
+        })
+        .map_err(internal)?;
+    prepared::clean_released(runner, root, gate, id).await;
+    Err(refusal)
 }
 
 // Keep the gate in the worker until it stops touching staging, even if the request
@@ -264,26 +358,14 @@ pub fn claim(
     request: &Install,
     dest: &Destination,
     digest: &str,
+    now: u64,
 ) -> rusqlite::Result<Claim> {
     let key = &request.request_key;
     if store::key_conflicts(conn, INSTALL, key, digest)? {
-        return Ok(Claim::Answer(Err(Refusal::new(
-            "request_key_conflict",
-            "this request key names a different import request",
-            None,
-        ))));
+        return Ok(Claim::Answer(Err(key_conflict())));
     }
-    let receipt: Option<String> = conn
-        .query_row(
-            "SELECT reply FROM thalamus_import_receipt WHERE op=?1 AND request_key=?2",
-            params![INSTALL, key],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(receipt) = receipt {
-        return Ok(Claim::Answer(
-            serde_json::from_str(&receipt).map_err(sql_error)?,
-        ));
+    if let Some(reply) = stored_reply(conn, INSTALL, key)? {
+        return Ok(Claim::Answer(reply));
     }
     let prior = conn.query_row(
         "SELECT request_key, session_ref_new, phase, image_sha256, list_sha256, entries_sha256, ranges_sha256
@@ -305,13 +387,43 @@ pub fn claim(
             }
         },
     ).optional()?;
+    // An install of a preparation names it before anything else about the source is
+    // answered, unless this request already holds the source's claim. That claim was
+    // taken from the preparation, so it is finished even after the preparation expires.
+    let preparation = match (&request.prepare_id, &prior) {
+        (Some(_), Some(Claim::Prepared(_))) => None,
+        (Some(id), _) => match prepared::lookup(conn, id)? {
+            None => return Ok(Claim::Answer(Err(prepared::gone()))),
+            Some(found) if !found.binds(request, dest.harness) => {
+                return Ok(Claim::Answer(Err(prepared::mismatch())))
+            }
+            Some(found) => Some(found),
+        },
+        (None, _) => None,
+    };
     if let Some(prior) = prior {
         if let Claim::Answer(Err(refusal)) = &prior {
             if refusal.code == "already_installed" {
                 receipt_reply(conn, key, digest, &Err(refusal.clone()))?;
             }
         }
+        if request.prepare_id.is_some() && matches!(prior, Claim::NewOrClaimed) {
+            // A claim taken from a preparation is created prepared, so this key's
+            // unprepared claim belongs to the other flow; the digests differ and the
+            // conflict check above refused it. Refuse rather than read the source.
+            return Err(sql_error(io::Error::other(
+                "an install of a preparation found an unprepared claim",
+            )));
+        }
         return Ok(prior);
+    }
+    if let Some(found) = preparation {
+        return Ok(found.claimable(now));
+    }
+    // The older flow reads the source itself. While an unexpired preparation of the
+    // source waits for its install, that install is the one to finish.
+    if prepared::waiting(conn, dest.harness, &request.source.session, now)? {
+        return Ok(Claim::Answer(Err(busy())));
     }
     conn.execute(
         "INSERT INTO thalamus_import_claim (harness, session, request_key, request_digest, session_ref_new, phase)
@@ -321,17 +433,64 @@ pub fn claim(
     Ok(Claim::NewOrClaimed)
 }
 
+fn key_conflict() -> Refusal {
+    Refusal::new(
+        "request_key_conflict",
+        "this request key names a different import request",
+        None,
+    )
+}
+
+/// The reply stored for `op`'s `key`, replayed as it was first sent.
+fn stored_reply(conn: &Connection, op: &str, key: &str) -> rusqlite::Result<Option<Reply>> {
+    let receipt: Option<String> = conn
+        .query_row(
+            "SELECT reply FROM thalamus_import_receipt WHERE op=?1 AND request_key=?2",
+            params![op, key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    receipt
+        .map(|receipt| serde_json::from_str(&receipt).map_err(sql_error))
+        .transpose()
+}
+
 fn receipt_reply(
     conn: &Connection,
     key: &str,
     digest: &str,
     reply: &Reply,
 ) -> rusqlite::Result<()> {
+    store_reply(conn, INSTALL, key, digest, reply)
+}
+
+fn store_reply(
+    conn: &Connection,
+    op: &str,
+    key: &str,
+    digest: &str,
+    reply: &Reply,
+) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO thalamus_import_receipt (op, request_key, request_digest, reply) VALUES (?1,?2,?3,?4)",
-        params![INSTALL, key, digest, serde_json::to_string(reply).map_err(sql_error)?],
+        params![op, key, digest, serde_json::to_string(reply).map_err(sql_error)?],
     )?;
     Ok(())
+}
+
+/// Answer an install of a preparation that stopped before it took the preparation.
+/// An occupied destination is final for this request, as in the older flow; the
+/// preparation itself is left as it was.
+fn refuse_unclaimed(runner: &Runner, request: &Install, digest: &str, refusal: Refusal) -> Reply {
+    if refusal.code == "already_installed" {
+        runner
+            .store
+            .write("", |tx| {
+                receipt_reply(tx.tx, &request.request_key, digest, &Err(refusal.clone()))
+            })
+            .map_err(internal)?;
+    }
+    Err(refusal)
 }
 
 fn occupied(conn: &Connection, reference: &str) -> rusqlite::Result<bool> {
@@ -477,6 +636,9 @@ fn commit(
             "UPDATE thalamus_import_claim SET phase='installed' WHERE request_key=?1 AND phase='prepared'",
             [&request.request_key],
         )?)?;
+        if let Some(id) = &request.prepare_id {
+            prepared::release(tx.tx, id, &request.request_key)?;
+        }
         receipt_reply(tx.tx, &request.request_key, digest, &reply)?;
         Ok(reply)
     }).map_err(internal)?;
@@ -721,6 +883,13 @@ fn load_prepared(dest: &Destination, digests: Digests) -> Result<Prepared, Refus
     open_verified(&dest.staging.join("list.json"), &digests.list).map_err(internal)?;
     open_verified(&dest.staging.join("entries.json"), &digests.entries).map_err(internal)?;
     Ok(Prepared { manifest, digests })
+}
+
+/// [`load_prepared`] after checking the sealed image as well: the first publication of
+/// a preparation's snapshot doesn't otherwise read the image back before it is placed.
+fn load_sealed(dest: &Destination, digests: Digests) -> Result<Prepared, Refusal> {
+    open_verified(&dest.image(), &digests.image).map_err(internal)?;
+    load_prepared(dest, digests)
 }
 
 async fn install_image(

@@ -54,8 +54,11 @@ use uuid::Uuid;
 pub(crate) const PI_ID: &str = "B41066F2-A457-4AF0-B448-84966AC0BAEB";
 pub(crate) const OC_ID: &str = "ses_00000000000000000000000000000001";
 
+#[path = "prepare_tests.rs"]
+mod prepare_tests;
+
 #[derive(Default)]
-struct Hosts {
+pub(crate) struct Hosts {
     posted: Mutex<Vec<String>>,
     lose_reply: AtomicBool,
 }
@@ -225,6 +228,7 @@ impl Rig {
                     request,
                     &self.dest(request),
                     &request_digest(request).unwrap(),
+                    self.f.runner.now(),
                 )
             })
             .unwrap()
@@ -983,7 +987,7 @@ pub(crate) fn add_oc_row(
 }
 
 #[tokio::test]
-async fn import_opencode_refuses_old_converter_shapes_in_list_and_install() {
+async fn import_opencode_lists_old_converter_shapes_but_refuses_install() {
     let rig = Rig::new();
     let conn = opencode_source(&rig.location);
     let code = json!({"code":"unproven_version","entry":null});
@@ -1053,15 +1057,38 @@ async fn import_opencode_refuses_old_converter_shapes_in_list_and_install() {
         add_oc_row(&conn, 2, "msg_checked", kind, data.clone(), split);
         let context = format!("{version} {kind} {data} split={split}");
         let page = serde_json::to_value(list(&rig.location, None, None, 1)).unwrap();
-        assert_eq!(page["sessions"][0]["supported"], false, "{context}");
-        assert_eq!(page["sessions"][0]["unsupported"], code, "{context}");
-        let refused = rig
-            .serve(request("opencode2", OC_ID, &format!("refused-{case}")))
-            .await
-            .unwrap_err();
+        let stable_v1 = matches!(version, "1.2.21" | "1.18.35" | "1.19.6");
+        assert_eq!(page["sessions"][0]["supported"], stable_v1, "{context}");
+        let listed_reason = if stable_v1 { &Value::Null } else { &code };
+        assert_eq!(
+            &page["sessions"][0]["unsupported"], listed_reason,
+            "{context}"
+        );
+        let request = request("opencode2", OC_ID, &format!("refused-{case}"));
+        let dest = rig.dest(&request);
+        let refused = rig.serve(request).await.unwrap_err();
         assert_eq!(refused.code, "unsupported", "{context}");
         assert_eq!(refused.detail.as_ref(), Some(&code), "{context}");
+        assert!(!dest.staging.exists(), "{context}");
+        assert!(!dest.list().exists(), "{context}");
+        assert!(!dest.entries().exists(), "{context}");
+        assert_eq!(rig.receipts(), case as i64 + 1, "{context}");
     }
+    let has_import = rig
+        .f
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM thalamus_import_claim
+                                UNION ALL SELECT 1 FROM thalamus_import_installed
+                                UNION ALL SELECT 1 FROM thalamus_import_range
+                                UNION ALL SELECT 1 FROM harness_runner_pending_import)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+        })
+        .unwrap();
+    assert!(!has_import);
     assert!(rig.hosts.posted.lock().unwrap().is_empty());
 }
 

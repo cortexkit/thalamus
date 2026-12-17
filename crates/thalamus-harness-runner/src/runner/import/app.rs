@@ -9,10 +9,14 @@ use subc_protocol::Principal;
 pub const INSTALL: &str = "import.install";
 pub const INSTALL_VIEW: &str = "import.install_view";
 pub const LIST_SOURCES: &str = "import.list_sources";
+pub const PREPARE: &str = "import.prepare";
+pub const DISCARD: &str = "import.discard";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
     ListSources,
+    Prepare,
+    Discard,
     Install,
     InstallView,
     ListPage,
@@ -28,6 +32,8 @@ pub fn operation(bytes: &[u8]) -> Option<Op> {
     let Probe { method, params } = serde_json::from_slice(bytes).ok()?;
     match method.as_str() {
         LIST_SOURCES => Some(Op::ListSources),
+        PREPARE => Some(Op::Prepare),
+        DISCARD => Some(Op::Discard),
         INSTALL => Some(Op::Install),
         INSTALL_VIEW => Some(Op::InstallView),
         harness_move::LIST_PAGE => {
@@ -54,7 +60,7 @@ pub fn admit(
             magic_context
                 || crate::agent_streams::admit_operator(LIST_SOURCES, principal, scoped).is_ok()
         }
-        Op::Install | Op::InstallView => {
+        Op::Prepare | Op::Discard | Op::Install | Op::InstallView => {
             principal.is_some_and(crate::module_identity::is_prefrontal)
         }
         Op::ListPage if !magic_context => {
@@ -102,6 +108,52 @@ pub struct Install {
     pub(super) import_id: String,
     pub source: Source,
     pub tag_floor: u64,
+    /// The preparation whose sealed snapshot this install publishes. Absent means the
+    /// older flow that reads the source itself; it is left out of the serialized request
+    /// so that flow's request digests stay what earlier builds stored.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    pub prepare_id: Option<String>,
+}
+
+/// The same fields as an [`Install`] without a preparation: the request that reads and
+/// seals the source before the caller creates anything for it.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prepare {
+    pub(super) request_key: String,
+    pub(super) import_id: String,
+    pub source: Source,
+    pub tag_floor: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Discard {
+    pub(super) prepare_id: String,
+}
+
+/// A field that may be absent but, when present, must be a string: `null` is refused
+/// rather than read as absent, so a caller can't select the older install flow by
+/// sending an empty preparation.
+fn present_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+/// A preparation id: `prep_` and 64 lowercase hex digits. Only ids of this shape are
+/// looked up or used to name a staging folder.
+pub(super) fn valid_prepare_id(id: &str) -> bool {
+    id.strip_prefix("prep_").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -126,6 +178,10 @@ struct ListPage {
 enum Request {
     #[serde(rename = "import.list_sources")]
     ListSources(ListSources),
+    #[serde(rename = "import.prepare")]
+    Prepare(Prepare),
+    #[serde(rename = "import.discard")]
+    Discard(Discard),
     #[serde(rename = "import.install")]
     Install(Install),
     #[serde(rename = "import.install_view")]
@@ -155,11 +211,28 @@ pub fn decode(bytes: &[u8]) -> Result<Validated, Refusal> {
                 cursor = Some(pair);
             }
         }
+        Request::Prepare(params) => {
+            required(&params.request_key, "request_key")?;
+            required(&params.import_id, "import_id")?;
+            crate::sqlite_integer::sql_i64(params.tag_floor)
+                .map_err(|_| Refusal::invalid("tag_floor"))?;
+        }
+        Request::Discard(params) if !valid_prepare_id(&params.prepare_id) => {
+            return Err(Refusal::invalid("prepare_id"))
+        }
+        Request::Discard(_) => {}
         Request::Install(params) => {
             required(&params.request_key, "request_key")?;
             required(&params.import_id, "import_id")?;
             crate::sqlite_integer::sql_i64(params.tag_floor)
                 .map_err(|_| Refusal::invalid("tag_floor"))?;
+            if params
+                .prepare_id
+                .as_deref()
+                .is_some_and(|id| !valid_prepare_id(id))
+            {
+                return Err(Refusal::invalid("prepare_id"));
+            }
         }
         Request::InstallView(params) => {
             required(&params.request_key, "request_key")?;
@@ -187,6 +260,11 @@ pub async fn serve(
         Request::ListSources(params) => {
             list::serve(runner, params.harness, after, params.limit.unwrap_or(200)).await
         }
+        Request::Prepare(params) => {
+            check_key(runner, PREPARE, &params.request_key, &params)?;
+            install::prepared::serve(runner, params).await
+        }
+        Request::Discard(params) => install::prepared::discard(runner, &params.prepare_id).await,
         Request::Install(params) => {
             check_key(runner, INSTALL, &params.request_key, &params)?;
             install::serve(runner, params).await

@@ -167,6 +167,16 @@ pub(crate) fn manifest_with_harnesses(
                     description: Some("List existing OpenCode and Pi chats without changing them.".into()),
                 },
                 ManagementOperation {
+                    name: chat_import::PREPARE.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Check an existing chat and seal a copy for its install, before anything is created for it.".into()),
+                },
+                ManagementOperation {
+                    name: chat_import::DISCARD.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Release a sealed chat copy that will not be installed.".into()),
+                },
+                ManagementOperation {
                     name: chat_import::INSTALL.into(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some("Copy an existing chat into Thalamus without starting it.".into()),
@@ -207,6 +217,10 @@ pub(crate) fn manifest_with_harnesses(
         .expect("scenario copying has a declared operation and a valid title")
         .operation_title(chat_import::LIST_SOURCES, "List chats for import")
         .expect("import listing has a declared operation and a valid title")
+        .operation_title(chat_import::PREPARE, "Prepare an existing chat for install")
+        .expect("import preparation has a declared operation and a valid title")
+        .operation_title(chat_import::DISCARD, "Discard a prepared chat")
+        .expect("import discard has a declared operation and a valid title")
         .operation_title(chat_import::INSTALL, "Install an existing chat")
         .expect("chat import has a declared operation and a valid title")
         .operation_title(chat_import::INSTALL_VIEW, "Stage an imported chat's view")
@@ -1738,8 +1752,12 @@ async fn run_inner(
                     serving.send_replace(ready);
                     log_startup_phase("ready", started);
                     let runner = runner.clone();
+                    let cleanup = runner.clone();
                     recovery_jobs.spawn(async move {
                         runner.prune_tool_call_tombstones_after_start().await;
+                    });
+                    recovery_jobs.spawn(async move {
+                        cleanup.clean_import_preparations_periodically().await;
                     });
                     Some(producer)
                 }
@@ -4032,6 +4050,16 @@ mod runner_wire_tests {
             }
             for (method, params, allowed) in [
                 (
+                    "import.prepare",
+                    json!({"request_key":"k","import_id":"run","source":{"harness":"pi","session":"id"},"tag_floor":0}),
+                    can_install,
+                ),
+                (
+                    "import.discard",
+                    json!({"prepare_id":format!("prep_{}", "a".repeat(64))}),
+                    can_install,
+                ),
+                (
                     "import.install",
                     json!({"request_key":"k","import_id":"run","source":{"harness":"pi","session":"id"},"tag_floor":0}),
                     can_install,
@@ -4097,7 +4125,10 @@ mod runner_wire_tests {
             "INSERT INTO thalamus_import_claim
              (harness, session, request_key, request_digest, session_ref_new, phase)
              VALUES ('pi', 'old', 'claimed', 'other-digest', 'ref', 'claimed');
-             INSERT INTO thalamus_import_receipt VALUES ('import.install_view', 'landed', 'other-digest', '{}');",
+             INSERT INTO thalamus_import_receipt VALUES ('import.install_view', 'landed', 'other-digest', '{}');
+             INSERT INTO thalamus_import_preparation
+             (prepare_id, request_key, request_digest, import_id, harness, session, tag_floor, state)
+             VALUES ('prep_old', 'prepared', 'other-digest', 'run', 'pi', 'old', 0, 'preparing');",
         )).unwrap();
         let (mut client, mut server) = tokio::io::duplex(8192);
         let (tx, mut replies) = mpsc::channel(8);
@@ -4120,6 +4151,11 @@ mod runner_wire_tests {
         )
         .await;
         for (op, params, extra) in [
+            (
+                "import.prepare",
+                json!({"request_key":"prepared","import_id":"run","source":{"harness":"pi","session":"new"},"tag_floor":0}),
+                "params",
+            ),
             (
                 "import.install",
                 json!({"request_key":"claimed","import_id":"run","source":{"harness":"pi","session":"new"},"tag_floor":0}),

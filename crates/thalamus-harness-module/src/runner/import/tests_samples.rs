@@ -2,6 +2,7 @@
 //! Set `THALAMUS_IMPORT_OPS_SAMPLES` to an output directory to write the current
 //! recording of the v1 examples instead of checking its pinned bytes.
 //! Set `THALAMUS_TEST_IMPORT_SAMPLES_V2_3_DIR` to write the listing examples.
+//! Set `THALAMUS_TEST_IMPORT_CONVERTED_V2_DIR` to write the converted-chat examples.
 
 use crate::runner::import::{app, list::pi::TruncateAfterHeader};
 use crate::runner::{
@@ -864,13 +865,18 @@ async fn import_record_listing_samples_v2_3() {
 }
 
 #[tokio::test]
-async fn import_record_converted_listing_samples_v1() {
-    const CHILD: &str = "THALAMUS_TEST_IMPORT_CONVERTED_CHILD";
+async fn import_record_converted_samples_v2() {
+    use crate::runner_tests::runner_import_install_tests::Hosts;
+    use thalamus_harness_runner::test_assembly::{
+        use_module_assembly, ModuleAssembly, TEST_MOVE_FALLBACKS,
+    };
+
+    const CHILD: &str = "THALAMUS_TEST_IMPORT_CONVERTED_V2_CHILD";
     let Some(root) = std::env::var_os(CHILD) else {
         let isolated = tempfile::tempdir().unwrap();
         let root = isolated.path();
         let (_, module) = module_path!().split_once("::").unwrap();
-        let test = format!("{module}::import_record_converted_listing_samples_v1");
+        let test = format!("{module}::import_record_converted_samples_v2");
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--nocapture"])
             .env(CHILD, root)
@@ -903,28 +909,56 @@ async fn import_record_converted_listing_samples_v1() {
             ('msg_demo_old','ses_00000000000000000000000000000002','assistant',0,
             1796723000000,1796723000000,'{"content":[{"type":"text","text":"Example","state":{}}]}');
     "#).unwrap();
-    let op = request(app::LIST_SOURCES, json!({"harness":"opencode2","limit":2}));
-    let mut reply = management(&fixture_for("opencode2"), &op).await.unwrap();
+    // Install checks for a destination collision before it reads the source.
+    // Give the isolated child an empty stand-in destination without starting a host.
+    use_module_assembly(ModuleAssembly {
+        adapters: crate::runner_assembly::adapters(),
+        move_hosts: |_| Box::new(Hosts::default()),
+        fallbacks: TEST_MOVE_FALLBACKS,
+    });
+    let f = fixture_for("opencode2");
+    f.runner.set_harness_move_root(f._dir.path().to_owned());
+    let list_request = request(app::LIST_SOURCES, json!({"harness":"opencode2","limit":2}));
+    let mut reply = management(&f, &list_request).await.unwrap();
     assert_eq!(reply["source"]["location"], json!(path));
     assert_eq!(reply["sessions"][0]["supported"], true);
+    assert_eq!(reply["sessions"][1]["supported"], true);
+
+    let install_request = request(
+        app::INSTALL,
+        json!({"request_key":"sample-old-converter", "import_id":"sample-old-converter",
+               "tag_floor":100, "source":{"harness":"opencode2","session":reply["sessions"][1]["session"]}}),
+    );
+    let refused = management(&f, &install_request).await.unwrap_err();
+    assert_eq!(refused.code, "unsupported");
     assert_eq!(
-        reply["sessions"][1]["unsupported"],
-        json!({"code":"unproven_version","entry":null})
+        refused.detail,
+        Some(json!({"code":"unproven_version","entry":null}))
     );
     reply["source"]["location"] = json!("/home/example/.local/share/opencode/opencode.db");
     let mut recording = Recording::new();
-    record_json(&mut recording, "opencode2-list-sources.request.json", &op);
+    record_json(
+        &mut recording,
+        "opencode2-list-sources.request.json",
+        &list_request,
+    );
     record_json(
         &mut recording,
         "opencode2-list-sources.reply.json",
         &json!({"result":reply}),
     );
-    let vectors =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-converted-v1");
-    publish_or_check(
-        &vectors,
-        recording,
-        "THALAMUS_TEST_IMPORT_CONVERTED_SAMPLES_DIR",
+    record_json(
+        &mut recording,
+        "opencode2-install.request.json",
+        &install_request,
     );
+    record_json(
+        &mut recording,
+        "opencode2-install.reply.json",
+        &json!({"error":refused}),
+    );
+    let vectors =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-converted-v2");
+    publish_or_check(&vectors, recording, "THALAMUS_TEST_IMPORT_CONVERTED_V2_DIR");
     fs::write(root.join("checked"), []).unwrap();
 }

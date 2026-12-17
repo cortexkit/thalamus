@@ -7,4 +7,4 @@ pub mod list;
 pub mod store;
 pub mod view;
 
-pub use store::MIGRATIONS;
+pub use store::{MIGRATIONS, PREPARE_MIGRATIONS};

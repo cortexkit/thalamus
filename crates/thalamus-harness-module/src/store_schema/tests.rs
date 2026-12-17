@@ -35,7 +35,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_retirement_erase', 'thalamus_delivery_session_index',
                                   'thalamus_import', 'thalamus_budget_release', 'thalamus_held_steps',
                                   'thalamus_payer_pending_run', 'thalamus_block_order',
-                                  'thalamus_stopped_steps', 'thalamus_submit_call_index')
+                                  'thalamus_stopped_steps', 'thalamus_submit_call_index',
+                                  'thalamus_import_prepare')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -110,6 +111,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_block_order".into(), 1),
         ("thalamus_stopped_steps".into(), 1),
         ("thalamus_submit_call_index".into(), 1),
+        ("thalamus_import_prepare".into(), 1),
     ])
 }
 
@@ -204,6 +206,81 @@ fn submit_call_indexes_adopt_existing_rows_and_allow_rollback_writes() {
                 )?;
                 assert!(found, "{session}");
             }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn import_prepare_chain_allows_the_previous_build_to_open_and_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let descriptor = serde_json::from_value(tests::ack(&path).storage.unwrap()).unwrap();
+    let store = crate::removals::open(&descriptor).unwrap();
+    let chain = "thalamus_import_prepare";
+    let previous = crate::store_schema::CHAINS
+        .iter()
+        .filter(|(name, _)| *name != chain);
+    assert_eq!(
+        previous.clone().count() + 1,
+        crate::store_schema::CHAINS.len()
+    );
+    for (name, migrations) in previous.clone() {
+        thalamus_high_water::restore_install::apply(&store, name, migrations).unwrap();
+    }
+    let versions_before = store.with_read(|conn| Ok(versions(conn))).unwrap();
+    let schema_before = store.with_read(|conn| Ok(stored_schema(conn))).unwrap();
+    crate::store_schema::migrate(&store).unwrap();
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO thalamus_import_preparation
+                 (prepare_id, request_key, request_digest, import_id, harness, session, tag_floor, state)
+                 VALUES ('prep_a', 'prepare', 'digest', 'import', 'pi', 'chat', 1, 'preparing')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    // The previous build opens the upgraded store with only the chains it knows and
+    // keeps writing its own import tables; the preparation table is left alone.
+    let rollback = crate::removals::open(&descriptor).unwrap();
+    for (name, migrations) in previous {
+        thalamus_high_water::restore_install::apply(&rollback, name, migrations).unwrap();
+    }
+    rollback
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO thalamus_import_claim
+                 (harness, session, request_key, request_digest, session_ref_new, phase)
+                 VALUES ('pi', 'other', 'install', 'digest', 'destination', 'claimed')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO thalamus_import_receipt VALUES ('import.install', 'k', 'd', '{}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rollback
+        .with_read(|conn| {
+            let mut found = versions(conn);
+            assert_eq!(found.remove(chain), Some(1));
+            assert_eq!(found, versions_before);
+            let kept: String = conn.query_row(
+                "SELECT state FROM thalamus_import_preparation WHERE prepare_id='prep_a'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(kept, "preparing");
+            let schema: Vec<_> = stored_schema(conn)
+                .into_iter()
+                .filter(|(_, name, _)| !name.starts_with("thalamus_import_preparation"))
+                .collect();
+            assert_eq!(schema, schema_before);
             Ok(())
         })
         .unwrap();
@@ -379,6 +456,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_block_order");
     previous.remove("thalamus_stopped_steps");
     previous.remove("thalamus_submit_call_index");
+    previous.remove("thalamus_import_prepare");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -497,6 +575,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_tool_call_prune",
             "runner_move_freeze_cut",
             "runner_move_receive_cut",
+            "thalamus_import_preparation_due",
+            "thalamus_import_preparation_live",
             "harness_runner_budget_release",
             "harness_runner_held_step",
             "harness_runner_imported_display",
@@ -518,6 +598,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "thalamus_block_order",
             "thalamus_import_claim",
             "thalamus_import_installed",
+            "thalamus_import_preparation",
             "thalamus_import_range",
             "thalamus_import_receipt",
             "runner_retirement_erase_before_activation",

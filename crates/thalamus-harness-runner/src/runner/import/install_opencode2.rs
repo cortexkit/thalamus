@@ -124,6 +124,55 @@ fn read_error(error: crate::Error) -> Refusal {
     }
 }
 
+// Old converter fields can occur anywhere in the history. Check all candidate
+// rows in the install snapshot, stopping at the first match. json_type tells a
+// missing key apart from a present JSON null.
+const OLD_CONVERTER_SHAPE_QUERY: &str = "
+    SELECT EXISTS (
+        SELECT 1 FROM session_message
+        WHERE session_id = ?1 AND type = 'compaction' AND CASE
+            WHEN json_valid(data) THEN json_type(data, '$.recent') IS NOT NULL
+            ELSE 1 END
+        UNION ALL
+        SELECT 1 FROM session_message AS message
+        WHERE session_id = ?1 AND type = 'assistant' AND CASE
+            WHEN json_valid(data) THEN EXISTS (
+                SELECT 1 FROM json_each(message.data, '$.content') AS part
+                WHERE CASE WHEN part.type = 'object' THEN
+                    CASE json_extract(part.value, '$.type')
+                        WHEN 'text' THEN json_type(part.value, '$.state') IS NOT NULL
+                        WHEN 'reasoning' THEN json_type(part.value, '$.state') IS NOT NULL
+                        WHEN 'tool' THEN json_type(part.value, '$.providerState') IS NOT NULL
+                    END END
+            ) ELSE 1 END
+        UNION ALL
+        SELECT 1 FROM session_part
+        WHERE session_id = ?1 AND type IN ('text', 'reasoning', 'tool') AND CASE
+            WHEN json_valid(data) THEN
+                CASE WHEN type = 'tool' THEN json_type(data, '$.providerState') IS NOT NULL
+                    ELSE json_type(data, '$.state') IS NOT NULL END
+            ELSE 1 END
+    )";
+
+fn classify(
+    conn: &Connection,
+    native: &str,
+    writer_version: Option<&str>,
+) -> Result<Family, Refusal> {
+    let family = opencode2::candidate_family(writer_version)
+        .ok_or_else(|| unsupported(opencode2::unproven_version()))?;
+    if let Family::Converted = family {
+        let old_shape: bool = conn
+            .prepare_cached(OLD_CONVERTER_SHAPE_QUERY)
+            .and_then(|mut query| query.query_row([native], |row| row.get(0)))
+            .map_err(host_unavailable)?;
+        if old_shape {
+            return Err(unsupported(opencode2::unproven_version()));
+        }
+    }
+    Ok(family)
+}
+
 fn capture(
     conn: &Connection,
     hosts: &dyn MoveHosts,
@@ -134,9 +183,7 @@ fn capture(
     let row = header(&tx, native)
         .map_err(host_unavailable)?
         .ok_or_else(not_found)?;
-    let family = opencode2::classify(&tx, native, row.0.as_deref())
-        .map_err(host_unavailable)?
-        .ok_or_else(|| unsupported(opencode2::unproven_version()))?;
+    let family = classify(&tx, native, row.0.as_deref())?;
     let stamp = fingerprint(&tx, native, row).map_err(host_unavailable)?;
     let (folder, info) = tx
         .query_row("SELECT * FROM session_v2 WHERE id=?1", [native], info)

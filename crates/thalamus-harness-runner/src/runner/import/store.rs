@@ -62,6 +62,13 @@ CREATE TABLE thalamus_import_range (
 ",
 }];
 
+/// Preparations live in their own chain, so a build without them can still open and
+/// write the store; it ignores the table and the receipts of `import.prepare`.
+pub const PREPARE_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("prepare.sql"),
+}];
+
 pub fn admitted_refs(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut statement = conn.prepare(
         "SELECT i.session_ref_new FROM thalamus_import_installed i
@@ -153,6 +160,9 @@ pub(super) fn key_conflicts(
             UNION ALL
             SELECT 1 FROM thalamus_import_claim
             WHERE ?1 = 'import.install' AND request_key = ?2 AND request_digest <> ?3
+            UNION ALL
+            SELECT 1 FROM thalamus_import_preparation
+            WHERE ?1 = 'import.prepare' AND request_key = ?2 AND request_digest <> ?3
         )",
         params![op, key, digest],
         |row| row.get(0),

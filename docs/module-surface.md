@@ -577,20 +577,23 @@ and version 3 Pi journals with entry types known to Pi 1.10.0 (unchanged from 1.
 1.9.0 and 1.9.1).
 
 Import also supports main chats with a stable OpenCode `1.x` writer version after
-OpenCode has converted them into its 2.x tables. Both list and install check the
-stored chat for shapes written only by converters before 2.1.0: compaction tails
-at top-level `recent` rather than `metadata.recent`, `state` on text or reasoning
-parts, or `providerState` on tool parts rather than `native`. A chat with any of
-these fields is refused as `unproven_version`. `writer_version` still reports the
-original writer, not the converter. The check does not convert an OpenCode 1
-database or identify which converter wrote the chat. Older history in the hosted
-session follows Magic Context's import view; OpenCode's legacy built-in-tool notice
-is retained in storage but does not apply to the hosted model request.
+OpenCode has converted them into its 2.x tables. Listing marks these chats
+`supported: true` based on the writer version, without checking transcript shapes.
+Install checks the whole chat before copying it. It refuses shapes written by
+converters before 2.1.0: top-level compaction `recent`, `state` on text or reasoning
+parts, or `providerState` on tool parts. In that case, install returns `unsupported`
+with detail code `unproven_version`, and no chat is installed. `writer_version`
+reports the original writer, not the converter. The check does not convert an
+OpenCode 1 database or identify which converter wrote the chat. Older history in
+the hosted session follows Magic Context's import view; OpenCode's legacy built-in-tool
+notice is retained in storage but does not apply to the hosted model request.
 
 | Operation | Who can call it | What it does |
 |---|---|---|
-| `import.list_sources` | Magic Context or the operator | Lists `opencode2` or `pi` chats, newest first. It says whether each chat can be imported and whether it is already installed. An `after` cursor continues the listing; `limit` is 1–500 (default 200). For Pi, `source.skipped` counts regular `.jsonl` files without a readable session header and id. Files with other extensions, directories and symlinks do not increment it. |
-| `import.install` | prefrontal | Copies one chat into Thalamus, preserving OpenCode's session, message and part ids or Pi's journal bytes. It returns the new route and session reference, a list id with the list's byte count and SHA-256, and the highest number assigned to a history part. Numbering starts just above `tag_floor`; `tag_highest` is `null` if nothing was numbered. |
+| `import.list_sources` | Magic Context or the operator | Lists `opencode2` or `pi` chats, newest first, with their import eligibility and installed status. Eligibility for converted OpenCode chats is provisional until install checks the stored shapes. An `after` cursor continues the listing; `limit` is 1–500 (default 200). For Pi, `source.skipped` counts regular `.jsonl` files without a readable session header and id. Files with other extensions, directories and symlinks do not increment it. |
+| `import.prepare` | prefrontal | Reads and checks one chat exactly as install does and seals the result in private staging, without writing the destination. Call it with `request_key`, `import_id`, `source` and `tag_floor` before creating anything for the import. It returns `prepared.prepare_id` (`prep_` and 64 lowercase hex digits) and `prepared.expires_at_ms` (UTC epoch milliseconds, one hour after the snapshot was sealed). It refuses as install does (`unsupported` with the same detail, `not_found`, `already_installed`); those refusals are kept as the reply to that key. A second preparation of a source whose earlier one is still unused and unexpired, or any concurrent work on that source, is refused `busy`. |
+| `import.discard` | prefrontal | Releases an unused preparation by `prepare_id`. It returns `discarded: true` for an unused, expired, already discarded or unknown id, and `discarded: false` once an install has taken the preparation, which it never undoes. |
+| `import.install` | prefrontal | Copies one chat into Thalamus, preserving OpenCode's session, message and part ids or Pi's journal bytes. It returns the new route and session reference, a list id with the list's byte count and SHA-256, and the highest number assigned to a history part. Numbering starts just above `tag_floor`; `tag_highest` is `null` if nothing was numbered. With `prepare_id` it publishes that preparation's sealed snapshot and never reads the source again; `import_id`, `source` and `tag_floor` must equal the prepare request's (`prepare_mismatch` otherwise), an expired, discarded or unknown id is refused `prepare_gone`. A retry with the same `request_key` replays its stored reply first. Another key naming an id that an install already took gets `busy` while that install is unfinished, `already_installed` once it has installed the chat, and `prepare_gone` after it was refused for good. Without the field it reads the source itself, the flow of earlier builds; `null` is invalid. |
 | `harness_move.list_page` | Magic Context | On the management surface, reads the installed chat's list by `list_id`, byte `offset` and `limit`. The list gives each mapped message's id, ordinal and numbered part positions. Magic Context checks the assembled bytes against the byte count and SHA-256 from install. This does not require a bound session and does not serve harness-switch lists on the management surface. |
 | `import.install_view` | prefrontal | Saves the view that Magic Context prepared for the installed chat, with or without a cut. `tag_checkpoint` must match `tag_highest`, or `tag_floor` if no parts were numbered. |
 
@@ -600,10 +603,27 @@ Host start refuses to proceed before a view is saved and applies it before histo
 numbered. After a lost install or install-view reply, retry the same request with the
 same `request_key`; do not reuse the key for a different request.
 
-See the [converted-chat listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v1/),
+Prefrontal prepares before it creates anything for an import: `import.prepare`, then,
+only if that succeeds, the new head and its scope, then `import.install` with the
+`prepare_id`, a different `request_key`, and the same `import_id`, `source` and
+`tag_floor`. On a timeout, lost reply or `busy`, retry the same operation with the same
+key. On `unsupported`, stop before creating anything. After `prepare_gone`, or to retry
+explicitly, prepare again with fresh keys for both operations; never fall back to an
+install without `prepare_id`. Discard an unused preparation on stop or cancellation.
+Once an install has taken a preparation its retries finish the same snapshot, even
+after the preparation's expiry, and a replayed install reply is answered before the
+expiry is checked. Unused preparations are cleaned up a few minutes after they expire.
+A preparation's private copy is removed once its install commits or is refused for
+good; a removal that fails is retried by a later cleanup pass. Once an install has taken a
+preparation, a sealed copy that fails its checksum check makes each retry answer
+`unavailable` without writing anything; this is not recovered automatically.
+
+See the [converted-chat listing and install examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v2/),
 the [v2.3 listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.3/)
 and [v2.2 recorded install, list and view examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.2/recorded/)
 for the approved request and reply shapes, captured from Thalamus's handlers. The
+[converted-chat v1 examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v1/)
+are historical: listing no longer performs the old-shape check. The
 [v1 examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v1/)
 are historical: their lists predate `parts`, `source_parts` and Pi row metadata.
 

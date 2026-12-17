@@ -65,6 +65,7 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("thalamus_import_claim", NotMoved("local import staging"), Local),
         ("thalamus_import_installed", NotMoved("local import records and files"), Local),
         ("thalamus_import_range", NotMoved("local import numbering ranges"), Local),
+        ("thalamus_import_preparation", NotMoved("local import preparations"), Local),
         ("runner_move_receive", Refused("a staged computer import"), Local),
         (
             "runner_move_freeze",
