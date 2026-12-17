@@ -228,8 +228,14 @@ fn import_prepare_chain_allows_the_previous_build_to_open_and_install() {
     for (name, migrations) in previous.clone() {
         thalamus_high_water::restore_install::apply(&store, name, migrations).unwrap();
     }
+    // The first fenced write creates cortexkit_fence even on the previous build.
+    // Take the baseline after that write so it measures only the import migration.
+    store.with_conn_fenced(|_| Ok(())).unwrap();
     let versions_before = store.with_read(|conn| Ok(versions(conn))).unwrap();
     let schema_before = store.with_read(|conn| Ok(stored_schema(conn))).unwrap();
+    assert!(schema_before
+        .iter()
+        .any(|(_, name, _)| name == "cortexkit_fence"));
     crate::store_schema::migrate(&store).unwrap();
     store
         .with_conn_fenced(|tx| {
