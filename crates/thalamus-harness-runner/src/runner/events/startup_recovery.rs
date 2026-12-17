@@ -32,12 +32,12 @@ impl Runner {
             .recovery
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .scan_needed;
+            .scan_needed();
         if scan {
             let refs = self.store.session_refs()?;
             let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
             state.pending.extend(refs);
-            state.scan_needed = false;
+            state.scan = RecoveryScan::Complete;
             drop(state);
             self.recovery_changed.notify_waiters();
         }

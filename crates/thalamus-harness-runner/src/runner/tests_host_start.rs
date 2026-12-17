@@ -436,3 +436,40 @@ async fn recovery_retries_a_transient_relaunch_failure_after_backoff() {
     assert_eq!(f.runner.recovery_status()["pending"], json!([]));
     assert!(f.runner.recovery_ready(&reference).is_ok());
 }
+
+#[tokio::test]
+async fn background_recovery_scans_at_start_and_explicit_recovery_scans_again() {
+    let mut f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    f.call(&binding, "session.send", send("work on it", "first"))
+        .await
+        .unwrap();
+    f.restart();
+
+    let resumes = || {
+        f.store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM harness_runner_event
+                     WHERE session_ref=?1 AND json_extract(event,'$.event')='resume'",
+                    [&reference],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(f.runner.recovery_status()["scanning"], false);
+    assert_eq!(resumes(), 0);
+
+    let background = f.runner.background_recovery();
+    assert_eq!(f.runner.recovery_status()["scanning"], true);
+    assert!(f.runner.recovery_ready(&reference).is_err());
+    background.await;
+    assert_eq!(resumes(), 1);
+    assert!(f.runner.recovery_ready(&reference).is_ok());
+
+    f.runner.recover().await.unwrap();
+    assert_eq!(resumes(), 2);
+    assert!(f.runner.recovery_ready(&reference).is_ok());
+}
