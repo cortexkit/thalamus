@@ -138,6 +138,36 @@ impl<'a> Chat<'a> {
         rows: &'a [Row<'a>],
         message_count: usize,
     ) -> Self {
+        Self::install_with(
+            runner,
+            folder,
+            harness,
+            native,
+            rows,
+            message_count,
+            |source| {
+                if harness == "opencode2" {
+                    let written = source["writer_version"].as_str().unwrap_or_default();
+                    assert!(
+                        super::list::classify_opencode2(Some(written)).is_ok(),
+                        "{source}"
+                    );
+                }
+            },
+        )
+        .await
+        .0
+    }
+
+    async fn install_with(
+        runner: &Runner,
+        folder: &Path,
+        harness: &str,
+        native: &'a str,
+        rows: &'a [Row<'a>],
+        message_count: usize,
+        check_source: impl FnOnce(&Value),
+    ) -> (Self, Value) {
         let listed = management(
             runner,
             "magic-context",
@@ -154,14 +184,7 @@ impl<'a> Chat<'a> {
             .unwrap_or_else(|| panic!("missing {native}: {listed}"));
         assert_eq!(source["supported"], true, "{source}");
         assert_eq!(source["message_count"], message_count, "{source}");
-        if harness == "opencode2" {
-            // The writer is the source server, any release import accepts.
-            let written = source["writer_version"].as_str().unwrap_or_default();
-            assert!(
-                super::list::classify_opencode2(Some(written)).is_ok(),
-                "{source}"
-            );
-        }
+        check_source(source);
         let reply = management(
             runner,
             "prefrontal-core",
@@ -212,13 +235,16 @@ impl<'a> Chat<'a> {
             installed["tag_highest"],
             json!((highest != FLOOR).then_some(highest))
         );
-        Self {
-            binding,
-            reference,
-            native,
-            rows,
-            highest,
-        }
+        (
+            Self {
+                binding,
+                reference,
+                native,
+                rows,
+                highest,
+            },
+            list,
+        )
     }
 
     async fn start(&self, runner: &Runner, mc: &Mc, cut: usize, drop: Option<(&str, &str)>) {

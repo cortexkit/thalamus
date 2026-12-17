@@ -3,7 +3,10 @@ use super::{
     ListPart, MoveHosts, PartList, Refusal, Snapshot,
 };
 use crate::{
-    agent_streams::records::record, host_db, neutral::opencode2::omitted, runner::import::list,
+    agent_streams::records::record,
+    host_db,
+    neutral::opencode2::omitted,
+    runner::import::list::opencode2::{self, Family},
 };
 use cortexkit_role_compaction::{part::Seal, read::Entry};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -23,7 +26,7 @@ pub(super) fn resolve(location: &Path, root: &Path) -> Result<PathBuf, Refusal> 
             ErrorKind::NotFound => not_found(),
             _ => host_unavailable(error),
         })?;
-    if list::opencode2::is_own_database(&path, root) {
+    if opencode2::is_own_database(&path, root) {
         return Err(not_found());
     }
     Ok(path)
@@ -131,7 +134,9 @@ fn capture(
     let row = header(&tx, native)
         .map_err(host_unavailable)?
         .ok_or_else(not_found)?;
-    list::classify_opencode2(row.0.as_deref()).map_err(unsupported)?;
+    let family = opencode2::classify(&tx, native, row.0.as_deref())
+        .map_err(host_unavailable)?
+        .ok_or_else(|| unsupported(opencode2::unproven_version()))?;
     let stamp = fingerprint(&tx, native, row).map_err(host_unavailable)?;
     let (folder, info) = tx
         .query_row("SELECT * FROM session_v2 WHERE id=?1", [native], info)
@@ -143,12 +148,17 @@ fn capture(
     let mut source = Source {
         split_ordinals: HashMap::new(),
         model: info["model"].clone(),
-        modern_attachments: stamp
-            .version
-            .as_deref()
-            .and_then(|version| version.strip_prefix("2.4."))
-            .and_then(|patch| patch.parse::<u64>().ok())
-            .is_some_and(|patch| patch >= 6),
+        modern_attachments: match family {
+            // The converter stores data-URL images as inline files, without an
+            // @file label that could take a separate position in the draft.
+            Family::Converted => true,
+            Family::Native => stamp
+                .version
+                .as_deref()
+                .and_then(|version| version.strip_prefix("2.4."))
+                .and_then(|patch| patch.parse::<u64>().ok())
+                .is_some_and(|patch| patch >= 6),
+        },
     };
     let values = messages(&tx, hosts, native, &mut out, &mut source.split_ordinals)?;
     out.write_all(b"],\"location\":").map_err(internal)?;

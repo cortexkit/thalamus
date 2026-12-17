@@ -29,7 +29,7 @@ const SCHEMA: &str = "
 #[test]
 fn import_list_opencode_classifies_by_proven_release() {
     for version in ["2.4.0", "2.4.6", "2.5.0", "2.5.12"] {
-        assert!(classify(Some(version)).is_ok(), "{version}");
+        assert!(classify_native(Some(version)).is_ok(), "{version}");
     }
     for version in [
         None,
@@ -38,7 +38,7 @@ fn import_list_opencode_classifies_by_proven_release() {
         Some("2.5."),
         Some("2.6.0"),
     ] {
-        assert!(classify(version).is_err(), "{version:?}");
+        assert!(classify_native(version).is_err(), "{version:?}");
     }
 }
 

@@ -10,6 +10,9 @@ use crate::{
 };
 use std::{collections::BTreeMap, fs, net::TcpListener, path::PathBuf, sync::Arc};
 
+#[cfg(target_os = "linux")]
+mod converted;
+
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=";
 const CREATED_MS: u64 = 1_780_000_000_000;

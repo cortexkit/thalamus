@@ -862,3 +862,69 @@ async fn import_record_listing_samples_v2_3() {
     publish_or_check(recorded, recording, "THALAMUS_TEST_IMPORT_SAMPLES_V2_3_DIR");
     fs::write(root.join("checked"), []).unwrap();
 }
+
+#[tokio::test]
+async fn import_record_converted_listing_samples_v1() {
+    const CHILD: &str = "THALAMUS_TEST_IMPORT_CONVERTED_CHILD";
+    let Some(root) = std::env::var_os(CHILD) else {
+        let isolated = tempfile::tempdir().unwrap();
+        let root = isolated.path();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::import_record_converted_listing_samples_v1");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, root)
+            .env("HOME", root)
+            .env("XDG_DATA_HOME", root)
+            .status()
+            .unwrap();
+        assert!(status.success() && root.join("checked").is_file());
+        return;
+    };
+    let root = Path::new(&root);
+    let path = root.join("opencode/opencode.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(crate::opencode2::stored_media::TEST_SCHEMA)
+        .unwrap();
+    conn.execute_batch(r#"
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT,
+            time_created INTEGER, time_updated INTEGER, version TEXT
+        );
+        INSERT INTO session_v2 VALUES
+            ('ses_00000000000000000000000000000001', NULL, 'Review the example',
+            '/home/example/work/sample', 1796723000000, 1796724000000, '1.19.6'),
+            ('ses_00000000000000000000000000000002', NULL, 'Read the example',
+            '/home/example/work/sample', 1796723000000, 1796723000000, '1.2.21');
+        INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES
+            ('msg_demo_new','ses_00000000000000000000000000000001','assistant',0,
+            1796723000000,1796724000000,'{"content":[{"type":"text","text":"Example","native":{}}]}'),
+            ('msg_demo_old','ses_00000000000000000000000000000002','assistant',0,
+            1796723000000,1796723000000,'{"content":[{"type":"text","text":"Example","state":{}}]}');
+    "#).unwrap();
+    let op = request(app::LIST_SOURCES, json!({"harness":"opencode2","limit":2}));
+    let mut reply = management(&fixture_for("opencode2"), &op).await.unwrap();
+    assert_eq!(reply["source"]["location"], json!(path));
+    assert_eq!(reply["sessions"][0]["supported"], true);
+    assert_eq!(
+        reply["sessions"][1]["unsupported"],
+        json!({"code":"unproven_version","entry":null})
+    );
+    reply["source"]["location"] = json!("/home/example/.local/share/opencode/opencode.db");
+    let mut recording = Recording::new();
+    record_json(&mut recording, "opencode2-list-sources.request.json", &op);
+    record_json(
+        &mut recording,
+        "opencode2-list-sources.reply.json",
+        &json!({"result":reply}),
+    );
+    let vectors =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-converted-v1");
+    publish_or_check(
+        &vectors,
+        recording,
+        "THALAMUS_TEST_IMPORT_CONVERTED_SAMPLES_DIR",
+    );
+    fs::write(root.join("checked"), []).unwrap();
+}

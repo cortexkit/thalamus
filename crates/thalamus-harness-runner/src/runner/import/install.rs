@@ -670,9 +670,8 @@ pub fn prepare(
         check,
     } = match dest.harness {
         "pi" => pi::snapshot(hosts, location, native, &image)?,
-        // Only OpenCode 2.4.x and 2.5.x sources are admitted. If a writer version whose rows
-        // the import route normalizes (such as 2.0.x) is admitted, the sealed part
-        // digests must instead come from the installed rows.
+        // Numbered parts are sealed from the source snapshot. Only admit shapes that
+        // the destination preserves without normalizing their part contents.
         _ => opencode2::snapshot(hosts, location, root, native, &image)?,
     };
     let known = import_known(dest.harness, &mut rows.values).map_err(map_error)?;

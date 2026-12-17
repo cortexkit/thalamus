@@ -11,7 +11,7 @@ pub mod opencode2;
 #[path = "list_pi.rs"]
 pub mod pi;
 
-pub use opencode2::classify as classify_opencode2;
+pub use opencode2::classify_native as classify_opencode2;
 pub(crate) use pi::classify as classify_pi;
 
 #[derive(Serialize)]

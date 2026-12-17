@@ -1,6 +1,6 @@
 use super::{
-    classify_opencode2, clean_title, nonnegative_integer, source_root, text_content, Code, Cursor,
-    Page, Session, State, Subagent, Unsupported,
+    clean_title, nonnegative_integer, source_root, text_content, Code, Cursor, Page, Session,
+    State, Subagent, Unsupported,
 };
 use crate::{host_db, runner::host::ServerRole};
 use rusqlite::OptionalExtension;
@@ -120,10 +120,9 @@ fn sessions(
     // SQLite's timestamps are signed. Every stored row is older than a cursor above i64::MAX.
     let time = after.and_then(|(time, _)| i64::try_from(time).ok());
     let id = after.map(|(_, id)| id);
-    let mut stmt = conn.prepare(PAGE_QUERY)?;
+    let tx = conn.unchecked_transaction()?;
+    let mut stmt = tx.prepare(PAGE_QUERY)?;
     let rows = stmt.query_map((time, id, i64::from(limit) + 1), |row| {
-        let writer_version: Option<String> = row.get(5)?;
-        let unsupported = classify_opencode2(writer_version.as_deref()).err();
         Ok(Session {
             session: row.get(0)?,
             title: row
@@ -134,19 +133,22 @@ fn sessions(
             folder: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
             created_at_ms: nonnegative_integer(row, 3)?,
             updated_at_ms: nonnegative_integer(row, 4)?,
-            writer_version,
+            writer_version: row.get(5)?,
             message_count: nonnegative_integer(row, 6)?,
             subagent: Subagent::No,
-            supported: unsupported.is_none(),
-            unsupported,
+            supported: true,
+            unsupported: None,
             installed: None,
         })
     })?;
     let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    // The extra row only signals another page; it does not need a fallback title.
+    // The extra row only signals another page. Probe storage shapes only for returned chats.
     for row in rows.iter_mut().take(usize::from(limit)) {
+        if classify(&tx, &row.session, row.writer_version.as_deref())?.is_none() {
+            row.refuse(unproven_version());
+        }
         if row.title.is_empty() {
-            row.title = first_user_text(conn, &row.session)?
+            row.title = first_user_text(&tx, &row.session)?
                 .as_deref()
                 .and_then(clean_title)
                 .unwrap_or_default();
@@ -160,17 +162,84 @@ fn sessions(
 /// family is admitted; a prerelease or another release is refused as unproven.
 const PROVEN_RELEASES: [&str; 2] = ["2.4.", "2.5."];
 
-pub fn classify(writer_version: Option<&str>) -> Result<(), Unsupported> {
-    let supported = writer_version.is_some_and(|version| {
+pub fn classify_native(writer_version: Option<&str>) -> Result<(), Unsupported> {
+    if writer_version.is_some_and(|version| {
         PROVEN_RELEASES.iter().any(|release| {
             version.strip_prefix(release).is_some_and(|patch| {
                 !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit())
             })
         })
-    });
-    if supported {
+    }) {
         Ok(())
     } else {
-        Err(Unsupported::whole_session(Code::UnprovenVersion))
+        Err(unproven_version())
     }
+}
+
+pub(in crate::runner::import) fn unproven_version() -> Unsupported {
+    Unsupported::whole_session(Code::UnprovenVersion)
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::runner::import) enum Family {
+    Native,
+    Converted,
+}
+
+fn stable_open_code_1(version: &str) -> bool {
+    let Some((minor, patch)) = version.strip_prefix("1.").and_then(|v| v.split_once('.')) else {
+        return false;
+    };
+    [minor, patch].into_iter().all(|component| {
+        !component.is_empty()
+            && component.bytes().all(|byte| byte.is_ascii_digit())
+            && (component == "0" || !component.starts_with('0'))
+    })
+}
+
+// Only inspect the row types that can carry the old fields. SQLite can stop at the
+// first match and never returns transcript data to the listing or install caller.
+// json_type distinguishes an absent field from a present JSON null.
+const OLD_CONVERTER_SHAPE_QUERY: &str = "
+    SELECT EXISTS (
+        SELECT 1 FROM session_message
+        WHERE session_id = ?1 AND type = 'compaction' AND CASE
+            WHEN json_valid(data) THEN json_type(data, '$.recent') IS NOT NULL
+            ELSE 1 END
+        UNION ALL
+        SELECT 1 FROM session_message AS message
+        WHERE session_id = ?1 AND type = 'assistant' AND CASE
+            WHEN json_valid(data) THEN EXISTS (
+                SELECT 1 FROM json_each(message.data, '$.content') AS part
+                WHERE CASE WHEN part.type = 'object' THEN
+                    CASE json_extract(part.value, '$.type')
+                        WHEN 'text' THEN json_type(part.value, '$.state') IS NOT NULL
+                        WHEN 'reasoning' THEN json_type(part.value, '$.state') IS NOT NULL
+                        WHEN 'tool' THEN json_type(part.value, '$.providerState') IS NOT NULL
+                    END END
+            ) ELSE 1 END
+        UNION ALL
+        SELECT 1 FROM session_part
+        WHERE session_id = ?1 AND type IN ('text', 'reasoning', 'tool') AND CASE
+            WHEN json_valid(data) THEN
+                CASE WHEN type = 'tool' THEN json_type(data, '$.providerState') IS NOT NULL
+                    ELSE json_type(data, '$.state') IS NOT NULL END
+            ELSE 1 END
+    )";
+
+pub(in crate::runner::import) fn classify(
+    conn: &rusqlite::Connection,
+    session: &str,
+    writer_version: Option<&str>,
+) -> rusqlite::Result<Option<Family>> {
+    if classify_native(writer_version).is_ok() {
+        return Ok(Some(Family::Native));
+    }
+    if !writer_version.is_some_and(stable_open_code_1) {
+        return Ok(None);
+    }
+    let old_shape: bool = conn
+        .prepare_cached(OLD_CONVERTER_SHAPE_QUERY)?
+        .query_row([session], |row| row.get(0))?;
+    Ok((!old_shape).then_some(Family::Converted))
 }

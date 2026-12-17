@@ -557,9 +557,20 @@ Thalamus can copy a person's OpenCode 2 or Pi chat into a hosted session without
 changing the source. It reads OpenCode's `opencode/opencode.db` under `$XDG_DATA_HOME`
 (default `~/.local/share`) or Pi's `sessions/` under `$PI_CODING_AGENT_DIR`
 (default `~/.pi/agent`). The caller names the chat by harness and native session id,
-not by file path. Import supports main chats written by OpenCode 2.4.x and 2.5.x releases
+not by file path. Import supports main chats written by OpenCode 2.4.x and 2.5.x releases,
 and version 3 Pi journals with entry types known to Pi 1.10.0 (unchanged from 1.8.0,
 1.9.0 and 1.9.1).
+
+Import also supports main chats with a stable OpenCode `1.x` writer version after
+OpenCode has converted them into its 2.x tables. Both list and install check the
+stored chat for shapes written only by converters before 2.1.0: compaction tails
+at top-level `recent` rather than `metadata.recent`, `state` on text or reasoning
+parts, or `providerState` on tool parts rather than `native`. A chat with any of
+these fields is refused as `unproven_version`. `writer_version` still reports the
+original writer, not the converter. The check does not convert an OpenCode 1
+database or identify which converter wrote the chat. Older history in the hosted
+session follows Magic Context's import view; OpenCode's legacy built-in-tool notice
+is retained in storage but does not apply to the hosted model request.
 
 | Operation | Who can call it | What it does |
 |---|---|---|
@@ -574,7 +585,8 @@ Host start refuses to proceed before a view is saved and applies it before histo
 numbered. After a lost install or install-view reply, retry the same request with the
 same `request_key`; do not reuse the key for a different request.
 
-See the [v2.3 listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.3/)
+See the [converted-chat listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-converted-v1/),
+the [v2.3 listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.3/)
 and [v2.2 recorded install, list and view examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.2/recorded/)
 for the approved request and reply shapes, captured from Thalamus's handlers. The
 [v1 examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v1/)

@@ -14,6 +14,7 @@ use crate::runner::import::install::Destination;
 use crate::runner::import::install::Gate;
 use crate::runner::import::install::Prepared;
 use crate::runner::import::install::Reply;
+use crate::runner::import::list::opencode2::list;
 use crate::runner::move_hosts::MoveHosts;
 use crate::runner::Refusal;
 #[cfg(feature = "test-support")]
@@ -979,6 +980,137 @@ pub(crate) fn add_oc_row(
         params![id, OC_ID, kind, seq, data.to_string()],
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn import_opencode_refuses_old_converter_shapes_in_list_and_install() {
+    let rig = Rig::new();
+    let conn = opencode_source(&rig.location);
+    let code = json!({"code":"unproven_version","entry":null});
+    for (case, (version, kind, data, split)) in [
+        ("1.2.21", "compaction", json!({"recent":null}), false),
+        (
+            "1.18.35",
+            "assistant",
+            json!({"content":[{"type":"text","state":{}}]}),
+            false,
+        ),
+        (
+            "1.19.6",
+            "assistant",
+            json!({"content":[{"type":"reasoning","state":{}}]}),
+            false,
+        ),
+        (
+            "1.19.6",
+            "assistant",
+            json!({"content":[{"type":"tool","providerState":{}}]}),
+            false,
+        ),
+        (
+            "1.19.6",
+            "assistant",
+            json!({"content":[{"type":"text","state":{}}]}),
+            true,
+        ),
+        (
+            "1.19.6",
+            "assistant",
+            json!({"content":[{"type":"reasoning","state":{}}]}),
+            true,
+        ),
+        (
+            "1.19.6",
+            "assistant",
+            json!({"content":[{"type":"tool","providerState":{}}]}),
+            true,
+        ),
+        (
+            "2.3.2",
+            "user",
+            json!({"text":"Native but unproven"}),
+            false,
+        ),
+        ("1.19.6-beta", "user", json!({"text":"Prerelease"}), false),
+        ("1.19.", "user", json!({"text":"Empty patch"}), false),
+        ("1.19.6.1", "user", json!({"text":"Extra component"}), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conn.execute_batch("DELETE FROM session_part; DELETE FROM session_message;")
+            .unwrap();
+        conn.execute("UPDATE session_v2 SET version = ?1", [version])
+            .unwrap();
+        add_oc_row(
+            &conn,
+            1,
+            "msg_compatible",
+            "user",
+            json!({"text":"Ordinary prompt"}),
+            false,
+        );
+        add_oc_row(&conn, 2, "msg_checked", kind, data.clone(), split);
+        let context = format!("{version} {kind} {data} split={split}");
+        let page = serde_json::to_value(list(&rig.location, None, None, 1)).unwrap();
+        assert_eq!(page["sessions"][0]["supported"], false, "{context}");
+        assert_eq!(page["sessions"][0]["unsupported"], code, "{context}");
+        let refused = rig
+            .serve(request("opencode2", OC_ID, &format!("refused-{case}")))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "unsupported", "{context}");
+        assert_eq!(refused.detail.as_ref(), Some(&code), "{context}");
+    }
+    assert!(rig.hosts.posted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn import_opencode_rechecks_converted_shape_after_listing() {
+    let rig = Rig::new();
+    let conn = opencode_source(&rig.location);
+    conn.execute("UPDATE session_v2 SET version = '1.19.6'", [])
+        .unwrap();
+    add_oc_row(
+        &conn,
+        1,
+        "msg_compaction",
+        "compaction",
+        json!({"metadata":{"recent":["tail"]}}),
+        false,
+    );
+    add_oc_row(
+        &conn,
+        2,
+        "msg_part",
+        "assistant",
+        json!({"content":[
+            {"type":"text","text":"providerState and state are just prompt text","native":{}},
+            {"type":"reasoning","text":"think","native":{}},
+            {"type":"tool","state":{"status":"completed","input":{},"content":[]},"native":{}}
+        ]}),
+        false,
+    );
+    let page = serde_json::to_value(list(&rig.location, None, None, 1)).unwrap();
+    assert_eq!(page["sessions"][0]["writer_version"], "1.19.6");
+    assert_eq!(page["sessions"][0]["supported"], true);
+
+    // Keep the session header unchanged: install must check the rows it captures.
+    conn.execute(
+        "UPDATE session_message SET data = '{\"recent\":[]}' WHERE id = 'msg_compaction'",
+        [],
+    )
+    .unwrap();
+    let refused = rig
+        .serve(request("opencode2", OC_ID, "changed"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "unsupported");
+    assert_eq!(
+        refused.detail,
+        Some(json!({"code":"unproven_version","entry":null}))
+    );
+    assert!(rig.hosts.posted.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
