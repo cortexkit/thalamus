@@ -1108,15 +1108,20 @@ async fn real_antigravity_admits_plan_named_readers() {
     assert!(!module.runner.poll(&mut subscription).unwrap().is_empty());
 
     // A reader is not a sender.
-    let refused = Box::pin(module.runner.dispatch(
-        &reader,
-        json!({"method": "session.send", "params": {"send_id": "reader", "prompt": "hi"}})
-            .to_string()
-            .as_bytes(),
-    ))
+    let refused = Box::pin(
+        module.runner.dispatch(
+            &reader,
+            json!({"method": "session.send", "params": {"send_id": "reader", "prompt": "hi"}})
+                .to_string()
+                .as_bytes(),
+        ),
+    )
     .await
     .expect_err("a reader sent");
-    assert_eq!(refused.code, cortexkit_role_llm_runner::errors::SCOPE_OWNER_MISMATCH);
+    assert_eq!(
+        refused.code,
+        cortexkit_role_llm_runner::errors::SCOPE_OWNER_MISMATCH
+    );
 
     // A module the plan doesn't name reads nothing, and learns nothing of the owner.
     let mut refusal = None;
@@ -1137,12 +1142,13 @@ async fn real_antigravity_admits_plan_named_readers() {
         assert_eq!(refused.detail, None, "{request}");
         refusal.get_or_insert(json!({"request": request, "error": refused}));
     }
-    let refused = module
+    let Err(refused) = module
         .runner
         .subscribe(&stranger, &json!({"from": "start"}))
         .await
-        .err()
-        .expect("a module the plan doesn't name subscribed");
+    else {
+        panic!("a module the plan doesn't name subscribed");
+    };
     assert_eq!(
         refused.code,
         cortexkit_role_llm_runner::errors::SCOPE_OWNER_MISMATCH

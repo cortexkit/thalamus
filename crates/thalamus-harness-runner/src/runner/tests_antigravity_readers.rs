@@ -79,12 +79,13 @@ async fn an_antigravity_plan_admits_its_named_readers_and_no_one_else() {
         );
         assert_eq!(refused.detail, None, "{method} {params}");
     }
-    let refused = f
+    let Err(refused) = f
         .runner
         .subscribe(&stranger, &json!({"from": "start"}))
         .await
-        .err()
-        .expect("a module the plan doesn't name subscribed");
+    else {
+        panic!("a module the plan doesn't name subscribed");
+    };
     assert_eq!(refused.code, errors::SCOPE_OWNER_MISMATCH);
 
     // The Antigravity describe tells readers so.
