@@ -1175,7 +1175,10 @@ fn disable_automations(settings: &mut serde_json::Value, version: &str) {
     settings["experimental"] = serde_json::json!({"automations": false});
     // OpenCode 2.4 and later default automations on and ignore the old switch. Earlier
     // versions do not recognize the top-level key.
-    if version.starts_with("2.4.") || matches!(version, "2.5.0" | "2.5.1") || pins_inline_media(version) {
+    if version.starts_with("2.4.")
+        || matches!(version, "2.5.0" | "2.5.1")
+        || pins_inline_media(version)
+    {
         settings["automations"] = serde_json::json!(false);
     }
 }
