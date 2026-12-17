@@ -445,8 +445,19 @@ impl AntigravityHost {
                     .is_some_and(|turn| idx > turn.floor && turn.ending().is_none())
                 {
                     // While a turn still writes its current model/tool row, do not
-                    // claim that its transient digest has become history.
-                    if body["kind"] == "tool" && !matches!(body["status"].as_u64(), Some(3 | 4)) {
+                    // claim that its transient digest has become history. The agent
+                    // rewrites a model row in place as its reply streams, and a stored
+                    // row that later changes reads as a rewrite of the session's
+                    // history; the streaming words reach readers as live events instead.
+                    if body["kind"] == "tool"
+                        && !matches!(
+                            body["status"].as_u64(),
+                            Some(history::STEP_DONE | history::STEP_INVALID)
+                        )
+                    {
+                        break;
+                    }
+                    if body["kind"] == "model" && !history::written(&body) {
                         break;
                     }
                     if body["kind"] == "prompt"

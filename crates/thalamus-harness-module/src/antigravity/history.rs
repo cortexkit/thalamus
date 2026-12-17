@@ -325,9 +325,31 @@ fn body(idx: i64, payload: &[u8], decoder: &Decoder) -> Result<Value, String> {
     }))
 }
 
+// The agent's step status values (its `CortexStepStatus`), as Antigravity 1.5.29 numbers
+// them. A step in progress is GENERATING (a model reply still streaming) or PENDING,
+// RUNNING, WAITING or QUEUED (a tool call not yet answered); the agent rewrites such a
+// row in place until it gives the row one of the final values below.
+pub(super) const STEP_DONE: u64 = 3;
+pub(super) const STEP_INVALID: u64 = 4;
+const STEP_CLEARED: u64 = 5;
+const STEP_CANCELED: u64 = 6;
+const STEP_ERROR: u64 = 7;
+const STEP_INTERRUPTED: u64 = 12;
+
+/// Whether the agent has finished writing the step: its status is final, so the row's
+/// bytes no longer change unless the agent rewrites its history (a resume or an undo).
+pub(super) fn written(body: &Value) -> bool {
+    matches!(
+        body["status"].as_u64(),
+        Some(
+            STEP_DONE | STEP_INVALID | STEP_CLEARED | STEP_CANCELED | STEP_ERROR | STEP_INTERRUPTED
+        )
+    )
+}
+
 pub(super) fn finished_turn(body: &Value) -> bool {
     body["kind"] == "model"
-        && body["status"] == 3
+        && body["status"] == STEP_DONE
         && body["finishedAt"].is_u64()
         && body["stopReason"].is_u64()
         && body["parts"]

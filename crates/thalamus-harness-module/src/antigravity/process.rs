@@ -234,12 +234,6 @@ pub(super) struct Process {
 }
 
 impl Process {
-    #[cfg(all(test, target_os = "linux"))]
-    pub async fn kill(&mut self) {
-        self.child.start_kill().unwrap();
-        let _ = self.child.wait().await;
-    }
-
     pub async fn stop(self) {
         // The connection's stdin has already closed. Give the front process time to
         // shut down its per-session worker instead of leaving it with open store files.

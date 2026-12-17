@@ -1223,36 +1223,101 @@ async fn real_antigravity_resume_reseals_the_rewritten_newest_step() {
         "completed"
     );
     let reference = binding.session_ref().unwrap();
-    let _cut = module
+    let cut = module
         .start_run(&binding, "crash-case", "ANTIGRAVITY_HOLD")
         .await;
     rig.held().await;
-    let old = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(tip) = module
-                .runner
-                .newest_stored_entry(&reference)
-                .unwrap()
-                .filter(|tip| tip.mid == "step-3")
-            {
-                break tip;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("partial model row did not reach the runner index");
     let stored = module.runner.session(&reference).unwrap().unwrap();
     let session = module
         .host
         .session(&stored.key, &stored.host.unwrap().id)
         .unwrap();
-    let live = session.live.lock().await.clone().unwrap();
-    live.process.lock().await.as_mut().unwrap().kill().await;
-    drop(live);
+    let file = history::path(&process::home(&session.folder), session.native);
+    let partial = |row: &Value| {
+        row["kind"] == "model"
+            && row["parts"]
+                .as_array()
+                .is_some_and(|parts| !parts.is_empty())
+            && !history::written(row)
+    };
+    // The agent's whole store as it stood while it was still writing the reply. The held
+    // stream keeps it unchanged; the step's digest confirms the copy holds that row.
+    let snapshot = rig.root.join("journal-mid-reply.db");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(row) = session.journal.point(3).unwrap().filter(|row| partial(row)) {
+                let _ = std::fs::remove_file(&snapshot);
+                rusqlite::Connection::open_with_flags(
+                    &file,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap()
+                .execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])
+                .unwrap();
+                let bytes: Vec<u8> = rusqlite::Connection::open(&snapshot)
+                    .unwrap()
+                    .query_row("SELECT step_payload FROM steps WHERE idx=3", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                if format!("{:x}", Sha256::digest(&bytes)) == row["stepDigest"] {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the agent never wrote its partial model row");
+    // Cancelling finishes the row (CANCELED) and retires the agent's process before
+    // the run ends, so nothing writes the journal after this.
+    assert_eq!(
+        module
+            .call(&binding, "run.cancel", json!({"run_id":cut}))
+            .await,
+        "ack"
+    );
+    std::fs::write(rig.out.join("release"), "go").unwrap();
+    assert_eq!(
+        settle(&module.runner, &binding, &cut, 45).await["state"],
+        "cancelled"
+    );
+    assert!(session.live.lock().await.as_ref().is_none_or(|live| live
+        .process
+        .try_lock()
+        .is_ok_and(|process| process.is_none())));
+    assert!(history::written(
+        &session.journal.point(3).unwrap().unwrap()
+    ));
+    // Model an agent that died while writing its reply: put its store back as it was
+    // mid-reply. The runner then holds the unfinished row as the session's newest.
+    for stale in ["-wal", "-shm", "-journal"] {
+        let mut name = file.clone().into_os_string();
+        name.push(stale);
+        let _ = std::fs::remove_file(name);
+    }
+    std::fs::copy(&snapshot, &file).unwrap();
+    module.runner.catch_up(&reference).await;
+    let old = module
+        .runner
+        .newest_stored_entry(&reference)
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.mid, "step-3");
+    let unfinished_row = session.journal.point(3).unwrap().unwrap();
+    assert!(partial(&unfinished_row));
+    assert_eq!(old.entry_digest, super::turns::digest(&unfinished_row));
     drop(session);
+    let version = module
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .history_version;
     module.stop().await;
 
+    // Resuming the session, the agent rewrites the row it never finished: a real change
+    // of stored history, which moves the session's history version.
     let module = rig.start().await;
     module.runner.background_recovery().await;
     let resumed = module
@@ -1267,6 +1332,25 @@ async fn real_antigravity_resume_reseals_the_rewritten_newest_step() {
         .unwrap();
     assert_eq!(rewritten.ordinal, old.ordinal);
     assert_ne!(rewritten.entry_digest, old.entry_digest);
+    // The agent itself finished the row on resume, and the runner sealed that row.
+    let stored = module.runner.session(&reference).unwrap().unwrap();
+    let session = module
+        .host
+        .session(&stored.key, &stored.host.unwrap().id)
+        .unwrap();
+    let resealed = session.journal.point(3).unwrap().unwrap();
+    assert!(history::written(&resealed), "{resealed}");
+    assert_eq!(rewritten.entry_digest, super::turns::digest(&resealed));
+    drop(session);
+    assert_eq!(
+        module
+            .runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .history_version,
+        version + 1
+    );
     module.stop().await;
 }
 
@@ -1520,5 +1604,99 @@ async fn real_antigravity_renders_planner_requests_from_the_compaction_view() {
         &contents[..],
         "the rendered prefix moved"
     );
+    module.stop().await;
+}
+
+/// A turn that streams its replies with a tool call between them changes no stored
+/// history. The agent rewrites a model step in its journal while that reply streams; the
+/// host stores the step only once the agent has finished writing it, so the session's
+/// history version holds and a live subscriber follows the whole turn without a gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_keeps_history_while_a_tool_turn_streams() {
+    // The stand-in pauses in the middle of both replies of this prompt.
+    const PROMPT: &str = "ANTIGRAVITY_STREAMED_TOOL: Please echo the streamed text.";
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module.start_run(&binding, "streamed-tool", PROMPT).await;
+    let reference = binding.session_ref().unwrap();
+    let before = module.runner.session(&reference).unwrap().unwrap();
+    let mut subscription = module.runner.subscribe(&binding, &json!({})).await.unwrap();
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    while !seen
+        .iter()
+        .any(|event: &Value| event["type"] == "run_finished" && event["run_id"] == run)
+    {
+        let frames = module
+            .runner
+            .poll_later(&mut subscription)
+            .await
+            .unwrap_or_else(|error| panic!("the subscription ended: {error:?}: {seen:#?}"));
+        seen.extend(frames.into_iter().map(|frame| frame["event"].clone()));
+        assert!(
+            !seen.iter().any(|event| event["type"] == "display_gap"),
+            "the subscription lost its place: {seen:#?}"
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{run} never ended: {seen:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let after = module.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(after.history_version, before.history_version);
+    assert_eq!(after.lineage, before.lineage);
+    // The unfinished replies reached the subscriber as live words.
+    let words: String = seen
+        .iter()
+        .filter(|event| event["type"] == "text_delta")
+        .filter_map(|event| event["delta"].as_str())
+        .collect();
+    assert!(
+        words.contains("I will echo the streamed text."),
+        "{seen:#?}"
+    );
+    assert!(words.contains("The streamed echo"), "{seen:#?}");
+
+    // Every step is stored as the agent finally wrote it.
+    let stored = module.runner.session(&reference).unwrap().unwrap();
+    let session = module
+        .host
+        .session(&stored.key, &stored.host.unwrap().id)
+        .unwrap();
+    let journal = session.journal.page(-1).unwrap();
+    let steps: Vec<_> = journal
+        .iter()
+        .filter(|(_, row)| row["kind"] != "checkpoint")
+        .collect();
+    let kinds: Vec<_> = steps.iter().map(|(_, row)| row["kind"].clone()).collect();
+    assert_eq!(kinds, ["prompt", "model", "tool", "model"], "{journal:#?}");
+    let text = |row: &Value| -> String {
+        row["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect()
+    };
+    assert_eq!(text(&steps[1].1), "I will echo the streamed text.");
+    assert_eq!(
+        steps[1].1["parts"][1]["functionCall"]["name"],
+        "mcp_thalamus_echo"
+    );
+    assert_eq!(text(&steps[3].1), "The streamed echo is complete.");
+    for (idx, row) in &journal {
+        let entry = module
+            .runner
+            .stored_entry_by_mid(&reference, &history::mid(*idx))
+            .unwrap()
+            .unwrap_or_else(|| panic!("step {idx} was not stored: {row}"));
+        assert_eq!(entry.entry_digest, super::turns::digest(row), "{row}");
+    }
+    drop(session);
     module.stop().await;
 }
