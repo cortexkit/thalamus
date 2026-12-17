@@ -2875,6 +2875,46 @@ async fn a_reattach_records_pis_model_and_keeps_the_selection() {
 }
 
 #[tokio::test]
+async fn pi_model_attach_records_the_fleet_name_without_changing_pis_native_model() {
+    for (native, fleet) in [("openai-codex", "openai"), ("anthropic", "anthropic")] {
+        let f = fixture();
+        let open_as = |id: &str| {
+            let mut request = payload("pi-one");
+            request["model"] = json!({
+                "provider": native, "id": id, "context_window": 3000, "max_output_tokens": 400
+            });
+            request
+        };
+        for id in ["first", "resumed"] {
+            f.pi.state.lock().unwrap().model = (native.into(), id.into());
+            let (_, reply) = f
+                .endpoint
+                .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_as(id))
+                .await;
+            assert_ne!(reply["accepted"], false, "{reply}");
+            let session = f
+                .endpoint
+                .runner
+                .session(&reference("pi-one"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                session.frozen["model"],
+                json!({"provider": fleet, "model": id})
+            );
+            assert_eq!(session.launch.model.unwrap().provider, fleet);
+            assert_eq!(session.host_model.unwrap().provider, fleet);
+            let choice = session.head_selection.current.unwrap();
+            assert_eq!(choice.provider, fleet);
+            assert_eq!(choice.model, "first");
+            f.pi.rpc.get_state().await.unwrap();
+            let ((provider, model), _) = f.endpoint.host.fork_model(&session.key).unwrap();
+            assert_eq!((provider.as_str(), model.as_str()), (native, id));
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_delivered_user_message_starts_once_its_landing_names_the_sender() {
     use crate::bridge::shim_v4::{EventBatch, WindowIngest};
     let f = fixture();

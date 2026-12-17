@@ -613,7 +613,26 @@ impl PiRpc {
         }
     }
 
-    /// Switch Pi to `provider`/`id`. Pi applies the thinking level its settings give that
+    /// Resolve a fleet provider before comparing it with Pi's current model or sending a
+    /// model switch. Only an aliased provider needs to read Pi's inventory.
+    pub(crate) async fn native_provider<'a>(&self, provider: &'a str, id: &str) -> &'a str {
+        use crate::runner::pi_model;
+        if !pi_model::has_native_alias(provider) {
+            return provider;
+        }
+        if let Some(models) = &self.observed.lock().unwrap().models {
+            return pi_model::native_provider(provider, id, Some(models), None);
+        }
+        let _ = self.available_models().await;
+        let observed = self.observed.lock().unwrap();
+        let current = observed
+            .model
+            .as_ref()
+            .map(|(provider, id)| (provider.as_str(), id.as_str()));
+        pi_model::native_provider(provider, id, observed.models.as_deref(), current)
+    }
+
+    /// Switch Pi to a model using its native registry name. Pi applies the thinking level its settings give that
     /// model, and keeps the level it runs when they give none (Pi 1.5.0
     /// `AgentSession._getThinkingLevelForModelSwitch`), so the level is unknown after.
     pub async fn set_model(&self, provider: &str, id: &str) -> Result<(), RpcError> {
@@ -711,8 +730,17 @@ impl PiRpc {
         inventory: ModelInventory,
         read: impl Fn(&Value) -> Option<T>,
     ) -> Result<Option<T>, RpcError> {
-        let fact = |model: &Value| {
-            if model["provider"] != provider || model["id"] != id {
+        use crate::runner::pi_model;
+        let fact = |model: &Value, native: Option<&str>| {
+            let native = native.unwrap_or_else(|| {
+                pi_model::native_provider(
+                    provider,
+                    id,
+                    None,
+                    model["provider"].as_str().zip(model["id"].as_str()),
+                )
+            });
+            if model["provider"] != native || model["id"] != id {
                 return None;
             }
             read(model)
@@ -720,34 +748,39 @@ impl PiRpc {
         // Prefer a model switch's reply or the cached inventory. If neither has the
         // fact, ask for the current model alone: an inventory can exceed the RPC record
         // limit even when a single model fits easily.
-        let cached = {
+        let native = {
             let observed = self.observed.lock().unwrap();
-            if let Some(found) = fact(&observed.selected_model) {
+            let native = observed
+                .models
+                .as_deref()
+                .map(|models| pi_model::native_provider(provider, id, Some(models), None));
+            if let Some(found) = fact(&observed.selected_model, native) {
                 return Ok(Some(found));
             }
-            observed
+            if let Some(found) = observed
                 .models
-                .as_ref()
-                .map(|models| models.iter().find_map(&fact))
+                .as_deref()
+                .and_then(|models| pi_model::available(models, provider, id))
+                .and_then(&read)
+            {
+                return Ok(Some(found));
+            }
+            native
         };
-        let inventory_cached = cached.is_some();
-        if let Some(found) = cached.flatten() {
-            return Ok(Some(found));
-        }
         let fetch_inventory = matches!(inventory, ModelInventory::FetchOnMiss);
         match self.get_state().await {
             Ok(state) => {
-                if let Some(found) = fact(&state["model"]) {
+                if let Some(found) = fact(&state["model"], native) {
                     return Ok(Some(found));
                 }
             }
             Err(error) if !fetch_inventory => return Err(error),
             Err(_) => {}
         }
-        if inventory_cached || !fetch_inventory {
+        if native.is_some() || !fetch_inventory {
             return Ok(None);
         }
-        Ok(self.available_models().await?.iter().find_map(fact))
+        Ok(pi_model::available(&self.available_models().await?, provider, id).and_then(read))
     }
 
     /// The models Pi can switch to, as Pi describes them (`get_available_models`), read

@@ -64,6 +64,7 @@ mod notices;
 pub mod outbox;
 mod output_refs;
 pub mod pi_attach;
+pub mod pi_model;
 pub mod pi_replay;
 pub mod plan;
 pub mod plan_notes;

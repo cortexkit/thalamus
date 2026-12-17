@@ -18,11 +18,21 @@ const CALLER: &str = "prefrontal-core";
 /// `forks`, adopted by core, with one finished turn stored and `CALLER` among its fork
 /// callers. Answers its reference and the caller's binding.
 async fn head(f: &Fixture, forks: bool) -> (String, crate::runner::Binding) {
+    head_with_provider(f, forks, "test").await
+}
+
+async fn head_with_provider(
+    f: &Fixture,
+    forks: bool,
+    provider: &str,
+) -> (String, crate::runner::Binding) {
     let file = f._dir.path().join(format!("{HEAD}.jsonl"));
     let header = json!({"type": "session", "version": 3, "id": HEAD,
         "timestamp": "2026-11-07T10:00:00.000Z", "cwd": crate::tests::absolute_path("/project")});
     std::fs::write(&file, format!("{header}\n")).unwrap();
     let mut body = payload(HEAD);
+    body["model"]["provider"] = json!(provider);
+    f.pi.state.lock().unwrap().model.0 = provider.into();
     body["session_file"] = json!(file);
     body["launch"] = json!(launch_for_file(f, &file));
     if forks {
@@ -626,6 +636,52 @@ async fn fork_with_routed_parent(
         })
         .unwrap();
     (core, fork_id, fake)
+}
+
+#[tokio::test]
+async fn pi_model_fork_routes_with_the_fleet_name_and_replays_the_native_model() {
+    let f = fixture();
+    let (reference, core) = head_with_provider(&f, true, "openai-codex").await;
+    let routing = crate::routing::tests::Fake::new();
+    *routing.capabilities.lock().unwrap() =
+        Some(["account_fork_of".into(), "account_head_turn".into()].into());
+    let relay = crate::routing::Relay::new(routing.clone());
+    relay
+        .select_with_hint_until(
+            &reference,
+            "head-run",
+            "openai",
+            "pi-model",
+            None,
+            None,
+            None,
+            None,
+            Some("head-admission".into()),
+            true,
+            None,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            || 100,
+        )
+        .await;
+    f.endpoint.runner.set_routing(relay);
+    let fork = prepare(&f, &core).await.unwrap();
+    let asked = ask(&f, &core, &fork, "ask-1", "Q");
+    until_commands(&f, 1).await;
+    let native = take(&f, &fork, 1).await;
+    assert_eq!(
+        native["model"],
+        json!({"provider":"openai-codex", "id":"pi-model"})
+    );
+    let accounts = routing.account_requests();
+    let fork_account = accounts.last().unwrap();
+    assert_eq!(fork_account["provider"], "openai");
+    assert_eq!(fork_account["model"], "pi-model");
+    assert_eq!(
+        fork_account["fork_of"],
+        json!({"admission_id": "head-admission"})
+    );
+    answer(&f, &fork, 1, message("stop", json!([]))).await;
+    asked.await.unwrap().unwrap();
 }
 
 #[tokio::test]

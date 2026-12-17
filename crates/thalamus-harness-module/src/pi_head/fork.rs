@@ -141,6 +141,14 @@ impl ForkHost for PiHeadHost {
         if let Some(max_tokens) = [cap, limit].into_iter().flatten().min() {
             take["max_tokens"] = json!(max_tokens);
         }
+        // A fork carried across a restart can still have Pi's provider in its frozen
+        // account. Routing needs the fleet name, but the extension needs Pi's name
+        // to find the registry model used by the head's saved request.
+        let account = fork.account.clone().map(|mut account| {
+            account.provider =
+                crate::runner::pi_model::fleet_provider(&account.provider).to_owned();
+            account
+        });
         Arc::new(Flight::new(
             fork.fork_id.clone(),
             ask_id.to_owned(),
@@ -149,7 +157,7 @@ impl ForkHost for PiHeadHost {
             fork.session_ref.clone(),
             fork.child.clone(),
             take,
-            fork.account.clone(),
+            account,
             Value::Null,
         ))
     }

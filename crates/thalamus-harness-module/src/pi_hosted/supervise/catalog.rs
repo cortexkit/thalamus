@@ -235,7 +235,7 @@ fn entries(rows: Vec<Value>) -> Result<Vec<ServesEntry>, String> {
         };
         if !provider.is_empty() && !id.is_empty() {
             providers
-                .entry(provider.into())
+                .entry(crate::runner::pi_model::fleet_provider(provider).into())
                 .or_default()
                 .insert(id.into());
         }
@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_catalog_publishes_exact_inventory_and_keeps_anthropic_all() {
+    fn pi_catalog_publishes_fleet_inventory_and_keeps_anthropic_all() {
         let state = State::new(|harness| harness == HARNESS);
         publish(
             &state,
@@ -292,6 +292,7 @@ mod tests {
                 json!({"provider": "stand-in", "id": "custom"}),
                 json!({"provider": "openai-codex", "id": "first"}),
                 json!({"provider": "openai-codex", "id": "first"}),
+                json!({"provider": "openai", "id": "api-key"}),
                 json!({"provider": "deepseek"}),
                 json!({"provider": "empty", "id": ""}),
             ]),
@@ -302,7 +303,7 @@ mod tests {
             json!([
                 {"provider": "anthropic", "models": "all"},
                 {"provider": "google", "models": ["antigravity-one"]},
-                {"provider": "openai-codex", "models": ["first", "second"]},
+                {"provider": "openai", "models": ["api-key", "first", "second"]},
                 {"provider": "stand-in", "models": ["custom"]},
             ])
         );

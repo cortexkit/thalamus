@@ -2362,6 +2362,35 @@ fn candidate_view(account: &str, credential: &str) -> Value {
 }
 
 #[tokio::test]
+async fn pi_model_account_selection_uses_the_fleet_name_even_with_a_native_run_on_disk() {
+    let (f, _, session, routing) = started(false).await;
+    let id = f.runner.active_run_id(&session).unwrap();
+    f.runner
+        .store
+        .write(&session, |tx| {
+            let mut record = tx.session::<SessionRecord>()?.unwrap();
+            record.harness = super::host::PI.into();
+            tx.put_session(&record, f.runner.now())?;
+            let mut run = tx.run_state::<RunRecord>(&id)?.unwrap();
+            run.model = Some(thalamus_harness::ledger::RunModel {
+                provider: "openai-codex".into(),
+                model: "chatgpt-fixture".into(),
+                variant: None,
+            });
+            tx.put_run_state(&id, &run)
+        })
+        .unwrap();
+    let reply = f.runner.route_account_reply(&session, &json!({
+        "op": "account_for", "request_id": "pi-step", "provider": "openai-codex", "model": "chatgpt-fixture"
+    })).await;
+    assert_eq!(reply["choice"]["account_id"], "a", "{reply}");
+    let asks = routing.account_requests();
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0]["provider"], "openai");
+    assert_eq!(asks[0]["model"], "chatgpt-fixture");
+}
+
+#[tokio::test]
 async fn run_account_questions_reach_routing_when_reuse_is_disabled() {
     let (f, _, session, fake) = started_with_account_reuse(false, Some(false)).await;
     let mut body = account_for("first-step");

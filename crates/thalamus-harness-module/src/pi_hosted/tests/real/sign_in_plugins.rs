@@ -239,7 +239,7 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
     for (owner, provider, id, credential, token, path) in [
         (
             &core,
-            "openai-codex",
+            "openai",
             "gpt-5.6-luna",
             OPENAI,
             openai_token.as_str(),
@@ -273,9 +273,7 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
             .await
             .unwrap();
         assert!(
-            models
-                .iter()
-                .any(|model| model["provider"] == provider && model["id"] == id),
+            crate::runner::pi_model::available(&models, provider, id).is_some(),
             "{provider}/{id} not listed: {models:?}"
         );
         *routing.answer.lock().unwrap() = Ok(json!({"account": {
@@ -293,6 +291,7 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
         let captured = open_tests::captures(mock.1);
         assert!(
             captured.iter().any(|capture| capture["path"] == path
+                && capture["model"] == id
                 && capture["authorization"] == format!("Bearer {token}")),
             "{provider} did not forward its vault token to {path}: {status}; captured {captured:?}; vault requests: {:?}; fetch: {}; Pi stderr: {}",
             vault.requests.lock().unwrap(),
@@ -300,6 +299,39 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
             std::fs::read_to_string(&rig.stderr).unwrap_or_default(),
         );
     }
+
+    // The first send to a fresh session selects the ChatGPT model at launch, not via
+    // the already attached head's command pipe or inventory.
+    let mut on_demand = crate::runner::stand_in::owner();
+    on_demand.identity.harness = "pi".into();
+    on_demand.identity.session = "sign-in-chatgpt".into();
+    on_demand.set_folder(rig.data.parent().unwrap().join("work"));
+    *routing.answer.lock().unwrap() = Ok(json!({"account": {
+        "account_id": ACCOUNT, "credential_id": OPENAI,
+    }}));
+    let sent = open_tests::went_out(
+        &runner,
+        &on_demand,
+        &json!({
+            "send_id": "start", "prompt": "Say hello from the on-demand ChatGPT model.",
+            "plan": open_tests::head_plan(false, false, false),
+            "model": {"provider": "openai", "model": "gpt-6.3-astra"}
+        }),
+    )
+    .await;
+    let status = ended(&runner, &on_demand, &sent["run_id"], 30).await;
+    assert!(
+        open_tests::captures(mock.1).iter().any(|capture| {
+            capture["path"] == "/codex/responses"
+                && capture["model"] == "gpt-6.3-astra"
+                && capture["authorization"] == format!("Bearer {openai_token}")
+        }),
+        "the fresh on-demand session did not reach ChatGPT: {status}"
+    );
+    assert!(routing
+        .account_requests()
+        .iter()
+        .any(|ask| { ask["provider"] == "anthropic" && ask["model"] == "claude-sonnet-5-5" }));
     let reads = vault.sent(Service::Claustrum, "credential.get_scoped");
     for id in [OPENAI, ANTHROPIC, DEEPSEEK] {
         assert!(reads
@@ -404,7 +436,7 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
             .iter()
             .map(|entry| entry["provider"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["anthropic", "google", "openai-codex"]
+        ["anthropic", "google", "openai"]
     );
     assert_eq!(roster[0]["models"], "all");
     assert!(roster[1]["models"]

@@ -505,14 +505,20 @@ impl Runner {
             return Selection::of(Admission::Refused("invalid_request".into()));
         }
         // Whether the session is a head, which the router is told (`head_turn`).
-        let head_scope = match self.session(session) {
-            Ok(Some(record)) => record.head_scope,
+        let (head_scope, pi) = match self.session(session) {
+            Ok(Some(record)) => (record.head_scope, record.harness == super::host::PI),
             Ok(None) => return Selection::of(Admission::NoRun),
             Err(error) => {
                 tracing::warn!(target: "routing", session_ref = session, code = %error.code, error = %error.message, "account_for could not read the session");
                 return unreadable();
             }
         };
+        let routing_provider: fn(&str) -> &str = if pi {
+            super::pi_model::fleet_provider
+        } else {
+            |provider| provider
+        };
+        let provider = routing_provider(provider);
         // An auth plugin names the provider as its host registers it, which need not be
         // the name routing knows the model's route by: antigravity-auth registers
         // Google's models under a provider of its own name, and routing, asked about
@@ -534,7 +540,7 @@ impl Runner {
             // On a speed-capable route the sign-in stream names routing's provider,
             // which can differ from the host's provider id for the same model.
             Some(route) if route.model == model && requested_tier.is_standard() => {
-                route.provider.as_str()
+                routing_provider(&route.provider)
             }
             _ => provider,
         };
@@ -1003,7 +1009,15 @@ impl Runner {
                 .run_state::<RunRecord>(run_id)?
                 .filter(|run| !run.terminal() && run.model.is_none())
             {
-                run.model = Some(model.clone());
+                let mut model = model.clone();
+                if super::pi_model::fleet_provider(&model.provider) != model.provider
+                    && tx
+                        .session::<super::SessionRecord>()?
+                        .is_some_and(|session| session.harness == super::host::PI)
+                {
+                    super::pi_model::normalize_provider(&mut model.provider);
+                }
+                run.model = Some(model);
                 tx.put_run_state(run_id, &run)?;
             }
             Ok(())

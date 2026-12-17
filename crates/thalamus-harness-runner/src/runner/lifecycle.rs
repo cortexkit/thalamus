@@ -187,6 +187,22 @@ impl Runner {
         if !self.hosts.contains_key(crate::runner::host::PI) {
             return Err(Refusal::invalid("harness"));
         }
+        let native_model = &request.model;
+        let canonical;
+        let request = if super::pi_model::fleet_provider(&native_model.model.provider)
+            != native_model.model.provider
+        {
+            canonical = OpenRequest {
+                model: Model {
+                    model: super::pi_model::fleet_model(native_model.model.clone()),
+                    ..native_model.clone()
+                },
+                ..request.clone()
+            };
+            &canonical
+        } else {
+            request
+        };
         let reference =
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
                 runner: crate::MODULE_ID,
@@ -455,7 +471,8 @@ impl Runner {
         }
         drop(guard);
         let native = thalamus_harness::contract::SessionId(request.session_id.clone());
-        host.attach(&record.key, &reference, native, request.model.clone())
+        // The host checks limits and replays forks using Pi's own provider name.
+        host.attach(&record.key, &reference, native, native_model.clone())
             .map_err(|_| {
                 Refusal::new(
                     errors::FETCH_UNAVAILABLE,
@@ -473,6 +490,14 @@ impl Runner {
     fn seed_pi_selection(&self, record: &mut SessionRecord, model: &Model) {
         if record.head_selection.current.is_none() {
             record.head_selection = pi_selection(model, self.now());
+        }
+        // A reattach keeps the existing selection, including its timestamp, even if an
+        // earlier build recorded Pi's native provider instead of the fleet name.
+        if let Some(choice) = &mut record.head_selection.current {
+            super::pi_model::normalize_provider(&mut choice.provider);
+        }
+        if let Some(asked) = &mut record.head_selection.asked {
+            super::pi_model::normalize_provider(&mut asked.provider);
         }
     }
 

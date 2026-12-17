@@ -57,7 +57,13 @@ impl Runner {
         let Some(model) = host.session_model(&session, &head).await else {
             return Err(Refusal::transient("the head's model couldn't be read"));
         };
-        let provider = model["providerID"].as_str().unwrap_or_default();
+        let routing_provider: for<'a> fn(&'a str) -> &'a str =
+            if binding.harness() == crate::runner::host::PI {
+                crate::runner::pi_model::fleet_provider
+            } else {
+                |provider| provider
+            };
+        let provider = routing_provider(model["providerID"].as_str().unwrap_or_default());
         let model_id = model["id"].as_str().unwrap_or_default();
         let relay = self
             .store
@@ -69,7 +75,8 @@ impl Runner {
         // another route than the head's model, it isn't the account the base was sent on.
         let account = match relay.and_then(|relay| relay.latest_admission(&session_ref)) {
             Some((choice, admitted_provider, admitted_model))
-                if admitted_provider == provider && admitted_model == model_id =>
+                if routing_provider(&admitted_provider) == provider
+                    && admitted_model == model_id =>
             {
                 Some(FrozenAccount {
                     account_id: choice.account_id,

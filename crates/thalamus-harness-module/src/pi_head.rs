@@ -2381,7 +2381,10 @@ impl PiHeadHost {
                 .map_err(|_| DeliverError::TransportUnavailable)?;
         }
         let level = model.variant.as_deref();
-        let switch = rpc.model() != Some((model.provider.clone(), model.model.clone()));
+        let provider = rpc.native_provider(&model.provider, &model.model).await;
+        let switch = !rpc
+            .model()
+            .is_some_and(|(current, id)| current == provider && id == model.model);
         let ready = !switch
             && match (level, rpc.level()) {
                 (None, Level::Default) => true,
@@ -2400,11 +2403,11 @@ impl PiHeadHost {
                 return Ok(ModelStep::Wait);
             }
             let applied = match level {
-                None => rpc.reset_level(&model.provider, &model.model, switch).await,
+                None => rpc.reset_level(provider, &model.model, switch).await,
                 Some(level) => {
                     let mut applied = Ok(());
                     if switch {
-                        applied = rpc.set_model(&model.provider, &model.model).await;
+                        applied = rpc.set_model(provider, &model.model).await;
                     }
                     match applied {
                         Ok(()) => match rpc.set_thinking_level(level).await {
@@ -2591,17 +2594,14 @@ impl PiHeadHost {
 }
 
 fn pi_model_route(models: &[Value], model: &OpenModel) -> Option<String> {
-    models
-        .iter()
-        .find(|found| found["provider"] == model.provider && found["id"] == model.id)
-        .map(|found| {
-            match found["api"].as_str() {
-                Some("openai-codex-responses") => "openai.chatgpt_responses",
-                Some(api) => api,
-                None => "pi",
-            }
-            .to_owned()
-        })
+    crate::runner::pi_model::available(models, &model.provider, &model.id).map(|found| {
+        match found["api"].as_str() {
+            Some("openai-codex-responses") => "openai.chatgpt_responses",
+            Some(api) => api,
+            None => "pi",
+        }
+        .to_owned()
+    })
 }
 
 #[async_trait]
@@ -2992,7 +2992,7 @@ impl Host for PiHeadHost {
                     },
                 },
                 registrations: vec![],
-                model: Some(model),
+                model: Some(crate::runner::pi_model::fleet_model(model)),
                 content: None,
                 // Pi made the session itself before it attached; this only resumes that
                 // attachment.

@@ -290,12 +290,14 @@ impl PiHeadHost {
             return Err(pending.fail("pi_start_failed", None).await);
         };
         let model = launch.model.as_ref().unwrap_or(&metadata.model.model);
-        let switch = *model != metadata.model.model;
+        let provider = ready.rpc.native_provider(&model.provider, &model.id).await;
+        let switch =
+            provider != metadata.model.model.provider || model.id != metadata.model.model.id;
         let configured = async {
             match launch.variant.as_deref() {
                 None => ready
                     .rpc
-                    .reset_level(&model.provider, &model.id, switch)
+                    .reset_level(provider, &model.id, switch)
                     .await
                     .map_err(Some),
                 Some(level) => {
@@ -305,7 +307,7 @@ impl PiHeadHost {
                     if switch {
                         ready
                             .rpc
-                            .set_model(&model.provider, &model.id)
+                            .set_model(provider, &model.id)
                             .await
                             .map_err(Some)?;
                     }
@@ -388,7 +390,7 @@ fn launched(
             },
         },
         registrations: vec![],
-        model,
+        model: model.map(crate::runner::pi_model::fleet_model),
         content: Some(ContentLocator::Pi {
             file: generation.request.paths.session_file.clone(),
             session,
