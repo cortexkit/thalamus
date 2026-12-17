@@ -213,12 +213,15 @@ async fn registration_is_ready_before_consumers_and_remains_readable_while_minti
     slots.install(&mut child);
     let mut child = child.spawn().unwrap();
     let proof = async {
+        // The child is a fresh process of the whole test binary. Alone it says hello
+        // in well under a second, but beside the full parallel suite its start can
+        // take several. The test proves ordering, not start time, so the waits are wide.
         subc_transport::authenticate_server(
             &mut owner,
             &connection.key,
             &connection.daemon_id,
             &connection.daemon_ver,
-            Duration::from_secs(2),
+            Duration::from_secs(30),
         )
         .await
         .unwrap();
@@ -293,7 +296,7 @@ async fn registration_is_ready_before_consumers_and_remains_readable_while_minti
         let pong = read_frame(&mut owner).await.unwrap().unwrap();
         assert_eq!((pong.header.ty, pong.header.corr), (FrameType::Pong, 77));
     };
-    let proved = tokio::time::timeout(Duration::from_secs(10), proof).await;
+    let proved = tokio::time::timeout(Duration::from_secs(60), proof).await;
     drop(owner);
     if proved.is_err() {
         let _ = child.kill();
