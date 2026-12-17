@@ -93,6 +93,7 @@ impl OpenAdmissions {
                     // After a restart we cannot know whether the host sent the
                     // request. Finish it normally rather than claiming it did not go out.
                     used: true,
+                    model_retirement: Default::default(),
                     side: account.side,
                 };
                 let key = (session.clone(), admitted.run.clone());

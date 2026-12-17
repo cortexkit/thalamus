@@ -15,6 +15,9 @@ mod relay_055;
 #[path = "tests_routing_scope.rs"]
 mod scope;
 
+#[path = "tests_model_retirement.rs"]
+mod model_retirement;
+
 /// The runner's clock when the host's final attempt fails, in Unix milliseconds.
 const FAILED_AT: u64 = 1_767_225_600_000;
 

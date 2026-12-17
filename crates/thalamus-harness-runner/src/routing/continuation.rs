@@ -294,6 +294,8 @@ impl Relay {
         };
         previous.account.account_id = offer.account;
         previous.account.credential_id = offer.credential_id;
+        // The account changed under the same ID. Only a new plugin choice can offer it.
+        previous.model_retirement = Default::default();
         previous.decision_id = Some(offer.decision_id);
         previous.gateway_attempt = None;
         // The original admission already served the run. Abandoning this offer must

@@ -314,6 +314,11 @@ impl Provider for Live {
         advertisement::read(self, module, std::time::Instant::now())
     }
 
+    fn cached_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        let cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        cached.advertisement.cached_for(module)
+    }
+
     async fn discover(&self) -> Result<String, Undiscovered> {
         self.target_for(false).await.map(|(module, _)| module)
     }

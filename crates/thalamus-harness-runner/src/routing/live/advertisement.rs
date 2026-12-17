@@ -28,6 +28,12 @@ impl Default for Advertisement {
 }
 
 impl Advertisement {
+    pub(super) fn cached_for(&self, module: &str) -> Option<BTreeSet<String>> {
+        (self.module.as_deref() == Some(module))
+            .then(|| self.known.clone())
+            .flatten()
+    }
+
     pub(super) fn disconnect(&mut self) {
         // A transport outage is not a withdrawn capability. Keep the last answer
         // until this router answers again or discovery finds another identity.
@@ -49,9 +55,7 @@ impl Drop for Advertisement {
 pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<String>> {
     let mut cached = live.cached.lock().unwrap_or_else(|p| p.into_inner());
     if cached.provider.as_deref() != Some(module) {
-        return (cached.advertisement.module.as_deref() == Some(module))
-            .then(|| cached.advertisement.known.clone())
-            .flatten();
+        return cached.advertisement.cached_for(module);
     }
     if cached.advertisement.module.as_deref() != Some(module) {
         cached.advertisement.disconnect();

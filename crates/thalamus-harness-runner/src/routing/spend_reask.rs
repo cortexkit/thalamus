@@ -203,6 +203,7 @@ impl Relay {
             admitted: Admitted {
                 id: id.into(),
                 used: continuation.is_some(),
+                model_retirement: Default::default(),
                 side: false,
                 gateway_attempt: None,
                 head_turn: question["head_turn"] == true,

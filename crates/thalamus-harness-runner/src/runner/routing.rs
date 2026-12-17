@@ -183,6 +183,24 @@ impl Runner {
                 {
                     reply["refused"] = refused;
                 } else if let Some(ask) = selection.admission_id {
+                    if let (true, Admission::Chosen(account), Some(model)) = (
+                        value["provider"] == crate::routing::OPENCODE_GO,
+                        &selection.admission,
+                        value["model"].as_str(),
+                    ) {
+                        if self
+                            .store
+                            .routing
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .is_some_and(|relay| {
+                                relay.offer_model_retirement(session, &ask, model, account)
+                            })
+                        {
+                            reply["choice"]["admission_id"] = json!(ask);
+                        }
+                    }
                     reply["ask"] = json!(ask);
                 }
                 return reply;

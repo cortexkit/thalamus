@@ -216,6 +216,9 @@ impl Provider for Fake {
     fn capabilities(&self, _: &str) -> Option<BTreeSet<String>> {
         self.capabilities.lock().unwrap().clone()
     }
+    fn cached_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
+        self.capabilities(module)
+    }
     async fn discover(&self) -> Result<String, Undiscovered> {
         if self.unreachable.load(Ordering::Relaxed) {
             return Err(Undiscovered::Unavailable);

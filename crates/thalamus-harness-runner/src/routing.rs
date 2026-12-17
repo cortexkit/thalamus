@@ -22,6 +22,8 @@ mod budget;
 pub use budget::VERDICT_WAIT;
 mod continuation;
 mod live;
+mod model_retirement;
+pub(crate) use model_retirement::OPENCODE_GO;
 pub(crate) mod outbox;
 mod spend_reask;
 pub(crate) use spend_reask::{Reasked, ReaskedChoice};
@@ -199,6 +201,11 @@ pub trait Provider: Send + Sync {
     /// this build does not know. `None` means not read yet or a failed read: do not
     /// send optional members on that evidence.
     fn capabilities(&self, _module: &str) -> Option<BTreeSet<String>> {
+        None
+    }
+
+    /// An already known capability snapshot, without starting a background read.
+    fn cached_capabilities(&self, _module: &str) -> Option<BTreeSet<String>> {
         None
     }
     /// The routing module and its current capability snapshot, starting a background
@@ -582,6 +589,7 @@ pub enum GatewayAttempt {
 struct Admitted {
     id: String,
     used: bool,
+    model_retirement: model_retirement::Offer,
     side: bool,
     gateway_attempt: Option<GatewayAttempt>,
     /// Whether the admitted request was marked as the head's own turn.
@@ -2230,6 +2238,7 @@ impl Relay {
                         let admitted = Admitted {
                             id: id.clone(),
                             used: false,
+                            model_retirement: Default::default(),
                             side: side_admission,
                             gateway_attempt: None,
                             head_turn,
@@ -2618,6 +2627,10 @@ impl Relay {
     }
 
     pub(crate) fn report(&self, session: &str, sequence: u64, report: &Value) {
+        if report["kind"] == "model_retired" {
+            self.report_model_retirement(session, report);
+            return;
+        }
         self.report_inner(session, sequence, report, false);
     }
 
@@ -3880,6 +3893,7 @@ impl Relay {
             gateway_attempt: None,
             id: admission_id.to_owned(),
             used: false,
+            model_retirement: Default::default(),
             side: false,
             head_turn: false,
             account: Choice {
