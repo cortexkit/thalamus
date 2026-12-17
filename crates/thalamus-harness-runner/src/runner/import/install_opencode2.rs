@@ -10,14 +10,61 @@ use crate::{
 };
 use cortexkit_role_compaction::{part::Seal, read::Entry};
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::{BufWriter, ErrorKind, Write},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
 };
+use uuid::{Uuid, Variant, Version};
+
+const IMPORT_MARKER_KEY: &str = "io.cortexkit.thalamus.import_id";
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct ImportMarker {
+    key: String,
+    value: Uuid,
+}
+
+impl ImportMarker {
+    fn add_to(info: &mut Value) -> Result<Self, Refusal> {
+        if info["metadata"].is_null() {
+            info["metadata"] = json!({});
+        }
+        let metadata = info["metadata"]
+            .as_object_mut()
+            .ok_or_else(|| unreadable(None))?;
+        let mut key = IMPORT_MARKER_KEY.to_owned();
+        for suffix in 1.. {
+            if !metadata.contains_key(&key) {
+                break;
+            }
+            key = format!("{IMPORT_MARKER_KEY}.{suffix}");
+        }
+        let value = Uuid::new_v4();
+        metadata.insert(key.clone(), Value::String(value.to_string()));
+        Ok(Self { key, value })
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.value.get_version() == Some(Version::Random)
+            && self.value.get_variant() == Variant::RFC4122
+            && (self.key == IMPORT_MARKER_KEY
+                || self
+                    .key
+                    .strip_prefix(IMPORT_MARKER_KEY)
+                    .and_then(|suffix| suffix.strip_prefix('.'))
+                    .and_then(|suffix| suffix.parse::<NonZeroUsize>().ok())
+                    .is_some())
+    }
+
+    pub(super) fn matches(&self, info: &Value) -> bool {
+        info["metadata"][&self.key].as_str() == Some(self.value.to_string().as_str())
+    }
+}
 
 pub(super) fn resolve(location: &Path, root: &Path) -> Result<PathBuf, Refusal> {
     let path = location
@@ -86,7 +133,7 @@ pub(super) fn snapshot(
     image: &Path,
 ) -> Result<Snapshot, Refusal> {
     let path = resolve(location, root)?;
-    let (folder, rows, expected) = host_db::open_readonly(&path)
+    let (folder, rows, expected, marker) = host_db::open_readonly(&path)
         .map_err(read_error)?
         .read(|conn| Ok(capture(conn, hosts, native, image)))
         .map_err(read_error)??;
@@ -113,6 +160,7 @@ pub(super) fn snapshot(
         folder,
         rows,
         check: Box::new(check),
+        opencode_marker: Some(marker),
     })
 }
 
@@ -178,16 +226,17 @@ fn capture(
     hosts: &dyn MoveHosts,
     native: &str,
     image: &Path,
-) -> Result<(String, CapturedRows, Fingerprint), Refusal> {
+) -> Result<(String, CapturedRows, Fingerprint, ImportMarker), Refusal> {
     let tx = conn.unchecked_transaction().map_err(host_unavailable)?;
     let row = header(&tx, native)
         .map_err(host_unavailable)?
         .ok_or_else(not_found)?;
     let family = classify(&tx, native, row.0.as_deref())?;
     let stamp = fingerprint(&tx, native, row).map_err(host_unavailable)?;
-    let (folder, info) = tx
+    let (folder, mut info) = tx
         .query_row("SELECT * FROM session_v2 WHERE id=?1", [native], info)
         .map_err(host_unavailable)?;
+    let marker = ImportMarker::add_to(&mut info)?;
     let mut out = BufWriter::new(File::create_new(image).map_err(internal)?);
     out.write_all(b"{\"info\":").map_err(internal)?;
     serde_json::to_writer(&mut out, &info).map_err(internal)?;
@@ -220,6 +269,7 @@ fn capture(
             opencode: Some(source),
         },
         stamp,
+        marker,
     ))
 }
 

@@ -54,8 +54,9 @@ pub trait MoveHosts: Send + Sync {
     async fn abort_opencode(&self, target: &OpenCodeMove<'_>) -> Result<(), Refusal>;
 
     fn hydrate_opencode(&self, message: &str, parts: &[String]) -> Result<String, crate::Error>;
-    async fn opencode_session_exists(&self, native: &str) -> Result<bool, Refusal>;
-    async fn install_opencode(&self, native: &str, body: File, bytes: u64) -> Result<(), Refusal>;
+    /// Fetch session info (not its messages), or `None` if the session does not exist.
+    async fn opencode_session(&self, native: &str) -> Result<Option<Value>, Refusal>;
+    async fn install_opencode(&self, body: File, bytes: u64) -> Result<Value, Refusal>;
     fn import_pi_path(&self, data: &Path, reference: &str) -> std::io::Result<PathBuf>;
     fn import_pi_host_paths(
         &self,

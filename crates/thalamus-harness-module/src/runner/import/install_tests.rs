@@ -45,6 +45,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 use std::{
     io::Read,
     sync::atomic::{AtomicBool, Ordering},
@@ -53,6 +54,7 @@ use uuid::Uuid;
 
 pub(crate) const PI_ID: &str = "B41066F2-A457-4AF0-B448-84966AC0BAEB";
 pub(crate) const OC_ID: &str = "ses_00000000000000000000000000000001";
+const OC_MARKER_KEY: &str = "io.cortexkit.thalamus.import_id";
 
 #[path = "prepare_tests.rs"]
 mod prepare_tests;
@@ -60,6 +62,8 @@ mod prepare_tests;
 #[derive(Default)]
 pub(crate) struct Hosts {
     posted: Mutex<Vec<String>>,
+    destination: Mutex<Option<Value>>,
+    post_reply: Mutex<Option<Value>>,
     lose_reply: AtomicBool,
 }
 
@@ -71,18 +75,25 @@ impl MoveHosts for Hosts {
     fn hydrate_opencode(&self, message: &str, parts: &[String]) -> Result<String, crate::Error> {
         crate::runner_assembly::test_move_hosts().hydrate_opencode(message, parts)
     }
-    async fn opencode_session_exists(&self, _: &str) -> Result<bool, Refusal> {
-        Ok(!self.posted.lock().unwrap().is_empty())
+    async fn opencode_session(&self, _: &str) -> Result<Option<Value>, Refusal> {
+        Ok(self.destination.lock().unwrap().clone())
     }
-    async fn install_opencode(&self, _: &str, mut body: File, bytes: u64) -> Result<(), Refusal> {
+    async fn install_opencode(&self, mut body: File, bytes: u64) -> Result<Value, Refusal> {
         let mut json = String::new();
         body.read_to_string(&mut json).unwrap();
         assert_eq!(json.len() as u64, bytes);
+        let body: Value = serde_json::from_str(&json).unwrap();
+        let info = body["info"].clone();
         self.posted.lock().unwrap().push(json);
+        let mut destination = self.destination.lock().unwrap();
+        if destination.is_some() {
+            return Err(host_unavailable("duplicate native id"));
+        }
+        *destination = Some(info.clone());
         if self.lose_reply.load(Ordering::SeqCst) {
             Err(host_unavailable("reply lost"))
         } else {
-            Ok(())
+            Ok(self.post_reply.lock().unwrap().take().unwrap_or(info))
         }
     }
     fn import_pi_path(&self, data: &Path, reference: &str) -> io::Result<PathBuf> {
@@ -232,6 +243,38 @@ impl Rig {
                 )
             })
             .unwrap()
+    }
+
+    async fn stop_before_post(&self, call: Install) {
+        let _admission = self.f.runner.send_gate(&self.dest(&call).reference).await;
+        // An install reaches the admission gate after sealing or taking the snapshot,
+        // but before sending the POST. Drop its future there to model an interrupted install.
+        let native = call.source.session.clone();
+        let claimed = async {
+            loop {
+                let prepared = self
+                    .f
+                    .store
+                    .with_read(|conn| {
+                        conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM thalamus_import_claim
+                         WHERE harness='opencode2' AND session=?1 AND phase='prepared')",
+                            [&native],
+                            |row| row.get::<_, bool>(0),
+                        )
+                    })
+                    .unwrap();
+                if prepared {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::select! {
+            result = self.serve(call) => panic!("install returned before the gate: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), claimed) => result.unwrap(),
+        }
+        assert!(self.hosts.posted.lock().unwrap().is_empty());
     }
 
     fn prepare(
@@ -714,6 +757,9 @@ async fn import_install_pi_rebuilds_claimed_and_recovers_prepared() {
         let dest = rig.dest(&call());
         assert!(matches!(rig.begin(&call()), Claim::NewOrClaimed));
         let (prepared, fingerprint) = rig.prepare(&call(), || {}).unwrap();
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(dest.staging.join("ranges.json")).unwrap()).unwrap();
+        assert!(manifest.get("opencode_marker").is_none());
         if placed {
             mark_prepared(&rig.f.runner, &call(), &prepared.digests, &fingerprint).unwrap();
             pi::place(
@@ -1357,6 +1403,13 @@ async fn import_install_opencode_list_leaves_version_sensitive_positions_unresol
 async fn import_install_opencode_replays_the_prepared_body_after_a_lost_post_reply() {
     let mut rig = Rig::new();
     let conn = opencode_db(&rig.location);
+    let metadata = json!({
+        (OC_MARKER_KEY): "existing marker-shaped metadata",
+        (format!("{OC_MARKER_KEY}.1")): null,
+        "nested": {"links": [1, {"label": "unchanged"}]}
+    });
+    conn.execute("UPDATE session_v2 SET metadata=?1", [metadata.to_string()])
+        .unwrap();
     let call = || request("opencode2", OC_ID, "retry");
     let dest = rig.dest(&call());
     rig.hosts.lose_reply.store(true, Ordering::SeqCst);
@@ -1366,6 +1419,8 @@ async fn import_install_opencode_replays_the_prepared_body_after_a_lost_post_rep
     );
     assert_eq!(rig.receipts(), 0);
     let old_list = fs::read(dest.staging.join("list.json")).unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(dest.staging.join("ranges.json")).unwrap()).unwrap();
     append_oc(
         &conn,
         "user",
@@ -1379,6 +1434,26 @@ async fn import_install_opencode_replays_the_prepared_body_after_a_lost_post_rep
     assert_eq!(posted.len(), 1);
     let body: Value = serde_json::from_str(&posted[0]).unwrap();
     assert_eq!(body["info"]["id"], OC_ID);
+    let marker_key = format!("{OC_MARKER_KEY}.2");
+    let mut actual_metadata = body["info"]["metadata"].as_object().unwrap().clone();
+    let marker = actual_metadata.remove(&marker_key).unwrap();
+    let uuid = Uuid::parse_str(marker.as_str().unwrap()).unwrap();
+    assert_eq!(uuid.get_version(), Some(uuid::Version::Random));
+    assert_eq!(
+        manifest["opencode_marker"],
+        json!({"key": marker_key, "value": marker})
+    );
+    assert_eq!(Value::Object(actual_metadata), metadata);
+    assert_eq!(
+        conn.query_row("SELECT metadata FROM session_v2", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        metadata.to_string()
+    );
+    assert!(!reply.to_string().contains(marker.as_str().unwrap()));
+    assert!(!std::str::from_utf8(&old_list)
+        .unwrap()
+        .contains(marker.as_str().unwrap()));
     assert_eq!(body["location"]["directory"], "/fixture/open-code");
     let inline: Value = serde_json::from_str(include_str!(
         "../../../../thalamus-harness-module/src/opencode2/testdata/split_parts/inline.json"
@@ -1410,6 +1485,111 @@ async fn import_install_opencode_replays_the_prepared_body_after_a_lost_post_rep
         rows.iter().map(Vec::as_slice).collect::<Vec<_>>()
     );
     assert_eq!(reply["installed"]["list"]["messages"], 3);
+}
+
+impl Rig {
+    async fn assert_opencode_retry_refuses_unproven_session(
+        &self,
+        call: impl Fn() -> Install,
+        info: Value,
+    ) {
+        let dest = self.dest(&call());
+        let receipts = self.receipts();
+        let staged = fs::read(dest.staging.join("list.json")).unwrap();
+        let posts = self.hosts.posted.lock().unwrap().len();
+        *self.hosts.destination.lock().unwrap() = Some(info.clone());
+        assert_eq!(self.serve(call()).await.unwrap_err().code, "unavailable");
+        assert_eq!(self.hosts.destination.lock().unwrap().as_ref(), Some(&info));
+        assert_eq!(self.hosts.posted.lock().unwrap().len(), posts);
+        assert!(!dest.list().exists());
+        assert!(!dest.entries().exists());
+        assert_eq!(fs::read(dest.staging.join("list.json")).unwrap(), staged);
+        assert_eq!(self.receipts(), receipts);
+        assert!(matches!(self.begin(&call()), Claim::Prepared(_)));
+    }
+}
+
+#[tokio::test]
+async fn import_install_opencode_retry_refuses_an_unproven_session_before_post() {
+    let mut rig = Rig::new();
+    drop(opencode_db(&rig.location));
+    let call = || request("opencode2", OC_ID, "interrupted");
+    rig.stop_before_post(call()).await;
+    fs::remove_file(&rig.location).unwrap();
+    rig.restart();
+    let unrelated = json!({"id": OC_ID, "title": "unrelated", "metadata": {
+        (OC_MARKER_KEY): Uuid::new_v4()
+    }});
+    rig.assert_opencode_retry_refuses_unproven_session(call, unrelated)
+        .await;
+    rig.assert_opencode_retry_refuses_unproven_session(call, json!({"id": OC_ID}))
+        .await;
+    *rig.hosts.destination.lock().unwrap() = None;
+    assert!(rig.serve(call()).await.is_ok());
+    assert_eq!(rig.hosts.posted.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn import_install_opencode_retry_of_old_manifest_needs_an_empty_destination() {
+    let mut rig = Rig::new();
+    let conn = opencode_db(&rig.location);
+    let metadata = json!({ (OC_MARKER_KEY): Uuid::new_v4() });
+    conn.execute("UPDATE session_v2 SET metadata=?1", [metadata.to_string()])
+        .unwrap();
+    let call = || request("opencode2", OC_ID, "old-snapshot");
+    let dest = rig.dest(&call());
+    assert!(matches!(rig.begin(&call()), Claim::NewOrClaimed));
+    let (prepared, fingerprint) = rig.prepare(&call(), || {}).unwrap();
+    mark_prepared(&rig.f.runner, &call(), &prepared.digests, &fingerprint).unwrap();
+    // Recreate what an earlier build sealed: no private marker in ranges.json,
+    // and only the source's original metadata in the image.
+    let ranges = dest.staging.join("ranges.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&ranges).unwrap()).unwrap();
+    manifest.as_object_mut().unwrap().remove("opencode_marker");
+    fs::write(&ranges, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let mut image: Value = serde_json::from_slice(&fs::read(dest.image()).unwrap()).unwrap();
+    image["info"]["metadata"] = metadata;
+    fs::write(dest.image(), serde_json::to_vec(&image).unwrap()).unwrap();
+    let image_digest = file_digest(&dest.image()).unwrap().0;
+    let ranges_digest = file_digest(&ranges).unwrap().0;
+    rig.f
+        .store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE thalamus_import_claim SET image_sha256=?1, ranges_sha256=?2
+                 WHERE request_key='old-snapshot'",
+                params![image_digest, ranges_digest],
+            )
+        })
+        .unwrap();
+    drop(conn);
+    fs::remove_file(&rig.location).unwrap();
+    rig.restart();
+
+    rig.assert_opencode_retry_refuses_unproven_session(call, image["info"].clone())
+        .await;
+    *rig.hosts.destination.lock().unwrap() = None;
+    assert!(rig.serve(call()).await.is_ok());
+    assert_eq!(rig.hosts.posted.lock().unwrap().len(), 1);
+    assert_eq!(
+        rig.hosts.destination.lock().unwrap().as_ref(),
+        Some(&image["info"])
+    );
+}
+
+#[tokio::test]
+async fn import_install_opencode_does_not_publish_from_an_unproven_post_reply() {
+    let rig = Rig::new();
+    let _source = opencode_db(&rig.location);
+    let call = || request("opencode2", OC_ID, "unproven-post");
+    let dest = rig.dest(&call());
+    *rig.hosts.post_reply.lock().unwrap() = Some(json!({"id": OC_ID}));
+    assert_eq!(rig.serve(call()).await.unwrap_err().code, "unavailable");
+    assert!(!dest.list().exists());
+    assert_eq!(rig.receipts(), 0);
+    // The host did commit; only a retry that proves ownership may publish the list.
+    assert!(rig.serve(call()).await.is_ok());
+    assert_eq!(rig.hosts.posted.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

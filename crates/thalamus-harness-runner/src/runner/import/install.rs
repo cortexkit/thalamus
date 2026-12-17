@@ -141,6 +141,8 @@ struct Manifest {
     folder: String,
     list_bytes: u64,
     ranges: MessageRanges,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opencode_marker: Option<opencode2::ImportMarker>,
 }
 
 impl Manifest {
@@ -525,7 +527,7 @@ async fn preflight(
                 .import_pi_path(root, &dest.reference)
                 .map_err(host_unavailable)?,
         )?,
-        _ => hosts.opencode_session_exists(native).await?,
+        _ => hosts.opencode_session(native).await?.is_some(),
     };
     if exists {
         Err(destination_exists())
@@ -599,6 +601,7 @@ fn commit(
         folder,
         list_bytes,
         ranges,
+        ..
     } = &prepared.manifest;
     let highest = prepared.manifest.highest();
     let installed_at = (runner.clock)();
@@ -668,6 +671,7 @@ struct Snapshot {
     folder: String,
     rows: CapturedRows,
     check: Box<dyn FnOnce() -> Result<Value, Refusal>>,
+    opencode_marker: Option<opencode2::ImportMarker>,
 }
 
 #[derive(Default)]
@@ -834,6 +838,7 @@ pub fn prepare(
         folder,
         mut rows,
         check,
+        opencode_marker,
     } = match dest.harness {
         "pi" => pi::snapshot(hosts, location, native, &image)?,
         // Numbered parts are sealed from the source snapshot. Only admit shapes that
@@ -860,6 +865,7 @@ pub fn prepare(
         folder,
         list_bytes,
         ranges,
+        opencode_marker,
     };
     if manifest
         .highest()
@@ -883,7 +889,15 @@ pub fn prepare(
 fn load_prepared(dest: &Destination, digests: Digests) -> Result<Prepared, Refusal> {
     let ranges =
         open_verified(&dest.staging.join("ranges.json"), &digests.ranges).map_err(internal)?;
-    let manifest = serde_json::from_reader(io::BufReader::new(ranges)).map_err(internal)?;
+    let manifest: Manifest = serde_json::from_reader(io::BufReader::new(ranges))
+        .map_err(|_| internal("invalid import manifest"))?;
+    if manifest
+        .opencode_marker
+        .as_ref()
+        .is_some_and(|marker| !marker.valid())
+    {
+        return Err(internal("invalid OpenCode import marker"));
+    }
     open_verified(&dest.staging.join("list.json"), &digests.list).map_err(internal)?;
     open_verified(&dest.staging.join("entries.json"), &digests.entries).map_err(internal)?;
     Ok(Prepared { manifest, digests })
@@ -905,38 +919,52 @@ async fn install_image(
     prepared: &Prepared,
     retry: bool,
 ) -> Result<(Gate, Result<(), Refusal>), Refusal> {
-    let pi_path = if dest.harness == "pi" {
-        Some(
-            hosts
-                .import_pi_path(root, &dest.reference)
-                .map_err(host_unavailable)?,
-        )
-    } else {
-        if !retry || !hosts.opencode_session_exists(native).await? {
-            let (gate, body) = if retry {
-                let path = dest.image();
-                let hash = prepared.digests.image.clone();
-                blocking(gate, move || open_verified(&path, &hash)).await?
-            } else {
-                (gate, File::open(dest.image()))
-            };
-            let body = body.map_err(internal)?;
-            let len = body.metadata().map_err(internal)?.len();
-            let native = native.to_owned();
-            // A disconnected caller must not release the gate while its POST can
-            // still commit. Leave the prepared claim for the next caller to finish.
-            let (gate, result) = tokio::spawn(async move {
-                let result = hosts.install_opencode(&native, body, len).await;
-                (gate, result)
-            })
-            .await
-            .map_err(internal)?;
-            result?;
+    if dest.harness == "pi" {
+        let path = hosts
+            .import_pi_path(root, &dest.reference)
+            .map_err(host_unavailable)?;
+        return publish(gate, dest, prepared, Some(path), retry).await;
+    }
+
+    let marker = prepared.manifest.opencode_marker.as_ref();
+    if retry {
+        if let Some(info) = hosts.opencode_session(native).await? {
+            // A session with the right native id might have arrived before our POST.
+            // Only the marker from the sealed manifest can prove the import landed.
+            if info["id"] != native || !marker.is_some_and(|marker| marker.matches(&info)) {
+                return Err(unavailable());
+            }
             return publish(gate, dest, prepared, None, retry).await;
         }
-        None
+    }
+
+    let (gate, body) = if retry {
+        let path = dest.image();
+        let hash = prepared.digests.image.clone();
+        blocking(gate, move || open_verified(&path, &hash)).await?
+    } else {
+        (gate, File::open(dest.image()))
     };
-    publish(gate, dest, prepared, pi_path, retry).await
+    let body = body.map_err(internal)?;
+    let len = body.metadata().map_err(internal)?.len();
+    // A disconnected caller must not release the gate while its POST can
+    // still commit. Leave the prepared claim for the next caller to finish.
+    let (gate, result) = tokio::spawn(async move {
+        let result = hosts.install_opencode(body, len).await;
+        (gate, result)
+    })
+    .await
+    .map_err(internal)?;
+    let info = result?;
+    if info["id"] != native {
+        return Err(host_unavailable(
+            "OpenCode 2 did not publish the imported session",
+        ));
+    }
+    if marker.is_some_and(|marker| !marker.matches(&info)) {
+        return Err(unavailable());
+    }
+    publish(gate, dest, prepared, None, retry).await
 }
 
 async fn publish(

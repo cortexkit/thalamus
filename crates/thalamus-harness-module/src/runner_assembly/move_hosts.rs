@@ -104,7 +104,19 @@ impl MoveHosts for Adapters {
         opencode2::split_parts::hydrate(message, parts)
     }
 
-    async fn opencode_session_exists(&self, native: &str) -> Result<bool, Refusal> {
+    async fn opencode_session(&self, native: &str) -> Result<Option<Value>, Refusal> {
+        if !self.has_opencode2() {
+            return Err(import_unavailable("OpenCode 2 is not configured"));
+        }
+        let client = self
+            .opencode2()
+            .client()
+            .await
+            .map_err(import_unavailable)?;
+        client.session(native).await.map_err(import_unavailable)
+    }
+
+    async fn install_opencode(&self, body: File, bytes: u64) -> Result<Value, Refusal> {
         if !self.has_opencode2() {
             return Err(import_unavailable("OpenCode 2 is not configured"));
         }
@@ -114,31 +126,9 @@ impl MoveHosts for Adapters {
             .await
             .map_err(import_unavailable)?;
         client
-            .session(native)
-            .await
-            .map(|row| row.is_some())
-            .map_err(import_unavailable)
-    }
-
-    async fn install_opencode(&self, native: &str, body: File, bytes: u64) -> Result<(), Refusal> {
-        if !self.has_opencode2() {
-            return Err(import_unavailable("OpenCode 2 is not configured"));
-        }
-        let client = self
-            .opencode2()
-            .client()
-            .await
-            .map_err(import_unavailable)?;
-        let info = client
             .session_import_file(body, bytes)
             .await
-            .map_err(import_unavailable)?;
-        if info["id"] != native {
-            return Err(import_unavailable(
-                "OpenCode 2 did not publish the imported session",
-            ));
-        }
-        Ok(())
+            .map_err(import_unavailable)
     }
 
     fn import_pi_path(&self, data: &Path, reference: &str) -> std::io::Result<PathBuf> {

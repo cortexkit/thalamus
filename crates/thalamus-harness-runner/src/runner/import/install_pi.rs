@@ -115,6 +115,7 @@ pub(super) fn snapshot(
             ..CapturedRows::default()
         },
         check: Box::new(check),
+        opencode_marker: None,
     })
 }
 

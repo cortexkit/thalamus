@@ -16,6 +16,7 @@ mod converted;
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=";
 const CREATED_MS: u64 = 1_780_000_000_000;
+const MARKER_KEY: &str = "io.cortexkit.thalamus.import_id";
 
 struct SourceServer {
     child: process::Child,
@@ -141,6 +142,7 @@ impl SourceServer {
             .clone();
         info["id"] = json!(id);
         info["agent"] = json!("build");
+        info["metadata"] = json!({ (MARKER_KEY): "existing", "nested": {"kept": [true, 2]} });
         let imported = self
             .curl(
                 "POST",
@@ -442,9 +444,15 @@ async fn scenario(source: &Path, inline: bool) {
         )
         .await;
         let client = running.host().running_client().await.unwrap();
+        let info = client.session(&native).await.unwrap().unwrap();
+        assert_eq!(info["id"], native);
+        assert_eq!(info["metadata"][MARKER_KEY], "existing");
+        assert_eq!(info["metadata"]["nested"], json!({"kept": [true, 2]}));
+        let marker_key = format!("{MARKER_KEY}.1");
+        let marker = info["metadata"][&marker_key].as_str().unwrap();
         assert_eq!(
-            client.session(&native).await.unwrap().unwrap()["id"],
-            native
+            uuid::Uuid::parse_str(marker).unwrap().get_version(),
+            Some(uuid::Version::Random)
         );
         let (landed, _) = client.messages(&native, "asc", None, 50).await.unwrap();
         assert_eq!(
@@ -458,8 +466,12 @@ async fn scenario(source: &Path, inline: bool) {
         chat.start(&runner, &rig.mc, cut, drop).await;
         if case == 3 {
             (runner, running) = reopen(&rig, runner, running).await;
+            let client = running.host().running_client().await.unwrap();
+            let reopened = client.session(&native).await.unwrap().unwrap();
+            assert_eq!(reopened["metadata"][&marker_key], marker);
         }
         let first = chat.turn(&runner, &rig.model, "FIRST_AFTER_IMPORT").await;
+        assert!(!first.contains(marker));
         chat.assert_first_request(&first, cut, dropped, "FIRST_AFTER_IMPORT");
         assert!(!first.contains("call_imported_unrun"), "{first}");
         chat.assert_indexed(&runner, cut.saturating_sub(1), chat.rows.len());

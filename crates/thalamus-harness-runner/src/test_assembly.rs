@@ -192,16 +192,11 @@ impl MoveHosts for TestMoveHosts {
         unavailable("OpenCode message hydration")
     }
 
-    async fn opencode_session_exists(&self, _native: &str) -> Result<bool, Refusal> {
+    async fn opencode_session(&self, _native: &str) -> Result<Option<Value>, Refusal> {
         unavailable("an OpenCode session lookup")
     }
 
-    async fn install_opencode(
-        &self,
-        _native: &str,
-        _body: File,
-        _bytes: u64,
-    ) -> Result<(), Refusal> {
+    async fn install_opencode(&self, _body: File, _bytes: u64) -> Result<Value, Refusal> {
         unavailable("an OpenCode install")
     }
 

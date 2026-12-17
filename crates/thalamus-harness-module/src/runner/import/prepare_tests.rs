@@ -529,6 +529,42 @@ async fn import_lost_install_reply_finishes_the_claimed_snapshot_after_expiry() 
 }
 
 #[tokio::test]
+async fn import_prepared_opencode_retry_refuses_an_unproven_session_before_post() {
+    let mut rig = Rig::new();
+    drop(opencode_db(&rig.location));
+    let id = rig.prepared_id("opencode2", OC_ID, "prepare").await;
+    let install = || install_of("opencode2", OC_ID, "interrupted", &id);
+    rig.stop_before_post(install()).await;
+    assert_eq!(rig.preparation(&id), state("claimed", None, false));
+    fs::remove_file(&rig.location).unwrap();
+    rig.restart();
+
+    let unrelated = json!({"id": OC_ID, "title": "unrelated", "metadata": {
+        (OC_MARKER_KEY): Uuid::new_v4()
+    }});
+    rig.assert_opencode_retry_refuses_unproven_session(install, unrelated)
+        .await;
+    rig.assert_opencode_retry_refuses_unproven_session(install, json!({"id": OC_ID}))
+        .await;
+    let image: Value =
+        serde_json::from_slice(&fs::read(rig.dest(&install()).image()).unwrap()).unwrap();
+    let mut info = image["info"].clone();
+    let marker = info["metadata"][OC_MARKER_KEY].clone();
+    info["metadata"][OC_MARKER_KEY] = json!([marker]);
+    rig.assert_opencode_retry_refuses_unproven_session(install, info)
+        .await;
+    let mut info = image["info"].clone();
+    info["id"] = json!("ses_different");
+    rig.assert_opencode_retry_refuses_unproven_session(install, info)
+        .await;
+    assert_eq!(rig.preparation(&id), state("claimed", None, false));
+    assert!(rig.staging_of(&id).join("image").exists());
+    *rig.hosts.destination.lock().unwrap() = None;
+    assert!(rig.serve(install()).await.is_ok());
+    assert_eq!(rig.hosts.posted.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn import_discard_is_idempotent_and_a_discarded_id_stays_gone() {
     let mut rig = Rig::new();
     rig.pi_source(&[pi_row("first", None)]);
@@ -695,14 +731,14 @@ async fn import_install_of_a_preparation_refuses_an_occupied_destination() {
     let rig = Rig::new();
     let _source = opencode_db(&rig.location);
     let id = rig.prepared_id("opencode2", OC_ID, "prepare").await;
-    rig.hosts.posted.lock().unwrap().push("existing".into());
+    *rig.hosts.destination.lock().unwrap() = Some(json!({"id": OC_ID, "title": "existing"}));
     assert_eq!(
         rig.serve(install_of("opencode2", OC_ID, "install", &id))
             .await
             .unwrap_err(),
         destination_exists()
     );
-    assert_eq!(rig.hosts.posted.lock().unwrap().len(), 1);
+    assert!(rig.hosts.posted.lock().unwrap().is_empty());
     assert_eq!(rig.preparation(&id), state("ready", None, false));
 }
 
