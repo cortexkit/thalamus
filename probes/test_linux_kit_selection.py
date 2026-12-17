@@ -71,6 +71,7 @@ class Selection(unittest.TestCase):
             opencode_250 = write("bin/opencode-2.5.0", "#!/bin/sh\necho 'opencode v2.5.0'\n", 0o755)
             opencode_251 = write("bin/opencode-2.5.1", "#!/bin/sh\necho 'opencode v2.5.1'\n", 0o755)
             opencode_262 = write("bin/opencode-2.6.2", "#!/bin/sh\necho 'opencode v2.6.2'\n", 0o755)
+            opencode_263 = write("bin/opencode-2.6.3", "#!/bin/sh\necho 'opencode v2.6.3'\n", 0o755)
             opencode_245 = write("bin/opencode-2.4.5", "#!/bin/sh\necho 'opencode v2.4.5'\n", 0o755)
             opencode_244 = write("bin/opencode-2.4.4", "#!/bin/sh\necho 'opencode v2.4.4'\n", 0o755)
             claude = write("bin/claude", "#!/bin/sh\necho '2.1.351 (Claude Code)'\n", 0o755)
@@ -120,11 +121,13 @@ esac
                 opencode_250: "2.4.6",
                 opencode_251: "2.5.0",
                 opencode_262: "2.5.1",
+                opencode_263: "2.5.1",
             }
             for host, binary, version, fetched, exclusions in [
                 ("opencode2", opencode, "2.1.351", "2.1.351", opencode_exclusions),
                 ("opencode2", opencode_251, "2.1.351", "2.1.351", opencode_exclusions),
                 ("opencode2", opencode_262, "2.1.351", "2.1.351", opencode_exclusions),
+                ("opencode2", opencode_263, "2.1.351", "2.1.351", opencode_exclusions),
                 ("opencode2", opencode_250, "2.1.351", "2.1.351", opencode_exclusions),
                 ("opencode2", opencode_245, "2.1.351", "2.1.351", opencode_exclusions),
                 ("opencode2", opencode_244, "2.1.351", "2.1.351", opencode_exclusions),
@@ -173,9 +176,11 @@ esac
                     self.assertIn(f"test(/^runner::tests_{host.replace('-', '_')}_real::/)", run)
                     self.assertIn("and not test(/::", run)
                     self.assertEqual("real_opencode2_responses_adds_only_status_to_a_replayed_tool_call" in run,
-                                      binary in (opencode_244, opencode_250, opencode_251, opencode_262))
+                                      binary in (opencode_244, opencode_250, opencode_251, opencode_262, opencode_263))
                     self.assertEqual("real_opencode2_responses_replays_tool_calls_without_changing_request_bytes" in run,
-                                      host == "opencode2" and binary not in (opencode_250, opencode_251, opencode_262))
+                                      host == "opencode2" and binary not in (opencode_250, opencode_251, opencode_262, opencode_263))
+                    self.assertEqual("real_opencode2_responses_image_rollback_changes_only_default_detail" in run,
+                                      host == "opencode2" and binary not in (opencode_262, opencode_263))
                     for excluded in exclusions:
                         self.assertIn(excluded, run)
 
