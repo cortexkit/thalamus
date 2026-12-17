@@ -103,9 +103,10 @@ async fn real_opencode2_runs_google_models_on_claustrums_google_platform_provide
     );
     let oc_raw = rig.runner.dispatch(&binding, request).await.unwrap();
 
-    // A run routed to the fleet model runs on the API-key provider.
-    let status = rig
-        .turn_within(
+    // A run routed to the fleet model runs on the API-key provider. The stand-in answers
+    // in another API's format, so OpenCode retries the reply: the run is not waited out.
+    let run = rig
+        .start_run_within(
             &binding,
             json!({"prompt": "Say hello from Gemini.", "send_id": "google-platform",
                 "model": {"provider": "google", "model": model}, "plan": plan(&[])}),
@@ -113,35 +114,34 @@ async fn real_opencode2_runs_google_models_on_claustrums_google_platform_provide
         )
         .await;
     let native = native_of(&rig, &binding);
-    let session = rig
-        .running
-        .host()
-        .fork_client()
-        .await
-        .unwrap()
-        .session(&native)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        session["model"]["providerID"], "google-platform",
-        "{session}; run: {status}"
-    );
-    assert_eq!(session["model"]["id"], json!(model), "{session}");
-    if stand_in {
-        let captures = rig.captures();
-        assert!(
-            captures.iter().any(|capture| {
+    let client = rig.running.host().fork_client().await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let reached = loop {
+        let session = client.session(&native).await.unwrap().unwrap();
+        let selected = session["model"]["providerID"] == "google-platform"
+            && session["model"]["id"] == json!(model);
+        let requested = !stand_in
+            || rig.captures().iter().any(|capture| {
                 capture["path"]
                     .as_str()
                     .is_some_and(|path| path.contains(&format!("/models/{model}:")))
                     && capture["headers"]["x-goog-api-key"] == KEY
-            }),
-            "the Gemini request did not reach the google-platform provider: {status}; {captures:?}"
-        );
-    }
+            });
+        if selected && requested {
+            break Ok(());
+        }
+        if tokio::time::Instant::now() > deadline {
+            break Err(format!(
+                "run {run}: session {session}; captures {:?}",
+                rig.captures()
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
     rig.running.shutdown().await;
-
+    if let Err(error) = reached {
+        panic!("the run did not reach google-platform's {model}: {error}");
+    }
     if let Some(output) = std::env::var_os("THALAMUS_RECORD_GOOGLE_PLATFORM_SERVES") {
         let frame = Frame::build(
             FrameType::Request,
