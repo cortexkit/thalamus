@@ -6,13 +6,16 @@ use cortexkit_role_llm_runner::{
     read::HeadMeta,
     session_retention::{
         check_policy, Keep, ReleaseReply, ReleaseRequest, ReleaseState, Released, RetentionPolicy,
-        RetentionSource, RetentionState, SessionReleasedDetail,
+        RetentionSource, RetentionState, RevisionChangedDetail, RunActiveDetail, RunActiveState,
+        SessionReleasedDetail,
     },
 };
 pub use store::retention::erase::resume as resume_content_erasure;
 use store::tool_call_records::AwaitedCall;
 
 pub mod apply;
+#[cfg(test)]
+mod release_expect_tests;
 
 const MAX_DAYS: u32 = 365;
 const UNRELEASED_HOLD_MS: u64 = 300_000;
@@ -106,8 +109,16 @@ impl Runner {
     }
 }
 
-pub(super) fn limits() -> SessionRetention {
+fn limits() -> SessionRetention {
     SessionRetention::new(MAX_DAYS, UNRELEASED_HOLD_MS, false).with_deletion_waits_for_readers()
+}
+
+pub(super) fn describe_limits(release_expect: bool) -> SessionRetention {
+    if release_expect {
+        limits().with_release_expect()
+    } else {
+        limits()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,7 +483,10 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        let _: ReleaseRequest = decode_strict(params, &[])?;
+        if !self.release_expect_enabled() && params.get("expect").is_some() {
+            return Err(Refusal::invalid("expect"));
+        }
+        let request: ReleaseRequest = decode_strict(params, &["expect"])?;
         let caller = binding.attested().ok_or_else(|| Refusal::not_owner(None))?;
         let session_ref = binding.session_ref()?;
         let _gate = self.send_gate(&session_ref).await;
@@ -490,6 +504,28 @@ impl Runner {
             return Err(Refusal::not_owner(Some(&session.owner)));
         }
         if session.released.is_none() {
+            if let Some(expect) = request.expect {
+                let head = self.project_head(
+                    binding,
+                    &session_ref,
+                    &session,
+                    self.local_model_input(&session),
+                )?;
+                if !expect.matches(&head) {
+                    return Err(Refusal::new(
+                        errors::REVISION_CHANGED,
+                        "the session head changed; read it again before deciding whether to release",
+                        Some(json!(RevisionChangedDetail::new(head))),
+                    ));
+                }
+                if let Some(state) = self.release_busy(&session_ref, &session.lineage)? {
+                    return Err(Refusal::new(
+                        errors::RUN_ACTIVE,
+                        "a run is active or paused, or a send is queued",
+                        Some(json!(RunActiveDetail::new(state))),
+                    ));
+                }
+            }
             let now = self.now();
             session.released = Some(Released::new(now, now.max(session.last_activity)));
             let harness_release = self.is_releasable_harness_source(&session_ref)?;
@@ -537,6 +573,42 @@ impl Runner {
         #[cfg(feature = "runner-crash-hooks")]
         super::crash_hook::release_pending();
         Ok(answer(ReleaseState::Pending))
+    }
+
+    /// An admitted but unhanded run is queued. A handed prompt counts as
+    /// active even before its first host observation changed the run record.
+    fn release_busy(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+    ) -> Result<Option<RunActiveState>, Refusal> {
+        let runs = self
+            .store
+            .snapshot(session_ref, |tx| tx.live_runs_on::<read::RunMeta>(lineage))?;
+        for run in runs.iter().rev() {
+            if run.pause_wait().is_some() || self.run_wait(session_ref, &run.run_id).0 {
+                return Ok(Some(RunActiveState::Paused));
+            }
+            if run.state == "active"
+                || self
+                    .store
+                    .snapshot(session_ref, |tx| tx.send::<SendRecord>(&run.send_id))?
+                    .is_some_and(|send| self.handed(&send))
+            {
+                return Ok(Some(RunActiveState::Active));
+            }
+        }
+        if !runs.is_empty() {
+            return Ok(Some(RunActiveState::Queued));
+        }
+        // An ordered send may be waiting without a run record of its own.
+        let sends = self
+            .store
+            .snapshot(session_ref, |tx| tx.live_sends_on::<SendRecord>(lineage))?;
+        Ok(sends
+            .iter()
+            .any(|send| send.delivery.is_empty() && !self.handed(send))
+            .then_some(RunActiveState::Queued))
     }
 
     pub(super) async fn retire_live(

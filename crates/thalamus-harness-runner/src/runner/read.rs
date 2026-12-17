@@ -1179,7 +1179,7 @@ impl RunMeta {
         Some(errors::ending_awaits(&self.run_error()?, self.ended_at?))
     }
 
-    fn pause_wait(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
+    pub(super) fn pause_wait(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
         if self.terminal() {
             return None;
         }
@@ -2779,14 +2779,30 @@ impl Runner {
         } else {
             cortexkit_role_llm_runner::read::HeadInput::new("unknown")
         };
-        let session = current;
+        Ok(json!(self.project_head(
+            binding,
+            &session_ref,
+            &current,
+            input
+        )?))
+    }
+
+    /// Project the current runner facts while holding the session lock, without
+    /// observing, awakening or asking the host for metadata.
+    pub(super) fn project_head(
+        &self,
+        binding: &Binding,
+        session_ref: &str,
+        session: &SessionRecord,
+        input: cortexkit_role_llm_runner::read::HeadInput,
+    ) -> Result<HeadMeta, Refusal> {
         // Checked before the history's extent is read: an intake ends only once it has
         // stored everything it took in, so when none runs here, the extent read next is
         // the whole history.
-        let intake = self.intake_running(&session_ref);
+        let intake = self.intake_running(session_ref);
         let catalog = self
             .store
-            .read(&session_ref, |tx| tx.entry_catalog(&session.lineage))?;
+            .read(session_ref, |tx| tx.entry_catalog(&session.lineage))?;
         let mut meta = HeadMeta::new(
             session.history_version,
             session.incarnation(),
@@ -2806,7 +2822,7 @@ impl Runner {
         meta = meta.with_input(input);
         if let Some(cut) = self
             .store
-            .snapshot(&session_ref, |tx| tx.window_cut(&session.lineage))?
+            .snapshot(session_ref, |tx| tx.window_cut(&session.lineage))?
         {
             if let Some(head) = cut.head.as_ref() {
                 meta = meta.with_cut(cortexkit_role_llm_runner::read::HeadCut::new(
@@ -2819,7 +2835,7 @@ impl Runner {
                     Some(written_at) => written_at,
                     None => {
                         self.store
-                            .snapshot(&session_ref, |tx| tx.message_assignment(&cut.first_mid))?
+                            .snapshot(session_ref, |tx| tx.message_assignment(&cut.first_mid))?
                             .ok_or_else(|| {
                                 Refusal::new(
                                     "cut_unreadable",
@@ -2838,7 +2854,7 @@ impl Runner {
         if catalog.end > catalog.first_ordinal {
             meta = meta.with_last_ordinal(catalog.end - 1);
         }
-        if let Some(head) = self.store.last_cursor(&session_ref)? {
+        if let Some(head) = self.store.last_cursor(session_ref)? {
             meta = meta.with_head(head.to_head());
         }
         // The most recent run is the newest one that has started. A run whose own send
@@ -2851,13 +2867,13 @@ impl Runner {
         // Runs are read one at a time from the newest, so a session's long run history
         // is never loaded; only the runs still queued behind another are passed over.
         let mut before = None;
-        while let Some((seq, run)) = self.store.read(&session_ref, |tx| {
+        while let Some((seq, run)) = self.store.read(session_ref, |tx| {
             tx.newest_run_summary::<RunMeta>(&session.lineage, before)
         })? {
             before = Some(seq);
             let state = if run.state == "pending" {
                 let send: Option<SendRecord> =
-                    self.store.read(&session_ref, |tx| tx.send(&run.send_id))?;
+                    self.store.read(session_ref, |tx| tx.send(&run.send_id))?;
                 if !send.is_some_and(|send| self.handed(&send)) {
                     continue;
                 }
@@ -2870,7 +2886,7 @@ impl Runner {
             } else if run.terminal() {
                 (false, run.reason.clone(), run.ending_awaits())
             } else {
-                let (paused, wait) = self.run_wait(&session_ref, &run.run_id);
+                let (paused, wait) = self.run_wait(session_ref, &run.run_id);
                 let reason = if paused {
                     Some(RunReason::ConcurrencyFull.into())
                 } else {
@@ -2904,10 +2920,10 @@ impl Runner {
             }
             break;
         }
-        if let Some(usage) = self.store.snapshot(&session_ref, |tx| tx.session_usage())? {
+        if let Some(usage) = self.store.snapshot(session_ref, |tx| tx.session_usage())? {
             meta = meta.with_usage(usage);
         }
-        if let Some(model) = self.head_model(&session)? {
+        if let Some(model) = self.head_model(session)? {
             meta = meta.with_model(model);
         }
         if self
@@ -2920,7 +2936,7 @@ impl Runner {
             .delivery_describe(&session.harness)
             .delivery_order_modes
             .unwrap_or_default();
-        if let Some(sender) = head_sender(binding, &session, &declared) {
+        if let Some(sender) = head_sender(binding, session, &declared) {
             meta = meta.with_sender(sender);
         }
         // While a moved head's first history intake runs, `last_ordinal` names only what is
@@ -2928,7 +2944,7 @@ impl Runner {
         if intake {
             meta = meta.with_history_intake_running();
         }
-        Ok(serde_json::to_value(meta).expect("head is JSON"))
+        Ok(meta)
     }
 
     /// The model the session's next turn uses (`session.head.model`). On a harness with

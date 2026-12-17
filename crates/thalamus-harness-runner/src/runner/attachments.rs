@@ -6,6 +6,13 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_llm_runner::attachments as wire;
 use cortexkit_role_llm_runner::read::HeadInput;
 
+fn input_key(session: &SessionRecord, host: &SessionHandle, model: &OpenModel) -> String {
+    format!(
+        "{}\n{:?}\n{}\n{}",
+        session.key, host.id, model.provider, model.id
+    )
+}
+
 fn refused(code: &str) -> Refusal {
     Refusal::new(code, code, None)
 }
@@ -170,17 +177,9 @@ impl Runner {
         let (Some(host), Some(model)) = (&session.host, model) else {
             return Ok(HeadInput::new("unknown"));
         };
-        let key = format!(
-            "{}\n{:?}\n{}\n{}",
-            session.key, host.id, model.provider, model.id
-        );
-        if let Some(input) = self
-            .model_inputs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&key)
-        {
-            return Ok(input.clone());
+        let key = input_key(session, host, model);
+        if let Some(input) = self.lookup_model_input(&key) {
+            return Ok(input);
         }
         if super::recovery_reads::local_only() {
             return Ok(HeadInput::new("unknown"));
@@ -199,6 +198,23 @@ impl Runner {
             }
             Err(_) => Ok(HeadInput::new("unknown")),
         }
+    }
+
+    fn lookup_model_input(&self, key: &str) -> Option<HeadInput> {
+        self.model_inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    pub(super) fn local_model_input(&self, session: &SessionRecord) -> HeadInput {
+        session
+            .host
+            .as_ref()
+            .zip(session.host_model.as_ref())
+            .and_then(|(host, model)| self.lookup_model_input(&input_key(session, host, model)))
+            .unwrap_or_else(|| HeadInput::new("unknown"))
     }
 
     /// Check references in the runner's store without waking a host for a send

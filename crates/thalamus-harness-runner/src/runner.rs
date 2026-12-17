@@ -1257,7 +1257,10 @@ pub fn describe_opencode2_with(cleared: bool) -> Value {
         .expect("role.describe is JSON")
 }
 
-fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::RoleDescribe {
+fn describe_opencode2_contract(
+    cleared: bool,
+    release_expect: bool,
+) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
@@ -1271,7 +1274,7 @@ fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::desc
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
-    .with_session_retention(retention::limits())
+    .with_session_retention(retention::describe_limits(release_expect))
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_step_events(step_events::policy())
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
@@ -1315,12 +1318,14 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
 /// The `role.describe` of the module serving Claude Code sessions. A head is started
 /// with `harness.host_start`.
 pub fn describe_claude_code() -> Value {
-    serde_json::to_value(describe_claude_code_contract()).expect("role.describe is JSON")
+    serde_json::to_value(describe_claude_code_contract(true)).expect("role.describe is JSON")
 }
 
 const CLAUDE_CODE_FORK_PROVIDERS: &[&str] = &[fork::claude_code::PROVIDER];
 
-fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
+fn describe_claude_code_contract(
+    release_expect: bool,
+) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     let description = cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
@@ -1339,7 +1344,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
             .collect(),
     )
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
-    .with_session_retention(retention::limits())
+    .with_session_retention(retention::describe_limits(release_expect))
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
     .with_step_events(step_events::policy());
@@ -1370,7 +1375,7 @@ pub fn delivery_describe_for(
     cleared: bool,
 ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     service_tier::describe(
-        base_delivery_describe(harness, cleared),
+        base_delivery_describe(harness, cleared, true),
         harness,
         service_tier::enabled(),
     )
@@ -1379,13 +1384,14 @@ pub fn delivery_describe_for(
 fn base_delivery_describe(
     harness: &str,
     cleared: bool,
+    release_expect: bool,
 ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     if harness == crate::runner::host::PI {
         describe_pi_contract(cleared)
     } else if harness == crate::runner::host::OPENCODE2 {
-        describe_opencode2_contract(cleared)
+        describe_opencode2_contract(cleared, release_expect)
     } else if harness == crate::runner::host::CLAUDE_CODE {
-        describe_claude_code_contract()
+        describe_claude_code_contract(release_expect)
     } else if harness == crate::runner::host::ANTIGRAVITY {
         describe_antigravity_contract()
     } else {
@@ -2251,6 +2257,8 @@ pub struct Runner {
     /// set it otherwise (`Runner::set_turn_system_cleared`).
     turn_system_cleared: std::sync::atomic::AtomicBool,
     service_tier: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, feature = "test-seams"))]
+    release_expect_for_test: std::sync::atomic::AtomicBool,
     /// Defaults to [`HOST_PARTS`]; unit tests can override it with `Runner::set_host_parts`.
     host_parts: std::sync::atomic::AtomicBool,
     server_fallback_display: std::sync::atomic::AtomicBool,
@@ -2650,6 +2658,8 @@ impl Runner {
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             service_tier: std::sync::atomic::AtomicBool::new(service_tier::enabled()),
+            #[cfg(any(test, feature = "test-seams"))]
+            release_expect_for_test: std::sync::atomic::AtomicBool::new(true),
             host_parts: std::sync::atomic::AtomicBool::new(HOST_PARTS),
             server_fallback_display: std::sync::atomic::AtomicBool::new(SERVER_FALLBACK_DISPLAY),
             resume_after_restart: std::sync::atomic::AtomicBool::new(restart::RESUME_AFTER_RESTART),
@@ -2845,10 +2855,33 @@ impl Runner {
         harness: &str,
     ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
         service_tier::describe(
-            base_delivery_describe(harness, self.turn_system_cleared()),
+            base_delivery_describe(
+                harness,
+                self.turn_system_cleared(),
+                self.release_expect_enabled(),
+            ),
             harness,
             self.service_tier.load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    fn release_expect_enabled(&self) -> bool {
+        #[cfg(any(test, feature = "test-seams"))]
+        {
+            self.release_expect_for_test
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(not(any(test, feature = "test-seams")))]
+        {
+            true
+        }
+    }
+
+    /// Assemble this test runner like a release that does not advertise conditional release.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn disable_release_expect_for_test(&self) {
+        self.release_expect_for_test
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Overrides the service-tier declaration only on this test runner.
@@ -3567,7 +3600,9 @@ impl Runner {
                 if binding.harness() == crate::runner::host::CLAUDE_CODE
                     && self.hosts.contains_key(crate::runner::host::CLAUDE_CODE)
                 {
-                    let mut description = describe_claude_code();
+                    let mut description =
+                        serde_json::to_value(self.delivery_describe(binding.harness()))
+                            .expect("role.describe is JSON");
                     if let Some(framing) = self.fork_tools_description(
                         crate::runner::host::CLAUDE_CODE,
                         CLAUDE_CODE_FORK_PROVIDERS,
