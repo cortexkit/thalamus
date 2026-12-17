@@ -840,3 +840,101 @@ async fn worker_server_retention_deletes_from_the_recorded_server() {
     assert!(asked(&heads).is_empty());
     assert!(declaration().is_null());
 }
+
+#[tokio::test]
+async fn tracker_retention_opencode_rows_wait_only_if_the_tracker_might_exist() {
+    use crate::runner::billing::TrackerInstallation::{Absent, Installed, Unknown};
+
+    let mut rig = Rig::new(true);
+    rig.runner = runner(&rig);
+    let heads = serve(&rig.host, MODEL).await;
+    let workers = serve(rig.workers(), MODEL).await;
+    let catalog = rig.runner.watch_tracker_catalog_for_test();
+    rig.runner
+        .enable_billing(&rig.root, Some(Arc::new(Watermark::default())))
+        .unwrap();
+    let binding = binding(&rig, "retire-worker", ScopeKind::Worker);
+    send(&rig, &binding, "retire-worker", true).await.unwrap();
+    let record = assert_server(&rig, &binding, rig.workers());
+    let native = record.host.unwrap().id.0;
+    let reference = binding.session_ref().unwrap();
+    asked(&heads);
+    asked(&workers);
+
+    catalog.send_replace((0, Unknown));
+    rig.runner
+        .retire_and_clean_for_test(&reference)
+        .await
+        .unwrap();
+    assert!(!hit(&asked(&workers), "DELETE", &native, ""));
+    catalog.send_replace((0, Installed));
+    rig.runner.sweep_visits_next(&reference);
+    rig.runner.sweep().await;
+    assert!(!hit(&asked(&workers), "DELETE", &native, ""));
+
+    catalog.send_replace((0, Absent));
+    rig.runner.sweep_visits_next(&reference);
+    rig.runner.sweep().await;
+    assert!(
+        hit(&asked(&workers), "DELETE", &native, ""),
+        "an expired session needs no watermark without a Tracker"
+    );
+    assert!(asked(&heads).is_empty());
+    assert!(billing::item(
+        billing::entry(&billing::roots(&rig.root), ServerRole::Workers),
+        &native,
+    )
+    .is_null());
+}
+
+#[tokio::test]
+async fn tracker_retention_opencode_fork_cleanup_waits_only_if_the_tracker_might_exist() {
+    use crate::runner::billing::TrackerInstallation::{Absent, Installed, Unknown};
+
+    let mut rig = Rig::new(true);
+    rig.runner = runner(&rig);
+    let _heads = serve(&rig.host, MODEL).await;
+    let _workers = serve(rig.workers(), MODEL).await;
+    let catalog = rig.runner.watch_tracker_catalog_for_test();
+    rig.runner
+        .enable_billing(&rig.root, Some(Arc::new(Watermark::default())))
+        .unwrap();
+    let binding = binding(&rig, "fork-parent", ScopeKind::Worker);
+    send(&rig, &binding, "parent", true).await.unwrap();
+    let parent = assert_server(&rig, &binding, rig.workers());
+    let reference = binding.session_ref().unwrap();
+    let mut fork: ForkRecord = serde_json::from_value(json!({
+        "fork_id":"fork-to-remove", "session_ref":reference,
+        "principal":"prefrontal-core", "head":parent.host.as_ref().unwrap().id.0,
+        "child":"ses_fork_to_remove", "owner_principal":"prefrontal-core",
+        "model":{"providerID":"anthropic", "id":MODEL},
+        "prepared_at_ms":1, "active_at_ms":1,
+    }))
+    .unwrap();
+    let save = |fork: &ForkRecord| {
+        rig.runner
+            .store_for_test()
+            .write(&reference, |tx| {
+                tx.put_fork(&fork.fork_id, &fork.child, fork)
+            })
+            .unwrap();
+    };
+    save(&fork);
+    let host = Host::fork_host(rig.host.as_ref()).unwrap();
+    host.prepare(&rig.runner, &parent, &fork).await.unwrap();
+
+    let permits = || rig.runner.billing_permits_fork_delete(&fork.fork_id);
+    catalog.send_replace((0, Absent));
+    assert!(!permits().await.unwrap(), "an active fork must be kept");
+    fork.finished_at_ms = Some(rig.runner.now());
+    save(&fork);
+    for installation in [Installed, Unknown] {
+        catalog.send_replace((0, installation));
+        assert!(!permits().await.unwrap());
+    }
+    catalog.send_replace((0, Absent));
+    assert!(
+        permits().await.unwrap(),
+        "a finished fork needs no watermark without a Tracker"
+    );
+}

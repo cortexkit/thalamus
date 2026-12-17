@@ -492,9 +492,13 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   journaled before its rows are erased. `restore-install --from-backup` also marks for
   removal, at the next start, every restored session whose policy says `backup: false`.
   The harness's own copy of a finished session (its rows on the OpenCode 2 server, its
-  Claude Code folder, or a send-started Pi session's folder) is erased only once
-  Astrocyte, which reads it for billing, reports that it has read past the session's
-  end. A head is kept until it is released or given a bounded policy. A released head's
+  Claude Code folder, or a send-started Pi session's folder) normally waits for Astrocyte
+  to read it for billing. If the daemon's watched module catalog confirms Astrocyte is
+  not installed, those copies and the finished session's payer rows are erased at their
+  usual retention times without waiting for a reader. An unreadable catalog or an
+  installed but silent Astrocyte does not waive the wait. If Astrocyte is installed later,
+  cleanup that has not happened yet waits for it again. A head is kept until it is
+  released or given a bounded policy. A released head's
   Engram history is discarded only when Entorhinal confirms retirement (`deleted`)
   twice at least a minute apart. The runner stops that head's stream producer first;
   releasing a merged head leaves its history in Engram.

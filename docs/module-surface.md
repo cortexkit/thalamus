@@ -283,7 +283,8 @@ The published cutoff never decreases for that journal.
 If the replacement fails, Thalamus logs the failure and leaves the larger cutoff
 in place; it is safe against the old, shorter journal. For an OpenCode 2 return
 that rebuilds the native history, Thalamus verifies that Astrocyte has read past
-the old copy and publishes the new sequence cutoff before replacing the rows. The
+the old copy unless the daemon catalog confirms that Astrocyte is not installed.
+Thalamus still publishes the new sequence cutoff before replacing the rows. The
 same entry stays published until the returned session is admitted again. All
 three roots documents remain version 1.
 
@@ -623,6 +624,12 @@ deletes a session. For `keep: {days: 7}`, the normal retention sweep uses the se
 last activity plus seven days, so an already idle session past that deadline is due at
 the next sweep.
 
+Native copies of finished sessions and their payer rows keep their usual retention
+times. They need no acknowledgement or watermark if the daemon's watched catalog
+confirms `astrocyte` is not installed. An installed but unresponsive Tracker, a catalog
+that can't be read, or installation of the Tracker before cleanup leaves the usual
+billing wait in force.
+
 `harness_move.translate` (mutate) admits the same unscoped operator. Once the agent
 has run `/ctx-wrapup` (so the compaction provider's summaries reach its newest message)
 and prefrontal holds the agent (`runner_head.switch_harness` `prepare`), send
@@ -872,8 +879,9 @@ None degrades health. Proven by
 `runner::compaction::number_fill_tests`.
 
 With hosted Pi configured, `pi_billing_kept_folders` counts finished on-demand session
-folders still retained for billing. A folder is removed only after the retention delay
-and an Astrocyte acknowledgement for its owner session at or after `done_at_ms`. If a
+folders still retained for billing. A folder is removed after the retention delay and,
+unless the catalog confirms there is no Tracker, an Astrocyte acknowledgement for its
+owner session at or after `done_at_ms`. If a required
 finished folder's acknowledgement is overdue, health is Degraded: the reason is
 recorded as `metrics.host_errors.pi_billing` and makes
 `metrics.components.host_readiness` not ready. `pi_billing_kept_folders` stays a

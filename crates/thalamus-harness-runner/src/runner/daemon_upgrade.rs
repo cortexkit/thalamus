@@ -78,6 +78,14 @@ impl Upgrade {
         state.reconnecting || state.generation != sent
     }
 
+    pub(crate) async fn generation_ended(&self, generation: u64) {
+        let _ = self
+            .state
+            .subscribe()
+            .wait_for(|state| state.stopping || state.generation != generation)
+            .await;
+    }
+
     pub(crate) async fn wait_clear(&self, deadline: tokio::time::Instant) -> bool {
         let mut state = self.state.subscribe();
         let cleared = tokio::time::timeout_at(

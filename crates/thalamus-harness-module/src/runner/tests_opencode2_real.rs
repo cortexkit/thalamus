@@ -17096,7 +17096,20 @@ async fn fork_marker_proof(with_tools: bool, server_replaced: bool, with_image: 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_children_are_billed_before_they_go() {
+    fork_child_cleanup(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_children_are_deleted_without_a_spending_tracker() {
+    fork_child_cleanup(true).await;
+}
+
+async fn fork_child_cleanup(without_tracker: bool) {
+    use crate::runner::billing::TrackerInstallation::{Absent, Installed};
     let rig = Rig::start("real-opencode2-fork-billing").await;
+    let catalog = rig.runner.watch_tracker_catalog_for_test();
+    catalog.send_replace((0, Installed));
     let astrocyte = Arc::new(Astrocyte {
         response: std::sync::Mutex::new(Ok(json!({"watermark_ms": null}))),
     });
@@ -17183,10 +17196,14 @@ async fn real_opencode2_fork_children_are_billed_before_they_go() {
     rig.runner.sweep().await;
     assert!(held(&rig), "deleted inside the grace period");
 
-    *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms": done_at + 60_000}));
-    rig.runner.billing_watermark_forget().await;
+    if without_tracker {
+        catalog.send_replace((0, Absent));
+    } else {
+        *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms": done_at + 60_000}));
+        rig.runner.billing_watermark_forget().await;
+    }
     rig.runner.sweep().await;
-    assert!(!held(&rig), "the fork's child outlived Astrocyte's read");
+    assert!(!held(&rig), "the fork's child is still on the server");
     assert_eq!(item(), None, "a deleted child is still declared");
     let gone = fork_ask(&rig, &binding, &fork, "first", "A billed question.")
         .await

@@ -1118,7 +1118,11 @@ impl ClaudeCodeHost {
     /// Tell the module's health what Claude Code billing is waiting for, if anything.
     fn report_billing(&self) {
         if let Some(health) = self.health.get() {
-            health.host_for(BILLING_HEALTH, self.billing.health_reason(self.now_ms()));
+            health.host_for(
+                BILLING_HEALTH,
+                self.billing
+                    .health_reason(self.now_ms(), self.tracker_absent()),
+            );
         }
     }
 
@@ -1194,11 +1198,13 @@ impl ClaudeCodeHost {
             .is_some_and(|record| record.exempts_host_from_retirement())
     }
 
-    /// Retire Claude Code session `id` as done, if it isn't yet, then delete its folder if
-    /// Astrocyte's acknowledgement and the wait after it allow ([`super::billing`]).
-    /// True once the folder and its entry are gone. A session the roots file doesn't list
-    /// (one that ran before sessions were declared) is declared done first, owned as the
-    /// runner records it; without that record its folder is kept.
+    fn tracker_absent(&self) -> bool {
+        self.runner().is_some_and(|runner| runner.tracker_absent())
+    }
+
+    /// Retire Claude Code session `id` as done, if it isn't yet. A session the roots file
+    /// doesn't list is first declared with its recorded owner. Without that runner record
+    /// its folder is kept.
     fn ensure_retired(&self, key: &str, id: uuid::Uuid, now: u64) -> Result<(), String> {
         if self.billing.retire(id, now)?.is_none() && self.billing.session_folder(id)?.is_some() {
             let reference = reference_of(key).ok_or("the host key names no session")?;
@@ -1218,12 +1224,13 @@ impl ClaudeCodeHost {
     fn retire_and_delete(&self, key: &str, id: uuid::Uuid, now: u64) -> bool {
         let result = (|| -> Result<super::billing::Deletion, String> {
             self.ensure_retired(key, id, now)?;
-            self.billing.delete_if_read(id, now)
+            self.billing
+                .delete_when_ready(id, now, self.tracker_absent())
         })();
         match result {
             Ok(super::billing::Deletion::Deleted) => true,
             Ok(super::billing::Deletion::Waiting) => {
-                tracing::debug!(target: "claude_code", session = %id, "the session's folder waits for Astrocyte's acknowledgement");
+                tracing::debug!(target: "claude_code", session = %id, "the session's folder isn't ready for cleanup");
                 false
             }
             Err(error) => {
@@ -4782,9 +4789,8 @@ impl Host for ClaudeCodeHost {
     }
 
     /// Retire the session for good: its process stops, and its roots entry becomes done.
-    /// Its folder is deleted, and true answered, only once Astrocyte has acknowledged
-    /// reading it and an hour has passed since it became done; until then this answers
-    /// false, and the runner's retention asks again.
+    /// Its folder is deleted, and true answered, after an hour and (if required)
+    /// Astrocyte's acknowledgement. Until then the runner's retention asks again.
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
         if let Some(found) = self.detach(key, session) {
             Self::stop_process(&found).await;
@@ -4808,7 +4814,7 @@ impl Host for ClaudeCodeHost {
 
     async fn retirement_reader_ready(
         &self,
-        _runner: &Runner,
+        runner: &Runner,
         _reference: &str,
         key: &str,
         session: &SessionId,
@@ -4822,7 +4828,9 @@ impl Host for ClaudeCodeHost {
         let now = self.now_ms();
         self.ensure_retired(key, id, now)?;
         self.report_billing();
-        Ok(self.billing.reader_ready(id, now)?)
+        Ok(self
+            .billing
+            .reader_ready(id, now, runner.tracker_absent())?)
     }
 
     /// Undo a launch the runner refused to record: the session is no longer hosted here,

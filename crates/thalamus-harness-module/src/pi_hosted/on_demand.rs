@@ -956,10 +956,13 @@ impl Supervisor {
     }
 
     fn maintain_billing(&self) {
-        let now = self
-            .runner()
+        let runner = self.runner();
+        let now = runner
+            .as_ref()
             .map_or_else(|| crate::now().0, |runner| runner.now());
-        self.billing.maintain(self.settings.health.as_deref(), now);
+        let tracker_absent = runner.is_some_and(|runner| runner.tracker_absent());
+        self.billing
+            .maintain(self.settings.health.as_deref(), now, tracker_absent);
     }
 
     pub(crate) fn bind_billing(

@@ -435,6 +435,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_moves_between_servers_and_renders_the_same_next_request",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_move_with_registered_name_preserves_next_request",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_rebuilds_after_return_and_renders_the_same_next_request",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_rebuilds_after_return_without_a_spending_tracker",
     "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_agent_data_freeze_blocks_send_until_abort",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_agent_data_freeze_blocks_send_until_abort",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_moves_between_folders_and_renders_the_same_next_request",
@@ -849,6 +850,7 @@ LOCAL_HOST_BINARY = {
     # billing roots file before its first model request, and deleted only once Astrocyte's
     # read watermark is past its done time plus the grace period.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_children_are_billed_before_they_go",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_children_are_deleted_without_a_spending_tracker",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_payer_rows_join_the_childs_stored_answers",
     # Opted-in forks need the real OpenCode model loop, a loopback model, and a stand-in
     # read-only provider (including a call held open through the ask deadline).

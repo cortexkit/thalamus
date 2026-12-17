@@ -771,6 +771,7 @@ pub(crate) fn open_runner(
     );
     effort_catalog.start(refresh.map(|refresh| Box::new(refresh) as _));
     runner.set_effort_catalog(effort_catalog);
+    runner.watch_tracker_catalog(connection_file_path.to_path_buf());
     runner.enable_billing(
         root,
         // Astrocyte serves `watermark.get` on its management surface.

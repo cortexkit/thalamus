@@ -318,9 +318,11 @@ deletion rule below.
   known run leave both columns NULL. See the
   [head and worker capture](../crates/thalamus-harness-module/test-vectors/payer-runs-v1/).
 - **Deletion.** A finished session's rows are deleted once Astrocyte's `watermark.get`
-  is at or past each row's `recorded_at_ms` plus 60 seconds; its `payer_session` row
-  goes with its last row. The run and turn IDs are on the payer row and go with it.
-  A live session's rows stay.
+  is at or past each row's `recorded_at_ms` plus 60 seconds. If the daemon catalog
+  confirms Astrocyte is not installed, the same 60-second row age is measured against
+  the clock instead. An unreadable catalog does not authorize that fallback. The
+  session's `payer_session` row goes with its last row; the run and turn IDs go with
+  their payer row. A live session's rows stay.
 - **Retention in `store.db`.** A retired session's queued reports go out to the outbox
   as leftovers, and its queue rows are erased with its other content tables. A pending
   reply's run link is in its own additive namespace and is deleted with the pending

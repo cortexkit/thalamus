@@ -2086,6 +2086,7 @@ pub struct Runner {
     pub serves: Arc<serves::State>,
     plans: Option<Arc<dyn Provider>>,
     pub billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
+    tracker_catalog: std::sync::OnceLock<billing::TrackerCatalog>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
     sweep_skips: Mutex<BTreeMap<String, SweepSkip>>,
     /// Which sessions the watcher's sweep visits on a tick ([`SweepSets`]).
@@ -2523,6 +2524,7 @@ impl Runner {
             hosts,
             plans,
             billing: std::sync::RwLock::new(None),
+            tracker_catalog: std::sync::OnceLock::new(),
             locks: Mutex::new(BTreeMap::new()),
             sweep_skips: Default::default(),
             sweep_sets: Default::default(),

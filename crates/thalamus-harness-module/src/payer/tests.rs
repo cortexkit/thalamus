@@ -1308,6 +1308,70 @@ async fn the_sweep_asks_astrocyte_and_keeps_live_sessions() {
     assert_eq!(left, ["ses_live"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn tracker_retention_payer_rows_follow_the_clock_only_when_tracker_is_absent() {
+    use crate::runner::billing::TrackerInstallation::{Absent, Installed, Unknown};
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    let rig = crate::runner::stand_in::fixture();
+    let catalog = rig.runner.watch_tracker_catalog_for_test();
+    let dir = tempfile::tempdir().unwrap();
+    let (db, high_water) = payer_in(dir.path());
+    let now = Arc::new(AtomicU64::new(1_000));
+    let clock = now.clone();
+    let payer = Arc::new(Payer::with(
+        db.clone(),
+        high_water,
+        Some(Arc::new(Astrocyte {
+            answer: Mutex::new(json!({})),
+        })),
+        Box::new(move || clock.load(SeqCst)),
+        ["opencode"].into(),
+    ));
+    for (session, ended) in [("ses_done", true), ("ses_live", false)] {
+        payer.observe(
+            session,
+            &json!({"harness":"opencode2", "host":{"native_id":session},
+            "owner":{"principal":"direct"}}),
+        );
+        if ended {
+            payer.observe(
+                session,
+                &json!({"harness":"opencode2", "host":{"native_id":session},
+                "owner":{"principal":"direct"}, "ended_reason":"deleted"}),
+            );
+        }
+    }
+    payer
+        .insert(&[row("a", "ses_done"), row("b", "ses_live")])
+        .unwrap();
+
+    catalog.send_replace((0, Absent));
+    now.store(1_000 + store::GRACE_MS - 1, SeqCst);
+    assert_eq!(payer.sweep_for_runner(&rig.runner).await.unwrap(), 0);
+    now.store(1_000 + store::GRACE_MS, SeqCst);
+    for installation in [Installed, Unknown] {
+        catalog.send_replace((0, installation));
+        assert_eq!(payer.sweep_for_runner(&rig.runner).await.unwrap(), 0);
+    }
+    catalog.send_replace((0, Absent));
+    assert_eq!(
+        payer.sweep_for_runner(&rig.runner).await.unwrap(),
+        1,
+        "an old payer row needs no watermark without a Tracker"
+    );
+    for table in ["payer_record", "payer_session"] {
+        let left: Vec<String> = db
+            .with_read(|conn| {
+                conn.prepare(&format!("SELECT session FROM {table}"))?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(left, ["ses_live"], "{table}");
+    }
+}
+
 #[test]
 fn payer_sweep_yields_while_the_blocking_pool_is_occupied() {
     use std::{future::Future, sync::mpsc, task};

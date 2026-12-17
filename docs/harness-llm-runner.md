@@ -1414,7 +1414,9 @@ refused `expired`.
 OpenCode 2 and Claude Code also serve `session_retention`. A send can set a
 `retention_policy` instead of `retention`, and the session's owner can end it
 with `session.release`. A released session stays readable while it drains or
-waits on Astrocyte. After the runner commits the removal, retries of release
+waits on Astrocyte. When the daemon catalog confirms Astrocyte is not installed,
+cleanup uses the usual retention times without waiting on billing reads. A catalog
+that can't be read does not waive the wait. After the runner commits the removal, retries of release
 answer `absent`. The host's copy is removed by retried cleanup and can briefly
 outlive the release if the host can't be reached.
 
@@ -1553,8 +1555,10 @@ prefix so a provider can serve that prefix from its prompt cache.
   in the billing roots file's shared entry before it is created, as its own item:
   `session_ref` is the fork's id and `owner_principal` the head's owner. Once the fork takes no more questions
   (ended, expired or revoked) and has none in flight, the item is marked `done` with
-  `done_at_ms`. The child is deleted only once Astrocyte's `watermark.get` is at or past
-  `done_at_ms` plus 60 s, never before, and then leaves the file. The fork's records go
+  `done_at_ms`. The child is deleted once Astrocyte's `watermark.get` is at or past
+  `done_at_ms` plus 60 s. If the daemon catalog confirms Astrocyte is not installed,
+  the published `done` item is enough to allow deletion. The child's item then leaves
+  the file. The fork's records go
   once the child is gone and an hour has passed since the fork finished.
 
 ## Moving a head to Broca (`session.export`)

@@ -386,9 +386,14 @@ impl Billing {
         Ok(())
     }
 
-    /// Sweep acknowledged folders and publish a health snapshot from the same document.
-    pub(super) fn maintain(&self, health: Option<&crate::health::Health>, now: u64) {
-        let acks = self.acknowledged();
+    /// Sweep past-due folders that no reader still needs, and report the ones kept.
+    pub(super) fn maintain(
+        &self,
+        health: Option<&crate::health::Health>,
+        now: u64,
+        tracker_absent: bool,
+    ) {
+        let acks = (!tracker_absent).then(|| self.acknowledged());
         let mut slot = self.source.lock();
         let current = match self.loaded(&mut slot) {
             Ok(current) => current,
@@ -406,10 +411,10 @@ impl Billing {
             let (State::Done, Some(done)) = (root.state, root.done_at_ms) else {
                 continue;
             };
-            if acks
-                .get(&root.owner_session)
-                .is_some_and(|at_ms| *at_ms >= done)
-            {
+            if acks.as_ref().is_none_or(|acks| {
+                acks.get(&root.owner_session)
+                    .is_some_and(|at_ms| *at_ms >= done)
+            }) {
                 if now >= done.saturating_add(DELETE_AFTER_MS) {
                     if let Err(error) = self.remove(current, at) {
                         failures.push(error);

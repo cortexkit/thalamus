@@ -18,6 +18,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy)]
+enum RebuildReader {
+    Acknowledged,
+    Absent,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_agent_data_freeze_blocks_send_until_abort() {
@@ -50,19 +56,25 @@ async fn real_opencode2_agent_data_freeze_blocks_send_until_abort() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_moves_between_servers_and_renders_the_same_next_request() {
-    opencode_move_and_return(false, false).await;
+    opencode_move_and_return(None, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_move_with_registered_name_preserves_next_request() {
-    opencode_move_and_return(false, true).await;
+    opencode_move_and_return(None, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_rebuilds_after_return_and_renders_the_same_next_request() {
-    opencode_move_and_return(true, false).await;
+    opencode_move_and_return(Some(RebuildReader::Acknowledged), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_rebuilds_after_return_without_a_spending_tracker() {
+    opencode_move_and_return(Some(RebuildReader::Absent), false).await;
 }
 
 struct ReturnBilling {
@@ -136,7 +148,7 @@ impl Server for WatchedReturnServer {
     }
 }
 
-async fn opencode_move_and_return(rebuild: bool, named: bool) {
+async fn opencode_move_and_return(rebuild_reader: Option<RebuildReader>, named: bool) {
     use crate::agent_data::receive::{test_root, Receiver, TestInventory};
     use crate::agent_streams::{
         cursor::Cursors,
@@ -147,8 +159,12 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
     };
     use cortexkit_role_agent_data::errors::RefusalCode;
 
+    let rebuild = rebuild_reader.is_some();
     let source = rig("opencode-move-source").await;
     let receiver = rig("opencode-move-receiver").await;
+    use crate::runner::billing::TrackerInstallation::{Absent, Installed};
+    let catalog = source.runner.watch_tracker_catalog_for_test();
+    catalog.send_replace((0, Installed));
     receiver
         .runner
         .enable_billing(&receiver.root, None)
@@ -502,8 +518,12 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
                 source_client.session(&native).await.unwrap().unwrap(),
                 before_restore
             );
-            *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms":i64::MAX}));
-            source.runner.billing_watermark_forget().await;
+            if matches!(rebuild_reader, Some(RebuildReader::Absent)) {
+                catalog.send_replace((0, Absent));
+            } else {
+                *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms":i64::MAX}));
+                source.runner.billing_watermark_forget().await;
+            }
         }
         let reply = cut
             .return_step(&source.runner, method, restored_cut)

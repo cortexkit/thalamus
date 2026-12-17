@@ -145,18 +145,20 @@ fn pi_billing_requires_a_timely_ack_for_the_owner_not_the_native_id() {
             .unwrap(),
     ] {
         rig.write_ack(&bytes);
-        rig.billing.maintain(Some(&health), AT + OVERDUE_MS + 1);
+        rig.billing
+            .maintain(Some(&health), AT + OVERDUE_MS + 1, false);
         assert!(dir(&launch).exists());
         assert_eq!(health.report().2["pi_billing_kept_folders"], 1);
         assert!(health.host_error(HEALTH).unwrap().contains(OWNER));
     }
     rig.write_ack(ACK);
     rig.billing
-        .maintain(Some(&health), AT + DELETE_AFTER_MS - 1);
+        .maintain(Some(&health), AT + DELETE_AFTER_MS - 1, false);
     assert!(dir(&launch).exists());
     assert!(health.host_error(HEALTH).is_none());
     assert_eq!(health.report().2["pi_billing_kept_folders"], 1);
-    rig.billing.maintain(Some(&health), AT + DELETE_AFTER_MS);
+    rig.billing
+        .maintain(Some(&health), AT + DELETE_AFTER_MS, false);
     assert!(!dir(&launch).exists());
     assert_eq!(health.report().2["pi_billing_kept_folders"], 0);
     assert_eq!(rig.file()["roots"], json!([]));
@@ -238,7 +240,7 @@ fn pi_billing_sweep_removes_only_unused_orphans_and_refuses_redirects() {
     rig.write_ack(
         br#"{"version":1,"read_through":[{"session":"was-handed","at_ms":1791850000000}]}"#,
     );
-    restarted.maintain(None, AT + DELETE_AFTER_MS);
+    restarted.maintain(None, AT + DELETE_AFTER_MS, false);
     assert!(outside.join(PROMPT).exists());
     assert_eq!(rig.file()["roots"], Value::Array(roots));
 }

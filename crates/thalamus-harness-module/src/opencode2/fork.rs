@@ -222,9 +222,8 @@ impl ForkHost for Opencode2Host {
         Ok((flight, outcome))
     }
 
-    /// Delete the child session from the shared server, once Astrocyte's read watermark
-    /// covers its declaration as done ([`Runner::billing_permits_fork_delete`]), never on
-    /// a timer of its own: its rows hold the fork's model calls, which are billed. After
+    /// Delete the child from the shared server once it is done and the billing reader
+    /// no longer needs it ([`Runner::billing_permits_fork_delete`]). After
     /// a failed delete the child waits out its backoff; a server that isn't running isn't
     /// started for this.
     async fn end(&self, runner: &Runner, fork: &ForkRecord) -> bool {
@@ -252,7 +251,7 @@ impl ForkHost for Opencode2Host {
                         "a finished fork's session was deleted after failed attempts");
                 }
                 tracing::info!(target: "runner", fork = %fork.fork_id, child = %fork.child,
-                    "a finished fork's session was deleted after Astrocyte read it");
+                    "a finished fork's session was deleted");
                 true
             }
             Err(reason) => {

@@ -1,5 +1,4 @@
-//! The Claude Code sessions this module hosts, declared to Astrocyte for billing, and the
-//! read acknowledgement that has to come before a session's folder is deleted.
+//! Claude Code billing declarations and cleanup of finished sessions' folders.
 //!
 //! Astrocyte bills a session's model calls by reading its private config folder
 //! (`CLAUDE_CONFIG_DIR`), which it finds in the roots file kept here,
@@ -9,11 +8,10 @@
 //!   `active` while the session may still write; a head is never anything else;
 //! - a session the runner retires for good becomes `done`, with `done_at_ms` the time of
 //!   the write that first says so;
-//! - its folder is deleted only once Astrocyte's acknowledgement file,
-//!   `<data home>/astrocyte/acks/claude-code.json`, lists it as read through and
-//!   [`DELETE_AFTER_MS`] has passed since it became done; its entry goes with it. Nothing
-//!   is deleted on a timer, and Astrocyte's folders are only ever read;
-//! - a done session still unacknowledged [`OVERDUE_MS`] after it became done is named in
+//! - its folder is deleted once [`DELETE_AFTER_MS`] has passed since it became done;
+//!   its entry goes with it. Unless the catalog confirms Astrocyte is not installed,
+//!   `<data home>/astrocyte/acks/claude-code.json` must list it as read through;
+//! - a required acknowledgement still missing after [`OVERDUE_MS`] is named in
 //!   the module's health, which reports Degraded.
 //!
 //! The module root is the store's folder, `<data home>/thalamus-harness`, the folder the
@@ -316,13 +314,17 @@ impl Billing {
         Ok(Some(now))
     }
 
-    /// Delete done session `session`'s folder once Astrocyte's acknowledgement lists it
-    /// and [`DELETE_AFTER_MS`] has passed since it became done, then drop its entry.
-    /// Without the acknowledgement the folder is kept however long ago the session
-    /// became done. An active session is never deleted, and a session without an entry
-    /// counts as deleted only when it has no folder either.
-    pub fn delete_if_read(&self, session: uuid::Uuid, now: u64) -> Result<Deletion, String> {
-        let acknowledged = self.acknowledged();
+    /// Delete a done session's folder after [`DELETE_AFTER_MS`], then drop its entry.
+    /// Unless the catalog confirms Astrocyte is not installed, the folder also needs an
+    /// acknowledgement. An active session is never deleted, and a session without an
+    /// entry counts as deleted only when it has no folder either.
+    pub fn delete_when_ready(
+        &self,
+        session: uuid::Uuid,
+        now: u64,
+        tracker_absent: bool,
+    ) -> Result<Deletion, String> {
+        let acknowledged = (!tracker_absent).then(|| self.acknowledged());
         let mut document = self.lock();
         let current = self.loaded(&mut document)?;
         let id = session.to_string();
@@ -335,7 +337,7 @@ impl Billing {
                 )),
             };
         };
-        if !self.read_covers(&current.roots[at], &acknowledged, now)? {
+        if !self.ready(&current.roots[at], acknowledged.as_ref(), now)? {
             return Ok(Deletion::Waiting);
         }
         if let Some(folder) = folder {
@@ -359,21 +361,26 @@ impl Billing {
         Ok(Deletion::Deleted)
     }
 
-    pub fn reader_ready(&self, session: uuid::Uuid, now: u64) -> Result<bool, String> {
-        let acknowledged = self.acknowledged();
+    pub fn reader_ready(
+        &self,
+        session: uuid::Uuid,
+        now: u64,
+        tracker_absent: bool,
+    ) -> Result<bool, String> {
+        let acknowledged = (!tracker_absent).then(|| self.acknowledged());
         let mut document = self.lock();
         let current = self.loaded(&mut document)?;
         let id = session.to_string();
         match current.roots.iter().find(|root| root.session == id) {
-            Some(root) => self.read_covers(root, &acknowledged, now),
+            Some(root) => self.ready(root, acknowledged.as_ref(), now),
             None => Ok(self.session_folder(session)?.is_none()),
         }
     }
 
-    fn read_covers(
+    fn ready(
         &self,
         root: &Root,
-        acknowledged: &std::collections::BTreeSet<String>,
+        acknowledged: Option<&std::collections::BTreeSet<String>>,
         now: u64,
     ) -> Result<bool, String> {
         let done = match (root.state, root.done_at_ms) {
@@ -386,6 +393,9 @@ impl Billing {
             }
         };
         let safe_at = done.saturating_add(DELETE_AFTER_MS);
+        let Some(acknowledged) = acknowledged else {
+            return Ok(now >= safe_at);
+        };
         // The test reader's watermark stands in for acknowledgement and elapsed grace.
         // Shipping builds require the session acknowledgement and elapsed wall time.
         #[cfg(feature = "test-support")]
@@ -414,13 +424,14 @@ impl Billing {
     /// Why Claude Code billing puts the module's health in Degraded, if it does: the done
     /// sessions Astrocyte still hasn't acknowledged more than [`OVERDUE_MS`] after they
     /// became done, each by its id, or a roots file that can't be read.
-    pub fn health_reason(&self, now: u64) -> Option<String> {
-        let acknowledged = self.acknowledged();
+    pub fn health_reason(&self, now: u64, tracker_absent: bool) -> Option<String> {
+        let acknowledged = (!tracker_absent).then(|| self.acknowledged());
         let mut document = self.lock();
         let current = match self.loaded(&mut document) {
             Ok(current) => current,
             Err(error) => return Some(error),
         };
+        let acknowledged = acknowledged?;
         let overdue: Vec<&str> = current
             .roots
             .iter()

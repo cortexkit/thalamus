@@ -15,7 +15,8 @@
 //!   ([`matching`]), and every decided row waits in an outbox until [`run`] writes it here.
 //!   So a restart loses nothing, and nothing here ever holds up a model request.
 //! - **Deletion.** A finished session's rows go once Astrocyte's read watermark is past
-//!   them by [`store::GRACE_MS`].
+//!   them by [`store::GRACE_MS`]. If the catalog confirms Astrocyte is not installed, the
+//!   same grace period is measured against the clock.
 use cortexkit_store::SqliteStore;
 use serde_json::Value;
 use std::{
@@ -139,7 +140,7 @@ impl Payer {
     }
 
     /// Open the payer store and declare sessions from the listed feeds. `astrocyte`
-    /// serves `watermark.get`; without it nothing is ever deleted.
+    /// serves `watermark.get` on installations that have a Spending Tracker.
     pub fn open_declaring(
         module_root: &std::path::Path,
         astrocyte: Option<Arc<dyn crate::compaction::client::Transport>>,
@@ -516,15 +517,44 @@ impl Payer {
         *self.watermark.lock().await = (None, None);
     }
 
-    /// Delete what Astrocyte has read of finished sessions ([`store::delete_read`]).
+    /// Prune finished sessions behind the reader's watermark.
     pub async fn sweep(self: &Arc<Self>) -> Result<usize, crate::Error> {
-        let Some(watermark) = self.watermark().await else {
-            return Ok(0);
+        self.sweep_with_catalog(None).await
+    }
+
+    /// Prune finished sessions behind the reader's watermark, or behind the clock if
+    /// the daemon confirms there is no reader. Both cutoffs use the same row age gate.
+    pub async fn sweep_for_runner(
+        self: &Arc<Self>,
+        runner: &Arc<crate::runner::Runner>,
+    ) -> Result<usize, crate::Error> {
+        self.sweep_with_catalog(Some(runner)).await
+    }
+
+    async fn sweep_with_catalog(
+        self: &Arc<Self>,
+        runner: Option<&Arc<crate::runner::Runner>>,
+    ) -> Result<usize, crate::Error> {
+        let watermark = if runner.is_some_and(|runner| runner.tracker_absent()) {
+            None
+        } else {
+            self.watermark().await
         };
+        if watermark.is_none() && !runner.is_some_and(|runner| runner.tracker_absent()) {
+            return Ok(0);
+        }
         let payer = self.clone();
+        let runner = runner.cloned();
         tokio::task::spawn_blocking(move || {
+            let cutoff = if runner.is_some_and(|runner| runner.tracker_absent()) {
+                payer.now()
+            } else if let Some(watermark) = watermark {
+                watermark
+            } else {
+                return Ok(0);
+            };
             let live = payer.live_sessions();
-            store::delete_read(&payer.store, watermark, |harness, session| {
+            store::delete_read(&payer.store, cutoff, |harness, session| {
                 !live.get(harness).is_some_and(|ids| ids.contains(session))
             })
         })
@@ -534,7 +564,7 @@ impl Payer {
 
 /// Write the runner's decided rows to the payer store, and keep the queue and the store
 /// tidy, until the runner is gone: woken by each runner write that leaves rows, and every
-/// [`TICK`] for reports past [`WAIT_MS`] and rows Astrocyte has read. Every failure is
+/// [`TICK`] for reports past [`WAIT_MS`] and payer rows due for deletion. Every failure is
 /// logged and tried again on the next round; rows wait in the runner's outbox meanwhile.
 pub(crate) async fn run(runner: std::sync::Weak<crate::runner::Runner>, payer: Arc<Payer>) {
     let mut swept_at = 0;
@@ -557,8 +587,8 @@ pub(crate) async fn run(runner: std::sync::Weak<crate::runner::Runner>, payer: A
             let now = payer.now();
             if now.saturating_sub(swept_at) >= WATERMARK_REUSE_MS {
                 swept_at = now;
-                if let Err(error) = payer.sweep().await {
-                    tracing::warn!(target: "payer", %error, "read payer rows could not be deleted yet");
+                if let Err(error) = payer.sweep_for_runner(&runner).await {
+                    tracing::warn!(target: "payer", %error, "finished sessions' payer rows could not be pruned yet");
                 }
             }
         }

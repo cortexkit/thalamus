@@ -211,7 +211,10 @@ fn an_unsynced_folder_removal_keeps_the_billing_root_until_a_synced_retry() {
     home.billing
         .fail_session_directory_sync
         .store(true, Ordering::Relaxed);
-    let remove = || home.billing.delete_if_read(id, T + DELETE_AFTER_MS);
+    let remove = || {
+        home.billing
+            .delete_when_ready(id, T + DELETE_AFTER_MS, false)
+    };
     assert!(
         remove().is_err(),
         "a failed parent-directory sync must keep the billing root"
@@ -275,12 +278,16 @@ fn a_done_folder_is_deleted_only_after_the_ack_and_an_hour() {
     home.billing.retire(other, T).unwrap();
     // No acknowledgement file at all: kept, a month on as well.
     for now in [T, T + DELETE_AFTER_MS, T + 30 * OVERDUE_MS] {
-        assert_eq!(home.billing.delete_if_read(id, now), Ok(Deletion::Waiting));
+        assert_eq!(
+            home.billing.delete_when_ready(id, now, false),
+            Ok(Deletion::Waiting)
+        );
     }
     // An acknowledgement of another session, or of another version, doesn't count.
     home.acknowledge(&[other]);
     assert_eq!(
-        home.billing.delete_if_read(id, T + 2 * DELETE_AFTER_MS),
+        home.billing
+            .delete_when_ready(id, T + 2 * DELETE_AFTER_MS, false),
         Ok(Deletion::Waiting)
     );
     let acks = home.dir.path().join("astrocyte/acks/claude-code.json");
@@ -291,20 +298,23 @@ fn a_done_folder_is_deleted_only_after_the_ack_and_an_hour() {
     )
     .unwrap();
     assert_eq!(
-        home.billing.delete_if_read(id, T + 2 * DELETE_AFTER_MS),
+        home.billing
+            .delete_when_ready(id, T + 2 * DELETE_AFTER_MS, false),
         Ok(Deletion::Waiting)
     );
     assert!(home.session_folder(id).exists());
     // Acknowledged, but the hour since it became done hasn't passed.
     home.acknowledge(&[id, other, active]);
     assert_eq!(
-        home.billing.delete_if_read(id, T + DELETE_AFTER_MS - 1),
+        home.billing
+            .delete_when_ready(id, T + DELETE_AFTER_MS - 1, false),
         Ok(Deletion::Waiting)
     );
     assert!(home.session_folder(id).exists());
     // Acknowledged and an hour on: the folder and the entry go, the others stay.
     assert_eq!(
-        home.billing.delete_if_read(id, T + DELETE_AFTER_MS),
+        home.billing
+            .delete_when_ready(id, T + DELETE_AFTER_MS, false),
         Ok(Deletion::Deleted)
     );
     assert!(!home.session_folder(id).exists());
@@ -318,13 +328,14 @@ fn a_done_folder_is_deleted_only_after_the_ack_and_an_hour() {
     assert_eq!(listed.len(), 2, "{listed:?}");
     // Asked again, a deleted session stays deleted.
     assert_eq!(
-        home.billing.delete_if_read(id, T + DELETE_AFTER_MS),
+        home.billing
+            .delete_when_ready(id, T + DELETE_AFTER_MS, false),
         Ok(Deletion::Deleted)
     );
     // An active session is never deleted, whatever Astrocyte says.
     assert!(home
         .billing
-        .delete_if_read(active, T + 30 * OVERDUE_MS)
+        .delete_when_ready(active, T + 30 * OVERDUE_MS, false)
         .is_err());
     assert!(home.session_folder(active).exists());
 }
@@ -342,15 +353,21 @@ fn the_test_reader_watermark_has_to_cover_a_done_sessions_grace_period() {
             .unwrap();
     }
     home.billing.retire(done, T).unwrap();
-    assert_eq!(home.billing.reader_ready(done, T), Ok(false));
+    assert_eq!(home.billing.reader_ready(done, T, false), Ok(false));
     std::fs::write(&watermark, (T + DELETE_AFTER_MS - 1).to_string()).unwrap();
-    assert_eq!(home.billing.reader_ready(done, T), Ok(false));
-    assert_eq!(home.billing.delete_if_read(done, T), Ok(Deletion::Waiting));
+    assert_eq!(home.billing.reader_ready(done, T, false), Ok(false));
+    assert_eq!(
+        home.billing.delete_when_ready(done, T, false),
+        Ok(Deletion::Waiting)
+    );
     std::fs::write(&watermark, (T + DELETE_AFTER_MS).to_string()).unwrap();
-    assert_eq!(home.billing.reader_ready(done, T), Ok(true));
-    assert_eq!(home.billing.delete_if_read(done, T), Ok(Deletion::Deleted));
+    assert_eq!(home.billing.reader_ready(done, T, false), Ok(true));
+    assert_eq!(
+        home.billing.delete_when_ready(done, T, false),
+        Ok(Deletion::Deleted)
+    );
     assert!(!home.session_folder(done).exists());
-    assert!(home.billing.delete_if_read(active, T).is_err());
+    assert!(home.billing.delete_when_ready(active, T, false).is_err());
     assert!(home.session_folder(active).exists());
 }
 
@@ -366,14 +383,17 @@ fn an_unacknowledged_done_session_degrades_health_after_a_day() {
     home.billing
         .declare(active, "runner/b", "prefrontal-core", "runner-session")
         .unwrap();
-    assert_eq!(home.billing.health_reason(T + 30 * OVERDUE_MS), None);
+    assert_eq!(home.billing.health_reason(T + 30 * OVERDUE_MS, false), None);
     home.billing.retire(id, T).unwrap();
-    assert_eq!(home.billing.health_reason(T + OVERDUE_MS), None);
-    let reason = home.billing.health_reason(T + OVERDUE_MS + 1).unwrap();
+    assert_eq!(home.billing.health_reason(T + OVERDUE_MS, false), None);
+    let reason = home
+        .billing
+        .health_reason(T + OVERDUE_MS + 1, false)
+        .unwrap();
     assert!(reason.contains(&id.to_string()), "{reason}");
     assert!(!reason.contains(&active.to_string()), "{reason}");
     home.acknowledge(&[id]);
-    assert_eq!(home.billing.health_reason(T + OVERDUE_MS + 1), None);
+    assert_eq!(home.billing.health_reason(T + OVERDUE_MS + 1, false), None);
 }
 
 /// A roots file the module can't read is never written over (it may list done sessions
@@ -395,7 +415,7 @@ fn a_roots_file_that_cant_be_read_is_never_written_over() {
         std::fs::read_to_string(home.host_folder().join(ROOTS)).unwrap(),
         "{\"version\": 1, \"roots\": ["
     );
-    assert!(home.billing.health_reason(T).is_some());
+    assert!(home.billing.health_reason(T, false).is_some());
 }
 
 #[test]

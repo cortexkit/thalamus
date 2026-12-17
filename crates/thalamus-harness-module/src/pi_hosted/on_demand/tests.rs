@@ -308,6 +308,54 @@ fn alive(pid: u32) -> bool {
         .is_some()
 }
 
+#[tokio::test(start_paused = true)]
+async fn tracker_retention_pi_waits_again_if_the_tracker_appears_before_cleanup() {
+    use crate::billing_roots::DELETE_AFTER_MS;
+    use crate::runner::billing::TrackerInstallation::{Absent, Installed, Unknown};
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let rig = Rig::new(true, WAIT);
+    let billing = &rig.supervisor.billing;
+    let catalog = rig.f.runner.watch_tracker_catalog_for_test();
+    let done = rig.f.runner.now();
+    let mut request = rig.request("for-billing");
+    let folder = request.paths.session_file.parent().unwrap();
+    let paths = crate::runner::host::PrivateHostPaths {
+        holder_id: request.paths.host_id.clone(),
+        session_dir: folder.to_path_buf(),
+    };
+    request.launch.private_host_paths = Some(paths.clone());
+    billing.declare(&paths, &request.launch).unwrap();
+    billing
+        .bind(&request.launch, "pi-native-id", false)
+        .unwrap();
+    assert!(billing
+        .mark_prompt(&request.launch, "pi-native-id")
+        .unwrap());
+    assert!(!billing.finish(&request.launch, done).unwrap());
+
+    catalog.send_replace((0, Absent));
+    rig.f.clock.store(done + DELETE_AFTER_MS - 1, SeqCst);
+    rig.supervisor.maintain_billing();
+    assert!(folder.is_dir(), "the normal retention delay still applies");
+
+    rig.f.clock.store(done + DELETE_AFTER_MS, SeqCst);
+    for installation in [Installed, Unknown] {
+        catalog.send_replace((0, installation));
+        rig.supervisor.maintain_billing();
+        assert!(
+            folder.is_dir(),
+            "an installed or unknown Tracker still needs the folder"
+        );
+    }
+    catalog.send_replace((0, Absent));
+    rig.supervisor.maintain_billing();
+    assert!(
+        !folder.exists(),
+        "a finished Pi folder needs no acknowledgement without a Tracker"
+    );
+}
+
 async fn until<T>(mut observe: impl FnMut() -> Option<T>) -> T {
     tokio::time::timeout(WAIT, async {
         loop {

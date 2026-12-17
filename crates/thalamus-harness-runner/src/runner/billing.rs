@@ -2,10 +2,10 @@
 //!
 //! The version 1 roots file lists one entry per private server's data folder and one
 //! `kind: "shared"` entry per shared OpenCode 2 store, listing that store's sessions.
-//! A finished session is marked `done`. Removing a folder or a session on the workers
-//! server requires Astrocyte's read watermark to reach `done_at_ms` plus the grace
-//! period. Sessions on the default shared server (the heads server) require a watermark
-//! strictly past `done_at_ms`.
+//! A finished session is marked `done`. Unless the daemon catalog confirms Astrocyte
+//! is not installed, removing a folder or a session on the workers server requires its
+//! read watermark to reach `done_at_ms` plus the grace period. Sessions on the default
+//! shared server (the heads server) require a watermark strictly past `done_at_ms`.
 use super::host::ServerRole;
 use super::store::harness_content::ContentLocator;
 use super::*;
@@ -804,8 +804,38 @@ pub(super) fn owner_principal(session: &SessionRecord) -> Result<String, Error> 
     declared_part(session).owner_principal()
 }
 
+mod tracker_catalog;
+pub(super) use tracker_catalog::TrackerCatalog;
+#[cfg(any(test, feature = "test-seams"))]
+pub use tracker_catalog::TrackerInstallation;
+
 impl Runner {
-    /// A quiescent session must be published done before the watermark can free it.
+    /// Keep a daemon catalog watch even when no session is asking for tool discovery.
+    pub fn watch_tracker_catalog(&self, connection: std::path::PathBuf) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            self.tracker_catalog.get_or_init(|| {
+                TrackerCatalog::start(&runtime, connection, self.daemon_upgrade.clone())
+            });
+        }
+    }
+
+    /// Only a live catalog listing that omits Astrocyte permits cleanup without it.
+    pub fn tracker_absent(&self) -> bool {
+        self.tracker_catalog
+            .get()
+            .is_some_and(|catalog| catalog.absent(&self.daemon_upgrade))
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn watch_tracker_catalog_for_test(
+        &self,
+    ) -> tokio::sync::watch::Sender<(u64, TrackerInstallation)> {
+        let (source, catalog) = TrackerCatalog::channel();
+        assert!(self.tracker_catalog.set(catalog).is_ok());
+        source
+    }
+
+    /// Publish a quiescent session as done before checking whether it can be erased.
     pub async fn billing_permits_shared_retirement(
         &self,
         reference: &str,
@@ -836,6 +866,9 @@ impl Runner {
             Some(done_at) => Some(done_at),
             None => self.publish_billing(Some(reference))?,
         };
+        if done_at.is_some() && self.tracker_absent() {
+            return Ok(true);
+        }
         match (billing, done_at) {
             // Give the workers-store reader its full visibility grace period. Preserve
             // explicit heads release's existing strict watermark, which assumes the
@@ -965,10 +998,9 @@ impl Runner {
         Ok(())
     }
 
-    /// Whether fork `fork_id`'s child session may be deleted: the fork has finished, its
-    /// item was published done, and Astrocyte's read watermark is at least that time plus
-    /// the grace period. A child never declared done (billing isn't configured, or the
-    /// shared store isn't there) is kept: its rows may hold calls Astrocyte never read.
+    /// A finished fork's child can be deleted after it is published done and any
+    /// installed Tracker has had a chance to read it, with the usual watermark grace.
+    /// A child that was never published done is kept.
     pub async fn billing_permits_fork_delete(&self, fork_id: &str) -> Result<bool, Error> {
         let done_at = self.publish_billing(Some(fork_id))?;
         let billing = self
@@ -977,6 +1009,7 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         Ok(match (billing, done_at) {
+            (Some(_), Some(_)) if self.tracker_absent() => true,
             (Some(billing), Some(done_at)) => billing.permits(done_at, self.now()).await,
             _ => false,
         })
@@ -1044,6 +1077,9 @@ impl Runner {
         session: &SessionRecord,
     ) -> Result<bool, Error> {
         let done_at = self.publish_billing(Some(reference))?;
+        if self.tracker_absent() {
+            return Ok(true);
+        }
         let billing = self
             .billing
             .read()

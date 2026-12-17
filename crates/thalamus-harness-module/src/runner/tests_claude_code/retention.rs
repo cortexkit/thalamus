@@ -7,6 +7,7 @@
 //! after that, by whichever module run makes it.
 use super::*;
 use crate::claude_code::billing::DELETE_AFTER_MS;
+use crate::runner::billing::TrackerInstallation;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 
@@ -222,6 +223,40 @@ async fn an_acknowledged_sessions_file_waits_out_the_hour_across_a_restart() {
     assert_eq!(rig.declared(), None);
     assert_eq!(rig.cleanup_pending(), [false, false, false]);
     rig.reads_expired(done).await;
+}
+
+#[tokio::test]
+async fn tracker_retention_claude_folder_expires_and_send_stays_refused() {
+    let rig = Rig::new(SESSION).await;
+    rig.catch_up().await;
+    let catalog = rig.runner.watch_tracker_catalog_for_test();
+    catalog.send_replace((0, TrackerInstallation::Absent));
+    rig.declare();
+    rig.at(T);
+    rig.keep_for(KEEP_S, T);
+    let done = T + KEEP_S * 1000;
+    rig.at(done);
+    rig.runner.sweep().await;
+    assert!(rig.session_folder().is_dir());
+    assert_eq!(rig.declared().unwrap()["done_at_ms"], done);
+    let late = || json!({"prompt":"late", "send_id":"late"});
+    let pending = rig.refusal("session.send", late()).await;
+    assert_eq!(pending.code, "transient", "{pending:?}");
+    assert_eq!(pending.message, "session deletion is still pending");
+
+    rig.at(done + DELETE_AFTER_MS);
+    rig.runner.sweep().await;
+    assert!(
+        !rig.session_folder().exists(),
+        "an expired folder needs no acknowledgement without a Tracker"
+    );
+    assert_eq!(rig.declared(), None);
+    assert_eq!(rig.cleanup_pending(), [false; 3]);
+
+    rig.reads_expired(done).await;
+    // A follow-up cannot reuse the old session's admission after erasure.
+    let refusal = rig.refusal("session.send", late()).await;
+    assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
 }
 
 /// Kit cases `retention_late_opt_in_refused`, `retention_zero_refused`,
