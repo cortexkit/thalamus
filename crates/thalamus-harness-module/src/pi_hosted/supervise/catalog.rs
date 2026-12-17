@@ -15,9 +15,9 @@ use thalamus_holder::{
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    folder, head_facts, held_rpc, host, host_id, hosted_launch, launch_token, program_facts,
-    read_records, session_launch_for, spawn_holder_at, stop_held, Halt, HostedHeadsConfig, PiRpc,
-    Settings,
+    folder, head_facts, held_rpc, host, host_id, hosted_launch, launch_token, pi_launch_for,
+    program_facts, read_records, spawn_holder_at, stop_held, Halt, HostedHeadsConfig,
+    LaunchPurpose, PiRpc, Settings,
 };
 use crate::{
     holder_launch::digest,
@@ -167,7 +167,13 @@ async fn one_shot(
             .to_owned()
     })?;
     let token = launch_token();
-    let launch = session_launch_for(&journal.join("session.jsonl"), settings, hosted, &token)?;
+    let launch = pi_launch_for(
+        &journal.join("session.jsonl"),
+        settings,
+        hosted,
+        &token,
+        LaunchPurpose::Catalog,
+    )?;
     let held = host::prepare_held_session(launch, root.clone(), agent, root.join("launch"))
         .await
         .map_err(|error| error.to_string())?;
@@ -183,7 +189,7 @@ async fn one_shot(
         digest_algorithm: None,
         plugin: PluginEntry::default(),
         pi: None,
-        // The build's extension is loaded, but no agent session may attach to the runner.
+        // The catalog entry installs vault access without any session hooks.
         plugin_link: None,
         control: None,
         inventory: None,
@@ -274,6 +280,73 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(unix)]
+    #[test]
+    fn pi_catalog_launch_uses_its_commit_entry_with_the_same_sign_ins_and_environment() {
+        use crate::pi_hosted::tests::{settings, Layout};
+
+        let layout = Layout::new("demo");
+        let home = layout.root.join("home");
+        let mut settings = settings(&layout, &home, Some("012345678"));
+        let version = layout.data.join("pi-extension-012345678");
+        let loader = layout.root.join("loader");
+        let first = layout.root.join("z-auth");
+        let second = layout.root.join("a-auth");
+        for dir in [&version, &loader, &first, &second] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let catalog = version.join("catalog.ts");
+        let fixed = loader.join("index.ts");
+        for entry in [&catalog, &fixed] {
+            std::fs::write(entry, "export default () => {};").unwrap();
+        }
+        settings.hosted.loader = Some(loader);
+        settings.hosted.plugins = Some(vec![first.clone(), second.clone()]);
+        settings.vault_relay = Some(crate::vault_relay::HostVault::Unavailable);
+        let facts = Paths {
+            facts: layout.data.join("facts.json"),
+            models: Some(layout.data.join("models.json")),
+        };
+        settings.compat.update_model_paths(
+            &layout.data,
+            Arc::new(crate::config::LaunchConfig::default()),
+            facts.clone(),
+        );
+        let (hosted, _) = hosted_launch(&settings);
+        let journal = layout.root.join("session.jsonl");
+        let probe = || {
+            pi_launch_for(
+                &journal,
+                &settings,
+                &hosted,
+                "token",
+                LaunchPurpose::Catalog,
+            )
+        };
+        let head = || super::super::session_launch_for(&journal, &settings, &hosted, "token");
+        let launch = probe().unwrap();
+        let head_launch = head().unwrap();
+        assert_eq!(
+            launch.extensions,
+            [catalog.clone(), first.clone(), second.clone()]
+        );
+        assert_eq!(head_launch.extensions, [fixed.clone(), first, second]);
+        assert_eq!(launch.env, head_launch.env);
+        let env: BTreeMap<_, _> = launch.env.into_iter().collect();
+        assert_eq!(env["CORTEXKIT_VAULT_HOST"], "thalamus");
+        assert_eq!(env[crate::model_facts::MARKER], facts.facts.as_os_str());
+        assert_eq!(
+            env[crate::model_facts::MODELS_PATH],
+            facts.models.unwrap().as_os_str()
+        );
+
+        std::fs::remove_file(fixed).unwrap();
+        assert!(head().err().unwrap().contains("has no index.ts"));
+        assert!(probe().is_ok(), "a catalog must not need the loader");
+        std::fs::remove_file(catalog).unwrap();
+        assert!(probe().err().unwrap().contains("catalog.ts is missing"));
+    }
+
     fn pi_list(state: &State) -> Value {
         let mut description = json!({});
         state.describe(&json!({"serves": true}), &mut description);
@@ -330,5 +403,126 @@ mod tests {
             );
             assert!(warned);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs real Pi 1.10.0 (PI_BIN), Node and THALAMUS_TEST_HOLDER_IMAGE; synthetic scoped auth"]
+    async fn real_pi_catalog_lists_scoped_sign_in_models_and_recovers_after_timeout() {
+        use crate::pi_hosted::tests::{settings, Layout};
+        use crate::vault_relay::{stand_in::StandIn, vault::Service, HostVault, Relay};
+        use std::{fs, path::Path};
+
+        let layout = Layout::new("demo");
+        let home = layout.root.join("home");
+        fs::create_dir(&home).unwrap();
+        let mut settings = settings(&layout, &home, Some("012345678"));
+        let extension = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../pi-extension/thalamus")
+            .canonicalize()
+            .unwrap();
+        std::os::unix::fs::symlink(&extension, layout.data.join("pi-extension-012345678")).unwrap();
+        settings.hosted.loader = Some(extension.join("loader"));
+        settings.hosted.pi = fs::canonicalize(std::env::var_os("PI_BIN").unwrap()).unwrap();
+        settings.hosted.node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .find(|dir| dir.join("node").is_file())
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+
+        let package = layout.root.join("@cortexkit/pi-anthropic-auth");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("package.json"),
+            json!({"name": "@cortexkit/pi-anthropic-auth", "type": "module",
+                "pi": {"extensions": ["./index.js"]}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(package.join("index.js"), include_str!("catalog/sign-in.js")).unwrap();
+        let observed = layout.root.join("observed.json");
+        settings.hosted.plugins = Some(vec![package.clone()]);
+        settings.hosted.env.extend([
+            ("PI_OFFLINE".into(), "1".into()),
+            ("PI_SKIP_VERSION_CHECK".into(), "1".into()),
+            ("PI_TELEMETRY".into(), "0".into()),
+            (
+                "CATALOG_TEST_OBSERVED".into(),
+                observed.display().to_string(),
+            ),
+            ("CATALOG_TEST_MODEL".into(), "before-timeout".into()),
+        ]);
+        let vault = StandIn::new();
+        let relay = Relay::start(&settings.data, vault.clone()).unwrap();
+        settings.vault_relay = Some(HostVault::Relay(relay.hosted()));
+
+        let state = State::new(|harness| harness == HARNESS);
+        let mut warned = false;
+        let result = one_shot(&settings, &settings.hosted, None).await;
+        let observation: Value = serde_json::from_slice(&fs::read(observed).unwrap()).unwrap();
+        assert_eq!(
+            observation["extensions"],
+            json!([extension.join("catalog.ts"), package]),
+            "inventory-only Pi loaded a session extension or loader"
+        );
+        assert_eq!(observation["hosted"], "thalamus");
+        assert_eq!(observation["relay_env_present"], false);
+        assert_eq!(observation["has_scoped_share"], true);
+        assert!(!vault
+            .sent(Service::Claustrum, "credential.list_scoped")
+            .is_empty());
+        publish(
+            &state,
+            Ok(result.expect("fresh Pi inventory RPC")),
+            &mut warned,
+        );
+        assert_eq!(
+            pi_list(&state),
+            json!([
+                {"provider": "anthropic", "models": "all"},
+                {"provider": "catalog-fixture", "models": ["before-timeout"]}
+            ])
+        );
+        assert!(!warned);
+        assert!(!settings.data.join(PROBE_ID).exists());
+
+        settings
+            .hosted
+            .env
+            .insert("CATALOG_TEST_STALL".into(), "1".into());
+        let error = one_shot(&settings, &settings.hosted, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            super::super::super::rpc::RpcError::Timeout.to_string()
+        );
+        assert!(
+            !settings.data.join(PROBE_ID).exists(),
+            "timed-out Pi must stop"
+        );
+        publish(&state, Err(error), &mut warned);
+        assert_eq!(
+            pi_list(&state),
+            json!([{"provider": "anthropic", "models": "all"}])
+        );
+
+        settings.hosted.env.remove("CATALOG_TEST_STALL");
+        settings
+            .hosted
+            .env
+            .insert("CATALOG_TEST_MODEL".into(), "after-timeout".into());
+        let models = one_shot(&settings, &settings.hosted, None)
+            .await
+            .expect("catalog recovers on a fresh Pi");
+        publish(&state, Ok(models), &mut warned);
+        assert_eq!(
+            pi_list(&state),
+            json!([
+                {"provider": "anthropic", "models": "all"},
+                {"provider": "catalog-fixture", "models": ["after-timeout"]}
+            ])
+        );
+        assert!(!settings.data.join(PROBE_ID).exists());
     }
 }

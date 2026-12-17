@@ -123,7 +123,6 @@ fn auth_packages() -> [PathBuf; 4] {
 }
 
 fn loopback_fetch(rig: &Rig, settings: &mut Settings, folder: &Path, port: u16) -> PathBuf {
-    let trace = folder.join("fetch.log");
     let extension = settings
         .hosted
         .loader
@@ -132,11 +131,7 @@ fn loopback_fetch(rig: &Rig, settings: &mut Settings, folder: &Path, port: u16) 
         .join("index.ts");
     let wrapper = folder.join("thalamus");
     std::fs::create_dir(&wrapper).unwrap();
-    std::fs::write(
-        wrapper.join("loopback-fetch.mjs"),
-        include_str!("sign_in_plugins/loopback-fetch.mjs"),
-    )
-    .unwrap();
+    let trace = write_loopback_fetch(settings, &wrapper, port);
     std::fs::write(
         wrapper.join("index.ts"),
         format!(
@@ -146,6 +141,16 @@ fn loopback_fetch(rig: &Rig, settings: &mut Settings, folder: &Path, port: u16) 
     )
     .unwrap();
     settings.hosted.loader = Some(wrapper);
+    trace
+}
+
+fn write_loopback_fetch(settings: &mut Settings, folder: &Path, port: u16) -> PathBuf {
+    let trace = folder.join("fetch.log");
+    std::fs::write(
+        folder.join("loopback-fetch.mjs"),
+        include_str!("sign_in_plugins/loopback-fetch.mjs"),
+    )
+    .unwrap();
     let origin = format!("http://127.0.0.1:{port}");
     settings.hosted.env.extend([
         ("PI_TEST_UPSTREAM".into(), origin.clone()),
@@ -379,7 +384,16 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
     settings.hosted.plugins = Some(auth_packages().into());
     settings.vault_relay = Some(HostVault::Relay(relay.hosted()));
     let fetch = tempfile::tempdir().unwrap();
-    loopback_fetch(&rig, &mut settings, fetch.path(), rig.mock.1);
+    // The catalog doesn't run the session loader. Install the offline transport
+    // separately so this fixture can't reach a provider during sign-in startup.
+    write_loopback_fetch(&mut settings, fetch.path(), rig.mock.1);
+    settings.hosted.env.insert(
+        "NODE_OPTIONS".into(),
+        format!(
+            "--import=\"{}\"",
+            fetch.path().join("loopback-fetch.mjs").display()
+        ),
+    );
     let start = tokio::time::Instant::now();
     let hosted =
         crate::pi_hosted::supervise::start_with_catalog(settings, Some(runner.serves.clone()));
