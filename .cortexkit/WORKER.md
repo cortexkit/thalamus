@@ -4,13 +4,13 @@ Standing rules for every worker in this repository. A brief can tighten them but
 
 ## Build and test remotely
 
-- Run builds and tests on the Linux build server. Anything that compiles `thalamus-harness-module`'s tests needs `runon: "linux,8c,24gb"`: its test binary took about 14 minutes to compile on 8 cores in December 2026, so a 4-core job hits its time limit before any test runs. Smaller crates and one crate's lint fit `runon: "linux,4c"`. Run one cargo job at a time. Run code that needs macOS (including `thalamus-host-supervisor`'s macOS path and restart-survival's real-host cases) on the macOS build server (`runon: "macos"`) at `nice -n 10`.
+- Run builds and tests on the Linux build server. For `thalamus-harness-module` tests, set `runon: "linux,8c,16gb"` in the `bash` tool call. A cold build needs the cores, but reserving 24 GiB can leave the job in the queue until it expires. Smaller crates and one crate's lint fit `runon: "linux,4c"`. Run one cargo job at a time. Run code that needs macOS (including `thalamus-host-supervisor`'s macOS path and restart-survival's real-host cases) on the macOS build server (`runon: "macos"`) at `nice -n 10`.
 - Keep the normal build directory. A separate `CARGO_TARGET_DIR` per run forces a cold build every time.
 - The harness module's tests need its test seams: `cargo test -p thalamus-harness-module --features test-support`.
-- Real host tests are `#[ignore]`d and name the binary they drive. Run the ones covering what you changed whenever you touch a host, its plugin or extension, the bridge or the runner's host path. In a build-server job with network access for the fetches (`runon: "linux,8c,24gb,net"`):
-  - OpenCode 2.5.1: `bash probes/opencode-linux/fetch.sh /tmp/oc2`, then `THALAMUS_OPENCODE2_BIN=/tmp/oc2/opencode`.
-  - Pi 1.10.0: `npm ci --prefix pi-extension/thalamus`, then `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`.
-  - Claude Code 2.1.346: `bash probes/claude-code-linux/fetch.sh /tmp/cc`, then `THALAMUS_CLAUDE_CODE_BIN=/tmp/cc/claude`.
+- Real host tests are `#[ignore]`d and name the binary they drive. Run the ones covering what you changed whenever you touch a host, its plugin or extension, the bridge or the runner's host path. Use the versions pinned in your checkout. For jobs that also fetch the hosts, use `runon: "linux,8c,16gb,net"`. If the brief requires offline tests, stage the verified inputs separately.
+  - OpenCode 2: `bash probes/opencode-linux/fetch.sh /tmp/oc2`, then `THALAMUS_OPENCODE2_BIN=/tmp/oc2/opencode`.
+  - Pi: `npm ci --prefix pi-extension/thalamus`, then `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`.
+  - Claude Code: `bash probes/claude-code-linux/fetch.sh /tmp/cc`, then `THALAMUS_CLAUDE_CODE_BIN=/tmp/cc/claude`.
   Set `THALAMUS_PI_LOADER` to any value to run the real hosted-Pi suite through `pi-extension/thalamus/loader`; leave it unset to load the build's extension directly.
   Use `cargo nextest run ... --run-ignored only` with a per-test `slow-timeout` so a stuck test is named, not a whole job timed out.
   The holder process (which keeps the OpenCode 2 server and hosted Pi) is the module's own image. Build it with the test seams, `cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness`, and name it in `THALAMUS_TEST_HOLDER_IMAGE=$PWD/target/debug/ck-thalamus-harness`; without the seams the "not delivered" holder tests fail with "the holder didn't answer in time".
