@@ -49,7 +49,7 @@ pub enum HostLane {
 /// Exact executable versions this module accepts.
 pub const ACCEPTED: &[&str] = &[
     "2.0.26", "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1",
-    "2.6.0", "2.6.1",
+    "2.6.0", "2.6.1", "2.6.2",
 ];
 
 /// Whether `version` is exactly an accepted one. Any other version, including a newer patch,
@@ -1163,11 +1163,10 @@ fn windows_file_uri(path: &Path) -> Result<String, HostError> {
 }
 
 /// The accepted releases that can store attachments as blobs and cap Claude's window in
-/// OpenCode itself. 2.6.1 changed only the desktop and web interface, so it gets the same
-/// launch pins as 2.6.0.
+/// OpenCode itself.
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 fn pins_inline_media(version: &str) -> bool {
-    matches!(version, "2.6.0" | "2.6.1")
+    matches!(version, "2.6.0" | "2.6.1" | "2.6.2")
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]

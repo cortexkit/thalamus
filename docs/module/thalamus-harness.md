@@ -96,9 +96,9 @@ It prints the version and the commit it was built from.
 
 ### OpenCode 2
 
-Use the checksummed OpenCode 2.5.1 executable for new Linux deployments. OpenCode 2.6.1 (or 2.6.0) can be staged explicitly. OpenCode 2 sessions share one server by default. With `opencode2.worker_server` on, new worker sessions get a separate server, which starts when needed and stops after two idle minutes. A session stays on the server it started on.
+Use the checksummed OpenCode 2.5.1 executable for new Linux deployments or rollback. OpenCode 2.6.2, 2.6.1 and 2.6.0 can be staged explicitly. OpenCode 2 sessions share one server by default. With `opencode2.worker_server` on, new worker sessions get a separate server, which starts when needed and stops after two idle minutes. A session stays on the server it started on.
 
-Both servers keep attachments inline and disable OpenCode 2.6's built-in Claude context cap so the model catalog remains authoritative. Thalamus does not select the `persistent` variant. OpenAI Responses images add `detail: "auto"` on 2.6.0 and 2.6.1; Chat Completions images do not change.
+Both servers keep attachments inline and disable OpenCode 2.6's built-in Claude context cap so the model catalog remains authoritative. Thalamus does not select OpenCode's `persistent` model variant. OpenAI Responses images add `detail: "auto"` on the supported 2.6 releases; Chat Completions images do not change.
 
 Each server runs with a private home, configuration, data and temporary folder, with project configuration and external skills switched off. Auth plugins listed by your deployment make the model requests, reading their accounts from the vault through the module. A model chosen in OpenCode's own interface is honoured.
 
