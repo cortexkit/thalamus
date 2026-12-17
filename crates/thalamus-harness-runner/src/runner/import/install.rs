@@ -27,6 +27,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "install_cleanup.rs"]
+mod cleanup;
 #[path = "install_opencode2.rs"]
 mod opencode2;
 #[path = "install_pi.rs"]
@@ -303,8 +305,8 @@ pub async fn serve_from(
         // by the cleanup pass.
         Some(id) => prepared::clean_released(runner, root, gate, id).await,
         None => {
-            let _gate = gate;
-            let _ = clean(&dest.staging).map_err(internal);
+            let _ =
+                cleanup::clean_committed(runner, root, gate, &digest, dest.harness, native).await;
         }
     }
     Ok(reply)
@@ -638,6 +640,8 @@ fn commit(
         )?)?;
         if let Some(id) = &request.prepare_id {
             prepared::release(tx.tx, id, &request.request_key)?;
+        } else {
+            cleanup::enqueue(tx.tx, digest, dest.harness, native, installed_at)?;
         }
         receipt_reply(tx.tx, &request.request_key, digest, &reply)?;
         Ok(reply)

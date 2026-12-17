@@ -8,8 +8,8 @@
 //! cleanup of expired preparations, holds that source's [`Gate`].
 
 use super::{
-    blocking, busy, clean, exactly_one, internal, opencode2, preflight, prepare, store_reply,
-    stored_reply, Claim, Destination, Digests, Gate, Reply,
+    blocking, busy, clean, cleanup, exactly_one, internal, opencode2, preflight, prepare,
+    store_reply, stored_reply, Claim, Destination, Digests, Gate, Reply,
 };
 use crate::{
     runner::{
@@ -601,9 +601,10 @@ pub(in crate::runner::import) async fn discard(runner: &Runner, id: &str) -> Rep
 
 impl Runner {
     /// One bounded cleanup pass: end the preparations that expired or were abandoned,
-    /// and remove the staging of ended ones and of ones whose install released them, at
-    /// most [`CLEANUP_BATCH`] of them. A source whose gate is held is skipped until the
-    /// next pass. Returns how many staging folders were removed.
+    /// remove the staging of ended or released preparations, and retry removal of
+    /// committed direct-install staging. Each queue is limited to [`CLEANUP_BATCH`]
+    /// per pass; a source whose gate is held is skipped. Returns how many staging
+    /// folders were cleaned.
     pub async fn clean_import_preparations(&self) -> usize {
         let Some(root) = self.harness_move_root.get() else {
             return 0;
@@ -614,7 +615,7 @@ impl Runner {
             Ok(due) => due,
             Err(error) => {
                 tracing::warn!(%error, "the import preparations to clean up were not listed");
-                return 0;
+                Vec::new()
             }
         };
         let mut cleaned = 0;
@@ -634,7 +635,7 @@ impl Runner {
                 cleaned += removed;
             }
         }
-        cleaned
+        cleaned + cleanup::sweep(self, root, now).await
     }
 
     /// Run [`Self::clean_import_preparations`] once now and then every

@@ -45,3 +45,38 @@ CREATE UNIQUE INDEX thalamus_import_preparation_live
 -- scan, oldest retry first.
 CREATE INDEX thalamus_import_preparation_due
     ON thalamus_import_preparation (state, cleaned, released, retry_at_ms, expires_at_ms);
+
+CREATE INDEX thalamus_import_preparation_install_key
+    ON thalamus_import_preparation (install_key) WHERE install_key IS NOT NULL;
+
+-- Direct installs use a bare digest for staging. The install adds this row in the
+-- same transaction as its success receipt and keeps it until staging is gone.
+CREATE TABLE thalamus_import_pending_cleanup (
+    digest TEXT PRIMARY KEY NOT NULL,
+    harness TEXT NOT NULL,
+    session TEXT NOT NULL,
+    retry_at_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE INDEX thalamus_import_pending_cleanup_due
+    ON thalamus_import_pending_cleanup (retry_at_ms, digest);
+
+-- Earlier builds could commit an install without removing its staging. Only a
+-- successful receipt for the installed claim can name one of those snapshots.
+INSERT INTO thalamus_import_pending_cleanup (digest, harness, session, retry_at_ms)
+SELECT c.request_digest, c.harness, c.session, i.installed_at_ms
+FROM thalamus_import_claim c
+JOIN thalamus_import_receipt r ON r.op='import.install' AND r.request_key=c.request_key
+    AND r.request_digest=c.request_digest
+JOIN thalamus_import_installed i ON i.session_ref_new=c.session_ref_new
+    AND i.harness=c.harness AND i.session=c.session AND i.list_id='imp_' || c.request_digest
+WHERE c.phase='installed'
+    AND length(CAST(c.request_digest AS BLOB))=64
+    AND c.request_digest NOT GLOB '*[^0-9a-f]*'
+    AND CASE WHEN json_valid(r.reply) THEN
+        json_type(r.reply, '$.Err') IS NULL
+        AND json_extract(r.reply, '$.Ok.installed.session_ref_new')=c.session_ref_new
+        AND json_extract(r.reply, '$.Ok.installed.harness')=c.harness
+        AND json_extract(r.reply, '$.Ok.installed.native_session')=c.session
+        AND json_extract(r.reply, '$.Ok.installed.list.id')=i.list_id
+    END;
