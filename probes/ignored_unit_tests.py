@@ -84,6 +84,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::import::tests_real::opencode2::converted::real_opencode2_imports_converted_open_code_1",
     "thalamus-harness-module runner::import::tests_real::pi::real_pi_imports_the_active_path_and_applies_views",
     "thalamus-harness-module runner::tests_opencode2_real::serves::real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driver",
+    # claustrum-auth's google-platform provider (a stand-in unless a real package is named):
+    # served under google, and a google run selects it.
+    "thalamus-harness-module runner::tests_opencode2_real::google_platform::real_opencode2_runs_google_models_on_claustrums_google_platform_provider",
     "thalamus-harness-module runner::tests_claude_code_real::whole_reply::real_claude_code_thinking_updates_indexes_the_whole_reply_once",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_no_surface_refresh_changes_no_request_bytes",
     "thalamus-harness-module pi_head::open::tests::real_pi_no_surface_refresh_changes_no_request_bytes",
@@ -368,6 +371,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_relay",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_serves_lists_the_catalog_without_an_attached_head",
+    "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_runs_google_models_on_claustrums_google_platform_provider",
     # The same setup with a stand-in auth plugin that reports a 429 as `exhausted` through
     # the extension's routing accessor: with no admission on Pi the relay drops the report,
     # and the run keeps Pi's own error.

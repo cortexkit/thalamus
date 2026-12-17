@@ -505,19 +505,17 @@ impl Runner {
             return Selection::of(Admission::Refused("invalid_request".into()));
         }
         // Whether the session is a head, which the router is told (`head_turn`).
-        let (head_scope, pi) = match self.session(session) {
-            Ok(Some(record)) => (record.head_scope, record.harness == super::host::PI),
+        let head_scope = match self.session(session) {
+            Ok(Some(record)) => record.head_scope,
             Ok(None) => return Selection::of(Admission::NoRun),
             Err(error) => {
                 tracing::warn!(target: "routing", session_ref = session, code = %error.code, error = %error.message, "account_for could not read the session");
                 return unreadable();
             }
         };
-        let routing_provider: fn(&str) -> &str = if pi {
-            super::pi_model::fleet_provider
-        } else {
-            |provider| provider
-        };
+        // A harness-local provider name ([`super::provider_names`]) means its fleet
+        // provider to routing.
+        let routing_provider = super::provider_names::fleet_provider;
         let provider = routing_provider(provider);
         // An auth plugin names the provider as its host registers it, which need not be
         // the name routing knows the model's route by: antigravity-auth registers
@@ -1009,14 +1007,9 @@ impl Runner {
                 .run_state::<RunRecord>(run_id)?
                 .filter(|run| !run.terminal() && run.model.is_none())
             {
+                // Routing reads the run's model by its fleet provider.
                 let mut model = model.clone();
-                if super::pi_model::fleet_provider(&model.provider) != model.provider
-                    && tx
-                        .session::<super::SessionRecord>()?
-                        .is_some_and(|session| session.harness == super::host::PI)
-                {
-                    super::pi_model::normalize_provider(&mut model.provider);
-                }
+                super::provider_names::normalize_provider(&mut model.provider);
                 run.model = Some(model);
                 tx.put_run_state(run_id, &run)?;
             }

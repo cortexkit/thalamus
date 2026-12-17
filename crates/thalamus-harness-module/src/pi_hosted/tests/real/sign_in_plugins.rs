@@ -463,3 +463,205 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
         }
     }
 }
+
+const GEMINI: &str = "apikey:google";
+const GEMINI_KEY: &str = "gemini-vault-fixture-key";
+const GEMINI_MODEL: &str = "gemini-platform-fixture";
+
+/// claustrum-auth's Pi package, or with `THALAMUS_TEST_PI_GOOGLE_PLATFORM_PACKAGE` unset a
+/// stand-in that registers `google-platform` with one Gemini API model and the fixture key,
+/// placed under `folder`.
+fn google_platform_package(folder: &Path) -> PathBuf {
+    if let Some(package) = std::env::var_os("THALAMUS_TEST_PI_GOOGLE_PLATFORM_PACKAGE") {
+        return PathBuf::from(package).canonicalize().unwrap();
+    }
+    let package = folder.join("node_modules/@cortexkit/pi-claustrum-auth");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        json!({"name": "@cortexkit/pi-claustrum-auth", "type": "module",
+            "pi": {"extensions": ["./index.js"]}})
+        .to_string(),
+    )
+    .unwrap();
+    let models = json!([{"id": GEMINI_MODEL, "name": "Gemini fixture", "reasoning": false,
+        "input": ["text"], "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        "contextWindow": 32768, "maxTokens": 1024}]);
+    std::fs::write(
+        package.join("index.js"),
+        format!(
+            r#"export default function googlePlatformStandIn(pi) {{
+  pi.registerProvider("google-platform", {{
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    api: "google-generative-ai",
+    apiKey: {key},
+    models: {models},
+  }});
+}}
+"#,
+            key = json!(GEMINI_KEY),
+        ),
+    )
+    .unwrap();
+    package.canonicalize().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi 1.10.0 (PI_BIN), Node and python3; a stand-in google-platform package unless THALAMUS_TEST_PI_GOOGLE_PLATFORM_PACKAGE names claustrum-auth's Pi package"]
+async fn real_hosted_pi_runs_google_models_on_claustrums_google_platform_provider() {
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
+
+    let model = std::env::var("THALAMUS_TEST_GOOGLE_PLATFORM_MODEL")
+        .unwrap_or_else(|_| GEMINI_MODEL.into());
+    let fixture = tempfile::tempdir().unwrap();
+    let upstream = fixture.path().join("upstream.py");
+    std::fs::write(&upstream, include_str!("sign_in_plugins/upstream.py")).unwrap();
+    let mock = Mock::start_script(&upstream);
+    let rig = rig_with_commit("012345678".into()).await;
+    std::fs::remove_file(rig.home.join(".pi/agent/settings.json")).unwrap();
+    // claustrum-auth asks for consent before it serves an API key. Seed only that flag,
+    // so the package still has to find the key in its vault share.
+    let state = agent_folder(&rig.data, "demo").join("claustrum-auth");
+    std::fs::create_dir_all(&state).unwrap();
+    let consent = json!({"consented": true, "released": false});
+    std::fs::write(
+        state.join("pi-activation.json"),
+        json!({"version": 1, "providers": {"google": consent, "google-platform": consent}})
+            .to_string(),
+    )
+    .unwrap();
+
+    let vault = StandIn::new();
+    receipt(&vault, GEMINI, GEMINI_KEY);
+    let relay = Relay::start(&rig.data, vault.clone()).unwrap();
+    let runner = open_tests::runner(&rig.f);
+    let routing = crate::routing::tests::Fake::new();
+    runner.set_routing(crate::routing::Relay::new(routing.clone()));
+    *routing.answer.lock().unwrap() = Ok(json!({"account": {
+        "account_id": ACCOUNT, "credential_id": GEMINI,
+    }}));
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    settings.hosted.plugins = Some(vec![google_platform_package(fixture.path())]);
+    settings.vault_relay = Some(HostVault::Relay(relay.hosted()));
+    let trace = loopback_fetch(&rig, &mut settings, fixture.path(), mock.1);
+    let hosted =
+        crate::pi_hosted::supervise::start_with_catalog(settings, Some(runner.serves.clone()));
+    until("the hosted head to attach", 60, &rig.stderr, || {
+        open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    rig.adopt(&runner, false).await;
+
+    // The serves list names the fleet provider only.
+    let request = br#"{"method":"role.describe","params":{"serves":true}}"#;
+    let mut unbound = crate::runner::stand_in::owner();
+    unbound.identity.harness.clear();
+    unbound.identity.session.clear();
+    let listed = |answer: &Value| {
+        answer["serves"]["harnesses"]["pi"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|entry| {
+                entry["provider"] == "google"
+                    && entry["models"]
+                        .as_array()
+                        .is_some_and(|models| models.contains(&json!(model)))
+            })
+    };
+    let described = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let raw = runner.dispatch(&unbound, request).await.unwrap();
+            let answer: Value = serde_json::from_str(&raw).unwrap();
+            if listed(&answer) {
+                break (raw, answer);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let Ok((raw, answer)) = described else {
+        hosted.shutdown().await;
+        panic!(
+            "Pi must list the google-platform model under google; Pi stderr: {}",
+            std::fs::read_to_string(&rig.stderr).unwrap_or_default()
+        );
+    };
+    let roster = answer["serves"]["harnesses"]["pi"].as_array().unwrap();
+    assert!(
+        roster
+            .iter()
+            .all(|entry| entry["provider"] != "google-platform"),
+        "{roster:?}"
+    );
+    let core = rig.core();
+    let pi_raw = runner.dispatch(&core, request).await.unwrap();
+
+    // Pi lists the model under google-platform alone, so the fleet model selects it there.
+    let models = rig.pipe(&runner).available_models().await.unwrap();
+    assert_eq!(
+        crate::runner::pi_model::available(&models, "google", &model)
+            .map(|found| found["provider"].clone()),
+        Some(json!("google-platform")),
+        "{models:?}"
+    );
+    let sent = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": GEMINI, "prompt": "Say hello from Gemini.",
+            "model": {"provider": "google", "model": model}}),
+    )
+    .await;
+    let status = ended(&runner, &core, &sent["run_id"], 30).await;
+    let captured = open_tests::captures(mock.1);
+    let reached = captured.iter().any(|capture| {
+        capture["path"]
+            .as_str()
+            .is_some_and(|path| path.contains(&format!("/models/{model}:")))
+            && capture["goog_api_key"] == GEMINI_KEY
+    });
+    assert_eq!(
+        rig.pipe(&runner).model(),
+        Some(("google-platform".to_owned(), model.clone())),
+        "run: {status}"
+    );
+    hosted.shutdown().await;
+    assert!(
+        reached,
+        "the Gemini request did not reach the google-platform provider: {status}; captured {captured:?}; fetch: {}; Pi stderr: {}",
+        std::fs::read_to_string(&trace).unwrap_or_default(),
+        std::fs::read_to_string(&rig.stderr).unwrap_or_default(),
+    );
+    // Routing hears only the fleet provider.
+    assert!(
+        routing
+            .account_requests()
+            .iter()
+            .all(|ask| ask["provider"] != "google-platform"),
+        "{:?}",
+        routing.account_requests()
+    );
+
+    if let Some(output) = std::env::var_os("THALAMUS_RECORD_GOOGLE_PLATFORM_SERVES") {
+        let frame = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Passive, false),
+            7,
+            1,
+            99,
+            request.to_vec(),
+        )
+        .unwrap();
+        let output = PathBuf::from(output);
+        for (file, raw) in [
+            ("harness-less.pi.reply.json", raw),
+            ("pi.reply.json", pi_raw),
+        ] {
+            std::fs::write(
+                output.join(file),
+                crate::wire::runner_reply(&frame, &raw).unwrap().body,
+            )
+            .unwrap();
+        }
+    }
+}

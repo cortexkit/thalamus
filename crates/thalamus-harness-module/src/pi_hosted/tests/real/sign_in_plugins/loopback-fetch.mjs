@@ -12,7 +12,8 @@ globalThis.fetch = async (input, init) => {
     appendFileSync(trace, `${url.origin}${url.pathname}\n`);
   }
   if ((url.origin === "https://api.anthropic.com" && url.pathname === "/v1/messages") ||
-      (url.origin === "https://api.deepseek.com" && url.pathname === "/v1/chat/completions")) {
+      (url.origin === "https://api.deepseek.com" && url.pathname === "/v1/chat/completions") ||
+      (url.origin === "https://generativelanguage.googleapis.com" && url.pathname.includes("/models/"))) {
     const target = new URL(url.pathname + url.search, upstream);
     const request = new Request(input, init);
     return fetchFromNetwork(target, {

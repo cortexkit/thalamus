@@ -2391,6 +2391,51 @@ async fn pi_model_account_selection_uses_the_fleet_name_even_with_a_native_run_o
 }
 
 #[tokio::test]
+async fn google_platform_account_selection_and_bound_models_use_the_fleet_name_on_opencode() {
+    let (f, _, session, routing) = started(false).await;
+    let id = f.runner.active_run_id(&session).unwrap();
+    f.runner
+        .store
+        .write(&session, |tx| {
+            let mut record = tx.session::<SessionRecord>()?.unwrap();
+            record.harness = super::host::OPENCODE2.into();
+            tx.put_session(&record, f.runner.now())?;
+            let mut run = tx.run_state::<RunRecord>(&id)?.unwrap();
+            run.model = None;
+            tx.put_run_state(&id, &run)
+        })
+        .unwrap();
+    f.runner
+        .record_bound_model(
+            &session,
+            &id,
+            &thalamus_harness::ledger::RunModel {
+                provider: "google-platform".into(),
+                model: "gemini-fixture".into(),
+                variant: None,
+            },
+        )
+        .unwrap();
+    let bound = f
+        .runner
+        .store
+        .snapshot(&session, |tx| tx.run_state::<RunRecord>(&id))
+        .unwrap()
+        .unwrap()
+        .model
+        .unwrap();
+    assert_eq!(bound.provider, "google");
+    let reply = f.runner.route_account_reply(&session, &json!({
+        "op": "account_for", "request_id": "opencode-step", "provider": "google-platform", "model": "other-gemini"
+    })).await;
+    assert_eq!(reply["choice"]["account_id"], "a", "{reply}");
+    let asks = routing.account_requests();
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0]["provider"], "google");
+    assert_eq!(asks[0]["model"], "other-gemini");
+}
+
+#[tokio::test]
 async fn run_account_questions_reach_routing_when_reuse_is_disabled() {
     let (f, _, session, fake) = started_with_account_reuse(false, Some(false)).await;
     let mut body = account_for("first-step");

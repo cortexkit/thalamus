@@ -208,14 +208,17 @@ fn interval(period: Duration) -> tokio::time::Interval {
     refresh
 }
 
-/// Providers whose every catalog model OpenCode 2 can drive here.
-const WHOLE_PROVIDERS: [&str; 6] = [
+/// Providers whose every catalog model OpenCode 2 can drive here. `google-platform` is
+/// claustrum-auth's name for the Gemini API used with an API key; its models are listed
+/// under their fleet provider, `google` ([`super::provider_names`]).
+const WHOLE_PROVIDERS: [&str; 7] = [
     "anthropic",
     "openai",
     "deepseek",
     "cerebras",
     "openrouter",
     "ollama-cloud",
+    "google-platform",
 ];
 
 /// Whether `provider` can have any model served here: the whole providers, and the
@@ -297,7 +300,7 @@ pub async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<
         );
     }
     let list = bounded_list(
-        models
+        fleet_models(models)
             .into_iter()
             .map(|(provider, models)| {
                 let login = (provider == "opencode").then_some(ServesLogin::None);
@@ -306,6 +309,19 @@ pub async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<
             .collect(),
     );
     list.ok_or_else(|| "OpenCode 2's model catalog exceeds the serves limit".into())
+}
+
+/// Models listed by the harness's own provider names, merged under their fleet names: a
+/// `google` list holds antigravity-auth's models and claustrum-auth's API-key models alike.
+fn fleet_models(models: BTreeMap<String, BTreeSet<String>>) -> BTreeMap<String, BTreeSet<String>> {
+    let mut fleet = BTreeMap::<String, BTreeSet<String>>::new();
+    for (provider, ids) in models {
+        fleet
+            .entry(super::provider_names::fleet_provider(&provider).to_owned())
+            .or_default()
+            .extend(ids);
+    }
+    fleet
 }
 
 fn opencode_models(

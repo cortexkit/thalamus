@@ -57,12 +57,9 @@ impl Runner {
         let Some(model) = host.session_model(&session, &head).await else {
             return Err(Refusal::transient("the head's model couldn't be read"));
         };
-        let routing_provider: for<'a> fn(&'a str) -> &'a str =
-            if binding.harness() == crate::runner::host::PI {
-                crate::runner::pi_model::fleet_provider
-            } else {
-                |provider| provider
-            };
+        // A host names the model as its auth plugin registered it; routing knows it by
+        // the fleet provider.
+        let routing_provider = crate::runner::provider_names::fleet_provider;
         let provider = routing_provider(model["providerID"].as_str().unwrap_or_default());
         let model_id = model["id"].as_str().unwrap_or_default();
         let relay = self

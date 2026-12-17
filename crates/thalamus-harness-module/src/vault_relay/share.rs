@@ -5,7 +5,9 @@
 //!
 //! Every share lies inside the `llm-provider` category: a row an operator takes out of it
 //! leaves every share. A reserved API key no plugin reads today (`anthropic-platform`
-//! keys, `apikey:openai*`, `apikey:google`) is in no share.
+//! keys, `apikey:openai*`) is in no share. Gemini API keys (rows naming the `google`
+//! provider with the `apikey` method) are claustrum-auth's, which serves them as the
+//! harness-local `google-platform` provider; Antigravity logins stay antigravity-auth's.
 //!
 //! All plugins run in one host process, so the module can't tell them apart: the
 //! partition keeps a plugin from reaching another provider's accounts by mistake, and is
@@ -17,7 +19,8 @@ use std::path::Path;
 /// The category every share lies inside: the one `reserved:thalamus-harness` reads.
 pub const CATEGORY: &str = "llm-provider";
 
-/// Provider ids only the dedicated plugins serve; claustrum-auth leaves rows naming them.
+/// Provider ids only the dedicated plugins serve; claustrum-auth leaves rows naming them,
+/// except [`GEMINI_API`]'s API keys.
 const RESERVED_PROVIDER_IDS: &[&str] = &[
     "openai",
     "openai-codex",
@@ -25,6 +28,9 @@ const RESERVED_PROVIDER_IDS: &[&str] = &[
     "anthropic-platform",
     "google",
 ];
+
+/// The reserved provider whose API-key rows are claustrum-auth's: Google's Gemini API.
+const GEMINI_API: &str = "google";
 
 /// An auth plugin the relay knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize, PartialOrd, Ord)]
@@ -107,7 +113,8 @@ impl Plugin {
             // public Gemini API key, which the plugin doesn't serve.
             Self::Antigravity => row.credential_type == "oauth" && adapter == Some("antigravity"),
             // Everything else in the category, by the host-independent part of its own
-            // row classifier; the host-specific part stays in the plugin.
+            // row classifier; the host-specific part stays in the plugin. Of the reserved
+            // providers it reads only Gemini API keys.
             Self::Claustrum => {
                 let Some(method) = method else {
                     return false;
@@ -115,10 +122,10 @@ impl Plugin {
                 method != "chatgpt"
                     && method != "antigravity"
                     && !(method == "oauth" && adapter == Some("anthropic"))
-                    && !row
-                        .provider_ids
-                        .iter()
-                        .any(|id| RESERVED_PROVIDER_IDS.contains(&id.as_str()))
+                    && row.provider_ids.iter().all(|id| {
+                        !RESERVED_PROVIDER_IDS.contains(&id.as_str())
+                            || (id == GEMINI_API && method == "apikey")
+                    })
             }
         }
     }
@@ -152,4 +159,102 @@ pub struct Row {
     pub account_id: Option<String>,
     #[serde(default)]
     pub condition: Option<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(
+        id: &str,
+        method: Option<&str>,
+        kind: &str,
+        adapter: Option<&str>,
+        providers: &[&str],
+    ) -> Row {
+        Row {
+            id: id.into(),
+            categories: vec![CATEGORY.into()],
+            credential_type: kind.into(),
+            refresh_adapter: adapter.map(str::to_owned),
+            auth_method: method.map(str::to_owned),
+            provider_ids: providers.iter().map(|id| (*id).to_owned()).collect(),
+            ..Row::default()
+        }
+    }
+
+    fn sharers(row: &Row) -> Vec<Plugin> {
+        Plugin::ALL
+            .into_iter()
+            .filter(|plugin| plugin.shares(row))
+            .collect()
+    }
+
+    #[test]
+    fn share_gives_claustrum_auth_google_api_keys_by_row_fields_not_by_id() {
+        // Ids that don't spell the provider: membership follows the fields alone.
+        for id in ["apikey:google", "gemini-key-7"] {
+            let key = row(id, Some("apikey"), "apikey", None, &["google"]);
+            assert_eq!(sharers(&key), [Plugin::Claustrum], "{id}");
+        }
+        // An Antigravity login, even one naming `google`, stays antigravity-auth's.
+        for providers in [&["google-antigravity"][..], &["google"]] {
+            let login = row(
+                "antigravity:google",
+                Some("antigravity"),
+                "oauth",
+                Some("antigravity"),
+                providers,
+            );
+            assert_eq!(sharers(&login), [Plugin::Antigravity]);
+        }
+        // A Google row with another method, or an API key that also names another
+        // reserved provider, is in no plugin's share.
+        let oauth = row("oauth:google", Some("oauth"), "oauth", None, &["google"]);
+        assert!(sharers(&oauth).is_empty());
+        let mixed = row(
+            "apikey:mixed",
+            Some("apikey"),
+            "apikey",
+            None,
+            &["google", "openai"],
+        );
+        assert!(sharers(&mixed).is_empty());
+        // Outside the category, a Gemini key is in no share.
+        let mut outside = row("apikey:google", Some("apikey"), "apikey", None, &["google"]);
+        outside.categories = vec!["anthropic-native".into()];
+        assert!(sharers(&outside).is_empty());
+    }
+
+    #[test]
+    fn share_keeps_other_reserved_api_keys_and_subscriptions_where_they_were() {
+        for providers in [&["openai"][..], &["anthropic-platform"], &["anthropic"]] {
+            let key = row("apikey:reserved", Some("apikey"), "apikey", None, providers);
+            assert!(sharers(&key).is_empty(), "{providers:?}");
+        }
+        let claude = row(
+            "oauth:anthropic",
+            Some("oauth"),
+            "oauth",
+            Some("anthropic"),
+            &["anthropic"],
+        );
+        assert_eq!(sharers(&claude), [Plugin::Anthropic]);
+        let chatgpt = row(
+            "chatgpt:openai",
+            Some("chatgpt"),
+            "oauth",
+            Some("openai"),
+            &[],
+        );
+        assert_eq!(sharers(&chatgpt), [Plugin::OpenAi]);
+        let other = row(
+            "apikey:deepseek",
+            Some("apikey"),
+            "apikey",
+            None,
+            &["deepseek"],
+        );
+        assert_eq!(sharers(&other), [Plugin::Claustrum]);
+    }
 }

@@ -70,6 +70,7 @@ pub mod plan;
 pub mod plan_notes;
 pub mod plan_view;
 pub mod promote;
+pub mod provider_names;
 pub(crate) mod provisional_reply;
 pub mod read;
 pub mod reattach_evidence;

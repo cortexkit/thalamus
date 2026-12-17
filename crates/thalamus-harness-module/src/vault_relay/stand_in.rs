@@ -36,7 +36,12 @@ pub(crate) const SHARES: &[(&str, &[&str])] = &[
     ("antigravity-auth", &["antigravity:google"]),
     (
         "claustrum-auth",
-        &["apikey:openrouter", "apikey:deepseek", "oauth:cursor"],
+        &[
+            "apikey:openrouter",
+            "apikey:google",
+            "apikey:deepseek",
+            "oauth:cursor",
+        ],
     ),
 ];
 

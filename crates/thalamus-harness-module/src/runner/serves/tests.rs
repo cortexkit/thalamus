@@ -215,6 +215,41 @@ async fn serves_catalog_does_not_wait_for_an_enabled_provider_it_never_serves() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn serves_catalog_lists_google_platform_models_under_google_and_waits_for_them() {
+    let google = "@ai-sdk/google";
+    let enabled = BTreeSet::from(["google", "google-platform", "anthropic", "openai"]);
+    let mut reads = 0;
+    let list = wait_for_providers(&enabled, MODEL_POLL, || {
+        reads += 1;
+        let mut rows = vec![
+            row("anthropic", "claude", "@ai-sdk/anthropic"),
+            row("openai", "gpt", "@ai-sdk/openai"),
+            row("google", "antigravity-a", google),
+            // A model on Google's own provider that antigravity-auth doesn't serve stays
+            // unlisted, as before.
+            row("google", "gemini-unserved", google),
+        ];
+        // claustrum-auth registers its provider after the others; the list waits for it.
+        if reads == 2 {
+            rows.push(row("google-platform", "gemini-api", google));
+            rows.push(row("google-platform", "gemini-api-lite", google));
+        }
+        ready(Ok::<_, &str>(rows))
+    })
+    .await
+    .unwrap();
+    assert_eq!(reads, 2);
+    assert_eq!(
+        to_value(list).unwrap(),
+        json!([
+            {"provider":"anthropic", "models":["claude"]},
+            {"provider":"google", "models":["antigravity-a", "gemini-api", "gemini-api-lite"]},
+            {"provider":"openai", "models":["gpt"]},
+        ])
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn serves_catalog_omits_an_enabled_provider_with_no_usable_models_after_one_minute() {
     let start = tokio::time::Instant::now();
     let enabled = BTreeSet::from(["google", "openai"]);

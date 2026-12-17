@@ -1,32 +1,15 @@
-//! Provider names at the boundary between fleet requests and Pi's model registry.
+//! Pi's model registry at the boundary with fleet requests. The provider names it
+//! translates are [`super::provider_names`]'s, shared with OpenCode 2.
 
-use crate::management::OpenModel;
+use super::provider_names;
 use serde_json::Value;
 
-const CHATGPT: (&str, &str) = ("openai", "openai-codex");
+pub use provider_names::{fleet_model, fleet_provider, normalize_provider};
 
-pub fn fleet_provider(provider: &str) -> &str {
-    if provider == CHATGPT.1 {
-        CHATGPT.0
-    } else {
-        provider
-    }
-}
-
-pub(super) fn normalize_provider(provider: &mut String) {
-    let fleet = fleet_provider(provider);
-    if fleet != provider.as_str() {
-        *provider = fleet.to_owned();
-    }
-}
-
-pub fn fleet_model(mut model: OpenModel) -> OpenModel {
-    normalize_provider(&mut model.provider);
-    model
-}
-
+/// Whether a fleet `provider` can run under another name in Pi, so selecting one of its
+/// models needs Pi's inventory.
 pub fn has_native_alias(provider: &str) -> bool {
-    provider == CHATGPT.0
+    provider_names::local_alias(provider).is_some()
 }
 
 fn find<'a>(inventory: &'a [Value], provider: &str, id: &str) -> Option<&'a Value> {
@@ -35,28 +18,21 @@ fn find<'a>(inventory: &'a [Value], provider: &str, id: &str) -> Option<&'a Valu
         .find(|row| row["provider"] == provider && row["id"] == id)
 }
 
-/// A fleet provider keeps its own name when Pi lists the requested ID there. Only
-/// ChatGPT's provider has an alternate name. Without an inventory, an observed exact
-/// match still wins over the alias.
+/// The provider name Pi selects fleet model `provider`/`id` under, decided by Pi's
+/// `get_available_models` inventory when it was read, as
+/// [`provider_names::native_provider`] says.
 pub fn native_provider<'a>(
     provider: &'a str,
     id: &str,
     inventory: Option<&[Value]>,
     current: Option<(&str, &str)>,
 ) -> &'a str {
-    if !has_native_alias(provider) {
-        return provider;
-    }
-    let use_alias = match inventory {
+    match inventory {
         Some(models) => {
-            find(models, provider, id).is_none() && find(models, CHATGPT.1, id).is_some()
+            let listed = |name: &str| find(models, name, id).is_some();
+            provider_names::native_provider(provider, id, Some(&listed), current)
         }
-        None => current != Some((provider, id)),
-    };
-    if use_alias {
-        CHATGPT.1
-    } else {
-        provider
+        None => provider_names::native_provider(provider, id, None, current),
     }
 }
 
@@ -71,6 +47,7 @@ pub fn available<'a>(inventory: &'a [Value], provider: &str, id: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::management::OpenModel;
     use serde_json::json;
 
     #[test]
@@ -123,5 +100,39 @@ mod tests {
             native_provider(&model.provider, &model.id, None, None),
             "anthropic"
         );
+    }
+
+    #[test]
+    fn pi_model_selects_google_platform_only_for_a_model_pi_lists_there_alone() {
+        let inventory = [
+            json!({"provider": "google", "id": "antigravity-gemini", "api": "google-gemini-cli"}),
+            json!({"provider": "google-platform", "id": "gemini", "api": "google-generative-ai"}),
+            json!({"provider": "google", "id": "shared", "api": "google-gemini-cli"}),
+            json!({"provider": "google-platform", "id": "shared", "api": "google-generative-ai"}),
+        ];
+        assert_eq!(
+            available(&inventory, "google", "gemini").unwrap()["provider"],
+            "google-platform"
+        );
+        for id in ["antigravity-gemini", "shared"] {
+            assert_eq!(
+                available(&inventory, "google", id).unwrap()["provider"],
+                "google"
+            );
+        }
+        assert!(available(&inventory, "google", "missing").is_none());
+        // Without an inventory, Antigravity's provider keeps every model it isn't seen
+        // running under the API-key provider.
+        assert_eq!(native_provider("google", "gemini", None, None), "google");
+        assert_eq!(
+            native_provider(
+                "google",
+                "gemini",
+                None,
+                Some(("google-platform", "gemini"))
+            ),
+            "google-platform"
+        );
+        assert_eq!(fleet_provider("google-platform"), "google");
     }
 }

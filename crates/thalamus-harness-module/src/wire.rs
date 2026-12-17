@@ -253,13 +253,6 @@ pub(crate) const DISPLAY_NAME: &str = "Third-Party Harnesses";
 /// The project's own name, shown under [`DISPLAY_NAME`] in the apps' Settings.
 pub(crate) const MODULE_NAME: &str = "Thalamus";
 
-/// The `(wire_api, auth_method)` pairs the shared OpenCode 2 server can drive: one per
-/// auth plugin it loads that signs in there. anthropic-auth drives Anthropic's Messages
-/// API with a Claude subscription, openai-auth the ChatGPT backend with a ChatGPT
-/// subscription, claustrum-auth OpenAI-compatible Chat Completions with an API key, and
-/// antigravity-auth Google's Code Assist backend with an Antigravity sign-in (the
-/// `google` provider's models, Gemini and the Claude models Google serves alike). A pair
-/// is added once its plugin loads in the server's configuration and signs in there.
 /// What a harness can start when configured.
 struct HarnessLimit {
     starts_sessions: bool,

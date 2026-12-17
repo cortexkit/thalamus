@@ -435,7 +435,9 @@ async fn read_catalog(
 pub(crate) fn configure_fork_tools(runner: &crate::runner::Runner, config: &Config) {
     let ids = config.fork_tools.then(|| {
         let providers = &config.providers;
-        if let Some(enabled) = providers["enabled_providers"].as_array() {
+        // Fork tools are described by fleet provider; an auth plugin's own name for a
+        // provider means its fleet one.
+        let ids: Vec<String> = if let Some(enabled) = providers["enabled_providers"].as_array() {
             enabled
                 .iter()
                 .filter_map(Value::as_str)
@@ -447,7 +449,15 @@ pub(crate) fn configure_fork_tools(runner: &crate::runner::Runner, config: &Conf
                 .into_iter()
                 .flat_map(|items| items.keys().cloned())
                 .collect()
+        };
+        let mut fleet = Vec::new();
+        for id in ids {
+            let id = crate::runner::provider_names::fleet_provider(&id).to_owned();
+            if !fleet.contains(&id) {
+                fleet.push(id);
+            }
         }
+        fleet
     });
     runner.set_opencode2_fork_tools(ids);
 }
@@ -962,6 +972,9 @@ pub struct Opencode2Host {
     limits: Mutex<BTreeMap<ModelInFolder, (u64, u64)>>,
     /// The input kinds (`text`, `image`, `pdf`, ...) each model takes in a folder.
     inputs: Mutex<BTreeMap<ModelInFolder, Vec<String>>>,
+    /// Every model the server listed in a folder, under the provider it listed it by:
+    /// which name a fleet model runs under ([`Self::native_model`]).
+    listed: Mutex<std::collections::BTreeSet<ModelInFolder>>,
     /// The runner, for the files a delivery's send attached.
     runner: OnceLock<std::sync::Weak<crate::runner::Runner>>,
     /// Per session, the turns OpenCode failed or interrupted itself, oldest first. OpenCode
@@ -1476,6 +1489,7 @@ impl Opencode2Host {
             transcripts: tokio::sync::Mutex::new(Transcripts::default()),
             limits: Mutex::new(BTreeMap::new()),
             inputs: Mutex::new(BTreeMap::new()),
+            listed: Mutex::new(std::collections::BTreeSet::new()),
             runner: OnceLock::new(),
             ended_turns: Mutex::new(HashMap::new()),
             forks: Arc::default(),
@@ -1496,31 +1510,69 @@ impl Opencode2Host {
         model: &OpenModel,
         directory: &str,
     ) -> Result<Option<(u64, u64)>, crate::runner::host::ModelsUnknown> {
+        let model = self.native_model(model, directory).await?;
         let wanted = ModelInFolder::new(directory, &model.provider, &model.id);
         if let Some(limits) = self.limits.lock().unwrap().get(&wanted) {
             return Ok(Some(*limits));
         }
-        self.learn_models(directory, &model.provider).await?;
+        self.learn_models(directory, &[&model.provider]).await?;
         Ok(self.limits.lock().unwrap().get(&wanted).copied())
     }
 
     /// The input kinds the server says `model` takes in `directory`, when it says.
     async fn input_in(&self, model: &OpenModel, directory: &str) -> Option<Vec<String>> {
+        let model = self.native_model(model, directory).await.ok()?;
         let wanted = ModelInFolder::new(directory, &model.provider, &model.id);
         if let Some(input) = self.inputs.lock().unwrap().get(&wanted) {
             return Some(input.clone());
         }
-        self.learn_models(directory, &model.provider).await.ok()?;
+        self.learn_models(directory, &[&model.provider])
+            .await
+            .ok()?;
         self.inputs.lock().unwrap().get(&wanted).cloned()
+    }
+
+    /// Fleet model `model` under the provider name the server runs it by in `directory`.
+    /// An auth plugin can register a fleet provider's models under a name of its own
+    /// ([`crate::runner::provider_names`]): claustrum-auth's `google-platform` holds the
+    /// Gemini API-key models routing knows as `google`. A model the server lists under
+    /// the fleet name keeps it. The server's list is read when it lists the model under
+    /// neither name yet.
+    pub(crate) async fn native_model(
+        &self,
+        model: &OpenModel,
+        directory: &str,
+    ) -> Result<OpenModel, crate::runner::host::ModelsUnknown> {
+        use crate::runner::provider_names;
+        let Some(local) = provider_names::local_alias(&model.provider) else {
+            return Ok(model.clone());
+        };
+        let listed_under = |provider: &str| {
+            self.listed
+                .lock()
+                .unwrap()
+                .contains(&ModelInFolder::new(directory, provider, &model.id))
+        };
+        if !listed_under(&model.provider) && !listed_under(local) {
+            self.learn_models(directory, &[&model.provider, local])
+                .await?;
+        }
+        let provider =
+            provider_names::native_provider(&model.provider, &model.id, Some(&listed_under), None);
+        Ok(OpenModel {
+            provider: provider.to_owned(),
+            id: model.id.clone(),
+        })
     }
 
     /// Learn from a folder's catalog only after its plugins have settled. The private
     /// launch file describes the server we reached, including when a failed sign-in plugin
-    /// update left the earlier configuration in place.
+    /// update left the earlier configuration in place. The read waits until one of
+    /// `providers` has models in the catalog.
     async fn learn_models(
         &self,
         directory: &str,
-        provider: &str,
+        providers: &[&str],
     ) -> Result<(), crate::runner::host::ModelsUnknown> {
         use crate::runner::host::ModelsUnknown;
 
@@ -1528,7 +1580,7 @@ impl Opencode2Host {
             if machine_config::is_refusal(&error) {
                 ModelsUnknown::LaunchRefused(error)
             } else {
-                tracing::warn!(target: "opencode2", %directory, %provider, %error,
+                tracing::warn!(target: "opencode2", %directory, ?providers, %error,
                     "the server's model list couldn't be read");
                 ModelsUnknown::Unavailable
             }
@@ -1542,18 +1594,19 @@ impl Opencode2Host {
                 &client,
                 directory,
                 plugins,
-                provider,
+                providers,
                 thalamus_harness_opencode::v2::MODEL_READ_BUDGET,
             )
             .await
         };
         let models = read.await.map_err(|error| {
-            tracing::warn!(target: "opencode2", %directory, %provider, %error,
+            tracing::warn!(target: "opencode2", %directory, ?providers, %error,
                 "the server's model list couldn't be read");
             ModelsUnknown::Unavailable
         })?;
         let mut limits = self.limits.lock().unwrap();
         let mut inputs = self.inputs.lock().unwrap();
+        let mut listed = self.listed.lock().unwrap();
         for info in models {
             let Some(provider) = info["providerID"].as_str() else {
                 continue;
@@ -1561,6 +1614,7 @@ impl Opencode2Host {
             let ids = [info["id"].as_str(), info["modelID"].as_str()];
             for id in ids.into_iter().flatten() {
                 let wanted = ModelInFolder::new(directory, provider, id);
+                listed.insert(wanted.clone());
                 if let (Some(context), Some(output)) = (
                     info["limit"]["context"].as_u64(),
                     info["limit"]["output"].as_u64(),
@@ -3346,7 +3400,7 @@ async fn read_models(
     client: &Client,
     directory: &str,
     configured: &[Value],
-    provider: &str,
+    providers: &[&str],
     budget: std::time::Duration,
 ) -> Result<Vec<Value>, String> {
     let poll = async {
@@ -3358,10 +3412,14 @@ async fn read_models(
                 }
                 let models = client.models(directory).await?;
                 // A plugin can finish setup before it registers its provider. Absence
-                // is definitive only once that provider has models in the catalog.
+                // is definitive only once one of the providers has models in the catalog.
                 Ok(models
                     .iter()
-                    .any(|row| row["providerID"] == provider)
+                    .any(|row| {
+                        row["providerID"]
+                            .as_str()
+                            .is_some_and(|provider| providers.contains(&provider))
+                    })
                     .then_some(models))
             };
             match read.await {
@@ -3829,15 +3887,20 @@ impl Host for Opencode2Host {
         model: &OpenModel,
         directory: &str,
     ) -> Result<Option<String>, crate::runner::host::ModelsUnknown> {
-        if self.listed_limits(model, directory).await?.is_none() {
+        let native = self.native_model(model, directory).await?;
+        if self.listed_limits(&native, directory).await?.is_none() {
             return Ok(None);
         }
         Ok(Some(
-            match model.provider.as_str() {
+            match native.provider.as_str() {
                 "anthropic" => "anthropic.messages",
                 "openai" => "openai.chatgpt_responses",
                 // antigravity-auth serves the `google` provider through Code Assist.
                 "google" => "google.code_assist",
+                // claustrum-auth serves Gemini API-key models through Google's own API.
+                crate::runner::provider_names::GOOGLE_PLATFORM => {
+                    crate::runner::provider_names::GOOGLE_API_KEY_WIRE
+                }
                 _ => "openai.chat_completions",
             }
             .to_owned(),
@@ -3996,7 +4059,9 @@ impl Host for Opencode2Host {
         let info = self.client().await.ok()?.session(&session.0).await.ok()??;
         let model = &info["model"];
         Some(thalamus_harness::ledger::RunModel {
-            provider: model["providerID"].as_str()?.to_owned(),
+            // The runner compares this with the fleet model it asked for.
+            provider: crate::runner::provider_names::fleet_provider(model["providerID"].as_str()?)
+                .to_owned(),
             model: model["id"].as_str()?.to_owned(),
             variant: model["variant"]
                 .as_str()
@@ -4169,14 +4234,19 @@ impl Host for Opencode2Host {
         // and is otherwise switched first. A failed read or switch hands nothing over, and
         // the runner retries.
         if let Some(model) = &request.model {
-            let reference = model_ref(
-                Some(&OpenModel {
-                    provider: model.provider.clone(),
-                    id: model.model.clone(),
-                }),
-                model.variant.as_deref(),
-            )
-            .expect("a model reference");
+            let fleet = OpenModel {
+                provider: model.provider.clone(),
+                id: model.model.clone(),
+            };
+            // The session runs the model under the server's own provider name for it. A
+            // list that can't be read leaves the fleet name, as before the server had
+            // other names.
+            let native = match self.directory(key, &session) {
+                Some(directory) => self.native_model(&fleet, &directory).await.unwrap_or(fleet),
+                None => fleet,
+            };
+            let reference =
+                model_ref(Some(&native), model.variant.as_deref()).expect("a model reference");
             let current = client
                 .session(&session.0)
                 .await

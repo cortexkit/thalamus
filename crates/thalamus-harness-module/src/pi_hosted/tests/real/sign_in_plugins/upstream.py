@@ -32,10 +32,12 @@ class Upstream(BaseHTTPRequestHandler):
             self.reply(200, {"captures": self.captures})
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+        # Google's Gemini API names the model in the path and takes its key in a header.
         self.captures.append({"path": urlsplit(self.path).path,
                               "model": body.get("model"),
-                              "authorization": self.headers.get("Authorization")})
+                              "authorization": self.headers.get("Authorization"),
+                              "goog_api_key": self.headers.get("x-goog-api-key")})
         self.reply(400, {"type": "error", "error": {"type": "invalid_request_error",
                                                    "message": "fixture request captured"}})
 
