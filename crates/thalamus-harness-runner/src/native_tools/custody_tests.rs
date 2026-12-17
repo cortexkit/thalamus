@@ -360,9 +360,8 @@ async fn a_custody_call_whose_route_closes_takes_its_result_from_the_feed() {
         rig.provider.reply(Reply::Close(closed_by(reason.clone())));
         let call = rig.start("bash", "msg/call-1", false);
         rig.sent("bash").await;
-        assert_eq!(
+        assert!(
             rig.provider.named("bash")[0].0,
-            true,
             "the call route didn't opt in"
         );
         tokio::time::sleep(Duration::from_secs(30)).await;
