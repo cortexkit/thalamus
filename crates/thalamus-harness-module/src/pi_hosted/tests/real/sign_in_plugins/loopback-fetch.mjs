@@ -1,7 +1,7 @@
 import { appendFileSync } from "node:fs";
 
-// Keep the Anthropic plugin's official origin check in place. Only the test
-// transport sees a different destination, after the plugin built the request.
+// Let each plugin verify the official provider origin. Only the test transport
+// sees a different destination, after the plugin built the request.
 const fetchFromNetwork = globalThis.fetch;
 const upstream = new URL(process.env.PI_TEST_UPSTREAM);
 const trace = process.env.PI_TEST_FETCH_LOG;
@@ -11,7 +11,8 @@ globalThis.fetch = async (input, init) => {
   if (url.hostname !== "localhost" && url.hostname !== "127.0.0.1") {
     appendFileSync(trace, `${url.origin}${url.pathname}\n`);
   }
-  if (url.origin === "https://api.anthropic.com" && url.pathname === "/v1/messages") {
+  if ((url.origin === "https://api.anthropic.com" && url.pathname === "/v1/messages") ||
+      (url.origin === "https://api.deepseek.com" && url.pathname === "/v1/chat/completions")) {
     const target = new URL(url.pathname + url.search, upstream);
     const request = new Request(input, init);
     return fetchFromNetwork(target, {

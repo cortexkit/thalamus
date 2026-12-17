@@ -71,7 +71,7 @@ A Pi head is a long-lived Pi session the module runs headless and keeps running.
 ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>
 ```
 
-The session file must be a Pi session file whose header names a working directory. The head's agent folder, `pi-heads/<name>/agent/` in the module's data folder, must already exist, with a `settings.json` that switches Pi's compaction and cache warming off (`"compaction": {"enabled": false}` and `"cacheWarming": "off"`) and an `auth.json` with anthropic-auth's vault placeholder as its `anthropic` entry, and no credentials. The only other entry allowed is the exact non-secret `"google": {"type": "api_key", "key": "antigravity-vault-custody"}` placeholder that Antigravity writes. A name is up to 40 lowercase letters, digits, `-` and `_`, starting with a letter or digit.
+The session file must be a Pi session file whose header names a working directory. The head's agent folder, `pi-heads/<name>/agent/` in the module's data folder, must already exist, with a `settings.json` that switches Pi's compaction and cache warming off (`"compaction": {"enabled": false}` and `"cacheWarming": "off"`) and an `auth.json` with anthropic-auth's vault placeholder as its `anthropic` entry, and no credentials. The only other entries allowed are the exact non-secret placeholders that Antigravity writes for `google` and Claustrum Auth writes for its supported Pi providers. A name is up to 40 lowercase letters, digits, `-` and `_`, starting with a letter or digit.
 
 The command works whether the module is running or not; a running module picks up the change within about two seconds. Use `pi-head list` to see listed heads and `pi-head remove` to unlist one, which stops it.
 

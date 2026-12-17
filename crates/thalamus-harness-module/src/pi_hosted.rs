@@ -198,6 +198,24 @@ fn is_auth_placeholder(entry: &Value, key: &str) -> bool {
         && entry["key"] == key
 }
 
+fn is_claustrum_auth_placeholder(provider: &str, entry: &Value) -> bool {
+    // These are the Pi slots supported by claustrum-auth. A caller-chosen provider
+    // name must not make an arbitrary entry look like a vault placeholder.
+    matches!(
+        provider,
+        "cerebras"
+            | "cline-pass"
+            | "deepseek"
+            | "fireworks-ai"
+            | "inception"
+            | "kimi-coding"
+            | "opencode"
+            | "opencode-go"
+            | "openrouter"
+            | "xai"
+    ) && is_auth_placeholder(entry, &format!("cortexkit-claustrum-auth-v1-{provider}"))
+}
+
 fn read_json(path: &Path) -> Result<Value, String> {
     let bytes =
         std::fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
@@ -207,9 +225,9 @@ fn read_json(path: &Path) -> Result<Value, String> {
 
 /// The head's agent folder must keep Pi from compacting or warming its cache (the
 /// session's compaction belongs to its provider, and the extension refuses to attach
-/// otherwise) and must hold no credential of its own. Antigravity writes a non-secret
-/// placeholder to Pi's Google slot in hosted mode. On-demand launches share an agent
-/// folder, so the exact placeholder must be accepted when the next launch checks it.
+/// otherwise) and must hold no credential of its own. On-demand launches share an
+/// agent folder, so the next launch must accept the exact non-secret placeholders that
+/// Antigravity and claustrum-auth can leave in that folder's `auth.json`.
 fn check_agent(agent: &Path) -> Result<(), String> {
     let settings_path = agent.join("settings.json");
     let settings = read_json(&settings_path)?;
@@ -235,6 +253,7 @@ fn check_agent(agent: &Path) -> Result<(), String> {
         .filter_map(|(provider, entry)| match provider.as_str() {
             "anthropic" => None,
             "google" if is_auth_placeholder(entry, "antigravity-vault-custody") => None,
+            provider if is_claustrum_auth_placeholder(provider, entry) => None,
             other => Some(other),
         })
         .collect();

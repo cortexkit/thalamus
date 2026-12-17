@@ -146,6 +146,61 @@ fn head_names_are_safe_folder_and_file_names() {
     }
 }
 
+#[test]
+fn agent_accepts_exact_claustrum_auth_placeholders() {
+    let layout = Layout::new("demo");
+    let agent = layout.agent("demo");
+    let auth = json!({
+        "anthropic": {"type": "api_key", "key": PLACEHOLDER},
+        "google": {"type": "api_key", "key": "antigravity-vault-custody"},
+        "cerebras": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-cerebras"},
+        "cline-pass": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-cline-pass"},
+        "deepseek": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-deepseek"},
+        "fireworks-ai": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-fireworks-ai"},
+        "inception": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-inception"},
+        "kimi-coding": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-kimi-coding"},
+        "opencode": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-opencode"},
+        "opencode-go": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-opencode-go"},
+        "openrouter": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-openrouter"},
+        "xai": {"type": "api_key", "key": "cortexkit-claustrum-auth-v1-xai"},
+    });
+    std::fs::write(agent.join("auth.json"), auth.to_string()).unwrap();
+    check_agent(&agent).unwrap();
+}
+
+#[test]
+fn agent_rejects_claustrum_auth_lookalikes_and_local_credentials() {
+    let layout = Layout::new("demo");
+    let agent = layout.agent("demo");
+    let placeholder = "cortexkit-claustrum-auth-v1-deepseek";
+    for (provider, entry) in [
+        ("deepseek", json!({"type": "api_key", "key": "local-key"})),
+        ("deepseek", json!({"type": "oauth", "key": placeholder})),
+        (
+            "deepseek",
+            json!({"type": "api_key", "key": placeholder, "extra": true}),
+        ),
+        (
+            "deepseek",
+            json!({"type": "api_key", "key": format!("{placeholder}-suffix")}),
+        ),
+        ("openrouter", json!({"type": "api_key", "key": placeholder})),
+        (
+            "local-provider",
+            json!({"type": "api_key", "key": "cortexkit-claustrum-auth-v1-local-provider"}),
+        ),
+    ] {
+        let mut auth = json!({"anthropic": {"type": "api_key", "key": PLACEHOLDER}});
+        auth[provider] = entry;
+        std::fs::write(agent.join("auth.json"), auth.to_string()).unwrap();
+        let error = check_agent(&agent).unwrap_err();
+        assert!(
+            error.ends_with(&format!("it also holds {provider}")),
+            "{error}"
+        );
+    }
+}
+
 /// `pi-head add` lists a head only after checking its session file and agent folder, and
 /// refuses by name: the problem's own file and setting appear in the refusal.
 #[test]
@@ -691,6 +746,7 @@ fn pi_sign_in_plugins_grant_only_configured_families() {
         [
             "@cortexkit/pi-antigravity-auth",
             "openai-auth-npm-1.28.2/node_modules/@cortexkit/pi-openai-auth",
+            "@cortexkit/pi-claustrum-auth",
             "openai-auth-npm-1.28.2/node_modules/@cortexkit/pi-anthropic-auth",
             "third-party",
         ]
@@ -699,7 +755,7 @@ fn pi_sign_in_plugins_grant_only_configured_families() {
     );
     assert_eq!(
         supervise::relay_plugins(&hosted),
-        [Plugin::OpenAi, Plugin::Antigravity]
+        [Plugin::OpenAi, Plugin::Antigravity, Plugin::Claustrum]
     );
 }
 

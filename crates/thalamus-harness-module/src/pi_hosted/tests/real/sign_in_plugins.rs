@@ -4,6 +4,65 @@ use crate::vault_relay::{stand_in::StandIn, vault::Service, HostVault, Relay};
 const ACCOUNT: &str = "00000000-0000-4000-8000-000000000000";
 const ANTHROPIC: &str = "oauth:anthropic";
 const OPENAI: &str = "chatgpt:openai";
+const DEEPSEEK: &str = "apikey:deepseek";
+const DEEPSEEK_KEY: &str = "deepseek-vault-fixture-key";
+
+fn prepare_on_demand_agent(rig: &Rig) -> PathBuf {
+    let agent = crate::pi_hosted::sessions::prepare_agent(&rig.data, None).unwrap();
+    std::fs::copy(
+        agent_folder(&rig.data, "demo").join("settings.json"),
+        agent.join("settings.json"),
+    )
+    .unwrap();
+    let mut models = probe_models(rig.mock.1);
+    models["providers"]["deepseek"] = json!({
+        "baseUrl": "https://api.deepseek.com/v1", "api": "openai-completions",
+        "models": [{"id": "deepseek-fixture", "name": "DeepSeek fixture", "input": ["text"],
+            "contextWindow": 32768, "maxTokens": 1024, "reasoning": false}]
+    });
+    std::fs::write(agent.join("models.json"), models.to_string()).unwrap();
+
+    // The package asks for consent interactively. Seed only that flag so the package
+    // still has to find the test key in the vault listing and write the placeholder.
+    let state = agent.join("claustrum-auth");
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+    directory.create(&state).unwrap();
+    std::fs::write(
+        state.join("pi-activation.json"),
+        json!({"version": 1, "providers": {"deepseek": {"consented": true, "released": false}}})
+            .to_string(),
+    )
+    .unwrap();
+    agent
+}
+
+async fn launch_on_demand(
+    rig: &Rig,
+    runner: &crate::runner::Runner,
+    session: &str,
+) -> crate::runner::Binding {
+    let mut owner = crate::runner::stand_in::owner();
+    owner.identity.harness = "pi".into();
+    owner.identity.session = session.into();
+    owner.set_folder(rig.data.parent().unwrap().join("work"));
+    assert!(runner
+        .session(&owner.session_ref().unwrap())
+        .unwrap()
+        .is_none());
+    let sent = open_tests::went_out(
+        runner,
+        &owner,
+        &json!({"send_id": "start", "prompt": "Say hello from the probe.",
+            "plan": open_tests::head_plan(false, false, false),
+            "model": {"provider": "probe", "model": "probe"}}),
+    )
+    .await;
+    let status = ended(runner, &owner, &sent["run_id"], 30).await;
+    assert_eq!(status["state"], "completed", "{session}: {status}");
+    owner
+}
 
 fn receipt(vault: &StandIn, credential: &str, token: &str) {
     let mut listing = vault.listing.lock().unwrap();
@@ -53,13 +112,16 @@ fn refresh_usage(vault: &StandIn) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs real Pi 1.10.0 (PI_BIN), the Pi sign-in packages (THALAMUS_TEST_PI_AUTH_PACKAGES), Node and python3"]
 async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
-    let Some(packages) = std::env::var_os("THALAMUS_TEST_PI_AUTH_PACKAGES") else {
-        eprintln!("skipped: THALAMUS_TEST_PI_AUTH_PACKAGES must name node_modules/@cortexkit with all three Pi sign-in packages");
-        return;
-    };
-    let packages = PathBuf::from(packages);
-    let plugins = ["pi-openai-auth", "pi-anthropic-auth", "pi-antigravity-auth"]
-        .map(|name| packages.join(name).canonicalize().unwrap());
+    let packages = PathBuf::from(std::env::var_os("THALAMUS_TEST_PI_AUTH_PACKAGES").expect(
+        "THALAMUS_TEST_PI_AUTH_PACKAGES must name node_modules/@cortexkit with all four Pi sign-in packages",
+    ));
+    let plugins = [
+        "pi-anthropic-auth",
+        "pi-openai-auth",
+        "pi-claustrum-auth",
+        "pi-antigravity-auth",
+    ]
+    .map(|name| packages.join(name).canonicalize().unwrap());
 
     let fixture = tempfile::tempdir().unwrap();
     let upstream = fixture.path().join("upstream.py");
@@ -69,6 +131,7 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
     // sends go to a different listener, which captures only the authentication headers.
     let rig = rig_with_commit("012345678".into()).await;
     std::fs::remove_file(rig.home.join(".pi/agent/settings.json")).unwrap();
+    let agent = prepare_on_demand_agent(&rig);
 
     let openai_token = {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -82,6 +145,7 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
     let vault = StandIn::new();
     receipt(&vault, OPENAI, &openai_token);
     receipt(&vault, ANTHROPIC, anthropic_token);
+    receipt(&vault, DEEPSEEK, DEEPSEEK_KEY);
     refresh_usage(&vault);
     let relay = Relay::start(&rig.data, vault.clone()).unwrap();
     let mut settings = rig.settings(open_tests::host(&rig.f));
@@ -123,7 +187,27 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
     let runner = open_tests::runner(&rig.f);
     let routing = crate::routing::tests::Fake::new();
     runner.set_routing(crate::routing::Relay::new(routing.clone()));
+    settings.update = crate::pi_hosted::supervise::drain::Settings::new(
+        std::sync::Arc::downgrade(&runner),
+        Duration::from_secs(60),
+    );
     let hosted = start_with(settings);
+
+    let auth_path = agent.join("auth.json");
+    let initial_auth = read_json(&auth_path).unwrap();
+    assert!(initial_auth.get("deepseek").is_none());
+    launch_on_demand(&rig, &runner, "sign-in-first").await;
+    let deepseek_slot = json!({"type": "api_key", "key": "cortexkit-claustrum-auth-v1-deepseek"});
+    until(
+        "the first on-demand Pi to write its DeepSeek placeholder",
+        30,
+        &rig.stderr,
+        || read_json(&auth_path).is_ok_and(|auth| auth["deepseek"] == deepseek_slot),
+    )
+    .await;
+    let second = launch_on_demand(&rig, &runner, "sign-in-second").await;
+    assert_eq!(read_json(&auth_path).unwrap()["deepseek"], deepseek_slot);
+
     until("the hosted head to attach", 60, &rig.stderr, || {
         open_tests::attached(&rig.f, &rig.session)
     })
@@ -145,8 +229,9 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
     );
 
     let core = rig.core();
-    for (provider, id, credential, token, path) in [
+    for (owner, provider, id, credential, token, path) in [
         (
+            &core,
             "openai-codex",
             "gpt-5.6-luna",
             OPENAI,
@@ -154,13 +239,32 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
             "/codex/responses",
         ),
         (
+            &core,
             "anthropic",
             "claude-sonnet-5-5",
             ANTHROPIC,
             anthropic_token,
             "/v1/messages",
         ),
+        (
+            &second,
+            "deepseek",
+            "deepseek-fixture",
+            DEEPSEEK,
+            DEEPSEEK_KEY,
+            "/v1/chat/completions",
+        ),
     ] {
+        let session = runner
+            .session(&owner.session_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        let models = open_tests::host(&rig.f)
+            .rpc_of(&session.key)
+            .unwrap()
+            .available_models()
+            .await
+            .unwrap();
         assert!(
             models
                 .iter()
@@ -173,12 +277,12 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
         let prompt = format!("Say hello from {provider}.");
         let sent = open_tests::went_out(
             &runner,
-            &core,
+            owner,
             &json!({"send_id": credential,
             "prompt": prompt, "model": {"provider": provider, "model": id}}),
         )
         .await;
-        let status = ended(&runner, &core, &sent["run_id"], 30).await;
+        let status = ended(&runner, owner, &sent["run_id"], 30).await;
         let captured = open_tests::captures(mock.1);
         assert!(
             captured.iter().any(|capture| capture["path"] == path
@@ -190,7 +294,7 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
         );
     }
     let reads = vault.sent(Service::Claustrum, "credential.get_scoped");
-    for id in [OPENAI, ANTHROPIC] {
+    for id in [OPENAI, ANTHROPIC, DEEPSEEK] {
         assert!(reads
             .iter()
             .any(|read| read["params"]["credential_id"] == id));

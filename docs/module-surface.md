@@ -330,9 +330,10 @@ working directory, and that the head's agent folder `pi-heads/<name>/agent/` exi
 a `settings.json` that turns Pi's compaction and cache warming off
 (`"compaction": {"enabled": false}`, `"cacheWarming": "off"`) and an `auth.json` that
 holds anthropic-auth's `anthropic` vault placeholder and no credentials. Antigravity
-can write `"google": {"type": "api_key", "key": "antigravity-vault-custody"}`;
-that exact non-secret placeholder is also allowed, including when a later on-demand
-launch reuses the shared agent folder. `pi-head add` refuses,
+can write `"google": {"type": "api_key", "key": "antigravity-vault-custody"}`.
+Claustrum Auth can write `{"type": "api_key", "key": "cortexkit-claustrum-auth-v1-<provider>"}`
+in a supported Pi provider's slot. Only those exact non-secret placeholders are also
+allowed, including when a later on-demand launch reuses the shared agent folder. `pi-head add` refuses,
 naming the file and setting, when any of that fails, and also refuses a name already
 listed or a session file another head runs. A name is up to 40 lowercase letters, digits, `-` and
 `_`, starting with a letter or digit. The command works whether the module runs or
