@@ -84,6 +84,37 @@ struct GatewaySession {
     route_id: &'static str,
 }
 
+/// The turn id payer rows carry: the session-events turn token of `run`, the same id the
+/// session's `turn_started` and `turn_ended` events carry, so the Spending Tracker joins a
+/// row to its turn. Before a run is bound (`run` empty) there is no turn to name.
+fn turn_token(session_ref: &str, run: &str) -> String {
+    use thalamus_harness::session_events::{SessionRef, TurnToken};
+
+    match SessionRef::try_from(session_ref) {
+        Ok(session) if !run.is_empty() => TurnToken::derive(&session, run).into(),
+        _ => run.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod turn_token_tests {
+    use super::turn_token;
+
+    /// Turn events for this session and run carry the token `ee9ddd84…`. Payer rows that
+    /// carried the run id instead joined no turn.
+    #[test]
+    fn payer_turn_id_is_the_turn_events_token() {
+        assert_eq!(
+            turn_token(
+                "fd0bad17e6a22985552c27b00747bb55",
+                "run_2f9e75b99cc0f56815c1918b"
+            ),
+            "ee9ddd84a9ddfc8ab4b5bf231781e4ca"
+        );
+        assert_eq!(turn_token("fd0bad17e6a22985552c27b00747bb55", ""), "");
+    }
+}
+
 impl Drop for GatewaySession {
     fn drop(&mut self) {
         self.handle.forget_session(&self.reference);
@@ -363,7 +394,7 @@ impl GatewaySession {
             self.secret.clone(),
             gateway::RunBinding {
                 run_id: run.to_owned(),
-                turn_id: run.to_owned(),
+                turn_id: turn_token(&self.reference, run),
                 model: model.model.clone(),
                 route_id: self.route_id.to_owned(),
                 // The offline test catalog uses these limits. The native route
