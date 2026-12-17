@@ -131,6 +131,89 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
     reference
 }
 
+#[test]
+fn reply_method_snapshot_carries_only_the_source_assistant_fact() {
+    use cortexkit_role_llm_runner::reply_method::ReplyMethod;
+
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, crate::runner::host::CLAUDE_CODE);
+    source
+        .execute(
+            "UPDATE harness_runner_entry SET origin='host' WHERE session_ref=?1 AND mid='reply'",
+            [&reference],
+        )
+        .unwrap();
+    source
+        .execute(
+            "UPDATE harness_runner_run SET summary=?2 WHERE session_ref=?1 AND run_id='old-run'",
+            params![
+                reference,
+                json!({"state":"completed","reply_method":"say",
+            "reply_method_steps":[{"after_ordinal":2,"reply_method":"text"},
+                {"after_ordinal":3,"reply_method":null}]})
+                .to_string()
+            ],
+        )
+        .unwrap();
+    let bytes = snapshot(&source, &reference).unwrap();
+    let snapshot = decode(&bytes).unwrap();
+    let enabled = crate::runner::reply_method::enabled(crate::runner::host::CLAUDE_CODE);
+    let facts = &snapshot.tables["harness_runner_imported_display"].rows;
+    let reply_methods: Vec<_> = facts
+        .iter()
+        .filter(|row| {
+            matches!(row.first(),
+                Some(rows::Cell::Text(kind)) if kind == "reply_method"
+            )
+        })
+        .collect();
+    if enabled {
+        assert!(
+            matches!(reply_methods.as_slice(), [row] if matches!(row.as_slice(),
+            [rows::Cell::Text(_), rows::Cell::Text(id), rows::Cell::Text(value)]
+            if id == "reply" && value == "\"text\""))
+        );
+    } else {
+        assert!(reply_methods.is_empty());
+    }
+
+    let mut receiver = store();
+    let target = receiver.transaction().unwrap();
+    apply(&target, &bytes).unwrap();
+    write_session(
+        &target,
+        &reference,
+        &json!({"harness":"claude-code","session":NATIVE,
+        "lineage":"destination-line", "reply_method":"say"}),
+    );
+    assert!(take_pending(&target, &reference).unwrap());
+    let tx = Tx::detached(&target, &reference);
+    assert_eq!(
+        tx.imported_display::<ReplyMethod>("reply_method", "reply")
+            .unwrap(),
+        enabled.then_some(ReplyMethod::Text)
+    );
+    assert_eq!(
+        tx.imported_display::<ReplyMethod>("reply_method", "user")
+            .unwrap(),
+        None
+    );
+
+    let mut invalid = snapshot;
+    invalid
+        .tables
+        .get_mut("harness_runner_imported_display")
+        .unwrap()
+        .rows
+        .push(vec![
+            rows::Cell::Text("reply_method".into()),
+            rows::Cell::Text("malformed".into()),
+            rows::Cell::Text("{}".into()),
+        ]);
+    assert!(display::validate(&invalid).is_err());
+}
+
 fn round_trip(harness: &str) {
     let mut source = store();
     let source = source.transaction().unwrap();

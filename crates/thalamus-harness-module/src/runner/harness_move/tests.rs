@@ -1179,7 +1179,7 @@ async fn harness_move_display_pages_leave_the_writer_available_to_other_heads() 
     f.runner
         .store
         .read(&request.session_ref, |tx| {
-            spool.collect_facts(tx.tx, &request.session_ref)
+            spool.collect_facts(tx.tx, &request.session_ref, false)
         })
         .unwrap();
     let stage = "synthetic-unadmitted-destination";

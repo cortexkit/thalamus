@@ -96,10 +96,15 @@ pub(super) struct MapRow<'a> {
     pub(super) source_entry: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) merged_into: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reply_method: Option<crate::runner::reply_method::ReplyMethod>,
 }
 
 impl MapRow<'_> {
-    fn identity(source: &Source) -> Result<MapRow<'_>, Refusal> {
+    fn identity(
+        source: &Source,
+        reply_method: Option<crate::runner::reply_method::ReplyMethod>,
+    ) -> Result<MapRow<'_>, Refusal> {
         Ok(MapRow {
             id: Some(&source.mid),
             source_mid: &source.mid,
@@ -107,6 +112,7 @@ impl MapRow<'_> {
                 unavailable("the OpenCode 2 export contains a runner-only index row")
             })?,
             merged_into: None,
+            reply_method,
         })
     }
 }
@@ -302,6 +308,7 @@ impl Runner {
         let mut map_file =
             ExportFile::stage(&record.folder, &record.name()).map_err(unavailable)?;
         let source = source_identity(&head.session);
+        let reply_method_enabled = crate::runner::reply_method::enabled(&head.session.harness);
         let (session, tag_floor) = if head.session.harness == OPENCODE2 {
             let host = self.host_for(&head.session).map_err(unavailable)?;
             let native = if let Some(handle) = &head.session.host {
@@ -334,10 +341,24 @@ impl Runner {
                 .and_then(|mut file| file.read_to_end(&mut raw))
                 .map_err(unavailable)?;
             let index = self.broca_source_index(reference, &head, &raw).await?;
+            let mut methods = BTreeMap::new();
+            if reply_method_enabled {
+                self.store.snapshot(reference, |tx| {
+                    crate::runner_snapshot::display::visit_reply_methods(
+                        tx.tx,
+                        reference,
+                        |mid, method| {
+                            methods.insert(mid.to_owned(), method);
+                            Ok(())
+                        },
+                    )
+                })?;
+            }
             let session = native_projection(
                 &raw,
                 &index,
                 source,
+                &methods,
                 &mut BufWriter::new(Writer(&mut export_file)),
                 &mut BufWriter::new(Writer(&mut map_file)),
             )?;
@@ -396,8 +417,17 @@ impl Runner {
                     tokio::task::yield_now().await;
                 }
             }
+            if reply_method_enabled {
+                self.store.snapshot(reference, |tx| {
+                    list.messages.collect_reply_methods(tx.tx, reference)
+                })?;
+            }
             list.messages
-                .write_source_map(BufWriter::new(Writer(&mut map_file)), &source)
+                .write_source_map(
+                    BufWriter::new(Writer(&mut map_file)),
+                    &source,
+                    reply_method_enabled,
+                )
                 .map_err(unavailable)?;
             (
                 Direction::ToOpenCode.native(id),
@@ -570,6 +600,7 @@ fn native_projection(
     raw: &[u8],
     index: &[Source],
     source: Value,
+    methods: &BTreeMap<String, crate::runner::reply_method::ReplyMethod>,
     export: &mut impl Write,
     map: &mut impl Write,
 ) -> Result<String, Refusal> {
@@ -646,7 +677,7 @@ fn native_projection(
             let rows = index
                 .iter()
                 .filter(|row| matched.contains(row.mid.as_str()))
-                .map(MapRow::identity)
+                .map(|row| MapRow::identity(row, methods.get(&row.mid).copied()))
                 .collect::<Result<_, _>>()?;
             write_native_projection(export, document, kept).map_err(unavailable)?;
             #[derive(Serialize)]
@@ -719,6 +750,7 @@ mod tests {
                 raw.as_bytes(),
                 &index,
                 json!({"harness":"opencode2","session":"s"}),
+                &BTreeMap::new(),
                 &mut export,
                 &mut map,
             )?;
@@ -788,6 +820,7 @@ mod tests {
             raw.as_bytes(),
             &index,
             json!({"harness":"opencode2","session":"s"}),
+            &BTreeMap::new(),
             &mut export,
             &mut map,
         )
@@ -825,6 +858,7 @@ mod tests {
             raw.as_bytes(),
             &index,
             json!({"harness":"opencode2","session":"s"}),
+            &BTreeMap::new(),
             &mut Vec::new(),
             &mut Vec::new(),
         )

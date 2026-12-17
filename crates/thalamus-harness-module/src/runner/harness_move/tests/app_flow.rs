@@ -23,6 +23,9 @@ use subc_protocol::Principal;
 use transcript::MoveList;
 use uuid::Uuid;
 
+#[path = "app_flow/reply_method.rs"]
+mod reply_method;
+
 const MC: &str = "magic-context";
 
 async fn app_source(active: bool) -> (Fixture, Binding, Translate) {
@@ -879,7 +882,7 @@ async fn app_harness_move_broca_source_map_matches_fold_and_drop_sample() {
     translated
         .list
         .messages
-        .write_source_map(&mut map, &identity)
+        .write_source_map(&mut map, &identity, false)
         .unwrap();
     let exported: Value = serde_json::from_slice(&export).unwrap();
     let mapped: Value = serde_json::from_slice(&map).unwrap();

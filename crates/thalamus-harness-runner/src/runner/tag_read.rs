@@ -491,6 +491,7 @@ impl Runner {
                 MediaMode::default(),
                 super::read::ReadOptions {
                     rich_ui: false,
+                    reply_method: false,
                     display_facts: true,
                     senders: false,
                     marks: false,

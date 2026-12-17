@@ -625,6 +625,7 @@ impl Runner {
         } = page;
         let mut result = Vec::new();
         let tool_versions = self.tool_versions_on(&harness);
+        let reply_method = super::reply_method::enabled(&harness);
         let replaying = subscription.replay_through.as_ref().is_some_and(|through| {
             subscription
                 .after
@@ -658,6 +659,9 @@ impl Runner {
             if !tool_versions && event["event"]["type"] == "tool_changed" {
                 continue;
             }
+            if !reply_method && event["event"]["type"] == "reply_method_changed" {
+                continue;
+            }
             if !event["event"].is_object() {
                 let legacy = event
                     .as_object_mut()
@@ -668,6 +672,13 @@ impl Runner {
                         let mut started = json!({"type":"run_started","run_id":event["run_id"]});
                         if let Some(stamp) = event.get("rich_ui").filter(|stamp| !stamp.is_null()) {
                             started["rich_ui"] = stamp.clone();
+                        }
+                        if let Some(method) =
+                            event.as_object_mut().and_then(|e| e.remove("reply_method"))
+                        {
+                            if reply_method {
+                                started["reply_method"] = method;
+                            }
                         }
                         started
                     }
@@ -2644,18 +2655,24 @@ impl Runner {
             .next_order()
     }
 
-    pub(super) fn fence_display_on_stamp_change(&self, session: &str, wal_seq: u64) {
+    pub(super) fn fence_display_on_stamp_change(
+        &self,
+        session: &str,
+        wal_seq: u64,
+        sub_index: u64,
+    ) {
+        let cursor = Cursor {
+            epoch: self.store.epoch(),
+            wal_seq,
+            sub_index,
+            session: Some(Cursor::session_of(session)),
+        };
         self.live_events
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(session.to_owned())
             .or_default()
-            .stamp_fence = Some(Cursor {
-            epoch: self.store.epoch(),
-            wal_seq,
-            sub_index: 0,
-            session: Some(Cursor::session_of(session)),
-        });
+            .stamp_fence = Some(cursor);
     }
 
     pub(super) fn reset_restart_display(&self, session: &str) {

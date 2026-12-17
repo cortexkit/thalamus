@@ -244,6 +244,7 @@ impl Spool {
         &self,
         mut out: impl Write,
         source: &serde_json::Value,
+        reply_method_enabled: bool,
     ) -> io::Result<()> {
         out.write_all(b"{\"source\":")?;
         serde_json::to_writer(&mut out, source)?;
@@ -251,12 +252,14 @@ impl Spool {
         let mut statement = self
             .db
             .prepare(
-                "SELECT row.source_entry, row.source_mid, row.entry, row.mid, carrier.mid
-             FROM moves AS row LEFT JOIN moves AS carrier ON carrier.entry=row.merged_into
-             WHERE row.source_entry IS NOT NULL ORDER BY row.seq",
+                "SELECT row.source_entry, row.source_mid, row.entry, row.mid, carrier.mid, fact.value
+              FROM moves AS row LEFT JOIN moves AS carrier ON carrier.entry=row.merged_into
+              LEFT JOIN facts AS fact ON ?1 AND fact.kind='reply_method'
+                AND fact.source=row.source_mid AND row.entry IS NOT NULL AND row.merged_into IS NULL
+              WHERE row.source_entry IS NOT NULL ORDER BY row.seq",
             )
             .map_err(io_error)?;
-        let mut rows = statement.query([]).map_err(io_error)?;
+        let mut rows = statement.query([reply_method_enabled]).map_err(io_error)?;
         let mut first = true;
         while let Some(row) = rows.next().map_err(io_error)? {
             self.check_deadline()?;
@@ -265,6 +268,13 @@ impl Spool {
             let entry = read_optional_u64(row, 2).map_err(io_error)?;
             let mid: String = row.get(3).map_err(io_error)?;
             let merged_into: Option<String> = row.get(4).map_err(io_error)?;
+            let reply_method = row
+                .get::<_, Option<String>>(5)
+                .map_err(io_error)?
+                .map(|value| serde_json::from_str::<String>(&value))
+                .transpose()?
+                .as_deref()
+                .and_then(crate::runner::reply_method::known);
             let dropped;
             let id = if entry.is_some() {
                 Some(mid.as_str())
@@ -284,6 +294,7 @@ impl Spool {
                     source_mid: &source_mid,
                     source_entry,
                     merged_into: merged_into.as_deref(),
+                    reply_method,
                 },
             )?;
         }
@@ -346,11 +357,17 @@ impl Spool {
             && at.as_deref() == Some(ready.cut.as_str()))
     }
 
-    pub fn collect_facts(&self, tx: &Connection, reference: &str) -> rusqlite::Result<()> {
+    pub fn collect_facts(
+        &self,
+        tx: &Connection,
+        reference: &str,
+        reply_method_enabled: bool,
+    ) -> rusqlite::Result<()> {
         self.db.execute_batch("BEGIN")?;
         crate::runner_snapshot::display::visit_translation(
             tx,
             reference,
+            reply_method_enabled,
             |kind, id, value, replace, element| {
                 self.check_deadline()
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -372,6 +389,22 @@ impl Spool {
                 Ok(())
             },
         )?;
+        self.db.execute_batch("COMMIT")
+    }
+
+    pub fn collect_reply_methods(&self, tx: &Connection, reference: &str) -> rusqlite::Result<()> {
+        self.db.execute_batch("BEGIN")?;
+        let mut insert = self.db.prepare_cached(
+            "INSERT INTO facts(kind,source,value,element) VALUES ('reply_method',?1,?2,0)",
+        )?;
+        use crate::runner_snapshot::display::{encode_method, visit_reply_methods};
+
+        visit_reply_methods(tx, reference, |mid, method| {
+            self.check_deadline()
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            insert.execute(params![mid, encode_method(method)?])?;
+            Ok(())
+        })?;
         self.db.execute_batch("COMMIT")
     }
 
@@ -408,8 +441,9 @@ impl Spool {
             .db
             .prepare(
                 "SELECT f.kind, f.source, dest.mid, f.value, f.element FROM facts f
-            LEFT JOIN moves src ON src.source_mid=f.source AND f.kind IN ('message','cut_calls')
-            LEFT JOIN moves dest ON dest.entry=coalesce(src.entry,src.merged_into)
+             LEFT JOIN moves src ON src.source_mid=f.source AND f.kind IN ('message','cut_calls','reply_method')
+             LEFT JOIN moves dest ON dest.entry=CASE WHEN f.kind='reply_method' THEN src.entry
+                                                ELSE coalesce(src.entry,src.merged_into) END
             WHERE f.kind='rich_ui' OR dest.mid IS NOT NULL
             ORDER BY f.kind,coalesce(dest.mid,f.source),f.source,f.seq",
             )
@@ -462,8 +496,12 @@ struct DisplayRow {
 }
 
 impl DisplayRow {
+    fn is_scalar(kind: &str) -> bool {
+        matches!(kind, "rich_ui" | "reply_method")
+    }
+
     fn new(kind: String, id: String) -> Self {
-        let value = if kind == "rich_ui" {
+        let value = if Self::is_scalar(&kind) {
             String::new()
         } else {
             "[".into()
@@ -472,7 +510,7 @@ impl DisplayRow {
     }
 
     fn append(&mut self, value: String, element: bool) -> io::Result<()> {
-        let array = self.kind != "rich_ui";
+        let array = !Self::is_scalar(&self.kind);
         let incoming = if array && !element {
             value
                 .trim()
@@ -501,7 +539,7 @@ impl DisplayRow {
     }
 
     fn finish(mut self) -> Self {
-        if self.kind != "rich_ui" {
+        if !Self::is_scalar(&self.kind) {
             self.value.push(']');
         }
         self

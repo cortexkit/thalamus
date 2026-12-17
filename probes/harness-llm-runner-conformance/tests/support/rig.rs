@@ -1087,6 +1087,9 @@ impl Subject {
         harness_env["THALAMUS_TEST_RETENTION_CLOCK_FILE"] = json!(root.join(RETENTION_CLOCK_FILE));
         harness_env["THALAMUS_TEST_READER_WATERMARK_FILE"] =
             json!(root.join(READER_WATERMARK_FILE));
+        if std::env::var_os("THALAMUS_TEST_REPLY_METHOD").as_deref() == Some("1".as_ref()) {
+            harness_env["THALAMUS_TEST_REPLY_METHOD"] = json!("1");
+        }
         if std::env::var_os("THALAMUS_TEST_BLOCK_ORDER").as_deref() == Some("1".as_ref()) {
             harness_env["THALAMUS_TEST_BLOCK_ORDER"] = json!("1");
             if std::env::var_os("KIT_BLOCK_ORDER_CAPTURE").is_some() {

@@ -1598,6 +1598,8 @@ impl Runner {
                         // its stamp then. Landing overwrites it from the plan in effect.
                         rich_ui: super::rich_ui::for_start(&session),
                         rich_ui_steps: Vec::new(),
+                        reply_method: None,
+                        reply_method_steps: Vec::new(),
                         route_decision_id: send.route_decision_id.clone(),
                         requested_tier: super::service_tier::starting(send, &session),
                         applied_tier: Default::default(),
@@ -2667,14 +2669,12 @@ impl Runner {
                             // The run's stamp is fixed now, from the plan in effect as it
                             // starts.
                             run.rich_ui = super::rich_ui::for_start(&session);
+                            run.reply_method = super::reply_method::for_start(&session);
                             // So is its cache policy: a refresh accepted since the send
                             // reaches this run, and none accepted from now on does.
                             run.cache = super::cache_policy::of_frozen(&session.frozen);
                             changed_runs.insert(run.run_id.clone());
-                            events.push(super::rich_ui::run_started(
-                                &run.run_id,
-                                run.rich_ui.as_ref(),
-                            ));
+                            events.push(run.started_event());
                         }
                         _ if not_sent => {
                             if let Some(error) = permanent_refusal {
@@ -3675,6 +3675,8 @@ impl Runner {
                 // effect as the run starts.
                 rich_ui: super::rich_ui::for_start(&session),
                 rich_ui_steps: Vec::new(),
+                reply_method: None,
+                reply_method_steps: Vec::new(),
                 route_decision_id: send.route_decision_id.clone(),
                 requested_tier: super::service_tier::starting(send, &session),
                 applied_tier: Default::default(),
@@ -3844,7 +3846,8 @@ impl Runner {
                         let run_id = event["run_id"].as_str().expect("run start names a run");
                         if let Some(run) = runs.iter_mut().find(|run| run.run_id == run_id) {
                             run.rich_ui = super::rich_ui::of_frozen(&session.frozen);
-                            *event = super::rich_ui::run_started(&run.run_id, run.rich_ui.as_ref());
+                            run.reply_method = super::reply_method::for_start(&session);
+                            *event = run.started_event();
                         }
                     }
                 }
@@ -4808,6 +4811,8 @@ pub(super) fn pending_ordered_run(session: &SessionRecord, send: &SendRecord) ->
         // Provisional: landing fixes the stamp and cache from the plan in effect at start.
         rich_ui: super::rich_ui::for_start(session),
         rich_ui_steps: Vec::new(),
+        reply_method: None,
+        reply_method_steps: Vec::new(),
         route_decision_id: send.route_decision_id.clone(),
         requested_tier: super::service_tier::starting(send, session),
         applied_tier: Default::default(),

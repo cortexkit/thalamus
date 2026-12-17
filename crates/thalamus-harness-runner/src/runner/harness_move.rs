@@ -1079,7 +1079,11 @@ impl Runner {
             .clone()
             .expect("the translated tail was checked");
         let app_move = self.store.read(reference, |tx| {
-            translated.list.messages.collect_facts(tx.tx, reference)?;
+            translated.list.messages.collect_facts(
+                tx.tx,
+                reference,
+                super::reply_method::enabled(&head.session.harness),
+            )?;
             Ok(state::hold_at_source(tx.tx, reference)?.is_some())
         })?;
         let messages = app_move

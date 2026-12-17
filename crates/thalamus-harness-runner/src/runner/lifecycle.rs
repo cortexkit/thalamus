@@ -270,7 +270,7 @@ impl Runner {
                     let spec = plan::PlanSpec::decode_with(
                         &selected.plan,
                         self.implements_compaction_for("pi"),
-                        super::GROUPS_PI,
+                        &super::declared_host_groups(crate::runner::host::PI),
                         self.cache_declared(crate::runner::host::PI),
                     )?;
                     // Check the scoped plan's `yields` grants before fetching or storing
@@ -405,6 +405,7 @@ impl Runner {
                     senders: senders.into(),
                     readers: spec.readers.clone(),
                     turn_end_word: spec.turn_end_word.clone(),
+                    reply_method: spec.reply_method,
                     baseline,
                     admission_send_id: String::new(),
                     frozen: frozen.into(),

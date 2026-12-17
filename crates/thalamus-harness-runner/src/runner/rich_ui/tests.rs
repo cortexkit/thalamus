@@ -127,6 +127,10 @@ async fn rich_ui_no_mid_run_apply_wire_is_unchanged() {
 }
 
 async fn refresh(f: &Fixture, generation: u64, next: Value, text: &str) {
+    refresh_plan(f, generation, next, text, worker_plan()).await;
+}
+
+async fn refresh_plan(f: &Fixture, generation: u64, next: Value, text: &str, plan: Value) {
     set_stamp(f, next);
     f.provider
         .texts
@@ -138,7 +142,7 @@ async fn refresh(f: &Fixture, generation: u64, next: Value, text: &str) {
         format!("read generation {generation}"),
     );
     let mut params = json!({
-        "plan": worker_plan(), "generation": generation, "policy": "notes_until_rebuild"
+        "plan": plan, "generation": generation, "policy": "notes_until_rebuild"
     });
     let joined = {
         let texts = f.provider.texts.lock().unwrap();
@@ -157,6 +161,48 @@ async fn refresh(f: &Fixture, generation: u64, next: Value, text: &str) {
     let reply = f.call(&owner(), "session.refresh", params).await.unwrap();
     assert_eq!(reply["applies_from_next_run"], false, "{reply}");
     assert!(session(f).change.pending.as_ref().unwrap().tools_changed);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn reply_method_pending_plan_does_not_lend_its_method_with_its_rich_ui_stamp() {
+    use crate::runner::tests_reply_method::method_plan;
+
+    if !crate::runner::declare_reply_method() {
+        return;
+    }
+    let f = fixture();
+    set_stamp(&f, stamp('a'));
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Persona".into());
+    start(&f, "first", Some(method_plan(worker_plan(), Some("say")))).await;
+    f.observe(&owner().session_ref().unwrap()).await;
+    refresh_plan(
+        &f,
+        1,
+        stamp('b'),
+        "Persona",
+        method_plan(worker_plan(), Some("text")),
+    )
+    .await;
+    finish(&f).await;
+    let next = start(&f, "while-pending", None).await;
+    f.observe(&owner().session_ref().unwrap()).await;
+    assert_started(&f, &next, stamp('b'));
+    let started = f
+        .runner
+        .event_log(&owner().session_ref().unwrap())
+        .into_iter()
+        .find(|e| e["event"] == "run_started" && e["run_id"] == next)
+        .unwrap();
+    assert_eq!(started["reply_method"], "say", "{started}");
+    assert_eq!(
+        session(&f).change.pending.as_ref().unwrap().reply_method,
+        Some(crate::runner::reply_method::ReplyMethod::Text)
+    );
 }
 
 fn assert_started(f: &Fixture, id: &str, expected: Value) {

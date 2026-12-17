@@ -376,12 +376,13 @@ impl Runner {
             run.start_message = Some(resume.mid.clone());
             run.started_at = Some(now);
             run.rich_ui = super::rich_ui::for_start(session);
+            run.reply_method = super::reply_method::for_start(session);
             run.cache = super::cache_policy::of_frozen(&session.frozen);
             send.delivered = Some(Delivered::new(delivered_as::TURN).with_ref(run_id));
             send.reconcile_deadline_ms = None;
             tx.put_run_state(run_id, &run)?;
             tx.put_send(&send.send_id, &send)?;
-            tx.event(super::rich_ui::run_started(run_id, run.rich_ui.as_ref()));
+            tx.event(run.started_event());
             tx.event(
                 json!({"event":"delivered", "send_id":send.send_id, "as":"turn", "ref":run_id}),
             );

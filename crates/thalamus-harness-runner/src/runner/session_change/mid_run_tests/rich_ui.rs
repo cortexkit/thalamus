@@ -290,3 +290,6 @@ async fn mid_run_rich_ui_restart_after_write_keeps_both_stamps_without_reapply()
     assert_eq!(applied[0]["step"], STEP);
     assert_eq!(changes(&replay(&f).await), [stamp('b')]);
 }
+
+#[cfg(feature = "test-support")]
+mod reply_method;

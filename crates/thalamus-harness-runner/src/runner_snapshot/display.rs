@@ -2,7 +2,10 @@ use super::{
     rows::{Cell, Table},
     *,
 };
-use crate::runner::store::records::SendFacts;
+use crate::runner::{
+    reply_method::{self, Recorded, ReplyMethod},
+    store::records::SendFacts,
+};
 use cortexkit_role_llm_runner::{message_marks::MessageMarks, rich_ui::RichUiStamp};
 
 const TABLE: &str = "harness_runner_imported_display";
@@ -72,9 +75,18 @@ pub(super) fn collect(tx: &Transaction<'_>, snapshot: &mut Snapshot) -> Result<(
         }
     }
     let mut facts = BTreeMap::new();
+    let reply_method_enabled = snapshot.session["harness"]
+        .as_str()
+        .is_some_and(reply_method::enabled);
     if let Some(previous) = snapshot.tables.remove(TABLE) {
         for row in previous.rows {
             if let [Cell::Text(kind), Cell::Text(id), Cell::Text(value)] = row.as_slice() {
+                if kind == "reply_method"
+                    && (!reply_method_enabled
+                        || reply_method::known(&serde_json::from_str::<String>(value)?).is_none())
+                {
+                    continue;
+                }
                 facts.insert((kind.clone(), id.clone()), value.clone());
             }
         }
@@ -117,6 +129,12 @@ pub(super) fn collect(tx: &Transaction<'_>, snapshot: &mut Snapshot) -> Result<(
             facts.insert(("rich_ui".into(), row.get(0)?), row.get(1)?);
         }
     }
+    if reply_method_enabled {
+        visit_local_reply_methods(tx, &snapshot.session_ref, |mid, method| {
+            facts.insert(("reply_method".into(), mid.into()), encode_method(method)?);
+            Ok(())
+        })?;
+    }
     if !facts.is_empty() {
         snapshot.tables.insert(
             TABLE.into(),
@@ -139,12 +157,14 @@ pub(super) fn collect(tx: &Transaction<'_>, snapshot: &mut Snapshot) -> Result<(
 pub(crate) fn visit_translation(
     tx: &Connection,
     reference: &str,
+    reply_method_enabled: bool,
     mut add: impl FnMut(&str, &str, String, bool, bool) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<()> {
     let json = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     let mut query = tx.prepare(
         "SELECT kind,id,CASE WHEN length(CAST(facts AS BLOB)) <= ?2 THEN facts END
-        FROM harness_runner_imported_display WHERE session_ref=?1 ORDER BY kind,id",
+        FROM harness_runner_imported_display WHERE session_ref=?1 AND kind!='reply_method'
+        ORDER BY kind,id",
     )?;
     let mut rows = query.query(params![reference, FACT_BYTES as i64])?;
     while let Some(row) = rows.next()? {
@@ -205,6 +225,80 @@ pub(crate) fn visit_translation(
         let id: String = row.get(0)?;
         add("rich_ui", &id, row.get(1)?, true, false)?;
     }
+    if reply_method_enabled {
+        visit_reply_methods(tx, reference, |mid, method| {
+            add("reply_method", mid, encode_method(method)?, true, false)
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) fn visit_reply_methods(
+    tx: &Connection,
+    reference: &str,
+    mut add: impl FnMut(&str, ReplyMethod) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let mut query = tx.prepare(
+        "SELECT f.id,CASE WHEN length(CAST(f.facts AS BLOB)) <= ?2 THEN f.facts END
+         FROM harness_runner_imported_display AS f
+         WHERE f.session_ref=?1 AND f.kind='reply_method' AND EXISTS (
+            SELECT 1 FROM harness_runner_entry AS e
+            WHERE e.session_ref=f.session_ref AND e.mid=f.id AND e.role='assistant' AND e.origin='host'
+         ) ORDER BY f.id",
+    )?;
+    let mut rows = query.query(params![reference, FACT_BYTES as i64])?;
+    while let Some(row) = rows.next()? {
+        let mid: String = row.get(0)?;
+        let value: String = row.get(1)?;
+        let method: String = serde_json::from_str(&value)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        if let Some(method) = reply_method::known(&method) {
+            add(&mid, method)?;
+        }
+    }
+    visit_local_reply_methods(tx, reference, add)
+}
+
+pub(crate) fn encode_method(method: ReplyMethod) -> rusqlite::Result<String> {
+    serde_json::to_string(&method)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+/// A move carries facts for source messages, not the source's plans or its run
+/// records. Read ordinals and run boundaries from the runner index, never host bodies.
+fn visit_local_reply_methods(
+    tx: &Connection,
+    reference: &str,
+    mut add: impl FnMut(&str, ReplyMethod) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let mut query = tx.prepare(
+        "SELECT e.mid,e.ordinal,e.run_id FROM harness_runner_entry AS e
+         JOIN harness_runner_run AS r ON r.session_ref=e.session_ref AND r.run_id=e.run_id
+         WHERE e.session_ref=?1 AND e.role='assistant' AND e.origin='host'
+         AND (json_type(r.summary,'$.reply_method')='text'
+              OR json_type(r.summary,'$.reply_method_steps')='array')
+         AND NOT EXISTS (SELECT 1 FROM harness_runner_imported_display AS f
+             WHERE f.session_ref=e.session_ref AND f.kind='reply_method' AND f.id=e.mid)
+         ORDER BY e.run_id,e.ordinal",
+    )?;
+    let mut runs =
+        tx.prepare("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2")?;
+    let mut rows = query.query([reference])?;
+    let mut previous: Option<(String, Recorded)> = None;
+    while let Some(row) = rows.next()? {
+        let run: String = row.get(2)?;
+        if previous.as_ref().is_none_or(|(id, _)| id != &run) {
+            let raw: String = runs.query_row(params![reference, &run], |r| r.get(0))?;
+            let stamp = serde_json::from_str(&raw)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            previous = Some((run, stamp));
+        }
+        let ordinal = crate::sqlite_integer::read_u64(row, 1)?;
+        if let Some(method) = previous.as_ref().and_then(|(_, run)| run.at(ordinal)) {
+            let mid: String = row.get(0)?;
+            add(&mid, method)?;
+        }
+    }
     Ok(())
 }
 
@@ -226,6 +320,9 @@ pub(super) fn validate(snapshot: &Snapshot) -> Result<(), Error> {
                 }
                 "cut_calls" => {
                     serde_json::from_str::<Vec<CutCall>>(facts)?;
+                }
+                "reply_method" => {
+                    serde_json::from_str::<ReplyMethod>(facts)?;
                 }
                 _ => return Err(invalid("unknown imported display fact kind")),
             }
