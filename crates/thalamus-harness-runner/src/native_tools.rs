@@ -594,7 +594,7 @@ fn bounded_as(outcome: Outcome, text_bytes: impl FnOnce(&Value) -> usize) -> Out
     match outcome {
         Outcome::Completed { result: reply } => {
             let bytes = text_bytes(&reply);
-            if bytes <= limit::MAX_MODEL_VISIBLE_BYTES {
+            if bytes <= limit::LEGACY_DISCARD_BYTES {
                 return Outcome::Completed { result: reply };
             }
             Outcome::ProviderError {
@@ -609,7 +609,7 @@ fn bounded_as(outcome: Outcome, text_bytes: impl FnOnce(&Value) -> usize) -> Out
             code,
             message,
             detail,
-        } if limit::refusal_oversized(&message) => Outcome::ProviderError {
+        } if message.len() > limit::LEGACY_DISCARD_BYTES => Outcome::ProviderError {
             code,
             message: REFUSAL_DISCARDED.into(),
             detail,
