@@ -301,7 +301,9 @@ records a rendered view on this build. A session whose admission baseline advert
 or `notes_until_rebuild` change on OpenCode 2 or Claude Code at a later request of the
 active run, when no cached history survives. Mid-run apply cannot add a tool name the
 process does not already list, change step transforms or compaction, or make a required
-tool change that needs relaunch. The same rules apply to `on_next_view` on those hosts:
+tool change that needs relaunch. A change that touches neither tools nor system text
+never applies mid-run: unless it must take back plan notes the model was already sent, it
+waits for the next run's start under every rung and asks for no ride. The same rules apply to `on_next_view` on those hosts:
 the runner tells the compaction provider that the surface changed (`compaction.ride`
 with cause `surface_change`) and renders the newest view the provider left it. Pi instead
 applies at the next run boundary when it first renders a view inside a run. Changes that need relaunch
@@ -1302,7 +1304,10 @@ host or provider.
   (`PendingPlan::turn_end_word`) and copies it to the session's record
   (`SessionRecord::turn_end_word`) only when that change applies, by whichever path it
   applies (at a run's start, idle, mid-run, or after its plan notes). A plan without a
-  word clears it then. The word is display data: it never reaches the model, a run, a
+  word clears it then. A change that differs from the plan in force only in its word
+  touches no surface: under every rung it applies at the next run's start, never idle or
+  at a mid-run riding point, and writes no plan note and asks for no surface-change
+  ride. The word is display data: it never reaches the model, a run, a
   stored message or a read, though it is part of the plan's identity like any member.
   At admission (`plan::PlanSpec::decode_with`, before anything is fetched or written) a
   word is refused `invalid_params {field: "plan.turn_end_word"}` unless it is a string
