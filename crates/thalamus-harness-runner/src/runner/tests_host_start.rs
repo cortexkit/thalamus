@@ -79,13 +79,7 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         ("fallback", describe().to_string()),
         ("fallback-all-limits", describe_with(all_limits).to_string()),
     ] {
-        // The previous byte recordings remain usable by readers without the new flag.
-        // Only the two session-retention profiles add a member to them.
-        let expected = recorded(name).replace(
-            "\"max_unreleased_hold_ms\":300000,\"required\":false",
-            "\"max_unreleased_hold_ms\":300000,\"release_expect\":true,\"required\":false",
-        );
-        assert_eq!(unversioned(&now), expected, "{name}");
+        assert_eq!(unversioned(&now), recorded(name), "{name}");
         check_describe(&serde_json::from_str(&now).unwrap())
             .unwrap_or_else(|error| panic!("{name}'s describe is refused: {error:?}"));
     }

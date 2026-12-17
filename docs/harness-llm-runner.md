@@ -46,7 +46,7 @@ Its delivery modes use `turn_system`, not `turn_system_cleared`.
 
 Antigravity sessions declare much less. Their ops are `role.describe`,
 `session.baseline`, `session.send`, `session.send_status`, `send.status`,
-`session.read`, `session.history`, `session.head`, `session.release`,
+`session.read`, `session.history`, `session.head`,
 `session.subscribe`, `run.result`, `run.status` and `run.cancel`. Their capabilities
 are `tool_routes`, `plans`, `structured_output`, `submit_streamed_siblings`, `queue`,
 `send_status`, `run_status`, `run_ops`, `run_cancel`, `run_cancel_by_interrupt`,
@@ -1456,6 +1456,9 @@ cleanup uses the usual retention times without waiting on billing reads. A catal
 that can't be read does not waive the wait. After the runner commits the removal, retries of release
 answer `absent`. The host's copy is removed by retried cleanup and can briefly
 outlive the release if the host can't be reached.
+
+Only OpenCode 2 and Claude Code serve `session.release`. Check `role.describe`
+on the session's harness, not the module's default.
 
 When `role.describe` advertises `session_retention.release_expect: true`, copy
 `incarnation`, `history_version` and, when present, `last_ordinal` from

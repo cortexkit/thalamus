@@ -1136,7 +1136,6 @@ pub const OPS_ANTIGRAVITY: &[&str] = &[
     ops::SESSION_READ,
     ops::SESSION_HISTORY,
     ops::SESSION_HEAD,
-    ops::SESSION_RELEASE,
     ops::SESSION_SUBSCRIBE,
     ops::RUN_RESULT,
     ops::RUN_STATUS,

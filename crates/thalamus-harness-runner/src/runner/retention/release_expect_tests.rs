@@ -71,6 +71,14 @@ async fn release_expect_switch_advertises_and_admits_together() {
         .unwrap();
         cortexkit_role_llm_runner::describe::check_describe(&on).unwrap();
         assert_eq!(
+            on["majors"][0]["ops"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(ops::SESSION_RELEASE)),
+            supported,
+            "{profile}"
+        );
+        assert_eq!(
             on["session_retention"].get("release_expect"),
             supported.then_some(&Value::Bool(true))
         );
