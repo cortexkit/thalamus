@@ -6,6 +6,7 @@ use super::{
 use crate::{
     move_sessions::session_ref,
     neutral::mapping::{import_known, map_numbered_rows, MapError, MessageRanges},
+    private_fs,
     runner::{move_hosts::MoveHosts, Refusal, Runner},
     runner_snapshot::stage_import,
     sqlite_integer::sql_i64,
@@ -1035,6 +1036,10 @@ fn open_verified(path: &Path, expected: &str) -> io::Result<File> {
 }
 
 fn clean(path: &Path) -> io::Result<()> {
+    // Staging is private; never follow a redirected directory out of it.
+    if !private_fs::directory_chain(path)? {
+        return Ok(());
+    }
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,

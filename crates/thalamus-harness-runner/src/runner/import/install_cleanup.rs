@@ -1,7 +1,7 @@
 use super::{blocking, clean, internal, prepared, Gate};
-use crate::{private_fs, runner::Refusal, runner::Runner, sqlite_integer::sql_i64};
+use crate::{runner::Refusal, runner::Runner, sqlite_integer::sql_i64};
 use rusqlite::{params, Connection};
-use std::{io, path::Path};
+use std::path::Path;
 
 #[cfg(test)]
 #[path = "install_cleanup_tests.rs"]
@@ -56,14 +56,7 @@ pub(super) async fn clean_committed(
 
     let (_gate, removed) = if recognized {
         let path = root.join("imports").join("staging").join(digest);
-        blocking(gate, move || -> io::Result<()> {
-            // Staging is private; never follow a redirected directory out of it.
-            if private_fs::directory_chain(&path)? {
-                clean(&path)?;
-            }
-            Ok(())
-        })
-        .await?
+        blocking(gate, move || clean(&path)).await?
     } else {
         // Forget stale or invalid records without looking at the filesystem.
         (gate, Ok(()))

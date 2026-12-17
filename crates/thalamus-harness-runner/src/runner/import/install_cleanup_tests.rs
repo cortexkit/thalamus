@@ -200,6 +200,59 @@ async fn import_cleanup_direct_leaves_a_redirected_staging_tree_alone() {
     assert!(outside.join(digest).join("image").is_file());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn import_cleanup_prepared_retries_a_redirected_staging_tree() {
+    let f = rig();
+    let id = format!("prep_{}", "a".repeat(64));
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO thalamus_import_preparation (prepare_id, request_key, request_digest,
+                     import_id, harness, session, tag_floor, state, ended)
+                 VALUES (?1,'prepare-key','digest','import','pi',?2,41,'gone','abandoned')",
+                params![id, FIRST],
+            )
+        })
+        .unwrap();
+    let cleanup_status = || -> (bool, i64) {
+        f.store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT cleaned, retry_at_ms FROM thalamus_import_preparation WHERE prepare_id=?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .unwrap()
+    };
+
+    let staging = f._dir.path().join("imports").join("staging");
+    let outside = f._dir.path().join("outside");
+    let outside_image = outside.join(&id).join("image");
+    keep_image(&staging.join(&id));
+    fs::rename(&staging, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &staging).unwrap();
+
+    let cleaned = f.runner.clean_import_preparations().await;
+    assert!(
+        outside_image.is_file(),
+        "cleanup removed the redirected image"
+    );
+    assert_eq!(cleaned, 0);
+    let delay = prepared::CLEANUP_EVERY.as_millis() as u64;
+    let retry_at = (f.runner.now() + delay) as i64;
+    assert_eq!(cleanup_status(), (false, retry_at));
+
+    fs::remove_file(&staging).unwrap();
+    assert_eq!(f.runner.clean_import_preparations().await, 0);
+    assert_eq!(cleanup_status(), (false, retry_at));
+    f.clock.fetch_add(delay, Ordering::SeqCst);
+    assert_eq!(f.runner.clean_import_preparations().await, 1);
+    assert!(cleanup_status().0);
+    assert!(outside_image.is_file());
+}
+
 #[test]
 fn import_cleanup_direct_seeds_only_legacy_commits_with_matching_success_receipts() {
     use super::super::super::store::{MIGRATIONS, PREPARE_MIGRATIONS};
