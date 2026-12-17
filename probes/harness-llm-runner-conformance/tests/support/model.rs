@@ -20,6 +20,8 @@ pub use user_commands::UserCommandScript;
 pub mod call_yield;
 #[path = "held.rs"]
 pub mod held;
+#[path = "model_holds.rs"]
+mod model_holds;
 #[path = "stop_all.rs"]
 pub mod stop_all;
 
@@ -62,8 +64,8 @@ pub struct State {
     pub system_text_default: BTreeMap<String, SystemTextDefault>,
     /// System-text answers the plan provider sent for the mid-run apply experiment.
     pub mid_run_system_answers: BTreeMap<String, Value>,
-    /// Model steps the kit holds, by scripted model id ([`ModelHold`]).
-    pub model_holds: BTreeMap<String, ModelHold>,
+    /// Model steps the kit holds, in request order for each scripted model id.
+    pub model_holds: model_holds::ModelHolds,
     /// Models whose retries of an already held request also wait for release.
     pub hold_model_retries: std::collections::BTreeSet<String>,
     /// Every model request's body exactly as it arrived, in arrival order, with its
@@ -218,15 +220,6 @@ pub struct CatalogCapabilities {
 pub struct SystemTextDefault {
     pub calls: usize,
     pub items: Vec<Vec<u8>>,
-}
-
-/// A held model step: armed before the send, received once the model request arrives
-/// and its answer is held back, released when the kit lets that answer go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelHold {
-    Armed,
-    Received,
-    Released,
 }
 
 pub type Shared = Arc<(Mutex<State>, Condvar)>;
@@ -1200,18 +1193,15 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         // A held step: the request counts as received at once, and its answer waits
         // for the kit's release (cancellation must reach the runner during the step).
         let mut timed_out = false;
-        let held = state.model_holds.get(&model);
-        if held == Some(&ModelHold::Armed)
-            || (held == Some(&ModelHold::Received) && state.hold_model_retries.contains(&model))
-        {
-            state.model_holds.insert(model.clone(), ModelHold::Received);
+        let hold_retry = state.hold_model_retries.contains(&model);
+        if let Some(ticket) = state.model_holds.receive(&model, hold_retry) {
             shared.1.notify_all();
             stopped_part = state.stopped_streams.get(&model).copied();
             if stopped_part.is_some() || state.midstream_models.remove(&model) {
-                midstream = Some(model.clone());
+                midstream = Some((model.clone(), ticket));
             } else {
                 let deadline = std::time::Instant::now() + Duration::from_secs(120);
-                while state.model_holds.get(&model) == Some(&ModelHold::Received)
+                while state.model_holds.is_held(&model, ticket)
                     && std::time::Instant::now() < deadline
                 {
                     state = shared
@@ -1220,7 +1210,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                         .unwrap()
                         .0;
                 }
-                timed_out = state.model_holds.remove(&model) == Some(ModelHold::Received);
+                timed_out = state.model_holds.expire(&model, ticket);
             }
         }
         let turn = match state.scripts.get(&model) {
@@ -1306,8 +1296,8 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             "application/json",
         ),
     };
-    if let Some(model) = midstream {
-        let reader = midstream::HeldStream::new(payload, shared, model, prefix_end);
+    if let Some((model, ticket)) = midstream {
+        let reader = midstream::HeldStream::new(payload, shared, model, ticket, prefix_end);
         let response = tiny_http::Response::new(
             tiny_http::StatusCode(status),
             vec![tiny_http::Header::from_bytes("Content-Type", content_type).unwrap()],

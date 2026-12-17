@@ -1,6 +1,6 @@
 //! A real SSE body whose text is sent before the terminal marker. Holding the
 //! terminal marker keeps the native reply unstored across a module-only restart.
-use super::{ModelHold, Shared};
+use super::{model_holds::Ticket, Shared};
 use std::{
     io::{self, Cursor, Read},
     time::{Duration, Instant},
@@ -11,6 +11,7 @@ pub(super) struct HeldStream {
     tail: Cursor<Vec<u8>>,
     shared: Shared,
     model: String,
+    ticket: Ticket,
     started: bool,
     released: bool,
     report_prefix: bool,
@@ -20,6 +21,7 @@ impl HeldStream {
         mut payload: String,
         shared: Shared,
         model: String,
+        ticket: Ticket,
         prefix_end: Option<usize>,
     ) -> Self {
         let end = prefix_end
@@ -56,6 +58,7 @@ impl HeldStream {
             tail: Cursor::new(payload.into_bytes()[end..].to_vec()),
             shared,
             model,
+            ticket,
             started: false,
             released: false,
             report_prefix: prefix_end.is_some(),
@@ -93,12 +96,14 @@ impl Read for HeldStream {
         if !self.released {
             let deadline = Instant::now() + Duration::from_secs(120);
             let mut state = self.shared.0.lock().unwrap();
-            if self.report_prefix {
+            if self.report_prefix && state.model_holds.is_held(&self.model, self.ticket) {
                 state.held_prefixes.insert(self.model.clone());
                 self.shared.1.notify_all();
             }
-            while state.model_holds.get(&self.model) == Some(&ModelHold::Received) {
+            while state.model_holds.is_held(&self.model, self.ticket) {
                 if Instant::now() >= deadline {
+                    state.model_holds.expire(&self.model, self.ticket);
+                    self.shared.1.notify_all();
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "the midstream model release was lost",
@@ -111,7 +116,6 @@ impl Read for HeldStream {
                     .unwrap()
                     .0;
             }
-            state.model_holds.remove(&self.model);
             self.released = true;
         }
         self.tail.read(buffer)

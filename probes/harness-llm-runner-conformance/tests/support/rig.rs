@@ -3163,13 +3163,7 @@ impl LlmRunnerSubject for Subject {
     }
     async fn hold_next_model_step(&self, session: &str) -> Result<(), HarnessError> {
         let model = self.model(session);
-        self.model
-            .shared
-            .0
-            .lock()
-            .unwrap()
-            .model_holds
-            .insert(model, model::ModelHold::Armed);
+        self.model.shared.0.lock().unwrap().model_holds.arm(model);
         Ok(())
     }
     async fn hold_next_model_stream(
@@ -3190,9 +3184,7 @@ impl LlmRunnerSubject for Subject {
         }
         let model = self.model(session);
         let mut state = self.model.shared.0.lock().unwrap();
-        state
-            .model_holds
-            .insert(model.clone(), model::ModelHold::Armed);
+        state.model_holds.arm(model.clone());
         state.held_prefixes.remove(&model);
         state.stopped_streams.insert(model, parts);
         Ok(())
@@ -3203,22 +3195,25 @@ impl LlmRunnerSubject for Subject {
         tokio::task::spawn_blocking(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
             let mut state = shared.0.lock().unwrap();
-            let waiting = |state: &model::State| {
-                state.model_holds.get(&model) == Some(&model::ModelHold::Armed)
-                    || (state.stopped_streams.contains_key(&model)
-                        && !state.held_prefixes.contains(&model))
-            };
-            while waiting(&state) && std::time::Instant::now() < deadline {
+            loop {
+                match state.model_holds.received(&model) {
+                    Some(true)
+                        if !state.stopped_streams.contains_key(&model)
+                            || state.held_prefixes.contains(&model) =>
+                    {
+                        return Ok(());
+                    }
+                    None => return Err("no model step is held or armed"),
+                    _ if std::time::Instant::now() >= deadline => {
+                        return Err("the scripted model did not reach the requested hold");
+                    }
+                    _ => {}
+                }
                 state = shared
                     .1
                     .wait_timeout(state, Duration::from_millis(100))
                     .unwrap()
                     .0;
-            }
-            if waiting(&state) {
-                Err("the scripted model did not reach the requested hold")
-            } else {
-                Ok(())
             }
         })
         .await
@@ -3278,16 +3273,7 @@ impl LlmRunnerSubject for Subject {
         let mut state = self.model.shared.0.lock().unwrap();
         state.stopped_streams.remove(&model);
         state.held_prefixes.remove(&model);
-        match state.model_holds.get(&model) {
-            Some(model::ModelHold::Received) => {
-                state.model_holds.insert(model, model::ModelHold::Released);
-            }
-            // Released before the request arrived: the step goes out unheld.
-            Some(model::ModelHold::Armed) => {
-                state.model_holds.remove(&model);
-            }
-            _ => {}
-        }
+        state.model_holds.release(&model);
         drop(state);
         self.model.shared.1.notify_all();
         Ok(())

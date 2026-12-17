@@ -59,7 +59,7 @@ impl Drop for ModelGate {
         let mut state = self.shared.0.lock().unwrap();
         state.midstream_prefix_holds.remove(&self.model);
         state.midstream_models.remove(&self.model);
-        state.model_holds.remove(&self.model);
+        state.model_holds.clear(&self.model);
         drop(state);
         self.shared.1.notify_all();
     }

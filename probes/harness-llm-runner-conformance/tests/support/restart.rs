@@ -341,7 +341,7 @@ impl Drop for ReleaseModel<'_> {
         let mut state = self.subject.model.shared.0.lock().unwrap();
         for session in &self.sessions {
             let model = model::model_id(&mut state, session);
-            state.model_holds.insert(model, model::ModelHold::Released);
+            state.model_holds.clear(&model);
         }
         drop(state);
         self.subject.model.shared.1.notify_all();
