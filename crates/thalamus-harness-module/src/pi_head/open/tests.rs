@@ -9075,7 +9075,9 @@ async fn real_pi_head_a_large_inventory_does_not_stop_a_non_default_models_step(
     // RPC's inventory cache, so the step itself still has to get its model's limits.
     f.endpoint.host.models.lock().unwrap().insert(
         pi.root.path().join("work").to_string_lossy().into_owned(),
-        vec![json!({"provider": "probe", "id": "probe-b", "api": "openai-completions"})],
+        pi.rpc.model_roster_for_test(vec![
+            json!({"provider": "probe", "id": "probe-b", "api": "openai-completions"}),
+        ]),
     );
     let core = head_binding(&pi.session, "prefrontal-core");
     let plan = head_plan(true, false, false);

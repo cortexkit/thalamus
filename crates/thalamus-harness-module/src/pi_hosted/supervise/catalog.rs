@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -8,6 +8,7 @@ use cortexkit_role_llm_runner::serves::ServesEntry;
 use serde_json::Value;
 use thalamus_holder::{
     attached::Attached,
+    client::stop_once,
     process::StderrLog,
     record::{self, PluginEntry},
     LaunchSpec,
@@ -16,14 +17,15 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     folder, head_facts, held_rpc, host, host_id, hosted_launch, launch_token, pi_launch_for,
-    program_facts, read_records, spawn_holder_at, stop_held, Halt, HostedHeadsConfig,
-    LaunchPurpose, PiRpc, Settings,
+    program_facts, read_records, spawn_holder_at, stop_held, wait_gone, Halt, HostedHeadsConfig,
+    LaunchPurpose, PiRpc, Settings, STOP_BOUND,
 };
 use crate::{
     holder_launch::digest,
     model_facts::Paths,
     module_secrets::Secrets,
     pi_head::HARNESS,
+    pi_hosted::rpc::{ModelRevision, ModelRoster, RpcError},
     private_fs,
     runner::serves::{all_models, bounded_list, explicit_models, State},
 };
@@ -32,15 +34,65 @@ const CHECK_INPUTS: Duration = Duration::from_secs(30);
 // Listed head IDs use `pi-<name>` and can have their own launch expectations.
 const PROBE_ID: &str = "pi.catalog";
 
+struct SelectedHead {
+    rpc: Weak<PiRpc>,
+    revision: watch::Receiver<ModelRevision>,
+    handled_ready: Option<u64>,
+}
+
+impl SelectedHead {
+    fn new(rpc: &Arc<PiRpc>) -> Self {
+        Self {
+            rpc: Arc::downgrade(rpc),
+            revision: rpc.model_revision(),
+            handled_ready: None,
+        }
+    }
+
+    fn needs_refresh(&mut self) -> bool {
+        let revision = *self.revision.borrow_and_update();
+        let ready = revision.ready_generation();
+        ready.is_some() && self.handled_ready != ready
+    }
+
+    fn publish(
+        &mut self,
+        state: &State,
+        result: Result<ModelRoster, RpcError>,
+        started: ModelRevision,
+        warned: &mut bool,
+    ) {
+        match result {
+            Ok(roster) => {
+                let result = entries(roster.rows());
+                if roster
+                    .while_current(|_| publish_entries(state, result, warned))
+                    .is_some()
+                {
+                    self.handled_ready = Some(roster.generation());
+                }
+            }
+            Err(error) => {
+                let revision = self.revision.borrow();
+                let ready = revision.ready_generation();
+                if ready.is_none() || ready == started.ready_generation() {
+                    publish_entries(state, Err(error.to_string()), warned);
+                    self.handled_ready = ready;
+                }
+            }
+        }
+    }
+}
+
 pub(super) async fn watch(
     settings: Arc<Settings>,
     state: Arc<State>,
     mut stop: watch::Receiver<Halt>,
 ) {
     let mut previous = None;
-    let mut previous_head = None;
+    let mut selected: Option<SelectedHead> = None;
     let mut warned = false;
-    while *stop.borrow_and_update() == Halt::Run {
+    'scan: while *stop.borrow_and_update() == Halt::Run {
         let (hosted, paths) = hosted_launch(&settings);
         let scan = tokio::task::spawn_blocking({
             let settings = settings.clone();
@@ -53,46 +105,100 @@ pub(super) async fn watch(
                     .and_then(|program| attached_head(&settings, &hosted, program));
                 (program, head)
             }
-        })
-        .await;
+        });
+        let scan = tokio::select! {
+            biased;
+            _ = stop.changed() => return,
+            scan = scan => scan,
+        };
         let (program, head) = scan.unwrap_or_else(|error| (Err(error.to_string()), None));
         let inputs = (program, paths.clone());
-        let head_hash = head.as_ref().map(|(hash, _)| hash.clone());
         // A new attached head can replace a probe result. Losing a head does not by itself
         // invalidate the last inventory or justify starting another Pi with those inputs.
-        if previous.as_ref() != Some(&inputs) || (head_hash.is_some() && previous_head != head_hash)
-        {
-            if *stop.borrow() != Halt::Run {
-                return;
-            }
-            let result = match (&inputs.0, head) {
-                (Err(error), _) => Err(error.clone()),
-                (_, Some((_, rpc))) => inventory(&rpc).await,
-                (_, None) => one_shot(&settings, &hosted, paths.clone()).await,
+        let new_head = head.as_ref().is_some_and(|rpc| {
+            !selected
+                .as_ref()
+                .is_some_and(|prior| prior.rpc.ptr_eq(&Arc::downgrade(rpc)))
+        });
+        let mut refresh = previous.as_ref() != Some(&inputs) || new_head;
+        if new_head || head.is_none() {
+            selected = head.as_ref().map(SelectedHead::new);
+        }
+        drop(head);
+        if refresh && selected.is_none() && *stop.borrow() == Halt::Run {
+            let result = match &inputs.0 {
+                Err(error) => Err(error.clone()),
+                Ok(_) => one_shot(&settings, &hosted, paths.clone(), &mut stop).await,
             };
-            // The model paths can change during the RPC. Don't publish the result for
-            // an obsolete launch; go straight back for the new inputs.
             if settings.compat.model_paths() != paths {
                 continue;
             }
             if *stop.borrow() == Halt::Run {
                 publish(&state, result, &mut warned);
             }
-            previous = Some(inputs);
         }
-        previous_head = head_hash;
-        tokio::select! {
-            _ = tokio::time::sleep(CHECK_INPUTS) => {}
-            _ = stop.changed() => break,
+        previous = Some(inputs);
+
+        let tick = tokio::time::sleep(CHECK_INPUTS);
+        tokio::pin!(tick);
+        loop {
+            if *stop.borrow() != Halt::Run {
+                return;
+            }
+            if let Some(head) = &mut selected {
+                if refresh || head.needs_refresh() {
+                    let Some(rpc) = head.rpc.upgrade() else {
+                        selected = None;
+                        continue;
+                    };
+                    let started = *head.revision.borrow_and_update();
+                    let result = tokio::select! {
+                        biased;
+                        _ = stop.changed() => return,
+                        result = rpc.model_roster() => result,
+                    };
+                    if *stop.borrow() != Halt::Run {
+                        return;
+                    }
+                    // The model paths can change during the RPC. Do not publish for an
+                    // obsolete launch, even if its model inventory is otherwise current.
+                    if settings.compat.model_paths() != paths {
+                        previous = None;
+                        continue 'scan;
+                    }
+                    refresh = false;
+                    head.publish(&state, result, started, &mut warned);
+                    // A notice can arrive during an RPC or publication. Check once more
+                    // before sleeping; the receiver is not replaced on input timer ticks.
+                    if head.needs_refresh() {
+                        continue;
+                    }
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                _ = &mut tick => continue 'scan,
+                _ = wait_for_notice(selected.as_mut()) => {}
+            }
         }
     }
+}
+
+async fn wait_for_notice(head: Option<&mut SelectedHead>) {
+    if let Some(head) = head {
+        if head.revision.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 fn attached_head(
     settings: &Settings,
     hosted: &HostedHeadsConfig,
     program: &Value,
-) -> Option<(String, Arc<PiRpc>)> {
+) -> Option<Arc<PiRpc>> {
     let holders = thalamus_holder::holders_dir(&settings.data);
     read_records(&folder(&settings.data))
         .0
@@ -115,15 +221,8 @@ fn attached_head(
                 &settings.home,
                 settings.vault_relay.is_some(),
             );
-            (found.launch_digest == digest::launch_digest(&facts))
-                .then_some((entry.launch_token_hash, rpc))
+            (found.launch_digest == digest::launch_digest(&facts)).then_some(rpc)
         })
-}
-
-async fn inventory(rpc: &PiRpc) -> Result<Vec<Value>, String> {
-    rpc.available_models()
-        .await
-        .map_err(|error| error.to_string())
 }
 
 fn prepare_probe_root(data: &std::path::Path) -> Result<std::path::PathBuf, String> {
@@ -154,8 +253,13 @@ async fn one_shot(
     settings: &Settings,
     hosted: &HostedHeadsConfig,
     paths: Option<Paths>,
+    stop: &mut watch::Receiver<Halt>,
 ) -> Result<Vec<Value>, String> {
     let io = |error: std::io::Error| error.to_string();
+    let halted = || "the Pi catalog was stopped".to_owned();
+    if *stop.borrow() != Halt::Run {
+        return Err(halted());
+    }
     let root = prepare_probe_root(&settings.data)?;
     let journal = root.join("journal");
     std::fs::create_dir(&journal).map_err(io)?;
@@ -202,9 +306,13 @@ async fn one_shot(
     };
     // Nothing from a catalog-only launch needs a stored secret or a runner session.
     let secrets = Secrets::in_memory();
+    if *stop.borrow() != Halt::Run {
+        std::fs::remove_dir_all(&root).map_err(io)?;
+        return Err(halted());
+    }
     let found = spawn_holder_at(settings, &root, &secrets, hosted, &spec, paths).await?;
     let (sender, events) = mpsc::unbounded_channel();
-    let attached = Attached::attach(
+    let attach = Attached::attach(
         &secrets,
         &found,
         settings.generation,
@@ -212,28 +320,67 @@ async fn one_shot(
         sender,
         None,
         settings.compat.as_ref(),
-    )
-    .await;
-    let result = match attached {
+    );
+    let attached = if *stop.borrow() == Halt::Run {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => Err(halted()),
+            attached = attach => attached,
+        }
+    } else {
+        Err(halted())
+    };
+    let (result, gone) = match attached {
         Ok(attached) => {
             let attached = Arc::new(attached);
             let (broken, _) = watch::channel(None);
             let rpc = held_rpc(PROBE_ID, attached.clone(), events, Arc::new(broken));
-            let models = inventory(&rpc).await;
-            if stop_held(&attached, "catalog_listed", &secrets).await {
-                std::fs::remove_dir_all(&root).map_err(io)?;
-                models
+            // Cancel discovery, not the holder's stop. A halt after spawning must not
+            // leave the catalog-only Pi running, even if it is waiting on a notice.
+            let models = if *stop.borrow() == Halt::Run {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => Err(halted()),
+                    models = rpc.model_roster() => models.map_err(|error| error.to_string()),
+                }
             } else {
-                Err("the Pi catalog holder is not proven stopped".into())
-            }
+                Err(halted())
+            };
+            let gone = stop_held(&attached, "catalog_listed", &secrets).await;
+            (
+                models.and_then(|roster| {
+                    roster
+                        .while_current(<[Value]>::to_vec)
+                        .ok_or_else(|| "Pi's catalog changed before the probe stopped".into())
+                }),
+                gone,
+            )
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            // Even before an attachment exists, this dedicated launch can be stopped
+            // by its private credentials. An unproven stop leaves its record intact.
+            let deadline = tokio::time::Instant::now() + STOP_BOUND;
+            if let Ok(credentials) = secrets.credentials(&found).await {
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    stop_once(&credentials, settings.generation, "catalog_listed"),
+                )
+                .await;
+            }
+            (Err(error), wait_gone(&found, deadline, &secrets).await)
+        }
     };
     secrets.revoke_relay(PROBE_ID);
-    result
+    if gone {
+        std::fs::remove_dir_all(&root).map_err(io)?;
+        result
+    } else {
+        tracing::warn!(target: "pi_hosted", "the Pi catalog holder is not proven stopped");
+        Err("the Pi catalog holder is not proven stopped".into())
+    }
 }
 
-fn entries(rows: Vec<Value>) -> Result<Vec<ServesEntry>, String> {
+fn entries(rows: &[Value]) -> Result<Vec<ServesEntry>, String> {
     let mut providers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for row in rows {
         let (Some(provider), Some(id)) = (row["provider"].as_str(), row["id"].as_str()) else {
@@ -265,7 +412,11 @@ fn entries(rows: Vec<Value>) -> Result<Vec<ServesEntry>, String> {
 }
 
 fn publish(state: &State, result: Result<Vec<Value>, String>, warned: &mut bool) {
-    let list = result.and_then(entries).unwrap_or_else(|error| {
+    publish_entries(state, result.and_then(|rows| entries(&rows)), warned);
+}
+
+fn publish_entries(state: &State, result: Result<Vec<ServesEntry>, String>, warned: &mut bool) {
+    let list = result.unwrap_or_else(|error| {
         if !*warned {
             tracing::warn!(target: "pi_hosted", %error, "could not read Pi's model catalog; serving only Anthropic");
             *warned = true;
@@ -458,7 +609,8 @@ mod tests {
 
         let state = State::new(|harness| harness == HARNESS);
         let mut warned = false;
-        let result = one_shot(&settings, &settings.hosted, None).await;
+        let (_halt, mut stop) = watch::channel(Halt::Run);
+        let result = one_shot(&settings, &settings.hosted, None, &mut stop).await;
         let observation: Value = serde_json::from_slice(&fs::read(observed).unwrap()).unwrap();
         assert_eq!(
             observation["extensions"],
@@ -490,7 +642,7 @@ mod tests {
             .hosted
             .env
             .insert("CATALOG_TEST_STALL".into(), "1".into());
-        let error = one_shot(&settings, &settings.hosted, None)
+        let error = one_shot(&settings, &settings.hosted, None, &mut stop)
             .await
             .unwrap_err();
         assert_eq!(
@@ -512,7 +664,7 @@ mod tests {
             .hosted
             .env
             .insert("CATALOG_TEST_MODEL".into(), "after-timeout".into());
-        let models = one_shot(&settings, &settings.hosted, None)
+        let models = one_shot(&settings, &settings.hosted, None, &mut stop)
             .await
             .expect("catalog recovers on a fresh Pi");
         publish(&state, Ok(models), &mut warned);
@@ -524,5 +676,148 @@ mod tests {
             ])
         );
         assert!(!settings.data.join(PROBE_ID).exists());
+    }
+
+    #[tokio::test]
+    async fn pi_catalog_does_not_publish_an_inventory_invalidated_after_its_reply() {
+        use crate::pi_hosted::rpc::tests::FakePi;
+
+        let pi = FakePi::start();
+        let state = State::new(|harness| harness == HARNESS);
+        pi.state.lock().unwrap().models = vec![json!({"provider": "google", "id": "removed"})];
+        let mut head = SelectedHead::new(&pi.rpc);
+        let started = *head.revision.borrow_and_update();
+        let obsolete = pi.rpc.model_roster().await;
+        pi.state.lock().unwrap().models.clear();
+        pi.emit(
+            json!({"type": "extension_ui_request", "method": "notify", "notifyType": "info",
+            "message": "cortexkit:claustrum-auth:models-ready:v1"}),
+        );
+        pi.rpc.get_state().await.unwrap();
+        let before = pi_list(&state);
+        head.publish(&state, obsolete, started, &mut false);
+        assert_eq!(pi_list(&state), before);
+        tokio::time::timeout(Duration::from_secs(2), wait_for_notice(Some(&mut head)))
+            .await
+            .expect("ready arrived before the watcher started waiting");
+        assert!(head.needs_refresh());
+        let started = *head.revision.borrow_and_update();
+        head.publish(&state, pi.rpc.model_roster().await, started, &mut false);
+        assert_eq!(
+            pi_list(&state),
+            json!([{"provider": "anthropic", "models": "all"}])
+        );
+        assert!(!head.needs_refresh());
+
+        // A newly selected pipe also sees a Ready that was read before subscription.
+        assert!(SelectedHead::new(&pi.rpc).needs_refresh());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs real Pi 1.10.0 (PI_BIN) and Node; no credentials or network"]
+    async fn real_pi_catalog_ready_notices_refresh_the_serves_list() {
+        use std::{process::Stdio, sync::mpsc};
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let extension = path.join("activation.mjs");
+        std::fs::write(&extension, include_str!("catalog/activation.mjs")).unwrap();
+        let pi = std::fs::canonicalize(std::env::var_os("PI_BIN").unwrap()).unwrap();
+        let mut child = tokio::process::Command::new(pi)
+            .args(["--mode", "rpc", "--no-session", "--no-extensions", "-e"])
+            .arg(extension)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", path)
+            .env("PI_CODING_AGENT_DIR", path.join("agent"))
+            .env("PI_OFFLINE", "1")
+            .env("PI_SKIP_VERSION_CHECK", "1")
+            .env("PI_TELEMETRY", "0")
+            .env("PI_CATALOG_FIXTURE", path)
+            .current_dir(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let rpc = PiRpc::spawn(
+            "catalog-fixture",
+            child.stdout.take().unwrap(),
+            child.stdin.take().unwrap(),
+        );
+        let (tap, events) = mpsc::channel();
+        rpc.tap(tap);
+        let state = State::new(|harness| harness == HARNESS);
+        let mut head = SelectedHead::new(&rpc);
+        rpc.get_state().await.unwrap();
+        // A raw RPC read proves Pi really has no fixture models yet. The cache's read
+        // must not use that early result once the exact Pending notice was observed.
+        let early = rpc
+            .call(
+                json!({"type": "get_available_models"}),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(!early["models"].to_string().contains("fixture-google"));
+        let started = *head.revision.borrow_and_update();
+        let mut listing = Box::pin(rpc.model_roster());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut listing)
+                .await
+                .is_err(),
+            "Pi's first list is provisional until the exact Ready notice"
+        );
+        std::fs::write(path.join("allow-first"), "").unwrap();
+        head.publish(&state, listing.await, started, &mut false);
+        assert_eq!(
+            pi_list(&state),
+            json!([{"provider": "fixture-google", "models": ["first"]}])
+        );
+
+        std::fs::write(path.join("allow-second"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !head.needs_refresh() {
+                wait_for_notice(Some(&mut head)).await;
+            }
+        })
+        .await
+        .expect("a second material change must wake the selected catalog");
+        let started = *head.revision.borrow_and_update();
+        head.publish(&state, rpc.model_roster().await, started, &mut false);
+        assert_eq!(
+            pi_list(&state),
+            json!([{"provider": "fixture-extra", "models": ["second"]}])
+        );
+        let notices: Vec<_> = events
+            .try_iter()
+            .filter(|record| {
+                record["type"] == "extension_ui_request" && record["method"] == "notify"
+            })
+            .map(|record| (record["message"].clone(), record["notifyType"].clone()))
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                (
+                    json!("cortexkit:claustrum-auth:models-pending:v1"),
+                    json!("info")
+                ),
+                (
+                    json!("cortexkit:claustrum-auth:models-ready:v1"),
+                    json!("info")
+                ),
+                (
+                    json!("cortexkit:claustrum-auth:models-ready:v1"),
+                    json!("info")
+                ),
+            ]
+        );
+        rpc.close().await;
+        assert!(tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
     }
 }

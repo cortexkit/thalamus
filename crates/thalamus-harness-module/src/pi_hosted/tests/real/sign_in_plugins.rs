@@ -478,6 +478,54 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi 1.10.0 (PI_BIN), Node and python3; no credentials or network"]
+async fn real_hosted_pi_catalog_probe_stops_while_models_are_pending() {
+    let rig = rig_with_commit("012345678".into()).await;
+    std::fs::remove_file(rig.data.join("hosted-heads/demo.json")).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let extension = root.path().join("fixture");
+    std::fs::create_dir(&extension).unwrap();
+    std::fs::write(
+        extension.join("package.json"),
+        json!({
+            "name": "fixture", "type": "module", "pi": {"extensions": ["./activation.mjs"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        extension.join("activation.mjs"),
+        include_str!("../../supervise/catalog/activation.mjs"),
+    )
+    .unwrap();
+    let runner = open_tests::runner(&rig.f);
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    settings.hosted.plugins = Some(vec![extension]);
+    settings.hosted.env.insert(
+        "PI_CATALOG_FIXTURE".into(),
+        root.path().display().to_string(),
+    );
+
+    let hosted =
+        crate::pi_hosted::supervise::start_with_catalog(settings, Some(runner.serves.clone()));
+    until("the probe's pending notice", 5, &rig.stderr, || {
+        root.path().join("pending").exists()
+    })
+    .await;
+    let probe = rig.data.join("pi.catalog");
+    assert!(probe.exists());
+    // The test never opens the discovery gate. Halt must interrupt the inventory read
+    // but still wait for the probe, keeper and holder to be gone before cleaning up.
+    tokio::time::timeout(Duration::from_secs(8), hosted.shutdown())
+        .await
+        .expect("halt must not wait for the pending model read's deadline");
+    assert!(
+        !probe.exists(),
+        "one-shot probe must be proven gone on halt"
+    );
+}
+
 const GEMINI: &str = "apikey:google";
 const GEMINI_KEY: &str = "gemini-vault-fixture-key";
 const GEMINI_MODEL: &str = "gemini-platform-fixture";

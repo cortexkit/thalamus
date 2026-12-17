@@ -1355,6 +1355,71 @@ async fn a_model_route_comes_from_the_models_pi_lists_in_the_sessions_folder() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn pi_model_inventory_route_does_not_restore_removed_models_after_a_failed_refresh() {
+    let f = fixture().await;
+    let old = OpenModel {
+        provider: "test".into(),
+        id: "other-model".into(),
+    };
+    assert_eq!(
+        f.host.model_route(&old, "/project").await,
+        Ok(Some("openai-completions".into()))
+    );
+    {
+        let mut pi = f.pi.state.lock().unwrap();
+        pi.models.retain(|row| row["id"] != old.id);
+        pi.hold = Some("get_available_models");
+    }
+    f.pi.emit(
+        json!({"type": "extension_ui_request", "method": "notify", "notifyType": "info",
+        "message": "cortexkit:claustrum-auth:models-ready:v1"}),
+    );
+    f.pi.rpc.get_state().await.unwrap();
+    let unavailable = Err(crate::runner::host::ModelsUnknown::Unavailable);
+    assert_eq!(f.host.model_route(&old, "/project").await, unavailable);
+
+    f.host.release_pi(LAUNCH);
+    assert_eq!(
+        f.host.model_route(&old, "/project").await,
+        unavailable,
+        "detaching must not revive the invalidated roster"
+    );
+    f.pi.release_held().await;
+    f.host
+        .host_pi(LAUNCH, SESSION_FILE.into(), f.pi.rpc.clone());
+    f.host
+        .bind_launch(LAUNCH, KEY, &f.session, "/project")
+        .unwrap();
+    assert_eq!(f.host.model_route(&old, "/project").await, Ok(None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pi_model_inventory_route_does_not_use_a_detached_roster_for_a_different_pi() {
+    let f = fixture().await;
+    let old = OpenModel {
+        provider: "test".into(),
+        id: "other-model".into(),
+    };
+    assert_eq!(
+        f.host.model_route(&old, "/project").await,
+        Ok(Some("openai-completions".into()))
+    );
+    f.host.release_pi(LAUNCH);
+
+    let other = FakePi::start();
+    other.state.lock().unwrap().hold = Some("get_available_models");
+    f.host
+        .host_pi(LAUNCH, SESSION_FILE.into(), other.rpc.clone());
+    f.host
+        .bind_launch(LAUNCH, KEY, &f.session, "/project")
+        .unwrap();
+    assert_eq!(
+        f.host.model_route(&old, "/project").await,
+        Err(crate::runner::host::ModelsUnknown::Unavailable)
+    );
+}
+
 /// An attach must name the launch token of a Pi the module started, on that Pi's own
 /// session file. A refusal reaches the Pi's supervisor, as does a bind.
 #[tokio::test]

@@ -10,7 +10,7 @@ use crate::bridge::shim_v4::WatchState;
 use crate::StoreAssembly;
 use crate::{
     management::{OpenModel, SharedLedger},
-    pi_hosted::rpc::{Level, PiRpc, RpcError, THINKING_LEVELS},
+    pi_hosted::rpc::{Level, ModelRoster, PiRpc, RpcError, THINKING_LEVELS},
     runner::{
         export::ExportFile,
         host::{
@@ -480,7 +480,7 @@ pub struct PiHeadHost {
     interrupt_tools: std::sync::OnceLock<std::sync::Weak<crate::head_tools::HeadTools>>,
     /// The models the Pi of a head in each folder last listed, by folder: a send's model
     /// is checked against them while that Pi is starting again.
-    models: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
+    models: Arc<Mutex<BTreeMap<String, ModelRoster>>>,
     replays_closed: Arc<std::sync::atomic::AtomicBool>,
     /// The questions forks of this host's heads are asking now (`runner::fork::pi`).
     forks: Arc<crate::runner::fork::Forks>,
@@ -1329,9 +1329,12 @@ impl PiHeadHost {
             if let Err(error) = rpc.get_state().await {
                 tracing::warn!(target: "pi_head", session = %reference, %error, "the attached Pi head's state could not be read");
             }
-            match rpc.available_models().await {
+            match rpc.model_roster().await {
                 Ok(listed) => {
-                    models.lock().unwrap().insert(folder, listed);
+                    let mut models = models.lock().unwrap();
+                    if listed.while_current(|_| ()).is_some() {
+                        models.insert(folder, listed);
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(target: "pi_head", session = %reference, %error, "the attached Pi head's models could not be read");
@@ -3250,13 +3253,12 @@ impl Host for PiHeadHost {
 
     /// Pi can select `model` for a session in `directory` when the Pi of a head attached
     /// there lists it among its available models; while that Pi is starting again, its
-    /// last list answers, so a send isn't refused for the moments no Pi is attached. A
-    /// module that has had no Pi attached there since it started has no list at all, and
-    /// says so ([`ModelsUnknown`]) rather than calling every model unsupported: core's
-    /// plan refresh right after a restart would otherwise be refused for good. Each head
-    /// has its own models list, and this check names only a folder; should two heads in
-    /// one folder differ, a model only one of them has is refused at its run's start
-    /// instead, with Pi's error.
+    /// last list answers if Pi did not invalidate it, so a send isn't refused for the
+    /// moments no Pi is attached. If an attached Pi can't give a valid list, the module
+    /// reports [`ModelsUnknown`] rather than reviving a detached Pi's list or permanently
+    /// refusing a model it can't check yet. Each head has its own list, and this check
+    /// names only a folder. If two heads in one folder differ, Pi can still refuse a
+    /// model the other head listed when the run starts.
     async fn model_route(
         &self,
         model: &OpenModel,
@@ -3273,19 +3275,19 @@ impl Host for PiHeadHost {
         let named = |models: &[Value]| pi_model_route(models, model);
         let mut read = false;
         for rpc in pis {
-            let models = match rpc.available_models().await {
+            let roster = match rpc.model_roster().await {
                 Ok(models) => models,
                 Err(error) => {
                     tracing::warn!(target: "pi_head", %error, "Pi's available models could not be read");
                     continue;
                 }
             };
+            let mut rosters = self.models.lock().unwrap();
+            let Some(route) = roster.while_current(named) else {
+                continue;
+            };
+            rosters.insert(directory.to_owned(), roster);
             read = true;
-            let route = named(&models);
-            self.models
-                .lock()
-                .unwrap()
-                .insert(directory.to_owned(), models);
             if route.is_some() {
                 return Ok(route);
             }
@@ -3293,11 +3295,21 @@ impl Host for PiHeadHost {
         if read {
             return Ok(None);
         }
-        // No Pi there answered: the last list read answers, if there is one.
-        match self.models.lock().unwrap().get(directory) {
-            Some(models) => Ok(named(models)),
-            None => Err(ModelsUnknown::Unavailable),
-        }
+        // An attached Pi that failed to answer cannot be replaced by a detached Pi's
+        // roster. Check again after awaiting replies, since the attachments can change.
+        let attached = self.attached.lock().unwrap();
+        let mut sources = attached
+            .values()
+            .filter(|current| current.cwd == directory)
+            .filter_map(Attached::rpc)
+            .peekable();
+        self.models
+            .lock()
+            .unwrap()
+            .get(directory)
+            .filter(|roster| sources.peek().is_none() || sources.any(|rpc| roster.belongs_to(&rpc)))
+            .and_then(|roster| roster.while_current(named))
+            .ok_or(ModelsUnknown::Unavailable)
     }
 
     async fn launched_model_route(
@@ -3315,11 +3327,11 @@ impl Host for PiHeadHost {
             .filter(|current| current.session == launched.session.id)
             .and_then(Attached::rpc)
             .ok_or(ModelsUnknown::Unavailable)?;
-        let models = rpc
-            .available_models()
+        rpc.model_roster()
             .await
-            .map_err(|_| ModelsUnknown::Unavailable)?;
-        Ok(pi_model_route(&models, model))
+            .map_err(|_| ModelsUnknown::Unavailable)?
+            .while_current(|models| pi_model_route(models, model))
+            .ok_or(ModelsUnknown::Unavailable)
     }
 
     async fn message(
