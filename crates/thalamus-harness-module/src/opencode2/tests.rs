@@ -418,6 +418,24 @@ fn the_vault_accessor_plugin_loads_only_while_the_relay_is_on() {
     }
 }
 
+#[test]
+fn model_selection_never_sends_persistent_reasoning() {
+    let astra = OpenModel {
+        provider: "openai".into(),
+        id: "gpt-6.3-astra".into(),
+    };
+    assert!(!selectable_variant("persistent"));
+    assert!(selectable_variant("medium"));
+    assert_eq!(
+        model_ref(Some(&astra), Some("persistent")),
+        model_ref(Some(&astra), None)
+    );
+    assert_eq!(
+        model_ref(Some(&astra), Some("medium")).unwrap()["variant"],
+        "medium"
+    );
+}
+
 /// A session OpenCode 2.2.3 put on a model with no variant reports it as variant
 /// `default`: that is the model a delivery naming no variant asks for, so nothing is
 /// switched and a busy session doesn't hold the delivery back. Any other difference

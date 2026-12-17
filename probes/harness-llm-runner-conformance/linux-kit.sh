@@ -29,8 +29,8 @@ opencode2)
     export THALAMUS_OPENCODE2_BIN="$host_binary"
     opencode_version=$("$host_binary" --version)
     case "$opencode_version" in
-        'opencode v2.3.2'|'opencode v2.4.1'|'opencode v2.4.2'|'opencode v2.4.3'|'opencode v2.4.4'|'opencode v2.4.5'|'opencode v2.4.6'|'opencode v2.5.0'|'opencode v2.5.1') ;;
-        *) echo "Expected OpenCode 2.3.2, 2.4.1, 2.4.2, 2.4.3, 2.4.4, 2.4.5, 2.4.6, 2.5.0 or 2.5.1: $host_binary" >&2; exit 2 ;;
+        'opencode v2.3.2'|'opencode v2.4.1'|'opencode v2.4.2'|'opencode v2.4.3'|'opencode v2.4.4'|'opencode v2.4.5'|'opencode v2.4.6'|'opencode v2.5.0'|'opencode v2.5.1'|'opencode v2.6.0'|'opencode v2.6.1'|'opencode v2.6.2') ;;
+        *) echo "Expected OpenCode 2.3.2, 2.4.1, 2.4.2, 2.4.3, 2.4.4, 2.4.5, 2.4.6, 2.5.0, 2.5.1, 2.6.0, 2.6.1 or 2.6.2: $host_binary" >&2; exit 2 ;;
     esac
     real_tests='test(/^runner::tests_opencode2_real::/) and not test(/::(long_session_cost::|opencode2_turn_cost_at_1k_and_150k_messages$|opencode2_turn_cost_by_turns_taken$|opencode2_unasked_step_cost_by_window_size$|opencode2_server_cost_by_concurrent_capped_sessions$)/)'
     real_label=OpenCode
@@ -127,6 +127,7 @@ cleanup() {
 trap cleanup EXIT
 if [[ $KIT_HOST == opencode2 ]]; then
     case "$opencode_version" in
+        'opencode v2.6.0'|'opencode v2.6.1'|'opencode v2.6.2') compare_version=2.5.1 ;;
         'opencode v2.5.1') compare_version=2.5.0 ;;
         'opencode v2.5.0') compare_version=2.4.6 ;;
         'opencode v2.4.6') compare_version=2.4.5 ;;
@@ -146,8 +147,18 @@ if [[ $KIT_HOST == opencode2 ]]; then
         esac
         case "$opencode_version:$other" in
             'opencode v2.4.6:opencode v2.5.0'|'opencode v2.5.0:opencode v2.4.6'|\
-            'opencode v2.5.0:opencode v2.5.1'|'opencode v2.5.1:opencode v2.5.0') ;;
+            'opencode v2.5.0:opencode v2.5.1'|'opencode v2.5.1:opencode v2.5.0'|\
+            'opencode v2.5.1:opencode v2.6.0'|'opencode v2.6.0:opencode v2.5.1'|\
+            'opencode v2.5.1:opencode v2.6.1'|'opencode v2.6.1:opencode v2.5.1'|\
+            'opencode v2.5.1:opencode v2.6.2'|'opencode v2.6.2:opencode v2.5.1'|\
+            'opencode v2.6.1:opencode v2.6.2'|'opencode v2.6.2:opencode v2.6.1') ;;
             *) real_tests+=' and not test(=runner::tests_opencode2_real::binary_versions::real_opencode2_responses_replays_tool_calls_without_changing_request_bytes)' ;;
+        esac
+        case "$opencode_version:$other" in
+            'opencode v2.5.1:opencode v2.6.0'|'opencode v2.6.0:opencode v2.5.1'|\
+            'opencode v2.5.1:opencode v2.6.1'|'opencode v2.6.1:opencode v2.5.1'|\
+            'opencode v2.5.1:opencode v2.6.2'|'opencode v2.6.2:opencode v2.5.1') ;;
+            *) real_tests+=' and not test(=runner::tests_opencode2_real::binary_versions::real_opencode2_responses_image_rollback_changes_only_default_detail)' ;;
         esac
     fi
 fi

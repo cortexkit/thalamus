@@ -77,14 +77,17 @@ test("messages a restart left behind are left out, with the cut reply's tool res
 
 test("OpenCode's own notes are left out; effort markers and stored messages stay", () => {
   const note = { role: "system", content: [{ type: "text", text: "The Code Mode tool catalog has changed." }] };
+  const updatedNote = { role: "system", content: [{ type: "text", text: "Code Mode catalog updated. This catalog replaces the previous one:\n\n## Execute" }] };
   const effort = { role: "system", content: [{ type: "effort", effort: "high", previous: "low" }] };
+  const tail = { id: "u2", role: "user", content: [{ type: "text", text: "again" }] };
   const messages = fake<Message[]>([
     { id: "u1", role: "user", content: [{ type: "text", text: "hi" }] },
     effort,
     note,
-    { id: "u2", role: "user", content: [{ type: "text", text: "again" }] },
+    updatedNote,
+    tail,
   ]);
-  assert.deepEqual(withoutHostNotes(messages), [messages[0], effort, messages[3]]);
+  assert.deepEqual(withoutHostNotes(messages), [messages[0], effort, tail]);
   const clean = withoutHostNotes(messages);
   assert.equal(withoutHostNotes(clean), clean);
 });

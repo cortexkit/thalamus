@@ -144,10 +144,20 @@ fn sessions(
         })
     })?;
     let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let indexed_blobs: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='blob_ref_v2'
+         AND name='blob_ref_v2_session_seq_idx')",
+        [],
+        |r| r.get(0),
+    )?;
     // The extra row only signals another page; it does not need a title or classification.
     for row in rows.iter_mut().take(usize::from(limit)) {
         if candidate_family(row.writer_version.as_deref()).is_none() {
             row.refuse(unproven_version());
+        } else if indexed_blobs {
+            if let Some(reason) = first_blob(&tx, &row.session)? {
+                row.refuse(reason);
+            }
         }
         if row.title.is_empty() {
             row.title = first_user_text(&tx, &row.session)?
@@ -159,10 +169,9 @@ fn sessions(
     Ok(rows)
 }
 
-/// Stable OpenCode 2.4.x and 2.5.x patch releases use the native storage families whose
-/// message schemas and numbered-tag mappings Thalamus supports. Any numeric patch in either
-/// family is admitted; a prerelease or another release is refused as unproven.
-const PROVEN_RELEASES: [&str; 2] = ["2.4.", "2.5."];
+/// Thalamus knows how these stable OpenCode releases store messages and how to map their
+/// parts to the numbers the model sees. Prereleases and other versions are unproven.
+const PROVEN_RELEASES: [&str; 3] = ["2.4.", "2.5.", "2.6."];
 
 pub fn classify_native(writer_version: Option<&str>) -> Result<(), Unsupported> {
     if writer_version.is_some_and(|version| {
@@ -180,6 +189,59 @@ pub fn classify_native(writer_version: Option<&str>) -> Result<(), Unsupported> 
 
 pub(in crate::runner::import) fn unproven_version() -> Unsupported {
     Unsupported::whole_session(Code::UnprovenVersion)
+}
+
+/// A 2.6 writer can add attachments to an older chat without changing its version.
+/// Check just the first indexed message here. A missing or stale reference is not
+/// proof either way: preparation checks every message as it copies the selected chat.
+fn first_blob(conn: &rusqlite::Connection, session: &str) -> rusqlite::Result<Option<Unsupported>> {
+    let mid = conn
+        .prepare_cached(
+            "SELECT message_id FROM blob_ref_v2 INDEXED BY blob_ref_v2_session_seq_idx
+             WHERE session_id=?1 ORDER BY seq LIMIT 1",
+        )?
+        .query_row([session], |r| r.get::<_, String>(0))
+        .optional()?;
+    let Some(mid) = mid else {
+        return Ok(None);
+    };
+    let mut query = conn.prepare_cached(
+        "SELECT data FROM session_message WHERE session_id=?1 AND id=?2
+         UNION ALL SELECT data FROM session_part WHERE session_id=?1 AND message_id=?2 AND type='tool'",
+    )?;
+    let mut rows = query.query((session, &mid))?;
+    while let Some(row) = rows.next()? {
+        let data: String = row.get(0)?;
+        if serde_json::from_str::<Value>(&data).is_ok_and(|value| references_blob(&value)) {
+            return Ok(Some(blob_refusal(mid)));
+        }
+    }
+    Ok(None)
+}
+
+pub(in crate::runner::import) fn references_blob(value: &Value) -> bool {
+    let files = |items: &Value| {
+        items.as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["uri"]
+                    .as_str()
+                    .is_some_and(|uri| uri.starts_with("media:"))
+            })
+        })
+    };
+    let tool = |part: &Value| files(&part["state"]["content"]);
+    files(&value["files"])
+        || tool(value)
+        || value["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(tool))
+}
+
+pub(in crate::runner::import) fn blob_refusal(id: String) -> Unsupported {
+    Unsupported {
+        code: Code::OpenCodeMediaBlob,
+        entry: Some(id),
+    }
 }
 
 #[derive(Clone, Copy)]
