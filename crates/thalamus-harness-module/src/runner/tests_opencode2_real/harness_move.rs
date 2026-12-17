@@ -351,7 +351,8 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     let claude_version = real_claude_version();
     assert!(matches!(
         claude_version,
-        "2.1.350"
+        "2.1.351"
+            | "2.1.350"
             | "2.1.349"
             | "2.1.348"
             | "2.1.347"

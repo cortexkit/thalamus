@@ -1076,7 +1076,14 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
     );
     if matches!(
         super::real_claude_version(),
-        "2.1.337" | "2.1.341" | "2.1.346" | "2.1.347" | "2.1.348" | "2.1.349" | "2.1.350"
+        "2.1.337"
+            | "2.1.341"
+            | "2.1.346"
+            | "2.1.347"
+            | "2.1.348"
+            | "2.1.349"
+            | "2.1.350"
+            | "2.1.351"
     ) {
         use crate::claude_code::journal::{restart_continuation::CONTINUE, Journal};
         use crate::runner::store::harness_content::ContentLocator;
