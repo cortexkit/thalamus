@@ -40,6 +40,7 @@ pub(crate) fn write_sample(dir: impl AsRef<std::path::Path>, name: &str, row: &V
 /// session `native` of `harness`, read back whole from a fresh runner and payer store.
 pub(crate) async fn intake_row(report: &Value, harness: &str, native: &str) -> Value {
     use crate::payer::report::{Read, Report};
+    use crate::StoreAssembly;
     let Read::Billing(read) = Report::read(report) else {
         panic!("not a billing report: {report}");
     };
