@@ -29,6 +29,10 @@ enum Fallback {
 /// claustrum-auth's provider for the Gemini API used with an API key, on OpenCode 2 and Pi.
 pub const GOOGLE_PLATFORM: &str = "google-platform";
 
+/// OpenAI and Anthropic API-key providers use the same names in the host and in routing.
+pub const OPENAI_PLATFORM: &str = "openai-platform";
+pub const ANTHROPIC_PLATFORM: &str = "anthropic-platform";
+
 /// Every harness-local provider name the runner translates.
 pub const ALIASES: &[Alias] = &[
     // openai-auth registers ChatGPT-login models on Pi as `openai-codex`; Pi's own `openai`

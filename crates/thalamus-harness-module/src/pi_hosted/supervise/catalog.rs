@@ -820,4 +820,55 @@ mod tests {
             .unwrap()
             .success());
     }
+
+    #[tokio::test]
+    async fn paid_platform_pi_catalog_lists_exact_ids_and_preserves_existing_provider_rules() {
+        let rows = vec![
+            json!({"provider":"anthropic-platform", "id":"shared"}),
+            json!({"provider":"anthropic", "id":"shared"}),
+            json!({"provider":"openai-codex", "id":"shared"}),
+            json!({"provider":"openai-platform", "id":"shared"}),
+            json!({"provider":"openai-platform", "id":"paid-only"}),
+            json!({"provider":"openai-platform", "id":"paid-only"}),
+            json!({"provider":"openai-platform", "id":""}),
+            json!({"provider":"google-platform", "id":"gemini"}),
+        ];
+        let fixture = crate::runner::stand_in::fixture_for(HARNESS);
+        fixture
+            .runner
+            .serves
+            .replace(HARNESS, Some(entries(&rows).unwrap()));
+        let mut unbound = crate::runner::stand_in::owner();
+        unbound.identity.harness.clear();
+        unbound.identity.session.clear();
+        let raw = fixture
+            .runner
+            .dispatch(
+                &unbound,
+                br#"{"method":"role.describe","params":{"serves":true}}"#,
+            )
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            reply["serves"]["harnesses"][HARNESS],
+            json!([
+                {"provider":"anthropic", "models":"all"},
+                {"provider":"anthropic-platform", "models":["shared"]},
+                {"provider":"google", "models":["gemini"]},
+                {"provider":"openai", "models":["shared"]},
+                {"provider":"openai-platform", "models":["paid-only", "shared"]}
+            ])
+        );
+        let rows: Vec<_> = (0..=crate::runner::serves::MAX_MODEL_IDS)
+            .map(|index| json!({"provider":"anthropic-platform", "id": format!("model-{index}")}))
+            .collect();
+        assert_eq!(
+            entries(&rows).unwrap_err(),
+            "Pi's model catalog exceeds the serves limit"
+        );
+        if std::env::var_os("THALAMUS_RECORD_PLATFORM_SERVES").is_some() {
+            println!("PLATFORM_SERVES_PI_SYNTHETIC {raw}");
+        }
+    }
 }

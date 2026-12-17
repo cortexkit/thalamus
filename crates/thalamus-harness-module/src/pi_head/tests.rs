@@ -1649,3 +1649,63 @@ async fn a_steer_waiting_in_a_running_turn_still_holds_the_next_run() {
     assert_eq!(receipt(&f, "steer").state, ReceiptState::HandedToHost);
     assert_eq!(f.pi.kinds(), ["get_state", "steer"]);
 }
+#[test]
+fn paid_platform_pi_model_route_requires_the_exact_provider_with_the_shared_id() {
+    let pairs = [
+        ("openai-platform", "openai-responses", "openai.responses"),
+        (
+            "anthropic-platform",
+            "anthropic-messages",
+            "anthropic.messages",
+        ),
+        (
+            "openai-codex",
+            "openai-codex-responses",
+            "openai.chatgpt_responses",
+        ),
+        ("anthropic", "anthropic-messages", "anthropic-messages"),
+    ];
+    for (has_paid, has_subscriptions) in
+        [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let included = |index| {
+            if index < 2 {
+                has_paid
+            } else {
+                has_subscriptions
+            }
+        };
+        let rows: Vec<_> = pairs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| included(*index))
+            .map(|(_, (provider, api, _))| serde_json::json!({"provider": provider, "id": "shared", "api": api}))
+            .collect();
+        for (index, (provider, _, wire)) in pairs.iter().enumerate() {
+            let model = crate::management::OpenModel {
+                provider: if *provider == "openai-codex" {
+                    "openai"
+                } else {
+                    provider
+                }
+                .into(),
+                id: "shared".into(),
+            };
+            assert_eq!(
+                super::pi_model_route(&rows, &model).as_deref(),
+                included(index).then_some(*wire),
+                "{rows:?} {model:?}"
+            );
+        }
+    }
+    // Pi's legacy API provider keeps its native API string, even with the same API.
+    let legacy = crate::management::OpenModel {
+        provider: "openai".into(),
+        id: "shared".into(),
+    };
+    let rows = [serde_json::json!({"provider":"openai", "id":"shared", "api":"openai-responses"})];
+    assert_eq!(
+        super::pi_model_route(&rows, &legacy).as_deref(),
+        Some("openai-responses")
+    );
+}

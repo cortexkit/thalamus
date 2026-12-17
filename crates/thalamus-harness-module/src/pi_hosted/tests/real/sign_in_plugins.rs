@@ -530,6 +530,80 @@ const GEMINI: &str = "apikey:google";
 const GEMINI_KEY: &str = "gemini-vault-fixture-key";
 const GEMINI_MODEL: &str = "gemini-platform-fixture";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi 1.10.0 (PI_BIN), Node and python3"]
+async fn real_hosted_pi_paid_platform_serves_lists_the_exact_catalog_models() {
+    let rig = rig_with_commit("012345678".into()).await;
+    std::fs::remove_file(rig.home.join(".pi/agent/settings.json")).unwrap();
+    std::fs::remove_file(rig.data.join("hosted-heads/demo.json")).unwrap();
+    let agent = crate::pi_hosted::sessions::prepare_agent(&rig.data, None).unwrap();
+    let mut models = probe_models(rig.mock.1);
+    let template = models["providers"]["probe"].clone();
+    for (provider, api, extra) in [
+        ("openai-platform", "openai-responses", "openai-fixture"),
+        (
+            "anthropic-platform",
+            "anthropic-messages",
+            "anthropic-fixture",
+        ),
+    ] {
+        let mut entry = template.clone();
+        entry["api"] = json!(api);
+        entry["models"].as_array_mut().unwrap().truncate(2);
+        for (index, id) in ["shared-fixture", extra].into_iter().enumerate() {
+            entry["models"][index]["id"] = json!(id);
+            entry["models"][index]["name"] = json!(id);
+        }
+        models["providers"][provider] = entry;
+    }
+    std::fs::write(agent.join("models.json"), models.to_string()).unwrap();
+
+    let runner = open_tests::runner(&rig.f);
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    // An explicit plugin list selects hosted catalog discovery instead of the legacy
+    // Anthropic-only advertisement. No sign-in plugins are needed for models.json.
+    settings.hosted.plugins = Some(vec![]);
+    let hosted =
+        crate::pi_hosted::supervise::start_with_catalog(settings, Some(runner.serves.clone()));
+    let mut unbound = crate::runner::stand_in::owner();
+    unbound.identity.harness.clear();
+    unbound.identity.session.clear();
+    let request = br#"{"method":"role.describe","params":{"serves":true}}"#;
+    let described = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let raw = runner.dispatch(&unbound, request).await.unwrap();
+            let answer: Value = serde_json::from_str(&raw).unwrap();
+            if answer["serves"]["harnesses"]["pi"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["provider"] == "probe"))
+            {
+                break (raw, answer);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    hosted.shutdown().await;
+    let (raw, answer) = described.unwrap_or_else(|_| {
+        panic!(
+            "Pi must publish its paid model catalog; Pi stderr: {}",
+            std::fs::read_to_string(&rig.stderr).unwrap_or_default()
+        );
+    });
+    assert_eq!(
+        answer["serves"]["harnesses"]["pi"],
+        json!([
+            {"provider":"anthropic", "models":"all"},
+            {"provider":"anthropic-platform", "models":["anthropic-fixture", "shared-fixture"]},
+            {"provider":"openai-platform", "models":["openai-fixture", "shared-fixture"]},
+            {"provider":"probe", "models":["probe", "probe-alt", "probe-think"]},
+        ])
+    );
+    if std::env::var_os("THALAMUS_RECORD_PLATFORM_SERVES").is_some() {
+        println!("PLATFORM_SERVES_PI {raw}");
+    }
+}
+
 /// claustrum-auth's Pi package, or with `THALAMUS_TEST_PI_GOOGLE_PLATFORM_PACKAGE` unset a
 /// stand-in that registers `google-platform` with one Gemini API model and the fixture key,
 /// placed under `folder`.

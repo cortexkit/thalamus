@@ -612,7 +612,8 @@ mod relay {
         let mut anthropic = Client::connect(&relay.launch(), "anthropic-auth").await;
         for outside in [
             "chatgpt:openai",
-            "apikey:anthropic-platform",
+            "apikey:anthropic",
+            "apikey:openai",
             "github_app:example-app",
             "no:such",
         ] {
@@ -660,6 +661,46 @@ mod relay {
                 .iter()
                 .all(|method| method == "credential.list_scoped"),
             "{methods:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn paid_keys_and_subscriptions_use_only_the_requested_selector_in_their_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let cases = [
+            ("claustrum-auth", "apikey:openai", "chatgpt:openai"),
+            ("claustrum-auth", "apikey:anthropic", "oauth:anthropic"),
+            ("openai-auth", "chatgpt:openai", "apikey:openai"),
+            ("anthropic-auth", "oauth:anthropic", "apikey:anthropic"),
+        ];
+        for (plugin, own, other) in cases {
+            let mut client = Client::connect(&relay.launch(), plugin).await;
+            let get = "credential.get_scoped";
+            assert_eq!(
+                client.call(get, json!({"credential_id": other})).await,
+                Ok(NOT_FOUND.into()),
+                "{plugin}: {other}"
+            );
+            assert_eq!(
+                client.call(get, json!({"credential_id": own})).await,
+                Ok(stand_in::receipt(own)),
+                "{plugin}: {own}"
+            );
+        }
+        let requests = vault.sent(Service::Claustrum, "credential.get_scoped");
+        let selectors: Vec<_> = requests
+            .iter()
+            .map(|request| request["params"]["credential_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            selectors,
+            [
+                "apikey:openai",
+                "apikey:anthropic",
+                "chatgpt:openai",
+                "oauth:anthropic"
+            ]
         );
     }
 

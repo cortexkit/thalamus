@@ -95,6 +95,13 @@ models. It can publish a partial list at that point if a catalog read succeeded,
 retry a failed read later. The answer's `generation` changes whenever a list does. A
 describe without the flag is unchanged.
 
+On OpenCode 2 and Pi, `openai-platform` and `anthropic-platform` are paid API-key
+providers registered by claustrum-auth. Each advertises only the model IDs the host
+reports under that name. Routing keeps the provider names distinct from ChatGPT
+(`openai`) and Claude (`anthropic`) subscriptions even when they share a model ID; it
+does not fall back between them. Paid routes use `openai.responses` (Pi API
+`openai-responses`) and `anthropic.messages` (Pi API `anthropic-messages`), respectively.
+
 Legacy queue records persisted by older builds keep their original host handoff;
 promoting one still answers `delivered`, never resending words that may already have
 reached the host. This compatibility edge lasts only while those old sends wait across

@@ -2597,14 +2597,17 @@ impl PiHeadHost {
 }
 
 fn pi_model_route(models: &[Value], model: &OpenModel) -> Option<String> {
-    crate::runner::pi_model::available(models, &model.provider, &model.id).map(|found| {
-        match found["api"].as_str() {
-            Some("openai-codex-responses") => "openai.chatgpt_responses",
-            Some(api) => api,
-            None => "pi",
-        }
-        .to_owned()
-    })
+    use crate::runner::provider_names::{ANTHROPIC_PLATFORM, OPENAI_PLATFORM};
+
+    let found = crate::runner::pi_model::available(models, &model.provider, &model.id)?;
+    let wire = match (model.provider.as_str(), found["api"].as_str()) {
+        (OPENAI_PLATFORM, Some("openai-responses")) => "openai.responses",
+        (ANTHROPIC_PLATFORM, Some("anthropic-messages")) => "anthropic.messages",
+        (_, Some("openai-codex-responses")) => "openai.chatgpt_responses",
+        (_, Some(api)) => api,
+        (_, None) => "pi",
+    };
+    Some(wire.to_owned())
 }
 
 #[async_trait]
