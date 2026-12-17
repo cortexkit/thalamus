@@ -79,6 +79,27 @@ impl Transport for Fusiform {
 }
 
 #[tokio::test]
+async fn catalog_reads_and_caches_host_aliases_under_the_fleet_name() {
+    let transport = Arc::new(Fusiform::default());
+    *transport.fact.lock().unwrap() = Some(true);
+    *transport.preserved_reasoning.lock().unwrap() = Some(true);
+    let catalog = Catalog::new(transport.clone());
+    for (alias, fleet, model) in [
+        ("openai-codex", "openai", "gpt-test"),
+        ("google-platform", "google", "gemini-test"),
+    ] {
+        assert!(catalog.supports(alias, model).await);
+        assert_eq!(catalog.preserved(fleet, model), Some(true));
+        assert!(catalog.supports(fleet, model).await);
+        assert_eq!(catalog.cached(alias, model), Some(true));
+    }
+    let calls = transport.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["arguments"]["provider_id"], "openai");
+    assert_eq!(calls[1]["arguments"]["provider_id"], "google");
+}
+
+#[tokio::test]
 async fn uncovered_plane_counts_as_a_catalog_answer_not_an_outage() {
     use std::sync::atomic::AtomicUsize;
     use tracing::instrument::WithSubscriber;

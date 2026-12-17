@@ -323,7 +323,7 @@ fn catalog_provider<'a>(provider: &'a str, model: &str) -> &'a str {
     if provider == "google-antigravity" && model.starts_with("antigravity-") {
         "google"
     } else {
-        provider
+        super::provider_names::fleet_provider(provider)
     }
 }
 
