@@ -423,6 +423,24 @@ fn the_vault_accessor_plugin_loads_only_while_the_relay_is_on() {
 /// switched and a busy session doesn't hold the delivery back. Any other difference
 /// is a change.
 #[test]
+fn model_selection_never_sends_persistent_reasoning() {
+    let astra = OpenModel {
+        provider: "openai".into(),
+        id: "gpt-6.3-astra".into(),
+    };
+    assert!(!selectable_variant("persistent"));
+    assert!(selectable_variant("medium"));
+    assert_eq!(
+        model_ref(Some(&astra), Some("persistent")),
+        model_ref(Some(&astra), None)
+    );
+    assert_eq!(
+        model_ref(Some(&astra), Some("medium")).unwrap()["variant"],
+        "medium"
+    );
+}
+
+#[test]
 fn the_default_variant_is_the_model_without_one() {
     let model = |id: &str| OpenModel {
         provider: "probe".into(),

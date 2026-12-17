@@ -137,6 +137,11 @@ fn capture(
     let family = opencode2::classify(&tx, native, row.0.as_deref())
         .map_err(host_unavailable)?
         .ok_or_else(|| unsupported(opencode2::unproven_version()))?;
+    if let Some(reason) =
+        opencode2::media_blob(&tx, native, row.0.as_deref()).map_err(host_unavailable)?
+    {
+        return Err(unsupported(reason));
+    }
     let stamp = fingerprint(&tx, native, row).map_err(host_unavailable)?;
     let (folder, info) = tx
         .query_row("SELECT * FROM session_v2 WHERE id=?1", [native], info)
@@ -226,6 +231,8 @@ fn messages(
             let message = String::from_utf8(record(&id, &kind, &data)).map_err(internal)?;
             let hydrated = hosts
                 .hydrate_opencode(&message, &parts)
+                .map_err(|_| unreadable(Some(id.clone())))?;
+            let hydrated = crate::agent_streams::records::portable_row(&hydrated)
                 .map_err(|_| unreadable(Some(id.clone())))?;
             let value: Value = serde_json::from_str(&hydrated).map_err(|_| unreadable(Some(id)))?;
             if !rows.is_empty() {

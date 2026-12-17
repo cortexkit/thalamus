@@ -312,11 +312,14 @@ impl Records {
         write(b",\"messages\":[")?;
         let mut first = true;
         self.visit(&mut 0, usize::MAX, |payload| {
-            check(payload)?;
+            let raw =
+                std::str::from_utf8(payload).map_err(|why| stage::malformed(why.to_string()))?;
+            let row = crate::agent_streams::records::portable_row(raw)
+                .map_err(|why| stage::malformed(why.to_string()))?;
             if !std::mem::replace(&mut first, false) {
                 write(b",")?;
             }
-            write(payload)
+            write(row.as_bytes())
         })?;
         write(b"],\"location\":")?;
         write(

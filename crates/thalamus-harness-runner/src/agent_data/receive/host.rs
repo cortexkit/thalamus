@@ -183,7 +183,9 @@ pub(super) async fn verify(
                 let actual = rows.next().expect("one comparison per server row");
                 let expected = std::str::from_utf8(expected)
                     .map_err(|why| stage::malformed(why.to_string()))?;
-                if !same_message(expected, actual.get())
+                let expected = crate::agent_streams::records::portable_row(expected)
+                    .map_err(|why| stage::malformed(why.to_string()))?;
+                if !same_message(&expected, actual.get())
                     .map_err(|why| stage::malformed(why.to_string()))?
                 {
                     return Err(mismatch(

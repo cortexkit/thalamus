@@ -3426,10 +3426,15 @@ pub(crate) use crate::runner::store::entry_codec::opencode2_protocol::message_id
 /// with the plan's on every request, so its own instructions never reach the model.
 pub(crate) const DEFAULT_AGENT: &str = "build";
 
+fn selectable_variant(variant: &str) -> bool {
+    // Persistent reasoning adds host reminders and a deadline to the request.
+    variant != "persistent"
+}
+
 fn model_ref(model: Option<&OpenModel>, variant: Option<&str>) -> Option<Value> {
     let model = model?;
     let mut reference = json!({"providerID": model.provider, "id": model.id});
-    if let Some(variant) = variant {
+    if let Some(variant) = variant.filter(|variant| selectable_variant(variant)) {
         reference["variant"] = json!(variant);
     }
     Some(reference)
@@ -3817,6 +3822,10 @@ impl Host for Opencode2Host {
                 provider: provider.into(),
                 id: model.into(),
             })
+    }
+
+    fn selects_variant(&self, _model: &OpenModel, variant: &str) -> bool {
+        selectable_variant(variant)
     }
 
     /// A model the server lists for `directory` can be selected there: the server lists

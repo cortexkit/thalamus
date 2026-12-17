@@ -146,6 +146,8 @@ fn sessions(
     for row in rows.iter_mut().take(usize::from(limit)) {
         if classify(&tx, &row.session, row.writer_version.as_deref())?.is_none() {
             row.refuse(unproven_version());
+        } else if let Some(reason) = media_blob(&tx, &row.session, row.writer_version.as_deref())? {
+            row.refuse(reason);
         }
         if row.title.is_empty() {
             row.title = first_user_text(&tx, &row.session)?
@@ -157,10 +159,9 @@ fn sessions(
     Ok(rows)
 }
 
-/// Stable OpenCode 2.4.x and 2.5.x patch releases use the native storage families whose
-/// message schemas and numbered-tag mappings Thalamus supports. Any numeric patch in either
-/// family is admitted; a prerelease or another release is refused as unproven.
-const PROVEN_RELEASES: [&str; 2] = ["2.4.", "2.5."];
+/// Thalamus knows how these stable OpenCode releases store messages and how to map their
+/// parts to the numbers the model sees. Prereleases and other versions are unproven.
+const PROVEN_RELEASES: [&str; 3] = ["2.4.", "2.5.", "2.6."];
 
 pub fn classify_native(writer_version: Option<&str>) -> Result<(), Unsupported> {
     if writer_version.is_some_and(|version| {
@@ -178,6 +179,42 @@ pub fn classify_native(writer_version: Option<&str>) -> Result<(), Unsupported> 
 
 pub(in crate::runner::import) fn unproven_version() -> Unsupported {
     Unsupported::whole_session(Code::UnprovenVersion)
+}
+
+/// A session copied without its blob store cannot replay a `media:` attachment. Look
+/// at the stored URIs, not the blob index: orphaned blob records and text that merely
+/// mentions a reference do not prevent import.
+pub(in crate::runner::import) fn media_blob(
+    conn: &rusqlite::Connection,
+    session: &str,
+    writer_version: Option<&str>,
+) -> rusqlite::Result<Option<Unsupported>> {
+    // The creation version doesn't change when 2.6 appends to an older chat.
+    if !writer_version.is_some_and(|version| version.starts_with("2.6."))
+        && !conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='blob_ref_v2')",
+        )?.query_row([], |row| row.get::<_, bool>(0))?
+    {
+        return Ok(None);
+    }
+    let mid = conn.prepare_cached("SELECT id FROM (
+        SELECT message.id AS id FROM session_message AS message, json_tree(
+            CASE WHEN instr(message.data, 'media:') > 0 AND json_valid(message.data) THEN message.data END
+        ) AS node WHERE message.session_id = ?1 AND message.type IN ('user','assistant','compaction')
+          AND node.key = 'uri' AND node.type = 'text'
+          AND node.atom GLOB 'media:*' AND (
+            node.path GLOB '$.files[[]*[]]' OR node.path GLOB '$.content[[]*[]].state.content[[]*[]]'
+          )
+        UNION ALL
+        SELECT part.message_id FROM session_part AS part, json_tree(
+            CASE WHEN instr(part.data, 'media:') > 0 AND json_valid(part.data) THEN part.data END
+        ) AS node WHERE part.session_id = ?1 AND part.type = 'tool' AND node.key = 'uri'
+          AND node.type = 'text' AND node.atom GLOB 'media:*' AND node.path GLOB '$.state.content[[]*[]]'
+    ) LIMIT 1")?.query_row([session], |row| row.get::<_, String>(0)).optional()?;
+    Ok(mid.map(|id| Unsupported {
+        code: Code::OpenCodeMediaBlob,
+        entry: Some(id),
+    }))
 }
 
 #[derive(Clone, Copy)]

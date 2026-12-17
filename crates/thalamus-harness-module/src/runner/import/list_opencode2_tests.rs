@@ -17,7 +17,7 @@ const SCHEMA: &str = "
         ('main_b', NULL, NULL, '/work/b', 2, 200, '2.3.2'),
         ('pre', NULL, 'Prerelease', '/work/c', 3, 199, '2.4.6-alpha'),
         ('null', NULL, 'Unknown', '/work/d', 4, 198, NULL),
-        ('future', NULL, 'Future', '/work/e', 5, 197, '2.6.0'),
+        ('future', NULL, 'Future', '/work/e', 5, 197, '2.7.0'),
         ('child', 'main_a', 'Child', '/work/f', 6, 201, '2.4.6');
     INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES
         ('u1', 'main_a', 'user', 1, 1, 1, 'not json'),
@@ -28,7 +28,7 @@ const SCHEMA: &str = "
 
 #[test]
 fn import_list_opencode_classifies_by_proven_release() {
-    for version in ["2.4.0", "2.4.6", "2.5.0", "2.5.12"] {
+    for version in ["2.4.0", "2.4.6", "2.5.0", "2.5.12", "2.6.0", "2.6.9"] {
         assert!(classify_native(Some(version)).is_ok(), "{version}");
     }
     for version in [
@@ -36,7 +36,8 @@ fn import_list_opencode_classifies_by_proven_release() {
         Some("2.3.2"),
         Some("2.4.6-alpha"),
         Some("2.5."),
-        Some("2.6.0"),
+        Some("2.6.0-beta"),
+        Some("2.7.0"),
     ] {
         assert!(classify_native(version).is_err(), "{version:?}");
     }

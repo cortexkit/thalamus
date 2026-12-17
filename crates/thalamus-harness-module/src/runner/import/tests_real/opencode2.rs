@@ -165,14 +165,25 @@ impl SourceServer {
     }
 
     async fn write_turn(&self, session: &str) -> (String, Vec<Value>) {
+        self.write_prompt(session, "THINK_USAGE", None).await
+    }
+
+    async fn write_prompt(
+        &self,
+        session: &str,
+        prompt: &str,
+        files: Option<Value>,
+    ) -> (String, Vec<Value>) {
         let mid = crate::opencode2::message_id();
+        let mut body = json!({"id":mid,"text":prompt,"delivery":"queue"});
+        if let Some(files) = files {
+            body["files"] = files;
+        }
         let accepted = self
             .curl(
                 "POST",
                 &format!("/api/session/{session}/prompt"),
-                Some(&json!({
-                    "id":mid,"text":"THINK_USAGE","delivery":"queue",
-                })),
+                Some(&body),
             )
             .unwrap();
         let rows = tokio::time::timeout(Duration::from_secs(20), async {
@@ -501,4 +512,95 @@ async fn real_opencode2_imports_inline_parts_unchanged() {
     ) {
         scenario(&source, true).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.6.0 in THALAMUS_OPENCODE2_BIN and the holder image"]
+async fn real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal() {
+    let Some(source) = isolated("runner::import::tests_real::opencode2::real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal", "XDG_DATA_HOME") else { return };
+    let binary = fs::canonicalize(std::env::var_os("THALAMUS_OPENCODE2_BIN").unwrap()).unwrap();
+    let mut rig = Rig::new(binary.clone());
+    rig.config.providers["provider"]["probe"]["npm"] = json!("@ai-sdk/anthropic");
+    let folder = rig.root.path().join("project");
+    fs::create_dir(&folder).unwrap();
+    let clean = "ses_signed_source";
+    let with_blob = "ses_blob_source";
+    let mut providers = rig.config.providers.clone();
+    providers["experimental"] = json!({"media_blob":true});
+    let source_server = SourceServer::start(&binary, &source, &folder, false, &providers).await;
+    source_server.seed(&folder, clean, vec![]);
+    source_server.seed(&folder, with_blob, vec![]);
+    let (asked, source_rows) = source_server
+        .write_prompt(clean, "THINK_SIGNED:PORTABLE", None)
+        .await;
+    let reply = source_rows
+        .iter()
+        .find(|r| r["type"] == "assistant")
+        .unwrap();
+    let mid = reply["id"].as_str().unwrap();
+    assert!(reply.to_string().contains("SIG_PORTABLE"), "{reply}");
+    let (blob_mid, _) = source_server
+        .write_prompt(
+            with_blob,
+            "Keep the image",
+            Some(json!([{
+                "mime":"image/png","name":"tiny.png","uri":format!("data:image/png;base64,{PNG}")
+            }])),
+        )
+        .await;
+    drop(source_server);
+    // The local fixture has no sign-in packages. Add the source-store binding to the
+    // real reply after stopping the writer so the receiver must remove it to replay.
+    let db = rusqlite::Connection::open(source.join("opencode/opencode.db")).unwrap();
+    let refs: i64 = db
+        .query_row(
+            "SELECT count(*) FROM blob_ref_v2 WHERE session_id=?1",
+            [with_blob],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(refs, 1);
+    assert_eq!(db.execute("UPDATE session_message SET data=json_set(data,'$.credentialID','cred_source_fixture') WHERE id=?1", [mid]).unwrap(), 1);
+    drop(db);
+
+    let (runner, running) = rig.open().await;
+    let listed = management(
+        &runner,
+        "magic-context",
+        app::LIST_SOURCES,
+        json!({"harness":"opencode2"}),
+    )
+    .await;
+    let rejected = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session"] == with_blob)
+        .unwrap();
+    assert_eq!(
+        rejected["unsupported"],
+        json!({"code":"opencode_media_blob","entry":blob_mid})
+    );
+    let rows = [
+        Row {
+            mid: &asked,
+            numbered: &[(0, "THINK_SIGNED:PORTABLE")],
+        },
+        Row {
+            mid,
+            numbered: &[(1, "PROBE_DONE")],
+        },
+    ];
+    let (chat, _) = Chat::install_with(&runner, &folder, "opencode2", clean, &rows, 2, |session| {
+        assert_eq!(session["writer_version"], "2.6.0")
+    })
+    .await;
+    let client = running.host().running_client().await.unwrap();
+    let (landed, _) = client.messages(clean, "asc", None, 10).await.unwrap();
+    let landed = landed.iter().find(|r| r["id"] == mid).unwrap();
+    assert!(landed.get("credentialID").is_none());
+    chat.start(&runner, &rig.mc, 0, None).await;
+    let sent = chat.turn(&runner, &rig.model, "AFTER_SIGNED_IMPORT").await;
+    assert!(sent.contains("SIG_PORTABLE"), "{sent}");
+    running.shutdown().await;
 }

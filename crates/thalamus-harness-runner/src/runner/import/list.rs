@@ -36,6 +36,8 @@ pub(crate) enum Code {
     UnknownEntry,
     InvalidJournal,
     DuplicateSession,
+    #[serde(rename = "opencode_media_blob")]
+    OpenCodeMediaBlob,
     Unreadable,
 }
 

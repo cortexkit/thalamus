@@ -1114,6 +1114,77 @@ async fn import_opencode_rechecks_converted_shape_after_listing() {
 }
 
 #[tokio::test]
+async fn import_opencode_260_refuses_blob_references_by_message() {
+    let rig = Rig::new();
+    let conn = opencode_source(&rig.location);
+    conn.execute("UPDATE session_v2 SET version = '2.6.0'", [])
+        .unwrap();
+    add_oc_row(
+        &conn,
+        1,
+        "msg_ordinary",
+        "user",
+        json!({"text":"media: as plain text"}),
+        false,
+    );
+    let page = || serde_json::to_value(list(&rig.location, None, None, 1)).unwrap();
+    assert_eq!(page()["sessions"][0]["supported"], true);
+    for (case, kind, data, split) in [
+        (
+            "user-file",
+            "user",
+            json!({"files":[{"mime":"image/png","uri":"media:test"}]}),
+            false,
+        ),
+        (
+            "inline-tool",
+            "assistant",
+            json!({"content":[{"type":"tool","state":{"status":"error","content":[{"type":"file","uri":"media:test"}]}}]}),
+            false,
+        ),
+        (
+            "split-tool",
+            "assistant",
+            json!({"content":[{"type":"tool","state":{"status":"completed","content":[{"type":"file","uri":"media:test"}]}}]}),
+            true,
+        ),
+    ] {
+        add_oc_row(&conn, 2, "msg_blob", kind, data, split);
+        let detail = json!({"code":"opencode_media_blob","entry":"msg_blob"});
+        assert_eq!(page()["sessions"][0]["unsupported"], detail, "{case}");
+        let refused = rig
+            .serve(request("opencode2", OC_ID, case))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "unsupported");
+        assert_eq!(refused.detail, Some(detail));
+        conn.execute_batch(
+            "DELETE FROM session_part; DELETE FROM session_message WHERE id = 'msg_blob';",
+        )
+        .unwrap();
+    }
+    // OpenCode 2.6 can add a blob reference without changing the creation version.
+    conn.execute_batch(
+        "CREATE TABLE blob_ref_v2 (session_id TEXT, message_id TEXT);
+                        UPDATE session_v2 SET version = '2.5.1';",
+    )
+    .unwrap();
+    add_oc_row(
+        &conn,
+        2,
+        "msg_mixed",
+        "user",
+        json!({"files":[{"mime":"image/png","uri":"media:test"}]}),
+        false,
+    );
+    assert_eq!(
+        page()["sessions"][0]["unsupported"],
+        json!({"code":"opencode_media_blob","entry":"msg_mixed"})
+    );
+    assert!(rig.hosts.posted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn import_install_opencode_list_parts_match_served_entries() {
     let rig = Rig::new();
     let conn = opencode_source(&rig.location);
@@ -1136,7 +1207,7 @@ async fn import_install_opencode_list_parts_match_served_entries() {
         "msg_assistant",
         "assistant",
         json!({
-            "time":{"created":101,"completed":101}, "finish":"tool-calls", "content":[
+            "time":{"created":101,"completed":101}, "finish":"tool-calls", "credentialID":"cred_source", "content":[
                 {"type":"text","text":""},
                 {"type":"reasoning","text":"fixture reasoning","native":{"signature":"fixture signature"}},
                 {"type":"tool","id":"call_read","name":"read","state":{"status":"completed",
@@ -1172,6 +1243,11 @@ async fn import_install_opencode_list_parts_match_served_entries() {
         format!("{:x}", Sha256::digest(&bytes))
     );
     let envelope: Value = serde_json::from_str(&rig.hosts.posted.lock().unwrap()[0]).unwrap();
+    assert!(envelope["messages"][1].get("credentialID").is_none());
+    assert_eq!(
+        envelope["messages"][1]["content"][1]["native"]["signature"],
+        "fixture signature"
+    );
     rig.assert_served_parts(
         &call(),
         &reply,
