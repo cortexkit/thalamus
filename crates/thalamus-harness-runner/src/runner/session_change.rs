@@ -750,6 +750,15 @@ impl Runner {
         let Some(pending) = session.change.pending.clone() else {
             return skip("no_pending_plan");
         };
+        // A change that touches neither the tools nor the system text (one that changes
+        // only display data such as the plan's end-of-turn word) applies at the next
+        // run's start whatever its rung, as on the idle and run-start paths: applying it
+        // here would record a riding point for a change the model never sees. One that
+        // must take back plan notes the model was already sent still applies here, where
+        // the history is rebuilt without them.
+        if session.change.applies_without_reconcile(&pending) {
+            return skip("touches_no_surface");
+        }
         let meets_policy = match riding {
             Riding::View(version) => {
                 !pending.reaches_view_point(session.change.rendered_view_version())
@@ -2150,7 +2159,10 @@ impl Runner {
         session.change.replayed_notes.clear();
         session.change.reconcile = None;
         session.change.pending_since_ms = None;
-        session.change.ride_due |= surface_changed || mid_run.is_some();
+        // Only a change to the tools or the system text asks the host for a surface-change
+        // ride, mid-run or not: without one the provider would fold for a rebuild that
+        // doesn't happen.
+        session.change.ride_due |= surface_changed;
         if let Some((applied, _)) = &mid_run {
             session.change.mid_run = Some(Box::new(applied.clone()));
         }

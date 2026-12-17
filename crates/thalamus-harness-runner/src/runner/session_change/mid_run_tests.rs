@@ -214,6 +214,93 @@ async fn mid_run_applies_the_plans_turn_end_word_with_the_rest_of_it() {
     assert_eq!(session.turn_end_word.as_deref(), Some("done"));
 }
 
+/// A change that touches neither the tools nor the system text (here one that adds only
+/// the plan's `turn_end_word`) applies at the next run's start under every rung, never at
+/// a riding point inside the run that was active when it was accepted: no riding point
+/// is recorded, no surface-change ride is asked for, and no plan note is written.
+#[tokio::test]
+async fn a_word_only_change_accepted_mid_run_waits_for_the_next_run_start() {
+    for policy in [
+        rungs::IMMEDIATELY,
+        rungs::ON_PREFIX_REBUILD,
+        rungs::ON_SYSTEM_REBUILD,
+        rungs::ON_HISTORY_REBUILD,
+        ON_NEXT_VIEW,
+        cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD,
+    ] {
+        let f = fixture();
+        let run = active(&f, worker_plan()).await;
+        let before = crate::runner::session_change::surface(&run.session(&f));
+        f.runner
+            .record_request_render(&run.reference, None, Some(7))
+            .await
+            .unwrap();
+        let mut plan = worker_plan();
+        plan["turn_end_word"] = json!("sent");
+        refresh(&f, plan, policy).await;
+        let pending = run.session(&f).change.pending.unwrap();
+        assert!(pending.surfaces().is_empty(), "{policy}");
+        assert!(!pending.tools_changed, "{policy}");
+
+        // No riding point inside the run applies it.
+        for riding in [Riding::History, Riding::CacheExpired, Riding::View(8)] {
+            assert!(
+                run.apply(&f, riding).await.is_none(),
+                "{policy}: applied mid-run at {riding:?}"
+            );
+        }
+        let waiting = run.session(&f);
+        assert_eq!(waiting.baseline.applied_generation, 0, "{policy}");
+        assert_eq!(waiting.change.pending.as_ref().unwrap().generation, 1);
+        assert!(waiting.turn_end_word.is_none(), "{policy}");
+        assert!(waiting.change.mid_run.is_none(), "{policy}");
+        assert!(!waiting.change.ride_due, "{policy}");
+        assert!(waiting.change.notes.is_empty(), "{policy}");
+        assert!(run.applied_events(&f).is_empty(), "{policy}");
+
+        // The run ends; the next run's start applies it.
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&run.reference).await;
+        assert_eq!(run.session(&f).baseline.applied_generation, 0, "{policy}");
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "next", "send_id": "second"}),
+        )
+        .await
+        .unwrap();
+        f.handover_finished(&run.reference).await;
+        f.observe(&run.reference).await;
+        f.runner
+            .run_start_reconcile(
+                &run.reference,
+                Some("anthropic/claude-opus-5-5"),
+                None,
+                crate::runner::plan_notes::RunStart::Runner,
+            )
+            .await
+            .unwrap();
+        let applied = run.session(&f);
+        assert_eq!(applied.baseline.applied_generation, 1, "{policy}");
+        assert!(applied.change.pending.is_none(), "{policy}");
+        assert_eq!(applied.turn_end_word.as_deref(), Some("sent"), "{policy}");
+        assert!(applied.change.mid_run.is_none(), "{policy}");
+        assert!(!applied.change.ride_due, "{policy}");
+        assert!(applied.change.notes.is_empty(), "{policy}");
+        assert!(applied.change.noted.is_none(), "{policy}");
+        assert!(f.runner.stored_floor(&run.reference).is_none(), "{policy}");
+        let reasons: Vec<Value> = run
+            .applied_events(&f)
+            .iter()
+            .map(|event| event["reason"].clone())
+            .collect();
+        assert_eq!(reasons, [json!("no_surface")], "{policy}");
+        let after = crate::runner::session_change::surface(&applied);
+        assert_eq!(after["system_text"], before["system_text"], "{policy}");
+        assert_eq!(after["tools"], before["tools"], "{policy}");
+    }
+}
+
 #[tokio::test]
 async fn next_view_retries_the_render_with_one_durable_plan_apply() {
     let mut f = fixture();
@@ -314,6 +401,8 @@ async fn mid_run_applies_a_definition_change_without_adding_a_name() {
         "Refreshed definition."
     );
     assert!(applied.surface.get("mid_run_removed_tools").is_none());
+    // A changed definition is a changed surface: the host is asked to ride.
+    assert!(run.session(&f).change.ride_due);
 }
 
 #[tokio::test]
@@ -339,6 +428,8 @@ async fn mid_run_removing_a_sent_system_note_records_the_floor() {
     });
     assert!(run.apply(&f, Riding::History).await.is_some());
     assert!(run.session(&f).change.notes.is_empty());
+    // The tools and system text stay as they were, so no surface-change ride is due.
+    assert!(!run.session(&f).change.ride_due);
     assert_eq!(
         f.runner.stored_floor(&run.reference).unwrap().through_mid,
         STEP

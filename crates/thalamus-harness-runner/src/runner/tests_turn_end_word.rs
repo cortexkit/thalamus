@@ -8,6 +8,7 @@
 use super::*;
 use crate::runner::stand_in::{fixture_for, owner, Fixture};
 use crate::runner::tests::{send, worker_plan};
+use cortexkit_role_llm_runner::rungs;
 use std::sync::atomic::Ordering;
 
 const HARNESSES: [(&str, &str); 3] = [
@@ -443,4 +444,277 @@ async fn a_stored_record_with_the_word_reads_without_it_and_with_members_it_does
         read.change.pending.unwrap().turn_end_word.as_deref(),
         Some("done")
     );
+}
+
+/// The system text the stand-in's providers answer, the same before and after a change.
+const SYSTEM: &str = "Keep these bytes.";
+
+/// The plan prefrontal sends to roll the word out: the session's own plan with only
+/// `turn_end_word` added, so its system text, tools and modules are the same.
+fn word_only() -> Value {
+    with_word(worker_plan(), json!("sent"))
+}
+
+/// A session on `harness` admitted with the worker plan, idle after its first run.
+async fn idle_on(harness: &'static str) -> (Fixture, Binding, String) {
+    let f = in_place(harness);
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), SYSTEM.into());
+    let binding = owner_on(harness);
+    admit(&f, &binding, worker_plan()).await.unwrap();
+    let reference = binding.session_ref().unwrap();
+    f.host.answer(&f.host.only(), "answer");
+    f.observe(&reference).await;
+    (f, binding, reference)
+}
+
+/// What a run's start does on `harness`, as its host calls it before the run's first
+/// model request: OpenCode 2's plugin and Claude Code's gateway ask with the runner's
+/// own run state (`opencode2::endpoint`, `claude_code::host::run_start`), Pi's
+/// extension from `before_agent_start` (`pi_head::open`). Each then asks for the run's
+/// surface.
+async fn run_start(f: &Fixture, harness: &str, reference: &str) -> Value {
+    use super::plan_notes::{note_form, Protocol, RunStart};
+    let route = "anthropic/claude-opus-5";
+    let form = note_form(Protocol::AnthropicMessages, "claude-opus-5");
+    let start = if harness == host::PI {
+        RunStart::Host
+    } else {
+        RunStart::Runner
+    };
+    if harness == host::CLAUDE_CODE {
+        f.runner
+            .run_start_reconcile_with_thinking_mode(reference, Some(route), form, start, None)
+            .await
+            .unwrap();
+    } else {
+        f.runner
+            .run_start_reconcile(reference, Some(route), form, start)
+            .await
+            .unwrap();
+    }
+    f.runner.run_start_surface(reference).await.unwrap()
+}
+
+/// The model input the host holds or is handed: the surface's system text and tools,
+/// and the messages in its history.
+fn model_input(f: &Fixture, reference: &str) -> Value {
+    let session = f.runner.session(reference).unwrap().unwrap();
+    let surface = super::session_change::surface(&session);
+    json!({
+        "system_text": surface["system_text"],
+        "tools": surface["tools"],
+        "messages": f.host.session(|held| held.rows.clone()),
+    })
+}
+
+fn has_system_prefix(f: &Fixture, reference: &str) -> bool {
+    f.store
+        .with_read(|db| {
+            db.query_row(
+                "SELECT COUNT(*) FROM harness_runner_system WHERE session_ref=?1",
+                [reference],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap()
+        > 0
+}
+
+fn plan_applied_reasons(f: &Fixture, reference: &str) -> Vec<Value> {
+    f.runner
+        .store
+        .events_after(reference, None, 1000)
+        .unwrap()
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| event["event"] == "plan_applied")
+        .map(|event| event["reason"].clone())
+        .collect()
+}
+
+/// Accept the word-only change under `policy` (and, with `escalate`, move it to that
+/// policy with `session.refresh_policy` after accepting it under `on_history_rebuild`),
+/// then pin what happens on `harness`: nothing until the next run starts, then it
+/// applies with no plan note, no rebuild or cache-change mark, no relaunch, and the
+/// host's system text, tools and history byte for byte as before.
+async fn word_only_change(harness: &'static str, policy: &str, escalate: bool) {
+    let name = format!("{harness} {policy} escalate={escalate}");
+    let (f, binding, reference) = idle_on(harness).await;
+    // A frozen system prefix the runner keeps for the session: a rebuild would drop it.
+    f.store
+        .with_conn_fenced(|db| {
+            db.execute(
+                "INSERT INTO harness_runner_system(session_ref,lineage,model,host) VALUES (?1,'lineage','model','host')",
+                [&reference],
+            )
+        })
+        .unwrap();
+    let before = f.runner.session(&reference).unwrap().unwrap();
+    let input = model_input(&f, &reference);
+    assert_eq!(input["system_text"], SYSTEM, "{name}");
+    assert!(!input["tools"].as_array().unwrap().is_empty(), "{name}");
+    let events_before = plan_applied_reasons(&f, &reference).len();
+
+    let accepted_policy = if escalate {
+        rungs::ON_HISTORY_REBUILD
+    } else {
+        policy
+    };
+    let reply = f
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": word_only(), "policy": accepted_policy, "generation": 1}),
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("{name}: refused: {refusal:?}"));
+    assert_eq!(reply["accepted_generation"], 1, "{name}: {reply}");
+    assert_eq!(reply["applies_from_next_run"], true, "{name}: {reply}");
+    if escalate {
+        let moved = f
+            .call(
+                &binding,
+                "session.refresh_policy",
+                json!({"send_id": "escalate", "policy": policy, "generation": 1}),
+            )
+            .await
+            .unwrap_or_else(|refusal| panic!("{name}: policy refused: {refusal:?}"));
+        assert_eq!(
+            moved["pending"],
+            json!({"generation": 1, "policy": policy}),
+            "{name}: {moved}"
+        );
+    }
+
+    // Accepted, it touches no surface and waits; nothing for the model is written.
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let pending = session.change.pending.as_ref().expect("pending");
+    assert_eq!(pending.policy, policy, "{name}");
+    assert!(pending.surfaces().is_empty(), "{name}");
+    assert!(!pending.tools_changed, "{name}");
+    assert!(!pending.system_changed, "{name}");
+    assert!(pending.system_note.is_none(), "{name}");
+    assert!(pending.removed.is_empty(), "{name}");
+    assert_eq!(pending.turn_end_word.as_deref(), Some("sent"), "{name}");
+    assert_eq!(session.baseline.applied_generation, 0, "{name}");
+    assert!(session.change.notes.is_empty(), "{name}");
+    assert!(session.change.reconcile.is_none(), "{name}");
+    assert!(
+        f.runner
+            .pending_note_texts(&reference, &session.change)
+            .is_empty(),
+        "{name}: a plan note is owed"
+    );
+    let form = super::plan_notes::note_form(
+        super::plan_notes::Protocol::AnthropicMessages,
+        "claude-opus-5",
+    );
+    assert!(!f.runner.owes_plan_note(&reference, form), "{name}");
+
+    // Not idle: neither the sweep nor an idle boundary applies it, however long it waits.
+    f.clock.fetch_add(7 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    let sweep = f.runner.sweep_session(&reference).unwrap().unwrap();
+    assert!(sweep.pending_no_surface(), "{name}");
+    assert!(!sweep.change_due(), "{name}");
+    let mut guard = Some(f.runner.lock(&reference).await);
+    assert!(
+        !f.runner.apply_change(&reference, &mut guard).await.unwrap(),
+        "{name}: applied idle"
+    );
+    drop(guard);
+    let waiting = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(waiting.baseline.applied_generation, 0, "{name}");
+    assert!(waiting.turn_end_word.is_none(), "{name}");
+
+    // The next run's start applies it, offering the surface in effect, not an install.
+    let offered = run_start(&f, harness, &reference).await;
+    assert_eq!(offered["generation"], 1, "{name}: {offered}");
+    assert_ne!(offered["install"], true, "{name}: {offered}");
+    assert_eq!(offered["system_text"], input["system_text"], "{name}");
+    assert_eq!(offered["tools"], input["tools"], "{name}");
+    let applied = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(applied.baseline.applied_generation, 1, "{name}");
+    assert!(applied.change.pending.is_none(), "{name}");
+    assert_eq!(applied.turn_end_word.as_deref(), Some("sent"), "{name}");
+    // No plan note, rebuild or cache-change mark.
+    assert!(applied.change.notes.is_empty(), "{name}");
+    assert!(applied.change.noted.is_none(), "{name}");
+    assert!(applied.change.reconcile.is_none(), "{name}");
+    assert!(
+        !applied.change.ride_due,
+        "{name}: a surface-change ride is due"
+    );
+    assert!(!applied.change.flush_requested, "{name}");
+    assert!(applied.change.mid_run.is_none(), "{name}");
+    assert!(f.runner.stored_floor(&reference).is_none(), "{name}");
+    assert!(
+        has_system_prefix(&f, &reference),
+        "{name}: the system prefix was dropped"
+    );
+    assert_eq!(
+        plan_applied_reasons(&f, &reference)[events_before..],
+        [json!("no_surface")],
+        "{name}"
+    );
+    // No relaunch: the same host session, launch and registrations.
+    assert_eq!(applied.launches, before.launches, "{name}");
+    assert_eq!(applied.host, before.host, "{name}");
+    assert_eq!(applied.launch, before.launch, "{name}");
+    assert_eq!(applied.registrations, before.registrations, "{name}");
+    assert_eq!(applied.compaction, before.compaction, "{name}");
+    // The host holds and is handed byte-identical system text, tools and history.
+    assert_eq!(
+        serde_json::to_vec(&model_input(&f, &reference)).unwrap(),
+        serde_json::to_vec(&input).unwrap(),
+        "{name}"
+    );
+}
+
+/// The policies a word-only change can be sent under on `harness`: each rung its
+/// baseline lists for system text and tools, and `notes_until_rebuild` (`plan_notes`).
+async fn policies(harness: &'static str) -> Vec<String> {
+    let (f, binding, _) = idle_on(harness).await;
+    let baseline = f
+        .call(&binding, "session.baseline", json!({}))
+        .await
+        .unwrap();
+    let rungs = &baseline["baseline"]["rungs"];
+    assert_eq!(rungs["tools"], rungs["system_text"], "{harness}");
+    let mut policies: Vec<String> = serde_json::from_value(rungs["system_text"].clone()).unwrap();
+    assert!(groups_for_harness(harness).contains(&groups::PLAN_NOTES));
+    policies.push(cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD.to_owned());
+    policies
+}
+
+async fn word_only_change_on(harness: &'static str) {
+    let policies = policies(harness).await;
+    assert_eq!(policies.len(), 6, "{harness}: {policies:?}");
+    for policy in &policies {
+        word_only_change(harness, policy, false).await;
+    }
+    for policy in [
+        rungs::IMMEDIATELY,
+        cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD,
+    ] {
+        word_only_change(harness, policy, true).await;
+    }
+}
+
+#[tokio::test]
+async fn a_word_only_change_applies_at_the_next_run_start_unseen_on_opencode2() {
+    word_only_change_on(host::OPENCODE2).await;
+}
+
+#[tokio::test]
+async fn a_word_only_change_applies_at_the_next_run_start_unseen_on_pi() {
+    word_only_change_on(host::PI).await;
+}
+
+#[tokio::test]
+async fn a_word_only_change_applies_at_the_next_run_start_unseen_on_claude_code() {
+    word_only_change_on(host::CLAUDE_CODE).await;
 }
