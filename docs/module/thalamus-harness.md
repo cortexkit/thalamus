@@ -176,6 +176,8 @@ A declared session makes the billing reader wait up to ten minutes for each requ
 
 OpenCode 2. Groups the settings for how CortexKit runs OpenCode 2 sessions.
 
+The Settings screen shows the other OpenCode 2 settings only while `/opencode2/enabled` is true. Hiding them does not remove their saved values.
+
 Default: OpenCode 2 is enabled, quick-question tools are on, a kept server may drain for up to 10 minutes, worker sessions share the usual server, providers are chosen automatically, and no extra environment variables are set. Takes effect at module restart.
 
 ### `/opencode2/enabled`
@@ -230,6 +232,8 @@ Names that select executable code, belong to the host launcher, look like creden
 
 Pi. Groups the settings for how CortexKit runs Pi sessions.
 
+The Settings screen shows the other Pi settings only while `/pi/enabled` is true. Hiding them does not remove their saved values.
+
 Default: Pi is enabled, quick-question tools are on, a kept Pi process may drain for up to 10 minutes, at most six on-demand Pi processes run at once, an idle one stops after two minutes, and no extra environment variables are set. Takes effect at module restart.
 
 ### `/pi/enabled`
@@ -283,6 +287,8 @@ The same names and values are refused as for OpenCode 2. In addition, `PATH`, `H
 ### `/claude_code`
 
 Claude Code. Groups the settings for how CortexKit runs Claude Code sessions.
+
+The Settings screen shows the quick-question tools setting only while `/claude_code/enabled` is true. Hiding it does not remove its saved value.
 
 Default: Claude Code is enabled and quick-question tools are on. Takes effect at module restart.
 

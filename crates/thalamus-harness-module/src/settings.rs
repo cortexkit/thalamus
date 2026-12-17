@@ -315,6 +315,34 @@ pub(crate) fn schema() -> Value {
         Settings::schema(),
         "Thalamus (Third-Party Harnesses) settings.",
     );
+    for (host, fields) in [
+        (
+            "opencode2",
+            &[
+                "worker_server",
+                "fork_tools",
+                "drain_max_minutes",
+                "enabled_providers",
+                "env",
+            ][..],
+        ),
+        (
+            "pi",
+            &[
+                "fork_tools",
+                "drain_max_minutes",
+                "sessions_max",
+                "idle_stop_minutes",
+                "env",
+            ][..],
+        ),
+        ("claude_code", &["fork_tools"][..]),
+    ] {
+        for field in fields {
+            schema["properties"][host]["properties"][field]["x-ck-shown-when"] =
+                json!({"setting": format!("/{host}/enabled"), "equals": true});
+        }
+    }
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema
 }

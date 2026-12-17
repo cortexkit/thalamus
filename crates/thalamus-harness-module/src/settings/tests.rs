@@ -1,6 +1,55 @@
 use super::*;
 
 #[test]
+fn host_settings_visibility_has_exact_conditions() {
+    fn collect(node: &Value, path: &str, found: &mut BTreeMap<String, Value>) {
+        match node {
+            Value::Object(object) => {
+                for (key, value) in object {
+                    if key == "x-ck-shown-when" {
+                        found.insert(path.to_owned(), value.clone());
+                    } else {
+                        collect(value, &pointer(path, key), found);
+                    }
+                }
+            }
+            Value::Array(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    collect(value, &pointer(path, &index.to_string()), found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut found = BTreeMap::new();
+    collect(&schema(), "", &mut found);
+    let expected = [
+        ("opencode2", "worker_server"),
+        ("opencode2", "fork_tools"),
+        ("opencode2", "drain_max_minutes"),
+        ("opencode2", "enabled_providers"),
+        ("opencode2", "env"),
+        ("pi", "fork_tools"),
+        ("pi", "drain_max_minutes"),
+        ("pi", "sessions_max"),
+        ("pi", "idle_stop_minutes"),
+        ("pi", "env"),
+        ("claude_code", "fork_tools"),
+    ]
+    .into_iter()
+    .map(|(host, field)| {
+        (
+            format!("/properties/{host}/properties/{field}"),
+            json!({"setting": format!("/{host}/enabled"), "equals": true}),
+        )
+    })
+    .collect();
+    assert_eq!(found, expected);
+    subc_config::Schema::new(schema()).unwrap();
+}
+
+#[test]
 fn pi_on_demand_limits_are_optional_positive_settings() {
     let defaults = parse(r#"{"pi":{}}"#).unwrap().pi;
     assert_eq!((defaults.sessions_max, defaults.idle_stop_minutes), (6, 2));
@@ -42,11 +91,11 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:e802117b3ba13a2bbbd95a11ad21b86c5129e3b0b14c0f604973d2c5cca6695a"
+        "sha256:331f1b0cbb149811251a30385dec30b55477002d76ccbc42ab301ae248ae0aed"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:ba86b8654186461ad1eae3cdceaa3d587573f124adb667441483c95c9be31896"
+        "sha256:0fa3505f325711c8c412e66a97d710552e9c5f9755812e7f7d228e310cb1b066"
     );
 }
 

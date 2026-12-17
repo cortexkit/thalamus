@@ -60,7 +60,11 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "advanced"
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/claude_code/enabled"
+          }
         }
       },
       "title": "Claude Code",
@@ -86,7 +90,11 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "advanced"
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/opencode2/enabled"
+          }
         },
         "enabled": {
           "default": true,
@@ -119,7 +127,11 @@
             "user"
           ],
           "x-ck-level": "advanced",
-          "x-ck-required": false
+          "x-ck-required": false,
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/opencode2/enabled"
+          }
         },
         "env": {
           "default": {},
@@ -142,7 +154,11 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "expert"
+          "x-ck-level": "expert",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/opencode2/enabled"
+          }
         },
         "fork_tools": {
           "default": true,
@@ -153,7 +169,11 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "advanced"
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/opencode2/enabled"
+          }
         },
         "worker_server": {
           "default": false,
@@ -164,7 +184,11 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "expert"
+          "x-ck-level": "expert",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/opencode2/enabled"
+          }
         }
       },
       "title": "OpenCode 2",
@@ -233,7 +257,11 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "advanced"
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/pi/enabled"
+          }
         },
         "enabled": {
           "default": true,
@@ -267,7 +295,11 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "expert"
+          "x-ck-level": "expert",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/pi/enabled"
+          }
         },
         "fork_tools": {
           "default": true,
@@ -278,7 +310,11 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "advanced"
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/pi/enabled"
+          }
         },
         "idle_stop_minutes": {
           "default": 2,
@@ -291,7 +327,11 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "advanced"
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/pi/enabled"
+          }
         },
         "sessions_max": {
           "default": 6,
@@ -304,7 +344,11 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "advanced"
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/pi/enabled"
+          }
         }
       },
       "title": "Pi",
