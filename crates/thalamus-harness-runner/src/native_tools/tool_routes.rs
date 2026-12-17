@@ -154,6 +154,9 @@ impl Lane {
                         bind: default.bind.clone(),
                         carrier: default.carrier.clone(),
                         late_results,
+                        // A routed call's frozen route records no custody declaration,
+                        // so it keeps the ordinary route close behaviour.
+                        reply_custody: false,
                     })
                 })
                 .clone()

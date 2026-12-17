@@ -690,6 +690,7 @@ impl HeadTools {
                         cancelled: Some(&cancelled),
                         upgrade: Some(&runner.daemon_upgrade),
                         late_ready: Some(late_ready),
+                        kept_restart: None,
                     },
                     args,
                 )

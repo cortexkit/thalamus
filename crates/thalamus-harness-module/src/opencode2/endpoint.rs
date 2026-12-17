@@ -2638,6 +2638,14 @@ mod tests {
         check_tools_wait_after_restart(RestartReply::ScopeEnded).await;
     }
 
+    /// A provider declaring `reply_custody` keeps a call whose route the restart closed
+    /// running, and writes its result to its feed only because the call's route opted
+    /// in. The restarted module takes it up on the one kept-host recovery path.
+    #[tokio::test(start_paused = true)]
+    async fn tools_wait_after_restart_takes_a_custody_call_result_from_the_provider() {
+        check_tools_wait_after_restart(RestartReply::Custody).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum RestartReply {
         Held,
@@ -2647,6 +2655,7 @@ mod tests {
         NoLateResults,
         RouteClosed,
         ScopeEnded,
+        Custody,
     }
 
     async fn check_tools_wait_after_restart(case: RestartReply) {
@@ -2687,6 +2696,17 @@ mod tests {
             if case != RestartReply::NoLateResults {
                 f.provider.late_results.lock().unwrap().insert("aft".into());
             }
+            if case == RestartReply::Custody {
+                f.provider
+                    .reply_custody
+                    .lock()
+                    .unwrap()
+                    .insert("aft".into());
+                f.provider.custody_results.lock().unwrap().insert(
+                    ("aft".into(), "bash".into()),
+                    json!({"content":[{"type":"text","text":"AFTER RESTART"}]}),
+                );
+            }
         }
         let withdrawal = match case {
             RestartReply::UnknownIfWithdrawn => Some("unknown_call"),
@@ -2701,7 +2721,9 @@ mod tests {
                 .insert("aft".into(), [Ok(json!({"answer":answer}))].into());
         }
         let route_close = match case {
-            RestartReply::RouteClosed => Some(subc_client_rs::RouteCloseReason::Restart),
+            RestartReply::RouteClosed | RestartReply::Custody => {
+                Some(subc_client_rs::RouteCloseReason::Restart)
+            }
             RestartReply::ScopeEnded => Some(subc_client_rs::RouteCloseReason::ScopeEnded),
             _ => None,
         };
@@ -2843,26 +2865,35 @@ mod tests {
                 .any(|(module, body)| module == "aft" && body["name"] == "late_results"));
         }
         let scope: crate::management::SessionScope = serde_json::from_str(&record.scope).unwrap();
-        let owner = match &scope.owner {
-            subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
-            other => panic!("unexpected owner: {other:?}"),
-        };
-        let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
-            "result",
-            owner,
-            &scope.scope_ref,
-            scope.epoch,
-            format!("reserved:{}", crate::MODULE_ID),
-            &record.provider_key,
-            "held-wait-finished",
-            1,
-        )
-        .with_result(json!({"content":[{"type":"text","text":"AFTER RESTART"}]}));
-        f.provider
-            .late
-            .lock()
-            .unwrap()
-            .push(serde_json::to_value(entry).unwrap());
+        if case == RestartReply::Custody {
+            assert_eq!(*f.provider.custody_opened.lock().unwrap(), ["aft"]);
+            // The call the restart cut finishes at the provider, which writes its outcome
+            // to the feed because the call's route opted into reply custody.
+            f.provider.finish_custody_calls();
+        } else {
+            let owner = match &scope.owner {
+                subc_protocol::Principal::Reserved { module_id } => {
+                    format!("reserved:{module_id}")
+                }
+                other => panic!("unexpected owner: {other:?}"),
+            };
+            let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
+                "result",
+                owner,
+                &scope.scope_ref,
+                scope.epoch,
+                format!("reserved:{}", crate::MODULE_ID),
+                &record.provider_key,
+                "held-wait-finished",
+                1,
+            )
+            .with_result(json!({"content":[{"type":"text","text":"AFTER RESTART"}]}));
+            f.provider
+                .late
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(entry).unwrap());
+        }
         let answer = if let Some(expired) = expired {
             let session = f.runner.session(&reference).unwrap().unwrap().host.unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {

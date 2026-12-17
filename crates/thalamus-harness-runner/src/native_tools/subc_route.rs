@@ -533,6 +533,14 @@ fn provider_error(body: &ErrorBody) -> Outcome {
 
 pub(super) const SESSION_CAPABILITIES: &[&str] =
     &[TOOL_RESULT_V1_CAPABILITY, HELD_REPLY_V1, CALL_YIELD_V1];
+/// A session's call route to a provider whose frozen catalog declares `reply_custody`
+/// (tool-provider §7.1) opts into it at bind, beside the session route's other opt-ins.
+pub(super) const CUSTODY_CAPABILITIES: &[&str] = &[
+    TOOL_RESULT_V1_CAPABILITY,
+    HELD_REPLY_V1,
+    CALL_YIELD_V1,
+    cortexkit_role_tool_provider::reply_custody::CAPABILITY,
+];
 pub(super) const FORK_CAPABILITIES: &[&str] = &[TOOL_RESULT_V1_CAPABILITY];
 
 pub(super) async fn open(

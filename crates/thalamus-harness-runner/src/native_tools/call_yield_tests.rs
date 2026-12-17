@@ -294,6 +294,7 @@ impl Rig {
                     record: None,
                     log: Some(log),
                     late_ready: None,
+                    kept_restart: None,
                 },
                 json!({}),
             )

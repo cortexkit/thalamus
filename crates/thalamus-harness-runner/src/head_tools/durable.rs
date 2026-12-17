@@ -961,6 +961,7 @@ impl HeadTools {
                 handed_back: Default::default(),
             });
             let (late_published, late_ready) = watch::channel(false);
+            let kept_restart = || runner.restarting_with_held_session(&sent.reference);
             let execute = async {
                 let position = runner
                     .model_tool_position(&sent.reference, &sent.key, &sent.call)
@@ -1003,6 +1004,7 @@ impl HeadTools {
                     cancelled: Some(&sent.cancelled),
                     upgrade: Some(&runner.daemon_upgrade),
                     late_ready: Some(late_ready),
+                    kept_restart: Some(&kept_restart),
                 };
                 match &sent.remote {
                     Some((provider, route)) => {

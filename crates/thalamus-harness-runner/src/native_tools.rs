@@ -387,6 +387,20 @@ pub trait Provider: Send + Sync {
         self.open_detailed(module_id, Some(bind), Some(scope)).await
     }
 
+    /// Open a session's call route that opts into `reply_custody` at bind (tool-provider
+    /// §3, §7.1): a keyed call on it keeps running when the route closes for any reason
+    /// but scope end, and its outcome is also kept on the provider's late-results feed.
+    /// The default is for stand-ins that advertise no opt-ins. A daemon-backed provider
+    /// must override it so the route-open request carries the opt-in.
+    async fn open_custody(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        self.open_detailed(module_id, bind, scope).await
+    }
+
     /// Open a fork route, which cannot accept held or yielded replies. The default
     /// is for stand-ins that advertise no opt-ins. A daemon-backed provider must
     /// override it so the route-open request does not advertise support for held
@@ -667,6 +681,15 @@ impl Provider for SubcProvider {
         self.open_capabilities(module_id, bind, scope, subc_route::SESSION_CAPABILITIES)
             .await
     }
+    async fn open_custody(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        self.open_capabilities(module_id, bind, scope, subc_route::CUSTODY_CAPABILITIES)
+            .await
+    }
     async fn open_fork(
         &self,
         module_id: &str,
@@ -787,6 +810,11 @@ pub(crate) struct CallIdentity<'a> {
     pub upgrade: Option<&'a crate::runner::daemon_upgrade::Upgrade>,
     /// A late notice can follow a published unknown answer, not an abandoned wait.
     pub late_ready: Option<watch::Receiver<bool>>,
+    /// Whether this module is restarting while the call's host is kept. A route the
+    /// daemon closes for that restart then hands the call to the restarted module's
+    /// recovery (`head_tools`), so the lane doesn't wait on the call's custody entry
+    /// itself. `None` when the caller keeps no record that recovery could take up.
+    pub kept_restart: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
 }
 
 /// A call's durable record, as the lane running the call updates it.
@@ -1107,6 +1135,28 @@ pub(crate) async fn catalog_has_late_results(
                 .declares(cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS)
         })
     })
+}
+
+/// Whether a lane's call routes to `module_id` opt into `reply_custody` (tool-provider
+/// §3, §7.1): only when the frozen `catalog` declares it together with `late_results`
+/// and `call_key`, which it rests on. A declaration missing either is refused by
+/// withholding the opt-in, so the provider's tools keep their ordinary behaviour, and the
+/// refusal is logged with the provider and the missing capability.
+fn custody_opt_in(module_id: &str, catalog: &CatalogAnswer) -> bool {
+    use cortexkit_role_tool_provider::{catalog::session_capabilities, reply_custody};
+    let declared = catalog.declares(session_capabilities::REPLY_CUSTODY);
+    match reply_custody::check_dependencies(
+        declared,
+        catalog.declares(session_capabilities::LATE_RESULTS),
+        catalog.declares(session_capabilities::CALL_KEY),
+    ) {
+        Ok(()) => declared,
+        Err(refusal) => {
+            tracing::warn!(target: "native_tools", provider = module_id, refusal = %refusal.message,
+                "a tool catalog's reply_custody declaration was refused, so its calls don't opt in");
+            false
+        }
+    }
 }
 
 async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
@@ -2807,6 +2857,9 @@ struct OwnerLane {
     /// Whether the module's catalog declares `late_results`: it may settle a call later,
     /// so a call it hands back can still deliver its result ([`call_yield`]).
     late_results: bool,
+    /// Whether this lane's call routes opt into `reply_custody` (tool-provider §7.1), as
+    /// the frozen catalog allows ([`custody_opt_in`]).
+    reply_custody: bool,
 }
 
 /// A call occupies the lane until its future ends, including when a shutdown drops
@@ -3290,7 +3343,6 @@ impl OwnerLane {
             tools,
             away: context.away,
             held: Default::default(),
-            module_id,
             preset: selection.preset.clone(),
             catalog_request: catalog_request(selection),
             provider: context.provider,
@@ -3304,6 +3356,8 @@ impl OwnerLane {
             late_results: catalog.declares(
                 cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS,
             ),
+            reply_custody: custody_opt_in(&module_id, catalog),
+            module_id,
         }))
     }
 
@@ -3367,10 +3421,15 @@ impl OwnerLane {
             }
         }
         let bind = tool_bind(&session.native_id.0, Some(&self.bind));
-        let opened = self
-            .provider
-            .open_detailed(&self.module_id, Some(&bind), Some(&self.scope))
-            .await?;
+        let opened = if self.reply_custody {
+            self.provider
+                .open_custody(&self.module_id, Some(&bind), Some(&self.scope))
+                .await?
+        } else {
+            self.provider
+                .open_detailed(&self.module_id, Some(&bind), Some(&self.scope))
+                .await?
+        };
         let route = opened.route.clone();
         let (ended, ended_watch) = watch::channel(false);
         drain_pushes(opened.pushes, self.module_id.clone(), ended);
@@ -3716,10 +3775,39 @@ impl OwnerLane {
                             outcome = tool_routes::federation_outcome(outcome, pure);
                         }
                     }
-                    if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
-                        self.watch_late(&route, &session, tool, &identity, target, None);
+                    if self.custody_survives(tool, &outcome, &identity) {
+                        // The route opted into reply custody, so the provider keeps the
+                        // call running past the route's close and also writes its outcome
+                        // to its late-results feed: wait there for it, under the call's
+                        // own key and scope, until the call's reply deadline. Without it
+                        // by then the call ends unknown, as before, and its later entry
+                        // still reaches the session as a notice.
+                        tokio::select! {
+                            biased;
+                            // The request ended with its route, so a CANCEL no longer
+                            // reaches the call: it is withdrawn, as a held call is.
+                            _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target).await,
+                            late = tokio::time::timeout_at(deadline, self.await_held_result(&route, &session, call_id)) => match late {
+                                Ok(late) => {
+                                    let late = bounded(late);
+                                    match &identity.log {
+                                        Some(log) => log.late(&late),
+                                        None => self.forget_late(call_id),
+                                    }
+                                    late
+                                }
+                                Err(_) => {
+                                    self.watch_late(&route, &session, tool, &identity, target, None);
+                                    outcome
+                                }
+                            },
+                        }
+                    } else {
+                        if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+                            self.watch_late(&route, &session, tool, &identity, target, None);
+                        }
+                        outcome
                     }
-                    outcome
                 }
             }
         };
@@ -3734,6 +3822,43 @@ impl OwnerLane {
             message.push_str(&ToolRoutes::ran_on_text(&choice.value));
         }
         outcome
+    }
+    /// Whether `outcome`, the end of a call of `tool` on this lane's route, leaves the call
+    /// running at its provider with its result still to come on the late-results feed
+    /// (tool-provider §7.1): the route opted into reply custody and closed under the
+    /// keyed call for a reason other than its scope ending, and the frozen catalog doesn't
+    /// declare the tool `pure`. A close for a restart that keeps the call's host leaves
+    /// the call to the restarted module's recovery instead ([`CallIdentity::kept_restart`]).
+    fn custody_survives(
+        &self,
+        tool: &CatalogTool,
+        outcome: &Outcome,
+        identity: &CallIdentity<'_>,
+    ) -> bool {
+        use subc_client_rs::{consumer::RouteEndReason, RouteCloseReason};
+        let Outcome::OutcomeUnknown {
+            detail, route_end, ..
+        } = outcome
+        else {
+            return false;
+        };
+        let route_closed = matches!(detail["cause"].as_str(), Some("route_closed" | "transport"));
+        let scope_ended = matches!(
+            route_end,
+            Some(RouteEndReason::Daemon(RouteCloseReason::ScopeEnded))
+        );
+        let kept_restart = matches!(
+            route_end,
+            Some(RouteEndReason::Daemon(RouteCloseReason::Restart))
+        ) && identity.kept_restart.is_some_and(|kept| kept());
+        route_closed
+            && !scope_ended
+            && !kept_restart
+            && cortexkit_role_tool_provider::reply_custody::survives_route_close(
+                self.reply_custody,
+                !identity.call_key.is_empty(),
+                tool,
+            )
     }
     /// End call `call_id`, which its provider handed back on the person's steer with the
     /// held reply `reply`, on that reply's interim content. The call is never put among
@@ -3811,6 +3936,8 @@ impl OwnerLane {
 
 #[cfg(test)]
 mod call_yield_tests;
+#[cfg(test)]
+mod custody_tests;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod held_tests;
 #[cfg(any(test, feature = "test-seams"))]

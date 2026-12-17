@@ -114,6 +114,16 @@ pub struct FakeProvider {
     pub stop_session: Mutex<BTreeSet<String>>,
     /// Modules whose catalog declares the `late_results` session capability.
     pub late_results: Mutex<BTreeSet<String>>,
+    /// Modules whose catalog declares `reply_custody` with `late_results` and `call_key`
+    /// (tool-provider §7.1).
+    pub reply_custody: Mutex<BTreeSet<String>>,
+    /// Per module and tool, the result a call keeps running to when its route closes
+    /// under it. Only a call sent on a route that opted into reply custody keeps running;
+    /// its entry waits in `custody_running` until [`FakeProvider::finish_custody_calls`].
+    pub custody_results: Mutex<BTreeMap<(String, String), Value>>,
+    pub custody_running: Mutex<Vec<Value>>,
+    /// The modules of the routes opened with the `reply_custody` opt-in.
+    pub custody_opened: Mutex<Vec<String>>,
     /// Scripted `role.describe` replies for tests that exercise role discovery.
     pub role_descriptions: Mutex<BTreeMap<String, Value>>,
     learned_descriptions: Mutex<BTreeMap<String, Arc<LateResultsDeclaration>>>,
@@ -251,6 +261,13 @@ impl FakeProvider {
         tools
     }
 
+    /// The calls that kept running past their route's close finish: each one's custody
+    /// entry joins the late-results feed.
+    pub fn finish_custody_calls(&self) {
+        let finished = std::mem::take(&mut *self.custody_running.lock().unwrap());
+        self.late.lock().unwrap().extend(finished);
+    }
+
     /// Wait until the call keyed `key` was handed back by an accepted `tool.yield`.
     async fn until_handed_back(&self, key: &str) {
         loop {
@@ -378,6 +395,9 @@ struct FakeRoute {
     module: String,
     provider: Arc<FakeProvider>,
     closed: std::sync::atomic::AtomicBool,
+    /// Whether the route opted into reply custody at bind.
+    custody: bool,
+    scope: SessionScope,
 }
 
 fn digest(value: &Value) -> String {
@@ -389,6 +409,45 @@ fn default_tool_schema() -> Value {
 }
 
 impl FakeRoute {
+    /// A route that opted into reply custody closed under the call `body`: the call keeps
+    /// running at the provider, which writes its outcome to the feed when it finishes.
+    fn keep_running(&self, body: &Value) {
+        let Some(result) = body["name"].as_str().and_then(|name| {
+            self.provider
+                .custody_results
+                .lock()
+                .unwrap()
+                .get(&(self.module.clone(), name.to_owned()))
+                .cloned()
+        }) else {
+            return;
+        };
+        if !self.custody {
+            return;
+        }
+        let owner = match &self.scope.owner {
+            subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+            other => panic!("unexpected owner: {other:?}"),
+        };
+        let key = body["call_key"].as_str().unwrap();
+        let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
+            "result",
+            owner,
+            &self.scope.scope_ref,
+            self.scope.epoch,
+            format!("reserved:{}", super::hm::MODULE_ID),
+            key,
+            format!("custody-{key}"),
+            1,
+        )
+        .with_result(result);
+        self.provider
+            .custody_running
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(entry).unwrap());
+    }
+
     fn major_refusal(&self, body: &Value) -> Option<Outcome> {
         let key = (self.module.clone(), body["name"].as_str()?.to_owned());
         let version = *self.provider.tool_versions.lock().unwrap().get(&key)?;
@@ -627,6 +686,7 @@ impl Route for FakeRoute {
                 if matches!(error, Outcome::OutcomeUnknown { .. }) {
                     self.closed
                         .store(true, std::sync::atomic::Ordering::Release);
+                    self.keep_running(&body);
                 }
                 return Err(error);
             }
@@ -684,6 +744,16 @@ impl Route for FakeRoute {
             .contains(&self.module)
         {
             answer["capabilities"] = json!({"late_results": true});
+        }
+        if self
+            .provider
+            .reply_custody
+            .lock()
+            .unwrap()
+            .contains(&self.module)
+        {
+            answer["capabilities"] =
+                json!({"late_results": true, "call_key": true, "reply_custody": true});
         }
         if let Some(commands) = self.provider.commands.lock().unwrap().get(&self.module) {
             answer["user_commands"] = commands.clone();
@@ -863,8 +933,13 @@ impl Provider for ProviderHandle {
         scope: Option<&SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
         let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
-        self.open_route(module_id, bind.map(|bind| bind.session.as_str()), scope)
-            .await
+        self.open_route(
+            module_id,
+            bind.map(|bind| bind.session.as_str()),
+            scope,
+            false,
+        )
+        .await
     }
 
     async fn open_catalog(
@@ -873,9 +948,31 @@ impl Provider for ProviderHandle {
         _bind: &subc_protocol::BindIdentity,
         scope: &SessionScope,
     ) -> Result<OpenedRoute, RouteOpenError> {
-        self.open_route(module_id, None, scope)
+        self.open_route(module_id, None, scope, false)
             .await
             .map_err(Into::into)
+    }
+
+    async fn open_custody(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
+        self.0
+            .custody_opened
+            .lock()
+            .unwrap()
+            .push(module_id.to_owned());
+        self.open_route(
+            module_id,
+            bind.map(|bind| bind.session.as_str()),
+            scope,
+            true,
+        )
+        .await
+        .map_err(Into::into)
     }
 }
 
@@ -885,6 +982,7 @@ impl ProviderHandle {
         module_id: &str,
         dispatch_session: Option<&str>,
         scope: &SessionScope,
+        custody: bool,
     ) -> Result<OpenedRoute, Outcome> {
         if !self.0.unrecorded.load(std::sync::atomic::Ordering::Relaxed) {
             self.0.opened.lock().unwrap().push((
@@ -905,6 +1003,8 @@ impl ProviderHandle {
                 module: module_id.to_owned(),
                 provider: self.0.clone(),
                 closed: Default::default(),
+                custody,
+                scope: scope.clone(),
             }),
             pushes,
         })

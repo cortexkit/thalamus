@@ -44,6 +44,7 @@ impl Lane {
                 cancelled: None,
                 upgrade: None,
                 late_ready: None,
+                kept_restart: None,
             },
             args,
         )
