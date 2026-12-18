@@ -137,7 +137,7 @@ fn tool_result_intake_keeps_inclusive_line_and_byte_boundaries() {
             format!("{crlf_lines}y"),
             Some(crlf_lines),
             Some(ResultCut::new(1, 1)),
-            "[The runner cut this result: 1 more lines (1 bytes) were left out.]",
+            "[The runner cut this result: 1 more line (1 bytes) was left out.]",
         ),
         (
             format!("{}é", "x".repeat(51_199)),
@@ -177,7 +177,7 @@ fn tool_result_intake_keeps_a_provider_note_and_images_but_drops_later_unknown_p
     assert_eq!(
         completed(intake.outcome),
         json!({"content":[provider_note, unknown, text, image,
-            {"type":"text","text":"[The runner cut this result: 1 more lines (17 bytes) were left out.]"}]})
+            {"type":"text","text":"[The runner cut this result: 1 more line (17 bytes) was left out.]"}]})
     );
 }
 
