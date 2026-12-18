@@ -56,7 +56,7 @@ async fn reply_method_admission_and_read_opt_in_follow_declaration() {
     ] {
         let f = fixture_for(harness);
         let binding = binding_on(harness);
-        let enabled = declare_reply_method() && harness != host::ANTIGRAVITY;
+        let enabled = harness != host::ANTIGRAVITY;
         let described = f.call(&binding, "role.describe", json!({})).await.unwrap();
         let contract = cortexkit_role_llm_runner::describe::check_describe(&described).unwrap();
         assert_eq!(
@@ -181,8 +181,7 @@ fn seed_reader_rows(f: &Fixture, binding: &Binding) {
             for (mid, role, text, run_id) in ENTRIES {
                 append_reader_row(tx, &session, mid, role, text, run_id)?;
             }
-            // Store an old run and two stamped runs even with the declaration disabled,
-            // to exercise a strict reader contacting a build with the feature switched off.
+            // An old run stays unstamped even alongside newer runs with known methods.
             for (id, method) in [
                 ("old-run", None),
                 ("say-run", Some("say")),
@@ -267,22 +266,20 @@ fn finish_reader_run(f: &Fixture, reference: &str) {
 }
 
 #[tokio::test]
-async fn reply_method_reader_captures_and_strict_legacy_gate() {
+async fn reply_method_reader_captures_and_plain_read_compatibility() {
     for harness in [host::OPENCODE2, host::PI, host::CLAUDE_CODE] {
-        let enabled = declare_reply_method();
         let f = fixture_for(harness);
         let binding = binding_on(harness);
         let reference = binding.session_ref().unwrap();
         f.host.in_place.store(true, Ordering::SeqCst);
         let mut params = send("first prompt", "synthetic-admission");
-        params["plan"] = method_plan(worker_plan(), enabled.then_some("say"));
+        params["plan"] = method_plan(worker_plan(), Some("say"));
         f.call(&binding, "session.send", params).await.unwrap();
         f.handover_finished(&reference).await;
         seed_reader_rows(&f, &binding);
 
         let sample = |name, value: &Value| {
-            let mode = if enabled { "" } else { "-legacy" };
-            capture(&format!("{harness}-{name}{mode}.json"), value);
+            capture(&format!("{harness}-{name}.json"), value);
         };
         sample(
             "role-describe",
@@ -296,7 +293,7 @@ async fn reply_method_reader_captures_and_strict_legacy_gate() {
             .unwrap()
             .iter()
             .all(|e| e.get("reply_method").is_none()));
-        if enabled {
+        {
             let opt_in = json!({"limit":100,"include_reply_method":true});
             let stamped_wire = wire(&f, &binding, "session.read", opt_in.clone()).await;
             assert_eq!(
@@ -306,12 +303,12 @@ async fn reply_method_reader_captures_and_strict_legacy_gate() {
                 plain_wire
             );
             let stamped: Value = serde_json::from_str(&stamped_wire).unwrap();
-            assert_read_stamps(&stamped, "messages", false, true);
+            assert_read_stamps(&stamped, "messages", false);
             sample("read-opt-in", &stamped);
             let mut descriptors = opt_in;
             descriptors["media"] = json!("descriptors");
             let stamped = reply(&f, &binding, "session.read", descriptors).await;
-            assert_read_stamps(&stamped, "messages", false, true);
+            assert_read_stamps(&stamped, "messages", false);
         }
 
         let display = reply(
@@ -321,13 +318,13 @@ async fn reply_method_reader_captures_and_strict_legacy_gate() {
             json!({"limit":100,"form":"display"}),
         )
         .await;
-        assert_read_stamps(&display, "messages", true, enabled);
+        assert_read_stamps(&display, "messages", true);
         sample("display", &display);
         let head = reply(&f, &binding, "session.head", json!({})).await;
         assert_eq!(head["last_run_state"]["run_id"], "text-run");
         assert_eq!(
             head.get("last_run_reply_method").and_then(Value::as_str),
-            enabled.then_some("text")
+            Some("text")
         );
         sample("head", &head);
         let frames = recovery_reads::LOCAL_BODIES
@@ -353,7 +350,7 @@ async fn reply_method_reader_captures_and_strict_legacy_gate() {
                 .unwrap();
             assert_eq!(
                 event["event"].get("reply_method").and_then(Value::as_str),
-                expected.filter(|_| enabled)
+                expected
             );
             assert!(event.get("reply_method").is_none());
             cortexkit_role_llm_runner::live::LiveEvent::decode_strict(&event["event"]).unwrap();
@@ -377,10 +374,10 @@ async fn reply_method_reader_captures_and_strict_legacy_gate() {
         let plan = reply(&f, &binding, "session.plan_view", json!({})).await;
         assert_eq!(
             plan.get("reply_method").and_then(Value::as_str),
-            enabled.then_some("say")
+            Some("say")
         );
         sample("plan-view-applied", &plan);
-        if enabled {
+        {
             let queued = recovery_reads::LOCAL_BODIES.scope((), f.call(&binding, "session.refresh", json!({
                 "plan":method_plan(worker_plan(), Some("text")), "generation":1, "policy":"immediately"
             }))).await.unwrap();
@@ -395,13 +392,13 @@ async fn reply_method_reader_captures_and_strict_legacy_gate() {
         assert_eq!(head["last_run_state"]["state"], "completed", "{head}");
         assert_eq!(
             head.get("last_run_reply_method").and_then(Value::as_str),
-            enabled.then_some("text")
+            Some("text")
         );
         sample("head-ended", &head);
     }
 }
 
-fn assert_read_stamps(reply: &Value, messages: &str, display: bool, enabled: bool) {
+fn assert_read_stamps(reply: &Value, messages: &str, display: bool) {
     let rows = reply[messages].as_array().unwrap();
     for (mid, _, _, _) in ENTRIES {
         let entry = rows
@@ -410,8 +407,8 @@ fn assert_read_stamps(reply: &Value, messages: &str, display: bool, enabled: boo
             .unwrap_or_else(|| panic!("missing {mid}: {reply}"));
         let shown = if display { &entry["row"] } else { entry };
         let method = match mid {
-            "reader-say" if enabled => Some("say"),
-            "reader-text" if enabled => Some("text"),
+            "reader-say" => Some("say"),
+            "reader-text" => Some("text"),
             _ => None,
         };
         assert_eq!(
@@ -428,9 +425,6 @@ async fn reply_method_claude_code_mid_run_capture() {
     use crate::bridge::shim_v4::{EventBatch, WindowIngest};
     use session_change::Riding;
 
-    if !declare_reply_method() {
-        return;
-    }
     let f = fixture_for(host::CLAUDE_CODE);
     let binding = binding_on(host::CLAUDE_CODE);
     let reference = binding.session_ref().unwrap();

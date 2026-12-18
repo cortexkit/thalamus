@@ -1163,9 +1163,7 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     }
     if group == groups::REPLY_METHOD {
         let groups = groups_for_harness(harness);
-        return declare_reply_method()
-            && groups.contains(&groups::PLANS)
-            && groups.contains(&groups::PLAN_VIEW);
+        return groups.contains(&groups::PLANS) && groups.contains(&groups::PLAN_VIEW);
     }
     groups_for_harness(harness).contains(&group)
 }
@@ -1201,18 +1199,6 @@ fn block_order_declared(harness: &str, enabled: bool) -> bool {
     }
     let groups = groups_for_harness(harness);
     groups.contains(&groups::LIVE_EVENTS) && groups.contains(&groups::READ_DISPLAY_FACTS)
-}
-
-// Keep strict readers on the old wire shape until they accept the new members
-// and the live change event.
-const DECLARE_REPLY_METHOD: bool = false;
-
-fn declare_reply_method() -> bool {
-    #[cfg(feature = "test-support")]
-    if std::env::var_os("THALAMUS_TEST_REPLY_METHOD").as_deref() == Some("1".as_ref()) {
-        return true;
-    }
-    DECLARE_REPLY_METHOD
 }
 
 fn declared_host_groups_with_block_order(harness: &str, enabled: bool) -> Vec<&'static str> {

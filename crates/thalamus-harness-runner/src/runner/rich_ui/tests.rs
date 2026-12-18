@@ -168,9 +168,6 @@ async fn refresh_plan(f: &Fixture, generation: u64, next: Value, text: &str, pla
 async fn reply_method_pending_plan_does_not_lend_its_method_with_its_rich_ui_stamp() {
     use crate::runner::tests_reply_method::method_plan;
 
-    if !crate::runner::declare_reply_method() {
-        return;
-    }
     let f = fixture();
     set_stamp(&f, stamp('a'));
     f.provider

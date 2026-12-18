@@ -21,9 +21,6 @@ async fn queue(f: &Fixture, generation: u64, method: Option<&str>, stamp: Option
 
 #[tokio::test]
 async fn reply_method_and_end_word_without_a_surface_change_wait_for_the_next_run() {
-    if !crate::runner::declare_reply_method() {
-        return;
-    }
     let f = fixture();
     let admitted = method_plan(worker_plan(), Some("say"));
     let run = active(&f, admitted.clone()).await;
@@ -57,9 +54,6 @@ async fn reply_method_and_end_word_without_a_surface_change_wait_for_the_next_ru
 async fn reply_method_mid_run_change_and_clear_at_the_cursor_without_rewriting_rows() {
     use crate::bridge::shim_v4::{EventBatch, WindowIngest};
 
-    if !crate::runner::declare_reply_method() {
-        return;
-    }
     let mut f = fixture();
     set_stamp(&f, Some('a'));
     f.host.held.store(true, Ordering::SeqCst);
