@@ -9,25 +9,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Cargo builds the probe and the harness executable from the same source tree.
-/// Refuse to guess if the runner's activation declaration changes shape.
+/// The probe and the harness executable link the same runner crate.
 pub(super) fn enabled() -> bool {
-    let source = include_str!(
-        "../../../../crates/thalamus-harness-runner/src/native_tools/result_intake.rs"
-    );
-    let mut constants = source
-        .lines()
-        .filter_map(|line| line.strip_prefix("pub(crate) const CUT_TOOL_RESULTS: bool = "));
-    let value = match constants.next() {
-        Some("true;") => true,
-        Some("false;") => false,
-        other => panic!("expected a literal CUT_TOOL_RESULTS declaration, got {other:?}"),
-    };
-    assert!(
-        constants.next().is_none(),
-        "duplicate CUT_TOOL_RESULTS declaration"
-    );
-    value
+    thalamus_harness_module::native_tools::EXPECT_RESULT_CUT
 }
 
 #[derive(Clone, PartialEq, Eq)]

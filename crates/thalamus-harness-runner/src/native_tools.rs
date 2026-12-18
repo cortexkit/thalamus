@@ -588,8 +588,9 @@ pub mod tool_routes;
 pub use result_intake::Intake;
 use result_intake::{Format, Policy, TerminalReply};
 
-/// Module tests check the compiled policy, independently of the answer they receive.
-#[cfg(feature = "test-seams")]
+/// Module tests and the conformance adapter check the compiled policy independently
+/// of the tool answer they receive.
+#[cfg(any(feature = "test-seams", feature = "test-support"))]
 pub const EXPECT_RESULT_CUT: bool = result_intake::CUT_TOOL_RESULTS;
 
 /// The reason a provider's reply holds the call, when the reply is a held reply
