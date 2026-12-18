@@ -43,6 +43,31 @@ fn legacy_tool_result_keeps_the_old_inclusive_byte_limit_and_refusal_text() {
 }
 
 #[test]
+fn legacy_tool_result_cut_keeps_error_and_other_members() {
+    let body = json!({
+        "content":[{"type":"text","text":"x".repeat(51_201)}],
+        "structuredContent":{"keep":"data"},
+        "result":{"content":[{"type":"text","text":"not an envelope"}]},
+        "isError":true,
+        "errorCode":"tool_failed",
+        "future":{"keep":true},
+    });
+    let intake = policy(true, Format::Legacy).payload(body.clone());
+    assert_eq!(intake.cut, Some(ResultCut::new(0, 204)));
+    let result = completed(intake.outcome);
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["errorCode"], body["errorCode"]);
+    assert_eq!(result["structuredContent"], body["structuredContent"]);
+    assert_eq!(result["result"], body["result"]);
+    assert_eq!(result["future"], body["future"]);
+    assert_eq!(result["content"][0]["text"].as_str().unwrap().len(), 51_200);
+    assert_eq!(
+        result["content"][1]["text"],
+        "[The runner cut this result: 0 more lines (204 bytes) were left out.]"
+    );
+}
+
+#[test]
 fn tool_result_dispatch_requires_both_declarations_not_the_shape() {
     let body = json!({"content":[{"type":"text","text":"x"}], "structuredContent":{"blob":"x".repeat(60_000)}});
     let unknown = ResultFormat::from("future/v2".to_owned());
@@ -60,7 +85,7 @@ fn tool_result_dispatch_requires_both_declarations_not_the_shape() {
             } else {
                 assert!(intake.cut.is_some());
                 assert_eq!(output["content"][0]["text"].as_str().unwrap().len(), 51_200);
-                assert!(output.get("structuredContent").is_none());
+                assert_eq!(output["structuredContent"], body["structuredContent"]);
                 assert!(output.get("output").is_none());
             }
         }

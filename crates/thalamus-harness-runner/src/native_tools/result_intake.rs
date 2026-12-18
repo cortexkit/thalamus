@@ -112,7 +112,20 @@ impl Policy {
             }
             cut
         } else if let Some((shortened, cut)) = limit::cut_legacy(&result) {
-            result = json!(shortened);
+            let mut shortened = json!(shortened);
+            if let (Some(original), Some(shortened_object)) =
+                (result.as_object(), shortened.as_object_mut())
+            {
+                // The legacy cutter returns the model-facing content without the rest of
+                // the provider's envelope. Restore members it did not change, but keep its
+                // shortened value for every member it returned.
+                for (key, value) in original {
+                    shortened_object
+                        .entry(key.clone())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+            result = shortened;
             Some(cut)
         } else {
             None
