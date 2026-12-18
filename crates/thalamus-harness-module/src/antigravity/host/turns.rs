@@ -1,5 +1,7 @@
 use super::*;
 use crate::bridge::shim_v4::{Batch, EventBatch, Message, Step, StepFacts};
+use cortexkit_role_llm_runner::live::tool_outcomes;
+use std::collections::HashMap;
 use std::time::Duration;
 use thalamus_harness::ledger::HostDeliveryMetadata;
 use tokio::sync::{mpsc, Notify};
@@ -29,6 +31,7 @@ pub(super) struct Turn {
     sent: Notify,
     interrupting: AtomicBool,
     landed: AtomicBool,
+    tool_mids: Mutex<HashMap<String, String>>,
     outcome: Mutex<Option<TurnOutcome>>,
 }
 
@@ -221,6 +224,7 @@ impl AntigravityHost {
             sent: Notify::new(),
             interrupting: AtomicBool::new(false),
             landed: AtomicBool::new(false),
+            tool_mids: Mutex::default(),
             outcome: Mutex::new(None),
         });
         *current = Some(turn.clone());
@@ -439,6 +443,7 @@ impl AntigravityHost {
             let count = page.len();
             let mut finished = Vec::new();
             let mut step_facts = Vec::new();
+            let mut tool_steps = Vec::new();
             for (idx, body) in page {
                 if turn
                     .as_ref()
@@ -467,6 +472,7 @@ impl AntigravityHost {
                     {
                         break;
                     }
+                    tool_steps.extend(stored_tools(&body));
                 }
                 if submit_active && body["kind"] == "tool" {
                     if let Some(submit_step) = tools::stored_submit(&session.journal, idx, &body)? {
@@ -502,6 +508,22 @@ impl AntigravityHost {
             runner
                 .batch_read_at(&session.reference, batch, mark)
                 .await?;
+            if let Some(turn) = turn.as_ref().filter(|_| !tool_steps.is_empty()) {
+                // Once the assistant message is indexed, the subscription can read
+                // the call's name and arguments from it even if ACP was early.
+                let frames = tool_frames(&mut turn.tool_mids.lock().unwrap(), tool_steps);
+                if !frames.is_empty() {
+                    let _ = runner
+                        .ingest_events(
+                            &session.reference,
+                            EventBatch {
+                                batch: frames,
+                                gap: false,
+                            },
+                        )
+                        .await;
+                }
+            }
             if took < history::PAGE || took < count {
                 break;
             }
@@ -562,8 +584,19 @@ impl AntigravityHost {
     }
 
     async fn publish_update(&self, session: &Session, update: Value) {
+        if update["sessionUpdate"] == "tool_call"
+            || (update["sessionUpdate"] == "tool_call_update"
+                && matches!(update["status"].as_str(), Some("completed" | "failed")))
+        {
+            // ACP gives the call ID, not its assistant message ID. Prompt a journal
+            // read now; the normal poll will retry if the agent has not stored it yet.
+            if let Err(error) = self.sync(session).await {
+                tracing::debug!(target:"antigravity", %error, "Antigravity tool step is not ready");
+            }
+            return;
+        }
         let Some(runner) = self.runner() else { return };
-        let Some(event) = live_event(&session.journal, &update) else {
+        let Some(event) = live_event(&update) else {
             return;
         };
         let _ = runner
@@ -636,7 +669,7 @@ fn failed(reason: &str) -> TurnEnding {
     )))
 }
 
-fn live_event(journal: &history::Journal, update: &Value) -> Option<Value> {
+fn live_event(update: &Value) -> Option<Value> {
     match update["sessionUpdate"].as_str()? {
         kind @ ("agent_message_chunk" | "agent_thought_chunk") => {
             let mid = update["messageId"].as_str()?;
@@ -650,30 +683,109 @@ fn live_event(journal: &history::Journal, update: &Value) -> Option<Value> {
                 json!({"type":event_type,"mid":mid,"part":"0","delta":update["content"]["text"].as_str()?}),
             )
         }
-        kind @ ("tool_call" | "tool_call_update") => {
-            let id = update["toolCallId"].as_str()?;
-            let rows = journal.newest(history::PAGE).ok()?;
-            let (idx, _) = rows.iter().rev().find(|(_, row)| {
-                row["parts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|part| part["functionCall"]["id"] == id)
-            })?;
-            let mid = history::mid(*idx);
-            match (kind, update["status"].as_str()) {
-                ("tool_call", _) => Some(
-                    json!({"type":"tool_started","mid":mid,"tool_call_id":id,"tool_name":update["name"]}),
-                ),
-                (_, Some(state @ ("completed" | "failed"))) => {
-                    let output_bytes = update["rawOutput"].as_str().map_or(0, str::len);
-                    Some(
-                        json!({"type":"tool_finished","mid":mid,"tool_call_id":id,"outcome":state,"output_bytes":output_bytes}),
-                    )
-                }
-                _ => None,
-            }
-        }
         _ => None,
+    }
+}
+
+enum StoredTool {
+    Call {
+        mid: String,
+        id: String,
+    },
+    Result {
+        id: String,
+        outcome: &'static str,
+        output_bytes: usize,
+    },
+}
+
+fn stored_tools(row: &Value) -> impl Iterator<Item = StoredTool> + '_ {
+    row["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| {
+            if let Some(call) = part.get("functionCall") {
+                return Some(StoredTool::Call {
+                    mid: row["id"].as_str()?.to_owned(),
+                    id: call["id"].as_str()?.to_owned(),
+                });
+            }
+            let result = part.get("functionResponse")?;
+            let response = &result["response"];
+            let (outcome, content) = if let Some(error) = response["error"].as_str() {
+                (tool_outcomes::ERROR, error)
+            } else {
+                (tool_outcomes::OK, response["output"].as_str()?)
+            };
+            Some(StoredTool::Result {
+                id: result["id"].as_str()?.to_owned(),
+                outcome,
+                output_bytes: content.len(),
+            })
+        })
+}
+
+fn tool_frames(mids: &mut HashMap<String, String>, tools: Vec<StoredTool>) -> Vec<Value> {
+    tools
+        .into_iter()
+        .filter_map(|tool| {
+            let event = match tool {
+                StoredTool::Call { mid, id } => {
+                    mids.insert(id.clone(), mid.clone());
+                    json!({"type":"tool_started","mid":mid,"tool_call_id":id})
+                }
+                StoredTool::Result {
+                    id,
+                    outcome,
+                    output_bytes,
+                } => {
+                    let mid = mids.remove(&id)?;
+                    json!({"type":"tool_finished","mid":mid,"tool_call_id":id,
+                        "outcome":outcome,"output_bytes":output_bytes})
+                }
+            };
+            Some(json!({"kind":"control","role":"assistant","event":event}))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_tool_frames_join_stored_calls_and_measure_result_content() {
+        let mut mids = HashMap::new();
+        let assistant = json!({"id":"step-7","parts":[
+            {"text":"Running two tools."},
+            {"functionCall":{"id":"a","name":"mcp_thalamus_echo","args":{}}},
+            {"functionCall":{"id":"b","name":"mcp_thalamus_echo","args":{}}},
+        ]});
+        assert_eq!(
+            tool_frames(&mut mids, stored_tools(&assistant).collect()),
+            [
+                json!({"kind":"control","role":"assistant","event":{
+                    "type":"tool_started","mid":"step-7","tool_call_id":"a"}}),
+                json!({"kind":"control","role":"assistant","event":{
+                    "type":"tool_started","mid":"step-7","tool_call_id":"b"}}),
+            ]
+        );
+
+        for (mid, id, key, content, expected_outcome, bytes) in [
+            ("step-8", "b", "error", "échec", "error", 6),
+            ("step-9", "a", "output", "☀", "ok", 3),
+        ] {
+            let result = json!({"id":mid,"parts":[{"functionResponse":{
+                "id":id,"name":"mcp_thalamus_echo","response":{(key):content}}}]});
+            assert_eq!(
+                tool_frames(&mut mids, stored_tools(&result).collect()),
+                [json!({"kind":"control","role":"assistant","event":{
+                    "type":"tool_finished","mid":"step-7","tool_call_id":id,
+                    "outcome":expected_outcome,"output_bytes":bytes}})]
+            );
+            assert!(tool_frames(&mut mids, stored_tools(&result).collect()).is_empty());
+        }
+        assert!(mids.is_empty());
     }
 }

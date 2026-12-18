@@ -1032,7 +1032,7 @@ mod tests {
             json!([
                 {"type": "text", "part": "0", "text": "I will echo the sample text."},
                 {"type": "tool_call", "part": "1", "tool_call_id": "f4a61f17-5197-4a71-9cae-962d18a2c9e8",
-                 "name": "mcp_thalamus_echo", "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}"}
+                 "name": "echo", "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}"}
             ])
         );
         assert_eq!(tool["role"], "tool");

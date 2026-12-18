@@ -8,7 +8,7 @@ const READER: &str = "occipital";
 const PROMPT: &str = "ANTIGRAVITY_STREAMED_TOOL: Please echo the streamed text.";
 const FINAL_REPLY: &str = "The streamed echo is complete.";
 const README: &str =
-    include_str!("../../../../test-vectors/thalamus-antigravity-plain-feed-v1/README.md");
+    include_str!("../../../../test-vectors/thalamus-antigravity-plain-feed-v1.1/README.md");
 
 /// A test peer binds the caller, scope, and session as a daemon would, then reads
 /// the actual response bodies, including errors and bare stream frames.
@@ -189,6 +189,7 @@ async fn real_antigravity_records_plain_feed() {
     let history_request = request("session.history", json!({"form":"display"}));
     let history = route.answer(5, &history_request, FrameType::Response).await;
     check_turn(&frames, &history["result"], &run);
+    check_planner_tool_parts(&rig);
     route.close().await;
     module.stop().await;
 
@@ -252,7 +253,6 @@ fn check_turn(frames: &[Value], history: &Value, run: &Value) {
     assert_eq!(prompt["text"], PROMPT);
     assert_eq!(reply["text"], "I will echo the streamed text.");
     assert_eq!(call["type"], "tool_call");
-    assert_eq!(call["name"], "mcp_thalamus_echo");
     assert_eq!(result["type"], "tool_result");
     assert_eq!(result["content"], "ECHO_RECOVERED");
     let id = call["tool_call_id"]
@@ -263,6 +263,70 @@ fn check_turn(frames: &[Value], history: &Value, run: &Value) {
     assert!(
         rows.iter().all(|row| row.get("part_orders").is_none()),
         "{history}"
+    );
+
+    let mid = &rows
+        .iter()
+        .find(|row| {
+            row["row"]["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| part == *call)
+        })
+        .expect("a display row for the stored tool call")["mid"];
+    let display = |kind| {
+        let matches: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["event"]["type"] == kind)
+            .collect();
+        let [frame] = matches.as_slice() else {
+            panic!(
+                "expected one {kind} frame, got {}: {frames:#?}",
+                matches.len()
+            );
+        };
+        assert_eq!(frame["kind"], "control");
+        assert_eq!(frame["event"]["mid"], *mid);
+        assert_eq!(frame["event"]["tool_call_id"], id);
+        *frame
+    };
+    let started = display("tool_started");
+    let finished = display("tool_finished");
+    assert_eq!(call["name"], "echo");
+    assert_eq!(started["event"]["name"], call["name"]);
+    assert_eq!(started["event"]["arguments"], call["arguments"]);
+    assert_eq!(started["event"]["arguments_truncated"], false);
+    assert_eq!(finished["event"]["outcome"], "ok");
+    assert_eq!(
+        finished["event"]["output_bytes"],
+        result["content"].as_str().unwrap().len()
+    );
+    assert!(started["seq"].as_u64().unwrap() < finished["seq"].as_u64().unwrap());
+}
+
+fn check_planner_tool_parts(rig: &Rig) {
+    let requests = planners_from(rig, 0);
+    let last = requests.last().expect("a planner request after the tool");
+    let parts: Vec<_> = last["contents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
+        .filter(|part| part.get("functionCall").is_some() || part.get("functionResponse").is_some())
+        .cloned()
+        .collect();
+    // The plan name is for readers only. Replay must keep the original MCP
+    // call and result names, arguments, result content and thought signature.
+    assert_eq!(
+        parts,
+        [
+            json!({"functionCall":{"name":"mcp_thalamus_echo",
+                "args":{"text":"streamed text","toolSummary":"Echo text"}},
+                "thoughtSignature":"YWd5U2lnRWNobw=="}),
+            json!({"functionResponse":{"name":"mcp_thalamus_echo",
+                "response":{"output":"ECHO_RECOVERED"}}}),
+        ]
     );
 }
 

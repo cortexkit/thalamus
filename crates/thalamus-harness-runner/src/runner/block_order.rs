@@ -102,7 +102,9 @@ pub(super) fn project(
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE => {
             display::anthropic_messages(message, limits)
         }
-        crate::compaction::GEMINI_SERIALIZER_PROFILE => display::gemini_steps(message, limits),
+        crate::compaction::GEMINI_SERIALIZER_PROFILE => {
+            store::entry_codec::gemini_display_row(message, limits)
+        }
         _ => display::opencode_aisdk(message, limits),
     }
 }

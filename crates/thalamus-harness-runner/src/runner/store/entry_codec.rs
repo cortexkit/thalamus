@@ -8,6 +8,8 @@ pub mod opencode2_protocol;
 pub mod pi;
 pub mod pi_delivery;
 
+pub(crate) use gemini::display_row as gemini_display_row;
+
 pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
 pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
 

@@ -3,6 +3,7 @@ use crate::runner::descriptor::{self, Described};
 use crate::runner::media::StoredPart;
 use crate::runner::usage::EntryFacts;
 use cortexkit_role_llm_runner::content_digest::content_digest;
+use cortexkit_role_llm_runner::display;
 use serde_json::Value;
 
 pub(super) struct Gemini;
@@ -15,9 +16,28 @@ fn calls(value: &Value) -> impl Iterator<Item = &Value> {
     parts(value).filter_map(|part| part.get("functionCall"))
 }
 
+// The prefix identifies Antigravity's private MCP server. Strip it from reader
+// projections, not from the native calls that the planner receives on replay.
+fn plan_name(name: &str) -> &str {
+    name.strip_prefix("mcp_thalamus_")
+        .filter(|name| !name.is_empty())
+        .unwrap_or(name)
+}
+
+pub(crate) fn display_row(
+    value: &Value,
+    limits: Option<&display::Limits>,
+) -> Result<display::DisplayRow, display::ProjectionError> {
+    let mut row = display::gemini_steps(value, limits)?;
+    for call in row.tool_calls_mut() {
+        call.name = plan_name(&call.name).to_owned();
+    }
+    Ok(row)
+}
+
 fn tool_ref(value: &Value, call: &Value) -> Option<ToolCallRef> {
     Some(ToolCallRef {
-        name: call["name"].as_str()?.to_owned(),
+        name: plan_name(call["name"].as_str()?).to_owned(),
         input: call.get("args")?.clone(),
         call_key: Some(format!(
             "{}/{}",
@@ -146,8 +166,8 @@ mod tests {
     #[test]
     fn gemini_counts_numbered_parts_without_counting_a_separate_tool_result() {
         let prompt = json!({"id":"step-0","role":"user","parts":[{"text":"image"},{"inlineData":{"mimeType":"image/png","data":"AA=="}}]});
-        let model = json!({"id":"step-1","role":"model","parts":[{"text":"checking","thoughtSignature":"/g=="},{"functionCall":{"id":"arrow","name":"echo","args":{"text":"hi"}},"thoughtSignature":"/w=="}]});
-        let result = json!({"id":"step-2","role":"user","parts":[{"functionResponse":{"id":"arrow","name":"echo","response":{"error":"denied"}}}]});
+        let model = json!({"id":"step-1","role":"model","parts":[{"text":"checking","thoughtSignature":"/g=="},{"functionCall":{"id":"arrow","name":"mcp_thalamus_echo","args":{"text":"hi"}},"thoughtSignature":"/w=="}]});
+        let result = json!({"id":"step-2","role":"user","parts":[{"functionResponse":{"id":"arrow","name":"mcp_thalamus_echo","response":{"error":"denied"}}}]});
 
         // The image and separate response do not take numbers; the call holds the result's number.
         assert_eq!(Gemini.numbered_parts(&prompt, "step-0", 0), Some(1));
@@ -158,6 +178,7 @@ mod tests {
             ["/parts/0/functionResponse/response"]
         );
         let call = Gemini.tool_call(&model, "arrow").unwrap();
+        assert_eq!(call.name, "echo");
         assert_eq!(call.input, json!({"text":"hi"}));
         assert_eq!(call.call_key.as_deref(), Some("step-1/arrow"));
     }
