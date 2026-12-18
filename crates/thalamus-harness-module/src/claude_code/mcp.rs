@@ -197,6 +197,18 @@ pub struct Server {
     /// does ([`Server::abort_calls`]).
     #[cfg(test)]
     runs: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    /// For tests: holds `tools/list` answers ([`Server::hold_tool_lists`]).
+    #[cfg(test)]
+    list_hold: Arc<ListHold>,
+}
+
+/// For tests: while `held` is true, every `tools/list` answer waits, so a test sees what a
+/// client does before its tools are listed. `waiting` counts the requests held so far.
+#[cfg(test)]
+#[derive(Default)]
+struct ListHold {
+    held: tokio::sync::watch::Sender<bool>,
+    waiting: AtomicU64,
 }
 
 /// A session the server serves.
@@ -214,9 +226,16 @@ struct Admitted {
     /// How many times the session's tool list was served, so a change's sender can tell
     /// that Claude Code asked for it again ([`Server::list_changed`]).
     listed: tokio::sync::watch::Sender<u64>,
+    /// When the tool list was last served ([`Server::listed_on_connections`]).
+    last_listed: Mutex<Option<tokio::time::Instant>>,
+    /// How many `initialize` requests were answered under the token: one for each MCP
+    /// connection the client opened ([`Server::listed_on_connections`]).
+    initialized: AtomicU64,
     /// The server's list of the tasks running calls ([`Server::abort_calls`]).
     #[cfg(test)]
     runs: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    #[cfg(test)]
+    list_hold: Arc<ListHold>,
 }
 
 #[derive(Default)]
@@ -344,8 +363,12 @@ impl Server {
             calls: Mutex::default(),
             events: Mutex::default(),
             listed: tokio::sync::watch::Sender::new(0),
+            last_listed: Mutex::default(),
+            initialized: AtomicU64::new(0),
             #[cfg(test)]
             runs: self.runs.clone(),
+            #[cfg(test)]
+            list_hold: self.list_hold.clone(),
         });
         {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
@@ -437,6 +460,49 @@ impl Server {
         })
         .await
         .unwrap_or(false)
+    }
+
+    /// Wait up to `wait` until the client given `token` has had its tool list served on
+    /// every MCP connection it initialized, and on at least `connections` of them (a client
+    /// can list on one connection before it opens the next). Answers when the list was last
+    /// served, or `None` when the token isn't served or `wait` passed first. A connection
+    /// whose list was refused keeps the wait going.
+    pub async fn listed_on_connections(
+        &self,
+        token: &str,
+        connections: u64,
+        wait: Duration,
+    ) -> Option<tokio::time::Instant> {
+        let admitted = self.admitted(token)?;
+        let mut listed = admitted.listed.subscribe();
+        // Another `initialize` only raises the count to reach, so the answer can change
+        // only when a list is served, which wakes this wait.
+        tokio::time::timeout(
+            wait,
+            listed.wait_for(|count| {
+                *count >= connections && *count >= admitted.initialized.load(Ordering::Acquire)
+            }),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let last = *admitted
+            .last_listed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        last
+    }
+
+    /// For tests: while `held`, every `tools/list` answer waits; releasing answers them.
+    #[cfg(test)]
+    pub(crate) fn hold_tool_lists(&self, held: bool) {
+        self.list_hold.held.send_replace(held);
+    }
+
+    /// For tests: how many `tools/list` requests were held so far.
+    #[cfg(test)]
+    pub(crate) fn held_tool_lists(&self) -> u64 {
+        self.list_hold.waiting.load(Ordering::Acquire)
     }
 
     /// Keep `old` admissions reachable for [`Self::release`] while their calls run;
@@ -783,12 +849,27 @@ impl Admitted {
             ));
         }
         match method {
-            "initialize" => json_response(&rpc_result(&id, initialize(&params))),
+            "initialize" => {
+                self.initialized.fetch_add(1, Ordering::AcqRel);
+                json_response(&rpc_result(&id, initialize(&params)))
+            }
             "ping" => json_response(&rpc_result(&id, json!({}))),
             "tools/list" => match self.tools.list().await {
                 Ok(tools) => {
+                    #[cfg(test)]
+                    if *self.list_hold.held.borrow() {
+                        self.list_hold.waiting.fetch_add(1, Ordering::AcqRel);
+                        let _ = self
+                            .list_hold
+                            .held
+                            .subscribe()
+                            .wait_for(|held| !*held)
+                            .await;
+                    }
                     let tools: Vec<Value> = tools.iter().filter_map(listed).collect();
                     let answer = json_response(&rpc_result(&id, json!({"tools": tools})));
+                    *self.last_listed.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(tokio::time::Instant::now());
                     self.listed.send_modify(|count| *count += 1);
                     answer
                 }

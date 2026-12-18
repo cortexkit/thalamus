@@ -563,6 +563,67 @@ async fn a_session_is_told_on_its_event_stream_that_its_tools_changed() {
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
+/// A client's tools count as listed once every MCP connection it initialized has had the
+/// list served, and at least as many as the caller names: a client can list on one
+/// connection before it opens the next. The answer is when the list was last served.
+#[tokio::test]
+async fn tools_count_as_listed_once_every_connection_had_the_list() {
+    let served = serve().await;
+    let token = served
+        .server
+        .admit("s1", Fake::new(vec![echo_tool()], None, json!({})));
+    let url = &served.listener.url;
+    let short = Duration::from_millis(300);
+    let listed = |connections| {
+        served
+            .server
+            .listed_on_connections(&token, connections, short)
+    };
+    assert!(listed(1).await.is_none(), "nothing was listed yet");
+
+    rpc(url, &token, "initialize", json!({})).await;
+    rpc(url, &token, "tools/list", json!({})).await;
+    assert!(listed(1).await.is_some());
+    assert!(
+        listed(2).await.is_none(),
+        "one connection listed, two named"
+    );
+
+    // A wait that runs while the second connection lists ends when that list is served.
+    rpc(url, &token, "initialize", json!({})).await;
+    let server = served.server.clone();
+    let waiting = {
+        let token = token.clone();
+        tokio::spawn(async move {
+            server
+                .listed_on_connections(&token, 2, Duration::from_secs(5))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished());
+    let before = tokio::time::Instant::now();
+    rpc(url, &token, "tools/list", json!({})).await;
+    let last = waiting.await.unwrap().expect("both connections listed");
+    assert!(last >= before && last <= tokio::time::Instant::now());
+
+    // A connection that initialized and has no list yet keeps the wait going, even past
+    // the number named.
+    rpc(url, &token, "initialize", json!({})).await;
+    assert!(
+        listed(2).await.is_none(),
+        "the third connection has no list"
+    );
+    rpc(url, &token, "tools/list", json!({})).await;
+    assert!(listed(2).await.is_some());
+
+    assert!(served
+        .server
+        .listed_on_connections("not-a-token", 1, short)
+        .await
+        .is_none());
+}
+
 #[tokio::test]
 async fn the_plans_tools_are_listed_under_their_own_names_and_schemas() {
     let served = serve().await;

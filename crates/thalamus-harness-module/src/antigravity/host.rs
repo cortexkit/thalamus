@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 use thalamus_harness::{
     contract::*,
     ledger::{DeliveryRequest, Receipt, ReceiptState, RunModel},
@@ -72,10 +73,33 @@ struct Live {
     process: AsyncMutex<Option<process::Process>>,
     gateway: Mutex<Option<GatewaySession>>,
     gate: Arc<tools::Gate>,
-    _mcp: tools::Registration,
+    mcp: tools::Registration,
+    /// Whether the agent had listed the plan's tools before this process's first prompt
+    /// ([`Live::tools_listed`]).
+    listed: AtomicBool,
     surface: Surface,
     model: RunModel,
 }
+
+/// The MCP connections the pinned agent (1.5.29) opens to the plan-tool server in each
+/// process. Its ACP front process starts one worker process at `authenticate` and another,
+/// the one that serves the session, at `session/new` or `session/resume`; each worker opens
+/// one connection. A prompt sent before both have listed the tools reaches the model
+/// without them.
+const MCP_CONNECTIONS: u64 = 2;
+/// How long after an open the agent may take to list the plan's tools before its first
+/// prompt is refused unsent. It lists them within about a second of `session/new` or
+/// `session/resume`.
+const TOOLS_LISTED_WAIT: Duration = Duration::from_secs(15);
+/// How long after the last `tools/list` answer the first prompt waits. The pinned agent
+/// needs about 40 ms after the answer before a prompt's model request carries the tools:
+/// measured offline against 1.5.29, every prompt sent 50 ms or more after the answer
+/// carried them, and most prompts sent within 20 ms did not.
+const TOOLS_SETTLE: Duration = Duration::from_millis(250);
+/// For tests: what each first prompt waited in [`Live::tools_listed`], for the agent's
+/// tool lists and then for the settle after them.
+#[cfg(test)]
+static FIRST_PROMPT_WAITS: Mutex<Vec<(Duration, Duration)>> = Mutex::new(Vec::new());
 
 struct GatewaySession {
     handle: Arc<gateway::GatewayHandle>,
@@ -323,7 +347,8 @@ impl AntigravityHost {
                 process: AsyncMutex::new(Some(process)),
                 gateway: Mutex::new(registration),
                 gate,
-                _mcp: mcp,
+                mcp,
+                listed: AtomicBool::new(false),
                 surface,
                 model: model.clone(),
             }),
@@ -339,32 +364,47 @@ impl AntigravityHost {
         let runner = self.runner().ok_or("the runner is not attached")?;
         let surface = Surface::from_record(&runner, &session.reference)?;
         let mut current = session.live.lock().await;
+        let mut reusable = None;
         if let Some(live) = current.as_ref() {
             if live.surface == surface
                 && live.model == *model
                 && live.process.lock().await.is_some()
             {
-                return Ok(live.clone());
+                reusable = Some(live.clone());
             }
         }
-        if let Some(live) = current.take() {
-            live.stop().await;
-            drop(live);
+        let live = if let Some(live) = reusable {
+            live
+        } else {
+            if let Some(live) = current.take() {
+                live.stop().await;
+                drop(live);
+            }
+            if self.closing.load(Ordering::Acquire) {
+                return Err("Antigravity host stopped".into());
+            }
+            let (_, _, live) = self
+                .start_live(
+                    &session.reference,
+                    session.launch_id,
+                    Some(session.native),
+                    surface,
+                    model,
+                    route_id,
+                )
+                .await?;
+            *current = Some(live.clone());
+            live
+        };
+        // Every open, at launch or here, starts a process whose first prompt waits for
+        // the agent to list the plan's tools. A process that never lists them is retired,
+        // so the next send starts another.
+        if let Err(error) = live.tools_listed().await {
+            if let Some(live) = current.take() {
+                live.stop().await;
+            }
+            return Err(error);
         }
-        if self.closing.load(Ordering::Acquire) {
-            return Err("Antigravity host stopped".into());
-        }
-        let (_, _, live) = self
-            .start_live(
-                &session.reference,
-                session.launch_id,
-                Some(session.native),
-                surface,
-                model,
-                route_id,
-            )
-            .await?;
-        *current = Some(live.clone());
         Ok(live)
     }
 
@@ -420,6 +460,39 @@ impl Surface {
 }
 
 impl Live {
+    /// Wait until the agent has listed the plan's tools on each of its MCP connections, and
+    /// [`TOOLS_SETTLE`] after the last list, once per process: before that, a prompt's model
+    /// request goes out without the plan's tools and nothing reports it. Refuses, with the
+    /// reason, when the agent hasn't listed them within [`TOOLS_LISTED_WAIT`].
+    async fn tools_listed(&self) -> Result<(), String> {
+        if self.listed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let started = tokio::time::Instant::now();
+        let last = self
+            .mcp
+            .server
+            .listed_on_connections(&self.mcp.token, MCP_CONNECTIONS, TOOLS_LISTED_WAIT)
+            .await
+            .ok_or_else(|| {
+                format!(
+                    "Antigravity did not list the plan's tools within {} s of opening the session; the prompt was not sent",
+                    TOOLS_LISTED_WAIT.as_secs()
+                )
+            })?;
+        #[cfg(test)]
+        let listed = tokio::time::Instant::now();
+        tokio::time::sleep_until(last + TOOLS_SETTLE).await;
+        #[cfg(test)]
+        FIRST_PROMPT_WAITS
+            .lock()
+            .unwrap()
+            .push((listed - started, listed.elapsed()));
+        self.listed.store(true, Ordering::Release);
+        Ok(())
+    }
+
     async fn stop(&self) {
         self.gate.end();
         self.gateway.lock().unwrap().take();
