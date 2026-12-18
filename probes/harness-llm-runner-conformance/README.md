@@ -283,8 +283,37 @@ The runner's crash points are compiled only with the `runner-crash-hooks` featur
 (`crates/thalamus-harness-module/src/runner/crash_hook.rs`); a shipped build has none.
 The rig declares the points that have hooks: `Admitted`, `SendRecorded`,
 `ToolResultRecorded`, `Terminal`, `RetentionTombstoned` and `UserCommandForwarded`. At
-each, the runner stops itself and the rig kills the process, then restarts a daemon and
-module on the same root and store.
+each, the runner stops itself and the rig kills only that runner: it stops the daemon
+(`SIGSTOP`), sends `SIGKILL` to the runner the crash hook named (checked against the
+start time, group and user the hook recorded), and keeps the daemon and store. The kit's
+restart on the same root clears the hook's files, resumes the daemon (`SIGCONT`) and
+waits until the daemon has started a new runner over the same store: a new direct child
+of that daemon with the killed runner's executable. The rig looks only at the held
+daemon's own direct children (start time, parent, user and executable, read from
+`/proc`; never a process environment). The daemon belongs to the root's instance and
+works in the root. The daemon stays stopped
+only between the kill and that restart. A held daemon is always resumed before it is
+shut down, whether the restart fails or is cancelled, the case ends, or the rig is
+dropped. Killing the daemon with the runner would be a different event: a new daemon
+refuses to start a module whose process group still holds processes it cannot verify
+(`module_warming`), such as the hosts the killed runner left.
+
+That daemon-loss event has its own control, `daemon_loss_survivor_control` in
+`tests/live.rs` (Linux; OpenCode 2 with `KIT_RESTART_SURVIVAL=1`, the setting the crash
+cases run under). The test's own short-lived child joins the harness module's process
+group, after the rig checks that the group belongs to its module (the only direct child
+of the rig's daemon with the harness executable, in the test's session). Then the test kills
+only the rig's own daemon child. The next daemon on the root must answer
+`module_warming` naming that survivor. Once the test closes the survivor's pipe and the
+survivor exits normally, the daemon must start a new module that answers. Neither the
+module nor the survivor is signalled. Run it with the environment `filtered-kit.sh`
+prepares (`THALAMUS_SUBCONSCIOUS_ROOT`, `CK_SUBC_BIN`, `THALAMUS_OPENCODE2_BIN`,
+`THALAMUS_CONFORMANCE_SCRATCH`):
+
+```sh
+KIT_RESTART_SURVIVAL=1 cargo test --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.toml \
+    --test live daemon_loss_survivor_control -- --ignored --exact --nocapture
+```
 
 ## Run on Linux
 

@@ -1181,6 +1181,9 @@ LOCAL_HOST_BINARY = {
     # daemon, selected host and loopback model as real_runner_conformance.
     "harness-llm-runner-conformance::live real_runner_around_message_capture",
     "harness-llm-runner-conformance::live real_runner_preflight_spawn",
+    # The daemon-loss survivor control: the same pinned daemon and OpenCode 2 with
+    # KIT_RESTART_SURVIVAL=1 (README, "Capabilities and crash cuts").
+    "harness-llm-runner-conformance::live daemon_loss_survivor_control",
     # Set `THALAMUS_OPENCODE2_BIN` to an independently obtained and verified OpenCode 2.0.26
     # executable. The current Linux fetcher does not stage it. Install Python 3 and `lsof`;
     # no existing listener is needed. Readiness, auth, stop and failed-bridge refusal; the bridge token

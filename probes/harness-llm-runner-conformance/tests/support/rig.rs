@@ -392,14 +392,20 @@ async fn compaction_route(root: &Path, session: &str) -> Result<route::Route, Ha
 pub struct Instance {
     pub root: PathBuf,
     state: Arc<InstanceState>,
-    planned_stop: bool,
 }
 
+#[path = "daemon_loss.rs"]
+pub mod daemon_loss;
 #[path = "daemon_shutdown.rs"]
 mod daemon_shutdown;
+#[path = "held_restart.rs"]
+mod held_restart;
 
 struct InstanceState {
     daemon: Mutex<Option<Child>>,
+    /// Set while `kill_at` holds the daemon stopped for the restart on its root
+    /// ([`held_restart`]); every release resumes it first.
+    held: std::sync::atomic::AtomicBool,
     events: Mutex<Option<Arc<step_events::Bus>>>,
     listed_pi_fixtures: Mutex<Vec<PathBuf>>,
     data: PathBuf,
@@ -421,6 +427,13 @@ impl InstanceState {
     }
 
     fn stop(&self, planned: bool) {
+        // A stopped daemon would sit out the planned shutdown and then be killed,
+        // leaving its modules' process groups behind.
+        if let Err(error) = self.resume_daemon() {
+            let detail = format!("resuming the held daemon failed: {error}");
+            eprintln!("KIT_TEARDOWN_FAILURE {detail}");
+            self.failures.lock().unwrap().push(detail);
+        }
         if let Some(mut daemon) = self.daemon.lock().unwrap_or_else(|p| p.into_inner()).take() {
             if let Err(error) = daemon_shutdown::stop(&mut daemon, planned) {
                 let detail = format!("daemon {} shutdown failed: {error}", daemon.id());
@@ -448,7 +461,7 @@ impl InstanceState {
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        self.state.stop(self.planned_stop);
+        self.state.stop(true);
     }
 }
 
@@ -484,6 +497,8 @@ pub struct Subject {
     repo: PathBuf,
     captures: Mutex<capture::Captures>,
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
+    /// Daemons `kill_at` keeps, stopped, for the restart on the same root.
+    held_restarts: held_restart::HeldRestarts,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
     current_case: Arc<Mutex<String>>,
     /// The folder the cleared-note auth stand-in reads its routes from
@@ -798,6 +813,7 @@ impl Subject {
             repo,
             captures: Mutex::new(capture::Captures::default()),
             instances: Default::default(),
+            held_restarts: Default::default(),
             shutdown_failures: Default::default(),
             current_case: Default::default(),
             cleared_routes,
@@ -1150,8 +1166,8 @@ impl Subject {
             "conformance-route-target":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
             "claustrum":{"program":self.vault,"reserved":true,"args":[],"env":{
                 "FIXTURE_EVIDENCE":root.join("vault-metadata.json"),
-                // A crash cut replaces the daemon as well as the runner. The replacement
-                // vault must still hold the secrets of any hosts that survived the cut.
+                // A later daemon on the same root (after a case-end shutdown, say) must
+                // still hold the secrets of any hosts that outlived the earlier one.
                 "FIXTURE_VAULT_STATE":root.join("state/vault.json")
             }},
             "thalamus-harness":{"program":self.harness,"reserved":true,"registration_channel":true,"args":[],"carry_containment":self.host_survives_restart(),"env":harness_env}
@@ -1210,6 +1226,7 @@ impl Subject {
         let state = Arc::new(InstanceState {
             listed_pi_fixtures: Mutex::default(),
             daemon: Mutex::new(Some(command.spawn().map_err(error)?)),
+            held: Default::default(),
             events: Mutex::new(None),
             data: root.join("data"),
             failures: self.shutdown_failures.clone(),
@@ -1218,7 +1235,6 @@ impl Subject {
         let instance = Instance {
             root: root.into(),
             state,
-            planned_stop: true,
         };
         wait_file(&root.join("runtime/subc-connection.json")).await?;
         for id in SCOPE_OWNERS {
@@ -1347,17 +1363,38 @@ impl Harness for Subject {
     }
     async fn restart(&self, root: &Path) -> Result<Instance, HarnessError> {
         progress("RESTART", &root.display().to_string());
+        // Taken before anything can fail: from here on, dropping `held` on any early
+        // return or cancellation resumes the daemon and shuts it down.
+        let held = self.held_restarts.take(root);
+        // Cleared before the held daemon resumes, so its replacement runner can never
+        // stop at the point again.
         for name in ["arm", "reached", "reached.pending"] {
             match std::fs::remove_file(root.join("crash").join(name)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(error(e)),
                 _ => {}
             }
         }
-        self.launch(root).await
+        // No daemon held for this root (or the case-end shutdown has already stopped
+        // it): start a new one on the root, as for any other restart.
+        let Some(held) = held.filter(|held| held.instance.state.daemon.lock().unwrap().is_some())
+        else {
+            return self.launch(root).await;
+        };
+        held.instance.state.resume_daemon()?;
+        let replacement = held.cut.replacement().await?;
+        progress(
+            "RUNNER_REPLACED",
+            &format!(
+                "killed pid={} start={} replacement pid={} start={}",
+                held.cut.runner.pid, held.cut.runner.start, replacement.pid, replacement.start
+            ),
+        );
+        self.captures.lock().unwrap().launched(root);
+        Ok(held.instance)
     }
     async fn kill_at(
         &self,
-        mut handle: Instance,
+        handle: Instance,
         point: &KillPoint,
         mut trigger: Trigger<'_>,
     ) -> Result<KillReport, HarnessError> {
@@ -1378,15 +1415,22 @@ impl Harness for Subject {
                 },
             }
         };
-        // Stop supervision first so it cannot race the test's same-root restart.
-        thalamus_harness_module::process_identity::signal_child(
-            handle.state.daemon.lock().unwrap().as_mut().unwrap(),
-            libc::SIGSTOP,
-        )
-        .map_err(error)?;
+        // Only the runner dies; its daemon and the store stay for the same-root restart
+        // ([`held_restart`]). The daemon is stopped first, so it cannot respawn the
+        // runner before that restart has cleared the crash hook's files. An error from
+        // here on drops `handle`, which resumes the daemon and shuts it down.
+        let daemon = handle.state.hold_daemon()?;
+        let cut = held_restart::Cut::observe(&handle.root, &pid, &daemon)?;
         crash::signal(&pid, libc::SIGKILL)?;
-        handle.planned_stop = false;
-        drop(handle);
+        cut.wait_killed().await?;
+        progress(
+            "RUNNER_KILLED",
+            &format!("{} pid={} start={}", point.as_str(), pid.pid, pid.start),
+        );
+        self.held_restarts.hold(held_restart::Held {
+            instance: handle,
+            cut,
+        });
         Ok(KillReport {
             point: point.clone(),
             mechanism: if after_reply {
@@ -3617,6 +3661,7 @@ fn case_end_planned_shutdown_stops_retained_main_and_case_instances() {
                 daemon: Mutex::new(Some(daemon_shutdown::tests::fake_daemon(
                     &directory.path().join(name),
                 ))),
+                held: Default::default(),
                 data: directory.path().join("data"),
                 events: Mutex::new(None),
                 failures: failures.clone(),

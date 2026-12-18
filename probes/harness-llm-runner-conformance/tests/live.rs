@@ -46,6 +46,35 @@ async fn real_runner_preflight_spawn() {
     subject.assert_shutdown_succeeded();
 }
 
+/// A daemon lost while its harness module's process group holds a survivor: the next
+/// daemon on the root refuses the module (`module_warming`) until the survivor exits,
+/// then starts it. This is the daemon-loss control, not a runner kill; the runner-only
+/// crash cuts are the kit's `crash_at_*` cases. Linux only, like the kit runs.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires private pinned CK_SUBC_BIN and THALAMUS_SUBCONSCIOUS_ROOT, OpenCode 2 and KIT_RESTART_SURVIVAL=1; see README"]
+async fn daemon_loss_survivor_control() {
+    let subject = rig::Subject::new();
+    let scratch = std::path::PathBuf::from(
+        std::env::var_os("THALAMUS_CONFORMANCE_SCRATCH")
+            .expect("set THALAMUS_CONFORMANCE_SCRATCH to private job storage"),
+    );
+    rig::private_dir(&scratch).unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("daemon-loss-")
+        .tempdir_in(scratch)
+        .unwrap();
+    let result = rig::daemon_loss::survivor_control(&subject, &root.path().join("control")).await;
+    subject.assert_shutdown_succeeded();
+    if let Err(error) = result {
+        let kept = root.keep();
+        panic!(
+            "daemon-loss survivor control failed: {error:?}; evidence: {}",
+            kept.display()
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "records thalamus-around-message-v1; requires the pinned daemon, selected real host and THALAMUS_AROUND_MESSAGE_CAPTURE"]
 async fn real_runner_around_message_capture() {
