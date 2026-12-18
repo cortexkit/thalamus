@@ -7,10 +7,14 @@ use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, Step};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+mod opencode_steers;
+pub use opencode_steers::OpencodeOrder;
+
 #[derive(Clone, Copy)]
 pub enum Observe<'a> {
     Default,
     Publish(PiHostFacts<'a>),
+    Opencode(&'a OpencodeOrder),
 }
 
 impl Runner {
@@ -72,6 +76,27 @@ impl Runner {
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         self.batch_locked(session_ref, batch, true, &mut guard, read_at)
             .await
+    }
+
+    /// Take in a batch read from OpenCode's ordered native history. `order` may also
+    /// include already stored messages from the same read as witnesses, not as writes.
+    pub async fn batch_opencode_read_at(
+        &self,
+        session_ref: &str,
+        batch: Batch,
+        read_at: DispatchMark,
+        order: &OpencodeOrder,
+    ) -> Result<BatchAck, &'static str> {
+        let mut guard = Some(self.bridge_lock(session_ref).await?);
+        Box::pin(self.batch_locked_inner(
+            session_ref,
+            batch,
+            Some(Observe::Opencode(order)),
+            &mut guard,
+            None,
+            read_at,
+        ))
+        .await
     }
 
     /// Publish the host's in-memory facts from this batch after the rows commit and
@@ -411,6 +436,10 @@ impl Runner {
             Some(Observe::Publish(facts)) => facts.promotion,
             _ => None,
         };
+        let native_order = match observe {
+            Some(Observe::Opencode(order)) if opencode && moving.is_none() => Some(order),
+            _ => None,
+        };
         let (mut current, fresh_users, mut active_run, limit_stop, promotion_owners) = self
             .store
             .snapshot(session_ref, |tx| {
@@ -558,6 +587,23 @@ impl Runner {
                     Some(run) => run.clone(),
                     None => messages.get(&m.mid).cloned(),
                 };
+                if earlier_run.is_none() && fresh_users.contains(&m.mid) {
+                    if let (Some(order), Some(original)) = (native_order, owner.as_deref()) {
+                        if let Some(successor) = self
+                            .opencode_steer_owner(
+                                (session_ref, &session.lineage),
+                                order,
+                                m,
+                                original,
+                                (&batch.messages, &owners),
+                                &person_runs,
+                            )
+                            .map_err(unreadable!())?
+                        {
+                            owner = Some(successor);
+                        }
+                    }
+                }
                 if earlier_run.is_none()
                     && owner.is_none()
                     && session.head

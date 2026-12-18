@@ -18,6 +18,7 @@
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{Batch, Message};
 use crate::runner::store::entry_codec::opencode2::model_role;
+use crate::runner::window_ingest::OpencodeOrder;
 use crate::runner::{Runner, Undo, UndoWitness};
 use schedule::{Activity, Failure, Note, Schedule};
 use serde_json::Value;
@@ -30,6 +31,7 @@ mod late;
 pub(crate) mod moved;
 pub(crate) mod provisional;
 mod schedule;
+mod steer_order;
 
 /// Messages per page read from the server, and per batch handed to the runner.
 const PAGE: u32 = 100;
@@ -759,6 +761,7 @@ impl Driver {
         let mut next_catch_up = None;
         let mut fresh = Vec::new();
         let mut survivor = if ascending { newest_held.clone() } else { None };
+        let mut survivor_row = None;
         // What the server lists just older than the survivor: the rest of the page it was
         // met on, and where the list goes on from there. An undo checks its cut on them.
         let mut older = Vec::new();
@@ -838,6 +841,7 @@ impl Driver {
                         .map_err(|error| stored(error.to_string()))?
                 {
                     survivor = Some(id.to_owned());
+                    survivor_row = Some(row);
                     older = listing.collect();
                     older_next = cursors["next"].as_str().map(str::to_owned);
                     break 'pages;
@@ -889,6 +893,13 @@ impl Driver {
                 .collect()
         } else {
             Vec::new()
+        };
+        // Only a contiguous read can place a steer against earlier turns. The older
+        // portion of the page is already in hand; never fetch more for attribution.
+        let order = if !seeking && !ascending && !removed && !took_file {
+            steer_order::read(&older, survivor_row.as_ref(), &fresh)
+        } else {
+            None
         };
         let late = if seeking || ascending || mentions.is_empty() {
             Vec::new()
@@ -1026,10 +1037,12 @@ impl Driver {
         if !unchanged {
             self.note_turn_ends(&runner, native, &reference, survivor.as_deref(), &fresh);
         }
-        let mut fresh = if late.is_empty() {
-            fresh
+        let (mut fresh, order) = if late.is_empty() {
+            (fresh, order.as_ref())
         } else {
-            late.into_iter().chain(fresh).collect()
+            // Point reads can find missing rows anywhere in native history. They
+            // don't establish order against the rest of the batch.
+            (late.into_iter().chain(fresh).collect(), None)
         };
         if retry_free_seals {
             for row in &mut fresh {
@@ -1037,13 +1050,14 @@ impl Driver {
             }
         }
         let host = self.host.clone();
-        let stored_now = ingest(
+        let stored_now = ingest_ordered(
             &runner,
             &reference,
             &lineage,
             fresh,
             read_at,
             launched_at_ms,
+            order,
             |id, mid| host.land(id, mid),
         )
         .await
@@ -1463,14 +1477,7 @@ pub(crate) fn release_run(runner: &Runner, reference: &str) {
     }
 }
 
-/// Hand `fresh`, the session's messages newer than any the runner holds (oldest first),
-/// to the runner, as the driver does after each read. A message the runner delivered
-/// names its delivery, and `land` settles that receipt before the runner reads the
-/// message, so the run it belongs to knows its prompt arrived. Messages up to the first
-/// unfinished reply from the current server are stored; the rest wait for a later pass.
-/// An unfinished reply older than `launched_at_ms` is stored as abandoned. `read_at` is where the
-/// runner's hand-outs of calls stood when the messages were read
-/// ([`Runner::batch_read_at`]). Answers what [`store_rows`] stored.
+#[cfg(test)]
 pub(crate) async fn ingest(
     runner: &Arc<Runner>,
     reference: &str,
@@ -1480,16 +1487,50 @@ pub(crate) async fn ingest(
     launched_at_ms: Option<u64>,
     land: impl Fn(&str, &str) -> Result<(), crate::Error>,
 ) -> Result<Stored, crate::Error> {
-    let stored = store_rows(
+    ingest_ordered(
+        runner,
+        reference,
+        lineage,
+        fresh,
+        read_at,
+        launched_at_ms,
+        None,
+        land,
+    )
+    .await
+}
+
+/// Hand `fresh`, the session's messages newer than any the runner holds (oldest first),
+/// to the runner, as the driver does after each read. A message the runner delivered
+/// names its delivery, and `land` settles that receipt before the runner reads the
+/// message, so the run it belongs to knows its prompt arrived. Messages up to the first
+/// unfinished reply from the current server are stored; the rest wait for a later pass.
+/// An unfinished reply older than `launched_at_ms` is stored as abandoned. `read_at` is where the
+/// runner's hand-outs of calls stood when the messages were read
+/// ([`Runner::batch_read_at`]). Answers what [`store_rows`] stored.
+#[allow(clippy::too_many_arguments)]
+async fn ingest_ordered(
+    runner: &Arc<Runner>,
+    reference: &str,
+    lineage: &str,
+    fresh: Vec<Value>,
+    read_at: crate::runner::DispatchMark,
+    launched_at_ms: Option<u64>,
+    order: Option<&OpencodeOrder>,
+    land: impl Fn(&str, &str) -> Result<(), crate::Error>,
+) -> Result<Stored, crate::Error> {
+    let stored = store_rows_inner(
         runner,
         reference,
         lineage,
         fresh,
         read_at,
         &land,
-        None,
-        false,
-        launched_at_ms,
+        IntakeSource {
+            launched_at_ms,
+            order,
+            ..IntakeSource::default()
+        },
     )
     .await?;
     settle_replies(runner, reference, &stored.replies).await;
@@ -1533,6 +1574,45 @@ pub(crate) async fn store_rows(
     abandoned_before: Option<&str>,
     historical: bool,
     launched_at_ms: Option<u64>,
+) -> Result<Stored, crate::Error> {
+    store_rows_inner(
+        runner,
+        reference,
+        lineage,
+        fresh,
+        read_at,
+        land,
+        IntakeSource {
+            abandoned_before,
+            historical,
+            launched_at_ms,
+            order: None,
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct IntakeSource<'a> {
+    abandoned_before: Option<&'a str>,
+    historical: bool,
+    launched_at_ms: Option<u64>,
+    order: Option<&'a OpencodeOrder>,
+}
+
+async fn store_rows_inner(
+    runner: &Arc<Runner>,
+    reference: &str,
+    lineage: &str,
+    fresh: Vec<Value>,
+    read_at: crate::runner::DispatchMark,
+    land: &impl Fn(&str, &str) -> Result<(), crate::Error>,
+    IntakeSource {
+        abandoned_before,
+        historical,
+        launched_at_ms,
+        order,
+    }: IntakeSource<'_>,
 ) -> Result<Stored, crate::Error> {
     for row in &fresh {
         let delivery = &row["metadata"][crate::runner::store::entry_codec::opencode2::DELIVERY_KEY];
@@ -1610,7 +1690,14 @@ pub(crate) async fn store_rows(
             steps: Vec::new(),
             refusal: None,
         };
-        runner.batch_read_at(reference, batch, read_at).await?;
+        match order {
+            Some(order) => {
+                runner
+                    .batch_opencode_read_at(reference, batch, read_at, order)
+                    .await?
+            }
+            None => runner.batch_read_at(reference, batch, read_at).await?,
+        };
         for mid in abandoned_in_batch {
             tracing::warn!(target: "opencode2", session = %reference, message_id = %mid,
                 launched_at_ms, "stored an unfinished reply as abandoned: it predates the current server launch and its streaming server is gone");
