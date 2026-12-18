@@ -584,17 +584,6 @@ impl AntigravityHost {
     }
 
     async fn publish_update(&self, session: &Session, update: Value) {
-        if update["sessionUpdate"] == "tool_call"
-            || (update["sessionUpdate"] == "tool_call_update"
-                && matches!(update["status"].as_str(), Some("completed" | "failed")))
-        {
-            // ACP gives the call ID, not its assistant message ID. Prompt a journal
-            // read now; the normal poll will retry if the agent has not stored it yet.
-            if let Err(error) = self.sync(session).await {
-                tracing::debug!(target:"antigravity", %error, "Antigravity tool step is not ready");
-            }
-            return;
-        }
         let Some(runner) = self.runner() else { return };
         let Some(event) = live_event(&update) else {
             return;
@@ -670,6 +659,8 @@ fn failed(reason: &str) -> TurnEnding {
 }
 
 fn live_event(update: &Value) -> Option<Value> {
+    // ACP tool updates have no assistant message ID. Leave tool controls to the
+    // journal poll so a tool update does not index past text ACP already queued.
     match update["sessionUpdate"].as_str()? {
         kind @ ("agent_message_chunk" | "agent_thought_chunk") => {
             let mid = update["messageId"].as_str()?;

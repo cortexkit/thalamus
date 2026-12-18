@@ -971,6 +971,8 @@ async fn real_antigravity_records_chat_reader_pages() {
         }
         for part in projected["parts"].as_array_mut().unwrap() {
             if part["type"] == "tool_call" {
+                assert_eq!(part["name"], "echo");
+                part["name"] = json!("mcp_thalamus_echo");
                 let [time] = fact["tool_times"].as_array().unwrap().as_slice() else {
                     panic!("expected one opted-in call fact: {fact}");
                 };
