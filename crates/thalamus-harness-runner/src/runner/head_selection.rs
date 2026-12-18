@@ -214,6 +214,18 @@ impl super::Runner {
         if asked.as_ref() == Some(&current) {
             return Ok(());
         }
+        // `asked` is written when a send is admitted, which can be before its run reaches
+        // the host: a send that can only join a running turn waits for one, and a queued
+        // send waits for the turn ahead of it. The host still running the model of the
+        // last turn it took is then no switch of its own.
+        let lineage = session.lineage.clone();
+        let last_started = self
+            .store
+            .snapshot(session_ref, |tx| tx.newest_started_run_model(&lineage))?;
+        if last_started.as_ref() == Some(&current) {
+            session.head_selection.asked = Some(current);
+            return Ok(());
+        }
         if session.head_selection.host_switched(
             &current.provider,
             &current.model,

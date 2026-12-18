@@ -206,3 +206,92 @@ fn assert_no_send(f: &Fixture, reference: &str, id: &str) {
     let send: Option<SendRecord> = f.runner.store.read(reference, |tx| tx.send(&key)).unwrap();
     assert!(send.is_none(), "refused send was recorded");
 }
+
+fn model(name: &str) -> Value {
+    json!({"provider": "anthropic", "model": name, "variant": "high"})
+}
+
+/// A model picked while the session is idle stays the selection when a send that can only
+/// join a running turn arrives first and waits: the host still running the model of its
+/// last turn is not a model someone picked in the host.
+#[tokio::test]
+async fn opencode2_a_waiting_steer_keeps_a_model_picked_between_turns() {
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let mut plan = worker_plan();
+    plan["model"] = model("claude-old");
+    let mut request = prompt("first");
+    request["plan"] = plan.clone();
+    let first = f.call(&binding, "session.send", request).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "finished");
+    f.observe(&reference).await;
+    assert_eq!(run_state(&f, &reference, &first), "completed");
+    // OpenCode keeps the model of the turn it last ran on the session.
+    *f.host.reported_model.lock().unwrap() =
+        Some(serde_json::from_value(model("claude-old")).unwrap());
+
+    plan["model"] = model("claude-new");
+    f.call(
+        &binding,
+        "session.refresh",
+        json!({"plan": plan, "policy": "immediately", "generation": 2}),
+    )
+    .await
+    .unwrap();
+    // A reminder that can only join a running turn waits for one.
+    let mut reminder = prompt("reminder");
+    reminder["delivery"] = json!(["steer"]);
+    f.call(&binding, "session.send", reminder).await.unwrap();
+
+    let second = f
+        .call(&binding, "session.send", prompt("second"))
+        .await
+        .unwrap();
+    let run: RunRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.run(second["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.model.unwrap().model, "claude-new");
+    let stored = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(stored.head_selection.current.unwrap().model, "claude-new");
+}
+
+/// A model someone picks in the host itself between turns still becomes the selection.
+#[tokio::test]
+async fn opencode2_a_model_picked_in_the_host_between_turns_is_the_selection() {
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let mut plan = worker_plan();
+    plan["model"] = model("claude-old");
+    let mut request = prompt("first");
+    request["plan"] = plan;
+    let first = f.call(&binding, "session.send", request).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "finished");
+    f.observe(&reference).await;
+    assert_eq!(run_state(&f, &reference, &first), "completed");
+    *f.host.reported_model.lock().unwrap() =
+        Some(serde_json::from_value(model("claude-picked")).unwrap());
+
+    let second = f
+        .call(&binding, "session.send", prompt("second"))
+        .await
+        .unwrap();
+    let run: RunRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.run(second["run_id"].as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.model.unwrap().model, "claude-picked");
+    let stored = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        stored.head_selection.current.unwrap().model,
+        "claude-picked"
+    );
+}

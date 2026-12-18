@@ -192,6 +192,9 @@ pub struct StandInHost {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// The model this host reports for its session, as OpenCode keeps the model of the
+    /// last turn it ran. `None` (the default) names no model.
+    pub reported_model: Mutex<Option<thalamus_harness::ledger::RunModel>>,
     /// Hold native deletion while a test checks access to the runner's session lock.
     pub pause_next_delete: Mutex<
         Option<(
@@ -295,6 +298,7 @@ impl StandInHost {
             pause_next_state: Mutex::default(),
             pause_next_interrupt: Mutex::default(),
             pause_next_model: Mutex::default(),
+            reported_model: Mutex::default(),
             pause_next_delete: Mutex::default(),
             pause_next_stop: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
@@ -687,8 +691,8 @@ impl host::Host for StandInHost {
             .unwrap_or_else(|| cortexkit_role_llm_runner::read::HeadInput::new("unknown")))
     }
 
-    /// This host keeps no model of its own on a session, so it names none; a test can
-    /// pause the read.
+    /// This host names the model a test set in `reported_model`, and none by default; a
+    /// test can pause the read.
     async fn current_model(
         &self,
         _key: &str,
@@ -699,7 +703,7 @@ impl host::Host for StandInHost {
             let _ = started.send(());
             let _ = resume.await;
         }
-        None
+        self.reported_model.lock().unwrap().clone()
     }
     fn run_limit_support(&self) -> RunLimitSupport {
         RunLimitSupport {

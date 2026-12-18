@@ -1393,6 +1393,28 @@ impl Tx<'_> {
         self.record_rows_on("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2 AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq", Kind::Run, lineage)
     }
 
+    /// The model of the newest run on `lineage` whose start message the host stored: the
+    /// model the host was last asked to run a turn under. `None` when no such run records
+    /// a model.
+    pub(crate) fn newest_started_run_model(
+        &self,
+        lineage: &str,
+    ) -> rusqlite::Result<Option<thalamus_harness::ledger::RunModel>> {
+        let model: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT json_extract(summary,'$.model') FROM harness_runner_run \
+                 WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2 \
+                   AND json_extract(summary,'$.start_message') IS NOT NULL \
+                 ORDER BY seq DESC LIMIT 1",
+                params![self.session_ref, lineage],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(model.and_then(|text| serde_json::from_str(&text).ok()))
+    }
+
     /// Host-wait timing depends on the newest end by timestamp, not by run order:
     /// two runs can finish out of order. Read those scalar facts without hydrating
     /// any historical calls or steer members.
