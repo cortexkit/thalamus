@@ -64,6 +64,7 @@ impl Setup {
             module_id: "magic-context".into(),
         });
         let mut plan = plan(&["aft", "prefrontal-core"]);
+        plan["reply_method"] = json!("say");
         plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
         set_system(&rig, OLD_SYSTEM);
         let send = json!({"prompt": "Start the project conversation.", "send_id": "seed",
@@ -109,6 +110,7 @@ impl Setup {
 
         // Change the frozen surface while the run is waiting on its original call.
         set_system(&rig, NEW_SYSTEM);
+        plan["reply_method"] = json!("text");
         let refreshed = rig
             .call(
                 &owner,
@@ -313,6 +315,27 @@ async fn real_opencode2_mid_run_plan_applies_at_the_first_history_change() {
     );
     setup.rig.model_hold(false);
     setup.end().await;
+    // Both calls belong to one run. The new method must not rewrite the first one.
+    let page = setup
+        .rig
+        .call(
+            &setup.owner,
+            "session.read",
+            json!({"include_reply_method":true,"limit":100}),
+        )
+        .await;
+    for (call, method) in [
+        ("call_mid_run_before", "say"),
+        ("call_mid_run_after", "text"),
+    ] {
+        let reply = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["role"] == "assistant" && row["message"].to_string().contains(call))
+            .unwrap_or_else(|| panic!("missing call {call}: {page}"));
+        assert_eq!(reply["reply_method"], method, "{reply}");
+    }
     let after_refusal = request(&setup.rig, 3).await;
     let tool = after_refusal["body"]["messages"]
         .as_array()

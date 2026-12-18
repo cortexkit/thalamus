@@ -29,7 +29,8 @@ fn script() -> Value {
     json!({"mid-run-plan": [first, second, stale, {"text":"Tool loop complete."}]})
 }
 
-fn managed(mut plan: Value) -> Value {
+fn managed(mut plan: Value, method: &str) -> Value {
+    plan["reply_method"] = json!(method);
     plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
     plan
 }
@@ -239,7 +240,7 @@ async fn prepare(
         .turn(
             &owner,
             json!({"prompt":OLD_PROMPT,"send_id":"older","model":model(),
-                "plan":managed(plan_with(&["echo", "shout"]))}),
+                "plan":managed(plan_with(&["echo", "shout"]), "say")}),
         )
         .await;
     assert_eq!(opening["state"], "completed", "{opening}");
@@ -292,7 +293,7 @@ async fn prepare(
             .call(
                 &owner,
                 "session.refresh",
-                json!({"plan":managed(changed_plan(&["echo"])),"generation":1,
+                json!({"plan":managed(changed_plan(&["echo"]), "text"),"generation":1,
                 "policy":"notes_until_rebuild","system_note":"The system text changed."}),
             )
             .await;
@@ -499,8 +500,12 @@ async fn real_claude_code_applies_a_plan_mid_run_at_a_history_cut() {
         ..
     } = &step;
     let reference = owner.session_ref().unwrap();
+    let head = rig.call(owner, "session.head", json!({})).await;
+    assert_eq!(head["last_run_reply_method"], "say");
     step.release_echo();
     let raw = step.request_under_view(*riding_at).await;
+    let head = rig.call(owner, "session.head", json!({})).await;
+    assert_eq!(head["last_run_reply_method"], "text");
     let request: Value = serde_json::from_str(&raw).unwrap();
     assert!(!request["messages"].to_string().contains(OLD_PROMPT));
     let during = rig.call(owner, "session.baseline", json!({})).await;
@@ -524,6 +529,22 @@ async fn real_claude_code_applies_a_plan_mid_run_at_a_history_cut() {
         "the tool loop did not relaunch Claude Code"
     );
     assert_eq!(ended["state"], "completed", "{ended}");
+    let page = rig
+        .call(
+            owner,
+            "session.read",
+            json!({"include_reply_method":true,"limit":100}),
+        )
+        .await;
+    for (marker, method) in [(FIRST_CALL_TEXT, "say"), ("Tool loop complete.", "text")] {
+        let reply = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["role"] == "assistant" && row["message"].to_string().contains(marker))
+            .unwrap_or_else(|| panic!("missing reply {marker}: {page}"));
+        assert_eq!(reply["reply_method"], method, "{reply}");
+    }
     let events = rig.runner.event_log(&reference);
     let loop_endings: Vec<_> = events
         .iter()
