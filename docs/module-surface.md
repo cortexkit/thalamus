@@ -18,6 +18,8 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness --subc <connection-file>` | Run as `thalamus-harness`. |
 | `ck-thalamus-harness --version`, `-V` | Print `ck-thalamus-harness <version> (commit <sha>)` and exit. A build from a modified tree prints `(dirty)`; one whose commit could not be read prints `(commit unknown)`. |
 | `ck-thalamus-harness --migration-chains` | Print the main store's migration chains as `{"<namespace>": <highest version>}`, and exit without opening a store. It does not list the separate payer store's chain. See [data model](data-model.md). |
+| `ck-thalamus-harness doctor check --json [--full]` | Check the module's files and write findings as JSON. `--full` also verifies checksums in plugin folders that supply them. |
+| `ck-thalamus-harness doctor manifest` | Print the diagnostics manifest used by `ck doctor`. |
 | `ck-thalamus-harness model-facts render --catalog <dir> --base <file> --out <dir> [--diff]` | Render the [model facts and OpenCode model list](model-facts.md) from saved catalog replies, without starting hosts or contacting Fusiform. |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
 | `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place a restored copy over the stopped module's store. Use `--from-backup` for an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
@@ -49,6 +51,31 @@ refusal. It writes usage and transport errors to stderr and exits 2.
 
 The module has one mode. It runs a host only if it is both enabled in the user
 settings and installed by the deployment file (§2.1).
+
+### Offline diagnostics
+
+`ck doctor` runs these checks without starting hosts or contacting the daemon. A
+check changes nothing on disk. It looks under `XDG_DATA_HOME` and `XDG_CONFIG_HOME`
+and checks the paths named in the install file. Set both variables to absolute
+paths if you invoke the module's `doctor check` command directly.
+
+| Finding | What it means |
+|---|---|
+| `store.in_use` | A database has a SQLite write-ahead log or shared-memory file, so doctor skipped it. |
+| `store.missing` | The main database is absent, as it is before the first start. |
+| `store.schema_ahead` | The main or payer database was upgraded by a newer release; this build cannot use that schema. |
+| `settings.invalid` | User settings break a rule the module checks in addition to the declared settings schema. |
+| `deployment.missing` | The install file is absent. |
+| `deployment.invalid` | The install file could not be read or did not pass deployment validation. |
+| `host.executable_missing` | An enabled, installed host's program is missing or is not executable. |
+| `host.version_unsupported` | A version named in the install file is not supported by this build. Doctor does not launch a program to ask its version. |
+| `plugin.folder_missing` | A plugin, extension, loader, or sign-in folder named in the install file is missing. |
+| `plugin.folder_altered` | A folder's recorded checksums could not be verified. Reported only with `--full`. |
+| `data.permissions` | Other accounts can read or write one or more module data paths. Not checked on Windows. |
+| `opencode.machine_config` | Machine-wide settings prevent OpenCode chats. |
+| `claude_code.managed_policy` | Machine-managed policy prevents Claude Code chats. |
+
+This release reports problems but does not apply fixes automatically.
 
 ## 2. `thalamus-harness`
 

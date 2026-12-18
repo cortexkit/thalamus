@@ -74,13 +74,18 @@ impl super::Opencode2Host {
 }
 
 #[cfg_attr(test, derive(Clone))]
-pub(super) struct Paths {
+pub(crate) struct Paths {
     system: PathBuf,
     preferences: Vec<PathBuf>,
 }
 
+struct Detected<'a> {
+    source: &'a Path,
+    entry: PathBuf,
+}
+
 impl Paths {
-    fn system() -> io::Result<Self> {
+    pub(crate) fn system() -> io::Result<Self> {
         #[cfg(target_os = "macos")]
         let paths = Self {
             system: "/Library/Application Support/opencode".into(),
@@ -103,15 +108,31 @@ impl Paths {
     }
 
     fn present(&self) -> Result<Option<&Path>, (&Path, io::Error)> {
+        Ok(self.detect()?.map(|detected| detected.source))
+    }
+
+    pub(crate) fn blocking_entry(&self) -> Option<PathBuf> {
+        self.detect().ok().flatten().map(|detected| detected.entry)
+    }
+
+    fn detect(&self) -> Result<Option<Detected<'_>>, (&Path, io::Error)> {
         for path in &self.preferences {
             match fs::symlink_metadata(path) {
-                Ok(_) => return Ok(Some(path)),
+                Ok(_) => {
+                    return Ok(Some(Detected {
+                        source: path,
+                        entry: path.clone(),
+                    }))
+                }
                 Err(error) if missing(&error) => (),
                 Err(error) => return Err((path, error)),
             }
         }
         match fs::read_dir(&self.system).and_then(|mut entries| entries.next().transpose()) {
-            Ok(Some(_)) => Ok(Some(&self.system)),
+            Ok(Some(entry)) => Ok(Some(Detected {
+                source: &self.system,
+                entry: entry.path(),
+            })),
             Ok(None) => Ok(None),
             Err(error) if missing(&error) => Ok(None),
             Err(error) => Err((&self.system, error)),
@@ -119,7 +140,7 @@ impl Paths {
     }
 
     #[cfg(test)]
-    pub(super) fn under(root: &Path) -> Self {
+    pub(crate) fn under(root: &Path) -> Self {
         Self {
             system: root.join("opencode"),
             preferences: preferences(root.join("Managed Preferences"), Some("test-user")),

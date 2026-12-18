@@ -1,0 +1,406 @@
+use super::*;
+use cortexkit_doctor::CheckOutput;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+fn rig() -> (TempDir, Paths) {
+    let temp = tempfile::tempdir().unwrap();
+    let data_home = temp.path().join("data #?%");
+    let config_home = temp.path().join("config");
+    let paths = Paths {
+        store: data_home.join("cortexkit/thalamus-harness/store.db"),
+        settings: config_home.join("cortexkit/thalamus-harness.jsonc"),
+        data_home,
+        config_home,
+    };
+    (temp, paths)
+}
+
+fn write(path: &Path, bytes: impl AsRef<[u8]>) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn deploy(paths: &Paths, value: Value) {
+    write(&paths.root().join("config.json"), value.to_string());
+}
+
+fn deployment_findings(paths: &Paths, mode: Mode) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let settings = deployment::settings(paths, &mut findings);
+    deployment::check(paths, settings.as_ref(), mode, &mut findings);
+    CheckOutput::new(findings.clone()).unwrap();
+    findings
+}
+
+fn ids(findings: &[Finding]) -> Vec<&str> {
+    findings
+        .iter()
+        .map(|finding| finding.id().as_str())
+        .collect()
+}
+
+fn value<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
+    finding
+        .evidence()
+        .iter()
+        .find(|value| value.name() == name)
+        .unwrap()
+        .value()
+}
+
+#[test]
+fn every_summary_fits_the_wire_limit() {
+    let mut findings = Vec::new();
+    for (id, _, summary) in FINDINGS {
+        assert!(
+            (1..=200).contains(&summary.chars().count()),
+            "{id}: {summary}"
+        );
+        finding(&mut findings, id, vec![]);
+    }
+    assert_eq!(findings.len(), 13);
+    CheckOutput::new(findings).unwrap();
+}
+
+#[test]
+fn settings_only_reports_rules_beyond_the_schema() {
+    let (_temp, paths) = rig();
+    deploy(&paths, json!({"format": 2}));
+    assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+    write(&paths.settings, r#"{"pi":{"enabled": "unset"}}"#);
+    assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+    write(
+        &paths.settings,
+        r#"{"pi":{"env":{"NODE_OPTIONS":"VALUE_NOT_FOR_THE_REPORT"}}}"#,
+    );
+    let findings = deployment_findings(&paths, Mode::Quick);
+    assert_eq!(ids(&findings), ["settings.invalid"]);
+    assert_eq!(value(&findings[0], "field"), &code("pi.env"));
+    assert_eq!(
+        value(&findings[0], "path"),
+        &path_value(&paths.settings, PathCategory::Config)
+    );
+    assert!(!serde_json::to_string(&findings)
+        .unwrap()
+        .contains("VALUE_NOT_FOR_THE_REPORT"));
+    write(
+        &paths.settings,
+        r#"{"pi":{"env":{"A_TEST_SETTING":"allowed"}}}"#,
+    );
+    assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+}
+
+#[test]
+fn deployment_missing_and_invalid_are_distinct() {
+    let (_temp, paths) = rig();
+    assert_eq!(
+        ids(&deployment_findings(&paths, Mode::Quick)),
+        ["deployment.missing"]
+    );
+    deploy(&paths, json!({"format": 1}));
+    assert_eq!(
+        ids(&deployment_findings(&paths, Mode::Quick)),
+        ["deployment.invalid"]
+    );
+    deploy(&paths, json!({"format": 2}));
+    assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+}
+
+#[test]
+fn unsupported_versions_are_typed_and_startup_keeps_its_first_refusal() {
+    let (_temp, paths) = rig();
+    write(&paths.settings, r#"{"claude_code":{"enabled":false}}"#);
+    let mut config = json!({"format": 2,
+        "claude_code": {"version": "0.0.0", "executable": paths.root().join("claude")},
+        "antigravity": {"version": "0.0.1", "executable": paths.root().join("antigravity")},
+    });
+    deploy(&paths, config.clone());
+    let findings = deployment_findings(&paths, Mode::Quick);
+    assert_eq!(ids(&findings), ["host.version_unsupported"]);
+    assert_eq!(value(&findings[0], "count"), &count(2));
+    assert_eq!(value(&findings[0], "harness_1"), &code("claude-code"));
+    assert_eq!(
+        value(&findings[0], "version_2"),
+        &EvidenceValue::Version("0.0.1".into())
+    );
+    config["claude_code"]["executable"] = json!("relative");
+    let startup = crate::config::Deployment::parse(config.to_string().as_bytes())
+        .err()
+        .unwrap();
+    assert_eq!(startup.pointer, "/claude_code/version");
+    assert_eq!(startup.reason, "Claude Code release is not supported");
+    deploy(&paths, config.clone());
+    assert_eq!(
+        ids(&deployment_findings(&paths, Mode::Quick)),
+        ["deployment.invalid"]
+    );
+    config["claude_code"]["version"] = json!(crate::claude_code::process::PINNED_VERSION);
+    config["claude_code"]["executable"] = json!(paths.root().join("claude"));
+    let startup = crate::config::Deployment::parse(config.to_string().as_bytes())
+        .err()
+        .unwrap();
+    assert_eq!(startup.pointer, "/antigravity/version");
+    assert_eq!(startup.reason, "Antigravity release is not supported");
+    config["antigravity"]["version"] = json!(crate::antigravity::PINNED_VERSION);
+    deploy(&paths, config);
+    assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_check_uses_enabled_hosts_and_never_runs_the_program() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_temp, paths) = rig();
+    let root = paths.root();
+    let claude = root.join("claude");
+    let marker = root.join("ran-claude");
+    let node = root.join("node-bin");
+    let pi = root.join("pi");
+    deploy(
+        &paths,
+        json!({"format": 2,
+            "claude_code": {"version": crate::claude_code::process::PINNED_VERSION, "executable": claude},
+            "pi": {"hosted_heads": {"pi": pi, "node": node}},
+        }),
+    );
+    write(
+        &claude,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    );
+    let findings = deployment_findings(&paths, Mode::Quick);
+    assert_eq!(ids(&findings), ["host.executable_missing"]);
+    assert_eq!(value(&findings[0], "count"), &count(3));
+    assert_eq!(
+        value(&findings[0], "path_2"),
+        &path_value(&node.join("node"), PathCategory::Data)
+    );
+    write(&paths.settings, r#"{"pi":{"enabled":false}}"#);
+    let findings = deployment_findings(&paths, Mode::Quick);
+    assert_eq!(value(&findings[0], "count"), &count(1));
+    assert_eq!(
+        value(&findings[0], "version_1"),
+        &EvidenceValue::Version(crate::claude_code::process::PINNED_VERSION.into())
+    );
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn named_folders_missing_and_altered_are_separate_and_only_full_hashes() {
+    let (_temp, paths) = rig();
+    let plugin = paths.root().join("plugin-main");
+    let loader = paths.root().join("plugin-loader");
+    let signin = paths.root().join("plugin-signin");
+    write(&paths.settings, r#"{"opencode2":{"enabled":false}}"#);
+    deploy(
+        &paths,
+        json!({"format": 2, "opencode2": {
+            "executable": paths.root().join("opencode"), "plugin": plugin,
+            "loader": loader, "hosts": {"plugins": [signin]},
+        }}),
+    );
+    let findings = deployment_findings(&paths, Mode::Quick);
+    assert_eq!(ids(&findings), ["plugin.folder_missing"]);
+    assert_eq!(value(&findings[0], "count"), &count(3));
+    for folder in [&plugin, &loader, &signin] {
+        fs::create_dir(folder).unwrap();
+    }
+    assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+    assert!(deployment_findings(&paths, Mode::Full).is_empty());
+    write(&plugin.join("code.js"), b"abc");
+    write(
+        &plugin.join("SHA256SUMS"),
+        b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  code.js\n",
+    );
+    assert!(deployment_findings(&paths, Mode::Full).is_empty());
+    write(&plugin.join("code.js"), b"changed");
+    fs::create_dir(loader.join("SHA256SUMS")).unwrap();
+    write(
+        &signin.join("SHA256SUMS"),
+        b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *absent\n",
+    );
+    assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+    let findings = deployment_findings(&paths, Mode::Full);
+    assert_eq!(ids(&findings), ["plugin.folder_altered"]);
+    assert_eq!(value(&findings[0], "count"), &count(3));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_seal_cannot_read_a_file_outside_its_folder() {
+    use std::os::unix::fs::symlink;
+
+    let (_temp, paths) = rig();
+    let plugin = paths.root().join("plugin");
+    write(&paths.settings, r#"{"claude_code":{"enabled":false}}"#);
+    deploy(
+        &paths,
+        json!({"format": 2, "claude_code": {
+            "executable": paths.root().join("claude"), "plugin": plugin,
+            "version": crate::claude_code::process::PINNED_VERSION,
+        }}),
+    );
+    write(&paths.root().join("outside"), b"abc");
+    write(&plugin.join("inside"), b"abc");
+    symlink("inside", plugin.join("inside-link")).unwrap();
+    write(
+        &plugin.join("SHA256SUMS"),
+        b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  inside-link\n",
+    );
+    assert!(deployment_findings(&paths, Mode::Full).is_empty());
+    for member in ["../outside", "link"] {
+        write(
+            &plugin.join("SHA256SUMS"),
+            format!("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  {member}\n"),
+        );
+        if member == "link" {
+            symlink("../outside", plugin.join(member)).unwrap();
+        }
+        assert_eq!(
+            ids(&deployment_findings(&paths, Mode::Full)),
+            ["plugin.folder_altered"]
+        );
+    }
+}
+
+#[test]
+fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
+    let temp = tempfile::tempdir().unwrap();
+    let machine = temp.path();
+    let claude = machine.join("managed-settings.json");
+    let opencode = machine.join("opencode/opencode.jsonc");
+    let check = |settings| {
+        let mut findings = Vec::new();
+        machine::check_at(
+            &settings,
+            || Ok(crate::opencode2::machine_config::Paths::under(machine)),
+            &claude,
+            &mut findings,
+        );
+        findings
+    };
+    assert!(check(crate::settings::Settings::default()).is_empty());
+    write(&claude, r#"{"disableAllHooks":false}"#);
+    assert!(check(crate::settings::Settings::default()).is_empty());
+    write(&opencode, "{}");
+    write(&claude, r#"{"disableAllHooks":true}"#);
+    let findings = check(crate::settings::Settings::default());
+    assert_eq!(
+        ids(&findings),
+        ["opencode.machine_config", "claude_code.managed_policy"]
+    );
+    assert_eq!(
+        value(&findings[0], "path"),
+        &path_value(&opencode, PathCategory::Other)
+    );
+    let disabled = crate::settings::parse(
+        r#"{"opencode2":{"enabled":false},"claude_code":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert!(check(disabled).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn permissions_report_broad_entries_and_never_offer_a_fix() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let (temp, paths) = rig();
+    let root = paths.root();
+    write(&paths.store, b"permissions-only fixture");
+    let mode =
+        |path: &Path, bits| fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+    mode(root, 0o700);
+    mode(&paths.store, 0o600);
+    fs::create_dir(root.join("payer")).unwrap();
+    mode(&root.join("payer"), 0o710);
+    symlink(temp.path(), root.join("holders")).unwrap();
+    let check = || {
+        let mut findings = Vec::new();
+        permissions::check(&paths, &mut findings).unwrap();
+        findings
+    };
+    assert!(check().is_empty());
+    mode(&paths.store, 0o604);
+    mode(&root.join("payer"), 0o720);
+    let findings = check();
+    assert_eq!(ids(&findings), ["data.permissions"]);
+    assert_eq!(value(&findings[0], "count"), &count(2));
+    assert_eq!(
+        value(&findings[0], "folder"),
+        &path_value(root, PathCategory::Data)
+    );
+    assert_eq!(findings[0].fix().class(), cortexkit_doctor::FixClass::None);
+    assert!(!findings[0].fix().needs_stop());
+    assert!(findings[0].fix().plan().is_none());
+}
+
+fn database(path: &Path, versions: &[(&str, u32)]) {
+    use rusqlite::{params, Connection};
+
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA user_version=12345;
+        CREATE TABLE cortexkit_schema_version (namespace TEXT PRIMARY KEY, version INTEGER NOT NULL);").unwrap();
+    for (chain, version) in versions {
+        db.execute(
+            "INSERT INTO cortexkit_schema_version VALUES (?1, ?2)",
+            params![chain, version],
+        )
+        .unwrap();
+    }
+    db.close().unwrap();
+}
+
+#[test]
+fn each_store_with_a_sidecar_is_skipped_before_opening_sqlite() {
+    let (_temp, paths) = rig();
+    let check = || {
+        let mut findings = Vec::new();
+        store::check(&paths, &mut findings).unwrap();
+        findings
+    };
+    assert_eq!(ids(&check()), ["store.missing"]);
+    let payer = thalamus_harness_runner::payer::store::path(paths.root());
+    write(&paths.store, b"not SQLite");
+    write(&payer, b"not SQLite either");
+    write(&paths.store.with_file_name("store.db-wal"), b"in use");
+    write(&payer.with_file_name("payer.db-shm"), b"in use");
+    let findings = check();
+    assert_eq!(ids(&findings), ["store.in_use"]);
+    assert_eq!(value(&findings[0], "count"), &count(2));
+    assert_eq!(
+        value(&findings[0], "store_2"),
+        &path_value(&payer, PathCategory::Data)
+    );
+    assert!(!paths.store.with_file_name("store.db-shm").exists());
+    assert!(!payer.with_file_name("payer.db-wal").exists());
+}
+
+#[test]
+fn main_and_payer_use_their_own_migration_versions_not_user_version() {
+    let (_temp, paths) = rig();
+    let check = || {
+        let mut findings = Vec::new();
+        store::check(&paths, &mut findings).unwrap();
+        findings
+    };
+    let payer = thalamus_harness_runner::payer::store::path(paths.root());
+    database(&paths.store, &[("thalamus", 1), ("other_chain", 900)]);
+    database(&payer, &[("payer", 2), ("payer_runs", 1)]);
+    assert!(check().is_empty());
+    fs::remove_file(&paths.store).unwrap();
+    fs::remove_file(&payer).unwrap();
+    database(&paths.store, &[("thalamus", 2)]);
+    database(&payer, &[("payer_runs", 3)]);
+    let findings = check();
+    assert_eq!(ids(&findings), ["store.schema_ahead"]);
+    assert_eq!(value(&findings[0], "count"), &count(2));
+    assert_eq!(value(&findings[0], "chain_1"), &code("thalamus"));
+    assert_eq!(value(&findings[0], "chain_2"), &code("payer_runs"));
+    assert_eq!(value(&findings[0], "recorded_2"), &count(3));
+    assert_eq!(value(&findings[0], "supported_2"), &count(1));
+}

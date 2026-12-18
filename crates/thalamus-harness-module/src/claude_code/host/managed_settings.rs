@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub(super) fn platform_path() -> &'static Path {
+pub(crate) fn platform_path() -> &'static Path {
     #[cfg(target_os = "macos")]
     let path = "/Library/Application Support/ClaudeCode/managed-settings.json";
     #[cfg(target_os = "windows")]
@@ -15,7 +15,7 @@ pub(super) fn platform_path() -> &'static Path {
     Path::new(path)
 }
 
-pub(super) fn check(path: &Path) -> Result<(), String> {
+pub(crate) fn check(path: &Path) -> Result<(), String> {
     let mut policy = Policy::default();
     policy.read(path)?;
     let folder = path.with_file_name("managed-settings.d");

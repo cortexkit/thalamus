@@ -206,6 +206,19 @@ impl Deployment {
     }
 
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Problem> {
+        let deployment = Self::decode(bytes)?;
+        deployment.validate(true)?;
+        Ok(deployment)
+    }
+
+    /// Doctor distinguishes unsupported releases from other deployment errors.
+    pub(crate) fn for_doctor(bytes: &[u8]) -> Result<Self, Problem> {
+        let deployment = Self::decode(bytes)?;
+        deployment.validate(false)?;
+        Ok(deployment)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, Problem> {
         let json: serde_json::Value = serde_json::from_slice(bytes)
             .map_err(|_| Problem::new("", "invalid deployment JSON"))?;
         deployment_objects(&json)?;
@@ -234,14 +247,14 @@ impl Deployment {
         if deployment.format != 2 {
             return Err(Problem::new("/format", "deployment format must be 2"));
         }
-        if let Some(hosted) = deployment
-            .pi
-            .as_ref()
-            .and_then(|pi| pi.hosted_heads.as_ref())
-        {
+        Ok(deployment)
+    }
+
+    fn validate(&self, check_versions: bool) -> Result<(), Problem> {
+        if let Some(hosted) = self.pi.as_ref().and_then(|pi| pi.hosted_heads.as_ref()) {
             hosted.check()?;
         }
-        if let Some(plugins) = deployment.pi.as_ref().and_then(|pi| pi.plugins.as_ref()) {
+        if let Some(plugins) = self.pi.as_ref().and_then(|pi| pi.plugins.as_ref()) {
             for (index, path) in plugins.iter().enumerate() {
                 if !path.is_absolute() {
                     return Err(Problem::new(
@@ -251,8 +264,8 @@ impl Deployment {
                 }
             }
         }
-        if let Some(claude) = &deployment.claude_code {
-            if !crate::claude_code::process::SUPPORTED_VERSIONS.contains(&claude.version.as_str()) {
+        if let Some(claude) = &self.claude_code {
+            if check_versions && !claude.accepted() {
                 return Err(Problem::new(
                     "/claude_code/version",
                     "Claude Code release is not supported",
@@ -265,8 +278,8 @@ impl Deployment {
                 ));
             }
         }
-        if let Some(antigravity) = &deployment.antigravity {
-            if antigravity.version != crate::antigravity::PINNED_VERSION {
+        if let Some(antigravity) = &self.antigravity {
+            if check_versions && !antigravity.accepted() {
                 return Err(Problem::new(
                     "/antigravity/version",
                     "Antigravity release is not supported",
@@ -279,7 +292,7 @@ impl Deployment {
                 ));
             }
         }
-        if let Some(opencode) = &deployment.opencode2 {
+        if let Some(opencode) = &self.opencode2 {
             if opencode.providers.contains_key("enabled_providers") {
                 return Err(Problem::new(
                     "/opencode2/providers/enabled_providers",
@@ -299,7 +312,54 @@ impl Deployment {
                 }
             }
         }
-        Ok(deployment)
+        Ok(())
+    }
+
+    pub(crate) fn unsupported_versions(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.claude_code
+            .iter()
+            .filter(|host| !host.accepted())
+            .map(|host| ("claude-code", host.version.as_str()))
+            .chain(
+                self.antigravity
+                    .iter()
+                    .filter(|host| !host.accepted())
+                    .map(|host| ("antigravity", host.version.as_str())),
+            )
+    }
+
+    /// Check every named folder, even when the deployment is currently disabled.
+    pub(crate) fn artifact_folders(&self) -> BTreeSet<&Path> {
+        let mut paths = BTreeSet::new();
+        if let Some(host) = &self.opencode2 {
+            paths.insert(host.plugin.as_path());
+            paths.extend(host.loader.as_deref());
+            paths.extend(host.hosts.plugins.iter().map(PathBuf::as_path));
+        }
+        if let Some(host) = &self.pi {
+            paths.extend(
+                host.hosted_heads
+                    .as_ref()
+                    .and_then(|head| head.loader.as_deref()),
+            );
+            paths.extend(host.plugins.iter().flatten().map(PathBuf::as_path));
+        }
+        if let Some(host) = &self.claude_code {
+            paths.extend(host.plugin.as_deref());
+        }
+        paths
+    }
+}
+
+impl ClaudeDeployment {
+    fn accepted(&self) -> bool {
+        crate::claude_code::process::SUPPORTED_VERSIONS.contains(&self.version.as_str())
+    }
+}
+
+impl AntigravityDeployment {
+    fn accepted(&self) -> bool {
+        self.version == crate::antigravity::PINNED_VERSION
     }
 }
 

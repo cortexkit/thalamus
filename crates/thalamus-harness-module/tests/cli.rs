@@ -3,6 +3,13 @@ use std::process::{Command, Stdio};
 #[path = "support/scratch.rs"]
 mod scratch;
 
+#[path = "cli/doctor.rs"]
+mod doctor;
+
+fn staged_harness() -> std::path::PathBuf {
+    ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"))
+}
+
 #[test]
 fn manifest_flag_prints_registration_json_without_touching_home() {
     let home = tempfile::tempdir().unwrap();

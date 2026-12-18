@@ -71,6 +71,29 @@ const RUNS_MIGRATIONS: &[Migration] = &[Migration {
 ALTER TABLE payer_record ADD COLUMN turn_id TEXT;",
 }];
 
+const PAYER_CHAINS: [(&str, &[Migration], &str); 2] = [
+    (NAMESPACE, MIGRATIONS, "payer store schema ahead"),
+    (RUNS_NAMESPACE, RUNS_MIGRATIONS, "payer runs schema ahead"),
+];
+
+/// Highest supported versions for the chains applied when the payer store opens.
+pub fn chain_versions() -> impl Iterator<Item = (&'static str, u32)> {
+    PAYER_CHAINS
+        .map(|(name, chain, _)| (name, chain))
+        .into_iter()
+        .chain([
+            (
+                crate::fact_events::NAMESPACE,
+                crate::fact_events::MIGRATIONS,
+            ),
+            (
+                thalamus_high_water::PAYER_NAMESPACE,
+                thalamus_high_water::PAYER_MIGRATIONS,
+            ),
+        ])
+        .map(|(name, chain)| (name, chain.last().map_or(0, |migration| migration.version)))
+}
+
 /// The payer store's one counter family: every `payer_record` row inserted is counted on
 /// it, so the restore check sees a copy older than the rows it handed out.
 pub(crate) const ROWS: thalamus_high_water::Family = thalamus_high_water::Family {
@@ -115,14 +138,10 @@ pub fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Er
         },
     })?);
     crate::removals::flush_checkpoints_fully(&store)?;
-    if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
-        return Err("payer store schema ahead".into());
-    }
-    if store
-        .migrate(RUNS_NAMESPACE, RUNS_MIGRATIONS)?
-        .store_ahead()
-    {
-        return Err("payer runs schema ahead".into());
+    for (name, chain, refused) in PAYER_CHAINS {
+        if store.migrate(name, chain)?.store_ahead() {
+            return Err(refused.into());
+        }
     }
     crate::fact_events::enable_payer(&store)?;
     // Payer bus facts have no reader. A rollback build would only publish these

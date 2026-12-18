@@ -49,6 +49,8 @@ pub mod claude_code;
 pub mod cli;
 pub use thalamus_harness_runner::compaction;
 pub mod config;
+#[doc(hidden)]
+pub mod doctor;
 mod settings;
 pub use settings::user_path;
 pub(crate) mod drain;

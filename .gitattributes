@@ -1,0 +1,2 @@
+# Doctor checks the embedded manifest's exact bytes, including its final LF.
+crates/thalamus-harness-module/doctor-manifest.json -text

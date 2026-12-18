@@ -47,7 +47,7 @@ pub use classify::{Case, Deficit, Reason};
 pub use handle::{
     check, check_payer, now_ms, Affected, Config, FamilyReport, HighWater, Opening, Report, Scrub,
 };
-pub use schema::{MIGRATIONS, NAMESPACE};
+pub use schema::{MIGRATIONS, NAMESPACE, PAYER_MIGRATIONS, PAYER_NAMESPACE};
 pub use sidecar::{sidecar_path, SIDECAR_FILE};
 
 use std::fmt;

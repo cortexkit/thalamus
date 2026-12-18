@@ -11,13 +11,13 @@ use std::sync::{
 };
 use std::time::Duration;
 
-const NAMESPACE: &str = "harness_fact_events";
+pub(crate) const NAMESPACE: &str = "harness_fact_events";
 const VERSION: u32 = 1;
 pub const PENDING_CAP: u64 = 50_000;
 const BATCH_SIZE: usize = 64;
 pub const HOUR_MS: u64 = 60 * 60 * 1_000;
 pub const PUBLISHED_RETENTION_MS: u64 = 24 * HOUR_MS;
-const MIGRATIONS: &[Migration] = &[Migration {
+pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
     version: VERSION,
     statements: "CREATE TABLE harness_fact_outbox (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,

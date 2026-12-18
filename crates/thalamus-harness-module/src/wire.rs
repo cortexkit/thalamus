@@ -81,6 +81,7 @@ pub(crate) fn manifest_with_harnesses(
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
                 cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
                 cortexkit_role_agent_data::PROVIDES.into(),
+                crate::doctor::PROVIDES.into(),
             ],
             requires: vec![],
             must_never_reach: vec![],

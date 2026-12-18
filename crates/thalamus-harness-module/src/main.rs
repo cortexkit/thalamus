@@ -9,7 +9,17 @@ fn help_text() -> String {
     thalamus_harness_module::cli::top_usage()
 }
 
-fn main() -> Result<(), Error> {
+fn main() -> std::process::ExitCode {
+    use std::process::Termination;
+
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "doctor") {
+        return thalamus_harness_module::doctor::run(&args.skip(1).collect::<Vec<_>>());
+    }
+    run(args).report()
+}
+
+fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let started = std::time::Instant::now();
     if let Some(code) = thalamus_harness_module::supervisor_entry() {
@@ -20,7 +30,7 @@ fn main() -> Result<(), Error> {
     }
     // Parse the entire argument list before even creating the runtime: an unknown
     // flag must not consume the inherited nonce or touch the daemon's files.
-    match parse(std::env::args_os().skip(1))? {
+    match parse(args)? {
         Command::Version => println!("{}", thalamus_harness_module::cli::version()),
         Command::MigrationChains => {
             println!("{}", thalamus_harness_module::cli::migration_chains())

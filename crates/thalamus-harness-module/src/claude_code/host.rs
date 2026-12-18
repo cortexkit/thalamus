@@ -385,7 +385,7 @@ impl std::fmt::Display for StartError {
 }
 
 #[path = "host/managed_settings.rs"]
-mod managed_settings;
+pub(crate) mod managed_settings;
 
 mod sessions;
 

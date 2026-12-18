@@ -10,8 +10,8 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }];
 
 // Payer data lives in its own file and keeps its existing migration namespace.
-pub(crate) const PAYER_NAMESPACE: &str = "high_water";
-pub(crate) const PAYER_MIGRATIONS: &[Migration] = &[Migration {
+pub const PAYER_NAMESPACE: &str = "high_water";
+pub const PAYER_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: "
         -- One row per family: how many numbers the family has handed out in this store,

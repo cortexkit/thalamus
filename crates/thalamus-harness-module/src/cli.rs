@@ -419,6 +419,7 @@ pub fn top_usage() -> String {
             out.push_str(&format!("ck-thalamus-harness {}\n", sub.synopsis));
         }
     }
+    out.push_str("ck-thalamus-harness doctor --help\n");
     out.push_str("Holder-backed session-rows forms are refused: offline commands cannot read the module's holder credentials.\n");
     out.push_str("Options:\n");
     out.push_str("  --subc <connection-file>             Run as a daemon module with this connection file.\n");
@@ -431,6 +432,7 @@ pub fn top_usage() -> String {
     for cmd in COMMANDS {
         out.push_str(&format!("  {:<20} {}\n", cmd.name, cmd.summary));
     }
+    out.push_str("  doctor               Check the module's on-disk state.\n");
     out.pop();
     out
 }

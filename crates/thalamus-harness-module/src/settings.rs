@@ -367,6 +367,13 @@ pub(crate) fn parse(text: &str) -> Result<Settings, Problem> {
 }
 
 pub(crate) fn parse_layer(text: &str) -> Result<(Value, Settings), Problem> {
+    let (value, settings) = parse_declared(text)?;
+    check(&settings)?;
+    Ok((value, settings))
+}
+
+/// Parse the declared settings schema, before applying the module's own launch rules.
+pub(crate) fn parse_declared(text: &str) -> Result<(Value, Settings), Problem> {
     let json = subc_jsonc::jsonc_to_json(text).map_err(|_| Problem::new("", "invalid JSONC"))?;
     let value: Value =
         serde_json::from_str(&json).map_err(|_| Problem::new("", "invalid JSONC"))?;
@@ -375,7 +382,6 @@ pub(crate) fn parse_layer(text: &str) -> Result<(Value, Settings), Problem> {
     // duplicate struct fields aren't silently collapsed by the JSON object parser.
     let settings = serde_json::from_str(&json)
         .map_err(|_| Problem::new("", "invalid or repeated settings field"))?;
-    check(&settings)?;
     Ok((value, settings))
 }
 

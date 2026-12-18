@@ -1,0 +1,222 @@
+//! Offline diagnostics: no registration, logging, host launches or store migrations.
+
+mod deployment;
+mod machine;
+#[cfg(unix)]
+mod permissions;
+mod store;
+
+use cortexkit_doctor::module::{self, CheckError, FixOutcome, FixRefusal, PreflightError};
+use cortexkit_doctor::{
+    Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
+};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub(crate) const PROVIDES: &str = "doctor/v1";
+const MANIFEST: &str = include_str!("../../doctor-manifest.json");
+const FINDINGS: &[(&str, Severity, &str)] = &[
+    ("store.in_use", Severity::Info, "Third-Party Harnesses' store is in use, so this check skipped it."),
+    ("store.missing", Severity::Info, "Third-Party Harnesses hasn't started on this computer yet, so there's no store to check."),
+    ("store.schema_ahead", Severity::Error, "Third-Party Harnesses' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release."),
+    ("settings.invalid", Severity::Error, "Third-Party Harnesses' settings break a rule it checks at start-up, so its agents can't run. Open Settings in Alfonso Desktop, choose Third-Party Harnesses, and correct the value shown."),
+    ("deployment.missing", Severity::Error, "Third-Party Harnesses' install file is missing, so none of its agents can start. Send a doctor report so it can be repaired."),
+    ("deployment.invalid", Severity::Error, "Third-Party Harnesses can't read its install file, so none of its agents can start. Send a doctor report so it can be repaired."),
+    ("host.executable_missing", Severity::Error, "An agent program that Third-Party Harnesses runs is missing, so agents on it can't start. Send a doctor report so it can be repaired."),
+    ("host.version_unsupported", Severity::Error, "This version of Third-Party Harnesses doesn't support an agent program version in its install file. Send a doctor report so it can be repaired."),
+    ("plugin.folder_missing", Severity::Error, "A plugin folder that Third-Party Harnesses loads into its agents is missing, so those agents can't start. Send a doctor report so it can be repaired."),
+    ("plugin.folder_altered", Severity::Error, "A plugin folder that Third-Party Harnesses loads into its agents changed after install. Send a doctor report so it can be repaired."),
+    ("data.permissions", Severity::Warning, "Other accounts on this computer can read Third-Party Harnesses' data. Run `chmod -R go-rwx` on the folder shown so only you can read it."),
+    ("opencode.machine_config", Severity::Error, "A machine-wide OpenCode settings file is present, so Third-Party Harnesses refuses OpenCode chats. Move the file shown out of its folder."),
+    ("claude_code.managed_policy", Severity::Error, "This computer's managed Claude Code policy blocks what Third-Party Harnesses needs, so Claude Code chats can't start. Ask whoever manages this computer to change it."),
+];
+
+pub fn run(args: &[impl AsRef<OsStr>]) -> ExitCode {
+    let entry = Instant::now();
+    module::run(
+        args,
+        |mode| check_by(entry, mode),
+        |_| Err(PreflightError::Failed),
+        |_| FixOutcome::refused(FixRefusal::PlanChanged),
+        MANIFEST,
+    )
+}
+
+fn check_by(entry: Instant, mode: Mode) -> Result<Vec<Finding>, CheckError> {
+    // Leave time for the helper to validate and write its bounded document. A read on
+    // an unresponsive filesystem must not keep the one-shot doctor program alive.
+    let budget = Duration::from_secs(match mode {
+        Mode::Quick => 9,
+        Mode::Full => 30 * 60 - 1,
+    });
+    let (send, receive) = mpsc::sync_channel(1);
+    let checker = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = send.send(Paths::from_env().and_then(|paths| paths.check(mode)));
+        })
+        .map_err(|_| CheckError)?;
+    match receive.recv_timeout(budget.saturating_sub(entry.elapsed())) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(CheckError),
+        Err(mpsc::RecvTimeoutError::Disconnected) => match checker.join() {
+            Ok(()) => Err(CheckError),
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+    }
+}
+
+struct Paths {
+    data_home: PathBuf,
+    config_home: PathBuf,
+    store: PathBuf,
+    settings: PathBuf,
+}
+
+impl Paths {
+    fn from_env() -> Result<Self, CheckError> {
+        use cortexkit_store_types::{module_store_path, resolve_config_home, resolve_data_home};
+
+        // The resolver has legacy fallbacks. Doctor must never consult them.
+        for key in ["XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
+            if !std::env::var_os(key).is_some_and(|path| Path::new(&path).is_absolute()) {
+                return Err(CheckError);
+            }
+        }
+        Ok(Self {
+            data_home: resolve_data_home().into(),
+            config_home: resolve_config_home().into(),
+            store: module_store_path(crate::MODULE_ID).into(),
+            settings: crate::settings::user_path(),
+        })
+    }
+
+    fn root(&self) -> &Path {
+        self.store.parent().expect("module store has a data folder")
+    }
+
+    fn check(&self, mode: Mode) -> Result<Vec<Finding>, CheckError> {
+        let mut findings = Vec::new();
+        store::check(self, &mut findings).map_err(|_| CheckError)?;
+        let settings = deployment::settings(self, &mut findings);
+        deployment::check(self, settings.as_ref(), mode, &mut findings);
+        #[cfg(unix)]
+        permissions::check(self, &mut findings).map_err(|_| CheckError)?;
+        if let Some(settings) = &settings {
+            machine::check(settings, &mut findings);
+        }
+        Ok(findings)
+    }
+
+    fn category(&self, path: &Path) -> PathCategory {
+        if path.starts_with(&self.data_home) {
+            PathCategory::Data
+        } else if path.starts_with(&self.config_home) {
+            PathCategory::Config
+        } else {
+            PathCategory::Other
+        }
+    }
+}
+
+fn within(path: &Path, home: &Path) -> io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    if path.starts_with(home.canonicalize()?) {
+        Ok(path)
+    } else {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+}
+
+fn open_regular(path: &Path) -> io::Result<File> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::Error::from(io::ErrorKind::InvalidInput))
+    }
+}
+
+fn finding(out: &mut Vec<Finding>, id: &str, evidence: Vec<Evidence>) {
+    let &(_, severity, summary) = FINDINGS
+        .iter()
+        .find(|row| row.0 == id)
+        .expect("doctor finding is declared");
+    out.push(
+        Finding::new(
+            FindingId::new(id).unwrap(),
+            severity,
+            summary,
+            evidence,
+            Fix::none(false),
+        )
+        .unwrap(),
+    );
+}
+
+fn path_value(path: &Path, category: PathCategory) -> EvidenceValue {
+    EvidenceValue::Path {
+        category,
+        path: path.to_string_lossy().into_owned(),
+    }
+}
+
+fn code(value: impl Into<String>) -> EvidenceValue {
+    EvidenceValue::Code(value.into())
+}
+
+fn count(value: u64) -> EvidenceValue {
+    EvidenceValue::Count(value.min((1 << 53) - 1))
+}
+
+// A filesystem path or configured version may not fit the corresponding wire kind.
+// Keep the finding and its count instead of making the entire check document invalid.
+fn evidence<const N: usize>(entries: [(&str, EvidenceValue); N]) -> Vec<Evidence> {
+    entries
+        .into_iter()
+        .filter_map(|(name, value)| Evidence::new(name, value).ok())
+        .collect()
+}
+
+#[derive(Default)]
+struct Targets {
+    total: u64,
+    evidence: Vec<Evidence>,
+}
+
+impl Targets {
+    fn push<const N: usize>(&mut self, entries: [(&str, EvidenceValue); N]) {
+        self.total += 1;
+        if self.evidence.len() + N <= 15 {
+            self.evidence
+                .extend(entries.into_iter().filter_map(|(name, value)| {
+                    Evidence::new(format!("{name}_{}", self.total), value).ok()
+                }));
+        }
+    }
+
+    fn report(self, out: &mut Vec<Finding>, id: &str) {
+        if self.total > 0 {
+            let mut list = evidence([("count", count(self.total))]);
+            list.extend(self.evidence);
+            finding(out, id, list);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
