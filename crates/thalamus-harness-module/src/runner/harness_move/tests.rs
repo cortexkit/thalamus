@@ -52,6 +52,8 @@ use uuid::Uuid;
 
 #[path = "tests/app_flow.rs"]
 mod app_flow;
+#[path = "tests/cut_counts.rs"]
+mod cut_counts;
 #[path = "tests/reset.rs"]
 mod reset;
 

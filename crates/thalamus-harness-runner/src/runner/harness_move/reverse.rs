@@ -4,12 +4,14 @@ use super::{
     mapping::{Role, Source},
     move_hosts::MoveHosts,
     move_in::Model,
+    result_cuts::SourceCuts,
     transcript::{Finished, MoveList, Position},
     Direction, Numbers, SessionRecord,
 };
+use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{io, io::Write};
+use std::{collections::BTreeMap, io, io::Write};
 use uuid::Uuid;
 
 pub struct Transcript<'a, W> {
@@ -33,6 +35,8 @@ struct Pending {
     has_tools: bool,
     row: Value,
     bytes: usize,
+    /// The calls of this assistant row whose completed results carry recorded cut counts.
+    cuts: Vec<(String, ResultCut)>,
 }
 
 impl<'a, W: Write> Transcript<'a, W> {
@@ -80,19 +84,62 @@ impl<'a, W: Write> Transcript<'a, W> {
         self
     }
 
+    /// Whether this export carries recorded tool-result cut counts. A Model Runner export
+    /// carries none: only an OpenCode 2 import's destination reads them.
+    pub fn carries_cuts(&self) -> bool {
+        !self.broca
+    }
+
     pub fn push(&mut self, source: Source, row: Option<&Value>) -> io::Result<()> {
+        self.push_counted(source, row, &SourceCuts::new())
+    }
+
+    /// [`Self::push`] for a source row whose result parts a Claude Code intake bound to
+    /// recorded cut counts, by display part key ([`super::result_cuts::claude_cuts`]).
+    /// Each count goes to the one OpenCode 2 tool part this mapper completes with that
+    /// part's result. A bound part this row doesn't hold as a result, or a result whose
+    /// tool part can't be told apart, refuses the move.
+    pub fn push_counted(
+        &mut self,
+        source: Source,
+        row: Option<&Value>,
+        cuts: &SourceCuts,
+    ) -> io::Result<()> {
         // Model Runner's map only names compaction entries; a runner-only row needs
         // neither a map row nor an exported placeholder for it to point to.
         if self.broca && source.ordinal.is_none() {
             return Ok(());
         }
         let Some(row) = row.filter(|row| row["type"] == "message") else {
+            if !cuts.is_empty() {
+                return Err(unmatched_cut(&source.mid));
+            }
             self.missing(source, false)?;
             return Ok(());
         };
         let at = row["time"]["created"].as_u64().unwrap_or_default();
         let message = &row["message"];
         let content = &message["content"];
+        // The codec names a result part exactly as the source's intake named it when it
+        // bound the counts.
+        let parts: BTreeMap<String, &str> = if cuts.is_empty() {
+            BTreeMap::new()
+        } else {
+            crate::runner::store::entry_codec::for_harness(crate::runner::host::CLAUDE_CODE)
+                .map_err(io::Error::other)?
+                .result_parts(message)
+                .into_iter()
+                .map(|part| (part.part, part.tool_call_id))
+                .collect()
+        };
+        for (part, bound) in cuts {
+            let answers = parts.get(part).is_some_and(|call| {
+                message["role"] == "user" && bound.call_key.ends_with(&format!("/{call}"))
+            });
+            if !answers {
+                return Err(unmatched_cut(&source.mid));
+            }
+        }
         match message["role"].as_str() {
             Some("assistant") => {
                 let parts = assistant_parts(content, at, self.hosts)?;
@@ -116,9 +163,10 @@ impl<'a, W: Write> Transcript<'a, W> {
             }
             Some("user") => {
                 let mut had_results = false;
-                for block in blocks(content) {
+                for (index, block) in blocks(content).iter().enumerate() {
                     if block["type"] == "tool_result" {
-                        self.tool_result(block, at)?;
+                        let cut = cuts.get(&index.to_string()).map(|bound| bound.cut);
+                        self.tool_result(block, at, cut)?;
                         had_results = true;
                     }
                 }
@@ -142,11 +190,29 @@ impl<'a, W: Write> Transcript<'a, W> {
         }
     }
 
-    fn tool_result(&mut self, result: &Value, at: u64) -> io::Result<()> {
+    fn tool_result(&mut self, result: &Value, at: u64, cut: Option<ResultCut>) -> io::Result<()> {
         let call_id = required(&result["tool_use_id"], "tool result has no call id")?;
         if let Some(pending) = &mut self.pending {
             let remaining = super::SOURCE_PAGE_BYTES - pending.bytes;
             pending.bytes += super::transcript::bounded_json(io::sink(), result, remaining)?;
+            // The counts go to this call's tool part under the call id, so the call id
+            // must name one tool part of the row.
+            let same_id = pending.row["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "tool" && part["id"] == call_id)
+                .count();
+            if let Some(cut) = cut {
+                if same_id != 1 {
+                    return Err(io::Error::other(format!(
+                        "the result of call {call_id} can't be told apart to carry its cut counts"
+                    )));
+                }
+                pending.cuts.push((call_id.to_owned(), cut));
+            }
+        } else if cut.is_some() {
+            return Err(unmatched_cut(call_id));
         }
         let part = self
             .pending
@@ -224,6 +290,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             has_tools,
             row,
             bytes,
+            cuts: Vec::new(),
         });
         Ok(())
     }
@@ -252,6 +319,13 @@ impl<'a, W: Write> Transcript<'a, W> {
             .identify(&format!("msg_{:x}", hash.finalize()))?;
         pending.row["id"] = json!(id);
         pending.row["sessionID"] = json!(self.native);
+        // OpenCode 2 keys a call by its message id and call id, and shows its counts by
+        // that key alone.
+        for (call, cut) in &pending.cuts {
+            self.list
+                .messages
+                .record_cut(&format!("{id}/{call}"), None, *cut)?;
+        }
         self.cut = self.list.entry(Some(&pending.source), id)?;
         Ok(Some(pending))
     }
@@ -327,6 +401,12 @@ impl<'a, W: Write> Transcript<'a, W> {
             tail_has_tools,
         })
     }
+}
+
+fn unmatched_cut(at: &str) -> io::Error {
+    io::Error::other(format!(
+        "the source's recorded cut counts at {at} don't match a tool result the move carries"
+    ))
 }
 
 fn write_row(out: &mut impl Write, wrote_row: &mut bool, row: &Value) -> io::Result<()> {

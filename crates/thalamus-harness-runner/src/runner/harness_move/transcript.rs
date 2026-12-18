@@ -155,6 +155,9 @@ pub struct Transcript<'a, W> {
     list: MoveList,
     cut: Option<Position>,
     pending: Option<Pending>,
+    /// The destination id of the entry pushed last when it was an assistant entry: the
+    /// entry whose calls a tool-results entry pushed next answers.
+    calls_from: Option<String>,
 }
 
 struct Pending {
@@ -180,6 +183,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             list,
             cut: None,
             pending: None,
+            calls_from: None,
         }
     }
 
@@ -221,9 +225,53 @@ impl<'a, W: Write> Transcript<'a, W> {
                 }
                 let hash = self.hosts.claude_message_hash(&entry.message());
                 let mid = self.list.messages.identify(&hash)?;
+                if !entry.cuts.is_empty() {
+                    self.record_cuts(&entry, &mid)?;
+                }
+                self.calls_from = (entry.role == Role::Assistant).then(|| mid.clone());
                 self.cut = self.list.entry(entry.source.as_ref(), mid)?;
                 self.pending = Some(Pending { entry, hash });
             }
+        }
+        Ok(())
+    }
+
+    /// Keep, for each counted result tool-results entry `entry` (destination id `mid`)
+    /// holds, the destination's call key and the display part that shows the result, as
+    /// Claude Code's own intake binds them: the call key names the assistant entry that
+    /// made the call, and the part is where the Claude Code entry codec finds that
+    /// call's one `tool_result` block. A call whose block can't be named exactly, or a
+    /// result entry that doesn't follow its calls, refuses the move.
+    fn record_cuts(&mut self, entry: &Entry, mid: &str) -> io::Result<()> {
+        let Some(calls_from) = self.calls_from.clone().filter(|_| entry.role == Role::User) else {
+            return Err(io::Error::other(
+                "counted tool results don't follow their calls",
+            ));
+        };
+        let codec =
+            crate::runner::store::entry_codec::for_harness(crate::runner::host::CLAUDE_CODE)
+                .map_err(io::Error::other)?;
+        let message = entry.message();
+        let parts = codec.result_parts(&message);
+        for carried in &entry.cuts {
+            let call = carried.call_id.as_str();
+            let mut found = parts.iter().filter(|part| part.tool_call_id == call);
+            let written = entry.blocks.get(carried.block).is_some_and(|block| {
+                block["type"] == "tool_result" && block["tool_use_id"] == call
+            });
+            let part = match (found.next(), found.next()) {
+                (Some(part), None) if written && part.part == carried.block.to_string() => part,
+                _ => {
+                    return Err(io::Error::other(format!(
+                        "the moved result of call {call} can't be named exactly"
+                    )))
+                }
+            };
+            self.list.messages.record_cut(
+                &format!("{calls_from}/{}", carried.call_id),
+                Some((mid, &part.part)),
+                carried.cut,
+            )?;
         }
         Ok(())
     }

@@ -1,5 +1,6 @@
 //! The OpenCode 2 rows that make up a Claude Code entry, before transcript encoding.
 
+use super::result_cuts::{MappedCut, SourceCuts};
 use crate::runner::store::entry_codec::opencode2::inline_media;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -35,6 +36,10 @@ pub struct Entry {
     pub blocks: Vec<Value>,
     pub time_ms: u64,
     pub model: Option<String>,
+    /// The counted source results this tool-results entry holds, by the position of each
+    /// one's `tool_result` block. Later user content is appended after the results, so
+    /// the positions stay valid when the entry absorbs it.
+    pub cuts: Vec<MappedCut>,
 }
 
 impl Entry {
@@ -86,7 +91,22 @@ impl Mapping {
         &mut self,
         source: Source,
         row: &Value,
+        rides: BTreeMap<String, String>,
+        spool: &super::spool::Spool,
+    ) -> Result<Vec<Row>, String> {
+        self.push_counted(source, row, rides, &SourceCuts::new(), spool)
+    }
+
+    /// [`Self::push`] for a source row whose finished tool results have recorded cut
+    /// counts, by call id ([`super::result_cuts::opencode_cuts`]). Each count goes with
+    /// the one `tool_result` block the mapper writes for its call, and only with one the
+    /// mapper actually writes.
+    pub fn push_counted(
+        &mut self,
+        source: Source,
+        row: &Value,
         mut rides: BTreeMap<String, String>,
+        cuts: &SourceCuts,
         spool: &super::spool::Spool,
     ) -> Result<Vec<Row>, String> {
         let time_ms = row["time"]["created"].as_u64().unwrap_or_default();
@@ -131,12 +151,13 @@ impl Mapping {
                         blocks,
                         time_ms,
                         model: None,
+                        cuts: Vec::new(),
                     });
                 }
                 Ok(ready)
             }
             Some("assistant") => {
-                let (blocks, results) = assistant(row, &source.mid, &mut rides)?;
+                let (blocks, results, counted) = assistant(row, &source.mid, &mut rides, cuts)?;
                 if blocks.is_empty() {
                     return self.discard(source, spool);
                 }
@@ -147,6 +168,7 @@ impl Mapping {
                     blocks,
                     time_ms,
                     model: row["model"]["id"].as_str().map(str::to_owned),
+                    cuts: Vec::new(),
                 }));
                 if !results.is_empty() {
                     self.add_user_bytes(&results)?;
@@ -156,6 +178,7 @@ impl Mapping {
                         blocks: results,
                         time_ms: row["time"]["completed"].as_u64().unwrap_or(time_ms),
                         model: None,
+                        cuts: counted,
                     });
                 }
                 Ok(ready)
@@ -190,14 +213,20 @@ impl Mapping {
     }
 }
 
+/// An assistant row's mapped blocks, the results entry its finished calls make, and the
+/// counted results among them.
+type Mapped = (Vec<Value>, Vec<Value>, Vec<MappedCut>);
+
 fn assistant(
     row: &Value,
     mid: &str,
     rides: &mut BTreeMap<String, String>,
-) -> Result<(Vec<Value>, Vec<Value>), String> {
+    cuts: &SourceCuts,
+) -> Result<Mapped, String> {
     let anthropic = row["model"]["providerID"] == "anthropic";
     let mut blocks = Vec::new();
     let mut results = Vec::new();
+    let mut counted = Vec::new();
     for part in array(&row["content"]) {
         match part["type"].as_str() {
             Some("text") => blocks.extend(text_block(&part["text"])),
@@ -218,6 +247,13 @@ fn assistant(
                 let ride = rides.remove(&format!("{mid}/{call_id}"));
                 let (call, result) = tool(part, ride.as_deref())?;
                 blocks.push(call);
+                if let (Some(_), Some(bound)) = (&result, cuts.get(call_id)) {
+                    counted.push(MappedCut {
+                        call_id: call_id.to_owned(),
+                        block: results.len(),
+                        cut: bound.cut,
+                    });
+                }
                 results.extend(result);
             }
             _ => {}
@@ -228,7 +264,7 @@ fn assistant(
             "the tool-result ride on {key} has no carrying call"
         ));
     }
-    Ok((blocks, results))
+    Ok((blocks, results, counted))
 }
 
 fn tool(part: &Value, ride: Option<&str>) -> Result<(Value, Option<Value>), String> {
