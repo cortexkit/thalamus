@@ -380,6 +380,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_relay",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_serves_lists_the_catalog_without_an_attached_head",
+    "thalamus-harness-module pi_hosted::supervise::catalog::tests::real_pi_catalog_lists_scoped_sign_in_models_and_recovers_after_timeout",
+    "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_catalog_probe_stops_while_models_are_pending",
+    "thalamus-harness-module pi_hosted::supervise::catalog::tests::real_pi_catalog_ready_notices_refresh_the_serves_list",
+    "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_paid_platform_serves_lists_the_exact_catalog_models",
     "thalamus-harness-module pi_hosted::tests::real::sign_in_plugins::real_hosted_pi_runs_google_models_on_claustrums_google_platform_provider",
     # The same setup with a stand-in auth plugin that reports a 429 as `exhausted` through
     # the extension's routing accessor: with no admission on Pi the relay drops the report,

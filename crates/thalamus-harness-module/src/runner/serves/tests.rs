@@ -250,6 +250,130 @@ async fn serves_catalog_lists_google_platform_models_under_google_and_waits_for_
 }
 
 #[tokio::test(start_paused = true)]
+async fn paid_platform_serves_catalog_keeps_exact_ids_separate_from_subscriptions() {
+    let paid = ["anthropic-platform", "openai-platform"];
+    let subscriptions = ["anthropic", "openai"];
+    for (has_paid, has_subscriptions) in
+        [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let enabled: BTreeSet<_> = paid
+            .into_iter()
+            .filter(|_| has_paid)
+            .chain(subscriptions.into_iter().filter(|_| has_subscriptions))
+            .collect();
+        let mut rows: Vec<_> = paid
+            .into_iter()
+            .chain(subscriptions)
+            .map(|provider| package_row(provider, "shared", "fixture"))
+            .collect();
+        rows[0]["modelID"] = json!("upstream-name-not-a-catalog-id");
+        rows.push(package_row("openai-platform", "paid-only", "fixture"));
+        let mut disabled = package_row("openai-platform", "disabled", "fixture");
+        disabled["enabled"] = json!(false);
+        rows.push(disabled);
+        rows.push(package_row("anthropic-platform", "", "fixture"));
+        let list = wait_for_providers(&enabled, MODEL_POLL, || ready(Ok::<_, &str>(rows.clone())))
+            .await
+            .unwrap();
+        let expected: Vec<_> = enabled
+            .iter()
+            .map(|provider| {
+                let ids = if *provider == "openai-platform" {
+                    vec!["paid-only", "shared"]
+                } else {
+                    vec!["shared"]
+                };
+                json!({"provider": provider, "models": ids})
+            })
+            .collect();
+        assert_eq!(to_value(list).unwrap(), json!(expected));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn paid_platform_serves_catalog_does_not_replace_an_overflow_with_all_models() {
+    let enabled = BTreeSet::from(["openai-platform"]);
+    for count in [MAX_MODEL_IDS, MAX_MODEL_IDS + 1] {
+        let list = wait_for_providers(&enabled, MODEL_POLL, || {
+            ready(Ok::<_, &str>(
+                (0..count)
+                    .map(|i| package_row("openai-platform", &format!("model-{i}"), "fixture"))
+                    .collect(),
+            ))
+        })
+        .await;
+        if count == MAX_MODEL_IDS {
+            let list = to_value(list.unwrap()).unwrap();
+            assert_eq!(list[0]["models"].as_array().unwrap().len(), MAX_MODEL_IDS);
+        } else {
+            assert_eq!(
+                list.unwrap_err(),
+                "OpenCode 2's model catalog exceeds the serves limit"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn paid_platform_serves_catalog_does_not_infer_an_enabled_provider_without_models() {
+    let enabled = BTreeSet::from(["openai", "openai-platform", "anthropic-platform"]);
+    let start = tokio::time::Instant::now();
+    let list = wait_for_providers(&enabled, MODEL_POLL, || {
+        ready(Ok::<_, &str>(vec![package_row(
+            "openai", "shared", "fixture",
+        )]))
+    })
+    .await
+    .unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(60));
+    assert_eq!(
+        to_value(list).unwrap(),
+        json!([{"provider":"openai", "models":["shared"]}])
+    );
+}
+
+#[tokio::test]
+async fn paid_platform_opencode2_dispatch_advertises_synthetic_catalog_rows() {
+    let enabled = BTreeSet::from(["openai-platform", "anthropic-platform", "openai"]);
+    let list = wait_for_providers(&enabled, MODEL_POLL, || {
+        ready(Ok::<_, &str>(vec![
+            package_row("openai-platform", "shared-fixture", "fixture"),
+            package_row("openai-platform", "openai-fixture", "fixture"),
+            package_row("anthropic-platform", "shared-fixture", "fixture"),
+            package_row("anthropic-platform", "anthropic-fixture", "fixture"),
+            package_row("openai", "shared-fixture", "fixture"),
+        ]))
+    })
+    .await
+    .unwrap();
+    let fixture = crate::runner::stand_in::fixture();
+    fixture.runner.serves.replace("opencode2", Some(list));
+    let mut unbound = crate::runner::stand_in::owner();
+    unbound.identity.harness.clear();
+    unbound.identity.session.clear();
+    let raw = fixture
+        .runner
+        .dispatch(
+            &unbound,
+            br#"{"method":"role.describe","params":{"serves":true}}"#,
+        )
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        reply["serves"]["harnesses"]["opencode2"],
+        json!([
+            {"provider":"anthropic-platform", "models":["anthropic-fixture", "shared-fixture"]},
+            {"provider":"openai", "models":["shared-fixture"]},
+            {"provider":"openai-platform", "models":["openai-fixture", "shared-fixture"]},
+        ])
+    );
+    if std::env::var_os("THALAMUS_RECORD_PLATFORM_SERVES").is_some() {
+        println!("PLATFORM_SERVES_OPENCODE2 {raw}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn serves_catalog_omits_an_enabled_provider_with_no_usable_models_after_one_minute() {
     let start = tokio::time::Instant::now();
     let enabled = BTreeSet::from(["google", "openai"]);

@@ -540,20 +540,50 @@ fn session_launch_for(
     hosted: &HostedHeadsConfig,
     token: &str,
 ) -> Result<host::SessionLaunch, String> {
+    pi_launch_for(
+        session_file,
+        settings,
+        hosted,
+        token,
+        LaunchPurpose::Session,
+    )
+}
+
+enum LaunchPurpose {
+    Session,
+    Catalog,
+}
+
+fn pi_launch_for(
+    session_file: &Path,
+    settings: &Settings,
+    hosted: &HostedHeadsConfig,
+    token: &str,
+    purpose: LaunchPurpose,
+) -> Result<host::SessionLaunch, String> {
     let commit = settings.commit.as_deref().ok_or(
         "this build names no commit (it isn't a clean build), so no extension folder belongs to it",
     )?;
     let extension_folder = settings.data.join(format!("pi-extension-{commit}"));
-    let extension = hosted
-        .loader
-        .as_ref()
-        .unwrap_or(&extension_folder)
-        .join("index.ts");
+    let extension = match purpose {
+        LaunchPurpose::Session => hosted
+            .loader
+            .as_ref()
+            .unwrap_or(&extension_folder)
+            .join("index.ts"),
+        LaunchPurpose::Catalog => extension_folder.join("catalog.ts"),
+    };
     if !extension.is_file() {
-        return Err(format!(
-            "no extension is placed for this build: {} has no index.ts",
-            extension_folder.display()
-        ));
+        return Err(match purpose {
+            LaunchPurpose::Session => format!(
+                "no extension is placed for this build: {} has no index.ts",
+                extension_folder.display()
+            ),
+            LaunchPurpose::Catalog => format!(
+                "no Pi catalog entry is placed for this build: {} is missing",
+                extension.display()
+            ),
+        });
     }
     let mut extensions = vec![extension];
     match &hosted.plugins {

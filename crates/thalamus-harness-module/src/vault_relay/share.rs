@@ -4,10 +4,11 @@
 //! rows, never by id spellings.
 //!
 //! Every share lies inside the `llm-provider` category: a row an operator takes out of it
-//! leaves every share. A reserved API key no plugin reads today (`anthropic-platform`
-//! keys, `apikey:openai*`) is in no share. Gemini API keys (rows naming the `google`
-//! provider with the `apikey` method) are claustrum-auth's, which serves them as the
-//! harness-local `google-platform` provider; Antigravity logins stay antigravity-auth's.
+//! leaves every share. API keys naming the reserved subscription providers `openai`
+//! and `anthropic` are in no share. Claustrum-auth reads keys naming exactly one of
+//! `openai-platform` and `anthropic-platform`, with no refresh adapter. Gemini API keys
+//! (rows naming `google` with the `apikey` method) are also claustrum-auth's, which
+//! serves them as `google-platform`; Antigravity logins stay antigravity-auth's.
 //!
 //! All plugins run in one host process, so the module can't tell them apart: the
 //! partition keeps a plugin from reaching another provider's accounts by mistake, and is
@@ -21,13 +22,9 @@ pub const CATEGORY: &str = "llm-provider";
 
 /// Provider ids only the dedicated plugins serve; claustrum-auth leaves rows naming them,
 /// except [`GEMINI_API`]'s API keys.
-const RESERVED_PROVIDER_IDS: &[&str] = &[
-    "openai",
-    "openai-codex",
-    "anthropic",
-    "anthropic-platform",
-    "google",
-];
+const RESERVED_PROVIDER_IDS: &[&str] = &["openai", "openai-codex", "anthropic", "google"];
+
+const PLATFORM_PROVIDER_IDS: &[&str] = &["openai-platform", "anthropic-platform"];
 
 /// The reserved provider whose API-key rows are claustrum-auth's: Google's Gemini API.
 const GEMINI_API: &str = "google";
@@ -103,6 +100,19 @@ impl Plugin {
         }
         let adapter = row.refresh_adapter.as_deref();
         let method = row.auth_method.as_deref();
+        // A platform row must not fall through to a subscription share, even if it
+        // has subscription metadata or also names a subscription provider.
+        if row
+            .provider_ids
+            .iter()
+            .any(|id| PLATFORM_PROVIDER_IDS.contains(&id.as_str()))
+        {
+            return self == Self::Claustrum
+                && row.credential_type == "apikey"
+                && method == Some("apikey")
+                && adapter.is_none()
+                && row.provider_ids.len() == 1;
+        }
         match self {
             // Claude subscriptions: OAuth rows with the `anthropic` adapter, never an API
             // key.
@@ -228,8 +238,14 @@ mod tests {
 
     #[test]
     fn share_keeps_other_reserved_api_keys_and_subscriptions_where_they_were() {
-        for providers in [&["openai"][..], &["anthropic-platform"], &["anthropic"]] {
-            let key = row("apikey:reserved", Some("apikey"), "apikey", None, providers);
+        for providers in [&["openai"][..], &["anthropic"], &["openai-codex"]] {
+            let key = row(
+                &format!("apikey:{}", providers[0]),
+                Some("apikey"),
+                "apikey",
+                None,
+                providers,
+            );
             assert!(sharers(&key).is_empty(), "{providers:?}");
         }
         let claude = row(
@@ -256,5 +272,64 @@ mod tests {
             &["deepseek"],
         );
         assert_eq!(sharers(&other), [Plugin::Claustrum]);
+    }
+
+    #[test]
+    fn share_gives_only_claustrum_auth_the_exact_paid_platform_keys() {
+        for (provider, id) in [
+            ("openai-platform", "apikey:openai"),
+            ("anthropic-platform", "apikey:anthropic"),
+        ] {
+            for id in [id, "unrelated-selector"] {
+                let key = row(id, Some("apikey"), "apikey", None, &[provider]);
+                assert_eq!(sharers(&key), [Plugin::Claustrum], "{provider}: {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn share_rejects_malformed_platform_rows_even_with_subscription_metadata() {
+        for provider in ["openai-platform", "anthropic-platform"] {
+            let id = "apikey:platform";
+            let mut outside = row(id, Some("apikey"), "apikey", None, &[provider]);
+            outside.categories = vec!["anthropic-native".into()];
+            let malformed = [
+                outside,
+                row(id, Some("apikey"), "admin_key", None, &[provider]),
+                row(id, Some("admin"), "apikey", None, &[provider]),
+                row(id, Some("gateway"), "apikey", None, &[provider]),
+                row(id, None, "apikey", None, &[provider]),
+                row(id, Some("apikey"), "apikey", Some(""), &[provider]),
+                row(id, Some("chatgpt"), "oauth", Some("openai"), &[provider]),
+                row(id, Some("oauth"), "oauth", Some("anthropic"), &[provider]),
+                row(
+                    id,
+                    Some("antigravity"),
+                    "oauth",
+                    Some("antigravity"),
+                    &[provider],
+                ),
+                row(id, Some("apikey"), "apikey", None, &[provider, provider]),
+                row(id, Some("apikey"), "apikey", None, &["openai", provider]),
+                row(
+                    id,
+                    Some("apikey"),
+                    "apikey",
+                    None,
+                    &[provider, "openrouter"],
+                ),
+            ];
+            for row in malformed {
+                assert!(sharers(&row).is_empty(), "{row:?}");
+            }
+        }
+        let mixed = row(
+            "apikey:openai",
+            Some("apikey"),
+            "apikey",
+            None,
+            &["openai-platform", "anthropic-platform"],
+        );
+        assert!(sharers(&mixed).is_empty());
     }
 }

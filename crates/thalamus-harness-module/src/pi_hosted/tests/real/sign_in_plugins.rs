@@ -123,7 +123,6 @@ fn auth_packages() -> [PathBuf; 4] {
 }
 
 fn loopback_fetch(rig: &Rig, settings: &mut Settings, folder: &Path, port: u16) -> PathBuf {
-    let trace = folder.join("fetch.log");
     let extension = settings
         .hosted
         .loader
@@ -132,11 +131,7 @@ fn loopback_fetch(rig: &Rig, settings: &mut Settings, folder: &Path, port: u16) 
         .join("index.ts");
     let wrapper = folder.join("thalamus");
     std::fs::create_dir(&wrapper).unwrap();
-    std::fs::write(
-        wrapper.join("loopback-fetch.mjs"),
-        include_str!("sign_in_plugins/loopback-fetch.mjs"),
-    )
-    .unwrap();
+    let trace = write_loopback_fetch(settings, &wrapper, port);
     std::fs::write(
         wrapper.join("index.ts"),
         format!(
@@ -146,6 +141,16 @@ fn loopback_fetch(rig: &Rig, settings: &mut Settings, folder: &Path, port: u16) 
     )
     .unwrap();
     settings.hosted.loader = Some(wrapper);
+    trace
+}
+
+fn write_loopback_fetch(settings: &mut Settings, folder: &Path, port: u16) -> PathBuf {
+    let trace = folder.join("fetch.log");
+    std::fs::write(
+        folder.join("loopback-fetch.mjs"),
+        include_str!("sign_in_plugins/loopback-fetch.mjs"),
+    )
+    .unwrap();
     let origin = format!("http://127.0.0.1:{port}");
     settings.hosted.env.extend([
         ("PI_TEST_UPSTREAM".into(), origin.clone()),
@@ -379,7 +384,16 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
     settings.hosted.plugins = Some(auth_packages().into());
     settings.vault_relay = Some(HostVault::Relay(relay.hosted()));
     let fetch = tempfile::tempdir().unwrap();
-    loopback_fetch(&rig, &mut settings, fetch.path(), rig.mock.1);
+    // The catalog doesn't run the session loader. Install the offline transport
+    // separately so this fixture can't reach a provider during sign-in startup.
+    write_loopback_fetch(&mut settings, fetch.path(), rig.mock.1);
+    settings.hosted.env.insert(
+        "NODE_OPTIONS".into(),
+        format!(
+            "--import=\"{}\"",
+            fetch.path().join("loopback-fetch.mjs").display()
+        ),
+    );
     let start = tokio::time::Instant::now();
     let hosted =
         crate::pi_hosted::supervise::start_with_catalog(settings, Some(runner.serves.clone()));
@@ -464,9 +478,131 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi 1.10.0 (PI_BIN), Node and python3; no credentials or network"]
+async fn real_hosted_pi_catalog_probe_stops_while_models_are_pending() {
+    let rig = rig_with_commit("012345678".into()).await;
+    std::fs::remove_file(rig.data.join("hosted-heads/demo.json")).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let extension = root.path().join("fixture");
+    std::fs::create_dir(&extension).unwrap();
+    std::fs::write(
+        extension.join("package.json"),
+        json!({
+            "name": "fixture", "type": "module", "pi": {"extensions": ["./activation.mjs"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        extension.join("activation.mjs"),
+        include_str!("../../supervise/catalog/activation.mjs"),
+    )
+    .unwrap();
+    let runner = open_tests::runner(&rig.f);
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    settings.hosted.plugins = Some(vec![extension]);
+    settings.hosted.env.insert(
+        "PI_CATALOG_FIXTURE".into(),
+        root.path().display().to_string(),
+    );
+
+    let hosted =
+        crate::pi_hosted::supervise::start_with_catalog(settings, Some(runner.serves.clone()));
+    until("the probe's pending notice", 5, &rig.stderr, || {
+        root.path().join("pending").exists()
+    })
+    .await;
+    let probe = rig.data.join("pi.catalog");
+    assert!(probe.exists());
+    // The test never opens the discovery gate. Halt must interrupt the inventory read
+    // but still wait for the probe, keeper and holder to be gone before cleaning up.
+    tokio::time::timeout(Duration::from_secs(8), hosted.shutdown())
+        .await
+        .expect("halt must not wait for the pending model read's deadline");
+    assert!(
+        !probe.exists(),
+        "one-shot probe must be proven gone on halt"
+    );
+}
+
 const GEMINI: &str = "apikey:google";
 const GEMINI_KEY: &str = "gemini-vault-fixture-key";
 const GEMINI_MODEL: &str = "gemini-platform-fixture";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi 1.10.0 (PI_BIN), Node and python3"]
+async fn real_hosted_pi_paid_platform_serves_lists_the_exact_catalog_models() {
+    let rig = rig_with_commit("012345678".into()).await;
+    std::fs::remove_file(rig.home.join(".pi/agent/settings.json")).unwrap();
+    std::fs::remove_file(rig.data.join("hosted-heads/demo.json")).unwrap();
+    let agent = crate::pi_hosted::sessions::prepare_agent(&rig.data, None).unwrap();
+    let mut models = probe_models(rig.mock.1);
+    let template = models["providers"]["probe"].clone();
+    for (provider, api, extra) in [
+        ("openai-platform", "openai-responses", "openai-fixture"),
+        (
+            "anthropic-platform",
+            "anthropic-messages",
+            "anthropic-fixture",
+        ),
+    ] {
+        let mut entry = template.clone();
+        entry["api"] = json!(api);
+        entry["models"].as_array_mut().unwrap().truncate(2);
+        for (index, id) in ["shared-fixture", extra].into_iter().enumerate() {
+            entry["models"][index]["id"] = json!(id);
+            entry["models"][index]["name"] = json!(id);
+        }
+        models["providers"][provider] = entry;
+    }
+    std::fs::write(agent.join("models.json"), models.to_string()).unwrap();
+
+    let runner = open_tests::runner(&rig.f);
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    // An explicit plugin list selects hosted catalog discovery instead of the legacy
+    // Anthropic-only advertisement. No sign-in plugins are needed for models.json.
+    settings.hosted.plugins = Some(vec![]);
+    let hosted =
+        crate::pi_hosted::supervise::start_with_catalog(settings, Some(runner.serves.clone()));
+    let mut unbound = crate::runner::stand_in::owner();
+    unbound.identity.harness.clear();
+    unbound.identity.session.clear();
+    let request = br#"{"method":"role.describe","params":{"serves":true}}"#;
+    let described = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let raw = runner.dispatch(&unbound, request).await.unwrap();
+            let answer: Value = serde_json::from_str(&raw).unwrap();
+            if answer["serves"]["harnesses"]["pi"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["provider"] == "probe"))
+            {
+                break (raw, answer);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    hosted.shutdown().await;
+    let (raw, answer) = described.unwrap_or_else(|_| {
+        panic!(
+            "Pi must publish its paid model catalog; Pi stderr: {}",
+            std::fs::read_to_string(&rig.stderr).unwrap_or_default()
+        );
+    });
+    assert_eq!(
+        answer["serves"]["harnesses"]["pi"],
+        json!([
+            {"provider":"anthropic", "models":"all"},
+            {"provider":"anthropic-platform", "models":["anthropic-fixture", "shared-fixture"]},
+            {"provider":"openai-platform", "models":["openai-fixture", "shared-fixture"]},
+            {"provider":"probe", "models":["probe", "probe-alt", "probe-think"]},
+        ])
+    );
+    if std::env::var_os("THALAMUS_RECORD_PLATFORM_SERVES").is_some() {
+        println!("PLATFORM_SERVES_PI {raw}");
+    }
+}
 
 /// claustrum-auth's Pi package, or with `THALAMUS_TEST_PI_GOOGLE_PLATFORM_PACKAGE` unset a
 /// stand-in that registers `google-platform` with one Gemini API model and the fixture key,

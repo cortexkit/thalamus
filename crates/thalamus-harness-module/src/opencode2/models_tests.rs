@@ -70,6 +70,43 @@ fn requests(server: &Server) -> Vec<&'static str> {
         .collect()
 }
 
+#[tokio::test]
+async fn paid_platform_model_route_matches_catalog_provider_and_id_without_switching() {
+    let root = tempfile::tempdir().unwrap();
+    let server = server(vec![
+        (200, settled_plugins()),
+        (200, json!({"data": [
+            {"providerID":"openai-platform", "id":"shared", "limit":{"context":1000,"output":100}},
+            {"providerID":"openai", "id":"shared", "limit":{"context":1000,"output":100}},
+            {"providerID":"openai", "id":"subscription-only", "limit":{"context":1000,"output":100}},
+            {"providerID":"anthropic-platform", "id":"shared", "limit":{"context":1000,"output":100}},
+            {"providerID":"anthropic", "id":"shared", "limit":{"context":1000,"output":100}}
+        ]})),
+        (200, settled_plugins()),
+        (200, catalog("openai-platform", "shared")),
+    ])
+    .await;
+    let host = host_for_catalog(root.path(), &server);
+    for (provider, id, wire) in [
+        ("openai-platform", "shared", Some("openai.responses")),
+        ("openai", "shared", Some("openai.chatgpt_responses")),
+        ("anthropic-platform", "shared", Some("anthropic.messages")),
+        ("anthropic", "shared", Some("anthropic.messages")),
+        ("openai-platform", "subscription-only", None),
+    ] {
+        let model = OpenModel {
+            provider: provider.into(),
+            id: id.into(),
+        };
+        assert_eq!(host.native_model(&model, FOLDER).await.unwrap(), model);
+        assert_eq!(
+            host.model_route(&model, FOLDER).await.unwrap().as_deref(),
+            wire
+        );
+    }
+    assert_eq!(requests(&server), ["plugin", "model", "plugin", "model"]);
+}
+
 /// A failed catalog read is tried once more, so a transient error does not hide a model.
 #[tokio::test]
 async fn a_model_list_that_fails_once_is_read_on_the_second_try() {

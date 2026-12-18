@@ -25,12 +25,14 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// Records longer than this are kept only in part (see the module comment).
 pub const MAX_RECORD_BYTES: usize = 1 << 20;
 /// How long an ordinary command may take to be written and answered.
 pub const COMMAND_DEADLINE: Duration = Duration::from_secs(10);
+const MODELS_PENDING: &str = "cortexkit:claustrum-auth:models-pending:v1";
+const MODELS_READY: &str = "cortexkit:claustrum-auth:models-ready:v1";
 /// How long `abort` may take: Pi answers it only once the turn it stops has ended, which
 /// includes ending a running tool.
 pub const ABORT_DEADLINE: Duration = Duration::from_secs(60);
@@ -107,6 +109,18 @@ impl std::error::Error for RpcError {}
 
 type Answer = oneshot::Sender<Result<Value, RpcError>>;
 
+struct PendingAnswer<'a> {
+    rpc: &'a PiRpc,
+    id: String,
+    answer: oneshot::Receiver<Result<Value, RpcError>>,
+}
+
+impl Drop for PendingAnswer<'_> {
+    fn drop(&mut self) {
+        self.rpc.take_answer(&self.id);
+    }
+}
+
 #[derive(Default)]
 struct Calls {
     next: u64,
@@ -132,11 +146,76 @@ struct Observed {
     /// Pi's last successful `set_model` reply describes just the selected model.
     selected_model: Value,
     level: Level,
-    /// The models Pi can switch to, once read. Pi reads its models when it starts, so
-    /// one read serves the process's life.
-    models: Option<Vec<Value>>,
+    /// Pi's inventory, until its sign-in extension signals a registry change.
+    models: Option<Arc<Vec<Value>>>,
     retry_generation: u64,
     retry: Option<RetryTurn>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Activation {
+    #[default]
+    Unannounced,
+    Pending,
+    Ready,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ModelRevision {
+    generation: u64,
+    activation: Activation,
+    closed: bool,
+}
+
+impl ModelRevision {
+    pub(crate) fn ready_generation(self) -> Option<u64> {
+        (self.activation == Activation::Ready).then_some(self.generation)
+    }
+}
+
+/// A read of Pi's registry, tied to the revision it describes without retaining Pi.
+pub(crate) struct ModelRoster {
+    revision: watch::Receiver<ModelRevision>,
+    generation: u64,
+    models: Arc<Vec<Value>>,
+}
+
+impl ModelRoster {
+    pub(crate) fn belongs_to(&self, rpc: &PiRpc) -> bool {
+        self.revision.same_channel(&rpc.model_revision())
+    }
+
+    /// Run a short, synchronous operation before the roster can be invalidated.
+    pub(crate) fn while_current<T>(&self, read: impl FnOnce(&[Value]) -> T) -> Option<T> {
+        let revision = self.revision.borrow();
+        (revision.generation == self.generation && revision.activation != Activation::Pending)
+            .then(|| read(&self.models))
+    }
+
+    pub(crate) fn rows(&self) -> &[Value] {
+        &self.models
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+type Writer = Option<Box<dyn AsyncWrite + Send + Unpin>>;
+
+/// An inventory caller may be cancelled during a write. Retire a cut pipe before
+/// unlocking it so the next command can't be appended to an incomplete JSON line.
+struct InventoryWrite<'a> {
+    writer: tokio::sync::MutexGuard<'a, Writer>,
+    partial: bool,
+}
+
+impl Drop for InventoryWrite<'_> {
+    fn drop(&mut self) {
+        if self.partial {
+            self.writer.take();
+        }
+    }
 }
 
 enum RetryTurn {
@@ -161,9 +240,11 @@ pub struct PiRpc {
     /// the module instance that sent them, so an answer to a displaced instance's command
     /// that reaches a newer one never settles one of its own.
     ids: String,
-    writer: tokio::sync::Mutex<Option<Box<dyn AsyncWrite + Send + Unpin>>>,
+    writer: tokio::sync::Mutex<Writer>,
     calls: Mutex<Calls>,
     observed: Mutex<Observed>,
+    model_revision: watch::Sender<ModelRevision>,
+    model_refresh: tokio::sync::Mutex<()>,
     /// Called after each change of [`Self::busy`].
     listener: Mutex<Option<Listener>>,
     retry_listener: Mutex<Option<RetryListener>>,
@@ -200,6 +281,8 @@ impl PiRpc {
             writer: tokio::sync::Mutex::new(Some(Box::new(stdin))),
             calls: Mutex::new(Calls::default()),
             observed: Mutex::new(Observed::default()),
+            model_revision: watch::Sender::new(ModelRevision::default()),
+            model_refresh: tokio::sync::Mutex::new(()),
             listener: Mutex::new(None),
             retry_listener: Mutex::new(None),
             #[cfg(test)]
@@ -339,10 +422,44 @@ impl PiRpc {
 
     async fn call_with_subject(
         &self,
-        mut command: Value,
+        command: Value,
         deadline: Duration,
         subject: Option<&str>,
     ) -> Result<Value, RpcError> {
+        let kind = match command["type"].as_str() {
+            Some("set_model") => Some("set_model"),
+            Some("set_thinking_level") => Some("set_thinking_level"),
+            Some("get_state") => Some("get_state"),
+            _ => None,
+        };
+        let (line, mut pending) = self.start_call(command, subject)?;
+        match tokio::time::timeout(deadline, self.write(&line)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                drop(pending);
+                // A record cut off mid-write would corrupt the next one, so the pipe
+                // can't be used again; closing it stops Pi, and its head starts again.
+                tracing::warn!(target: "pi_hosted", head = %self.name, "a command to the hosted Pi head could not be written in time; its stdin is closed");
+                self.close().await;
+                return Err(RpcError::Timeout);
+            }
+        }
+        match tokio::time::timeout(deadline, &mut pending.answer).await {
+            Ok(Ok(Err(RpcError::Refused { message, .. }))) => Err(RpcError::Refused {
+                command: kind,
+                message,
+            }),
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(RpcError::Closed),
+            Err(_) => Err(RpcError::Timeout),
+        }
+    }
+
+    fn start_call(
+        &self,
+        mut command: Value,
+        subject: Option<&str>,
+    ) -> Result<(Vec<u8>, PendingAnswer<'_>), RpcError> {
         let (id, answer) = {
             let mut calls = self.calls.lock().unwrap();
             if calls.closed {
@@ -370,44 +487,14 @@ impl PiRpc {
         // serde_json escapes LF inside strings, so the only raw LF ends the record.
         let mut line = serde_json::to_vec(&command).expect("a command is JSON");
         line.push(b'\n');
-        let forget = || {
-            let mut calls = self.calls.lock().unwrap();
-            calls.waiting.remove(&id);
-            calls.subjects.remove(&id);
-        };
-        match tokio::time::timeout(deadline, self.write(&line)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                forget();
-                return Err(error);
-            }
-            Err(_) => {
-                forget();
-                // A record cut off mid-write would corrupt the next one, so the pipe
-                // can't be used again; closing it stops Pi, and its head starts again.
-                tracing::warn!(target: "pi_hosted", head = %self.name, "a command to the hosted Pi head could not be written in time; its stdin is closed");
-                self.close().await;
-                return Err(RpcError::Timeout);
-            }
-        }
-        match tokio::time::timeout(deadline, answer).await {
-            Ok(Ok(Err(RpcError::Refused { message, .. }))) => {
-                // Launch refusals label the RPC using the command we sent, not the reply.
-                let command = match command["type"].as_str() {
-                    Some("set_model") => Some("set_model"),
-                    Some("set_thinking_level") => Some("set_thinking_level"),
-                    Some("get_state") => Some("get_state"),
-                    _ => None,
-                };
-                Err(RpcError::Refused { command, message })
-            }
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(RpcError::Closed),
-            Err(_) => {
-                forget();
-                Err(RpcError::Timeout)
-            }
-        }
+        Ok((
+            line,
+            PendingAnswer {
+                rpc: self,
+                id,
+                answer,
+            },
+        ))
     }
 
     /// Ask Pi for its state. The answer is read in order with Pi's events, so the run
@@ -629,7 +716,12 @@ impl PiRpc {
             .model
             .as_ref()
             .map(|(provider, id)| (provider.as_str(), id.as_str()));
-        pi_model::native_provider(provider, id, observed.models.as_deref(), current)
+        pi_model::native_provider(
+            provider,
+            id,
+            observed.models.as_deref().map(Vec::as_slice),
+            current,
+        )
     }
 
     /// Switch Pi to a model using its native registry name. Pi applies the thinking level its settings give that
@@ -783,19 +875,112 @@ impl PiRpc {
         Ok(pi_model::available(&self.available_models().await?, provider, id).and_then(read))
     }
 
-    /// The models Pi can switch to, as Pi describes them (`get_available_models`), read
-    /// once and kept: a send's model is checked against them, and the check must not
-    /// wait on Pi each time.
+    /// The models Pi can switch to, from `get_available_models`. Ordinary reads use
+    /// the cache; an extension notice changes when to read, not what Pi serves.
     pub async fn available_models(&self) -> Result<Vec<Value>, RpcError> {
-        if let Some(models) = self.observed.lock().unwrap().models.clone() {
-            return Ok(models);
+        let roster = self.model_roster().await?;
+        Ok(roster.models.as_ref().clone())
+    }
+
+    pub(crate) fn model_revision(&self) -> watch::Receiver<ModelRevision> {
+        self.model_revision.subscribe()
+    }
+
+    fn cached_roster(&self) -> Option<ModelRoster> {
+        let observed = self.observed.lock().unwrap();
+        let revision = self.model_revision();
+        let generation = revision.borrow().generation;
+        Some(ModelRoster {
+            revision,
+            generation,
+            models: observed.models.clone()?,
+        })
+    }
+
+    pub(crate) async fn model_roster(&self) -> Result<ModelRoster, RpcError> {
+        if let Some(roster) = self.cached_roster() {
+            return Ok(roster);
         }
-        let data = self
-            .call(json!({"type": "get_available_models"}), COMMAND_DEADLINE)
-            .await?;
-        let models = data["models"].as_array().cloned().unwrap_or_default();
-        self.observed.lock().unwrap().models = Some(models.clone());
-        Ok(models)
+        tokio::time::timeout(COMMAND_DEADLINE, self.refresh_models())
+            .await
+            .map_err(|_| RpcError::Timeout)?
+    }
+
+    async fn refresh_models(&self) -> Result<ModelRoster, RpcError> {
+        let mut revision = self.model_revision();
+        loop {
+            let refresh = self.model_refresh.lock().await;
+            let start = *revision.borrow_and_update();
+            if start.closed {
+                return Err(RpcError::Closed);
+            }
+            if start.activation == Activation::Pending {
+                // Pi's reader must remain free to deliver Ready while callers wait.
+                drop(refresh);
+                let _ = revision.changed().await;
+                continue;
+            }
+            if let Some(roster) = self.cached_roster() {
+                return Ok(roster);
+            }
+            let (line, mut pending) =
+                self.start_call(json!({"type": "get_available_models"}), None)?;
+            self.write_inventory(&line).await?;
+            let answer = tokio::select! {
+                _ = revision.changed() => continue,
+                answer = &mut pending.answer => answer.map_err(|_| RpcError::Closed)?,
+            };
+            let mut observed = self.observed.lock().unwrap();
+            if *revision.borrow() != start {
+                // A notice can be read after the reply but before we regain the lock.
+                continue;
+            }
+            let models = Arc::new(answer?["models"].as_array().cloned().unwrap_or_default());
+            observed.models = Some(models.clone());
+            return Ok(ModelRoster {
+                revision,
+                generation: start.generation,
+                models,
+            });
+        }
+    }
+
+    async fn write_inventory(&self, mut line: &[u8]) -> Result<(), RpcError> {
+        let mut write = InventoryWrite {
+            writer: self.writer.lock().await,
+            partial: false,
+        };
+        while !line.is_empty() {
+            let pipe = write.writer.as_mut().ok_or(RpcError::Closed)?;
+            let bytes = pipe.write(line).await.map_err(|_| RpcError::Closed)?;
+            if bytes == 0 {
+                return Err(RpcError::Closed);
+            }
+            write.partial = true;
+            line = &line[bytes..];
+        }
+        write
+            .writer
+            .as_mut()
+            .unwrap()
+            .flush()
+            .await
+            .map_err(|_| RpcError::Closed)?;
+        write.partial = false;
+        Ok(())
+    }
+
+    fn model_notice(&self, activation: Activation) {
+        let mut observed = self.observed.lock().unwrap();
+        self.model_revision.send_if_modified(|revision| {
+            if activation == Activation::Pending && revision.activation != Activation::Unannounced {
+                return false;
+            }
+            observed.models = None;
+            revision.activation = activation;
+            revision.generation = revision.generation.wrapping_add(1);
+            true
+        });
     }
 
     async fn write(&self, line: &[u8]) -> Result<(), RpcError> {
@@ -943,7 +1128,13 @@ impl PiRpc {
             (Some("extension_ui_request"), Some("notify")) => {
                 let message = record.text.as_deref().unwrap_or_default();
                 if record.notify_type.as_deref() == Some("info") {
-                    tracing::info!(target: "pi_hosted", head = %self.name, notice_text = %message, "hosted Pi head notice");
+                    match message {
+                        MODELS_PENDING => self.model_notice(Activation::Pending),
+                        MODELS_READY => self.model_notice(Activation::Ready),
+                        _ => {
+                            tracing::info!(target: "pi_hosted", head = %self.name, notice_text = %message, "hosted Pi head notice")
+                        }
+                    }
                 } else {
                     tracing::warn!(target: "pi_hosted", head = %self.name, notice_text = %message, kind = ?record.notify_type.as_deref(), "hosted Pi head notice");
                 }
@@ -1008,6 +1199,8 @@ impl PiRpc {
         for (_, answer) in waiting {
             let _ = answer.send(Err(RpcError::Closed));
         }
+        self.model_revision
+            .send_modify(|revision| revision.closed = true);
         self.set_busy(None);
     }
 }

@@ -1535,9 +1535,8 @@ impl Opencode2Host {
     /// Fleet model `model` under the provider name the server runs it by in `directory`.
     /// An auth plugin can register a fleet provider's models under a name of its own
     /// ([`crate::runner::provider_names`]): claustrum-auth's `google-platform` holds the
-    /// Gemini API-key models routing knows as `google`. A model the server lists under
-    /// the fleet name keeps it. The server's list is read when it lists the model under
-    /// neither name yet.
+    /// Gemini API-key models routing knows as `google`, even when the server also
+    /// lists the original model. Read the server's list if neither name is known yet.
     pub(crate) async fn native_model(
         &self,
         model: &OpenModel,
@@ -3888,7 +3887,7 @@ impl Host for Opencode2Host {
 
     /// A model the server lists for `directory` can be selected there: the server lists
     /// only models of providers its configuration enables. Its wire API follows the
-    /// provider, as the routing pairs this runner declares do (`wire::OPENCODE2_PAIRS`).
+    /// provider. Paid providers are distinct from subscription providers in the catalog.
     /// A list that couldn't be read says nothing about the model: the caller is told the
     /// models are unknown for now, never that this one can't be selected.
     async fn model_route(
@@ -3896,20 +3895,23 @@ impl Host for Opencode2Host {
         model: &OpenModel,
         directory: &str,
     ) -> Result<Option<String>, crate::runner::host::ModelsUnknown> {
+        use crate::runner::provider_names::{
+            ANTHROPIC_PLATFORM, GOOGLE_API_KEY_WIRE, GOOGLE_PLATFORM, OPENAI_PLATFORM,
+        };
+
         let native = self.native_model(model, directory).await?;
         if self.listed_limits(&native, directory).await?.is_none() {
             return Ok(None);
         }
         Ok(Some(
             match native.provider.as_str() {
-                "anthropic" => "anthropic.messages",
+                "anthropic" | ANTHROPIC_PLATFORM => "anthropic.messages",
                 "openai" => "openai.chatgpt_responses",
+                OPENAI_PLATFORM => "openai.responses",
                 // antigravity-auth serves the `google` provider through Code Assist.
                 "google" => "google.code_assist",
                 // claustrum-auth serves Gemini API-key models through Google's own API.
-                crate::runner::provider_names::GOOGLE_PLATFORM => {
-                    crate::runner::provider_names::GOOGLE_API_KEY_WIRE
-                }
+                GOOGLE_PLATFORM => GOOGLE_API_KEY_WIRE,
                 _ => "openai.chat_completions",
             }
             .to_owned(),

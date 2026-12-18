@@ -1355,6 +1355,71 @@ async fn a_model_route_comes_from_the_models_pi_lists_in_the_sessions_folder() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn pi_model_inventory_route_does_not_restore_removed_models_after_a_failed_refresh() {
+    let f = fixture().await;
+    let old = OpenModel {
+        provider: "test".into(),
+        id: "other-model".into(),
+    };
+    assert_eq!(
+        f.host.model_route(&old, "/project").await,
+        Ok(Some("openai-completions".into()))
+    );
+    {
+        let mut pi = f.pi.state.lock().unwrap();
+        pi.models.retain(|row| row["id"] != old.id);
+        pi.hold = Some("get_available_models");
+    }
+    f.pi.emit(
+        json!({"type": "extension_ui_request", "method": "notify", "notifyType": "info",
+        "message": "cortexkit:claustrum-auth:models-ready:v1"}),
+    );
+    f.pi.rpc.get_state().await.unwrap();
+    let unavailable = Err(crate::runner::host::ModelsUnknown::Unavailable);
+    assert_eq!(f.host.model_route(&old, "/project").await, unavailable);
+
+    f.host.release_pi(LAUNCH);
+    assert_eq!(
+        f.host.model_route(&old, "/project").await,
+        unavailable,
+        "detaching must not revive the invalidated roster"
+    );
+    f.pi.release_held().await;
+    f.host
+        .host_pi(LAUNCH, SESSION_FILE.into(), f.pi.rpc.clone());
+    f.host
+        .bind_launch(LAUNCH, KEY, &f.session, "/project")
+        .unwrap();
+    assert_eq!(f.host.model_route(&old, "/project").await, Ok(None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pi_model_inventory_route_does_not_use_a_detached_roster_for_a_different_pi() {
+    let f = fixture().await;
+    let old = OpenModel {
+        provider: "test".into(),
+        id: "other-model".into(),
+    };
+    assert_eq!(
+        f.host.model_route(&old, "/project").await,
+        Ok(Some("openai-completions".into()))
+    );
+    f.host.release_pi(LAUNCH);
+
+    let other = FakePi::start();
+    other.state.lock().unwrap().hold = Some("get_available_models");
+    f.host
+        .host_pi(LAUNCH, SESSION_FILE.into(), other.rpc.clone());
+    f.host
+        .bind_launch(LAUNCH, KEY, &f.session, "/project")
+        .unwrap();
+    assert_eq!(
+        f.host.model_route(&old, "/project").await,
+        Err(crate::runner::host::ModelsUnknown::Unavailable)
+    );
+}
+
 /// An attach must name the launch token of a Pi the module started, on that Pi's own
 /// session file. A refusal reaches the Pi's supervisor, as does a bind.
 #[tokio::test]
@@ -1583,4 +1648,64 @@ async fn a_steer_waiting_in_a_running_turn_still_holds_the_next_run() {
     assert_eq!(waiting.state, ReceiptState::Accepted);
     assert_eq!(receipt(&f, "steer").state, ReceiptState::HandedToHost);
     assert_eq!(f.pi.kinds(), ["get_state", "steer"]);
+}
+#[test]
+fn paid_platform_pi_model_route_requires_the_exact_provider_with_the_shared_id() {
+    let pairs = [
+        ("openai-platform", "openai-responses", "openai.responses"),
+        (
+            "anthropic-platform",
+            "anthropic-messages",
+            "anthropic.messages",
+        ),
+        (
+            "openai-codex",
+            "openai-codex-responses",
+            "openai.chatgpt_responses",
+        ),
+        ("anthropic", "anthropic-messages", "anthropic-messages"),
+    ];
+    for (has_paid, has_subscriptions) in
+        [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let included = |index| {
+            if index < 2 {
+                has_paid
+            } else {
+                has_subscriptions
+            }
+        };
+        let rows: Vec<_> = pairs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| included(*index))
+            .map(|(_, (provider, api, _))| serde_json::json!({"provider": provider, "id": "shared", "api": api}))
+            .collect();
+        for (index, (provider, _, wire)) in pairs.iter().enumerate() {
+            let model = crate::management::OpenModel {
+                provider: if *provider == "openai-codex" {
+                    "openai"
+                } else {
+                    provider
+                }
+                .into(),
+                id: "shared".into(),
+            };
+            assert_eq!(
+                super::pi_model_route(&rows, &model).as_deref(),
+                included(index).then_some(*wire),
+                "{rows:?} {model:?}"
+            );
+        }
+    }
+    // Pi's legacy API provider keeps its native API string, even with the same API.
+    let legacy = crate::management::OpenModel {
+        provider: "openai".into(),
+        id: "shared".into(),
+    };
+    let rows = [serde_json::json!({"provider":"openai", "id":"shared", "api":"openai-responses"})];
+    assert_eq!(
+        super::pi_model_route(&rows, &legacy).as_deref(),
+        Some("openai-responses")
+    );
 }

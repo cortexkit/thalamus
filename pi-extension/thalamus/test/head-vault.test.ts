@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import catalog from "../catalog.ts";
 import type { VaultAccessor } from "../head/vault.ts";
 import { createVaultClient } from "../head/vault.ts";
 import thalamus from "../index.ts";
@@ -77,6 +78,26 @@ test("the extension installs the vault accessor and removes the relay's address 
   } finally {
     client.close();
   }
+});
+
+test("the Pi catalog entry installs vault access without leaving relay secrets in the environment", (t) => {
+  const shared = globalThis as { [ACCESSOR]?: VaultAccessor };
+  const previous = shared[ACCESSOR];
+  const env = process.env;
+  t.after(() => {
+    process.env = env;
+    if (previous) shared[ACCESSOR] = previous;
+    else delete shared[ACCESSOR];
+  });
+  delete shared[ACCESSOR];
+  process.env = {
+    CORTEXKIT_VAULT_HOST: "thalamus",
+    THALAMUS_VAULT_RELAY: "/unused/catalog-relay.sock",
+    THALAMUS_VAULT_RELAY_TOKEN: "fixture-not-a-secret",
+  };
+  catalog();
+  assert.equal(typeof shared[ACCESSOR], "function");
+  assert.deepEqual(process.env, { CORTEXKIT_VAULT_HOST: "thalamus" });
 });
 
 conditionCases(createVaultClient);

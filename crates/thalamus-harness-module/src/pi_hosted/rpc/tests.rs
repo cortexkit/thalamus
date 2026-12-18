@@ -373,6 +373,16 @@ async fn model_input_leaves_an_uncached_unselected_model_unknown_without_fetchin
 }
 
 impl PiRpc {
+    pub(crate) fn model_roster_for_test(&self, models: Vec<Value>) -> ModelRoster {
+        let revision = self.model_revision();
+        let generation = revision.borrow().generation;
+        ModelRoster {
+            revision,
+            generation,
+            models: Arc::new(models),
+        }
+    }
+
     pub(crate) fn end_calls_for_test(&self) {
         self.ended();
     }
@@ -882,3 +892,4 @@ async fn stdout_read_cost_at_1k_and_150k_records() {
         );
     }
 }
+mod model_inventory;

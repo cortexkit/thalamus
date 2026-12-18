@@ -1,3 +1,4 @@
+use super::provider_names::{ANTHROPIC_PLATFORM, OPENAI_PLATFORM};
 use cortexkit_claustrum_client::{CredentialResolver, ListedCredential};
 use cortexkit_role_llm_runner::{
     capabilities::SERVES,
@@ -208,32 +209,35 @@ fn interval(period: Duration) -> tokio::time::Interval {
     refresh
 }
 
-/// Providers whose every catalog model OpenCode 2 can drive here. `google-platform` is
-/// claustrum-auth's name for the Gemini API used with an API key; its models are listed
-/// under their fleet provider, `google` ([`super::provider_names`]).
-const WHOLE_PROVIDERS: [&str; 7] = [
+/// Providers whose every catalog model OpenCode 2 can drive here.
+const WHOLE_PROVIDERS: [&str; 8] = [
+    OPENAI_PLATFORM,
+    ANTHROPIC_PLATFORM,
     "anthropic",
     "openai",
     "deepseek",
     "cerebras",
     "openrouter",
     "ollama-cloud",
-    "google-platform",
 ];
 
-/// Whether `provider` can have any model served here: the whole providers, and the
-/// three [`served`] lists some models of. A provider the server enables for another
-/// reason (such as `meta`) never shows a served model, so the catalog read doesn't
-/// wait for one.
+/// Whether `provider` can have any model served here. The catalog read needn't wait
+/// for an enabled provider whose models are never served, such as `meta`.
 fn may_serve(provider: &str) -> bool {
-    WHOLE_PROVIDERS.contains(&provider) || matches!(provider, "google" | "opencode" | "opencode-go")
+    WHOLE_PROVIDERS.contains(&provider)
+        || matches!(
+            provider,
+            "google" | super::provider_names::GOOGLE_PLATFORM | "opencode" | "opencode-go"
+        )
 }
 
 /// Whether catalog model `id` of `provider`, driven by `driver`, is served here.
 fn served(provider: &str, id: &str, driver: Option<&str>) -> bool {
     match provider {
         provider if WHOLE_PROVIDERS.contains(&provider) => true,
-        "google" => is_antigravity_model(id),
+        "google" | super::provider_names::GOOGLE_PLATFORM => {
+            super::provider_names::serves_native_model(provider, id)
+        }
         "opencode" => {
             id.ends_with("-free")
                 && matches!(
@@ -344,10 +348,6 @@ fn opencode_models(
         }
     }
     models
-}
-
-fn is_antigravity_model(id: &str) -> bool {
-    id.starts_with("antigravity-")
 }
 
 pub fn claude_code_list(credentials: Vec<ListedCredential>) -> Option<Vec<ServesEntry>> {
