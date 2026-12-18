@@ -1026,6 +1026,9 @@ LOCAL_HOST_BINARY = {
     # subscribers (and a mid-call attach) while it runs, and the order Claude Code runs a
     # call and writes its answer in, which publishing the running call's start rests on.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens",
+    # A failed tool's live finish and run history use the tool's error flag, and the live size
+    # is the text Claude Code saved, also when Claude Code shortens a long error itself.
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_tool_finishes_use_saved_errors_and_sizes",
     # Real Claude Code and its gateway: record tool input while it streams and on mid-call attach.
     "thalamus-harness-module runner::tests_claude_code_real::tool_input_delta::real_claude_code_records_tool_input_delta",
     "thalamus-harness-module runner::tests_claude_code_real::say_live::real_claude_code_say_live_and_read",
