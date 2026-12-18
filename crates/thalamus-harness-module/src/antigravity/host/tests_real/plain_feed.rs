@@ -302,7 +302,12 @@ fn check_turn(frames: &[Value], history: &Value, run: &Value) {
         finished["event"]["output_bytes"],
         result["content"].as_str().unwrap().len()
     );
-    assert!(started["seq"].as_u64().unwrap() < finished["seq"].as_u64().unwrap());
+    let ended = frames
+        .iter()
+        .find(|frame| frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == *run)
+        .unwrap();
+    let seq = |frame: &Value| frame["seq"].as_u64().unwrap();
+    assert!(seq(started) < seq(finished) && seq(finished) < seq(ended));
 }
 
 fn check_planner_tool_parts(rig: &Rig) {

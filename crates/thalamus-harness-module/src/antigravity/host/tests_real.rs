@@ -1392,8 +1392,25 @@ async fn real_antigravity_holds_a_second_send_interrupts_and_resumes_after_resta
         .await;
     assert_eq!(cancel, "ack");
     std::fs::write(rig.out.join("release"), "go").unwrap();
-    let first = settle(&module.runner, &binding, &first, 45).await;
-    assert_eq!(first["state"], "cancelled", "{first}");
+    let cancelled = settle(&module.runner, &binding, &first, 45).await;
+    assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+    let receipt = module
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id":"held-case"}),
+        )
+        .await;
+    assert_eq!(receipt["state"], "finished", "{receipt}");
+    assert_eq!(receipt["delivered"], json!({"as":"turn","ref":first}));
+    let history = module.call(&binding, "session.history", json!({})).await;
+    assert!(
+        history["messages"].as_array().unwrap().iter().any(|entry| {
+            entry["message"]["kind"] == "prompt"
+                && entry["message"]["parts"][0]["text"] == "ANTIGRAVITY_HOLD"
+        }),
+        "the cancelled turn's landed prompt was not indexed: {history}"
+    );
     let second_run = second.get("run_id").filter(|run| run.is_string()).cloned();
     let second_run = match second_run {
         Some(run) => run,

@@ -31,6 +31,7 @@ pub(super) struct Turn {
     sent: Notify,
     interrupting: AtomicBool,
     landed: AtomicBool,
+    hold_final_row: AtomicBool,
     tool_mids: Mutex<HashMap<String, String>>,
     outcome: Mutex<Option<TurnOutcome>>,
 }
@@ -224,6 +225,7 @@ impl AntigravityHost {
             sent: Notify::new(),
             interrupting: AtomicBool::new(false),
             landed: AtomicBool::new(false),
+            hold_final_row: AtomicBool::new(true),
             tool_mids: Mutex::default(),
             outcome: Mutex::new(None),
         });
@@ -249,6 +251,9 @@ impl AntigravityHost {
     ) {
         let result =
             tokio::time::timeout(TURN_WAIT, self.watch_turn(&session, &turn, &mut refusal)).await;
+        // A disconnected or timed-out agent may never send the prompt reply. Do
+        // not wait for it before reconciling the journal on the existing end path.
+        turn.hold_final_row.store(false, Ordering::Release);
         let error = refusal.as_ref().and_then(|signal| signal.borrow().clone());
         let answered = matches!(&result, Ok(Ok(reply)) if matches!(reply["stopReason"].as_str(), Some("end_turn" | "cancelled")));
         let (mut ending, usage) = match result {
@@ -343,6 +348,7 @@ impl AntigravityHost {
         while let Ok(update) = updates.try_recv() {
             self.publish_update(session, update).await;
         }
+        turn.hold_final_row.store(false, Ordering::Release);
         if refusal
             .as_ref()
             .is_some_and(|signal| signal.borrow().is_some())
@@ -445,9 +451,9 @@ impl AntigravityHost {
             let mut step_facts = Vec::new();
             let mut tool_steps = Vec::new();
             for (idx, body) in page {
-                if turn
+                if let Some(turn) = turn
                     .as_ref()
-                    .is_some_and(|turn| idx > turn.floor && turn.ending().is_none())
+                    .filter(|turn| idx > turn.floor && turn.ending().is_none())
                 {
                     // While a turn still writes its current model/tool row, do not
                     // claim that its transient digest has become history. The agent
@@ -465,11 +471,14 @@ impl AntigravityHost {
                     if body["kind"] == "model" && !history::written(&body) {
                         break;
                     }
-                    if body["kind"] == "prompt"
-                        && turn
-                            .as_ref()
-                            .is_some_and(|turn| !turn.landed.load(Ordering::Acquire))
+                    // The agent can seal the final reply before ACP sends its last
+                    // text chunk. Once indexed, the runner treats such chunks as
+                    // late. Wait only for the existing ACP drain, not for tool replies.
+                    if turn.hold_final_row.load(Ordering::Acquire) && history::finished_turn(&body)
                     {
+                        break;
+                    }
+                    if body["kind"] == "prompt" && !turn.landed.load(Ordering::Acquire) {
                         break;
                     }
                     tool_steps.extend(stored_tools(&body));
