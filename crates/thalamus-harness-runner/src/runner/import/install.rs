@@ -166,6 +166,10 @@ pub enum Claim {
     /// A ready preparation that this install may take: its sealed digests and the
     /// source fingerprint it was checked against. Nothing is claimed yet.
     FromPreparation(Digests, String),
+    /// An OpenCode 2 install without a preparation whose own claim was taken but never
+    /// sealed: nothing was staged for good or sent to OpenCode. The claim and its staging
+    /// are removed and the install is refused, so a prepared install of the chat can start.
+    Release,
     Answer(Reply),
 }
 
@@ -205,6 +209,7 @@ pub async fn serve_from(
     let native = &request.source.session;
     let (mut gate, prepared, retry) = match claim {
         Claim::Answer(reply) => return reply,
+        Claim::Release => return abandon(runner, &request, &dest, &digest, needs_preparation()),
         Claim::Prepared(digests) => {
             let stage = dest.clone();
             let (gate, prepared) = blocking(gate, move || load_prepared(&stage, digests)).await?;
@@ -402,6 +407,19 @@ pub fn claim(
             }
         },
     ).optional()?;
+    // An OpenCode 2 install must name a preparation. An older build that reads the
+    // source itself would, after a rollback, finish this build's unfinished claim of
+    // that kind by checking only the chat's OpenCode id, and so could take an unrelated
+    // chat with the same id for the import. It can't finish a claim taken from a
+    // preparation. A retry may still finish a claim that an earlier build sealed
+    // without one, with the checks every retry makes before it is published.
+    if request.prepare_id.is_none() && dest.harness == "opencode2" {
+        return Ok(match prior {
+            Some(sealed @ Claim::Prepared(_)) => sealed,
+            Some(Claim::NewOrClaimed) => Claim::Release,
+            _ => Claim::Answer(Err(needs_preparation())),
+        });
+    }
     // An install of a preparation names it before anything else about the source is
     // answered, unless this request already holds the source's claim. That claim was
     // taken from the preparation, so it is finished even after the preparation expires.
@@ -1112,6 +1130,11 @@ fn source_changed() -> Refusal {
 
 fn not_found() -> Refusal {
     Refusal::new("not_found", "the source chat was not found", None)
+}
+
+/// The refusal of an OpenCode 2 install that names no preparation.
+pub fn needs_preparation() -> Refusal {
+    Refusal::invalid("prepare_id")
 }
 
 fn busy() -> Refusal {

@@ -2,7 +2,7 @@
 //! Set `THALAMUS_IMPORT_OPS_SAMPLES` to an output directory to write the current
 //! recording of the v1 examples instead of checking its pinned bytes.
 //! Set `THALAMUS_TEST_IMPORT_SAMPLES_V2_3_DIR` to write the listing examples.
-//! Set `THALAMUS_TEST_IMPORT_CONVERTED_V2_DIR` to write the converted-chat examples.
+//! Set `THALAMUS_TEST_IMPORT_CONVERTED_V3_DIR` to write the converted-chat examples.
 
 use crate::runner::import::{app, list::pi::TruncateAfterHeader};
 use crate::runner::{
@@ -176,9 +176,21 @@ async fn import_record_samples_v2_1() {
     }
     drop(conn);
 
+    let prepare_request = json!({"method":"import.prepare","params":{
+        "request_key":"sample-opencode-prepare", "import_id":"sample-opencode", "tag_floor":100,
+        "source":{"harness":"opencode2","session":OC_ID},
+    }});
+    let prepared = rig
+        .serve_prepare(
+            serde_json::from_value(prepare_request["params"].clone()).unwrap(),
+            || {},
+        )
+        .await
+        .unwrap();
     let install_request = json!({"method":"import.install","params":{
         "request_key":"sample-opencode-install", "import_id":"sample-opencode", "tag_floor":100,
         "source":{"harness":"opencode2","session":OC_ID},
+        "prepare_id":prepared["prepared"]["prepare_id"],
     }});
     let installed = rig
         .serve(serde_json::from_value(install_request["params"].clone()).unwrap())
@@ -222,6 +234,8 @@ async fn import_record_samples_v2_1() {
     if let Some(output) = std::env::var_os("THALAMUS_TEST_IMPORT_SAMPLES_V2_1_DIR") {
         let output = Path::new(&output);
         fs::create_dir_all(output).unwrap();
+        write_json(output, "prepare.request.json", &prepare_request);
+        write_json(output, "prepare.reply.json", &json!({"result":prepared}));
         write_json(output, "install.request.json", &install_request);
         write_json(output, "install.reply.json", &json!({"result":installed}));
         fs::write(output.join("list.json"), &bytes).unwrap();
@@ -865,18 +879,18 @@ async fn import_record_listing_samples_v2_3() {
 }
 
 #[tokio::test]
-async fn import_record_converted_samples_v2() {
+async fn import_record_converted_samples_v3() {
     use crate::runner_tests::runner_import_install_tests::Hosts;
     use thalamus_harness_runner::test_assembly::{
         use_module_assembly, ModuleAssembly, TEST_MOVE_FALLBACKS,
     };
 
-    const CHILD: &str = "THALAMUS_TEST_IMPORT_CONVERTED_V2_CHILD";
+    const CHILD: &str = "THALAMUS_TEST_IMPORT_CONVERTED_V3_CHILD";
     let Some(root) = std::env::var_os(CHILD) else {
         let isolated = tempfile::tempdir().unwrap();
         let root = isolated.path();
         let (_, module) = module_path!().split_once("::").unwrap();
-        let test = format!("{module}::import_record_converted_samples_v2");
+        let test = format!("{module}::import_record_converted_samples_v3");
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--nocapture"])
             .env(CHILD, root)
@@ -924,17 +938,27 @@ async fn import_record_converted_samples_v2() {
     assert_eq!(reply["sessions"][0]["supported"], true);
     assert_eq!(reply["sessions"][1]["supported"], true);
 
-    let install_request = request(
-        app::INSTALL,
-        json!({"request_key":"sample-old-converter", "import_id":"sample-old-converter",
-               "tag_floor":100, "source":{"harness":"opencode2","session":reply["sessions"][1]["session"]}}),
+    let source = json!({"harness":"opencode2","session":reply["sessions"][1]["session"]});
+    let prepare_request = request(
+        app::PREPARE,
+        json!({"request_key":"sample-old-converter-prepare", "import_id":"sample-old-converter",
+               "tag_floor":100, "source":source}),
     );
-    let refused = management(&f, &install_request).await.unwrap_err();
+    let refused = management(&f, &prepare_request).await.unwrap_err();
     assert_eq!(refused.code, "unsupported");
     assert_eq!(
         refused.detail,
         Some(json!({"code":"unproven_version","entry":null}))
     );
+    // An OpenCode 2 install must name a preparation, so the install that v2 recorded
+    // is now refused before the chat is read.
+    let install_request = request(
+        app::INSTALL,
+        json!({"request_key":"sample-old-converter", "import_id":"sample-old-converter",
+               "tag_floor":100, "source":source}),
+    );
+    let direct = management(&f, &install_request).await.unwrap_err();
+    assert_eq!(direct, Refusal::invalid("prepare_id"));
     reply["source"]["location"] = json!("/home/example/.local/share/opencode/opencode.db");
     let mut recording = Recording::new();
     record_json(
@@ -949,16 +973,26 @@ async fn import_record_converted_samples_v2() {
     );
     record_json(
         &mut recording,
+        "opencode2-prepare.request.json",
+        &prepare_request,
+    );
+    record_json(
+        &mut recording,
+        "opencode2-prepare.reply.json",
+        &json!({"error":refused}),
+    );
+    record_json(
+        &mut recording,
         "opencode2-install.request.json",
         &install_request,
     );
     record_json(
         &mut recording,
         "opencode2-install.reply.json",
-        &json!({"error":refused}),
+        &json!({"error":direct}),
     );
     let vectors =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-converted-v2");
-    publish_or_check(&vectors, recording, "THALAMUS_TEST_IMPORT_CONVERTED_V2_DIR");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/thalamus-import-converted-v3");
+    publish_or_check(&vectors, recording, "THALAMUS_TEST_IMPORT_CONVERTED_V3_DIR");
     fs::write(root.join("checked"), []).unwrap();
 }

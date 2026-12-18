@@ -110,7 +110,9 @@ pub struct Install {
     pub tag_floor: u64,
     /// The preparation whose sealed snapshot this install publishes. Absent means the
     /// older flow that reads the source itself; it is left out of the serialized request
-    /// so that flow's request digests stay what earlier builds stored.
+    /// so that flow's request digests stay what earlier builds stored. Only Pi installs
+    /// may start that older flow; an OpenCode 2 install without a preparation is
+    /// refused, apart from a retry that finishes a claim an earlier build sealed.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

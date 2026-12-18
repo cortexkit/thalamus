@@ -1,13 +1,16 @@
 use crate::runner::import::app::request_digest;
 use crate::runner::import::app::Install;
+use crate::runner::import::app::Prepare;
 use crate::runner::import::install::already_installed;
 use crate::runner::import::install::claim;
 use crate::runner::import::install::destination_exists;
 use crate::runner::import::install::file_digest;
 use crate::runner::import::install::host_unavailable;
 use crate::runner::import::install::mark_prepared;
+use crate::runner::import::install::needs_preparation;
 use crate::runner::import::install::pi;
 use crate::runner::import::install::prepare;
+use crate::runner::import::install::prepared::{self as preparation, prepare_id};
 use crate::runner::import::install::serve_from;
 use crate::runner::import::install::Claim;
 use crate::runner::import::install::Destination;
@@ -48,7 +51,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::{
     io::Read,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -69,6 +72,7 @@ pub(crate) struct Hosts {
     post_reply: Mutex<Option<Value>>,
     lose_reply: AtomicBool,
     session_lookup_pause: Mutex<Option<SessionLookupPause>>,
+    session_lookups: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -80,6 +84,7 @@ impl MoveHosts for Hosts {
         crate::runner_assembly::test_move_hosts().hydrate_opencode(message, parts)
     }
     async fn opencode_session(&self, _: &str) -> Result<Option<Value>, Refusal> {
+        self.session_lookups.fetch_add(1, Ordering::SeqCst);
         let pause = self.session_lookup_pause.lock().unwrap().take();
         if let Some((entered, resume)) = pause {
             entered.send(()).unwrap();
@@ -302,6 +307,83 @@ impl Rig {
         )
     }
 
+    /// Import an OpenCode 2 chat as Prefrontal does: `import.prepare` (see [`oc_prepare`]),
+    /// then `import.install` of that preparation keyed `key`. A refused preparation is the
+    /// answer. A retry replays the stored preparation and then retries the install.
+    async fn serve_prepared(&self, native: &str, key: &str) -> Reply {
+        self.serve_prepared_check(native, key, || {}).await
+    }
+
+    /// [`Self::serve_prepared`], running `check` just before the preparation checks
+    /// the source again.
+    async fn serve_prepared_check(
+        &self,
+        native: &str,
+        key: &str,
+        check: impl FnOnce() + Send + 'static,
+    ) -> Reply {
+        self.serve_prepare(oc_prepare(native, key), check).await?;
+        self.serve(oc_install(native, key)).await
+    }
+
+    /// Serve `import.prepare` from this rig's source and hosts, running `check` just
+    /// before the source is checked again.
+    pub(crate) async fn serve_prepare(
+        &self,
+        request: Prepare,
+        check: impl FnOnce() + Send + 'static,
+    ) -> Reply {
+        preparation::serve_from(
+            &self.f.runner,
+            request,
+            Some(self.location.clone()),
+            self.hosts.clone(),
+            check,
+        )
+        .await
+    }
+
+    /// Take the claim that an earlier build's OpenCode 2 install without a preparation
+    /// took before it read the source.
+    fn claim_direct(&self, key: &str) -> Install {
+        let call = request("opencode2", OC_ID, key);
+        let dest = self.dest(&call);
+        self.f
+            .store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "INSERT INTO thalamus_import_claim
+                     (harness, session, request_key, request_digest, session_ref_new, phase)
+                     VALUES ('opencode2', ?1, ?2, ?3, ?4, 'claimed')",
+                    params![OC_ID, key, request_digest(&call).unwrap(), dest.reference],
+                )
+            })
+            .unwrap();
+        call
+    }
+
+    /// Leave what an earlier build's OpenCode 2 install without a preparation left once it
+    /// had sealed the chat, before it sent the chat to OpenCode.
+    fn seal_direct(&self, key: &str) -> Destination {
+        let call = self.claim_direct(key);
+        let (prepared, fingerprint) = self.prepare(&call, || {}).unwrap();
+        mark_prepared(&self.f.runner, &call, &prepared.digests, &fingerprint).unwrap();
+        self.dest(&call)
+    }
+
+    fn install_receipts(&self) -> i64 {
+        self.f
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM thalamus_import_receipt WHERE op='import.install'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap()
+    }
+
     fn pi_destination(&self, request: &Install) -> PathBuf {
         self.hosts
             .import_pi_path(self.root(), &self.dest(request).reference)
@@ -471,6 +553,24 @@ fn request(harness: &str, native: &str, key: &str) -> Install {
     serde_json::from_value(json!({"request_key":key,"import_id":"test-import",
         "source":{"harness":harness,"session":native},"tag_floor":41}))
     .unwrap()
+}
+
+/// The preparation of the OpenCode 2 chat `native` for the install keyed `key`.
+fn oc_prepare(native: &str, key: &str) -> Prepare {
+    serde_json::from_value(
+        json!({"request_key":format!("{key}-prepare"),"import_id":"test-import",
+        "source":{"harness":"opencode2","session":native},"tag_floor":41}),
+    )
+    .unwrap()
+}
+
+/// The install keyed `key` of the preparation that [`oc_prepare`] makes.
+fn oc_install(native: &str, key: &str) -> Install {
+    let mut install = request("opencode2", native, key);
+    install.prepare_id = Some(prepare_id(
+        &request_digest(&oc_prepare(native, key)).unwrap(),
+    ));
+    install
 }
 
 fn pi_row(id: &str, parent: Option<&str>) -> Value {
@@ -1119,9 +1219,9 @@ async fn import_opencode_lists_old_converter_shapes_but_refuses_install() {
             &page["sessions"][0]["unsupported"], listed_reason,
             "{context}"
         );
-        let request = request("opencode2", OC_ID, &format!("refused-{case}"));
-        let dest = rig.dest(&request);
-        let refused = rig.serve(request).await.unwrap_err();
+        let key = format!("refused-{case}");
+        let dest = rig.dest(&oc_install(OC_ID, &key));
+        let refused = rig.serve_prepared(OC_ID, &key).await.unwrap_err();
         assert_eq!(refused.code, "unsupported", "{context}");
         assert_eq!(refused.detail.as_ref(), Some(&code), "{context}");
         assert!(!dest.staging.exists(), "{context}");
@@ -1135,6 +1235,7 @@ async fn import_opencode_lists_old_converter_shapes_but_refuses_install() {
         .with_read(|conn| {
             conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM thalamus_import_claim
+                                UNION ALL SELECT 1 FROM thalamus_import_preparation
                                 UNION ALL SELECT 1 FROM thalamus_import_installed
                                 UNION ALL SELECT 1 FROM thalamus_import_range
                                 UNION ALL SELECT 1 FROM harness_runner_pending_import)",
@@ -1183,10 +1284,7 @@ async fn import_opencode_rechecks_converted_shape_after_listing() {
         [],
     )
     .unwrap();
-    let refused = rig
-        .serve(request("opencode2", OC_ID, "changed"))
-        .await
-        .unwrap_err();
+    let refused = rig.serve_prepared(OC_ID, "changed").await.unwrap_err();
     assert_eq!(refused.code, "unsupported");
     assert_eq!(
         refused.detail,
@@ -1253,10 +1351,7 @@ async fn import_opencode_260_refuses_blob_references_by_message() {
         assert_eq!(refusal.detail.as_ref(), Some(&detail));
         index("msg_blob");
         assert_eq!(page()["sessions"][0]["unsupported"], detail, "{case}");
-        let refused = rig
-            .serve(request("opencode2", OC_ID, case))
-            .await
-            .unwrap_err();
+        let refused = rig.serve_prepared(OC_ID, case).await.unwrap_err();
         assert_eq!(refused.code, "unsupported");
         assert_eq!(refused.detail, Some(detail));
         conn.execute_batch(
@@ -1322,9 +1417,9 @@ async fn import_install_opencode_list_parts_match_served_entries() {
         true,
     );
 
-    let call = || request("opencode2", OC_ID, "install-parts");
+    let call = || oc_install(OC_ID, "install-parts");
     let dest = rig.dest(&call());
-    let reply = rig.serve(call()).await.unwrap();
+    let reply = rig.serve_prepared(OC_ID, "install-parts").await.unwrap();
     let bytes = fs::read(dest.list()).unwrap();
     let mut list: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
@@ -1401,9 +1496,8 @@ async fn import_install_opencode_list_uses_the_next_reply_model_for_reasoning_po
         answer(&second),
         false,
     );
-    let call = || request("opencode2", OC_ID, "install-switch");
-    let dest = rig.dest(&call());
-    rig.serve(call()).await.unwrap();
+    let dest = rig.dest(&oc_install(OC_ID, "install-switch"));
+    rig.serve_prepared(OC_ID, "install-switch").await.unwrap();
     let mut list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
     assert_eq!(
         without_edit_targets(list["messages"].take()),
@@ -1474,9 +1568,9 @@ async fn import_install_opencode_list_leaves_version_sensitive_positions_unresol
         }),
         false,
     );
-    let call = || request("opencode2", OC_ID, "install-version-sensitive");
-    let dest = rig.dest(&call());
-    rig.serve(call()).await.unwrap();
+    let key = "install-version-sensitive";
+    let dest = rig.dest(&oc_install(OC_ID, key));
+    rig.serve_prepared(OC_ID, key).await.unwrap();
     let list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
     let messages = without_edit_targets(list["messages"].clone());
     let messages = messages.as_array().unwrap();
@@ -1517,14 +1611,14 @@ async fn import_install_opencode_replays_the_prepared_body_after_a_lost_post_rep
     });
     conn.execute("UPDATE session_v2 SET metadata=?1", [metadata.to_string()])
         .unwrap();
-    let call = || request("opencode2", OC_ID, "retry");
+    let call = || oc_install(OC_ID, "retry");
     let dest = rig.dest(&call());
     rig.hosts.lose_reply.store(true, Ordering::SeqCst);
     assert_eq!(
-        rig.serve(call()).await.unwrap_err().code,
+        rig.serve_prepared(OC_ID, "retry").await.unwrap_err().code,
         "host_unavailable"
     );
-    assert_eq!(rig.receipts(), 0);
+    assert_eq!(rig.install_receipts(), 0);
     let old_list = fs::read(dest.staging.join("list.json")).unwrap();
     let manifest: Value =
         serde_json::from_slice(&fs::read(dest.staging.join("ranges.json")).unwrap()).unwrap();
@@ -1536,7 +1630,7 @@ async fn import_install_opencode_replays_the_prepared_body_after_a_lost_post_rep
     rig.restart();
     let reply = rig.serve(call()).await.unwrap();
     assert_eq!(fs::read(dest.list()).unwrap(), old_list);
-    assert_eq!(rig.receipts(), 1);
+    assert_eq!(rig.install_receipts(), 1);
     let posted = rig.hosts.posted.lock().unwrap();
     assert_eq!(posted.len(), 1);
     let body: Value = serde_json::from_str(&posted[0]).unwrap();
@@ -1617,11 +1711,11 @@ impl Rig {
 }
 
 #[tokio::test]
-async fn import_install_opencode_retry_refuses_an_unproven_session_before_post() {
+async fn import_install_opencode_retry_of_a_sealed_direct_claim_refuses_an_unproven_session() {
     let mut rig = Rig::new();
     drop(opencode_db(&rig.location));
     let call = || request("opencode2", OC_ID, "interrupted");
-    rig.stop_before_post(call()).await;
+    rig.seal_direct("interrupted");
     fs::remove_file(&rig.location).unwrap();
     rig.restart();
     let unrelated = json!({"id": OC_ID, "title": "unrelated", "metadata": {
@@ -1631,6 +1725,13 @@ async fn import_install_opencode_retry_refuses_an_unproven_session_before_post()
         .await;
     rig.assert_opencode_retry_refuses_unproven_session(call, json!({"id": OC_ID}))
         .await;
+    // Only the claim's own key may finish it.
+    let sealed = import_rows(&rig);
+    assert_eq!(
+        rig.serve(request("opencode2", OC_ID, "other")).await,
+        Err(needs_preparation())
+    );
+    assert_eq!(import_rows(&rig), sealed);
     *rig.hosts.destination.lock().unwrap() = None;
     assert!(rig.serve(call()).await.is_ok());
     assert_eq!(rig.hosts.posted.lock().unwrap().len(), 1);
@@ -1645,7 +1746,7 @@ async fn import_install_opencode_retry_of_old_manifest_needs_an_empty_destinatio
         .unwrap();
     let call = || request("opencode2", OC_ID, "old-snapshot");
     let dest = rig.dest(&call());
-    assert!(matches!(rig.begin(&call()), Claim::NewOrClaimed));
+    rig.claim_direct("old-snapshot");
     let (prepared, fingerprint) = rig.prepare(&call(), || {}).unwrap();
     mark_prepared(&rig.f.runner, &call(), &prepared.digests, &fingerprint).unwrap();
     // Recreate what an earlier build sealed: no private marker in ranges.json,
@@ -1684,16 +1785,133 @@ async fn import_install_opencode_retry_of_old_manifest_needs_an_empty_destinatio
     );
 }
 
+/// The import tables and how many rows each holds.
+fn import_rows(rig: &Rig) -> Vec<(&'static str, i64)> {
+    [
+        "thalamus_import_claim",
+        "thalamus_import_preparation",
+        "thalamus_import_receipt",
+        "thalamus_import_installed",
+        "thalamus_import_pending_cleanup",
+        "harness_runner_pending_import",
+    ]
+    .into_iter()
+    .map(|table| {
+        let count = rig
+            .f
+            .store
+            .with_read(|conn| {
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap();
+        (table, count)
+    })
+    .collect()
+}
+
+fn staging_folders(rig: &Rig) -> usize {
+    fs::read_dir(rig.root().join("imports").join("staging")).map_or(0, |dir| dir.count())
+}
+
+// An older build that this one may be rolled back to finishes an unfinished OpenCode 2
+// install without a preparation after checking only the chat's OpenCode id. So this
+// build refuses such an install before it writes anything or asks OpenCode about the chat.
+#[tokio::test]
+async fn import_install_opencode_without_a_preparation_is_refused_before_anything_is_written() {
+    let mut rig = Rig::new();
+    let _source = opencode_db(&rig.location);
+    let direct = || request("opencode2", OC_ID, "direct");
+    let empty = import_rows(&rig);
+    assert!(empty.iter().all(|(_, count)| *count == 0), "{empty:?}");
+    assert_eq!(rig.serve(direct()).await, Err(needs_preparation()));
+    let body = json!({"method":"import.install","params":direct()});
+    let action = crate::runner::import::app::decode(&serde_json::to_vec(&body).unwrap()).unwrap();
+    assert_eq!(
+        crate::runner::import::app::serve(&rig.f.runner, action, false).await,
+        Err(needs_preparation())
+    );
+    assert_eq!(
+        needs_preparation().detail,
+        Some(json!({"field":"prepare_id"}))
+    );
+    assert_eq!(import_rows(&rig), empty);
+    assert_eq!(staging_folders(&rig), 0);
+    assert!(!rig.dest(&direct()).list().exists());
+    assert_eq!(rig.hosts.session_lookups.load(Ordering::SeqCst), 0);
+    assert!(rig.hosts.posted.lock().unwrap().is_empty());
+
+    // The chat installs through a preparation. Afterwards the refusal is the same and
+    // still writes nothing: no `already_installed` receipt is kept for these keys.
+    let reply = rig.serve_prepared(OC_ID, "prepared").await.unwrap();
+    let installed = import_rows(&rig);
+    for key in ["direct", "another"] {
+        assert_eq!(
+            rig.serve(request("opencode2", OC_ID, key)).await,
+            Err(needs_preparation()),
+            "{key}"
+        );
+    }
+    assert_eq!(import_rows(&rig), installed);
+    assert_eq!(rig.hosts.posted.lock().unwrap().len(), 1);
+    assert_eq!(rig.serve(oc_install(OC_ID, "prepared")).await, Ok(reply));
+
+    // A Pi install without a preparation still reads the source and installs.
+    rig.pi_source(&[pi_row("first", None)]);
+    let pi = rig.serve(request("pi", PI_ID, "pi-direct")).await.unwrap();
+    assert_eq!(pi["installed"]["harness"], "pi");
+    assert_eq!(pi["installed"]["tag_highest"], 42);
+}
+
+#[tokio::test]
+async fn import_install_opencode_without_a_preparation_releases_its_unsealed_claim() {
+    let rig = Rig::new();
+    let _source = opencode_db(&rig.location);
+    // An earlier build took this claim and stopped before it sealed the chat.
+    let call = rig.claim_direct("unsealed");
+    let dest = rig.dest(&call);
+    fs::create_dir_all(&dest.staging).unwrap();
+    fs::write(dest.staging.join("image"), "partial").unwrap();
+    let prepare = || rig.serve_prepare(oc_prepare(OC_ID, "after"), || {});
+    assert_eq!(prepare().await.unwrap_err().code, "busy");
+    // Another key leaves the claim alone.
+    let claimed = import_rows(&rig);
+    assert_eq!(
+        rig.serve(request("opencode2", OC_ID, "other")).await,
+        Err(needs_preparation())
+    );
+    assert_eq!(import_rows(&rig), claimed);
+    assert!(dest.staging.join("image").exists());
+    // The claim's own retry removes the claim and its staging, and is refused.
+    assert_eq!(rig.serve(call).await, Err(needs_preparation()));
+    let rows = import_rows(&rig);
+    assert!(rows.iter().all(|(_, count)| *count == 0), "{rows:?}");
+    assert!(!dest.staging.exists());
+    assert_eq!(rig.hosts.session_lookups.load(Ordering::SeqCst), 0);
+    assert!(rig.hosts.posted.lock().unwrap().is_empty());
+    // The chat can now be prepared and installed.
+    prepare().await.unwrap();
+    rig.serve(oc_install(OC_ID, "after")).await.unwrap();
+    assert_eq!(rig.hosts.posted.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn import_install_opencode_does_not_publish_from_an_unproven_post_reply() {
     let rig = Rig::new();
     let _source = opencode_db(&rig.location);
-    let call = || request("opencode2", OC_ID, "unproven-post");
+    let call = || oc_install(OC_ID, "unproven-post");
     let dest = rig.dest(&call());
     *rig.hosts.post_reply.lock().unwrap() = Some(json!({"id": OC_ID}));
-    assert_eq!(rig.serve(call()).await.unwrap_err().code, "unavailable");
+    assert_eq!(
+        rig.serve_prepared(OC_ID, "unproven-post")
+            .await
+            .unwrap_err()
+            .code,
+        "unavailable"
+    );
     assert!(!dest.list().exists());
-    assert_eq!(rig.receipts(), 0);
+    assert_eq!(rig.install_receipts(), 0);
     // The host did commit; only a retry that proves ownership may publish the list.
     assert!(rig.serve(call()).await.is_ok());
     assert_eq!(rig.hosts.posted.lock().unwrap().len(), 1);
@@ -1704,8 +1922,8 @@ async fn import_install_opencode_message_insert_and_part_edit_refuse_before_post
     for part_edit in [false, true] {
         let rig = Rig::new();
         let conn = opencode_db(&rig.location);
-        let call = || request("opencode2", OC_ID, "changed");
-        let err = rig.serve_check(call(), move || {
+        let call = || oc_install(OC_ID, "changed");
+        let err = rig.serve_prepared_check(OC_ID, "changed", move || {
             if part_edit {
                 conn.execute("UPDATE session_part SET data=json_set(data,'$.text','new text'), time_updated=200
                               WHERE type='fixture' AND json_extract(data,'$.type')='text'", []).unwrap();
@@ -1717,7 +1935,7 @@ async fn import_install_opencode_message_insert_and_part_edit_refuse_before_post
         assert!(rig.hosts.posted.lock().unwrap().is_empty());
         assert!(!rig.dest(&call()).staging.exists());
         assert_eq!(rig.receipts(), 0);
-        rig.serve(call()).await.unwrap();
+        rig.serve_prepared(OC_ID, "changed").await.unwrap();
         let posted = rig.hosts.posted.lock().unwrap();
         assert_eq!(posted.len(), 1);
         assert!(posted[0].contains(if part_edit {
@@ -1738,10 +1956,7 @@ async fn import_install_opencode_excludes_children_and_its_own_db_and_refuses_un
     )
     .unwrap();
     assert_eq!(
-        rig.serve(request("opencode2", "child", "child"))
-            .await
-            .unwrap_err()
-            .code,
+        rig.serve_prepared("child", "child").await.unwrap_err().code,
         "not_found"
     );
     for (index, version) in [None, Some("2.3.8"), Some("2.4.6-a"), Some("2.7.0")]
@@ -1754,7 +1969,7 @@ async fn import_install_opencode_excludes_children_and_its_own_db_and_refuses_un
         )
         .unwrap();
         let err = rig
-            .serve(request("opencode2", OC_ID, &format!("version-{index}")))
+            .serve_prepared(OC_ID, &format!("version-{index}"))
             .await
             .unwrap_err();
         assert_eq!(err.code, "unsupported");
@@ -1766,10 +1981,7 @@ async fn import_install_opencode_excludes_children_and_its_own_db_and_refuses_un
     conn.execute("UPDATE session_v2 SET version='2.4.6' WHERE id=?1", [OC_ID])
         .unwrap();
     append_oc(&conn, "location-switched", "{}");
-    let err = rig
-        .serve(request("opencode2", OC_ID, "mapper"))
-        .await
-        .unwrap_err();
+    let err = rig.serve_prepared(OC_ID, "mapper").await.unwrap_err();
     assert_eq!(
         err.detail,
         Some(json!({"code":"unreadable","entry":"next"}))
@@ -1781,11 +1993,137 @@ async fn import_install_opencode_excludes_children_and_its_own_db_and_refuses_un
     fs::create_dir_all(own.parent().unwrap()).unwrap();
     fs::hard_link(&rig.location, own).unwrap();
     assert_eq!(
-        rig.serve(request("opencode2", OC_ID, "own"))
-            .await
-            .unwrap_err()
-            .code,
+        rig.serve_prepared(OC_ID, "own").await.unwrap_err().code,
         "not_found"
     );
     assert!(rig.hosts.posted.lock().unwrap().is_empty());
+}
+
+/// Copy the folder `from` into `to`, leaving out the top-level entries named in `skip`.
+fn copy_tree(from: &Path, to: &Path, skip: &[&str]) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if skip.iter().any(|skipped| name == *skipped) {
+            continue;
+        }
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &to.join(&name), &[]);
+        } else {
+            fs::copy(entry.path(), to.join(&name)).unwrap();
+        }
+    }
+}
+
+impl Rig {
+    /// Save this rig's data folder to `dir`: the store as one consistent file,
+    /// `store.db`, and every other file except the source chats. `case` is written
+    /// beside it as `case.json`, with the import tables' row counts and claims.
+    fn save(&self, dir: &Path, mut case: Value) {
+        let data = dir.join("data");
+        copy_tree(
+            self.root(),
+            &data,
+            &[
+                "store.db",
+                "store.db-wal",
+                "store.db-shm",
+                "opencode.db",
+                "opencode.db-wal",
+                "opencode.db-shm",
+                "sessions",
+            ],
+        );
+        let store = Connection::open(self.root().join("store.db")).unwrap();
+        store
+            .execute("VACUUM INTO ?1", [data.join("store.db").to_str().unwrap()])
+            .unwrap();
+        let mut claims = store
+            .prepare(
+                "SELECT harness, session, request_key, request_digest, phase
+                 FROM thalamus_import_claim ORDER BY harness, session",
+            )
+            .unwrap();
+        let claims: Vec<Value> = claims
+            .query_map([], |row| {
+                Ok(json!({"harness": row.get::<_, String>(0)?, "session": row.get::<_, String>(1)?,
+                    "request_key": row.get::<_, String>(2)?, "request_digest": row.get::<_, String>(3)?,
+                    "phase": row.get::<_, String>(4)?}))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        case["claims"] = json!(claims);
+        case["rows"] = json!(import_rows(self)
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>());
+        case["opencode_destination"] = json!(*self.hosts.destination.lock().unwrap());
+        case["posts"] = json!(self.hosts.posted.lock().unwrap().len());
+        fs::write(
+            dir.join("case.json"),
+            serde_json::to_vec_pretty(&case).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+/// Leave stores in the states a rollback to an earlier build can meet, for a check of
+/// that build's own install handler against them. Set `THALAMUS_TEST_IMPORT_ROLLBACK_DIR`
+/// to an empty folder; each case is written to a folder of its own (see [`Rig::save`]).
+#[tokio::test]
+async fn import_record_rollback_stores() {
+    let Some(output) = std::env::var_os("THALAMUS_TEST_IMPORT_ROLLBACK_DIR") else {
+        return;
+    };
+    let output = PathBuf::from(output);
+
+    // A prepared OpenCode 2 install that sent the chat to OpenCode and lost the reply.
+    let rig = Rig::new();
+    let _source = opencode_db(&rig.location);
+    rig.hosts.lose_reply.store(true, Ordering::SeqCst);
+    let reply = rig.serve_prepared(OC_ID, "install").await;
+    assert_eq!(reply.as_ref().unwrap_err().code, "host_unavailable");
+    rig.save(
+        &output.join("prepared-interrupted"),
+        json!({"install": oc_install(OC_ID, "install"), "reply": reply}),
+    );
+
+    // A prepared OpenCode 2 install that finished.
+    let rig = Rig::new();
+    let _source = opencode_db(&rig.location);
+    let reply = rig.serve_prepared(OC_ID, "install").await;
+    assert!(reply.is_ok(), "{reply:?}");
+    rig.save(
+        &output.join("prepared-completed"),
+        json!({"install": oc_install(OC_ID, "install"), "reply": reply}),
+    );
+
+    // An OpenCode 2 install without a preparation, whose reply is lost if it is sent.
+    let rig = Rig::new();
+    let _source = opencode_db(&rig.location);
+    rig.hosts.lose_reply.store(true, Ordering::SeqCst);
+    let install = request("opencode2", OC_ID, "install");
+    let reply = rig.serve(request("opencode2", OC_ID, "install")).await;
+    let case = if reply == Err(needs_preparation()) {
+        "direct-refused"
+    } else {
+        assert_eq!(reply.as_ref().unwrap_err().code, "host_unavailable");
+        "direct-interrupted"
+    };
+    rig.save(
+        &output.join(case),
+        json!({"install": install, "reply": reply}),
+    );
+
+    // A Pi install without a preparation that finished.
+    let mut rig = Rig::new();
+    rig.pi_source(&[pi_row("first", None)]);
+    let install = request("pi", PI_ID, "install");
+    let reply = rig.serve(request("pi", PI_ID, "install")).await;
+    assert!(reply.is_ok(), "{reply:?}");
+    rig.save(
+        &output.join("pi-completed"),
+        json!({"install": install, "reply": reply}),
+    );
 }

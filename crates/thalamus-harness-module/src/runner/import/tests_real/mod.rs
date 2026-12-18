@@ -185,16 +185,18 @@ impl<'a> Chat<'a> {
         assert_eq!(source["supported"], true, "{source}");
         assert_eq!(source["message_count"], message_count, "{source}");
         check_source(source);
-        let reply = management(
-            runner,
-            "prefrontal-core",
-            app::INSTALL,
-            json!({
-                "request_key":native, "import_id":"real-host-import", "tag_floor":FLOOR,
-                "source":{"harness":harness, "session":native}
-            }),
-        )
-        .await;
+        let mut params = json!({
+            "request_key":native, "import_id":"real-host-import", "tag_floor":FLOOR,
+            "source":{"harness":harness, "session":native}
+        });
+        if harness == "opencode2" {
+            // An OpenCode 2 install must name a preparation of the chat.
+            let mut prepare = params.clone();
+            prepare["request_key"] = json!(format!("{native}-prepare"));
+            let prepared = management(runner, "prefrontal-core", app::PREPARE, prepare).await;
+            params["prepare_id"] = prepared["prepared"]["prepare_id"].clone();
+        }
+        let reply = management(runner, "prefrontal-core", app::INSTALL, params).await;
         let installed = &reply["installed"];
         assert_eq!(installed["native_session"], native, "{reply}");
         assert_eq!(installed["tag_floor"], FLOOR, "{reply}");
