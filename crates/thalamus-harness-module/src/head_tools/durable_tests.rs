@@ -136,6 +136,56 @@ impl Fixture {
             .unwrap()
     }
 
+    fn seed_unproven_dispatch(&self) -> ToolCallRecord {
+        let scope = self
+            .runner
+            .session(&self.reference)
+            .unwrap()
+            .unwrap()
+            .launch
+            .scope
+            .unwrap();
+        let record = ToolCallRecord {
+            tool_route: None,
+            call_key: KEY.into(),
+            tool_call_id: "call".into(),
+            incarnation: "earlier-module".into(),
+            provider: "aft".into(),
+            tool: "bash".into(),
+            schema_pin: "earlier-schema-pin".into(),
+            args_digest: args_digest(&json!({"command":"echo example"})),
+            args: None,
+            execution_mode: Some("mutating".into()),
+            scope: serde_json::to_string(&scope).unwrap(),
+            deadline_at: crate::now().0 + 60_000,
+            state: CallState::Dispatched,
+            outcome: None,
+            provider_key: KEY.into(),
+            dispatches: 1,
+            withdrawal: None,
+        };
+        assert!(self
+            .runner
+            .record_tool_call(&self.reference, &record)
+            .unwrap());
+        record
+    }
+
+    fn cut_counts(&self) -> Vec<(i64, i64)> {
+        self.store
+            .with_conn(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT lines_omitted, bytes_omitted FROM harness_runner_tool_result
+                 WHERE session_ref=?1 AND call_key=?2 AND lines_omitted IS NOT NULL",
+                )?;
+                let counts = query.query_map([self.reference.as_str(), KEY], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+                counts.collect()
+            })
+            .unwrap()
+    }
+
     fn sent_keys(&self) -> Vec<String> {
         self.provider
             .requests
@@ -517,6 +567,123 @@ async fn an_acknowledged_late_entry_survives_the_unknown_write_and_reaches_the_s
     );
     assert_eq!(f.call(&tools, ToolOp::Wait).await, answer);
     assert!(notices.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovered_unproven_custody_uses_the_active_limit_and_does_not_replace_the_winner() {
+    use cortexkit_role_tool_provider::late_results::LateEntry;
+
+    let f = Fixture::new(ExecutionMode::Mutating).await;
+    let record = f.seed_unproven_dispatch();
+    let scope: SessionScope = serde_json::from_str(&record.scope).unwrap();
+    let subc_protocol::Principal::Reserved { module_id } = scope.owner else {
+        panic!("expected a reserved owner");
+    };
+    let seed_entry = |id: &str, seq, payload: Value| {
+        let entry = LateEntry::new(
+            "result",
+            format!("reserved:{module_id}"),
+            scope.scope_ref.as_str(),
+            scope.epoch,
+            format!("reserved:{}", crate::MODULE_ID),
+            KEY,
+            id,
+            crate::now().0,
+        )
+        .with_result(payload);
+        f.ledger
+            .lock()
+            .unwrap()
+            .store_late_page(
+                "aft",
+                &[(id.into(), KEY.into(), json!(entry).to_string())],
+                &json!({"provider_incarnation":"test", "seq":seq}).to_string(),
+                crate::now().0,
+            )
+            .unwrap();
+    };
+    let (sent, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    let target = NoticeTarget::Runner(Arc::new(ObserveNotice(sent)));
+    let recover = || async {
+        let (settled, answer) = watch::channel(None);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            await_late(
+                f.runner.clone(),
+                f.ledger.clone(),
+                crate::MODULE_ID,
+                f.reference.clone(),
+                record.clone(),
+                settled,
+                Recovery::KeptHost,
+                target.clone(),
+            ),
+        )
+        .await
+        .expect("recovery should use the locally committed custody entry immediately");
+        let answer = answer
+            .borrow()
+            .clone()
+            .expect("the committed answer should reach recovery");
+        answer
+    };
+    // The intake cursor and payload were committed before the previous instance stopped.
+    // No dispatch format was recorded; this is legacy even on the enabled deployment.
+    seed_entry("first", 1, json!("x".repeat(65_537)));
+    let winner = recover().await;
+    // The enabled synthetic build changes only the activation constant. Keep the
+    // expected mode independent of the intake outcome under test.
+    let enabled = std::env::var_os("THALAMUS_TEST_EXPECT_ACTIVE_CUT").is_some();
+    if enabled {
+        assert_eq!(
+            winner["result"],
+            json!({"outcome":"completed", "result":{"content":[
+                {"type":"text", "text":"x".repeat(51_200)},
+                {"type":"text", "text":"[The runner cut this result: 0 more lines (14337 bytes) were left out.]"}
+            ]}})
+        );
+        assert_eq!(f.cut_counts(), [(0, 14_337)]);
+    } else {
+        assert_eq!(winner["result"]["code"], "tool_result_too_large");
+        assert_eq!(winner["result"]["detail"]["bytes"], 65_537);
+        assert!(f.cut_counts().is_empty());
+    }
+    assert_eq!(f.record().outcome.as_ref(), Some(&winner["result"]));
+    let counts = f.cut_counts();
+    seed_entry("duplicate", 2, json!("y".repeat(51_201)));
+    assert_eq!(recover().await, winner);
+    assert_eq!(f.call(&f.tools(), ToolOp::Execute).await, winner);
+    assert_eq!(f.cut_counts(), counts);
+    assert_eq!(f.record().dispatches, 1);
+    assert!(f.sent_keys().is_empty());
+    assert!(notices.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn tool_result_replay_does_not_recut_an_outcome_recorded_while_disabled() {
+    let f = Fixture::new(ExecutionMode::Mutating).await;
+    let record = f.seed_unproven_dispatch();
+    let previous = json!({"outcome":"completed", "result": "x".repeat(65_536)});
+    assert!(f
+        .runner
+        .settle_tool_call(
+            &f.reference,
+            KEY,
+            &record.incarnation,
+            record.dispatches,
+            &previous,
+        )
+        .unwrap());
+
+    for _ in 0..2 {
+        assert_eq!(
+            f.call(&f.tools(), ToolOp::Execute).await,
+            json!({"result":previous})
+        );
+        assert!(f.cut_counts().is_empty());
+    }
+    assert_eq!(f.record().outcome, Some(previous));
+    assert!(f.sent_keys().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
