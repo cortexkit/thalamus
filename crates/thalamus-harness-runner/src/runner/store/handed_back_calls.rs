@@ -3,6 +3,7 @@
 //! after a restart. Its own namespace, so a build without it still opens the store and
 //! never reads it.
 use super::*;
+use crate::native_tools::result_intake::Format;
 use crate::native_tools::HandedBack;
 
 // The ledger keeps a stored late result however old it is while it belongs to a
@@ -17,6 +18,7 @@ pub struct WaitingNotice {
     /// The host's key for the call.
     pub call_key: String,
     pub call: HandedBack,
+    pub(crate) format: Format,
 }
 
 fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WaitingNotice> {
@@ -24,6 +26,7 @@ fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WaitingNotice> 
     Ok(WaitingNotice {
         session_ref: row.get(0)?,
         call_key: row.get(1)?,
+        format: Format::from_stored(row.get::<_, Option<String>>(7)?.as_deref()),
         call: HandedBack {
             call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
                 row.get::<_, String>(4)?,
@@ -144,6 +147,7 @@ impl Tx<'_> {
              WHERE session_ref=?1 AND call_key=?2 AND noticed_at IS NULL",
             params![self.session_ref, key, now as i64],
         )?;
+        self.forget_result_dispatch(key)?;
         Ok(())
     }
 }
@@ -153,8 +157,14 @@ impl Store {
     pub(crate) fn waiting_notices(&self) -> Result<Vec<WaitingNotice>, Error> {
         Ok(self.db.with_read(|connection| {
             let mut query = connection.prepare(
-                "SELECT session_ref,call_key,provider,provider_key,carrier,tool,scope \
-                 FROM harness_runner_yielded_call WHERE noticed_at IS NULL ORDER BY session_ref, call_key",
+                "SELECT y.session_ref,y.call_key,y.provider,y.provider_key,y.carrier,y.tool,y.scope,f.result_format
+                 FROM harness_runner_yielded_call y
+                 LEFT JOIN harness_runner_tool_call c
+                   ON c.session_ref=y.session_ref AND c.call_key=y.call_key AND c.provider_key=y.provider_key
+                 LEFT JOIN harness_runner_tool_result f
+                   ON f.session_ref=c.session_ref AND f.call_key=c.call_key AND f.provider_key=c.provider_key
+                   AND f.incarnation=c.incarnation AND f.dispatches=c.dispatches
+                 WHERE y.noticed_at IS NULL ORDER BY y.session_ref,y.call_key",
             )?;
             let rows = query.query_map([], waiting_from_row)?.collect();
             rows

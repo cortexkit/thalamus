@@ -869,9 +869,18 @@ impl Runner {
                     state[DEFERRED_TURNS] = json!(waiting);
                     tx.put_transport(&state)?;
                 }
+                let call_keys = super::call_identity::CallKeys::of(&session);
                 for ((message, fresh), owner) in batch.messages.iter().zip(&fresh).zip(&owners) {
                     if *fresh {
                         super::call_records::results_stored(tx, codec, &message.message, now)?;
+                        super::call_records::bind_chained_result(
+                            tx,
+                            codec,
+                            &call_keys,
+                            &session.lineage,
+                            &message.mid,
+                            &message.message,
+                        )?;
                         super::output_refs::record(tx, &session, &message.message)?;
                         if session.harness == crate::runner::host::OPENCODE2 {
                             super::subscribe::record_stored_opencode2(

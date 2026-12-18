@@ -132,6 +132,35 @@ impl EntryCodec for Gemini {
         Some(Vec::new())
     }
 
+    fn confirms_result(&self, message: &Value, part: &str, key: &str) -> bool {
+        let Some((_, id)) = key.split_once('/') else {
+            return false;
+        };
+        let Some([block]) = message["parts"].as_array().map(Vec::as_slice) else {
+            return false;
+        };
+        let response = &block["functionResponse"];
+        if part != "0"
+            || message["kind"] != "tool"
+            || id.is_empty()
+            || message["toolCallId"] != id
+            || response["id"] != id
+            || !message["toolName"].is_string()
+            || response["name"] != message["toolName"]
+        {
+            return false;
+        }
+        // A running, invalid, interrupted or cancelled step can have the
+        // reserved index too. Only an executed result owns this part.
+        match message["status"].as_u64() {
+            Some(3) => response["response"]["output"].is_string(),
+            Some(7) => response["response"]["error"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Encountered error in tool execution: ")),
+            _ => false,
+        }
+    }
+
     fn answer_stored_before_its_results(&self) -> bool {
         true
     }

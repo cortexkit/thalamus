@@ -7,6 +7,7 @@ pub mod opencode2;
 pub mod opencode2_protocol;
 pub mod pi;
 pub mod pi_delivery;
+mod server_fallback;
 
 pub(crate) use gemini::display_row as gemini_display_row;
 
@@ -15,10 +16,17 @@ pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
 
 use crate::runner::descriptor::Described;
 use crate::runner::{media, usage::EntryFacts, SessionRecord};
+use cortexkit_role_llm_runner::{display::ModelFallback, read::HostPart};
 use serde_json::Value;
 
 pub(crate) type Description =
     Result<(Described, Vec<media::StoredPart>, Vec<media::MediaPart>), String>;
+
+#[derive(Default)]
+pub struct ServerFallbackFacts {
+    pub(crate) host_parts: Vec<HostPart>,
+    pub(crate) model_fallback: Option<ModelFallback>,
+}
 
 pub trait EntryCodec: Sync {
     /// The serializer profile whose strip list gives this harness's served form.
@@ -67,6 +75,11 @@ pub trait EntryCodec: Sync {
         value: &Value,
     ) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
         self.host_parts(value)
+    }
+    /// Read and display facts from the host plugin's reserved signed reasoning parts.
+    /// Never used by intake or compaction.
+    fn server_fallback_facts(&self, _value: &Value) -> ServerFallbackFacts {
+        ServerFallbackFacts::default()
     }
     /// The display projection's key for a stored part. Most profiles use the same key;
     /// a native synthetic row's single display block can have a positional key instead.
@@ -125,6 +138,43 @@ pub trait EntryCodec: Sync {
     /// marker); `None` when the mapping can't read it, as a read of the whole session then
     /// can't either.
     fn numbered_parts(&self, value: &Value, mid: &str, written_at: u64) -> Option<u64>;
+    /// The tool result this stored message holds as an entry of its own, chained by the
+    /// host right after the reply that made the call (Pi's `toolResult` entry): the call's
+    /// model id, the entry it follows, and the key its display row gives the result.
+    /// `None` for any other message, and for a harness whose results are not so chained.
+    fn chained_result<'a>(&self, _value: &'a Value) -> Option<ChainedResult<'a>> {
+        None
+    }
+    /// A result bound at intake has already been checked. Hosts reserving a
+    /// slot before the answer is known must verify the stored response here.
+    fn confirms_result(&self, _message: &Value, _part: &str, _key: &str) -> bool {
+        true
+    }
+
+    /// The tool results this stored message holds apart from the message that made their
+    /// calls, in stored order, each with the key its display row gives the result part.
+    /// Its host proves which call each answers; this only names where each one shows.
+    fn result_parts<'a>(&self, _value: &'a Value) -> Vec<ResultPart<'a>> {
+        Vec::new()
+    }
+}
+
+/// A tool result as a stored message holds it apart from its call, and the display part
+/// key it projects under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultPart<'a> {
+    /// The model's id of the call the result answers.
+    pub tool_call_id: &'a str,
+    pub part: String,
+}
+
+/// A result entry the host chained after the reply making its call ([`EntryCodec::chained_result`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainedResult<'a> {
+    pub result: ResultPart<'a>,
+    /// The entry the host wrote this one after: the reply, or an earlier result of the
+    /// same reply.
+    pub after: &'a str,
 }
 
 /// Walk corresponding array members after a payload-only projection.

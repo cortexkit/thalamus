@@ -6,7 +6,7 @@
 //!
 //! The runner's own deliveries are marked in the row's `metadata`, which OpenCode stores
 //! as sent on a prompt, under [`DELIVERY_KEY`].
-use super::{DecodedEntry, EntryCodec, NativePart};
+use super::{DecodedEntry, EntryCodec, NativePart, ServerFallbackFacts};
 use crate::runner::descriptor::{self as media, Described, Payload};
 use crate::runner::media::{json_path, MediaPart, StoredPart};
 use crate::runner::usage::EntryFacts;
@@ -127,6 +127,22 @@ impl EntryCodec for OpenCode2 {
             Some(code) => fact.with_host_code(code),
             None => fact,
         }])
+    }
+    fn server_fallback_facts(&self, value: &Value) -> ServerFallbackFacts {
+        if value["type"] != "assistant" {
+            return ServerFallbackFacts::default();
+        }
+        let signatures = content(value)
+            .iter()
+            .enumerate()
+            .filter_map(|(index, part)| {
+                if part["type"] != "reasoning" {
+                    return None;
+                }
+                Some((index, part["native"]["signature"].as_str()?))
+            });
+        // OpenCode's display row qualifies its model ID with the stored provider.
+        ServerFallbackFacts::from_signatures(signatures, value["model"]["providerID"].as_str())
     }
     fn profile(&self) -> &'static str {
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE

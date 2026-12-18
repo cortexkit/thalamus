@@ -114,14 +114,14 @@ impl Lane {
         args: Value,
         destination: (&str, &ToolRoute),
         pure: bool,
-    ) -> Outcome {
+    ) -> Intake {
         let (provider, route) = destination;
         let Some(default) = self
             .entries
             .iter()
             .find(|entry| entry.tools.iter().any(|tool| tool.name == name))
         else {
-            return not_selected();
+            return not_selected().into();
         };
         let key = (provider.to_owned(), name.to_owned());
         let entry = {
@@ -162,14 +162,17 @@ impl Lane {
                 .clone()
         };
         if let Err(outcome) = entry.check_target().await {
-            return outcome;
+            return outcome.into();
         }
         match entry
             .execute(runner, session, name, identity, args, Some((route, pure)))
             .await
         {
-            Outcome::ProviderUnavailable { .. } => unavailable_target(provider),
-            outcome => outcome,
+            Intake {
+                outcome: Outcome::ProviderUnavailable { .. },
+                ..
+            } => unavailable_target(provider).into(),
+            intake => intake,
         }
     }
 }

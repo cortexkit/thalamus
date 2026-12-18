@@ -177,6 +177,64 @@ async fn a_calls_tag_resolves_to_the_message_its_request_showed() {
     assert_eq!(decoded.entry.mid, s.mid());
 }
 
+#[tokio::test]
+async fn server_fallback_markers_agree_with_the_opted_in_entry_on_tag_reads() {
+    let s = seeded().await;
+    let mid = "msg_boundary";
+    let reply = json!({"id":mid, "type":"assistant", "time":{"created":2000,"completed":2001},
+        "model":{"providerID":"anthropic","id":"claude-fable-5-2"}, "finish":"stop",
+        "content":[
+            {"type":"reasoning", "text":"\u{2060}", "native":{"signature":
+                "cortexkit-server-fallback-v1:claude-fable-5-2|claude-opus-4-8"}},
+            {"type":"text", "text":"Cite these words."}
+        ]
+    });
+    let host = s.f.host.only();
+    s.f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&host)
+        .unwrap()
+        .rows
+        .push(reply);
+    s.f.observe(&s.reference).await;
+    s.numbered(3_000, TAG, mid, "0");
+    s.numbered(3_000, TAG + 1, mid, "1");
+    s.rendered(3_000, vec![TAG, TAG + 1], TAG + 1);
+    let key = "msg_citing/call_1";
+    s.called(key, 3_500);
+    // The fallback declaration is independent of the existing user and synthetic facts.
+    s.f.runner.set_host_parts(false);
+    let off = s.tag_read(&owner(), TAG + 1, key).await.unwrap();
+    assert!(off["entry"].get("model_fallback").is_none(), "{off}");
+    assert!(off["entry"].get("host_parts").is_none(), "{off}");
+
+    s.f.runner.set_server_fallback_display(true);
+    let on = s.tag_read(&owner(), TAG + 1, key).await.unwrap();
+    let entry = facts(&s.f)
+        .await
+        .into_iter()
+        .find(|entry| entry["mid"] == mid)
+        .unwrap();
+    assert_eq!(on["entry"], entry);
+    assert_eq!(on["part"], 1);
+    assert!(on.get("host").is_none());
+    assert_eq!(
+        on["entry"]["model_fallback"]["answered"],
+        "anthropic/claude-opus-4-8"
+    );
+    let marker = s.tag_read(&owner(), TAG, key).await.unwrap();
+    assert_eq!(marker["part"], 0);
+    assert_eq!(marker["entry"], entry);
+    assert_eq!(marker["host"], true);
+    assert_eq!(marker["host_code"], "server_fallback");
+    serde_json::from_value::<cortexkit_role_llm_runner::read::TagReadAnswer>(marker).unwrap();
+
+    s.f.runner.set_server_fallback_display(false);
+    assert_eq!(s.tag_read(&owner(), TAG + 1, key).await.unwrap(), off);
+}
+
 /// The meaning is the one the number had when the call's request was rendered: a later
 /// request that gives the number to another part (as after an undo of a later message)
 /// leaves an earlier call's answer as it was, and a number first shown after the call

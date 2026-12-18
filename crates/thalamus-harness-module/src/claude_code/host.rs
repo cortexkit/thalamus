@@ -59,6 +59,7 @@ use live_forward::forward_live;
 mod session_keys;
 use session_keys::SessionKeys;
 mod mid_run;
+mod result_cuts;
 mod resume_merges;
 mod run_start;
 use resume_merges::ResumeMerges;
@@ -2193,6 +2194,20 @@ impl ClaudeCodeHost {
             .filter(|block| block["type"] == "tool_result")
             .filter_map(|block| block["tool_use_id"].as_str().map(str::to_owned))
             .collect();
+        // Where each new message holds a call's result, as the file proves it, so the
+        // call's cut counts show on that result ([`Runner::bind_result_parts`]).
+        let result_joins = match result_cuts::result_joins(&journal, &fresh, &bodies) {
+            Ok(joins) => joins,
+            Err(result_cuts::JoinError::Journal(error)) => {
+                return self.hold_up(&runner, session, &error.to_string())
+            }
+            Err(result_cuts::JoinError::Store(error)) => {
+                tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                    "stored results couldn't be linked to their calls; the next pass tries again");
+                session.retry_later();
+                return;
+            }
+        };
         // A present answer is held only when the pass included it; no pending answer is
         // expected while a running turn's next request already carries all earlier ones.
         let pass = Pass {
@@ -2220,6 +2235,15 @@ impl ClaudeCodeHost {
             tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored, "Claude Code rewrote the newest messages; keeping the ones before");
         }
         if !fresh.is_empty() {
+            // Bound before the messages are handed over: a restart between the two can't
+            // lose the link, and no read sees a result before its counts. A link that
+            // can't be written stops the pass, and the next pass takes the messages in.
+            if let Err(error) = result_cuts::bind(&runner, &session.reference, result_joins) {
+                tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                    "stored results weren't linked to their calls; the next pass tries again");
+                session.retry_later();
+                return;
+            }
             // A rewrite's survivors and the messages after them are taken in by one write.
             if let Err(error) = self
                 .hand_over(

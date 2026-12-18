@@ -534,6 +534,10 @@ impl Runner {
                 self.host_parts_of(reference, session, &entry.mid, role, &entry.message, sent)?;
             super::host_parts::mark_row(&mut row, &host);
         }
+        if role == "assistant" {
+            let facts = self.stored_server_fallback_facts(session, role, &entry.message)?;
+            super::host_parts::mark_fallback_row(&mut row, facts);
+        }
         if super::declares_group(&session.harness, groups::NOTICES) {
             row.notices = self.notices_on(reference, session, entry.ordinal, &entry.message)?;
         }
@@ -655,6 +659,24 @@ impl Runner {
                     }
                 }
                 Ok(())
+            })?;
+        }
+        // What the runner's cut left out of a result held apart from its call, bound
+        // to this message's part when the host's intake stored it.
+        if row
+            .parts
+            .iter()
+            .any(|part| matches!(part, display::DisplayPart::ToolResult(_)))
+        {
+            self.store.snapshot(reference, |tx| {
+                let codec = store::entry_codec::for_session(session)?;
+                super::call_records::show_bound_cuts(
+                    tx,
+                    &entry.mid,
+                    codec,
+                    &entry.message,
+                    &mut row,
+                )
             })?;
         }
         Ok(row)

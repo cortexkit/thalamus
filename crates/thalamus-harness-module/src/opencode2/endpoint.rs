@@ -2074,6 +2074,58 @@ impl Endpoint {
     }
 }
 
+/// Bytes in the text the OpenCode adapter stores from a provider result. A successful
+/// result keeps its text blocks separately. A result the adapter rejects as a tool error
+/// becomes one error message whose text blocks are joined with newlines.
+fn opencode2_result_bytes(result: &Value, error: bool) -> usize {
+    if let Some(text) = result.as_str().or_else(|| result["output"].as_str()) {
+        return text.len();
+    }
+    if let Some(blocks) = result["content"].as_array() {
+        let mut texts = blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .peekable();
+        let mut bytes = 0;
+        while let Some(text) = texts.next() {
+            bytes += text.len();
+            if error && texts.peek().is_some() {
+                bytes += 1;
+            }
+        }
+        bytes
+    } else {
+        // The adapter uses JSON.stringify for a result without text or content.
+        result.to_string().len()
+    }
+}
+
+/// Reproduce the text selection in the OpenCode plugin's tool adapter without changing
+/// the answer it receives. In particular, an ordinary provider failure is thrown as the
+/// outcome's JSON, while these three outcomes have their own adapter error messages.
+fn opencode2_answer_output_bytes(answer: &Value, ok: bool) -> usize {
+    let outcome = &answer["result"];
+    if ok {
+        return outcome
+            .get("result")
+            .map_or(0, |result| opencode2_result_bytes(result, false));
+    }
+    if answer["accepted"] == false {
+        return answer["reason"].as_str().unwrap_or("tool_refused").len();
+    }
+    match outcome["outcome"].as_str() {
+        Some("completed") => opencode2_result_bytes(&outcome["result"], true),
+        Some("provider_error") if outcome["code"] == "call_not_run" => outcome["message"]
+            .as_str()
+            .map_or_else(|| outcome.to_string().len(), str::len),
+        Some("cancelled") => "The call was cancelled before it finished, so it may have run partly or fully. Check its effects before repeating it.".len(),
+        Some("outcome_unknown") if outcome["code"] == "provider_route_closed" => "The connection to the tool provider closed during the call. Its outcome is unknown; check its effects before repeating it.".len(),
+        Some(_) => outcome.to_string().len(),
+        None => json!({"outcome":"invalid_reply"}).to_string().len(),
+    }
+}
+
 impl Endpoint {
     fn publish_tool_finish(&self, reference: &str, request: &Value, answer: &Value) {
         let Some(key) = request["call_key"].as_str() else {
@@ -2092,27 +2144,7 @@ impl Endpoint {
             && answer["result"]["outcome"] == "completed"
             && result["isError"] != true
             && !result["error"].is_object();
-        let output_bytes = if ok {
-            // These are the text forms the plugin passes to OpenCode as tool content.
-            result
-                .as_str()
-                .or_else(|| result["output"].as_str())
-                .map_or_else(
-                    || {
-                        result["content"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter(|block| block["type"] == "text")
-                            .filter_map(|block| block["text"].as_str())
-                            .map(str::len)
-                            .sum()
-                    },
-                    str::len,
-                )
-        } else {
-            0
-        };
+        let output_bytes = opencode2_answer_output_bytes(answer, ok);
         let event = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,"call_key":key,
             "outcome":if ok { "ok" } else { "error" },"output_bytes":output_bytes,
             "finished_at":crate::now().0,"unless_stored":true});
@@ -2349,7 +2381,9 @@ mod tests {
             .find(|e| e["type"] == "tool_finished" && e["tool_call_id"] == "slow")
             .unwrap();
         assert_eq!(failed["outcome"], "error", "{failed}");
-        assert_eq!(failed["output_bytes"], 0, "{failed}");
+        // OpenCode stores this outcome's JSON as the plugin error's message.
+        let slow_error = serde_json::to_string(&answer["result"]).unwrap();
+        assert_eq!(failed["output_bytes"], slow_error.len(), "{failed}");
         assert!(failed["finished_at"].is_u64(), "{failed}");
 
         // A new runner must not finish either call again, even if the plugin retries its answer.
@@ -2369,7 +2403,7 @@ mod tests {
             json!({"type":"tool","id":"fast","name":"bash","time":{"ran":999_999,"completed":1_000_000},
                 "state":{"status":"completed","input":{"command":"true"},"content":[{"type":"text","text":"RAN"}]}}),
             json!({"type":"tool","id":"slow","name":"bash","time":{"ran":999_999,"completed":1_000_000},
-                "state":{"status":"error","input":{"command":"true"},"error":"The slow call failed."}}),
+                "state":{"status":"error","input":{"command":"true"},"error":slow_error}}),
         ];
         f.host.push(
             json!({"id":"reply","type":"assistant","time":{"created":999_999,"completed":1_000_001},
@@ -2399,6 +2433,69 @@ mod tests {
                 ("message_finished", None)
             ]
         );
+    }
+
+    #[test]
+    fn tool_result_bytes_exclude_success_separators_but_include_error_separators() {
+        let result = json!({"content":[
+            {"type":"text","text":"first"},
+            {"type":"image","mimeType":"image/png","data":"AA=="},
+            {"type":"text","text":"second"}
+        ]});
+        let completed = json!({"result":{"outcome":"completed","result":result.clone()}});
+        let mut failed_result = result;
+        failed_result["isError"] = json!(true);
+        let failed = json!({"result":{"outcome":"completed","result":failed_result}});
+        assert_eq!(opencode2_answer_output_bytes(&completed, true), 11);
+        assert_eq!(opencode2_answer_output_bytes(&failed, false), 12);
+    }
+
+    #[tokio::test]
+    async fn a_failed_tool_answer_counts_the_saved_error_and_cut_note() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let owner = owner();
+        let reference = owner.session_ref().unwrap();
+        let mut live = f
+            .runner
+            .subscribe(&owner, &json!({"from":"live"}))
+            .await
+            .unwrap();
+        let control = |event: Value| json!({"kind":"control","role":"assistant","event":event});
+        f.runner
+            .ingest_events(
+                &reference,
+                crate::bridge::shim_v4::EventBatch {
+                    batch: vec![
+                        control(json!({"type":"message_started","mid":"reply"})),
+                        control(json!({"type":"tool_started","mid":"reply",
+                            "tool_call_id":"failed","name":"bash","arguments":{"command":"true"},
+                            "started_at":999_999})),
+                    ],
+                    gap: false,
+                },
+            )
+            .await
+            .unwrap();
+        let kept = "x".repeat(51_200);
+        let note = "[The runner cut this result: 0 more lines (10001 bytes) were left out.]";
+        let saved_error = format!("{kept}\n{note}");
+        let request = json!({"call_id":"failed","call_key":"reply/failed"});
+        let answer = json!({"accepted":true,"result":{"outcome":"completed","result":{
+            "content":[{"type":"text","text":kept},{"type":"text","text":note}],
+            "isError":true
+        }}});
+
+        endpoint.publish_tool_finish(&reference, &request, &answer);
+
+        let mut events = Vec::new();
+        collect_tool_finishes(&f, &mut live, &mut events, 1).await;
+        let failed = events
+            .iter()
+            .find(|event| event["type"] == "tool_finished")
+            .unwrap();
+        assert_eq!(failed["outcome"], "error", "{failed}");
+        assert_eq!(failed["output_bytes"], saved_error.len(), "{failed}");
     }
 
     async fn collect_tool_finishes(

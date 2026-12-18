@@ -10,7 +10,7 @@ that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
 enter the production dependency graph. It pins the same runner contract as the
-production workspace (`cortexkit-role-llm-runner = 0.10.14`) and consumes
+production workspace (`cortexkit-role-llm-runner = 0.10.42`) and consumes
 `thalamus-harness-module` by path with its test-only `test-support` and
 `runner-crash-hooks` features. The `ck-thalamus-harness` it runs is built from the
 module's own `src/main.rs`, not a stand-in wire server.
@@ -279,6 +279,17 @@ so the rig never declares a group the runner does not serve. The rig adds the fi
 `RenderedModelInput`) and the run-limit groups, which each case also checks in the
 live `role.describe` before it sends a limit.
 
+`ToolResultCut` follows the activation constant in the source tree that builds the
+probe's harness executable; it is not an environment option. The cut cases read
+native text from `session.read` and counts from the private runner store. OpenCode
+2's embedded result joins by its assistant message and call id; the separate Pi
+and Claude Code results join by the stored result message and part. The kit
+checks the display `cut` member independently. `tool_result_cut_error_keeps_code`
+is inapplicable: the scripted provider can send a refusal but cannot set up a
+negotiated `tool-result/v1` error result. The runner test
+`validated_tool_result_cuts_before_rendering_but_never_measures_its_own_note`
+checks that the cut preserves `isError` and `errorCode` on that intake path.
+
 The runner's crash points are compiled only with the `runner-crash-hooks` feature
 (`crates/thalamus-harness-module/src/runner/crash_hook.rs`); a shipped build has none.
 The rig declares the points that have hooks: `Admitted`, `SendRecorded`,
@@ -415,8 +426,8 @@ OpenCode or daemon:
 
 ## Status
 
-This probe uses conformance kit 0.19.12, pinned in `Cargo.toml`. Run that kit against
-the named host before quoting a result.
+This probe uses conformance kit 0.19.44, pinned in `Cargo.toml`. Run the kit against
+the specific host being reported before quoting a result.
 
 The probe leaves `ZeroDrainStop` undeclared on all three hosts. A zero-budget
 `supervisor.restart` gives the module no time to record that in-flight steps were cut

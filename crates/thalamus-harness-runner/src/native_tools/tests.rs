@@ -49,6 +49,7 @@ impl Lane {
             args,
         )
         .await
+        .outcome
     }
 }
 

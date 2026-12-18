@@ -3,6 +3,7 @@
 //! `call_key`, and a keyed call whose opted-in route closes for any reason but scope end
 //! waits on the provider's late-results feed for its own entry, until its reply deadline.
 use super::*;
+use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use cortexkit_role_tool_provider::late_results::{Cursor, LateEntry, LateResultsReply};
 use subc_client_rs::{consumer::RouteEndReason, RouteCloseReason};
 
@@ -15,6 +16,11 @@ enum Reply {
     /// A direct reply. On an opted-in route the provider also writes the same outcome
     /// to its feed, as every keyed outcome there is.
     Direct(Value),
+    Reload {
+        then: Value,
+        bind_v1: bool,
+        catalog_format: Option<&'static str>,
+    },
 }
 
 /// One module's catalog as the stand-in serves it.
@@ -23,6 +29,7 @@ struct Module {
     capabilities: Value,
     tool: &'static str,
     execution_mode: Option<&'static str>,
+    result_format: Option<&'static str>,
 }
 
 /// A tool provider that serves reply custody the way the contract describes it, for the
@@ -37,6 +44,8 @@ struct Custodial {
     requests: std::sync::Mutex<Vec<(bool, Value)>>,
     entries: std::sync::Mutex<Vec<LateEntry>>,
     acks: std::sync::Mutex<Vec<u64>>,
+    check_ack_ledger: std::sync::Mutex<Option<SharedLedger>>,
+    bind_v1: std::sync::atomic::AtomicBool,
 }
 
 impl Custodial {
@@ -99,6 +108,7 @@ impl Custodial {
                 provider: self.clone(),
                 module: module.to_owned(),
                 custody: kind == "custody",
+                bind_v1: self.bind_v1.load(std::sync::atomic::Ordering::SeqCst),
                 closed: Default::default(),
             }),
             pushes: mpsc::channel(1).1,
@@ -110,11 +120,16 @@ struct CustodialRoute {
     provider: Arc<Custodial>,
     module: String,
     custody: bool,
+    bind_v1: bool,
     closed: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
 impl Route for CustodialRoute {
+    fn declares_tool_result_v1(&self) -> bool {
+        self.bind_v1
+    }
+
     async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
         let provider = &self.provider;
         provider
@@ -130,6 +145,9 @@ impl Route for CustodialRoute {
                     "input_schema": {"type": "object"}, "reply": {"max_ms": 60_000}});
                 if let Some(mode) = module.execution_mode {
                     tool["execution_mode"] = json!(mode);
+                }
+                if let Some(format) = module.result_format {
+                    tool["result_format"] = json!(format);
                 }
                 Ok(json!({"generation": "custody", "catalog_digest": "custody",
                     "capabilities": module.capabilities, "tools": [tool]}))
@@ -147,23 +165,32 @@ impl Route for CustodialRoute {
                 }))
             }
             "late_results.ack" => {
-                provider
-                    .acks
-                    .lock()
-                    .unwrap()
-                    .push(body["arguments"]["through"]["seq"].as_u64().unwrap());
+                let seq = body["arguments"]["through"]["seq"].as_u64().unwrap();
+                if let Some(ledger) = provider.check_ack_ledger.lock().unwrap().as_ref() {
+                    let ledger = ledger.lock().unwrap();
+                    let cursor = ledger.late_cursor(&self.module).unwrap().unwrap();
+                    let cursor: Cursor = serde_json::from_str(&cursor).unwrap();
+                    assert_eq!(cursor.seq, seq, "persist the cursor before ACK");
+                    for entry in &*provider.entries.lock().unwrap() {
+                        let rows = ledger.late_entries(&self.module, &entry.call_key).unwrap();
+                        assert_eq!(rows.len(), 1, "persist the raw entry before ACK");
+                        let stored: Value = serde_json::from_str(&rows[0]).unwrap();
+                        assert_eq!(stored, json!(entry));
+                    }
+                }
+                provider.acks.lock().unwrap().push(seq);
                 Ok(json!({}))
             }
             "tool.withdraw" => Ok(json!({"answer": "withdrawn"})),
             name if name == module.tool => {
                 let key = body["call_key"].as_str().unwrap().to_owned();
-                match provider
+                let reply = provider
                     .reply
                     .lock()
                     .unwrap()
                     .clone()
-                    .expect("a scripted reply")
-                {
+                    .expect("a scripted reply");
+                match reply {
                     Reply::Close(outcome) => {
                         self.closed
                             .store(true, std::sync::atomic::Ordering::Release);
@@ -174,6 +201,28 @@ impl Route for CustodialRoute {
                             provider.finish(&key, reply["content"][0]["text"].as_str().unwrap());
                         }
                         Ok(reply)
+                    }
+                    Reply::Reload {
+                        then,
+                        bind_v1,
+                        catalog_format,
+                    } => {
+                        provider.reply(Reply::Direct(then));
+                        provider
+                            .bind_v1
+                            .store(bind_v1, std::sync::atomic::Ordering::SeqCst);
+                        provider
+                            .modules
+                            .lock()
+                            .unwrap()
+                            .get_mut(&self.module)
+                            .unwrap()
+                            .result_format = catalog_format;
+                        Err(Outcome::ProviderError {
+                            code: "module_reloading".into(),
+                            message: "the request was not forwarded".into(),
+                            detail: Value::Null,
+                        })
                     }
                 }
             }
@@ -236,6 +285,7 @@ fn declaring(capabilities: Value) -> Module {
         capabilities,
         tool: "bash",
         execution_mode: None,
+        result_format: None,
     }
 }
 
@@ -324,6 +374,7 @@ impl Rig {
                 json!({}),
             )
             .await
+            .outcome
         })
     }
 
@@ -342,6 +393,129 @@ fn text(outcome: &Outcome) -> &str {
     match outcome {
         Outcome::Completed { result } => result["content"][0]["text"].as_str().unwrap(),
         other => panic!("the call didn't complete: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tool_result_dispatch_uses_the_frozen_catalog_and_the_bind_that_received_the_call() {
+    let payload = json!({"content":[{"type":"text","text":"short"}],
+        "structuredContent":{"blob":"x".repeat(60_000)}});
+    for (declared, bind) in [None, Some("future/v2"), Some("tool-result/v1")]
+        .into_iter()
+        .flat_map(|declared| [false, true].map(|bind| (declared, bind)))
+    {
+        let rig = rig(&[(
+            "aft",
+            Module {
+                result_format: declared,
+                ..custody()
+            },
+        )])
+        .await;
+        rig.provider
+            .bind_v1
+            .store(bind, std::sync::atomic::Ordering::SeqCst);
+        let records = std::sync::Mutex::new(Vec::new());
+        let record = |provider: &str, pin: &str, format: Format| {
+            assert_eq!(provider, "aft");
+            records.lock().unwrap().push((
+                pin.to_owned(),
+                format,
+                rig.provider.named("bash").len(),
+            ));
+            Ok(())
+        };
+        let run = |key| {
+            rig.lane.execute_identified(
+                NoticeTarget::Runner(rig.notices.clone()),
+                session(),
+                "bash",
+                CallIdentity {
+                    tool_call_id: key,
+                    call_key: key,
+                    record: Some(&record),
+                    step: None,
+                    log: None,
+                    cancelled: None,
+                    upgrade: None,
+                    late_ready: None,
+                    kept_restart: None,
+                },
+                json!({}),
+            )
+        };
+        let expected = |actual_bind| {
+            if actual_bind && declared == Some("tool-result/v1") {
+                Format::V1
+            } else {
+                Format::Legacy
+            }
+        };
+        let check = |intake: Intake, format| {
+            let Outcome::Completed { result } = intake.outcome else {
+                panic!("the call did not complete: {:?}", intake.outcome);
+            };
+            if !result_intake::CUT_TOOL_RESULTS || format == Format::V1 {
+                assert_eq!(intake.cut, None);
+                assert_eq!(result, payload);
+            } else {
+                // This JSON has 76 bytes outside the structured blob, all on one line.
+                assert_eq!(intake.cut, Some(ResultCut::new(0, 8_876)));
+                assert_eq!(result["content"][0]["text"].as_str().unwrap().len(), 51_200);
+                assert_eq!(
+                    result["content"][1]["text"],
+                    "[The runner cut this result: 0 more lines (8876 bytes) were left out.]"
+                );
+                assert!(result.get("structuredContent").is_none());
+            }
+        };
+        rig.provider.reply(Reply::Direct(payload.clone()));
+        check(run("first/call").await, expected(bind));
+
+        // The rejected send changes the bind and the live catalog, with no change to the
+        // schema pin. The retried send must still use the offered tool's declaration.
+        rig.provider.reply(Reply::Reload {
+            then: payload.clone(),
+            bind_v1: !bind,
+            catalog_format: if declared == Some("tool-result/v1") {
+                None
+            } else {
+                Some("tool-result/v1")
+            },
+        });
+        check(run("reloaded/call").await, expected(!bind));
+        let requests = rig.provider.named("bash");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[1].1, requests[2].1,
+            "same dispatch after a not-forwarded refusal"
+        );
+        let records = records.into_inner().unwrap();
+        let mut expected_records = vec![(expected(bind), 0), (expected(bind), 1)];
+        if expected(bind) != expected(!bind) {
+            expected_records.push((expected(!bind), 2));
+        }
+        assert_eq!(
+            records
+                .iter()
+                .map(|(_, format, count)| (*format, *count))
+                .collect::<Vec<_>>(),
+            expected_records
+        );
+        for (pin, _, _) in records {
+            assert_eq!(requests[0].1["schema_pin"], pin);
+            assert_eq!(requests[2].1["schema_pin"], pin);
+        }
+        assert_eq!(
+            rig.provider.entries.lock().unwrap().len(),
+            2,
+            "only the forwarded calls executed"
+        );
+        assert_eq!(
+            rig.provider.named("tool.catalog").len(),
+            1,
+            "do not re-read the changed catalog"
+        );
     }
 }
 
@@ -549,12 +723,34 @@ async fn a_custody_declaration_missing_a_dependency_is_refused_for_that_provider
 /// on the next read and never applied again, so no notice follows.
 #[tokio::test(start_paused = true)]
 async fn a_custody_entry_for_a_directly_answered_call_is_acknowledged_without_being_applied() {
-    let rig = rig(&[("aft", custody())]).await;
+    let rig = rig(&[(
+        "aft",
+        Module {
+            result_format: Some("tool-result/v1"),
+            ..custody()
+        },
+    )])
+    .await;
+    rig.provider
+        .bind_v1
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ledger = &rig.lane.entries[0].ledger;
+    *rig.provider.check_ack_ledger.lock().unwrap() = Some(ledger.clone());
     rig.provider.reply(Reply::Direct(
-        json!({"content":[{"type":"text","text":"DIRECT REPLY"}]}),
+        json!({"content":[{"type":"text","text":"x".repeat(51_201)}]}),
     ));
     let outcome = rig.start("bash", "msg/call-1", false).await.unwrap();
-    assert_eq!(text(&outcome), "DIRECT REPLY");
+    let mut expected = vec![json!({"type":"text","text":"x".repeat(51_201)})];
+    if result_intake::CUT_TOOL_RESULTS {
+        expected[0]["text"] = json!("x".repeat(51_200));
+        expected.push(json!({"type":"text","text":"[The runner cut this result: 0 more lines (1 bytes) were left out.]"}));
+    }
+    assert_eq!(
+        outcome,
+        Outcome::Completed {
+            result: json!({"content":expected})
+        }
+    );
     assert_eq!(rig.provider.entries.lock().unwrap().len(), 1);
     let source = Arc::new(RouteSource::opening(
         Arc::new(rig.provider.clone()),
@@ -573,6 +769,7 @@ async fn a_custody_entry_for_a_directly_answered_call_is_acknowledged_without_be
     assert_eq!(*rig.provider.acks.lock().unwrap(), [1]);
     tokio::time::sleep(Duration::from_secs(600)).await;
     assert!(rig.notices.0.lock().unwrap().is_empty());
+    assert_eq!(rig.provider.named("bash").len(), 1);
 }
 
 /// On the daemon's wire, only a custody route's open carries `reply_custody` among its

@@ -1,9 +1,8 @@
 //! Host facts on reads: the parts of a user message that its host wrote, not the person
 //! (llm-runner 0.8.33 `host_parts`, display `host`/`host_code`, `tag_read` `host`).
 //!
-//! Every fact is gated by the runner's switch ([`super::HOST_PARTS`]); while it is off,
-//! nothing here adds a byte to any reply. With it on, the runner marks only what a host's
-//! own records identify exactly:
+//! The user and synthetic facts are gated by [`super::HOST_PARTS`]. The runner marks
+//! only what a host's own records identify exactly:
 //!
 //! - Claude Code: its interrupt and retry notes and the image notes its reader keeps, found in the
 //!   session file (`claude_code::journal::host_parts`), served as `host_parts` on an
@@ -12,16 +11,32 @@
 //!   same codes, as the contract's agreement rule requires.
 //! - OpenCode 2: native `synthetic` text, except messages written by a runner send.
 //!   The entry codec only gives codes to the three fixed continuation texts.
-//! - Pi: nothing; Pi writes no text of its own into a user entry.
+//!
+//! The separate stored fallback declaration gates assistant host parts and `model_fallback`,
+//! the requested and answering model IDs. Both facts come from the entry codec.
 //!
 //! Raw `session.history` entries carry no host facts: the contract has no such member on
 //! them. Model requests never change: the facts sit beside the stored body.
-use super::{Refusal, Runner, SessionRecord};
+use super::{store::entry_codec::ServerFallbackFacts, Refusal, Runner, SessionRecord};
 use cortexkit_role_llm_runner::display::{DisplayPart, DisplayRow};
 use cortexkit_role_llm_runner::read::HostPart;
 use serde_json::Value;
 
 impl Runner {
+    pub(super) fn stored_server_fallback_facts(
+        &self,
+        session: &SessionRecord,
+        role: &str,
+        message: &Value,
+    ) -> Result<ServerFallbackFacts, Refusal> {
+        if role != "assistant" || !self.server_fallback_display_on() {
+            return Ok(Default::default());
+        }
+        let codec = super::store::entry_codec::for_session(session)
+            .map_err(|_| Refusal::transient("the entry codec is unreadable"))?;
+        Ok(codec.server_fallback_facts(message))
+    }
+
     /// The host-written parts of entry `mid` of `session`, whose role the index recorded
     /// as `role`, in their stored order. Empty while the switch is off or for any entry
     /// but a user message. Body facts come from the entry codec; journal-only facts come
@@ -66,10 +81,25 @@ impl Runner {
     }
 }
 
-/// Mark each part of a user or native synthetic display row that `facts` names by its key:
+/// Mark each part of a user or native synthetic row that `facts` names by its key:
 /// `host: true`, with the fact's code when it has one.
 pub(super) fn mark_row(row: &mut DisplayRow, facts: &[HostPart]) {
-    if !matches!(row.role.as_str(), "user" | "synthetic") || facts.is_empty() {
+    if matches!(row.role.as_str(), "user" | "synthetic") {
+        mark_parts(row, facts);
+    }
+}
+
+pub(super) fn mark_fallback_row(row: &mut DisplayRow, facts: ServerFallbackFacts) {
+    if row.role == "assistant" {
+        mark_parts(row, &facts.host_parts);
+        if let Some(fallback) = facts.model_fallback {
+            row.model_fallback = Some(fallback);
+        }
+    }
+}
+
+fn mark_parts(row: &mut DisplayRow, facts: &[HostPart]) {
+    if facts.is_empty() {
         return;
     }
     for part in &mut row.parts {

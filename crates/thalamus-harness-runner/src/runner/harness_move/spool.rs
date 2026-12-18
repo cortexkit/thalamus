@@ -2,9 +2,11 @@
 
 use super::{
     mapping::Source,
+    result_cuts::CarriedCut,
     transcript::{MoveRow, Position},
 };
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
+use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{ser::SerializeSeq, Serialize, Serializer};
 use std::{
@@ -14,6 +16,8 @@ use std::{
 };
 
 const LIST_ROWS: &str = "FROM moves WHERE source_entry IS NOT NULL OR entry IS NOT NULL";
+/// Counted results written to the destination per store write.
+const CUT_PAGE: usize = 128;
 
 pub struct Spool {
     db: Connection,
@@ -97,6 +101,9 @@ impl Spool {
             CREATE TABLE facts(seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, source TEXT NOT NULL, value TEXT NOT NULL, element INTEGER NOT NULL);
             CREATE INDEX fact_source ON facts(kind,source,seq);
              CREATE TABLE deferred(seq INTEGER PRIMARY KEY, source_entry INTEGER, mid TEXT NOT NULL, merged INTEGER NOT NULL);
+            CREATE TABLE result_cuts(call_key TEXT PRIMARY KEY, result_mid TEXT, result_part TEXT,
+                lines INTEGER NOT NULL, bytes INTEGER NOT NULL,
+                CHECK((result_mid IS NULL) = (result_part IS NULL))) WITHOUT ROWID;
             BEGIN;").map_err(io_error)?;
         Ok(Self {
             db,
@@ -161,6 +168,114 @@ impl Spool {
         self.db.execute("INSERT INTO moves(source_entry,entry,mid,source_mid,merged_into,added) VALUES (?,?,?,?,?,?)",
             params![optional_sql_i64(row.source_entry).map_err(io_error)?, optional_sql_i64(row.entry).map_err(io_error)?, row.mid, row.source_mid, optional_sql_i64(row.merged_into).map_err(io_error)?, row.added]).map_err(io_error)?;
         Ok(())
+    }
+
+    /// Keep that the destination result under call key `key` (and, for a destination whose
+    /// display finds a result by where it is stored, message and part `at`) carries the
+    /// counts `cut`. One call key names one result: a second is refused, not merged.
+    pub fn record_cut(
+        &self,
+        key: &str,
+        at: Option<(&str, &str)>,
+        cut: ResultCut,
+    ) -> io::Result<()> {
+        let inserted = self
+            .db
+            .prepare_cached(
+                "INSERT INTO result_cuts(call_key,result_mid,result_part,lines,bytes)
+                 VALUES (?1,?2,?3,?4,?5) ON CONFLICT(call_key) DO NOTHING",
+            )
+            .map_err(io_error)?
+            .execute(params![
+                key,
+                at.map(|(mid, _)| mid),
+                at.map(|(_, part)| part),
+                sql_i64(cut.lines_omitted as u64).map_err(io_error)?,
+                sql_i64(cut.bytes_omitted as u64).map_err(io_error)?
+            ])
+            .map_err(io_error)?;
+        if inserted != 1 {
+            return Err(io::Error::other(format!(
+                "two moved tool results would carry cut counts under call {key}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The destination results this move carries cut counts to, in call key order, as
+    /// `(call key, message, part, lines omitted, bytes omitted)`, at most `limit` after
+    /// `after`. A spool staged before moves carried counts has none.
+    fn cut_page(&self, after: Option<&str>, limit: usize) -> io::Result<Vec<CarriedCut>> {
+        let carried: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='result_cuts')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(io_error)?;
+        if !carried {
+            return Ok(Vec::new());
+        }
+        // The page starts past `after` by the key's own index, so each page costs only
+        // its rows.
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT call_key,result_mid,result_part,lines,bytes FROM result_cuts
+                 WHERE call_key>?1 ORDER BY call_key LIMIT ?2",
+            )
+            .map_err(io_error)?;
+        let rows = statement
+            .query_map(
+                params![
+                    after.unwrap_or(""),
+                    sql_i64(limit as u64).map_err(io_error)?
+                ],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        read_u64(row, 3)?,
+                        read_u64(row, 4)?,
+                    ))
+                },
+            )
+            .map_err(io_error)?;
+        rows.collect::<Result<_, _>>().map_err(io_error)
+    }
+
+    /// Every destination result this move carries cut counts to, as [`Self::cut_page`]
+    /// names them.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn carried_cuts(&self) -> Vec<CarriedCut> {
+        self.cut_page(None, usize::MAX >> 1).unwrap()
+    }
+
+    /// Write the counts this move carries into the destination's result table, one
+    /// bounded write per page, calling `after_page` between pages. Writing them again
+    /// changes nothing, so a retried publication repeats it safely.
+    pub fn publish_result_cuts(
+        &self,
+        store: &crate::runner::store::Store,
+        destination: &str,
+        mut after_page: impl FnMut(),
+    ) -> io::Result<()> {
+        let mut after = None;
+        loop {
+            let page = self.cut_page(after.as_deref(), CUT_PAGE)?;
+            let Some((last, ..)) = page.last() else {
+                return Ok(());
+            };
+            after = Some(last.clone());
+            store
+                .write(destination, |tx| {
+                    super::result_cuts::publish_page(tx, &page)
+                })
+                .map_err(io::Error::other)?;
+            after_page();
+        }
     }
 
     pub fn message_count(&self) -> io::Result<u64> {

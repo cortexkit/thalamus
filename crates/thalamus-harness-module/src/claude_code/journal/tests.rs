@@ -939,6 +939,62 @@ fn a_calls_holders_and_its_stored_result_are_read_from_the_file() {
     );
 }
 
+/// The answer a user entry's `tool_result` answers is the one whose result row is among
+/// that entry's own rows: an id a later answer reused names the later answer only in the
+/// later entry, and two entries with one hash prove neither.
+#[test]
+fn a_results_answer_is_proven_by_the_entrys_own_rows_not_by_its_id() {
+    let call = |id: &str| json!({"type":"tool_use","id":id,"name":"echo","input":{}});
+    let result = |id: &str, text: &str| json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":text}]});
+    let answer = |mid: &str, id: &str| json!({"type":"assistant","message":{"id":mid,"role":"assistant","model":"model","content":[call(id)]}});
+    let rows = [
+        json!({"type":"api-request","id":"r1"}),
+        answer("msg_a", "toolu_x"),
+        json!({"type":"user","message":result("toolu_x", "first")}),
+        json!({"type":"api-request","id":"r2"}),
+        answer("msg_b", "toolu_x"),
+        json!({"type":"user","message":result("toolu_x", "second")}),
+        json!({"type":"api-request","id":"r3"}),
+        answer("msg_c", "toolu_y"),
+        json!({"type":"user","message":result("toolu_y", "same")}),
+        json!({"type":"api-request","id":"r4"}),
+        answer("msg_d", "toolu_y"),
+        json!({"type":"user","message":result("toolu_y", "same")}),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(
+        &dir,
+        &(rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"),
+    );
+    let hash = |message: Value| message_hash(&message);
+    assert_eq!(
+        journal.result_answer(&hash(result("toolu_x", "first")), "toolu_x"),
+        Some("msg_a".to_owned())
+    );
+    assert_eq!(
+        journal.result_answer(&hash(result("toolu_x", "second")), "toolu_x"),
+        Some("msg_b".to_owned())
+    );
+    assert_eq!(
+        journal.result_answer(&hash(result("toolu_y", "same")), "toolu_y"),
+        None,
+        "one hash, two entries"
+    );
+    assert_eq!(
+        journal.result_answer(&hash(result("toolu_x", "first")), "toolu_y"),
+        None
+    );
+    assert_eq!(
+        journal.result_answer(&hash(result("toolu_x", "unknown")), "toolu_x"),
+        None
+    );
+}
+
 #[test]
 fn response_ids_come_from_the_transcript_without_entering_the_served_body() {
     let user = json!({"role":"user", "content":[{"type":"text", "text":"question"}]});

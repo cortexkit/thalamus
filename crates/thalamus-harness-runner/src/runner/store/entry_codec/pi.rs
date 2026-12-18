@@ -71,6 +71,25 @@ impl EntryCodec for Pi {
         Some(Vec::new())
     }
 
+    fn server_fallback_facts(&self, value: &Value) -> super::ServerFallbackFacts {
+        if pi::role(value) != Some("assistant") {
+            return super::ServerFallbackFacts::default();
+        }
+        let signatures = value["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, part)| {
+                if part["type"] != "thinking" {
+                    return None;
+                }
+                Some((index, part["thinkingSignature"].as_str()?))
+            });
+        // Pi's display model ID is already in its native, unqualified form.
+        super::ServerFallbackFacts::from_signatures(signatures, None)
+    }
+
     fn profile(&self) -> &'static str {
         crate::compaction::PI_SERIALIZER_PROFILE
     }
@@ -233,6 +252,25 @@ impl EntryCodec for Pi {
             crate::neutral::pi::entry(0, value, 1, &known, &std::collections::HashMap::new())
                 .ok()?;
         Some(entry.as_ref().map_or(0, crate::neutral::numbered_parts))
+    }
+
+    /// Pi writes each call's result as a `toolResult` entry of its own, chained after the
+    /// reply making the call or after that reply's earlier results. Its display row is the
+    /// one result part, keyed `0`.
+    fn chained_result<'a>(&self, value: &'a Value) -> Option<super::ChainedResult<'a>> {
+        if value["type"] != "message" || value["message"]["role"] != "toolResult" {
+            return None;
+        }
+        let tool_call_id = value["message"]["toolCallId"]
+            .as_str()
+            .filter(|id| !id.is_empty())?;
+        Some(super::ChainedResult {
+            result: super::ResultPart {
+                tool_call_id,
+                part: "0".to_owned(),
+            },
+            after: value["parentId"].as_str().filter(|id| !id.is_empty())?,
+        })
     }
 
     fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {

@@ -46,6 +46,7 @@ pub(crate) mod plan_view_record;
 mod plugin_loader;
 mod plugin_loader_versions;
 mod promote;
+mod provider;
 mod quick_session_direct;
 mod read_tool;
 mod say_live;
@@ -191,86 +192,6 @@ fn stand_in_model(repo: &std::path::Path, capture_raw: bool) -> (Kill, u16) {
         .parse()
         .expect("the stand-in model published no port");
     (Kill(model), port)
-}
-
-/// Keep the route's push channel alive until the tool route closes.
-struct ToolRoute {
-    inner: Arc<dyn crate::native_tools::Route>,
-    _pushes: tokio::sync::mpsc::Sender<Value>,
-}
-
-#[async_trait::async_trait]
-impl crate::native_tools::Route for ToolRoute {
-    async fn request(
-        &self,
-        body: Value,
-        timeout: std::time::Duration,
-    ) -> Result<Value, crate::native_tools::Outcome> {
-        self.inner.request(body, timeout).await
-    }
-    async fn close(&self) {
-        self.inner.close().await;
-    }
-    fn is_closed(&self) -> bool {
-        self.inner.is_closed()
-    }
-}
-
-/// The stand-in tool provider, with channels that live as long as their tool routes.
-struct Pushing {
-    inner: ProviderHandle,
-}
-
-#[async_trait::async_trait]
-impl crate::native_tools::Provider for Pushing {
-    async fn modules(&self) -> Result<Vec<String>, crate::native_tools::Outcome> {
-        self.inner.modules().await
-    }
-    async fn system_text_default_modules(
-        &self,
-    ) -> Result<Vec<String>, crate::native_tools::Outcome> {
-        self.inner.system_text_default_modules().await
-    }
-    async fn modules_providing(
-        &self,
-        capability: &str,
-    ) -> Result<Vec<String>, crate::native_tools::Outcome> {
-        self.inner.modules_providing(capability).await
-    }
-    async fn execution_modes(
-        &self,
-    ) -> Result<
-        Vec<(String, String, subc_protocol::manifest::ExecutionMode)>,
-        crate::native_tools::Outcome,
-    > {
-        self.inner.execution_modes().await
-    }
-    async fn open(
-        &self,
-        module_id: &str,
-        bind: Option<&BindIdentity>,
-        scope: Option<&crate::management::SessionScope>,
-    ) -> Result<crate::native_tools::OpenedRoute, crate::native_tools::Outcome> {
-        let mut opened = self.inner.open(module_id, bind, scope).await?;
-        if bind.is_some() {
-            let (pushes, received) = tokio::sync::mpsc::channel(64);
-            opened.route = Arc::new(ToolRoute {
-                inner: opened.route,
-                _pushes: pushes,
-            });
-            opened.pushes = received;
-        }
-        Ok(opened)
-    }
-
-    async fn open_catalog(
-        &self,
-        module_id: &str,
-        bind: &BindIdentity,
-        scope: &crate::management::SessionScope,
-    ) -> Result<crate::native_tools::OpenedRoute, crate::native_tools::RouteOpenError> {
-        self.inner.open_catalog(module_id, bind, scope).await
-    }
 }
 
 impl Rig {
@@ -637,7 +558,7 @@ impl Rig {
                 crate::runner::host::OPENCODE2.to_owned(),
                 host.clone() as Arc<dyn super::host::Host>,
             )]),
-            Some(Arc::new(Pushing {
+            Some(Arc::new(provider::Pushing {
                 inner: ProviderHandle(provider.clone()),
             })),
         )

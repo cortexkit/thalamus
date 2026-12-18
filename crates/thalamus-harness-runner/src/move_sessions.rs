@@ -137,6 +137,7 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_session_usage", SessionRef, Local),
         ("harness_runner_model_digest", SessionRef, Local),
         ("harness_runner_call_dispatch", SessionRef, Keep),
+        ("harness_runner_tool_result", SessionRef, Keep),
         ("harness_runner_call_times", SessionRef, Keep),
         ("harness_runner_tool_call", SessionRef, Local),
         ("harness_runner_yielded_call", SessionRef, Local),

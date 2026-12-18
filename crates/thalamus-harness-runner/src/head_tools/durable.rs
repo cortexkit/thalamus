@@ -10,14 +10,15 @@
 //! unanswered dispatch instead of asking its provider to withdraw it.
 use super::*;
 use crate::management::SessionScope;
+use crate::native_tools::result_intake::{Format, Intake, Policy, TerminalReply};
 use crate::native_tools::{
-    bounded_late, deliver_late_notice, deliver_uncertain_notice, finish_withdrawal, late_waiter,
-    read_late_once, request_withdraw, stored_late_result, withdraw_answer_body, withdraw_body,
-    withdraw_once, withdraw_result, CallLog, HandedBack, LateSource, NoticeDone, OpenedRoute,
-    Provider, RouteOpenError, RouteSource, RELAY_MARGIN_MS, WITHDRAW_BUDGET, WITHDRAW_GRACE,
+    deliver_late_notice, deliver_uncertain_notice, finish_withdrawal, late_waiter, read_late_once,
+    request_withdraw, stored_late_result, withdraw_answer_body, withdraw_body, withdraw_once,
+    withdraw_result, CallLog, HandedBack, LateSource, NoticeDone, OpenedRoute, Provider,
+    RouteOpenError, RouteSource, RELAY_MARGIN_MS, WITHDRAW_BUDGET, WITHDRAW_GRACE,
 };
-use crate::runner::daemon_upgrade;
 use crate::runner::store::tool_call_records::{AwaitedCall, CallState, ToolCallRecord};
+use crate::runner::{daemon_upgrade, CallAnswer};
 use cortexkit_role_tool_provider::withdraw::{
     WithdrawAnswer, WithdrawArguments, WithdrawDecodeError,
 };
@@ -330,17 +331,20 @@ impl CallLog for RecordLog {
         }
     }
 
-    async fn withdrawal(&self, answer: &Value, outcome: Option<&Outcome>) {
-        let outcome = outcome.map(outcome_json);
+    async fn withdrawal(&self, answer: &Value, outcome: Option<&Intake>) {
+        let body = outcome.map(|intake| outcome_json(&intake.outcome));
         write_outcome(&self.key, self.deadline + WITHDRAW_GRACE, || {
-            if let Some(outcome) = &outcome {
+            if let Some(body) = &body {
                 self.runner.settle_withdrawal(
                     &self.reference,
                     &self.key,
                     &self.incarnation,
                     self.dispatches,
                     answer,
-                    outcome,
+                    CallAnswer {
+                        outcome: body,
+                        cut: outcome.and_then(|intake| intake.cut),
+                    },
                 )
             } else {
                 self.runner.record_withdrawal(
@@ -355,27 +359,33 @@ impl CallLog for RecordLog {
         .await;
     }
 
-    fn late(&self, outcome: &Outcome) {
-        if let Err(error) = self.runner.settle_tool_call(
+    fn late(&self, intake: &Intake) {
+        if let Err(error) = self.runner.settle_tool_answer(
             &self.reference,
             &self.key,
             &self.incarnation,
             self.dispatches,
-            &outcome_json(outcome),
+            CallAnswer {
+                outcome: &outcome_json(&intake.outcome),
+                cut: intake.cut,
+            },
         ) {
             tracing::warn!(target: "head_tools", key = %self.key, %error, "a held call's late result was not recorded");
         }
     }
 
-    async fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
-        let outcome = outcome_json(outcome);
+    async fn yielded(&self, call: &HandedBack, intake: &Intake) -> Option<NoticeDone> {
+        let outcome = outcome_json(&intake.outcome);
         match write_outcome(&self.key, self.deadline, || {
-            self.runner.settle_yielded_call(
+            self.runner.settle_yielded_answer(
                 &self.reference,
                 &self.key,
                 &self.incarnation,
                 self.dispatches,
-                &outcome,
+                CallAnswer {
+                    outcome: &outcome,
+                    cut: intake.cut,
+                },
                 call,
             )
         })
@@ -420,7 +430,7 @@ struct Sending {
     /// For a call sent again: the key it was last sent under, and the scope it was sent
     /// under. A result the provider stored for that sending before this one goes out is
     /// used instead.
-    prior: Option<(String, SessionScope)>,
+    prior: Option<(String, SessionScope, Format)>,
     cancelled: Arc<Mutex<bool>>,
     loop_ticket: Option<super::loops::Ticket>,
     remote: Option<(String, cortexkit_role_llm_runner::tool_routes::ToolRoute)>,
@@ -488,6 +498,7 @@ impl HeadTools {
         call: &str,
         key: &str,
         value: &Value,
+        slot: Option<&crate::runner::ResultJoin>,
     ) -> Result<Value, &'static str> {
         if op == ToolOp::Cancel {
             return self.keyed_cancel(reference, session, key).await;
@@ -530,6 +541,7 @@ impl HeadTools {
                         value,
                         asked,
                         until,
+                        slot,
                     )
                     .await?
                 }
@@ -563,6 +575,7 @@ impl HeadTools {
         value: &Value,
         asked: &Fingerprint,
         until: Instant,
+        slot: Option<&crate::runner::ResultJoin>,
     ) -> Result<Option<Value>, &'static str> {
         let move_activity = self.begin_tool_write(reference)?;
         let map_key = (reference.to_owned(), key.to_owned());
@@ -661,7 +674,10 @@ impl HeadTools {
                 .and_then(|tail| tail.strip_prefix('/'))
                 .unwrap_or(step)
         });
-        let dispatch = match self.runner.record_new_tool_call(reference, &record, reply) {
+        let dispatch = match self
+            .runner
+            .record_new_tool_call(reference, &record, reply, slot)
+        {
             Ok(crate::runner::NewCall::Recorded(dispatch)) => dispatch,
             Ok(crate::runner::NewCall::AlreadyRecorded) => {
                 self.unclaim_keyed(&map_key, settled, &answer, None);
@@ -936,19 +952,26 @@ impl HeadTools {
             let loop_ticket = sending.loop_ticket.take();
             let sent = &sending;
             let prior_outcome = Mutex::new(None);
-            let dispatch = |module: &str, pin: &str| -> Result<(), ()> {
-                if let Some((prior_key, scope)) = &sent.prior {
+            let dispatch = |module: &str, pin: &str, format: Format| -> Result<(), ()> {
+                if let Some((prior_key, scope, prior_format)) = &sent.prior {
                     if let Some(result) =
                         stored_late_result(&ledger, module, prior_key, scope, carrier)
                     {
                         // The provider kept the earlier sending's result after all: it is
                         // the call's outcome, and the call isn't sent again.
-                        *prior_outcome.lock().unwrap() = Some(bounded_late(result));
+                        *prior_outcome.lock().unwrap() =
+                            Some(result.intake(Policy::current(*prior_format)));
                         return Err(());
                     }
                 }
-                transport
-                    .record_call_dispatch(&sent.reference, &sent.key, module, pin)
+                runner
+                    .record_result_dispatch(
+                        &sent.reference,
+                        &sent.key,
+                        (module, pin),
+                        (&sent.incarnation, sent.dispatches, &sent.provider_key),
+                        format,
+                    )
                     .map_err(|_| ())
             };
             let log = Arc::new(RecordLog {
@@ -1029,7 +1052,7 @@ impl HeadTools {
                 biased;
                 outcome = execute => (outcome, None),
                 Some(deadline) = sent.dispatch.shutdown_result() => (
-                    Outcome::unknown("provider_route_closed", json!({"cause": "route_closed"})),
+                    Outcome::unknown("provider_route_closed", json!({"cause": "route_closed"})).into(),
                     Some(deadline),
                 ),
             };
@@ -1037,7 +1060,7 @@ impl HeadTools {
             // A stored result found just before dispatch replaces the lane's refusal.
             // Keep it until recording the outcome and taking the provider's stored
             // late result can commit together.
-            let outcome = prior_outcome.into_inner().unwrap().unwrap_or(outcome);
+            let Intake { outcome, cut } = prior_outcome.into_inner().unwrap().unwrap_or(outcome);
             if matches!(
                 &outcome,
                 Outcome::OutcomeUnknown {
@@ -1093,7 +1116,7 @@ impl HeadTools {
             let settle = if publish_by.is_some() {
                 Runner::settle_shutdown_tool_call
             } else {
-                Runner::settle_tool_call
+                Runner::settle_tool_answer
             };
             let committed = write_outcome(&sent.key, publish_by.unwrap_or(sent.deadline), || {
                 settle(
@@ -1102,7 +1125,10 @@ impl HeadTools {
                     &sent.key,
                     &sent.incarnation,
                     sent.dispatches,
-                    &outcome,
+                    CallAnswer {
+                        outcome: &outcome,
+                        cut,
+                    },
                 )
             })
             .await;
@@ -1344,6 +1370,7 @@ impl HeadTools {
         settled: watch::Sender<Option<Value>>,
         recovery: Recovery,
     ) {
+        let policy = Policy::current(self.runner.result_dispatch_format(&reference, &record));
         let deadline = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
         let until = instant_at(record.deadline_at);
         let log = RecordLog {
@@ -1382,14 +1409,14 @@ impl HeadTools {
                 {
                     None
                 } else {
-                    Some(&outcome)
+                    Some(outcome.into())
                 };
                 settle_recovered(
                     &self.runner,
                     &reference,
                     &record,
                     &settled,
-                    publish,
+                    publish.as_ref(),
                     recovery,
                 )
                 .await;
@@ -1417,7 +1444,9 @@ impl HeadTools {
         };
         if pending && matches!(recovery, Recovery::Restart) {
             if let Some(reply) = reply {
-                let outcome = finish_withdrawal(reply, Some(&log), bounded_late).await;
+                let outcome = finish_withdrawal(reply, Some(&log), Some(policy))
+                    .await
+                    .outcome;
                 let answer = recorded_answer(&self.runner, &reference, &record.call_key)
                     .unwrap_or_else(|| json!({"result": outcome}));
                 let _ = settled.send(Some(answer));
@@ -1451,16 +1480,17 @@ impl HeadTools {
             None
         });
         let outcome = match answer.map(withdraw_result) {
-            Some(Ok(outcome)) => Some(bounded_late(outcome)),
-            Some(Err(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. })) => {
-                Some(Outcome::ProviderError {
+            Some(Ok(outcome)) => Some(outcome.intake(policy)),
+            Some(Err(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. })) => Some(
+                Outcome::ProviderError {
                     code: "call_not_run".into(),
                     message:
                         "The call never reached its tool and did not run, so it is safe to repeat."
                             .into(),
                     detail: Value::Null,
-                })
-            }
+                }
+                .into(),
+            ),
             // The provider has no record now, not proof that the call never ran.
             Some(Err(WithdrawAnswer::UnknownCall)) => None,
             _ => {
@@ -1605,6 +1635,7 @@ impl HeadTools {
         {
             read_late_once(&self.ledger, &record.provider, source, LATE_CHECK).await;
         }
+        let prior_format = self.runner.result_dispatch_format(reference, record);
         if let Some(result) = stored_late_result(
             &self.ledger,
             &record.provider,
@@ -1612,13 +1643,16 @@ impl HeadTools {
             &scope,
             self.carrier,
         ) {
-            let outcome = bounded_late(result);
-            return match self.runner.settle_tool_call(
+            let intake = result.intake(Policy::current(prior_format));
+            return match self.runner.settle_tool_answer(
                 reference,
                 &record.call_key,
                 &record.incarnation,
                 record.dispatches,
-                &outcome_json(&outcome),
+                CallAnswer {
+                    outcome: &outcome_json(&intake.outcome),
+                    cut: intake.cut,
+                },
             ) {
                 Ok(true) => {
                     let _ =
@@ -1666,7 +1700,7 @@ impl HeadTools {
                 incarnation: self.incarnation.clone(),
                 dispatches: record.dispatches + 1,
                 deadline: Instant::now() + Duration::from_millis(deadline_ms),
-                prior: Some((record.provider_key.clone(), scope)),
+                prior: Some((record.provider_key.clone(), scope, prior_format)),
                 cancelled,
                 loop_ticket: None,
                 remote: record
@@ -1970,7 +2004,14 @@ impl HeadTools {
             {
                 continue;
             }
-            let deliver = deliver_late_notice(ledger, waiting.call, source, target, Some(done));
+            let deliver = deliver_late_notice(
+                ledger,
+                waiting.call,
+                source,
+                target,
+                Some(done),
+                Policy::current(waiting.format),
+            );
             tokio::spawn(async move {
                 deliver.await;
                 flights
@@ -1989,29 +2030,32 @@ async fn settle_recovered(
     reference: &str,
     record: &ToolCallRecord,
     settled: &watch::Sender<Option<Value>>,
-    outcome: Option<&Outcome>,
+    outcome: Option<&Intake>,
     recovery: Recovery,
 ) -> bool {
-    let outcome = outcome.map(outcome_json);
-    let committed =
-        write_outcome(
-            &record.call_key,
-            instant_at(record.deadline_at),
-            || match &outcome {
-                Some(outcome) if matches!(recovery, Recovery::KeptHost) => {
-                    runner.settle_kept_tool_call(reference, record, Some(outcome))
-                }
-                Some(outcome) => runner.settle_tool_call(
-                    reference,
-                    &record.call_key,
-                    &record.incarnation,
-                    record.dispatches,
-                    outcome,
-                ),
-                None => recovery.lose(runner, reference, record),
-            },
-        )
-        .await;
+    let body = outcome.map(|intake| outcome_json(&intake.outcome));
+    let answer = body.as_ref().map(|body| CallAnswer {
+        outcome: body,
+        cut: outcome.and_then(|intake| intake.cut),
+    });
+    let committed = write_outcome(
+        &record.call_key,
+        instant_at(record.deadline_at),
+        || match answer {
+            Some(outcome) if matches!(recovery, Recovery::KeptHost) => {
+                runner.settle_kept_tool_call(reference, record, Some(outcome))
+            }
+            Some(outcome) => runner.settle_tool_answer(
+                reference,
+                &record.call_key,
+                &record.incarnation,
+                record.dispatches,
+                outcome,
+            ),
+            None => recovery.lose(runner, reference, record),
+        },
+    )
+    .await;
     let recorded = recorded_answer(runner, reference, &record.call_key);
     if matches!(recovery, Recovery::KeptHost) {
         // A kept host can retry its wait. Never hand it an outcome that isn't durable.
@@ -2020,7 +2064,7 @@ async fn settle_recovered(
         }
         return committed == Some(true);
     }
-    let answer = recorded.unwrap_or_else(|| match (committed, outcome) {
+    let answer = recorded.unwrap_or_else(|| match (committed, body) {
         (Some(false), _) | (_, None) => match recovery {
             Recovery::Restart | Recovery::KeptHost => lost(),
             Recovery::Upgrade { .. } => json!({"result": daemon_upgrade::unknown()}),
@@ -2129,13 +2173,16 @@ pub async fn await_late(
     }
     let missing = result.is_none();
     let outcome = match result {
-        Some(outcome) => Some(bounded_late(outcome)),
-        None if record.state == CallState::Held && matches!(recovery, Recovery::Restart) => {
-            Some(Outcome::unknown(
+        Some(outcome) => Some(outcome.intake(Policy::current(
+            runner.result_dispatch_format(&reference, &record),
+        ))),
+        None if record.state == CallState::Held && matches!(recovery, Recovery::Restart) => Some(
+            Outcome::unknown(
                 "deadline_exceeded",
                 json!({"cause": "late_feed_unavailable"}),
-            ))
-        }
+            )
+            .into(),
+        ),
         None => None,
     };
     let committed = settle_recovered(
@@ -2175,7 +2222,7 @@ fn watch_recovered_late(
     reference: &str,
     record: &ToolCallRecord,
     target: NoticeTarget,
-    withdrawal: impl std::future::Future<Output = Outcome> + Send + 'static,
+    withdrawal: impl std::future::Future<Output = TerminalReply> + Send + 'static,
 ) {
     let Ok(scope) = serde_json::from_str::<SessionScope>(&record.scope) else {
         return;
@@ -2197,5 +2244,6 @@ fn watch_recovered_late(
         target,
         None,
         withdrawal,
+        Policy::current(runner.result_dispatch_format(reference, record)),
     ));
 }

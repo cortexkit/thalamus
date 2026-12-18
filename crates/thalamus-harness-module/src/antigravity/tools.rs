@@ -165,6 +165,20 @@ impl CallKeys for Keys {
             }))
     }
 
+    fn result_slot(&self, key: &str) -> Option<crate::runner::ResultJoin> {
+        let (mid, id) = key.split_once('/')?;
+        let gate = self.0.upgrade()?;
+        let calls = gate.calls.lock().unwrap();
+        let call = calls.get(id)?;
+        // A later model step may reuse the provider's id. Never bind its
+        // result to an earlier step, even within the same turn.
+        (history::index(mid) == Some(call.model)).then(|| crate::runner::ResultJoin {
+            call_key: key.to_owned(),
+            mid: history::mid(call.result),
+            part: "0".into(),
+        })
+    }
+
     fn submit_order(&self, key: &str) -> Option<SubmitOrder> {
         let (mid, id) = key.split_once('/')?;
         let gate = self.0.upgrade()?;
@@ -231,4 +245,27 @@ impl Drop for Registration {
     fn drop(&mut self) {
         self.server.revoke(&self.reference, &self.token);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_reserved_result_matches_both_parts_of_the_dispatch_key() {
+    let gate = Arc::new(Gate::new(Vec::new()));
+    let keys = Keys(Arc::downgrade(&gate));
+    gate.calls.lock().unwrap().insert(
+        "c/1".into(),
+        Call {
+            model: 4,
+            result: 7,
+            order: SubmitOrder::Before,
+        },
+    );
+    assert!(keys.result_slot("step-3/c/1").is_none());
+    assert!(keys.result_slot("step-4/c").is_none());
+    let slot = keys.result_slot("step-4/c/1").unwrap();
+    assert_eq!(slot.call_key, "step-4/c/1");
+    assert_eq!(slot.mid, "step-7");
+    assert_eq!(slot.part, "0");
+    gate.start(8);
+    assert!(keys.result_slot("step-4/c/1").is_none());
 }

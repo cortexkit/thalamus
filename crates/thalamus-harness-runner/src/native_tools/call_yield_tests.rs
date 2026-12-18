@@ -1,6 +1,7 @@
 //! Handing a waiting call back on the person's steer or the scope owner's urgent message,
 //! and the notice its later result becomes ([`super::call_yield`]).
 use super::*;
+use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use cortexkit_role_tool_provider::late_results::{Cursor, LateEntry, LateResultsReply};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,6 +32,7 @@ struct Yielding {
     pending_withdrawal: AtomicBool,
     requests: std::sync::Mutex<Vec<Value>>,
     late: std::sync::Mutex<Vec<LateEntry>>,
+    interim_text: std::sync::Mutex<Option<String>>,
     /// Ends a waiting call: `true` hands it back, `false` gives its ordinary result.
     end: tokio::sync::watch::Sender<Option<bool>>,
     called: tokio::sync::Notify,
@@ -45,6 +47,7 @@ impl Yielding {
             pending_withdrawal: AtomicBool::new(false),
             requests: Default::default(),
             late: Default::default(),
+            interim_text: Default::default(),
             end: tokio::sync::watch::channel(None).0,
             called: Default::default(),
         })
@@ -104,6 +107,10 @@ struct YieldingRoute(Arc<Yielding>);
 
 #[async_trait]
 impl Route for YieldingRoute {
+    fn declares_tool_result_v1(&self) -> bool {
+        true
+    }
+
     async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
         let provider = &self.0;
         provider.requests.lock().unwrap().push(body.clone());
@@ -114,7 +121,9 @@ impl Route for YieldingRoute {
                 let mut end = provider.end.subscribe();
                 let handed_back = *end.wait_for(Option::is_some).await.unwrap();
                 Ok(if handed_back == Some(true) {
-                    json!({"content": [{"type": "text", "text": "Still waiting on the worker."}],
+                    let text = provider.interim_text.lock().unwrap();
+                    let text = text.as_deref().unwrap_or("Still waiting on the worker.");
+                    json!({"content": [{"type": "text", "text": text}],
                         "held": {"reason": "running", "yielded": true}})
                 } else {
                     json!({"content": [{"type": "text", "text": "The worker finished."}]})
@@ -191,6 +200,7 @@ struct Log {
     held: AtomicBool,
     yielded: std::sync::Mutex<Option<(HandedBack, Outcome)>>,
     noticed: Arc<AtomicBool>,
+    interim_cut: std::sync::Mutex<Option<ResultCut>>,
 }
 
 #[async_trait]
@@ -198,12 +208,76 @@ impl CallLog for Log {
     fn held(&self) {
         self.held.store(true, Ordering::SeqCst);
     }
-    fn late(&self, _: &Outcome) {}
-    async fn withdrawal(&self, _: &Value, _: Option<&Outcome>) {}
-    async fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
-        *self.yielded.lock().unwrap() = Some((call.clone(), outcome.clone()));
+    fn late(&self, _: &Intake) {}
+    async fn withdrawal(&self, _: &Value, _: Option<&Intake>) {}
+    async fn yielded(&self, call: &HandedBack, intake: &Intake) -> Option<NoticeDone> {
+        *self.yielded.lock().unwrap() = Some((call.clone(), intake.outcome.clone()));
+        *self.interim_cut.lock().unwrap() = intake.cut;
         let noticed = self.noticed.clone();
         Some(Box::new(move || noticed.store(true, Ordering::SeqCst)))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn yielded_result_and_late_notice_each_use_their_own_cut() {
+    let active = result_intake::CUT_TOOL_RESULTS;
+    for interim_len in [7, 51_201] {
+        let provider = Yielding::new(Answer::Accepted);
+        *provider.interim_text.lock().unwrap() = Some("x".repeat(interim_len));
+        let rig = rig(provider).await;
+        let key = "msg_y/call";
+        let call = rig.start(key).await;
+        rig.hand_back().await;
+        let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected_cut = (active && interim_len == 51_201).then(|| ResultCut::new(0, 1));
+        let result = json!(outcome);
+        let prefix = if expected_cut.is_some() {
+            51_200
+        } else {
+            interim_len
+        };
+        assert_eq!(result["result"]["content"][0]["text"], "x".repeat(prefix));
+        if expected_cut.is_some() {
+            assert_eq!(
+                result["result"]["content"][1]["text"],
+                "[The runner cut this result: 0 more lines (1 bytes) were left out.]"
+            );
+        }
+        assert_eq!(*rig.log.interim_cut.lock().unwrap(), expected_cut);
+        assert!(rig.lane.held_calls().is_empty());
+
+        rig.yielding
+            .finish(key, &format!("{}z", "y\r\n".repeat(2_000)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !rig.log.noticed.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the terminal result did not become a notice");
+        let notices = rig.notices.0.lock().unwrap();
+        let [(_, notice)] = notices.as_slice() else {
+            panic!("expected one notice")
+        };
+        assert_eq!(notice.send_id, "call_yield:msg_y/call");
+        if active {
+            assert_eq!(
+                notice.text.matches("[The runner cut this result:").count(),
+                1
+            );
+            assert!(notice
+                .text
+                .contains("[The runner cut this result: 1 more line (1 bytes) was left out.]"));
+            assert!(!notice.text.contains("y\r\nz"));
+        } else {
+            assert!(!notice.text.contains("[The runner cut this result:"));
+            assert!(notice.text.contains("y\r\nz"));
+        }
+        assert_eq!(*rig.log.interim_cut.lock().unwrap(), expected_cut);
+        assert_eq!(rig.yielding.named("work").len(), 1);
     }
 }
 
@@ -299,6 +373,7 @@ impl Rig {
                 json!({}),
             )
             .await
+            .outcome
         });
         tokio::time::timeout(Duration::from_secs(5), self.yielding.called.notified())
             .await

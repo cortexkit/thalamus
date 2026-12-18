@@ -493,12 +493,13 @@ pub type NoticeDone = Box<dyn FnOnce() + Send>;
 /// a notice from the provider naming the call. Once the runner took the notice (stored it,
 /// or held it already), mark it delivered and drop the stored entries. A refusal can be
 /// temporary, so leave the notice owed and its content in the ledger for recovery.
-pub async fn deliver_late_notice(
+pub(crate) async fn deliver_late_notice(
     ledger: SharedLedger,
     call: HandedBack,
     source: Arc<dyn LateSource>,
     target: NoticeTarget,
     done: Option<NoticeDone>,
+    policy: Policy,
 ) {
     let key = call.call.call_key.clone();
     let waiter = late_waiter(&ledger, &call.provider, &key, source);
@@ -515,10 +516,9 @@ pub async fn deliver_late_notice(
         waiter.woken().await;
     };
     drop(waiter);
-    let outcome = bounded_notice(result);
     let notice = ProviderNotice {
         send_id: format!("call_yield:{key}"),
-        text: notice_text(&call.tool, &key, &outcome),
+        text: handed_back_text(&call.tool, &key, notice_reply(result, policy)),
         wakes: true,
     };
     if target.send(&call.provider, &notice).await {
@@ -536,13 +536,14 @@ pub async fn deliver_late_notice(
 
 /// An unknown answer settles the call, but a later provider result is still useful to
 /// the session. Do not keep a feed route or a session alive indefinitely to get it.
-pub async fn deliver_uncertain_notice(
+pub(crate) async fn deliver_uncertain_notice(
     ledger: SharedLedger,
     call: HandedBack,
     source: Option<Arc<dyn LateSource>>,
     target: NoticeTarget,
     ready: Option<tokio::sync::watch::Receiver<bool>>,
-    withdrawal: impl std::future::Future<Output = Outcome>,
+    withdrawal: impl std::future::Future<Output = TerminalReply>,
+    policy: Policy,
 ) {
     const NOTICE_WINDOW: Duration = Duration::from_secs(300);
     let key = &call.call.call_key;
@@ -587,7 +588,7 @@ pub async fn deliver_uncertain_notice(
                 return;
             }
         }
-        let (_, body) = notice_content(&bounded_notice(outcome));
+        let (_, body) = notice_reply(outcome, policy);
         let notice = ProviderNotice {
             send_id: format!("late_tool_result:{key}"),
             text: format!("[LATE TOOL RESULT]\nThe `{}` call {key} was answered as outcome_unknown. The provider later reported:\n\n{body}", call.tool),
@@ -612,8 +613,12 @@ pub async fn deliver_uncertain_notice(
 /// call and says the work went on, so the model doesn't start the same work again. The
 /// reason the call was handed back is not kept with it, so the text says only that a new
 /// message went in, which is true of either reason.
+#[cfg(test)]
 pub(crate) fn notice_text(tool: &str, call_key: &str, outcome: &Outcome) -> String {
-    let (failed, body) = notice_content(outcome);
+    handed_back_text(tool, call_key, notice_content(outcome, false))
+}
+
+fn handed_back_text(tool: &str, call_key: &str, (failed, body): (bool, String)) -> String {
     let ending = if failed {
         "has now ended with an error:"
     } else {
@@ -626,12 +631,18 @@ pub(crate) fn notice_text(tool: &str, call_key: &str, outcome: &Outcome) -> Stri
     )
 }
 
-fn bounded_notice(outcome: Outcome) -> Outcome {
-    bounded_as(outcome, tool_result::notice_text_bytes)
+fn notice_reply(reply: TerminalReply, policy: Policy) -> (bool, String) {
+    let outcome = if policy.cut {
+        reply.intake(policy).outcome
+    } else {
+        bounded_as(reply.into_outcome(), tool_result::notice_text_bytes)
+    };
+    notice_content(&outcome, policy.cut)
 }
 
-fn notice_content(outcome: &Outcome) -> (bool, String) {
+fn notice_content(outcome: &Outcome, bare: bool) -> (bool, String) {
     match outcome {
+        Outcome::Completed { result } if bare => tool_result::render_notice_body(result),
         Outcome::Completed { result } => tool_result::render_notice_result(result),
         Outcome::ProviderError { message, .. } => (true, message.clone()),
         other => (
@@ -639,4 +650,33 @@ fn notice_content(outcome: &Outcome) -> (bool, String) {
             serde_json::to_string(other).unwrap_or_else(|_| "The call failed.".to_owned()),
         ),
     }
+}
+
+#[test]
+fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_member() {
+    let reply = json!({
+        "content":[{"type":"text","text":"model text"}],
+        "result":{"content":[{"type":"text","text":"not an envelope"}]},
+        "output":"x".repeat(55_000),
+    });
+    assert_eq!(
+        notice_reply(
+            TerminalReply::Payload(reply.clone()),
+            Policy {
+                cut: true,
+                format: Format::V1
+            }
+        ),
+        (false, "model text".into())
+    );
+    assert_eq!(
+        notice_reply(
+            TerminalReply::Payload(reply),
+            Policy {
+                cut: false,
+                format: Format::V1
+            }
+        ),
+        (false, "not an envelope".into())
+    );
 }

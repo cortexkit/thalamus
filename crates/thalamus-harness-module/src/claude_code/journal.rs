@@ -2349,6 +2349,29 @@ impl Journal {
             .map(|(_, row)| *row)
     }
 
+    /// The answer whose call `tool_use` has its result in the user entry whose message
+    /// hashes to `body_hash` ([`EntryRef::body_hash`]): the one answer the index pairs
+    /// with a `tool_result` row among that entry's own rows. `None` when the entry isn't
+    /// made of rows the index knows, its hash names more than one message, or no row or
+    /// more than one row qualifies. A `tool_use` id alone never decides it: an id another
+    /// answer reused points at a row outside this entry.
+    pub fn result_answer(&self, body_hash: &str, tool_use: &str) -> Option<String> {
+        let hash = unhex(body_hash)?;
+        if self.ambiguous.contains(&hash) {
+            return None;
+        }
+        let Source::Rows(rows) = &self.messages.get(&hash)?.source else {
+            return None;
+        };
+        let mut found = self
+            .tool_results
+            .get(tool_use)?
+            .iter()
+            .filter(|(_, span)| rows.contains(span));
+        let (answer, _) = found.next()?;
+        found.next().is_none().then(|| answer.clone())
+    }
+
     /// The calls whose results the file holds, as `(answer id, tool_use id)`, among the
     /// `tool_use` ids `ids`.
     pub fn results_among(&self, ids: &std::collections::BTreeSet<String>) -> Vec<(String, String)> {

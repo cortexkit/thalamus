@@ -300,6 +300,7 @@ pub(crate) mod stop_all_replies;
 pub mod tool_call_records;
 pub(crate) mod tool_catalogs;
 pub(crate) mod tool_changes;
+pub(super) mod tool_result;
 pub mod transcript;
 pub mod truncate;
 pub(crate) mod unread_rows;

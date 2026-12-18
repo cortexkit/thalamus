@@ -188,7 +188,10 @@ impl ToolCallRecord {
 const COLUMNS: &str = "session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,withdrawal,tool_route";
 
 // A routed call's identity is needed for reads as long as its history is kept.
-const PRUNABLE_TOMBSTONE: &str = "state='tombstone' AND (
+const PRUNABLE_TOMBSTONE: &str = "state='tombstone' AND NOT EXISTS (
+    SELECT 1 FROM harness_runner_yielded_call y
+    WHERE y.session_ref=harness_runner_tool_call.session_ref
+      AND y.call_key=harness_runner_tool_call.call_key AND y.noticed_at IS NULL) AND (
     tool_route IS NULL OR json_extract(tool_route,'$.remote') != 1 OR NOT EXISTS (
         SELECT 1 FROM harness_runner_call_dispatch d
         WHERE d.session_ref=harness_runner_tool_call.session_ref
@@ -345,6 +348,9 @@ impl Tx<'_> {
                 record.tool_route.as_ref().map(|route| serde_json::json!(route).to_string()),
             ],
         )?;
+        if changed == 1 {
+            self.forget_result_cut(&record.call_key)?;
+        }
         Ok(changed == 1)
     }
 

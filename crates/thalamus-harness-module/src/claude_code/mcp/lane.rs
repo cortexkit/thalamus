@@ -48,6 +48,11 @@ pub trait CallKeys: Send + Sync {
     /// Whether Claude Code's session file holds the result of the call `key` names; an
     /// error when the file can't be read.
     async fn result_stored(&self, key: &str) -> Result<bool, ()>;
+    /// A journal entry reserved for this exact call before dispatch, on hosts
+    /// that already know the result's location. Never taken from tool input.
+    fn result_slot(&self, _key: &str) -> Option<crate::runner::ResultJoin> {
+        None
+    }
     /// The tools the session's host has its process list in place of the plan in
     /// effect's, while it puts a plan change's tools on that process; `None` otherwise.
     fn listing(&self) -> Option<Vec<Value>> {
@@ -382,6 +387,9 @@ impl PlanTools for SessionLane {
                     CallStep::Stop => ToolOp::Cancel,
                 },
                 call,
+                call["call_key"]
+                    .as_str()
+                    .and_then(|key| self.keys.result_slot(key)),
             )
             .await
     }

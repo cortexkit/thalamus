@@ -951,7 +951,7 @@ mod tests {
         assert!(matches!(
             uncut
                 .runner
-                .record_new_tool_call(&reference, &call("msg_on/call_1"), Some("msg_on"))
+                .record_new_tool_call(&reference, &call("msg_on/call_1"), Some("msg_on"), None)
                 .unwrap(),
             crate::runner::NewCall::Recorded(_)
         ));
@@ -965,7 +965,7 @@ mod tests {
         assert!(f.runner.waits_for_restart(&reference).unwrap());
         assert!(matches!(
             f.runner
-                .record_new_tool_call(&reference, &call("msg_cut/call_1"), Some("msg_cut"))
+                .record_new_tool_call(&reference, &call("msg_cut/call_1"), Some("msg_cut"), None)
                 .unwrap(),
             crate::runner::NewCall::CutByRestart
         ));

@@ -46,7 +46,7 @@ Its delivery modes use `turn_system`, not `turn_system_cleared`.
 
 Antigravity sessions declare much less. Their ops are `role.describe`,
 `session.baseline`, `session.send`, `session.send_status`, `send.status`,
-`session.read`, `session.history`, `session.head`, `session.release`,
+`session.read`, `session.history`, `session.head`,
 `session.subscribe`, `run.result`, `run.status` and `run.cancel`. Their capabilities
 are `tool_routes`, `plans`, `structured_output`, `submit_streamed_siblings`, `queue`,
 `send_status`, `run_status`, `run_ops`, `run_cancel`, `run_cancel_by_interrupt`,
@@ -1464,6 +1464,22 @@ cleanup uses the usual retention times without waiting on billing reads. A catal
 that can't be read does not waive the wait. After the runner commits the removal, retries of release
 answer `absent`. The host's copy is removed by retried cleanup and can briefly
 outlive the release if the host can't be reached.
+
+Only OpenCode 2 and Claude Code serve `session.release`. Check `role.describe`
+on the session's harness, not the module's default.
+
+When `role.describe` advertises `session_retention.release_expect: true`, copy
+`incarnation`, `history_version` and, when present, `last_ordinal` from
+`session.head` into `session.release`'s `expect` object. An absent `last_ordinal`
+matches only an empty transcript. For a live, unreleased session, the runner
+first compares those values with the current stored head. A mismatch returns
+`revision_changed` with the current `detail.head`. If they match but a run is
+active or paused or a send is queued, it returns `run_active` with `detail.state`
+set to `active`, `paused` or `queued`. Neither refusal records a release or
+schedules cleanup. Read the head and decide again instead of retrying the same
+request. Conditional release is still owner-only; pending and absent sessions
+answer as they do for unconditional release. Omit `expect` to keep the existing
+behavior, including release while a run is active.
 
 Releasing a streamed head also schedules a separate check of the agent's identity.
 The runner asks Entorhinal `agent.resolve` for the agent from the head's own scope

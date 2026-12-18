@@ -961,6 +961,7 @@ impl Endpoint {
                             _ => crate::head_tools::ToolOp::Cancel,
                         },
                         &value,
+                        None,
                     )
                     .await?;
                 // A call that has settled is followed by a model request: its answer says

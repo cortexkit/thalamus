@@ -1588,14 +1588,25 @@ pub(super) fn record_stored_opencode2(
             Some("error") => "error",
             _ => "interrupted",
         };
-        // The result's length uncut, as its display row's `tool_result` holds it.
-        let output_bytes: u64 = item["state"]["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|block| block["text"].as_str())
-            .map(|text| text.len() as u64)
-            .sum();
+        // `output_bytes` measures the text the display row stores, including a failure's
+        // saved message. Successful text blocks have no separator in their stored content.
+        let state = &item["state"];
+        let output_bytes = if state["status"] == "error" {
+            let error = &state["error"];
+            error["message"]
+                .as_str()
+                .or_else(|| error.as_str())
+                .map_or_else(|| error.to_string().len(), str::len) as u64
+        } else {
+            state["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str())
+                .map(|text| text.len() as u64)
+                .sum()
+        };
         let mut finished = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
             "outcome":outcome,"output_bytes":output_bytes});
         if let Some(at) = completed {
@@ -3681,7 +3692,7 @@ mod display_state_tests {
                     {"type":"tool","id":"call_1","name":"read",
                         "time":{"created":1231,"ran":1234,"completed":1239},
                         "state":{"status":"completed","input":{"filePath":"/x"},
-                            "content":[{"type":"text","text":"ok"}]}},
+                            "content":[{"type":"text","text":"o"},{"type":"text","text":"k"}]}},
                     {"type":"text","text":"done"}]}));
             f.observe(&reference).await;
             events.extend(
@@ -3715,8 +3726,64 @@ mod display_state_tests {
             } else {
                 assert_eq!(finished["outcome"], "ok", "{finished}");
                 assert_eq!(finished["finished_at"], 1239, "{finished}");
+                assert_eq!(finished["output_bytes"], 2, "{finished}");
             }
             assert_eq!(finished["call_key"], "m_reply/call_1", "{finished}");
+        }
+    }
+
+    /// A stored failure has its text in `state.error`, not the successful result's
+    /// `state.content`. Its live size includes a cut note and the newline before it.
+    #[tokio::test]
+    async fn an_opencode2_stored_failure_counts_its_saved_error_text() {
+        let note = "[The runner cut this result: 0 more lines (10001 bytes) were left out.]";
+        for error in [
+            json!("The slow call failed."),
+            json!({"type":"tool.execution","message":format!("{}\n{note}", "x".repeat(51_200))}),
+        ] {
+            let expected = error["message"]
+                .as_str()
+                .or_else(|| error.as_str())
+                .unwrap()
+                .len();
+            let f = super::super::stand_in::fixture();
+            let owner = super::super::stand_in::owner();
+            let reference = owner.session_ref().unwrap();
+            f.call(
+                &owner,
+                "session.send",
+                json!({"prompt":"hello","send_id":"stored-error",
+                    "model":{"provider":"anthropic","model":"claude-opus-5"}}),
+            )
+            .await
+            .unwrap();
+            f.handover_finished(&reference).await;
+            f.observe(&reference).await;
+            let mut follow = f
+                .runner
+                .subscribe(&owner, &json!({"from":"live"}))
+                .await
+                .unwrap();
+            f.host.push(json!({"id":"reply","type":"assistant",
+            "time":{"created":1230,"completed":1240},"finish":"stop","content":[
+                {"type":"tool","id":"call_1","name":"bash",
+                    "time":{"created":1231,"ran":1234,"completed":1239},
+                    "state":{"status":"error","input":{"command":"true"},"error":error}}
+            ]}));
+            f.observe(&reference).await;
+            let events: Vec<Value> = f
+                .runner
+                .poll(&mut follow)
+                .unwrap()
+                .into_iter()
+                .map(|frame| frame["event"].clone())
+                .collect();
+            let finished = events
+                .iter()
+                .find(|event| event["type"] == "tool_finished")
+                .unwrap_or_else(|| panic!("the stored failure did not finish: {events:?}"));
+            assert_eq!(finished["outcome"], "error", "{finished}");
+            assert_eq!(finished["output_bytes"], expected, "{finished}");
         }
     }
 

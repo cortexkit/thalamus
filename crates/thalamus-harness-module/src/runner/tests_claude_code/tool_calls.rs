@@ -1324,3 +1324,120 @@ async fn each_call_shows_its_runs_key_and_only_a_dispatched_call_its_pin() {
         }
     }
 }
+
+/// Each `tool_result` row Claude Code stores shows its call's cut counts on its display
+/// row, bound before the row is handed to the runner. The call is the answer whose
+/// result row is among the entry's own rows: a `tool_use` id a later answer reused takes
+/// only the later answer's counts, in the later entry. A result Claude Code wrote itself
+/// in place of the call's answer (an error for a call recorded as completed) shows none,
+/// as does an uncut call. Display limits only set `truncated`, and the counts survive a
+/// restart.
+#[tokio::test]
+async fn a_stored_result_shows_its_calls_cut_counts_bound_from_its_own_row() {
+    use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
+    let user = says("user", "cut please");
+    let mut script = Script::default();
+    script
+        .prompt(&user)
+        .reply(
+            "msg_one",
+            vec![
+                call("toolu_cut", json!({})),
+                call("toolu_stub", json!({})),
+                call("toolu_x", json!({})),
+            ],
+            vec![
+                ok("toolu_cut", "kept"),
+                (result("toolu_stub", "stopped", true), accepted()),
+                ok("toolu_x", "first"),
+            ],
+            "tool_use",
+            SPENT,
+        )
+        .reply(
+            "msg_two",
+            vec![call("toolu_x", json!({}))],
+            vec![ok("toolu_x", "second")],
+            "tool_use",
+            SPENT,
+        )
+        .reply(
+            "msg_end",
+            vec![json!({"type":"text","text":"done"})],
+            vec![],
+            "end_turn",
+            SPENT,
+        );
+    let mut rig = Rig::new(&script.text()).await;
+    ended_turn(&rig, &user, "cut-run");
+    let succeeded: Value = serde_json::from_str(SUCCEEDED).unwrap();
+    for (key, cut) in [
+        ("msg_one/toolu_cut", Some(ResultCut::new(0, 1))),
+        ("msg_one/toolu_stub", Some(ResultCut::new(4, 4))),
+        ("msg_one/toolu_x", None),
+        ("msg_two/toolu_x", Some(ResultCut::new(2, 3))),
+    ] {
+        rig.dispatched(key, "pin");
+        match cut {
+            Some(cut) => assert!(rig
+                .runner
+                .settle_cut_tool_call_for_test(&rig.reference(), key, "this", 1, &succeeded, cut)
+                .unwrap()),
+            None => rig.settled(key, SUCCEEDED),
+        }
+    }
+    rig.catch_up().await;
+    let shown = |display: &Value| -> Vec<(Value, Value, Value)> {
+        display["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|entry| {
+                entry["row"]["parts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter(|part| part["type"] == "tool_result")
+            .map(|part| {
+                (
+                    part["tool_call_id"].clone(),
+                    part["cut"].clone(),
+                    json!(part["truncated"] == true),
+                )
+            })
+            .collect()
+    };
+    let expected = |limited: bool| {
+        vec![
+            (
+                json!("toolu_cut"),
+                json!({"lines_omitted": 0, "bytes_omitted": 1}),
+                json!(limited),
+            ),
+            (json!("toolu_stub"), Value::Null, json!(limited)),
+            (json!("toolu_x"), Value::Null, json!(limited)),
+            (
+                json!("toolu_x"),
+                json!({"lines_omitted": 2, "bytes_omitted": 3}),
+                json!(limited),
+            ),
+        ]
+    };
+    let limits = json!({"arguments_bytes": 1, "result_bytes": 1, "error_result_bytes": 1});
+    for _ in 0..2 {
+        let whole = rig
+            .call("session.history", json!({"form": "display", "limit": 50}))
+            .await;
+        assert_eq!(shown(&whole), expected(false), "{whole}");
+        let limited = rig
+            .call(
+                "session.history",
+                json!({"form": "display", "limit": 50, "limits": limits}),
+            )
+            .await;
+        assert_eq!(shown(&limited), expected(true), "{limited}");
+        rig.restart().await;
+        rig.catch_up().await;
+    }
+}

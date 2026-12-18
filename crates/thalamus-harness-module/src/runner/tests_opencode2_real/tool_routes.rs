@@ -382,3 +382,166 @@ async fn assert_unrouted_read_bytes(rig: &Rig, arguments: &Value) {
         expected.to_string()
     );
 }
+
+/// The early finish tells apps the size of the text OpenCode will store. Hold a second
+/// call so the first call's finish is observed before its assistant message can be stored,
+/// then compare that size with the successful content or error message in `session.read`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 or 2.6.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tool_finished_output_bytes_match_session_read() {
+    use std::time::Duration;
+
+    let rig = Rig::start("real-opencode2-tool-output-bytes").await;
+    rig.provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    let long = "x".repeat(61_201);
+    let cases = [
+        (
+            "success",
+            json!({"content":[{"type":"text","text":"OK 🪄"}]}),
+            "ok",
+            "OK 🪄".len(),
+        ),
+        (
+            "failure",
+            json!({"content":[{"type":"text","text":"FAILED 🪄"}],"isError":true,"errorCode":"probe_failed"}),
+            "error",
+            "FAILED 🪄".len(),
+        ),
+        (
+            "long-failure",
+            json!({"content":[{"type":"text","text":long.clone()}],"isError":true,"errorCode":"probe_failed"}),
+            "error",
+            if crate::native_tools::EXPECT_RESULT_CUT {
+                51_272
+            } else {
+                long.len()
+            },
+        ),
+    ];
+    for (name, reply, outcome, expected_bytes) in cases {
+        let binding = rig.binding(&format!("ses_output_bytes_{}", name.replace('-', "_")));
+        rig.provider
+            .tool_replies
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), "bash".into()), reply);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        rig.provider
+            .tool_gates_by_call
+            .lock()
+            .unwrap()
+            .insert("call_two_1".into(), gate.clone());
+        let mut live = rig
+            .runner
+            .subscribe(&binding, &json!({"from":"live"}))
+            .await
+            .unwrap();
+        let run = started(
+            &rig,
+            &binding,
+            json!({"prompt":"TWO_TOOLS, then answer.","send_id":format!("bytes-{name}"),
+                "model":model(),"plan":plan(&["aft","prefrontal-core"])}),
+        )
+        .await;
+        wait_until("the held call did not reach its provider", || {
+            rig.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, body)| body["tool_call_id"] == "call_two_1")
+        })
+        .await;
+
+        let mut events = Vec::new();
+        let early = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                typed_events(&rig.runner, &mut live, &mut events);
+                if let Some(event) = events.iter().find(|event| {
+                    event["type"] == "tool_finished" && event["tool_call_id"] == "call_two_0"
+                }) {
+                    break event.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name}: no early tool finish: {events:?}"));
+        assert_eq!(early["outcome"], outcome, "{name}: {early}");
+        assert_eq!(early["output_bytes"], expected_bytes, "{name}: {early}");
+        let mid = early["mid"].as_str().unwrap();
+        assert!(
+            !rig.runner
+                .message_stored(&binding.session_ref().unwrap(), mid)
+                .unwrap(),
+            "{name}: the finish was not early"
+        );
+
+        gate.add_permits(1);
+        let status = settle(&rig.runner, &binding, &run, 30).await;
+        assert_eq!(status["state"], "completed", "{name}: {status}");
+        let read = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal":1,"limit":50}),
+            )
+            .await;
+        let entry = read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == mid)
+            .unwrap_or_else(|| panic!("{name}: no stored assistant message: {read}"));
+        let stored = entry["message"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["type"] == "tool" && part["id"] == "call_two_0")
+            .unwrap_or_else(|| panic!("{name}: no stored fast call: {entry}"));
+        let state = &stored["state"];
+        let stored_bytes = if outcome == "error" {
+            let error = &state["error"];
+            let text = error["message"]
+                .as_str()
+                .or_else(|| error.as_str())
+                .unwrap();
+            if name == "long-failure" {
+                let expected = if crate::native_tools::EXPECT_RESULT_CUT {
+                    format!(
+                        "{}\n[The runner cut this result: 0 more lines (10001 bytes) were left out.]",
+                        "x".repeat(51_200)
+                    )
+                } else {
+                    long.clone()
+                };
+                assert_eq!(text, expected, "{name}: the saved error changed");
+            } else {
+                assert_eq!(text, "FAILED 🪄", "{name}: the saved error changed");
+            }
+            text.len()
+        } else {
+            assert_eq!(
+                state["content"],
+                json!([{"type":"text","text":"OK 🪄"}]),
+                "{name}: the saved result changed"
+            );
+            state["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str())
+                .map(str::len)
+                .sum()
+        };
+        assert_eq!(stored_bytes, expected_bytes, "{name}: {stored}");
+        assert_eq!(early["output_bytes"], stored_bytes, "{name}: {early}");
+    }
+    rig.provider.tool_gates_by_call.lock().unwrap().clear();
+    rig.running.shutdown().await;
+}

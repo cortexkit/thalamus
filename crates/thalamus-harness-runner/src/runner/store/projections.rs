@@ -582,6 +582,27 @@ impl Tx<'_> {
             .optional()
     }
 
+    /// The newest entry before `ordinal` that is not a host entry of role `role`, as
+    /// `(ordinal, mid, role, origin)`, found through the line's ordinal key without reading
+    /// any body. A run of a host's result entries is walked back to what precedes it.
+    pub(crate) fn newest_entry_outside(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+        role: &str,
+    ) -> rusqlite::Result<Option<(u64, String, String, String)>> {
+        self.tx
+            .query_row(
+                "SELECT ordinal,mid,role,origin FROM harness_runner_entry
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3
+                   AND NOT (role=?4 AND origin='host')
+                 ORDER BY ordinal DESC LIMIT 1",
+                params![self.session_ref, lineage, sql_i64(ordinal)?, role],
+                |row| Ok((read_u64(row, 0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+    }
+
     /// The nearest host entry at an ordinal in `low..=high`, from the low end when
     /// `first`, else from the high end.
     pub(crate) fn host_entry_in(

@@ -345,6 +345,7 @@ struct Transport {
     closed: Arc<std::sync::atomic::AtomicBool>,
     /// Requests on this route that haven't settled yet ([`InFlight`]).
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    tool_result_v1: bool,
 }
 
 /// Counts one request on a route while it waits for its answer. A route's connection
@@ -400,10 +401,26 @@ impl Route for Transport {
         self.closed.load(Ordering::Acquire)
     }
     async fn request(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
-        self.request_body(body, budget, false).await
+        self.request_body(body, budget, false, &mut false).await
     }
     async fn request_tool(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
-        self.request_body(body, budget, true).await
+        self.request_body(body, budget, true, &mut false).await
+    }
+    fn declares_tool_result_v1(&self) -> bool {
+        self.tool_result_v1
+    }
+    async fn request_model_tool(
+        &self,
+        body: Value,
+        budget: Duration,
+    ) -> Result<Value, super::ToolFailure> {
+        let mut provider_refusal = false;
+        self.request_body(body, budget, true, &mut provider_refusal)
+            .await
+            .map_err(|outcome| super::ToolFailure {
+                outcome,
+                provider_refusal,
+            })
     }
     async fn close(&self) {
         self.closed.store(true, Ordering::Release);
@@ -421,6 +438,7 @@ impl Transport {
         body: Value,
         budget: Duration,
         tool: bool,
+        provider_refusal: &mut bool,
     ) -> Result<Value, Outcome> {
         if self.is_closed() {
             return Err(Outcome::unavailable_for(&self.module_id));
@@ -470,7 +488,12 @@ impl Transport {
             self.closed.store(true, Ordering::Release);
         }
         let bytes = result
-            .map_err(call_failure)
+            .map_err(|error| {
+                *provider_refusal = matches!(&error, subc_client_rs::CallError::Module(_))
+                    && error.route_open_refusal().is_none()
+                    && error.never_forwarded() != Some(true);
+                call_failure(error)
+            })
             .map_err(|outcome| match outcome {
                 Outcome::DeadlineExceeded if tool => {
                     Outcome::unknown("deadline_exceeded", json!({"cause": "deadline"}))
@@ -582,7 +605,12 @@ pub(super) async fn open(
             )
             .await
             .map_err(call_failure)?;
-        start(consumer, handle, module_id.to_owned())
+        start(
+            consumer,
+            handle,
+            module_id.to_owned(),
+            consumer_capabilities.contains(&TOOL_RESULT_V1_CAPABILITY),
+        )
     })
     .await
     .unwrap_or_else(|_| Err(Outcome::unavailable_for(module_id)));
@@ -614,10 +642,11 @@ fn open_failure(module_id: &str, outcome: Outcome) -> super::RouteOpenError {
     }
 }
 
-pub(super) fn start(
+fn start(
     consumer: Arc<subc_client_rs::SubcConsumer>,
     handle: subc_client_rs::RouteHandle,
     module_id: String,
+    tool_result_v1: bool,
 ) -> Result<OpenedRoute, Outcome> {
     let mut events = consumer.push_events(&handle).map_err(call_failure)?;
     let (tx, pushes) = mpsc::channel(64);
@@ -650,6 +679,7 @@ pub(super) fn start(
     });
     Ok(OpenedRoute {
         route: Arc::new(Transport {
+            tool_result_v1,
             module_id,
             consumer,
             handle,

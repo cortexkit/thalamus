@@ -6,6 +6,7 @@ pub mod files;
 pub mod mapping;
 pub mod move_in;
 mod reset;
+pub mod result_cuts;
 pub mod reverse;
 pub mod spool;
 pub mod state;
@@ -247,14 +248,16 @@ impl<'a, W: Write> Destination<'a, W> {
         source: mapping::Source,
         body: Option<&Value>,
         rides: BTreeMap<String, String>,
+        cuts: result_cuts::SourceCuts,
     ) -> Result<(), Refusal> {
         match self {
             Self::Claude(mapping, transcript) => {
                 for row in mapping
-                    .push(
+                    .push_counted(
                         source,
                         body.expect("forward mapping reads runner rows"),
                         rides,
+                        &cuts,
                         transcript.spool(),
                     )
                     .map_err(unavailable)?
@@ -262,9 +265,19 @@ impl<'a, W: Write> Destination<'a, W> {
                     transcript.push(row).map_err(unavailable)?;
                 }
             }
-            Self::OpenCode(transcript) => transcript.push(source, body).map_err(unavailable)?,
+            Self::OpenCode(transcript) => transcript
+                .push_counted(source, body, &cuts)
+                .map_err(unavailable)?,
         }
         Ok(())
+    }
+
+    /// Whether this destination carries the source's recorded tool-result cut counts.
+    fn carries_cuts(&self) -> bool {
+        match self {
+            Self::Claude(..) => true,
+            Self::OpenCode(transcript) => transcript.carries_cuts(),
+        }
     }
 
     fn finish(self, numbers: Numbers) -> Result<Finished, Refusal> {
@@ -739,6 +752,19 @@ impl Runner {
         self.freeze_translation_for(direction, request, None)
     }
 
+    /// Translate `head` into OpenCode 2 import rows through `transcript` exactly as staging
+    /// does, for tests that have no OpenCode 2 server to stage against.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn test_map_to_opencode<W: Write>(
+        &self,
+        reference: &str,
+        head: &Head,
+        transcript: reverse::Transcript<'_, W>,
+    ) -> Result<Finished, Refusal> {
+        self.map_translation(reference, head, Destination::OpenCode(transcript), None)
+            .await
+    }
+
     fn freeze_translation_for(
         &self,
         direction: Direction,
@@ -1155,6 +1181,7 @@ impl Runner {
         numbers: Numbers,
     ) -> Result<Finished, Refusal> {
         let forward = matches!(destination, Destination::Claude(..));
+        let carry_cuts = destination.carries_cuts();
         let parked = (!forward && (head.session.host.is_none() || head.session.content.is_some()))
             .then(|| ParkedJournal::open(reference, &head.session, &self.store.content))
             .transpose()?;
@@ -1162,9 +1189,30 @@ impl Runner {
         let mut next = head.first;
         while next < head.end {
             tokio::task::yield_now().await;
-            let page = self.store.snapshot(reference, |tx| {
-                tx.entry_page_index(&head.session.lineage, next, SOURCE_PAGE, SOURCE_PAGE_BYTES)
+            let (page, bound) = self.store.snapshot(reference, |tx| {
+                let page = tx.entry_page_index(
+                    &head.session.lineage,
+                    next,
+                    SOURCE_PAGE,
+                    SOURCE_PAGE_BYTES,
+                )?;
+                // A Claude Code source keeps the counts its intake bound by stored message
+                // and result part: one indexed lookup per message of the page.
+                let mut bound = BTreeMap::new();
+                if carry_cuts && !forward {
+                    for entry in page.entries.iter().filter(|entry| entry.ordinal < head.end) {
+                        match result_cuts::claude_cuts(tx, &entry.mid)? {
+                            Ok(cuts) if cuts.is_empty() => {}
+                            Ok(cuts) => {
+                                bound.insert(entry.mid.clone(), cuts);
+                            }
+                            Err(why) => return Ok((page, Err(why))),
+                        }
+                    }
+                }
+                Ok((page, Ok(bound)))
             })?;
+            let mut bound = bound.map_err(unavailable)?;
             let entries = page
                 .entries
                 .into_iter()
@@ -1197,8 +1245,8 @@ impl Runner {
                     .await
                     .map_err(unavailable)?
             };
+            let mut rows = Vec::with_capacity(entries.len());
             for entry in entries {
-                next = entry.ordinal + 1;
                 let body = if entry.origin == "host" {
                     Some(bodies.remove(&entry.mid).ok_or_else(|| {
                         unavailable(format!(
@@ -1211,17 +1259,63 @@ impl Runner {
                 } else {
                     None
                 };
+                rows.push((entry, body));
+            }
+            if carry_cuts && forward {
+                bound = self.opencode_result_cuts(reference, &head.session, &rows)?;
+            }
+            for (entry, body) in rows {
+                next = entry.ordinal + 1;
                 let source = mapping::Source {
                     mid: entry.mid,
                     ordinal: line.mapped(entry.ordinal),
                 };
                 let suffixes = rides.remove(&source.mid).unwrap_or_default();
-                destination.push(source, body.as_ref(), suffixes)?;
+                let cuts = bound.remove(&source.mid).unwrap_or_default();
+                destination.push(source, body.as_ref(), suffixes, cuts)?;
             }
         }
         let translated = destination.finish(numbers)?;
         translated.list.require_source_before_added()?;
         Ok(translated)
+    }
+
+    /// The recorded cut counts of the finished tool results the OpenCode 2 rows `rows`
+    /// of one source page hold, by source message id. One store snapshot, taken after the
+    /// page's host read and only when a row holds a finished result, looks each call up
+    /// under its served keys.
+    fn opencode_result_cuts(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        rows: &[(super::store::entries::Entry, Option<Value>)],
+    ) -> Result<BTreeMap<String, result_cuts::SourceCuts>, Refusal> {
+        let counted: Vec<(&str, &Value)> = rows
+            .iter()
+            .filter_map(|(entry, body)| {
+                let body = body.as_ref()?;
+                result_cuts::has_finished_tools(body).then_some((entry.mid.as_str(), body))
+            })
+            .collect();
+        if counted.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let keys = super::call_identity::CallKeys::of(session);
+        self.store
+            .snapshot(reference, |tx| {
+                let mut found = BTreeMap::new();
+                for (mid, body) in &counted {
+                    match result_cuts::opencode_cuts(tx, &keys, body)? {
+                        Ok(cuts) if cuts.is_empty() => {}
+                        Ok(cuts) => {
+                            found.insert((*mid).to_owned(), cuts);
+                        }
+                        Err(why) => return Ok(Err(why)),
+                    }
+                }
+                Ok(Ok(found))
+            })?
+            .map_err(unavailable)
     }
 
     pub async fn publish_translation(
@@ -1241,6 +1335,11 @@ impl Runner {
         // destination's still-private facts after an abort has erased them.
         spool
             .publish_display(&self.store, &intent.destination, std::thread::yield_now)
+            .map_err(unavailable)?;
+        // The destination's results show the counts their source results carried, in the
+        // same still-private stage as the display facts and removed with them.
+        spool
+            .publish_result_cuts(&self.store, &intent.destination, std::thread::yield_now)
             .map_err(unavailable)?;
         let mut published = ready.clone();
         if intent.direction() == Direction::ToOpenCode {
@@ -1406,6 +1505,14 @@ impl Runner {
             if removed == 0 {
                 break;
             }
+            tokio::task::yield_now().await;
+        }
+        // The result cut counts this move published for its still-unused destination.
+        while self
+            .store
+            .write(&intent.destination, |tx| result_cuts::erase_page(tx))?
+            != 0
+        {
             tokio::task::yield_now().await;
         }
         let demoted = self
