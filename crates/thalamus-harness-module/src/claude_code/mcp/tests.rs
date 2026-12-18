@@ -1847,16 +1847,17 @@ async fn an_unreachable_providers_call_waits_while_the_other_providers_tools_run
         "prefrontal-core".into(),
         refusal("target_unavailable", json!({"expected_back": false})),
     ));
-    let mut replies = hosted.provider.tool_replies.lock().unwrap();
-    replies.insert(
-        ("aft".into(), "bash".into()),
-        json!({"content": [{"type": "text", "text": "PLAN_TOOL_RAN"}]}),
-    );
-    replies.insert(
-        ("prefrontal-core".into(), "knowhow".into()),
-        json!({"content": [{"type": "text", "text": "KNOWN"}]}),
-    );
-    drop(replies);
+    {
+        let mut replies = hosted.provider.tool_replies.lock().unwrap();
+        replies.insert(
+            ("aft".into(), "bash".into()),
+            json!({"content": [{"type": "text", "text": "PLAN_TOOL_RAN"}]}),
+        );
+        replies.insert(
+            ("prefrontal-core".into(), "knowhow".into()),
+            json!({"content": [{"type": "text", "text": "KNOWN"}]}),
+        );
+    }
     let served = serve().await;
     let token = served.server.admit(
         &hosted.session,
