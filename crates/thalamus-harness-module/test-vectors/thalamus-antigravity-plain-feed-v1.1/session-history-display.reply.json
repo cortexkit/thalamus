@@ -1,0 +1,84 @@
+{
+  "result": {
+    "history_version": 0,
+    "incarnation": "inc_d94cd6b3e0644a1483633e6c7b0fd8f4",
+    "messages": [
+      {
+        "mid": "step-0",
+        "ordinal": 1,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "ANTIGRAVITY_STREAMED_TOOL: Please echo the streamed text.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "ANTIGRAVITY_STREAMED_TOOL: Please echo the streamed text."
+        },
+        "written_at": 1797599465086
+      },
+      {
+        "mid": "step-1",
+        "ordinal": 2,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "parts": [
+            {
+              "part": "0",
+              "text": "I will echo the streamed text.",
+              "type": "text"
+            },
+            {
+              "arguments": "{\"text\":\"streamed text\",\"toolSummary\":\"Echo text\"}",
+              "call_key": "step-1/32855fa0-699a-48c2-8dca-fc7afaa9994e",
+              "name": "echo",
+              "part": "1",
+              "tool_call_id": "32855fa0-699a-48c2-8dca-fc7afaa9994e",
+              "type": "tool_call"
+            }
+          ],
+          "role": "assistant",
+          "text": "I will echo the streamed text."
+        },
+        "written_at": 1797599465109
+      },
+      {
+        "mid": "step-2",
+        "ordinal": 3,
+        "row": {
+          "parts": [
+            {
+              "content": "ECHO_RECOVERED",
+              "part": "0",
+              "tool_call_id": "32855fa0-699a-48c2-8dca-fc7afaa9994e",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "written_at": 1797599465721
+      },
+      {
+        "mid": "step-3",
+        "ordinal": 4,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "parts": [
+            {
+              "part": "0",
+              "text": "The streamed echo is complete.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "The streamed echo is complete."
+        },
+        "written_at": 1797599465751
+      }
+    ]
+  }
+}
