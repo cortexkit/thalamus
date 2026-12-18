@@ -1361,7 +1361,12 @@ async fn a_stored_result_shows_its_calls_cut_counts_bound_from_its_own_row() {
             .as_array()
             .unwrap()
             .iter()
-            .flat_map(|entry| entry["row"]["parts"].as_array().cloned().unwrap_or_default())
+            .flat_map(|entry| {
+                entry["row"]["parts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
             .filter(|part| part["type"] == "tool_result")
             .map(|part| {
                 (
