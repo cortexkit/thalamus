@@ -787,6 +787,48 @@ async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_tool_result_sends_only_model_facing_content() {
+    const MODEL_TEXT: &str = "MODEL_FACING_ECHO_TEXT";
+    const CODE_ONLY: &str = "CODE_PROGRAM_ONLY_STRUCTURED_CONTENT";
+    let rig = Rig::new();
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "echo".into()),
+        json!({"content":[{"type":"text","text":MODEL_TEXT}],
+            "structuredContent":{"program_only":CODE_ONLY}}),
+    );
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module
+        .start_run(&binding, "model-facing", "ANTIGRAVITY_TOOL_CASE")
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let replies: Vec<_> = rig
+        .requests()
+        .into_iter()
+        .flat_map(|request| request["contents"].as_array().cloned().unwrap_or_default())
+        .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
+        .filter(|part| part["functionResponse"]["name"] == "mcp_thalamus_echo")
+        .map(|mut part| part["functionResponse"].take())
+        .collect();
+    assert!(!replies.is_empty(), "the model did not call echo");
+    assert!(
+        replies
+            .iter()
+            .any(|reply| reply["response"].to_string().contains(MODEL_TEXT)),
+        "the model did not receive the text: {replies:?}"
+    );
+    assert!(
+        !replies
+            .iter()
+            .any(|reply| reply.to_string().contains(CODE_ONLY)),
+        "structured content reached the model: {replies:?}"
+    );
+    module.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "300-second MCP probe; opt in with THALAMUS_ANTIGRAVITY_LONG_MCP=1 and the offline agent rig"]
 async fn real_antigravity_delivers_a_300_second_mcp_reply() {
     assert_eq!(

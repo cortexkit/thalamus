@@ -1364,7 +1364,7 @@ fn a_lane_reply_becomes_the_tool_result_the_model_reads() {
             &tool
         ),
         json!({"content": [{"type": "text", "text": "a"}, {"type": "image", "data": "AAAA", "mimeType": "image/png"},
-            {"type": "text", "text": "b"}], "structuredContent": {"n": 1}})
+            {"type": "text", "text": "b"}]})
     );
     assert_eq!(
         reply::result(&done(json!({"n": 2})), &tool),
@@ -1392,6 +1392,44 @@ fn a_lane_reply_becomes_the_tool_result_the_model_reads() {
     assert_eq!(
         reply::result(&json!({}), &tool),
         reply::refusal("{\"outcome\":\"invalid_reply\"}")
+    );
+}
+
+#[test]
+fn a_lane_reply_sends_only_model_facing_tool_content() {
+    let tool = echo_tool();
+    let done = |result: Value| json!({"result": {"outcome": "completed", "result": result}});
+    assert_eq!(
+        reply::result(
+            &done(json!({"content": [{"type": "text", "text": "read me"}],
+                "structuredContent": {"n": 1}})),
+            &tool
+        ),
+        json!({"content": [{"type": "text", "text": "read me"}]})
+    );
+    assert_eq!(
+        reply::result(
+            &done(
+                json!({"content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"}],
+                "structuredContent": {"n": 1}})
+            ),
+            &tool
+        ),
+        json!({"content": [{"type": "image", "data": "AAAA", "mimeType": "image/png"}]})
+    );
+    assert_eq!(
+        reply::result(
+            &done(
+                json!({"content": [{"type": "text", "text": "failed"}], "isError": true,
+                "structuredContent": {"n": 1}})
+            ),
+            &tool
+        ),
+        json!({"content": [{"type": "text", "text": "failed"}], "isError": true})
+    );
+    assert_eq!(
+        reply::result(&done(json!({"structuredContent": {"n": 2}})), &tool),
+        json!({"content": [{"type": "text", "text": "{\"structuredContent\":{\"n\":2}}"}]})
     );
 }
 

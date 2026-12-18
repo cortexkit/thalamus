@@ -72,6 +72,46 @@ async fn real_claude_code_tool_routes_reach_the_model() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.352 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_tool_result_sends_only_model_facing_content() {
+    const MODEL_TEXT: &str = "MODEL_FACING_ECHO_TEXT";
+    const CODE_ONLY: &str = "CODE_PROGRAM_ONLY_STRUCTURED_CONTENT";
+    let rig = Rig::start_with("real-claude-code-model-facing-tool-result", None, &json!({
+        "cc-model-facing":[
+            {"text":"Calling echo", "tools":[{"name":"mcp__thalamus__echo","input":{"text":"hi"}}]},
+            {"text":"Echo answered."}
+        ]
+    }))
+    .await;
+    let _gateway = rig.through_gateway().await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "echo".into()),
+        json!({"content":[{"type":"text","text":MODEL_TEXT}],
+            "structuredContent":{"program_only":CODE_ONLY}}),
+    );
+    let binding = rig.binding("cc-model-facing-tool-result");
+    let run_id = rig.start_run(&binding,json!({
+        "prompt":"[[script:cc-model-facing]] model-facing tool result", "send_id":"model-facing",
+        "model":model(), "plan":plan()
+    })).await;
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = carrying(&rig, "model-facing tool result");
+    assert!(
+        requests.iter().any(|request| result_texts(request)
+            .last()
+            .is_some_and(|text| text == MODEL_TEXT)),
+        "the model did not receive the text: {requests:?}"
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.to_string().contains(CODE_ONLY)),
+        "structured content reached the model: {requests:?}"
+    );
+}
+
 /// The stand-in's plans for the tool a change adds: `cc-shout` calls it, then answers.
 fn plans() -> Value {
     json!({
