@@ -277,12 +277,13 @@ impl<'a, W: Write> Transcript<'a, W> {
         source: Source,
         role: Role,
         has_tools: bool,
-        mut row: Value,
+        row: Value,
         at: u64,
     ) -> io::Result<()> {
         if let Some(previous) = self.number_pending()? {
-            self.write_pending(&previous.row)?;
+            self.write_pending(previous.row)?;
         }
+        let mut row = row;
         row["time"] = match role {
             Role::User => json!({"created":at}),
             Role::Assistant => json!({"created":at,"completed":at}),
@@ -334,7 +335,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         Ok(Some(pending))
     }
 
-    fn write_pending(&mut self, row: &Value) -> io::Result<()> {
+    fn write_pending(&mut self, row: Value) -> io::Result<()> {
         write_row(&mut self.out, &mut self.wrote_row, row)?;
         if self.broca {
             self.list
@@ -372,9 +373,8 @@ impl<'a, W: Write> Transcript<'a, W> {
                 "metadata":{"cortexkit_checkpoint":{
                     "checkpoint":checkpoint,"session":self.native,"through":cut.mid
                 }}});
-                write_row(&mut self.out, &mut self.wrote_row, &marker)?;
+                write_row(&mut self.out, &mut self.wrote_row, marker)?;
             }
-            self.write_pending(&pending.row)?;
             tail_source = Some(pending.source);
             if !self.broca
                 || pending.role != Role::Assistant
@@ -383,6 +383,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                 tail_role = Some(pending.role);
             }
             tail_has_tools = pending.has_tools;
+            self.write_pending(pending.row)?;
         }
         // OpenCode 2's import takes the folder at the top level. Model Runner reads the file as
         // OpenCode 2's own export answer, which holds exactly `info` and `messages`.
@@ -413,11 +414,15 @@ fn unmatched_cut(at: &str) -> io::Error {
     ))
 }
 
-fn write_row(out: &mut impl Write, wrote_row: &mut bool, row: &Value) -> io::Result<()> {
+fn write_row(out: &mut impl Write, wrote_row: &mut bool, row: Value) -> io::Result<()> {
     if std::mem::replace(wrote_row, true) {
         out.write_all(b",")?;
     }
-    super::transcript::bounded_json(out, row, super::SOURCE_PAGE_BYTES)?;
+    super::transcript::bounded_json(
+        out,
+        &crate::agent_streams::records::portable_value(row),
+        super::SOURCE_PAGE_BYTES,
+    )?;
     Ok(())
 }
 
@@ -425,8 +430,32 @@ fn write_dropped_row(out: &mut impl Write, wrote_row: &mut bool, mid: &str) -> i
     write_row(
         out,
         wrote_row,
-        &json!({"type":"idle","id":super::broca::dropped_id(mid)}),
+        json!({"type":"idle","id":super::broca::dropped_id(mid)}),
     )
+}
+
+#[test]
+fn harness_move_writes_account_neutral_assistant_and_compaction_rows() {
+    let mut out = Vec::new();
+    let mut wrote = false;
+    for kind in ["assistant", "compaction", "user"] {
+        write_row(
+            &mut out,
+            &mut wrote,
+            json!({"type":kind,"credentialID":"cred_source",
+            "native":{"credentialID":"provider-private-state"}}),
+        )
+        .unwrap();
+    }
+    let rows: Vec<Value> =
+        serde_json::from_str(&format!("[{}]", String::from_utf8(out).unwrap())).unwrap();
+    assert!(rows[..2]
+        .iter()
+        .all(|row| row.get("credentialID").is_none()));
+    assert!(rows
+        .iter()
+        .all(|row| row["native"]["credentialID"] == "provider-private-state"));
+    assert_eq!(rows[2]["credentialID"], "cred_source");
 }
 
 pub(super) fn marker_id(native: &str) -> String {

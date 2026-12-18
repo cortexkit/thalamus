@@ -599,9 +599,16 @@ Thalamus can copy a person's OpenCode 2 or Pi chat into a hosted session without
 changing the source. It reads OpenCode's `opencode/opencode.db` under `$XDG_DATA_HOME`
 (default `~/.local/share`) or Pi's `sessions/` under `$PI_CODING_AGENT_DIR`
 (default `~/.pi/agent`). The caller names the chat by harness and native session id,
-not by file path. Import supports main chats written by OpenCode 2.4.x and 2.5.x releases,
+not by file path. Import supports main chats written by OpenCode 2.4.x, 2.5.x and 2.6.x releases,
 and version 3 Pi journals with entry types known to Pi 1.10.0 (unchanged from 1.8.0,
 1.9.0 and 1.9.1).
+
+OpenCode 2.6 can store attachment bytes outside a chat, even in a chat started on
+an older release. Thalamus cannot copy those attachments. Listing checks the first
+message in OpenCode's attachment index for each chat. Preparation and direct install
+check every message in the selected chat. A `media:` attachment reference stops the
+import with `unsupported`, detail code `opencode_media_blob` and the message ID in
+`entry`. No destination chat is installed.
 
 Import also supports main chats with a stable OpenCode `1.x` writer version after
 OpenCode has converted them into its 2.x tables. Listing marks these chats
@@ -617,7 +624,7 @@ notice is retained in storage but does not apply to the hosted model request.
 
 | Operation | Who can call it | What it does |
 |---|---|---|
-| `import.list_sources` | Magic Context or the operator | Lists `opencode2` or `pi` chats, newest first, with their import eligibility and installed status. Eligibility for converted OpenCode chats is provisional until install checks the stored shapes. An `after` cursor continues the listing; `limit` is 1–500 (default 200). For Pi, `source.skipped` counts regular `.jsonl` files without a readable session header and id. Files with other extensions, directories and symlinks do not increment it. |
+| `import.list_sources` | Magic Context or the operator | Lists `opencode2` or `pi` chats, newest first, with their import eligibility and installed status. OpenCode eligibility is provisional until preparation or direct install checks the selected chat. An `after` cursor continues the listing; `limit` is 1–500 (default 200). For Pi, `source.skipped` counts regular `.jsonl` files without a readable session header and id. Files with other extensions, directories and symlinks do not increment it. |
 | `import.prepare` | prefrontal | Reads and checks one chat exactly as install does and seals the result in private staging, without writing the destination. Call it with `request_key`, `import_id`, `source` and `tag_floor` before creating anything for the import. It returns `prepared.prepare_id` (`prep_` and 64 lowercase hex digits) and `prepared.expires_at_ms` (UTC epoch milliseconds, one hour after the snapshot was sealed). It refuses as install does (`unsupported` with the same detail, `not_found`, `already_installed`); those refusals are kept as the reply to that key. A second preparation of a source whose earlier one is still unused and unexpired, or any concurrent work on that source, is refused `busy`. |
 | `import.discard` | prefrontal | Releases an unused preparation by `prepare_id`. It returns `discarded: true` for an unused, expired, already discarded or unknown id, and `discarded: false` once an install has taken the preparation, which it never undoes. |
 | `import.install` | prefrontal | Copies one chat into Thalamus, preserving OpenCode's session, message and part ids or Pi's journal bytes. It returns the new route and session reference, a list id with the list's byte count and SHA-256, and the highest number assigned to a history part. Numbering starts just above `tag_floor`; `tag_highest` is `null` if nothing was numbered. With `prepare_id` it publishes that preparation's sealed snapshot and never reads the source again; `import_id`, `source` and `tag_floor` must equal the prepare request's (`prepare_mismatch` otherwise), an expired, discarded or unknown id is refused `prepare_gone`. A retry with the same `request_key` replays its stored reply first. Another key naming an id that an install already took gets `busy` while that install is unfinished, `already_installed` once it has installed the chat, and `prepare_gone` after it was refused for good. Without `prepare_id`, it reads the source itself; `null` is invalid. |

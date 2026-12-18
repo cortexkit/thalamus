@@ -33,7 +33,8 @@ the tool providers `conformance-tools` (`conformance_echo`) and `conformance-com
 through `cortexkit_test_support::ckdev_binary`.
 
 The module's configuration names the OpenCode binary (`THALAMUS_OPENCODE2_BIN`,
-whose `--version` must be `opencode v2.5.1`, `opencode v2.5.0`, `opencode v2.4.6`,
+whose `--version` must be `opencode v2.6.4`, `opencode v2.6.3`, `opencode v2.6.2`, `opencode v2.6.1`, `opencode v2.6.0`, `opencode v2.5.1`,
+`opencode v2.5.0`, `opencode v2.4.6`,
 `opencode v2.4.5`, `opencode v2.4.4`, `opencode v2.4.3`, `opencode v2.4.2`,
 `opencode v2.4.1`, or `opencode v2.3.2`) and the repository's
 `opencode2-plugin/thalamus`. The server's providers point at a loopback model in the
@@ -396,8 +397,9 @@ The kit has no case-selection API, so the script extracts the kit crate the lock
 pins, checks its checksum and filters only the loop over its cases; case bodies and
 assertions are unchanged. It fetches OpenCode 2.5.1 by default, or Claude Code 2.1.352 with
 `KIT_HOST=claude-code`. For OpenCode, `KIT_OPENCODE_VERSION` can select 2.3.2, 2.4.1,
-2.4.2, 2.4.3, 2.4.4, 2.4.5, 2.4.6, or 2.5.0 instead.
-The full Linux kit stages 2.5.0 for the 2.5.1 request-byte comparisons. For older
+2.4.2, 2.4.3, 2.4.4, 2.4.5, 2.4.6, 2.5.0, 2.6.0, 2.6.1, 2.6.2, 2.6.3 or 2.6.4 instead.
+The full Linux kit stages 2.5.1 for the 2.6.x request-byte comparisons, and
+2.5.0 for the 2.5.1 ones. For older
 versions, it stages 2.4.6 for 2.5.0 or 2.4.5, and 2.4.5 for 2.4.4 or 2.4.6. Set
 `THALAMUS_OPENCODE2_COMPARE_BIN` to reuse an already staged executable.
 The daemon source defaults to a checkout of subconscious beside

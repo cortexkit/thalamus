@@ -9,6 +9,8 @@
 use super::cursor::{Cursors, IdChanges, Position, Put};
 use super::frame::Kind;
 use super::sources::{Out, Produced, SourceError};
+use serde_json::{value::RawValue, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -49,6 +51,46 @@ struct Row {
     seq: i64,
     time_updated: i64,
     data: String,
+}
+
+const CREDENTIAL_ID: &str = "credentialID";
+
+fn owns_credential(kind: Option<&str>) -> bool {
+    matches!(kind, Some("assistant" | "compaction"))
+}
+
+/// A transferred assistant or compaction row must replay with the destination store's
+/// credential, not be bound to the source store's local placeholder. Keep all other
+/// fields raw: in particular the ordering in a stored tool input goes to the model.
+pub(crate) fn portable_row(raw: &str) -> serde_json::Result<Cow<'_, str>> {
+    fn present<'de, D: serde::Deserializer<'de>>(
+        field: D,
+    ) -> Result<Option<&'de RawValue>, D::Error> {
+        serde::Deserialize::deserialize(field).map(Some)
+    }
+    #[derive(serde::Deserialize)]
+    struct Binding<'a> {
+        #[serde(rename = "type")]
+        kind: Option<&'a str>,
+        #[serde(default, borrow, rename = "credentialID", deserialize_with = "present")]
+        credential: Option<&'a RawValue>,
+    }
+    let binding: Binding<'_> = serde_json::from_str(raw)?;
+    if binding.credential.is_none() || !owns_credential(binding.kind) {
+        return Ok(Cow::Borrowed(raw));
+    }
+    let mut fields: std::collections::BTreeMap<String, &RawValue> = serde_json::from_str(raw)?;
+    fields.remove(CREDENTIAL_ID);
+    serde_json::to_string(&fields).map(Cow::Owned)
+}
+
+pub(crate) fn portable_value(mut row: Value) -> Value {
+    if owns_credential(row["type"].as_str()) {
+        row.as_object_mut()
+            .expect("row with a type")
+            .remove(CREDENTIAL_ID);
+    }
+    row
 }
 
 /// Count a copied session's rows and read their last sequence from the destination.

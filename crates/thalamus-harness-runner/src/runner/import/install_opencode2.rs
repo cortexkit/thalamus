@@ -324,7 +324,13 @@ fn messages(
             let hydrated = hosts
                 .hydrate_opencode(&message, &parts)
                 .map_err(|_| unreadable(Some(id.clone())))?;
-            let value: Value = serde_json::from_str(&hydrated).map_err(|_| unreadable(Some(id)))?;
+            let hydrated = crate::agent_streams::records::portable_row(&hydrated)
+                .map_err(|_| unreadable(Some(id.clone())))?;
+            let value: Value =
+                serde_json::from_str(&hydrated).map_err(|_| unreadable(Some(id.clone())))?;
+            if opencode2::references_blob(&value) {
+                return Err(unsupported(opencode2::blob_refusal(id)));
+            }
             if !rows.is_empty() {
                 out.write_all(b",").map_err(internal)?;
             }

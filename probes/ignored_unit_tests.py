@@ -86,6 +86,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_keeps_history_while_a_tool_turn_streams",
     "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_imports_stock_parts_and_applies_views",
     "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_imports_inline_parts_unchanged",
+    "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal",
     "thalamus-harness-module runner::import::tests_real::opencode2::converted::real_opencode2_imports_converted_open_code_1",
     "thalamus-harness-module runner::import::tests_real::pi::real_pi_imports_the_active_path_and_applies_views",
     "thalamus-harness-module runner::tests_opencode2_real::serves::real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driver",
@@ -141,6 +142,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::sealed_launch::real_opencode2_does_not_discover_claude_instruction_files",
     "thalamus-harness-module runner::tests_opencode2_real::sealed_launch::real_opencode2_does_not_load_a_plugin_from_the_private_project",
     "thalamus-harness-module runner::tests_opencode2_real::sealed_launch::real_opencode2_plugin_environment_cannot_enable_automations",
+    "thalamus-harness-module runner::tests_opencode2_real::sealed_launch::real_opencode2_260_preserves_the_catalog_claude_window_and_output_limit",
     # A prompt or steer parked in a real OpenCode 2 server's inbox when the server stops
     # is withdrawn through the next server and runs once, in order; a module dying in
     # between leaves the old runs to the next instance; a kept server drains its inbox.
@@ -392,6 +394,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_omits_empty_signature_on_a_custom_anthropic_provider",
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_reopens_on_the_other_binary_without_changing_request_bytes",
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_responses_adds_only_status_to_a_replayed_tool_call",
+    "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_responses_image_rollback_changes_only_default_detail",
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_responses_replays_tool_calls_without_changing_request_bytes",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_connect_ends_without_backoff",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_cut_after_http_200_ends_with_backoff",

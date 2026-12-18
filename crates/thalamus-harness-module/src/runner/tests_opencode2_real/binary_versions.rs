@@ -9,7 +9,7 @@ fn binaries() -> (PathBuf, PathBuf) {
     let path = |name| {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| {
             panic!(
-                "set {name} to a verified OpenCode 2.4.4, 2.4.5, 2.4.6, 2.5.0 or 2.5.1 executable"
+                "set {name} to a verified OpenCode 2.4.4, 2.4.5, 2.4.6, 2.5.0, 2.5.1, 2.6.0, 2.6.1, 2.6.2, 2.6.3 or 2.6.4 executable"
             )
         }))
     };
@@ -49,11 +49,27 @@ async fn version(rig: &Rig) -> String {
         .unwrap()
 }
 
+/// OpenCode 2.5.1 is the rollback release for 2.6.x.
+fn is_rollback_pair(first: &str, second: &str) -> bool {
+    matches!(
+        (first, second),
+        ("2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4", "2.5.1")
+            | ("2.5.1", "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4")
+    )
+}
+
 fn is_exact_responses_pair(first: &str, second: &str) -> bool {
     matches!(
         (first, second),
-        ("2.4.6" | "2.5.1", "2.5.0") | ("2.5.0", "2.4.6" | "2.5.1")
-    )
+        ("2.4.6" | "2.5.1", "2.5.0")
+            | ("2.5.0", "2.4.6" | "2.5.1")
+            | ("2.6.1", "2.6.2")
+            | ("2.6.2", "2.6.1")
+            | ("2.6.2", "2.6.3")
+            | ("2.6.3", "2.6.2")
+            | ("2.6.3", "2.6.4")
+            | ("2.6.4", "2.6.3")
+    ) || is_rollback_pair(first, second)
 }
 
 fn assert_version_pair(first: &str, second: &str) {
@@ -62,7 +78,7 @@ fn assert_version_pair(first: &str, second: &str) {
             (first, second),
             ("2.4.4" | "2.4.6", "2.4.5") | ("2.4.5", "2.4.4" | "2.4.6")
         ) || is_exact_responses_pair(first, second),
-        "expected OpenCode 2.4.4/2.4.5, 2.4.5/2.4.6, 2.4.6/2.5.0 or 2.5.0/2.5.1, got {first} and {second}"
+        "expected OpenCode 2.4.4/2.4.5, 2.4.5/2.4.6, 2.4.6/2.5.0, 2.5.0/2.5.1, 2.5.1/2.6.x, 2.6.1/2.6.2, 2.6.2/2.6.3 or 2.6.3/2.6.4, got {first} and {second}"
     );
 }
 
@@ -209,7 +225,8 @@ async fn request_after_reopen(writer: &Path, reader: &Path) -> (String, String, 
     let (raw, body) = next_request(&rig, 3, "/v1/chat/completions", "Refer back to both.");
     let messages = body["messages"].to_string();
     assert!(
-        !messages.contains("The Code Mode tool catalog has changed."),
+        !messages.contains("The Code Mode tool catalog has changed.")
+            && !messages.contains("Code Mode catalog updated."),
         "OpenCode {reopened_with} sent its own catalog note: {body}"
     );
     for retained in [
@@ -268,7 +285,7 @@ async fn real_opencode2_reopens_on_the_other_binary_without_changing_request_byt
     );
 }
 
-async fn responses_after_reopen(writer: &Path, reader: &Path) -> String {
+async fn responses_after_reopen(writer: &Path, reader: &Path, image: bool) -> String {
     let mut rig = Rig::start_configured_host(
         LABEL,
         None,
@@ -307,6 +324,20 @@ async fn responses_after_reopen(writer: &Path, reader: &Path) -> String {
         .await;
     assert_eq!(first["state"], "completed", "{first}");
     assert_eq!(rig.captures().len(), 2, "tool call and its continuation");
+    if image {
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(PNG)
+            .unwrap();
+        let upload_id = upload(&rig, &binding, &png).await;
+        let photo = rig
+            .turn(
+                &binding,
+                json!({"prompt":"Keep this image for replay.","send_id":"photo",
+            "content":[{"type":"upload","upload_id":upload_id}]}),
+            )
+            .await;
+        assert_eq!(photo["state"], "completed", "{photo}");
+    }
     let pid = rig.running.server_pid().await.unwrap();
 
     rig.config.executable = reader.to_owned();
@@ -322,7 +353,7 @@ async fn responses_after_reopen(writer: &Path, reader: &Path) -> String {
     assert_eq!(next["state"], "completed", "{next}");
     assert_eq!(native_of(&rig, &binding), id);
     let mut requests = rig.captures();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 3 + usize::from(image));
     let reopened = requests.pop().unwrap();
     assert_eq!(reopened["path"], "/v1/responses");
     let body = reopened["raw_body"].as_str().expect("raw capture enabled");
@@ -344,8 +375,8 @@ async fn real_opencode2_responses_adds_only_status_to_a_replayed_tool_call() {
         ("2.4.6", "2.4.5") => (&other, &primary),
         versions => panic!("expected OpenCode 2.4.5 and 2.4.6, got {versions:?}"),
     };
-    let control = responses_after_reopen(old, old).await;
-    let changed = responses_after_reopen(old, new).await;
+    let control = responses_after_reopen(old, old, false).await;
+    let changed = responses_after_reopen(old, new, false).await;
     let mut decoded: Value = serde_json::from_str(&changed).unwrap();
     let calls: Vec<_> = decoded["input"]
         .as_array_mut()
@@ -374,14 +405,14 @@ async fn real_opencode2_responses_adds_only_status_to_a_replayed_tool_call() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.6/2.5.0 or 2.5.0/2.5.1 in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
+#[ignore = "needs OpenCode 2.4.6/2.5.0, 2.5.0/2.5.1, 2.5.1/2.6.x, 2.6.1/2.6.2, 2.6.2/2.6.3 or 2.6.3/2.6.4 in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
 async fn real_opencode2_responses_replays_tool_calls_without_changing_request_bytes() {
     let (primary, other) = binaries();
     let a = executable_version(&primary);
     let b = executable_version(&other);
     assert!(is_exact_responses_pair(&a, &b), "got {a} and {b}");
-    let control = responses_after_reopen(&primary, &primary).await;
-    let changed = responses_after_reopen(&primary, &other).await;
+    let control = responses_after_reopen(&primary, &primary, false).await;
+    let changed = responses_after_reopen(&primary, &other, false).await;
     let decoded: Value = serde_json::from_str(&control).unwrap();
     assert!(
         decoded["input"].as_array().unwrap().iter().any(|item| {
@@ -392,4 +423,25 @@ async fn real_opencode2_responses_replays_tool_calls_without_changing_request_by
         "no completed tool replay: {control}"
     );
     assert_eq!(control, changed, "OpenCode {a} reopened by {a} versus {b}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1/2.6.x in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback Responses model"]
+async fn real_opencode2_responses_image_rollback_changes_only_default_detail() {
+    let (writer, other) = binaries();
+    let a = executable_version(&writer);
+    let b = executable_version(&other);
+    assert!(is_rollback_pair(&a, &b), "got {a} and {b}");
+    let same = responses_after_reopen(&writer, &writer, true).await;
+    let changed = responses_after_reopen(&writer, &other, true).await;
+    let (old, new) = if a == "2.5.1" {
+        (same, changed)
+    } else {
+        (changed, same)
+    };
+    let image = format!(r#""type":"input_image","image_url":"data:image/png;base64,{PNG}""#);
+    assert_eq!(old.matches(&image).count(), 1, "{old}");
+    let with_detail = format!(r#"{image},"detail":"auto""#);
+    assert_eq!(new.matches(&with_detail).count(), 1, "{new}");
+    assert_eq!(new.replacen(&with_detail, &image, 1), old);
 }

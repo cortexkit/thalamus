@@ -168,7 +168,8 @@ impl Fixture {
         let transport = Door::new(door.clone());
         let header = json!({"format":frame, "harness":"opencode2", "session_ref":reference,"native_session":NATIVE,"host_version":version});
         let info = json!({"id":NATIVE, "location":{"directory":"/sender"}});
-        let messages = json!([{"id":"m1","type":"user","text":"hi"},{"id":"m2","type":"assistant","text":"done"}]);
+        let messages = json!([{"id":"m1","type":"user","text":"hi"},
+            {"id":"m2","type":"assistant","text":"done","credentialID":"cred_source"}]);
         let frames = [
             encode(Kind::Header, &serde_json::to_vec(&header).unwrap()),
             encode(
@@ -470,6 +471,19 @@ async fn moved_opencode_billing_cut_is_the_last_copied_sequence() {
     assert!(billing_cut(&rig.local, &rig.reference).is_null());
     rig.call("activate").await.unwrap();
     assert_eq!(billing_cut(&rig.local, &rig.reference), json!({"seq":49}));
+}
+
+#[tokio::test]
+async fn agent_data_activation_checks_the_account_neutral_rows_it_installs() {
+    let rig = Fixture::new(VERSION, false).await;
+    rig.call("import").await.unwrap();
+    rig.call("activate").await.unwrap();
+    let posted = rig.server.messages.lock().unwrap();
+    let assistant: Value = serde_json::from_str(&posted[1]).unwrap();
+    assert_eq!(
+        assistant,
+        json!({"id":"m2","type":"assistant","text":"done"})
+    );
 }
 
 fn billing_cut(local: &crate::runner::stand_in::Fixture, reference: &str) -> Value {

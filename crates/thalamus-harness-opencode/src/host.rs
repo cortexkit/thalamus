@@ -49,6 +49,7 @@ pub enum HostLane {
 /// Exact executable versions this module accepts.
 pub const ACCEPTED: &[&str] = &[
     "2.0.26", "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1",
+    "2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4",
 ];
 
 /// Whether `version` is exactly an accepted one. Any other version, including a newer patch,
@@ -983,7 +984,7 @@ fn login(
                     .env("PATH", Path::new(&root).join("System32"));
             }
         }
-        plugin_environment(&mut command, config);
+        plugin_environment(&mut command, config, version);
         let mut child = command.spawn()?;
         let started = std::time::Instant::now();
         let status = loop {
@@ -1161,12 +1162,22 @@ fn windows_file_uri(path: &Path) -> Result<String, HostError> {
     Ok(uri)
 }
 
+/// The accepted releases that can store attachments as blobs and cap Claude's window in
+/// OpenCode itself.
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+fn pins_inline_media(version: &str) -> bool {
+    matches!(version, "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4")
+}
+
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 fn disable_automations(settings: &mut serde_json::Value, version: &str) {
     settings["experimental"] = serde_json::json!({"automations": false});
-    // OpenCode 2.4 and 2.5 default automations on and ignore the old switch. Earlier
+    // OpenCode 2.4 and later default automations on and ignore the old switch. Earlier
     // versions do not recognize the top-level key.
-    if version.starts_with("2.4.") || matches!(version, "2.5.0" | "2.5.1") {
+    if version.starts_with("2.4.")
+        || matches!(version, "2.5.0" | "2.5.1")
+        || pins_inline_media(version)
+    {
         settings["automations"] = serde_json::json!(false);
     }
 }
@@ -1190,8 +1201,16 @@ fn launch_settings(
     if version.starts_with("2.3.")
         || version.starts_with("2.4.")
         || matches!(version, "2.5.0" | "2.5.1")
+        || pins_inline_media(version)
     {
         settings["experimental"]["part_rows"] = serde_json::json!(false);
+    }
+    if pins_inline_media(version) {
+        // Inline attachment rows can be replayed after rollback and do not depend on
+        // a blob directory. The Claude window comes from the model catalog: reducing
+        // it in OpenCode also lowers max_tokens before the context hook runs.
+        settings["experimental"]["media_blob"] = serde_json::json!(false);
+        settings["plugins"] = serde_json::json!(["-opencode.provider.claude-context-caps"]);
     }
     let Some(launch) = bridge else {
         return Ok(settings);
@@ -1236,12 +1255,18 @@ fn launch_settings(
         settings["compaction"] = serde_json::json!({"auto": false});
     }
     if !launch.disabled_builtins.is_empty() {
-        let removals: Vec<String> = launch
-            .disabled_builtins
-            .iter()
-            .map(|id| format!("-{id}"))
-            .collect();
-        settings["plugins"] = serde_json::json!(removals);
+        if settings.get("plugins").is_none() {
+            settings["plugins"] = serde_json::json!([]);
+        }
+        settings["plugins"]
+            .as_array_mut()
+            .expect("plugin removals are a list")
+            .extend(
+                launch
+                    .disabled_builtins
+                    .iter()
+                    .map(|id| serde_json::json!(format!("-{id}"))),
+            );
     }
     Ok(settings)
 }
@@ -1476,7 +1501,7 @@ fn seal_project_config(command: &mut std::process::Command) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn plugin_environment(command: &mut std::process::Command, config: &HostConfig) {
+fn plugin_environment(command: &mut std::process::Command, config: &HostConfig, version: &str) {
     for (name, value) in &config.env {
         match name.as_str() {
             "OPENCODE_DISABLE_PROJECT_CONFIG"
@@ -1486,7 +1511,12 @@ fn plugin_environment(command: &mut std::process::Command, config: &HostConfig) 
             // Environment flags win over the config. OpenCode keeps the last value for
             // a named flag and prefers that value to aliases and the `all` wildcard.
             "OPENCODE_FLAGS" => {
-                command.env(name, format!("{value},-automations"));
+                let pinned = if pins_inline_media(version) {
+                    "-automations,-media_blob"
+                } else {
+                    "-automations"
+                };
+                command.env(name, format!("{value},{pinned}"));
             }
             _ => {
                 command.env(name, value);
@@ -1644,7 +1674,7 @@ fn prepare_held_sync(
             tree.state_dir.join("state/thalamus/shim"),
         )
         .env("THALAMUS_OPENCODE_VERSION", &probed.version);
-    plugin_environment(&mut command, &config);
+    plugin_environment(&mut command, &config, &probed.version);
     let mut login_outcomes = Vec::new();
     login(
         &tree.executable,
@@ -1917,7 +1947,7 @@ fn prepare_spawn_mode(
                 });
             }
         }
-        plugin_environment(&mut command, &config);
+        plugin_environment(&mut command, &config, &version);
         // Logins run before the host serves, under its own private roots and its plugins'
         // variables, so they land in the database it serves from: on a first start, and on
         // a resume for any login added since that hasn't run in this folder yet.

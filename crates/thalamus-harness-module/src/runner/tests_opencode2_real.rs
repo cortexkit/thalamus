@@ -1273,6 +1273,16 @@ async fn real_opencode2_sessions_each_get_their_own_plan_tools() {
     let narrow_requests = of("Say hello from the narrow plan.");
     assert!(!full_requests.is_empty() && !narrow_requests.is_empty());
     for request in full_requests.iter().chain(&narrow_requests) {
+        // Check the entire instruction list, including any host instructions
+        // appended after the plan text on a tool continuation.
+        let instructions: Vec<_> = request["body"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+            .map(|m| &m["content"])
+            .collect();
+        assert_eq!(json!(instructions), json!(["Frozen OpenCode 2 system"]));
         let system = request["body"]["messages"][0].to_string();
         assert!(
             system.contains("Frozen OpenCode 2 system"),

@@ -260,3 +260,69 @@ async fn real_opencode2_plugin_environment_cannot_enable_automations() {
     );
     rig.running.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.6.0, 2.6.1, 2.6.2, 2.6.3 or 2.6.4 in THALAMUS_OPENCODE2_BIN; loopback Anthropic model"]
+async fn real_opencode2_260_preserves_the_catalog_claude_window_and_output_limit() {
+    let rig = Rig::start_configured_host(
+        "oc-wide-claude", None, Default::default(), true, None, (None, None), |root, cfg| {
+            let url = cfg.providers["provider"]["claude"]["options"]["baseURL"].clone();
+            let path = root.join("models.json");
+            std::fs::write(&path, json!({"claude":{
+                "id":"claude","name":"Wide fixture","env":[],"models":{"claude-opus-5-5":{
+                    "id":"claude-opus-5-5","type":"chat","name":"Wide Claude","family":"claude-opus-5-5",
+                    "release_date":"2026-01-01","modalities":{"input":["text","image"],"output":["text"]},
+                    "capabilities":{"tools":{"supported":true},"reasoning":{"supported":false}},
+                    "limit":{"context":1000000,"output":32000},"api":{"messages":{
+                        "sdk":{"aisdk":"@ai-sdk/anthropic"},"base_url":url
+                    }}
+                }}
+            }}).to_string()).unwrap();
+            cfg.hosts.env.insert("OPENCODE_MODELS_PATH".into(), path.display().to_string());
+            cfg.providers["provider"]["claude"].as_object_mut().unwrap().remove("models");
+        },
+    ).await;
+    let binding = rig.binding("ses_wide_claude");
+    let prompt = "ant ".repeat(500_000) + "END_OF_WIDE_CONTEXT";
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt":prompt,"send_id":"wide",
+        "model":{"provider":"claude","model":"claude-opus-5-5"}}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let limits = rig
+        .running
+        .host()
+        .listed_limits(
+            &crate::management::OpenModel {
+                provider: "claude".into(),
+                id: "claude-opus-5-5".into(),
+            },
+            rig.root.join("project-ses_wide_claude").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limits, Some((1_000_000, 32_000)));
+    let captures = rig.captures();
+    let capture = captures
+        .iter()
+        .find(|c| c["path"] == "/v1/messages")
+        .unwrap();
+    assert_eq!(capture["body"]["max_tokens"], 32_000);
+    let actual = capture["body"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .flat_map(|m| m["content"].as_array().unwrap())
+        .filter_map(|p| p["text"].as_str())
+        .collect::<String>();
+    assert_eq!(actual.len(), prompt.len());
+    assert!(
+        actual == prompt,
+        "the provider did not see the original prompt bytes"
+    );
+    rig.running.shutdown().await;
+}
