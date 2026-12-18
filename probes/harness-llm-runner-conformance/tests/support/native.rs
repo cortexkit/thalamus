@@ -65,7 +65,7 @@ pub fn session_ref(name: &str) -> Result<String, HarnessError> {
     session_ref_for_host(name, Host::selected())
 }
 
-fn session_ref_for_host(name: &str, host: Host) -> Result<String, HarnessError> {
+pub(super) fn session_ref_for_host(name: &str, host: Host) -> Result<String, HarnessError> {
     let name = bound_name(name);
     let binding = thalamus_harness_module::runner::Binding {
         identity: subc_protocol::BindIdentity::new(host.harness(), &name),

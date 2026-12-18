@@ -17,6 +17,8 @@ mod pi;
 mod rig;
 #[path = "support/route.rs"]
 mod route;
+#[path = "support/tool_result_cut.rs"]
+mod tool_result_cut;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires private pinned CK_SUBC_BIN and THALAMUS_SUBCONSCIOUS_ROOT plus a pinned host; see README"]

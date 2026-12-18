@@ -1,7 +1,7 @@
 pub use super::crash::private_dir;
 use super::host::Host;
 use super::model::tag_read_case;
-use super::{claude_code, crash, model, native, route};
+use super::{claude_code, crash, model, native, route, tool_result_cut};
 #[path = "captures.rs"]
 mod capture;
 #[path = "shown.rs"]
@@ -486,6 +486,7 @@ pub struct Subject {
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
     current_case: Arc<Mutex<String>>,
+    cut_reads: Arc<Mutex<tool_result_cut::Reads>>,
     /// The folder the cleared-note auth stand-in reads its routes from
     /// ([`model::ClearedRoutes`]), when the run opts into the cleared-ride cases.
     cleared_routes: Option<tempfile::TempDir>,
@@ -800,6 +801,7 @@ impl Subject {
             instances: Default::default(),
             shutdown_failures: Default::default(),
             current_case: Default::default(),
+            cut_reads: Default::default(),
             cleared_routes,
         }
     }
@@ -1286,7 +1288,19 @@ impl Subject {
                 .map_err(error)?;
         // The principal and scope in the bind are produced by the daemon, not injected into the runner.
         let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":self.host.harness(),"session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":owner},"ref":"conformance","scope_epoch":1}});
-        let route = route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
+        let mut route =
+            route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
+        let case = self.current_case.lock().unwrap();
+        if tool_result_cut::enabled() && case.starts_with("tool_result_cut_") {
+            let reference = native::session_ref_for_host(session, self.host)?;
+            self.cut_reads.lock().unwrap().begin(&case);
+            route.observe_cut_reads(tool_result_cut::Capture::new(
+                self.cut_reads.clone(),
+                self.host,
+                root.to_path_buf(),
+                reference,
+            ));
+        }
         self.captures.lock().unwrap().routed(session, root)?;
         Ok(route)
     }
@@ -1572,6 +1586,9 @@ impl LlmRunnerSubject for Subject {
     }
     fn capabilities(&self) -> BTreeSet<Capability> {
         let mut declared = advertised_host(self.host);
+        if tool_result_cut::enabled() {
+            declared.insert(Capability::ToolResultCut);
+        }
         // The provider holds a call with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);
         declared.insert(Capability::RenderedModelInput);
@@ -3001,6 +3018,16 @@ impl LlmRunnerSubject for Subject {
             text,
             true,
         ))
+    }
+    fn cut_tool_result(
+        &self,
+        message: &Value,
+        tool_call_id: &str,
+    ) -> Option<cortexkit_role_llm_runner_conformance::ToolResultCutObservation> {
+        self.cut_reads
+            .lock()
+            .unwrap()
+            .observe(self.host, message, tool_call_id)
     }
     async fn tool_invocations(&self, arguments: &Value) -> usize {
         self.model

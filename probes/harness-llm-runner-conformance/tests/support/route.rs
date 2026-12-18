@@ -10,6 +10,8 @@ use tokio::{
     time::{timeout, Instant},
 };
 
+use super::tool_result_cut;
+
 fn failure(error: impl std::fmt::Display) -> RouteFailure {
     RouteFailure::new(error.to_string())
 }
@@ -124,6 +126,7 @@ pub struct Route {
     /// of its own ([`Route::overlapping`]).
     connection: std::path::PathBuf,
     open: Value,
+    cut_reads: Option<tool_result_cut::Capture>,
 }
 impl Route {
     pub async fn open(path: &Path, request: Value) -> Result<Self, HarnessError> {
@@ -139,6 +142,7 @@ impl Route {
                     return Ok(Self {
                         connection: path.to_path_buf(),
                         open: request,
+                        cut_reads: None,
                         stream: Mutex::new(stream),
                         channel: value["route_channel"]
                             .as_u64()
@@ -160,6 +164,10 @@ impl Route {
                 reply => return Err(HarnessError::new(format!("route.open: {reply:?}"))),
             }
         }
+    }
+
+    pub(super) fn observe_cut_reads(&mut self, capture: tool_result_cut::Capture) {
+        self.cut_reads = Some(capture);
     }
 
     /// Make the call `body` over a new route opened like this one. One connection carries
@@ -250,7 +258,15 @@ impl RunnerRoute for Route {
             eprintln!("KIT_PROMOTED_SEND_RECEIPT {reply:?}");
         }
         match reply {
-            Reply::Response(body) => Ok(Reply::Response(role_answer(method, body)?)),
+            Reply::Response(body) => {
+                let answer = role_answer(method, body)?;
+                if method == cortexkit_role_llm_runner::ops::SESSION_READ {
+                    if let Some(capture) = &self.cut_reads {
+                        capture.read_page(&answer);
+                    }
+                }
+                Ok(Reply::Response(answer))
+            }
             refusal => Ok(refusal),
         }
     }
