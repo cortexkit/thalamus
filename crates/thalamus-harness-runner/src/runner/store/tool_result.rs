@@ -26,6 +26,20 @@ pub(in crate::runner) struct ResultDispatch<'a> {
 }
 
 impl Tx<'_> {
+    /// Only the first dispatch may reserve a host result slot. No counts are
+    /// visible until that dispatch settles and the journal confirms the result.
+    pub(in crate::runner) fn reserve_result_part(
+        &self,
+        slot: &crate::runner::ResultJoin,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT INTO harness_runner_tool_result(session_ref,call_key,result_mid,result_part)
+             VALUES (?1,?2,?3,?4)",
+            params![self.session_ref, slot.call_key, slot.mid, slot.part],
+        )?;
+        Ok(())
+    }
+
     pub(in crate::runner) fn record_result_dispatch(
         &mut self,
         key: &str,
@@ -185,20 +199,25 @@ impl Tx<'_> {
     pub(in crate::runner) fn result_cuts_in(
         &self,
         mid: &str,
+        codec: &dyn entry_codec::EntryCodec,
+        message: &Value,
     ) -> rusqlite::Result<BTreeMap<String, ResultCut>> {
         let mut query = self.tx.prepare_cached(
-            "SELECT result_part,lines_omitted,bytes_omitted FROM harness_runner_tool_result
+            "SELECT result_part,lines_omitted,bytes_omitted,call_key FROM harness_runner_tool_result
              INDEXED BY harness_runner_tool_result_by_part
              WHERE session_ref=?1 AND result_mid=?2 AND lines_omitted IS NOT NULL",
         )?;
         let rows = query.query_map(params![self.session_ref, mid], |row| {
-            Ok((row.get::<_, String>(0)?, cut_from_row_at(row, 1)?))
+            let part = row.get::<_, String>(0)?;
+            let key: String = row.get(3)?;
+            let confirmed = codec.confirms_result(message, &part, &key);
+            Ok((part, confirmed, cut_from_row_at(row, 1)?))
         })?;
         let mut found = BTreeMap::new();
         let mut ambiguous = Vec::new();
         for row in rows {
-            let (part, cut) = row?;
-            if found.insert(part.clone(), cut).is_some() {
+            let (part, confirmed, cut) = row?;
+            if !confirmed || found.insert(part.clone(), cut).is_some() {
                 ambiguous.push(part);
             }
         }

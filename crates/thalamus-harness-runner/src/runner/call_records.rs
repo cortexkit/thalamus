@@ -20,9 +20,8 @@ impl<'a> From<&'a Value> for CallAnswer<'a> {
     }
 }
 
-/// What a host's intake proved about one stored tool result: the durable key of the call
-/// it answers, and the stored message and display part that hold it
-/// ([`Runner::bind_result_parts`]).
+/// The durable key of a call and its exact result location. A host either
+/// reserves that part before dispatch or identifies it during journal intake.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultJoin {
     pub call_key: String,
@@ -85,6 +84,8 @@ pub(super) fn results_stored(
 pub(super) fn show_bound_cuts(
     tx: &store::Tx<'_>,
     mid: &str,
+    codec: &dyn EntryCodec,
+    message: &Value,
     row: &mut cortexkit_role_llm_runner::display::DisplayRow,
 ) -> rusqlite::Result<()> {
     use cortexkit_role_llm_runner::display::DisplayPart;
@@ -92,7 +93,7 @@ pub(super) fn show_bound_cuts(
     if !row.parts.iter().any(open) {
         return Ok(());
     }
-    let cuts = tx.result_cuts_in(mid)?;
+    let cuts = tx.result_cuts_in(mid, codec, message)?;
     if cuts.is_empty() {
         return Ok(());
     }
@@ -370,6 +371,7 @@ impl Runner {
         session_ref: &str,
         record: &ToolCallRecord,
         step: Option<&str>,
+        slot: Option<&ResultJoin>,
     ) -> Result<NewCall, Error> {
         let resume = self.resume_after_restart();
         self.store.write(session_ref, |tx| {
@@ -385,6 +387,12 @@ impl Runner {
                 return Ok(NewCall::CutByRestart);
             }
             Ok(if tx.record_tool_call(record, crate::now().0)? {
+                if let Some(slot) = slot {
+                    if slot.call_key != record.call_key {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                    tx.reserve_result_part(slot)?;
+                }
                 NewCall::Recorded(dispatch)
             } else {
                 NewCall::AlreadyRecorded
@@ -562,15 +570,15 @@ impl Runner {
         let outcome = answer.outcome;
         let settled = tx.settle_tool_call(key, incarnation, dispatches, outcome, now)?;
         if settled {
+            // Save counts before clearing the dispatch record. Without the
+            // counts, cleanup would delete the reserved result slot too.
+            if let Some(cut) = answer.cut {
+                tx.record_result_cut(key, cut)?;
+            }
             // A lost reply can still arrive as a notice and needs its negotiated format.
             // A known answer cannot be replaced by a duplicate from the provider feed.
             if outcome["outcome"] != "outcome_unknown" {
                 tx.forget_result_dispatch(key)?;
-            }
-            // Only the write that applies the answer records its counts; a refused,
-            // stale or rolled-back settlement leaves the fact as it was.
-            if let Some(cut) = answer.cut {
-                tx.record_result_cut(key, cut)?;
             }
             tx.record_tool_change(key, outcome, |harness| self.tool_versions_on(harness))?;
         }

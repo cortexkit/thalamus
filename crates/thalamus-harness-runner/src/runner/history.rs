@@ -662,7 +662,14 @@ impl Runner {
             .any(|part| matches!(part, display::DisplayPart::ToolResult(_)))
         {
             self.store.snapshot(reference, |tx| {
-                super::call_records::show_bound_cuts(tx, &entry.mid, &mut row)
+                let codec = store::entry_codec::for_session(session)?;
+                super::call_records::show_bound_cuts(
+                    tx,
+                    &entry.mid,
+                    codec,
+                    &entry.message,
+                    &mut row,
+                )
             })?;
         }
         Ok(row)

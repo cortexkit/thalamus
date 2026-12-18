@@ -493,6 +493,7 @@ async fn an_acknowledged_late_entry_survives_the_unknown_write_and_reaches_the_s
                 "call",
                 KEY,
                 &call,
+                None,
             )
             .await
             .unwrap();

@@ -143,6 +143,12 @@ pub trait EntryCodec: Sync {
     fn chained_result<'a>(&self, _value: &'a Value) -> Option<ChainedResult<'a>> {
         None
     }
+    /// A result bound at intake has already been checked. Hosts reserving a
+    /// slot before the answer is known must verify the stored response here.
+    fn confirms_result(&self, _message: &Value, _part: &str, _key: &str) -> bool {
+        true
+    }
+
     /// The tool results this stored message holds apart from the message that made their
     /// calls, in stored order, each with the key its display row gives the result part.
     /// Its host proves which call each answers; this only names where each one shows.

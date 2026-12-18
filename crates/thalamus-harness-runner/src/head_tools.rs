@@ -519,7 +519,7 @@ impl HeadTools {
                 return Ok(reply);
             }
         }
-        self.call_after_structured_gate(host, reference, session, op, value)
+        self.call_after_structured_gate(host, reference, session, op, value, None)
             .await
     }
 
@@ -532,6 +532,7 @@ impl HeadTools {
         session: &str,
         op: ToolOp,
         value: &Value,
+        slot: Option<crate::runner::ResultJoin>,
     ) -> Result<Value, &'static str> {
         if op != ToolOp::Wait {
             self.runner.check_move_write_code(reference)?;
@@ -552,7 +553,16 @@ impl HeadTools {
                     .filter(Self::well_formed_id)
                     .ok_or("invalid_request")?;
                 return self
-                    .keyed_call(target, reference, session, op, call, key, value)
+                    .keyed_call(
+                        target,
+                        reference,
+                        session,
+                        op,
+                        call,
+                        key,
+                        value,
+                        slot.as_ref(),
+                    )
                     .await;
             }
         }

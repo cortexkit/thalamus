@@ -411,10 +411,10 @@ When the runner cuts a tool result for the model (llm-runner §11.3.1), it recor
 the two omitted counts. These are runner-owned metadata, kept apart from the provider's
 JSON, in `harness_runner_tool_result` under the call's durable key. They are written in
 the same transaction that applies the call's first answer. Display rows serve them as
-`ToolResultPart.cut`. The join to the stored result is made at host intake, never by
-scanning history on a read: by the call key of the stored part for results kept in the
-call's own part, and by a binding to the stored result's message and part for results
-kept apart. See [tool-result cut facts](docs/data-model.md#stored-data).
+`ToolResultPart.cut`. If a call and its result share a part, the call key identifies
+the result. Otherwise the host identifies the result's message and part at intake,
+or reserves that location at dispatch and checks the stored response on read.
+Neither path scans history. See [tool-result cut facts](docs/data-model.md#stored-data).
 
 Before a build is placed, `probes/rollback_floor_check.py` compares the chains it
 reports with the live store and refuses a build that the rollback build could not

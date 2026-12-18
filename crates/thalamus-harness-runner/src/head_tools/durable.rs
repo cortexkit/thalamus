@@ -498,6 +498,7 @@ impl HeadTools {
         call: &str,
         key: &str,
         value: &Value,
+        slot: Option<&crate::runner::ResultJoin>,
     ) -> Result<Value, &'static str> {
         if op == ToolOp::Cancel {
             return self.keyed_cancel(reference, session, key).await;
@@ -540,6 +541,7 @@ impl HeadTools {
                         value,
                         asked,
                         until,
+                        slot,
                     )
                     .await?
                 }
@@ -573,6 +575,7 @@ impl HeadTools {
         value: &Value,
         asked: &Fingerprint,
         until: Instant,
+        slot: Option<&crate::runner::ResultJoin>,
     ) -> Result<Option<Value>, &'static str> {
         let move_activity = self.begin_tool_write(reference)?;
         let map_key = (reference.to_owned(), key.to_owned());
@@ -671,7 +674,10 @@ impl HeadTools {
                 .and_then(|tail| tail.strip_prefix('/'))
                 .unwrap_or(step)
         });
-        let dispatch = match self.runner.record_new_tool_call(reference, &record, reply) {
+        let dispatch = match self
+            .runner
+            .record_new_tool_call(reference, &record, reply, slot)
+        {
             Ok(crate::runner::NewCall::Recorded(dispatch)) => dispatch,
             Ok(crate::runner::NewCall::AlreadyRecorded) => {
                 self.unclaim_keyed(&map_key, settled, &answer, None);

@@ -93,6 +93,70 @@ fn limits() -> Value {
     json!({"arguments_bytes": 2, "result_bytes": 2, "error_result_bytes": 2})
 }
 
+#[tokio::test]
+async fn a_reserved_step_shows_counts_only_after_settlement_and_journal_confirmation() {
+    let mut f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("go", "go"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let key = "step-4/c/1";
+    let slot = ResultJoin {
+        call_key: key.into(),
+        mid: "step-7".into(),
+        part: "0".into(),
+    };
+    let call = record(key, "c/1");
+    assert!(matches!(
+        f.runner
+            .record_new_tool_call(&reference, &call, Some("step-4"), Some(&slot))
+            .unwrap(),
+        NewCall::Recorded(_)
+    ));
+    let other = ResultJoin {
+        mid: "step-8".into(),
+        ..slot.clone()
+    };
+    assert!(matches!(
+        f.runner
+            .record_new_tool_call(&reference, &call, Some("step-4"), Some(&other))
+            .unwrap(),
+        NewCall::AlreadyRecorded
+    ));
+    let read = |f: &Fixture, mid: &str, id: &str, status: u64| {
+        let body = json!({"id":mid, "role":"user", "kind":"tool", "status":status,
+            "toolCallId":id, "toolName":"mcp_thalamus_read", "parts":[{"functionResponse":{
+                "id":id,"name":"mcp_thalamus_read","response":{"output":"kept"}}}]});
+        let codec = store::entry_codec::for_harness(host::ANTIGRAVITY).unwrap();
+        let mut row = block_order::project(codec.profile(), &body, None).unwrap();
+        f.runner
+            .store
+            .snapshot(&reference, |tx| {
+                call_records::show_bound_cuts(tx, mid, codec, &body, &mut row)
+            })
+            .unwrap();
+        let [cortexkit_role_llm_runner::display::DisplayPart::ToolResult(part)] =
+            row.parts.as_slice()
+        else {
+            panic!("expected one result")
+        };
+        part.cut
+    };
+    let cut = ResultCut::new(0, 27);
+    assert_eq!(read(&f, "step-7", "c/1", 3), None);
+    assert!(!settle(&f, &reference, key, "stale", Some(cut)));
+    assert_eq!(read(&f, "step-7", "c/1", 3), None);
+    assert!(settle(&f, &reference, key, "run-1", Some(cut)));
+    f.restart();
+    assert_eq!(read(&f, "step-7", "c/1", 3), Some(cut));
+    assert_eq!(read(&f, "step-8", "c/1", 3), None);
+    assert_eq!(read(&f, "step-7", "other", 3), None);
+    for status in [1, 4, 5, 6, 7, 12] {
+        assert_eq!(read(&f, "step-7", "c/1", status), None);
+    }
+}
+
 /// An OpenCode 2 reply holds each result in its call's own tool part, keyed by the
 /// call's durable key `<message id>/<call id>`.
 #[tokio::test]
@@ -311,7 +375,13 @@ async fn a_chained_results_counts_are_bound_at_intake_and_served_on_its_own_row(
     let bound = |f: &Fixture, mid: &str| {
         f.runner
             .store
-            .snapshot(&reference, |tx| tx.result_cuts_in(mid))
+            .snapshot(&reference, |tx| {
+                tx.result_cuts_in(
+                    mid,
+                    store::entry_codec::for_harness(host::PI)?,
+                    &Value::Null,
+                )
+            })
             .unwrap()
     };
     // The earlier reply's result never takes the later call's counts by its reused id.
@@ -425,8 +495,9 @@ async fn a_bound_part_shows_its_calls_counts_and_nothing_else_does() {
     f.runner
         .store
         .snapshot(&reference, |tx| {
-            call_records::show_bound_cuts(tx, "user-1", &mut row)?;
-            call_records::show_bound_cuts(tx, "user-9", &mut other)
+            let codec = store::entry_codec::for_harness(host::CLAUDE_CODE)?;
+            call_records::show_bound_cuts(tx, "user-1", codec, &Value::Null, &mut row)?;
+            call_records::show_bound_cuts(tx, "user-9", codec, &Value::Null, &mut other)
         })
         .unwrap();
     let cuts = |row: &display::DisplayRow| -> Vec<Option<ResultCut>> {
@@ -521,7 +592,13 @@ fn cut_call(f: &Fixture, reference: &str, key: &str, call: &str, cut: Option<Res
 fn bound_in(f: &Fixture, reference: &str, mid: &str) -> BTreeMap<String, ResultCut> {
     f.runner
         .store
-        .snapshot(reference, |tx| tx.result_cuts_in(mid))
+        .snapshot(reference, |tx| {
+            tx.result_cuts_in(
+                mid,
+                store::entry_codec::for_harness(host::PI)?,
+                &Value::Null,
+            )
+        })
         .unwrap()
 }
 
@@ -691,7 +768,13 @@ async fn withdrawing_a_cut_keeps_the_calls_format_proof() {
         .snapshot(&reference, |tx| {
             assert_eq!(tx.result_cut(key)?, None);
             assert_eq!(tx.result_binding(key)?, None);
-            assert!(tx.result_cuts_in("user-1")?.is_empty());
+            assert!(tx
+                .result_cuts_in(
+                    "user-1",
+                    store::entry_codec::for_harness(host::PI)?,
+                    &Value::Null
+                )?
+                .is_empty());
             assert_eq!(tx.result_dispatch_format(key, attempt())?, Format::V1);
             Ok(())
         })
