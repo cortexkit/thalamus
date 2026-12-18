@@ -597,8 +597,9 @@ async fn a_lost_reply_outlives_tool_removal_a_catalog_change_and_session_end() {
     assert_eq!(
         hosted
             .execute(bash("call_7", json!({"command": "date"})))
-            .await,
-        Err("tool_catalog_unavailable")
+            .await
+            .unwrap()["result"]["code"],
+        "call_not_run"
     );
     assert_eq!(hosted.execute(call.clone()).await.unwrap(), first);
     let restarted = hosted.restarted();

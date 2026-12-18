@@ -334,10 +334,18 @@ impl FreezeError {
         }
     }
 
-    pub(crate) fn away_module(&self) -> Option<&str> {
-        self.unreached
-            .as_deref()
-            .and_then(|(module, refusal)| refusal.away().then_some(module.as_str()))
+    /// The module whose catalog route the daemon wouldn't open, when that module is to
+    /// be waited for rather than failed: the daemon calls it away, or answers
+    /// `target_unavailable` whatever its `expected_back` says. A module that the daemon
+    /// stops to move it elsewhere is reported as not expected back, yet returns within
+    /// seconds, so at lane open that verdict is not taken as final. Other refusals
+    /// (`module_removed`, a scope refusal) keep failing the lane.
+    pub(crate) fn absent_module(&self) -> Option<&str> {
+        self.unreached.as_deref().and_then(|(module, refusal)| {
+            (refusal.away()
+                || refusal.code.as_deref() == Some(subc_protocol::error_codes::TARGET_UNAVAILABLE))
+            .then_some(module.as_str())
+        })
     }
 }
 #[async_trait]
@@ -820,6 +828,20 @@ pub struct Lane {
     entries: Vec<Arc<OwnerLane>>,
     routes: tool_routes::OfferedRoutes,
     routed: std::sync::Mutex<HashMap<(String, String), Arc<OwnerLane>>>,
+    /// Providers left out because the daemon wouldn't open a route to read their
+    /// catalog when the lane froze ([`FreezeError::absent_module`]). The other providers'
+    /// tools run as usual; a call of one of these providers' tools is answered without
+    /// reaching anyone ([`Lane::absent_provider`]).
+    absent: Vec<AbsentProvider>,
+}
+
+/// A provider a lane froze without.
+struct AbsentProvider {
+    module_id: String,
+    /// The names of the tools the session's committed surface offers from it, or `None`
+    /// when the session has no stored surface, so any tool the lane doesn't know may be
+    /// one of its own.
+    tools: Option<HashSet<String>>,
 }
 
 type DispatchRecorder<'a> = dyn Fn(&str, &str, Format) -> Result<(), ()> + Send + Sync + 'a;
@@ -3027,6 +3049,7 @@ impl Lane {
     ) -> Result<Arc<Self>, FreezeError> {
         let (away, session) = recovery;
         let mut entries = Vec::new();
+        let mut absent = Vec::new();
         let mut names = HashSet::new();
         let mut catalog_cache = HashMap::new();
         let calls = Calls::default();
@@ -3052,12 +3075,26 @@ impl Lane {
                 &mut catalog_cache,
             )
             .await;
-            if catalog
-                .as_ref()
-                .err()
-                .and_then(FreezeError::away_module)
-                .is_none()
-            {
+            let absent_module = catalog.as_ref().err().and_then(FreezeError::absent_module);
+            if let (Some(session), Some(module)) = (session, absent_module) {
+                // Only a lane frozen for a session's calls leaves a provider out: a call
+                // of its tools can then be answered to wait for it, while the session's
+                // other tools run. Reading the clock starts the session's wait on it.
+                away.waits(session, module);
+                absent.push(AbsentProvider {
+                    module_id: module_id.clone(),
+                    tools: plan.offered.map(|offered| {
+                        offered
+                            .get(&module_id)
+                            .into_iter()
+                            .flatten()
+                            .map(|tool| tool.name.clone())
+                            .collect()
+                    }),
+                });
+                continue;
+            }
+            if absent_module.is_none() {
                 if let Some(session) = session {
                     away.answered(session, &module_id);
                 }
@@ -3087,7 +3124,33 @@ impl Lane {
             entries,
             routes: plan.routes,
             routed: Default::default(),
+            absent,
         }))
+    }
+    /// Whether the lane froze without a provider ([`Lane::absent`]).
+    pub(crate) fn partial(&self) -> bool {
+        !self.absent.is_empty()
+    }
+    /// The provider the lane froze without that serves `name`, when the lane itself
+    /// doesn't: a call of it must wait for that provider, or fail as unavailable, and is
+    /// never sent.
+    pub(crate) fn absent_provider(&self, name: &str) -> Option<&str> {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.tools.iter().any(|tool| tool.name == name))
+        {
+            return None;
+        }
+        self.absent
+            .iter()
+            .find(|absent| {
+                absent
+                    .tools
+                    .as_ref()
+                    .is_none_or(|tools| tools.contains(name))
+            })
+            .map(|absent| absent.module_id.as_str())
     }
     /// What a call of `name` with `args` is sent under, from the frozen catalog: the
     /// module serving it, its schema pin, its reply budget and the session's scope.

@@ -178,10 +178,7 @@ async fn a_keyed_tool_catalog_away_is_503_and_the_same_request_runs_once_afterwa
         ("aft".into(), "bash".into()),
         json!({"content":[{"type":"text","text":"RAN"}]}),
     );
-    *opens.catalog.lock().unwrap() = Some((
-        "prefrontal-core".into(),
-        refusal("module_warming", Value::Null),
-    ));
+    *opens.catalog.lock().unwrap() = Some(("aft".into(), refusal("module_warming", Value::Null)));
     let call = json!({"protocol_version":4, "session_id":"pi-one", "request_id":uuid::Uuid::new_v4(),
         "call_id":"away", "call_key":"message/away", "tool":"bash", "args":{"command":"true"}});
     let (status, answer) = f
@@ -205,6 +202,10 @@ async fn a_keyed_tool_catalog_away_is_503_and_the_same_request_runs_once_afterwa
         .iter()
         .all(|(_, body)| body["name"] != "bash"));
     *opens.catalog.lock().unwrap() = None;
+    // The lane frozen without `aft` is kept for a moment before it is frozen again.
+    tokio::time::pause();
+    tokio::time::advance(crate::head_tools::ABSENT_REFREEZE).await;
+    tokio::time::resume();
     let (status, answer) = f
         .endpoint
         .exchange(&token, shim_v4::PI_TOOLS_EXECUTE, call.clone())

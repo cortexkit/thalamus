@@ -100,6 +100,12 @@ fn keepalive() -> Duration {
     Duration::from_millis(KEEPALIVE_MS.load(Ordering::Relaxed))
 }
 
+/// How long a call whose provider is unreachable waits before it is started again. The
+/// tool lane answers `recovering` for a keyed call of a provider it is waiting for, and
+/// the OpenCode 2 plugin and the Pi extension ask again for it the same way; the lane
+/// itself answers the call as failed once its wait for the provider has run out.
+const RECOVERING_RETRY: Duration = Duration::from_secs(1);
+
 /// One step of a plan tool call, as the module's tool lane takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallStep {
@@ -1006,6 +1012,10 @@ impl Admitted {
         let mut step = self.step(CallStep::Start, &call);
         let keyed = call["call_key"].is_string();
         let mut may_have_run = keyed && new_key.is_none();
+        // Whether the call is waiting to be started again because its provider was
+        // unreachable: nothing of it was sent or recorded. A start already under way may
+        // have sent it, so this turns false when the start begins.
+        let recovering = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let end = loop {
             tokio::select! {
                 biased;
@@ -1022,6 +1032,17 @@ impl Admitted {
                     Ok(reply) => break End::Settled(reply),
                     Err(reason @ ("shim_unavailable" | "session_missing")) if may_have_run => {
                         break End::Settled(reply::lost_lane(reason));
+                    }
+                    // Nothing was sent or recorded for the call: start it again shortly.
+                    Err(crate::runner::steps::RECOVERING) if keyed => {
+                        recovering.store(true, Ordering::SeqCst);
+                        let (tools, call) = (self.tools.clone(), call.clone());
+                        let waiting = recovering.clone();
+                        step = Box::pin(async move {
+                            tokio::time::sleep(RECOVERING_RETRY).await;
+                            waiting.store(false, Ordering::SeqCst);
+                            tools.step(CallStep::Start, &call).await
+                        });
                     }
                     Err(reason) => break End::Settled(json!({"accepted": false, "reason": reason})),
                 },
@@ -1050,7 +1071,14 @@ impl Admitted {
                 let _ = self.tools.step(CallStep::Stop, &call).await;
             }
             End::Bound => {
-                let final_result = if keyed {
+                let final_result = if recovering.load(Ordering::SeqCst) {
+                    // The provider stayed unreachable for as long as the tool may take:
+                    // the call never ran, and may be made again later.
+                    reply::result(
+                        &crate::head_tools::tools_unavailable(tool["module_id"].as_str()),
+                        &tool,
+                    )
+                } else if keyed {
                     reply::result(&reply::lost_lane("deadline"), &tool)
                 } else {
                     reply::refusal("deadline")

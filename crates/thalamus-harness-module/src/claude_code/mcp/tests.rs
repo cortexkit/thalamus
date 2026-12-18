@@ -1490,6 +1490,17 @@ pub(super) async fn hosted(session: &str) -> Hosted {
 }
 
 async fn hosted_with(session: &str, plan: Value) -> Hosted {
+    hosted_serving(session, plan, |provider| Arc::new(provider)).await
+}
+
+/// [`hosted_with`], with the session's tools served through `serve`'s provider.
+async fn hosted_serving(
+    session: &str,
+    plan: Value,
+    serve: impl FnOnce(
+        crate::runner::test_fakes::ProviderHandle,
+    ) -> Arc<dyn crate::native_tools::Provider>,
+) -> Hosted {
     use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
@@ -1500,7 +1511,7 @@ async fn hosted_with(session: &str, plan: Value) -> Hosted {
         crate::high_water::test_handle(&store),
         ledger.clone(),
         host.clone(),
-        Some(Arc::new(ProviderHandle(provider.clone()))),
+        Some(serve(ProviderHandle(provider.clone()))),
     )
     .unwrap();
     let (reference, _) = runner
@@ -1697,4 +1708,214 @@ async fn a_hosted_sessions_plan_tools_are_listed_and_run_in_the_modules_lane() {
     )
     .await;
     assert_eq!(unnamed["result"], reply::refusal("tool_not_selected"));
+}
+
+/// A tool lane whose call's provider can't be reached: each start of the call answers
+/// `recovering` until `recovers_after` starts were made (never, when `None`), and then
+/// the call completes.
+struct Unreachable {
+    recovers_after: Option<usize>,
+    steps: Mutex<Vec<CallStep>>,
+}
+
+#[async_trait::async_trait]
+impl PlanTools for Unreachable {
+    async fn list(&self) -> Result<Vec<Value>, &'static str> {
+        Ok(vec![echo_tool()])
+    }
+    async fn step(&self, step: CallStep, _call: &Value) -> Result<Value, &'static str> {
+        let starts = {
+            let mut steps = self.steps.lock().unwrap();
+            steps.push(step);
+            steps
+                .iter()
+                .filter(|step| **step == CallStep::Start)
+                .count()
+        };
+        match step {
+            CallStep::Stop => Ok(json!({"accepted": true})),
+            CallStep::Start if self.recovers_after.is_some_and(|after| starts > after) => {
+                Ok(completed("echo: back"))
+            }
+            _ => Err(crate::runner::steps::RECOVERING),
+        }
+    }
+}
+
+/// Run one keyed call of `echo` to its end in a lane `tools`, within `bound`, and the
+/// text of the response stream Claude Code reads.
+async fn run_keyed(tools: Arc<Unreachable>, bound: Duration) -> String {
+    let server = Server::new();
+    let token = server.admit("s1", tools);
+    let admission = server.admitted(&token).unwrap();
+    let id = json!(7);
+    let (registration, stopped) = admission.register(&id).unwrap();
+    let (frames, mut body) = tokio::sync::mpsc::channel(64);
+    admission
+        .run(
+            registration,
+            id,
+            json!({"call_id":"away", "call_key":"msg_test/away", "tool":"echo",
+                "args":{"text":"hello"}}),
+            echo_tool(),
+            bound,
+            None,
+            frames,
+            stopped,
+            Some("msg_test/away".into()),
+        )
+        .await;
+    let mut response = String::new();
+    while let Some(frame) = body.recv().await {
+        response.push_str(std::str::from_utf8(&frame).unwrap());
+    }
+    response
+}
+
+/// The lane answers `recovering` for a call whose provider it waits for, as it answers
+/// the OpenCode 2 plugin and the Pi extension, which ask again. Claude Code and
+/// Antigravity reach the lane through this server, which asks again the same way: the
+/// model never reads `recovering` as the call's error.
+#[tokio::test]
+async fn a_call_whose_provider_is_recovering_is_started_again_until_it_runs() {
+    set_keepalive_for_test(TEST_KEEPALIVE);
+    let tools = Arc::new(Unreachable {
+        recovers_after: Some(2),
+        steps: Mutex::default(),
+    });
+    let response = run_keyed(tools.clone(), Duration::from_secs(30)).await;
+    let answer = events(&response).pop().unwrap();
+    assert_eq!(
+        answer["result"],
+        json!({"content": [{"type": "text", "text": "echo: back"}]}),
+        "{response}"
+    );
+    assert_eq!(
+        *tools.steps.lock().unwrap(),
+        vec![CallStep::Start, CallStep::Start, CallStep::Start]
+    );
+}
+
+/// A provider still unreachable when the tool's own bound ends: the call never ran, and
+/// the model reads that the tools are only unavailable for now, not `recovering` and not
+/// that the call may have run.
+#[tokio::test]
+async fn a_call_still_recovering_at_its_bound_says_to_call_again() {
+    set_keepalive_for_test(TEST_KEEPALIVE);
+    let tools = Arc::new(Unreachable {
+        recovers_after: None,
+        steps: Mutex::default(),
+    });
+    let response = run_keyed(tools.clone(), Duration::from_millis(2_500)).await;
+    let answer = events(&response).pop().unwrap();
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(answer["result"]["isError"], true, "{response}");
+    assert!(
+        text.contains("Tools from aft are temporarily unavailable; call again later."),
+        "{response}"
+    );
+    assert!(!text.contains("result_lost"), "{response}");
+    let steps = tools.steps.lock().unwrap().clone();
+    assert!(
+        steps
+            .iter()
+            .filter(|step| **step == CallStep::Start)
+            .count()
+            >= 2,
+        "{steps:?}"
+    );
+    assert_eq!(steps.last(), Some(&CallStep::Stop));
+}
+
+/// One of the session's two providers can't be reached when its tool lane opens: a call
+/// of the other provider's tool runs at once, and a call of the unreachable provider's
+/// tool waits for it and runs once it answers.
+#[tokio::test]
+async fn an_unreachable_providers_call_waits_while_the_other_providers_tools_run() {
+    use crate::native_tools::open_test_support::{refusal, Opening, Opens};
+    let opens = Arc::new(Opens::default());
+    let serving = opens.clone();
+    let hosted = hosted_serving(
+        "claude-session-1",
+        crate::pi_head::open::tests::head_plan(false, false, false),
+        move |provider| Arc::new(Opening(provider, serving)),
+    )
+    .await;
+    // The session opened while both providers answered; its tool lane opens with its
+    // first call.
+    *opens.catalog.lock().unwrap() = Some((
+        "prefrontal-core".into(),
+        refusal("target_unavailable", json!({"expected_back": false})),
+    ));
+    let mut replies = hosted.provider.tool_replies.lock().unwrap();
+    replies.insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PLAN_TOOL_RAN"}]}),
+    );
+    replies.insert(
+        ("prefrontal-core".into(), "knowhow".into()),
+        json!({"content": [{"type": "text", "text": "KNOWN"}]}),
+    );
+    drop(replies);
+    let served = serve().await;
+    let token = served.server.admit(
+        &hosted.session,
+        hosted.lane.session(
+            &hosted.reference,
+            &hosted.session,
+            hosted.host.clone(),
+            "plan",
+            Arc::new(Keys::default()),
+        ),
+    );
+    let url = served.listener.url.clone();
+    let call = |tool: &'static str, arguments: Value, id: u64| {
+        let (url, token) = (url.clone(), token.clone());
+        async move {
+            let (_, _, body) = exchange(
+                &url,
+                request(
+                    Method::POST,
+                    Some(&token),
+                    &message(
+                        "tools/call",
+                        json!(id),
+                        json!({"name": tool, "arguments": arguments,
+                            "_meta": {TOOL_USE_ID: format!("toolu_away_{id}")}}),
+                    ),
+                ),
+            )
+            .await;
+            events(&body)
+                .pop()
+                .unwrap_or_else(|| panic!("no answer: {body}"))
+        }
+    };
+    let waiting = tokio::spawn(call("knowhow", json!({"query": "q"}), 1));
+    let ran = call("bash", json!({"command": "true"}), 2).await;
+    assert_eq!(
+        ran["result"],
+        json!({"content": [{"type": "text", "text": "PLAN_TOOL_RAN"}]}),
+        "{ran}"
+    );
+    assert!(
+        !waiting.is_finished(),
+        "the unreachable provider's call waits"
+    );
+    *opens.catalog.lock().unwrap() = None;
+    let known = waiting.await.unwrap();
+    assert_eq!(
+        known["result"],
+        json!({"content": [{"type": "text", "text": "KNOWN"}]}),
+        "{known}"
+    );
+    let runs = hosted
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| body["name"] == "knowhow")
+        .count();
+    assert_eq!(runs, 1);
 }

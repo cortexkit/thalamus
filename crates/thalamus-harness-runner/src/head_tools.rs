@@ -25,6 +25,10 @@ static WAIT_SLICE_MS: AtomicU64 = AtomicU64::new(50_000);
 /// stopped asking (it was stopped or restarted), before it is dropped.
 const UNCOLLECTED: Duration = Duration::from_secs(600);
 
+/// Why a session's tool lane couldn't be opened at all. A call is answered for it with
+/// [`tools_unavailable`], never this bare code.
+const TOOL_CATALOG_UNAVAILABLE: &str = "tool_catalog_unavailable";
+
 #[cfg(any(test, feature = "test-seams"))]
 pub fn set_wait_slice_for_test(slice: Duration) {
     WAIT_SLICE_MS.store(slice.as_millis() as u64, Ordering::Relaxed);
@@ -65,7 +69,17 @@ pub struct Frozen {
     generation: u64,
     definitions: Option<Value>,
     pub lane: Arc<Lane>,
+    /// For a lane frozen without a provider the daemon wouldn't open a route to
+    /// ([`Lane::partial`]): when the lane is frozen again, which reads that provider's
+    /// catalog again and gives the full lane once it answers.
+    refreeze_at: Option<tokio::time::Instant>,
 }
+
+/// How long a lane frozen without a provider is used before the next call freezes it
+/// again. Each freeze asks the daemon for the missing provider's catalog once, so a
+/// provider that stays away costs one refused route open per this interval and session,
+/// not one per call, and a provider that came back serves its tools within it.
+pub const ABSENT_REFREEZE: Duration = Duration::from_secs(3);
 
 impl Frozen {
     fn matches(&self, reference: &str, record: &SessionRecord) -> bool {
@@ -73,6 +87,9 @@ impl Frozen {
             && Some(&self.scope) == record.launch.scope.as_ref()
             && self.generation == record.baseline.applied_generation
             && self.definitions.as_ref() == record.frozen.get(HOST_TOOLS)
+            && self
+                .refreeze_at
+                .is_none_or(|at| tokio::time::Instant::now() < at)
     }
 }
 
@@ -401,7 +418,7 @@ impl HeadTools {
                     offered_tools(&record, definitions).ok_or_else(|| {
                         tracing::warn!(target: "head_tools", session,
                             "a committed tool has no provider registration; its calls are refused");
-                        "tool_catalog_unavailable"
+                        TOOL_CATALOG_UNAVAILABLE
                     })
                 })
                 .transpose()?;
@@ -416,7 +433,7 @@ impl HeadTools {
                         |_| {
                             tracing::warn!(target: "head_tools", session,
                                 "the session's frozen tool routes don't decode; its calls are refused");
-                            "tool_catalog_unavailable"
+                            TOOL_CATALOG_UNAVAILABLE
                         },
                     )?,
                 },
@@ -447,16 +464,18 @@ impl HeadTools {
                 // its lane stand until we can check it against a fresh session record.
                 continue;
             }
-            let lane = frozen.map_err(|error| match error.away_module() {
-                Some(module) if self.away.waits(session, module) => {
-                    crate::runner::steps::RECOVERING
-                }
-                _ => {
-                    tracing::warn!(target: "head_tools", session, cause = %error.cause(),
-                        "the session's tool lane could not be opened; its calls are refused");
-                    "tool_catalog_unavailable"
-                }
+            let lane = frozen.map_err(|error| {
+                // A provider the daemon wouldn't open a route to is left out of the lane
+                // instead ([`Lane::absent_provider`]); this is a failure of the lane as a
+                // whole.
+                tracing::warn!(target: "head_tools", session, cause = %error.cause(),
+                    "the session's tool lane could not be opened; its calls are refused");
+                TOOL_CATALOG_UNAVAILABLE
             })?;
+            if lane.partial() {
+                tracing::info!(target: "head_tools", session,
+                    "the session's tool lane opened without a provider that is unreachable; its other tools run");
+            }
             let previous = lanes.insert(
                 session.into(),
                 Arc::new(Frozen {
@@ -464,6 +483,9 @@ impl HeadTools {
                     scope,
                     generation: record.baseline.applied_generation,
                     definitions,
+                    refreeze_at: lane
+                        .partial()
+                        .then(|| tokio::time::Instant::now() + ABSENT_REFREEZE),
                     lane: lane.clone(),
                 }),
             );
@@ -799,15 +821,13 @@ impl HeadTools {
         session: &str,
         value: &Value,
     ) -> Result<Admitted, &'static str> {
-        let (lane, record) = self.lane(reference, session).await.map_err(|reason| {
-            if reason == crate::runner::steps::RECOVERING && value["call_key"].as_str().is_none() {
-                tracing::warn!(target: "head_tools", session,
-                    "a provider the tool lane needs is away and the call has no key to wait with; it is refused");
-                "tool_catalog_unavailable"
-            } else {
-                reason
+        let (lane, record) = match self.lane(reference, session).await {
+            Ok(found) => found,
+            Err(TOOL_CATALOG_UNAVAILABLE) => {
+                return Ok(Admitted::Answer(tools_unavailable(None)));
             }
-        })?;
+            Err(reason) => return Err(reason),
+        };
         let tool = value["tool"]
             .as_str()
             .filter(|tool| !tool.is_empty() && tool.len() <= 256)
@@ -857,6 +877,18 @@ impl HeadTools {
             }})));
         }
         let handle = record.host.clone().ok_or("session_missing")?;
+        // A tool of a provider the lane froze without: the call waits for the provider,
+        // which the host does by asking again, while the session may still wait on it.
+        // A call without a durable key can't be asked again safely, and one past the
+        // wait fails; both are told the tools are only unavailable for now.
+        if let Some(module) = lane.absent_provider(&tool) {
+            if value["call_key"].as_str().is_some() && self.away.waits(session, module) {
+                return Err(crate::runner::steps::RECOVERING);
+            }
+            tracing::warn!(target: "head_tools", session, module,
+                "a call's provider is unreachable and the call can't wait for it; it is refused");
+            return Ok(Admitted::Answer(tools_unavailable(Some(module))));
+        }
         Ok(Admitted::Run { lane, tool, handle })
     }
 
@@ -879,6 +911,25 @@ impl HeadTools {
             running.remove(running_key);
         }
     }
+}
+
+/// The answer to a call that never ran because the tools it needs couldn't be read:
+/// those of the provider `module`, or the session's whole tool lane when `None`. It is
+/// the `call_not_run` failure the hosts show the model as its message, which says the
+/// tools are only unavailable for now, so the model calls again later instead of
+/// taking the failure as final.
+pub fn tools_unavailable(module: Option<&str>) -> Value {
+    let message = match module {
+        Some(module) => {
+            format!("Tools from {module} are temporarily unavailable; call again later.")
+        }
+        None => "The session's tools are temporarily unavailable; call again later.".to_owned(),
+    };
+    json!({"result": Outcome::ProviderError {
+        code: "call_not_run".into(),
+        message,
+        detail: json!({"reason": TOOL_CATALOG_UNAVAILABLE, "provider": module}),
+    }})
 }
 
 /// What [`HeadTools::admit`] found a call may do.

@@ -1665,6 +1665,11 @@ impl HeadTools {
         let Ok((lane, _)) = self.lane(reference, &handle.native_id.0).await else {
             return Resend::Later;
         };
+        // The call's provider was left out of the lane while the daemon couldn't reach it:
+        // send the call again once the provider is back, not never.
+        if lane.absent_provider(&record.tool).is_some() {
+            return Resend::Later;
+        }
         let target = target.unwrap_or_else(|| self.notice_target(reference));
         let Some(facts) = lane.frozen_destination(
             &record.tool,

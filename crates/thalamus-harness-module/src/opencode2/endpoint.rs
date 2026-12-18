@@ -3118,10 +3118,8 @@ mod tests {
         let endpoint = endpoint_for(&f);
         let reference = owner().session_ref().unwrap();
         let run = f.runner.active_run_id(&reference);
-        *opens.catalog.lock().unwrap() = Some((
-            "prefrontal-core".into(),
-            refusal("module_warming", Value::Null),
-        ));
+        *opens.catalog.lock().unwrap() =
+            Some(("aft".into(), refusal("module_warming", Value::Null)));
         let call = json!({"session_id":f.host.only(), "request_id":uuid::Uuid::new_v4(),
             "call_id":"away", "call_key":"message/away", "tool":"bash", "args":{"command":"true"}});
         let (status, answer) = endpoint
@@ -3144,6 +3142,10 @@ mod tests {
             .iter()
             .all(|(_, body)| body["name"] != "bash"));
         *opens.catalog.lock().unwrap() = None;
+        // The lane frozen without `aft` is kept for a moment before it is frozen again.
+        tokio::time::pause();
+        tokio::time::advance(crate::head_tools::ABSENT_REFREEZE).await;
+        tokio::time::resume();
         let (status, answer) = endpoint
             .exchange(endpoint.token(), TOOLS_EXECUTE, call.clone())
             .await;
