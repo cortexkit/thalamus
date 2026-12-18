@@ -390,6 +390,13 @@ fn a_failing_child_delete_backs_off_and_is_logged_once_per_reason() {
 /// answered, so it has sent a request a fork could be based on.
 async fn forkable(callers: Value) -> (crate::runner::stand_in::Fixture, Binding, String) {
     let f = crate::runner::stand_in::fixture();
+    forkable_with(f, callers).await
+}
+
+async fn forkable_with(
+    f: crate::runner::stand_in::Fixture,
+    callers: Value,
+) -> (crate::runner::stand_in::Fixture, Binding, String) {
     let owner = crate::runner::stand_in::owner();
     let reference = owner.session_ref().unwrap();
     let mut params = crate::runner::tests::send("hello", "first");
@@ -400,6 +407,198 @@ async fn forkable(callers: Value) -> (crate::runner::stand_in::Fixture, Binding,
     f.host.answer(&f.host.only(), "answer");
     f.observe(&reference).await;
     (f, owner, reference)
+}
+
+#[tokio::test]
+async fn oversized_fork_tool_and_replayed_ask_do_not_write_the_head() {
+    use crate::native_tools::{result_intake::CUT_TOOL_RESULTS, Outcome};
+
+    let f = crate::runner::stand_in::fixture();
+    let forks = Arc::new(super::stand_in::StandInForks::default());
+    assert!(f.host.forks.set(forks.clone()).is_ok());
+    f.host
+        .serves_admitted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let provider_tool = ("aft".into(), "read".into());
+    f.provider
+        .read_only_tools
+        .lock()
+        .unwrap()
+        .insert(provider_tool.clone());
+    f.provider
+        .tool_replies
+        .lock()
+        .unwrap()
+        .insert(provider_tool, json!("x".repeat(65_537)));
+    let (f, owner, reference) = forkable_with(f, json!(["prefrontal-core"])).await;
+    f.runner.set_fork_tools_on(owner.harness(), true);
+    let prepared = f
+        .call(&owner, ops::SESSION_FORK_PREPARE, json!({}))
+        .await
+        .unwrap();
+    let fork_id = prepared["fork_id"].as_str().unwrap();
+    let fork: ForkRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.fork(fork_id))
+        .unwrap()
+        .unwrap();
+    let ask_id = "side";
+    let question = "What did the file contain?";
+    let run_id = "fork-run-test";
+    let policy = tools::AskPolicy {
+        allowed_tools: Some(vec!["read".into()]),
+        framing: None,
+    };
+
+    // The stand-in does not send questions. Start at the durable, admitted flight a
+    // host would receive, then exercise the runner's dispatch and answer/replay path.
+    let flight = Arc::new(Flight::new(
+        fork_id.into(),
+        ask_id.into(),
+        1,
+        run_id.into(),
+        reference.clone(),
+        fork.child.clone(),
+        json!({}),
+        None,
+        json!({}),
+    ));
+    let ask: AskRecord = serde_json::from_value(json!({
+        "question": question, "allowed_tools":["read"], "attempts":1,
+        "flight":{"attempt":1,"run_id":run_id,"question_mid":ask_id,"steps":1},
+    }))
+    .unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_fork_ask(fork_id, ask_id, &ask))
+        .unwrap();
+    assert_eq!(flight.step(), 1);
+    let run = Arc::new(tools::ToolRun::new(
+        &flight,
+        policy,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+    ));
+    assert!(flight.tool_run.set(run.clone()).is_ok());
+    let mut claim = forks.forks().claim(fork_id).unwrap();
+    claim.fly(flight);
+    let generation = f
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .registrations_generation;
+    f.runner
+        .fork_tool_base(owner.harness(), fork_id, run_id, generation);
+    let head_history = || {
+        f.call(
+            &owner,
+            "session.history",
+            json!({"limit":50, "form":"display"}),
+        )
+    };
+    let head = head_history().await.unwrap();
+    let head_events = || f.runner.store.events_after(&reference, None, 100).unwrap();
+    let events = head_events();
+    let calls = || {
+        f.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, req)| req["fork_id"] == fork_id)
+            .map(|(_, req)| req.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let refused = f
+        .runner
+        .fork_tool_execute(
+            owner.harness(),
+            fork_id,
+            run_id,
+            1,
+            "bash",
+            "denied",
+            json!({}),
+            None,
+        )
+        .await;
+    assert_eq!(
+        json!(refused)["result"]["content"][0]["text"],
+        tools::TOOL_REFUSAL
+    );
+    assert!(calls().is_empty());
+    let outcome = f
+        .runner
+        .fork_tool_execute(
+            owner.harness(),
+            fork_id,
+            run_id,
+            1,
+            "read",
+            "read-call",
+            json!({"path":"synthetic.txt"}),
+            None,
+        )
+        .await;
+    let dispatched = calls();
+    let [dispatch] = dispatched.as_slice() else {
+        panic!(
+            "expected one request from the admitted fork tool, got {}",
+            dispatched.len()
+        )
+    };
+    let key = dispatch["call_key"].as_str().unwrap();
+    if CUT_TOOL_RESULTS {
+        assert_eq!(
+            outcome,
+            Outcome::Completed {
+                result: json!({"content":[
+                    {"type":"text", "text":"x".repeat(51_200)},
+                    {"type":"text", "text":"[The runner cut this result: 0 more lines (14337 bytes) were left out.]"}
+                ]})
+            }
+        );
+    } else {
+        assert_eq!(json!(outcome)["code"], "tool_result_too_large");
+    }
+    run.close(tools::RunClose::Finished);
+    let mut answer = decide(
+        ask_id,
+        &[assistant(
+            "fork-reply",
+            json!([{"type":"text","text":"done"}]),
+            "stop",
+        )],
+    );
+    assert!(!f
+        .runner
+        .fork_answered(forks.as_ref(), &fork, ask_id, run_id, &mut answer)
+        .unwrap());
+    drop(claim);
+    let request =
+        json!({"fork_id":fork_id,"ask_id":ask_id,"question":question,"allowed_tools":["read"]});
+    assert_eq!(
+        f.call(&owner, ops::SESSION_FORK_ASK, request)
+            .await
+            .unwrap(),
+        json!(answer.reply)
+    );
+    assert_eq!(calls(), dispatched);
+    assert_eq!(head_history().await.unwrap(), head);
+    assert_eq!(head_events(), events);
+    assert!(f
+        .runner
+        .tool_call_record(&reference, key)
+        .unwrap()
+        .is_none());
+    assert!(f
+        .runner
+        .store
+        .read(&reference, |tx| tx.result_cut(key))
+        .unwrap()
+        .is_none());
 }
 
 /// A refresh of generation `generation` whose plan lets `callers` prepare forks.

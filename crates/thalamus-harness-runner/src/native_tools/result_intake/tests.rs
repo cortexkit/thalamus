@@ -127,6 +127,61 @@ fn invalid_negotiated_tool_result_is_unknown_while_opaque_data_stays_data() {
 }
 
 #[test]
+fn tool_result_intake_keeps_inclusive_line_and_byte_boundaries() {
+    let v1 = policy(true, Format::V1);
+    let crlf_lines = "x\r\n".repeat(2_000);
+    for (input, kept, omitted, note) in [
+        ("x".repeat(51_200), None, None, ""),
+        (crlf_lines.clone(), None, None, ""),
+        (
+            format!("{crlf_lines}y"),
+            Some(crlf_lines),
+            Some(ResultCut::new(1, 1)),
+            "[The runner cut this result: 1 more lines (1 bytes) were left out.]",
+        ),
+        (
+            format!("{}é", "x".repeat(51_199)),
+            Some("x".repeat(51_199)),
+            Some(ResultCut::new(0, 2)),
+            "[The runner cut this result: 0 more lines (2 bytes) were left out.]",
+        ),
+        (
+            format!("{}\r\n", "x".repeat(51_199)),
+            Some("x".repeat(51_199)),
+            Some(ResultCut::new(0, 2)),
+            "[The runner cut this result: 0 more lines (2 bytes) were left out.]",
+        ),
+    ] {
+        let body = json!({"content":[{"type":"text","text":input}]});
+        let intake = v1.payload(body.clone());
+        assert_eq!(intake.cut, omitted);
+        let expected = kept.map_or(
+            body,
+            |text| json!({"content":[{"type":"text","text":text},{"type":"text","text":note}]}),
+        );
+        assert_eq!(completed(intake.outcome), expected);
+    }
+}
+
+#[test]
+fn tool_result_intake_keeps_a_provider_note_and_images_but_drops_later_unknown_parts() {
+    let note_like = "[The runner cut this result: 9 more lines (999 bytes) were left out.]";
+    let unknown = json!({"type":"future"}); // 17 bytes of canonical JSON.
+    let image = json!({"type":"image","mimeType":"image/png","data":"AA==","width":1,"height":1});
+    let prefix = "x".repeat(51_200 - note_like.len() - 17);
+    let provider_note = json!({"type":"text","text":note_like});
+    let text = json!({"type":"text","text":prefix});
+    let body = json!({"content":[provider_note, unknown, text, unknown, image]});
+    let intake = policy(true, Format::V1).payload(body);
+    assert_eq!(intake.cut, Some(ResultCut::new(1, 17)));
+    assert_eq!(
+        completed(intake.outcome),
+        json!({"content":[provider_note, unknown, text, image,
+            {"type":"text","text":"[The runner cut this result: 1 more lines (17 bytes) were left out.]"}]})
+    );
+}
+
+#[test]
 fn tool_result_controls_are_not_cut_and_only_provider_errors_are_refusals() {
     let on = policy(true, Format::Legacy);
     let body = json!({"code":"a_data_field","message":"x".repeat(51_201)});

@@ -2,7 +2,7 @@
 //! recorded in the write that applies the call's answer, kept when the call's record is
 //! tombstoned or pruned and across a restart, and served as the display row's
 //! `ToolResultPart.cut`, apart from any display limits.
-use super::stand_in::{fixture, fixture_for, owner, Fixture};
+use super::stand_in::{binding_as, fixture, fixture_for, owner, Fixture};
 use super::tests::send;
 use super::*;
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
@@ -941,44 +941,172 @@ async fn an_undo_removes_the_counts_of_removed_pi_calls_and_results() {
 /// A yielded call's counts are its interim's: the first applied answer owns them, and
 /// neither a repeated hand-back, its late result nor its notice changes them.
 #[tokio::test]
-async fn a_yielded_calls_first_answer_owns_its_counts() {
+async fn cut_fact_write_failure_rolls_back_the_answer_and_a_replayed_duplicate_cannot_win() {
+    let mut f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("go", "go"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let key = "msg_atomic/call";
+    assert!(f
+        .runner
+        .record_tool_call(&reference, &record(key, "call"))
+        .unwrap());
+
+    let sql = |f: &Fixture, sql: &str| {
+        f.store
+            .with_conn_fenced(|tx| tx.execute_batch(sql))
+            .unwrap();
+    };
+    sql(
+        &f,
+        "CREATE TRIGGER reject_cut BEFORE INSERT ON harness_runner_tool_result
+         WHEN NEW.lines_omitted IS NOT NULL BEGIN SELECT RAISE(ABORT,'cut fact rejected'); END",
+    );
+    let answer = |f: &Fixture, text: &str, cut| {
+        f.runner.settle_tool_answer(
+            &reference,
+            key,
+            "run-1",
+            1,
+            CallAnswer {
+                outcome: &completed(text),
+                cut: Some(cut),
+            },
+        )
+    };
+    let recorded = |f: &Fixture| f.runner.tool_call_record(&reference, key).unwrap().unwrap();
+    assert!(answer(&f, "rolled back", ResultCut::new(1, 7)).is_err());
+    assert_eq!(recorded(&f).state, CallState::Dispatched);
+    assert_eq!(recorded(&f).outcome, None);
+    assert_eq!(stored_cut(&f, &reference, key), None);
+
+    sql(&f, "DROP TRIGGER reject_cut");
+    assert!(answer(&f, "first committed answer", ResultCut::new(0, 1)).unwrap());
+    f.restart();
+    assert!(!answer(&f, "duplicate", ResultCut::new(2, 9)).unwrap());
+    assert_eq!(
+        recorded(&f).outcome,
+        Some(completed("first committed answer"))
+    );
+    assert_eq!(stored_cut(&f, &reference, key), Some(ResultCut::new(0, 1)));
+}
+
+#[tokio::test]
+async fn a_late_notice_riding_another_result_leaves_both_calls_cut_facts_alone() {
     let f = fixture();
     let reference = owner().session_ref().unwrap();
     f.call(&owner(), "session.send", send("go", "go"))
         .await
         .unwrap();
     f.handover_finished(&reference).await;
-    let key = "msg_y/call_y";
-    assert!(f
+    f.observe(&reference).await;
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let mut session: SessionRecord = tx.session()?.unwrap();
+            session.senders = serde_json::from_value(json!([{"module":"aft"}])).unwrap();
+            tx.put_session(&session, f.runner.now())
+        })
+        .unwrap();
+    let carrier = "msg_other/call_other";
+    let origin = "msg_old/call_old";
+    for (key, cut) in [(carrier, Some(ResultCut::new(0, 3))), (origin, None)] {
+        assert!(f
+            .runner
+            .record_tool_call(&reference, &record(key, key))
+            .unwrap());
+        assert!(settle(&f, &reference, key, "run-1", cut));
+    }
+    let notice = "The earlier call finished.\n[The runner cut this result: 2 more lines (9 bytes) were left out.]";
+    let queued = f
+        .call(
+            &binding_as("aft"),
+            "session.send",
+            json!({
+                "prompt":notice, "send_id":"call_yield:msg_old/call_old", "notice":true,
+                "delivery":["tool_result"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued["state"], "pending");
+    f.runner
+        .land_request_rides_on(
+            &reference,
+            None,
+            Some(&request_rides::RequestCarrier {
+                mid: "msg_other".into(),
+                part: 0,
+                call_key: carrier.into(),
+                result: ("msg_other".into(), 0),
+            }),
+        )
+        .await
+        .unwrap();
+    let rides = f
         .runner
-        .record_tool_call(&reference, &record(key, "call_y"))
-        .unwrap());
-    let handed = handed_back(key);
+        .rides_on_call(&reference, "msg_other", carrier)
+        .unwrap();
+    assert_eq!(rides.len(), 1);
+    assert!(rides[0].to_string().contains(&json!(notice).to_string()));
+    assert_eq!(
+        stored_cut(&f, &reference, carrier),
+        Some(ResultCut::new(0, 3))
+    );
+    assert_eq!(stored_cut(&f, &reference, origin), None);
+}
+
+#[tokio::test]
+async fn a_yielded_calls_first_answer_owns_its_counts() {
+    let mut f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("go", "go"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
     let interim = completed("interim");
-    let yielded = |cut| {
-        f.runner
-            .settle_yielded_answer(
-                &reference,
-                key,
-                "run-1",
-                1,
-                CallAnswer {
-                    outcome: &interim,
-                    cut: Some(cut),
-                },
-                &handed,
-            )
-            .unwrap()
-    };
-    assert!(yielded(ResultCut::new(0, 3)));
-    assert!(!yielded(ResultCut::new(7, 7)), "handed back once");
-    assert!(!settle(
-        &f,
-        &reference,
-        key,
-        "run-1",
-        Some(ResultCut::new(8, 8))
-    ));
-    f.runner.yielded_call_noticed(&reference, key).unwrap();
-    assert_eq!(stored_cut(&f, &reference, key), Some(ResultCut::new(0, 3)));
+    let cases = [
+        ("msg_y/cut", Some(ResultCut::new(0, 3))),
+        ("msg_y/uncut", None),
+    ];
+    for (key, first_cut) in cases {
+        assert!(f
+            .runner
+            .record_tool_call(&reference, &record(key, key))
+            .unwrap());
+        let yielded = |cut| {
+            f.runner
+                .settle_yielded_answer(
+                    &reference,
+                    key,
+                    "run-1",
+                    1,
+                    CallAnswer {
+                        outcome: &interim,
+                        cut,
+                    },
+                    &handed_back(key),
+                )
+                .unwrap()
+        };
+        assert!(yielded(first_cut));
+        assert!(!yielded(Some(ResultCut::new(7, 7))), "handed back once");
+        assert!(!settle(
+            &f,
+            &reference,
+            key,
+            "run-1",
+            Some(ResultCut::new(8, 8))
+        ));
+        f.runner.yielded_call_noticed(&reference, key).unwrap();
+    }
+    f.restart();
+    assert!(f.runner.waiting_notices().unwrap().is_empty());
+    for (key, first_cut) in cases {
+        let replayed = f.runner.tool_call_record(&reference, key).unwrap().unwrap();
+        assert_eq!(replayed.outcome.as_ref(), Some(&interim));
+        assert_eq!(stored_cut(&f, &reference, key), first_cut);
+    }
 }
