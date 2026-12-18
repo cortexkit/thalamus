@@ -1,8 +1,8 @@
 //! A send that starts its own turn at once gets a turn receipt. Once its run R has
 //! started, `session.send_status` and a repeated `session.send` answer
 //! `delivered: {as: "turn", ref: R}`, while R runs and after it ended. That holds for a
-//! first send that admits the session, an idle legacy queue or absent delivery, and an
-//! idle `delivery` list that starts with `idle_start`. The first `session.send` reply is
+//! first send that admits the session, an idle legacy queue, interrupt or absent delivery,
+//! and an idle `delivery` list that starts with `idle_start`. The first `session.send` reply is
 //! given before the host has the prompt, so it carries no receipt yet: the receipt only
 //! moves forward, from none to `turn`.
 use super::{owner, send, Fixture};
@@ -14,10 +14,12 @@ use thalamus_harness::{
 };
 
 /// The deliveries a send can name and still start its own turn on an idle session.
-fn immediate_starts() -> [(&'static str, Option<Value>); 4] {
+fn immediate_starts() -> [(&'static str, Option<Value>); 5] {
     [
         ("absent", None),
         ("legacy-queue", Some(json!("queue"))),
+        // With no turn running there is nothing to interrupt, so it starts its own turn.
+        ("legacy-interrupt", Some(json!("interrupt"))),
         ("idle-start-list", Some(json!(["idle_start"]))),
         (
             "steer-then-idle-start-list",
@@ -217,6 +219,11 @@ async fn an_idle_send_gets_a_turn_receipt_for_its_run() {
             "legacy-queue" => record(
                 "legacy-queue-on-idle.json",
                 "A legacy `delivery: \"queue\"` send on an idle session.",
+                &steps,
+            ),
+            "legacy-interrupt" => record(
+                "legacy-interrupt-on-idle.json",
+                "A legacy `delivery: \"interrupt\"` send on an idle session.",
                 &steps,
             ),
             "idle-start-list" => record(
