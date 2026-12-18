@@ -115,7 +115,7 @@ For a Pi head, it also asks Prefrontal core for the head's plan when the head at
 
 ## One turn on OpenCode 2
 
-The default staged Linux OpenCode release is 2.5.1. OpenCode 2.6.3 can be staged explicitly.
+The default staged Linux OpenCode release is 2.5.1. OpenCode 2.6.4 can be staged explicitly.
 
 1. **Send.** The session's owner calls `session.send` on a route bound to the session.
    The session is named by its `session_ref`, derived from the module id, the harness

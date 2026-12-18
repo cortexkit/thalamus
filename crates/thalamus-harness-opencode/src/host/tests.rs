@@ -792,7 +792,7 @@ fn launch_disables_automations_using_the_versions_config_schema() {
     assert_eq!(older["experimental"]["automations"], false);
     for version in [
         "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0", "2.6.1",
-        "2.6.2", "2.6.3",
+        "2.6.2", "2.6.3", "2.6.4",
     ] {
         let newer = launch_settings(None, version).unwrap();
         assert_eq!(newer["experimental"]["automations"], false);
@@ -804,7 +804,7 @@ fn launch_disables_automations_using_the_versions_config_schema() {
 fn launch_keeps_assistant_parts_inline_on_pinned_versions() {
     for version in [
         "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1", "2.6.0",
-        "2.6.1", "2.6.2", "2.6.3",
+        "2.6.1", "2.6.2", "2.6.3", "2.6.4",
     ] {
         let settings = launch_settings(None, version).unwrap();
         assert_eq!(settings["experimental"]["part_rows"], false, "{version}");
@@ -821,7 +821,7 @@ fn launch_pins_inline_media_and_catalog_window_only_on_2_6() {
         r#"{"$schema":"https://opencode.ai/config.json","automations":false,"enabled_providers":[],"experimental":{"automations":false,"part_rows":false}}"#
     );
 
-    for version in ["2.6.0", "2.6.1", "2.6.2", "2.6.3"] {
+    for version in ["2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4"] {
         let current = launch_settings(None, version).unwrap();
         assert_eq!(current["experimental"]["media_blob"], false, "{version}");
         assert_eq!(
@@ -849,6 +849,7 @@ fn version_output_is_accepted_only_in_its_measured_form() {
     assert_eq!(parse("opencode v2.6.1\n").unwrap(), "2.6.1");
     assert_eq!(parse("opencode v2.6.2\n").unwrap(), "2.6.2");
     assert_eq!(parse("opencode v2.6.3\n").unwrap(), "2.6.3");
+    assert_eq!(parse("opencode v2.6.4\n").unwrap(), "2.6.4");
     // OpenCode 1 printed a bare version; no OpenCode 1 build is accepted in any form.
     for refused in [
         "2.0.26",
@@ -859,7 +860,7 @@ fn version_output_is_accepted_only_in_its_measured_form() {
         "opencode v2.4.0",
         "opencode v2.4.7",
         "opencode v2.5.2",
-        "opencode v2.6.4",
+        "opencode v2.6.5",
         "2.4.1",
         "2.4.2",
         "2.4.3",
