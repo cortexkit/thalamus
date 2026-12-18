@@ -74,6 +74,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_plan_tool_output_obeys_the_lane_limit",
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_plan_tool_output_alias_obeys_the_lane_limit",
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_delivered_tool_result_errors",
+    # A failed call's early live finish reports the byte size OpenCode stores for it.
+    "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_tool_finished_output_bytes_match_session_read",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_offers_and_runs_a_tool_without_properties",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_delivered_tool_result_errors",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_plan_tool_output_obeys_the_lane_limit",
