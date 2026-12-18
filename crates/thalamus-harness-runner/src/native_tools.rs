@@ -587,6 +587,11 @@ pub mod subc_route;
 pub mod tool_routes;
 pub use result_intake::Intake;
 use result_intake::{Format, Policy, TerminalReply};
+
+/// Module tests check the compiled policy, independently of the answer they receive.
+#[cfg(feature = "test-seams")]
+pub const EXPECT_RESULT_CUT: bool = result_intake::CUT_TOOL_RESULTS;
+
 /// The reason a provider's reply holds the call, when the reply is a held reply
 /// this harness should wait on. Only a tool that answers in `tool-result/v1` can
 /// hold a call; a `held` member in any other tool's reply is that tool's own

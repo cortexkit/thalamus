@@ -938,8 +938,6 @@ async fn an_undo_removes_the_counts_of_removed_pi_calls_and_results() {
     assert_eq!(left, 0);
 }
 
-/// A yielded call's counts are its interim's: the first applied answer owns them, and
-/// neither a repeated hand-back, its late result nor its notice changes them.
 #[tokio::test]
 async fn cut_fact_write_failure_rolls_back_the_answer_and_a_replayed_duplicate_cannot_win() {
     let mut f = fixture();
@@ -1058,6 +1056,7 @@ async fn a_late_notice_riding_another_result_leaves_both_calls_cut_facts_alone()
     assert_eq!(stored_cut(&f, &reference, origin), None);
 }
 
+/// A yielded call's counts belong to its interim answer, not its later notice.
 #[tokio::test]
 async fn a_yielded_calls_first_answer_owns_its_counts() {
     let mut f = fixture();

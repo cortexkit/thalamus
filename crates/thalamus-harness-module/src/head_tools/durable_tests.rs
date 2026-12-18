@@ -631,10 +631,7 @@ async fn recovered_unproven_custody_uses_the_active_limit_and_does_not_replace_t
     // No dispatch format was recorded; this is legacy even on the enabled deployment.
     seed_entry("first", 1, json!("x".repeat(65_537)));
     let winner = recover().await;
-    // The enabled synthetic build changes only the activation constant. Keep the
-    // expected mode independent of the intake outcome under test.
-    let enabled = std::env::var_os("THALAMUS_TEST_EXPECT_ACTIVE_CUT").is_some();
-    if enabled {
+    if crate::native_tools::EXPECT_RESULT_CUT {
         assert_eq!(
             winner["result"],
             json!({"outcome":"completed", "result":{"content":[
