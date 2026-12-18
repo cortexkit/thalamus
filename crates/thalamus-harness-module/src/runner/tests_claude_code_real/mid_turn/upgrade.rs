@@ -24,10 +24,11 @@ async fn real_claude_code_upgrade_from_2_1_332_keeps_request_bytes_except_billin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.352, 2.1.351, 2.1.350, 2.1.349, 2.1.348, 2.1.347, 2.1.346, 2.1.341 or 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and its rollback binary in THALAMUS_CC_MID_TURN_RESUME_BIN"]
+#[ignore = "needs Claude Code 2.1.353, 2.1.352, 2.1.351, 2.1.350, 2.1.349, 2.1.348, 2.1.347, 2.1.346, 2.1.341 or 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and its rollback binary in THALAMUS_CC_MID_TURN_RESUME_BIN"]
 async fn real_claude_code_upgrade_and_rollback_keep_cached_prefix_bytes() {
     let new_version = real_claude_version();
     let old_version = match new_version {
+        "2.1.353" => "2.1.352",
         "2.1.352" => "2.1.351",
         "2.1.351" => "2.1.350",
         "2.1.350" => "2.1.349",
@@ -71,7 +72,14 @@ fn without_entrypoint_metadata<'a>(body: &'a [u8], version: &str) -> std::borrow
     let body = std::str::from_utf8(body).unwrap();
     if !matches!(
         version,
-        "2.1.346" | "2.1.347" | "2.1.348" | "2.1.349" | "2.1.350" | "2.1.351" | "2.1.352"
+        "2.1.346"
+            | "2.1.347"
+            | "2.1.348"
+            | "2.1.349"
+            | "2.1.350"
+            | "2.1.351"
+            | "2.1.352"
+            | "2.1.353"
     ) {
         assert_eq!(entrypoint, None, "unexpected entrypoint on {version}");
         return body.into();

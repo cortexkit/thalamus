@@ -154,20 +154,20 @@ stand-in model. Each needs its pinned version:
   export THALAMUS_TEST_PI_AUTH_PACKAGES="$auth_dir/node_modules/@cortexkit"
   ```
 
-- **Claude Code 2.1.352:** `probes/claude-code-linux/fetch.sh <folder>`; set
+- **Claude Code 2.1.353:** `probes/claude-code-linux/fetch.sh <folder>`; set
   `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`. To run the two-binary resume tests,
-  also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.351` and set
+  also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.352` and set
   `THALAMUS_CC_MID_TURN_RESUME_BIN=<rollback-folder>/claude`. Tests that start on
-  2.1.351 use 2.1.350, those on 2.1.350 use 2.1.349, those on 2.1.349 use 2.1.348,
-  those on 2.1.348 use 2.1.347, those on 2.1.347 use 2.1.346, those on 2.1.346 use
-  2.1.341, those on 2.1.341 use 2.1.337, those on 2.1.337 use 2.1.336, those on
-  2.1.336 use 2.1.335, and those on 2.1.335 use 2.1.332. The rollback from 2.1.335
-  to 2.1.332 can rewrite the cached conversation prefix once without losing the text
-  added during the turn.
+  2.1.352 use 2.1.351, those on 2.1.351 use 2.1.350, those on 2.1.350 use 2.1.349,
+  those on 2.1.349 use 2.1.348, those on 2.1.348 use 2.1.347, those on 2.1.347 use
+  2.1.346, those on 2.1.346 use 2.1.341, those on 2.1.341 use 2.1.337, those on
+  2.1.337 use 2.1.336, those on 2.1.336 use 2.1.335, and those on 2.1.335 use
+  2.1.332. The rollback from 2.1.335 to 2.1.332 can rewrite the cached conversation
+  prefix once without losing the text added during the turn.
   For Windows x64, run `probes/claude-code-windows/fetch.sh download <bundle>`
   on a networked machine, then `probes/claude-code-windows/fetch.sh stage <bundle> <folder>`
   in Git Bash on Windows and set `THALAMUS_CLAUDE_CODE_BIN` to the absolute path of
-  `<folder>/claude.exe`. Pass `2.1.351` to both steps for rollback. Both steps verify
+  `<folder>/claude.exe`. Pass `2.1.352` to both steps for rollback. Both steps verify
   the archive's checksum; do not commit it.
 
 Run the ones covering a change to a host, its plugin or its extension. For example,
