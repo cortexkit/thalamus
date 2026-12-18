@@ -654,6 +654,17 @@ impl Runner {
                 Ok(())
             })?;
         }
+        // What the runner's cut left out of a result held apart from its call, bound
+        // to this message's part when the host's intake stored it.
+        if row
+            .parts
+            .iter()
+            .any(|part| matches!(part, display::DisplayPart::ToolResult(_)))
+        {
+            self.store.snapshot(reference, |tx| {
+                super::call_records::show_bound_cuts(tx, &entry.mid, &mut row)
+            })?;
+        }
         Ok(row)
     }
 

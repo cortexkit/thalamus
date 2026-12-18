@@ -232,6 +232,24 @@ impl EntryCodec for Anthropic {
         Some(entry.as_ref().map_or(0, crate::neutral::numbered_parts))
     }
 
+    /// A user message's `tool_result` blocks; each projects as the result part keyed by
+    /// its block's position in the message's content.
+    fn result_parts<'a>(&self, value: &'a Value) -> Vec<super::ResultPart<'a>> {
+        value["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, block)| block["type"] == "tool_result")
+            .filter_map(|(at, block)| {
+                Some(super::ResultPart {
+                    tool_call_id: block["tool_use_id"].as_str().filter(|id| !id.is_empty())?,
+                    part: at.to_string(),
+                })
+            })
+            .collect()
+    }
+
     fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
         value.clone()
     }

@@ -4,6 +4,20 @@
 use super::*;
 use crate::native_tools::result_intake::Format;
 use crate::sqlite_integer::sql_i64;
+use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
+use std::collections::BTreeMap;
+
+fn cut_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResultCut> {
+    cut_from_row_at(row, 0)
+}
+
+fn cut_from_row_at(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<ResultCut> {
+    let count = |index: usize| -> rusqlite::Result<usize> {
+        usize::try_from(row.get::<_, i64>(index)?)
+            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, i64::MIN))
+    };
+    Ok(ResultCut::new(count(at)?, count(at + 1)?))
+}
 
 pub(in crate::runner) struct ResultDispatch<'a> {
     pub incarnation: &'a str,
@@ -62,6 +76,98 @@ impl Tx<'_> {
             |row| row.get(0),
         ).optional()?;
         Ok(Format::from_stored(format.as_deref()))
+    }
+
+    /// Record what the runner's cut left out of call `key`'s answer, in the write that
+    /// settles the call. The first applied answer owns the counts: a row that already
+    /// holds counts is never changed.
+    pub(in crate::runner) fn record_result_cut(
+        &self,
+        key: &str,
+        cut: ResultCut,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT INTO harness_runner_tool_result(session_ref,call_key,lines_omitted,bytes_omitted)
+             VALUES (?1,?2,?3,?4)
+             ON CONFLICT(session_ref,call_key) DO UPDATE SET
+               lines_omitted=excluded.lines_omitted, bytes_omitted=excluded.bytes_omitted
+             WHERE harness_runner_tool_result.lines_omitted IS NULL",
+            params![
+                self.session_ref,
+                key,
+                sql_i64(cut.lines_omitted as u64)?,
+                sql_i64(cut.bytes_omitted as u64)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A new record for call `key` starts without counts: a cut kept for an earlier call
+    /// under the same key (its record pruned, or written before a rollback) is not this
+    /// call's.
+    pub(in crate::runner) fn forget_result_cut(&self, key: &str) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND call_key=?2",
+            params![self.session_ref, key],
+        )?;
+        Ok(())
+    }
+
+    /// The counts recorded for call `key`, by its durable key.
+    pub(in crate::runner) fn result_cut(&self, key: &str) -> rusqlite::Result<Option<ResultCut>> {
+        self.tx
+            .query_row(
+                "SELECT lines_omitted,bytes_omitted FROM harness_runner_tool_result
+                 WHERE session_ref=?1 AND call_key=?2 AND lines_omitted IS NOT NULL",
+                params![self.session_ref, key],
+                cut_from_row,
+            )
+            .optional()
+    }
+
+    /// Bind call `key`'s counts to the stored message `mid` and display part `part` that
+    /// hold its result, as the host's intake proved them. A row already bound keeps its
+    /// first binding; a call with no counts gets no row.
+    pub(in crate::runner) fn bind_result_part(
+        &self,
+        key: &str,
+        mid: &str,
+        part: &str,
+    ) -> rusqlite::Result<bool> {
+        Ok(self.tx.execute(
+            "UPDATE harness_runner_tool_result SET result_mid=?3, result_part=?4
+             WHERE session_ref=?1 AND call_key=?2 AND lines_omitted IS NOT NULL
+               AND result_mid IS NULL",
+            params![self.session_ref, key, mid, part],
+        )? == 1)
+    }
+
+    /// The counts bound to the results message `mid` holds, by display part key. One
+    /// indexed lookup per message; a part bound twice is ambiguous and gets none.
+    pub(in crate::runner) fn result_cuts_in(
+        &self,
+        mid: &str,
+    ) -> rusqlite::Result<BTreeMap<String, ResultCut>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT result_part,lines_omitted,bytes_omitted FROM harness_runner_tool_result
+             INDEXED BY harness_runner_tool_result_by_part
+             WHERE session_ref=?1 AND result_mid=?2 AND lines_omitted IS NOT NULL",
+        )?;
+        let rows = query.query_map(params![self.session_ref, mid], |row| {
+            Ok((row.get::<_, String>(0)?, cut_from_row_at(row, 1)?))
+        })?;
+        let mut found = BTreeMap::new();
+        let mut ambiguous = Vec::new();
+        for row in rows {
+            let (part, cut) = row?;
+            if found.insert(part.clone(), cut).is_some() {
+                ambiguous.push(part);
+            }
+        }
+        for part in ambiguous {
+            found.remove(&part);
+        }
+        Ok(found)
     }
 
     pub(in crate::runner) fn forget_result_dispatch(&self, key: &str) -> rusqlite::Result<()> {

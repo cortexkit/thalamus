@@ -227,6 +227,18 @@ impl CallKeys {
         Ok(keyed)
     }
 
+    /// The served key of the call `call` that reply `reply` made, for a result entry its
+    /// host chained right after that reply (Pi's `toolResult`, whose call keys name the
+    /// reply's entry id).
+    pub(crate) fn of_chained_result(
+        &self,
+        index: Index<'_>,
+        reply: &str,
+        call: &str,
+    ) -> rusqlite::Result<Keyed> {
+        self.pi_named(index, reply, call)
+    }
+
     /// The served key of a call this module keys `own` in message `mid` on a harness whose
     /// keys don't name the session (OpenCode 2).
     pub(crate) fn derived(
@@ -516,6 +528,7 @@ pub(super) fn display(
     }
     if message["content"].is_array() {
         let served = keys.of_message(&index_of(tx), message)?;
+        let mut cuts = Vec::new();
         let shown = row.parts.iter_mut().filter_map(|part| match part {
             cortexkit_role_llm_runner::display::DisplayPart::ToolCall(call) => Some(call),
             _ => None,
@@ -532,8 +545,28 @@ pub(super) fn display(
                 Some(keyed) => dispatch_of(tx, keyed, &id, false)?.map(|(_, pin)| pin),
                 None => None,
             };
+            // The call's result sits in the same stored part, so the part's durable call
+            // key names the call whose counts it shows.
+            if let Some(keyed) = &keyed {
+                if let Some(cut) = keyed.recorded(|key| tx.result_cut(key))? {
+                    cuts.push((call.part.clone(), cut));
+                }
+            }
             call.call_carrier = keyed.as_ref().and_then(|keyed| keyed.carrier.clone());
             call.call_key = keyed.map(|keyed| keyed.key);
+        }
+        for (part, cut) in cuts {
+            let result = row.parts.iter_mut().find_map(|shown| match shown {
+                cortexkit_role_llm_runner::display::DisplayPart::ToolResult(result)
+                    if result.part == part && !result.provider_executed =>
+                {
+                    Some(result)
+                }
+                _ => None,
+            });
+            if let Some(result) = result {
+                result.cut = Some(cut);
+            }
         }
         return Ok(());
     }

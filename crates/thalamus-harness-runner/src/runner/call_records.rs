@@ -20,6 +20,16 @@ impl<'a> From<&'a Value> for CallAnswer<'a> {
     }
 }
 
+/// What a host's intake proved about one stored tool result: the durable key of the call
+/// it answers, and the stored message and display part that hold it
+/// ([`Runner::bind_result_parts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultJoin {
+    pub call_key: String,
+    pub mid: String,
+    pub part: String,
+}
+
 /// What became of a new call's record ([`Runner::record_new_tool_call`]).
 pub(crate) enum NewCall {
     /// Recorded here: the call is to be sent.
@@ -66,6 +76,81 @@ pub(super) fn results_stored(
         .into_iter()
         .collect();
     tx.tombstone_tool_calls(&keys, &call_ids, now)
+}
+
+/// Show the counts of each result in `row` that a host's intake bound to message `mid`'s
+/// display part ([`store::Tx::bind_result_part`]). One indexed lookup for the row; a
+/// result already showing counts, or one the model provider ran itself, is left alone.
+/// Display limits only ever set `truncated`, never these counts.
+pub(super) fn show_bound_cuts(
+    tx: &store::Tx<'_>,
+    mid: &str,
+    row: &mut cortexkit_role_llm_runner::display::DisplayRow,
+) -> rusqlite::Result<()> {
+    use cortexkit_role_llm_runner::display::DisplayPart;
+    let open = |part: &DisplayPart| matches!(part, DisplayPart::ToolResult(result) if result.cut.is_none() && !result.provider_executed);
+    if !row.parts.iter().any(open) {
+        return Ok(());
+    }
+    let cuts = tx.result_cuts_in(mid)?;
+    if cuts.is_empty() {
+        return Ok(());
+    }
+    for part in &mut row.parts {
+        if let DisplayPart::ToolResult(result) = part {
+            if result.cut.is_none() && !result.provider_executed {
+                result.cut = cuts.get(&result.part).copied();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bind the counts of the call whose result entry `mid` holds to that entry, when its host
+/// chained it after the reply that made the call ([`EntryCodec::chained_result`]). The
+/// reply is the newest assistant entry stored before the result in the session's lineage,
+/// the reply `session.tool_calls` pairs such results with, and the host must have written
+/// the result right after it or after one of its earlier results. The call is then the
+/// one that reply made, under its durable key: a model call id is never matched across
+/// replies. A call with no counts gets no binding.
+pub(super) fn bind_chained_result(
+    tx: &store::Tx<'_>,
+    codec: &dyn EntryCodec,
+    keys: &call_identity::CallKeys,
+    lineage: &str,
+    mid: &str,
+    message: &Value,
+) -> rusqlite::Result<()> {
+    let Some(chained) = codec.chained_result(message) else {
+        return Ok(());
+    };
+    let Some(at) = tx.entry_ordinal(lineage, mid)? else {
+        return Ok(());
+    };
+    let Some(reply) = tx.assistant_before(lineage, at)? else {
+        return Ok(());
+    };
+    let Some(reply_at) = tx.entry_ordinal(lineage, &reply)? else {
+        return Ok(());
+    };
+    let chained_after_reply = chained.after == reply
+        || tx
+            .entry_ordinal(lineage, chained.after)?
+            .is_some_and(|after| reply_at < after && after < at);
+    if !chained_after_reply {
+        return Ok(());
+    }
+    let keyed = keys.of_chained_result(
+        &call_identity::index_of(tx),
+        &reply,
+        chained.result.tool_call_id,
+    )?;
+    keyed.recorded(|key| {
+        Ok(tx
+            .bind_result_part(key, mid, &chained.result.part)?
+            .then_some(()))
+    })?;
+    Ok(())
 }
 
 /// Whether call `key` of run `run` ended with no answer because a caller stopped the run:
@@ -171,6 +256,23 @@ impl Runner {
         })
     }
 
+    /// The host's intake proved that the stored message `mid` holds the result of call
+    /// `call_key` as display part `part`, for each join: the call's counts, if the runner
+    /// cut its answer, show on that part. One write for the batch. A host calls this
+    /// before it hands the runner the message, so a restart between the two can't lose
+    /// the link and no read can see the message before its link.
+    pub fn bind_result_parts(&self, session_ref: &str, joins: &[ResultJoin]) -> Result<(), Error> {
+        if joins.is_empty() {
+            return Ok(());
+        }
+        self.store.write(session_ref, |tx| {
+            for join in joins {
+                tx.bind_result_part(&join.call_key, &join.mid, &join.part)?;
+            }
+            Ok(())
+        })
+    }
+
     /// The session's record of call `key`, if one was written.
     pub fn tool_call_record(
         &self,
@@ -260,6 +362,25 @@ impl Runner {
         outcome: &Value,
     ) -> Result<bool, Error> {
         self.settle_tool_answer(session_ref, key, incarnation, dispatches, outcome.into())
+    }
+
+    /// [`Self::settle_tool_call`] with the counts the runner's cut left out of `outcome`,
+    /// as the tool lane settles a cut answer, for tests of other crates.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn settle_cut_tool_call_for_test(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+        cut: ResultCut,
+    ) -> Result<bool, Error> {
+        let answer = CallAnswer {
+            outcome,
+            cut: Some(cut),
+        };
+        self.settle_tool_answer(session_ref, key, incarnation, dispatches, answer)
     }
 
     pub(crate) fn settle_tool_answer(
@@ -392,7 +513,11 @@ impl Runner {
             if outcome["outcome"] != "outcome_unknown" {
                 tx.forget_result_dispatch(key)?;
             }
-            let _cut = answer.cut;
+            // Only the write that applies the answer records its counts; a refused,
+            // stale or rolled-back settlement leaves the fact as it was.
+            if let Some(cut) = answer.cut {
+                tx.record_result_cut(key, cut)?;
+            }
             tx.record_tool_change(key, outcome, |harness| self.tool_versions_on(harness))?;
         }
         Ok(settled)
@@ -580,15 +705,20 @@ impl Runner {
         call: &crate::native_tools::HandedBack,
     ) -> Result<bool, Error> {
         self.store.write(session_ref, |tx| {
-            let _cut = answer.cut;
-            tx.settle_yielded_call(
+            let settled = tx.settle_yielded_call(
                 key,
                 incarnation,
                 dispatches,
                 answer.outcome,
                 call,
                 crate::now().0,
-            )
+            )?;
+            // A yielded call's counts are its interim's. The late result later reaches the
+            // session only as notice text and never changes them.
+            if let (true, Some(cut)) = (settled, answer.cut) {
+                tx.record_result_cut(key, cut)?;
+            }
+            Ok(settled)
         })
     }
 
@@ -654,7 +784,10 @@ impl Runner {
             .write(session_ref, |tx| {
                 let session = tx.session::<SessionRecord>()?.expect("a session");
                 let codec = store::entry_codec::for_session(&session)?;
-                results_stored(tx, codec, message, crate::now().0)
+                results_stored(tx, codec, message, crate::now().0)?;
+                let mid = message["id"].as_str().unwrap_or_default();
+                let keys = call_identity::CallKeys::of(&session);
+                bind_chained_result(tx, codec, &keys, &session.lineage, mid, message)
             })
             .unwrap();
     }

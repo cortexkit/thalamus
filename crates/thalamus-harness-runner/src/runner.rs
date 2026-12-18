@@ -24,6 +24,7 @@ mod admission;
 pub mod agent_data;
 pub mod call_identity;
 mod call_records;
+pub use call_records::ResultJoin;
 pub(crate) use call_records::{CallAnswer, NewCall};
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
@@ -166,6 +167,8 @@ mod tests_message_marks;
 mod tests_notices;
 #[cfg(all(test, feature = "test-support"))]
 mod tests_reply_method;
+#[cfg(test)]
+mod tests_result_cut;
 #[cfg(test)]
 mod tests_steer_before_start;
 #[cfg(test)]

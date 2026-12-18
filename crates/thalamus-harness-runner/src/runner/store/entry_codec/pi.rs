@@ -254,6 +254,25 @@ impl EntryCodec for Pi {
         Some(entry.as_ref().map_or(0, crate::neutral::numbered_parts))
     }
 
+    /// Pi writes each call's result as a `toolResult` entry of its own, chained after the
+    /// reply making the call or after that reply's earlier results. Its display row is the
+    /// one result part, keyed `0`.
+    fn chained_result<'a>(&self, value: &'a Value) -> Option<super::ChainedResult<'a>> {
+        if value["type"] != "message" || value["message"]["role"] != "toolResult" {
+            return None;
+        }
+        let tool_call_id = value["message"]["toolCallId"]
+            .as_str()
+            .filter(|id| !id.is_empty())?;
+        Some(super::ChainedResult {
+            result: super::ResultPart {
+                tool_call_id,
+                part: "0".to_owned(),
+            },
+            after: value["parentId"].as_str().filter(|id| !id.is_empty())?,
+        })
+    }
+
     fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
         value.clone()
     }

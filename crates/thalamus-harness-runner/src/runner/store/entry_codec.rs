@@ -136,6 +136,37 @@ pub trait EntryCodec: Sync {
     /// marker); `None` when the mapping can't read it, as a read of the whole session then
     /// can't either.
     fn numbered_parts(&self, value: &Value, mid: &str, written_at: u64) -> Option<u64>;
+    /// The tool result this stored message holds as an entry of its own, chained by the
+    /// host right after the reply that made the call (Pi's `toolResult` entry): the call's
+    /// model id, the entry it follows, and the key its display row gives the result.
+    /// `None` for any other message, and for a harness whose results are not so chained.
+    fn chained_result<'a>(&self, _value: &'a Value) -> Option<ChainedResult<'a>> {
+        None
+    }
+    /// The tool results this stored message holds apart from the message that made their
+    /// calls, in stored order, each with the key its display row gives the result part.
+    /// Its host proves which call each answers; this only names where each one shows.
+    fn result_parts<'a>(&self, _value: &'a Value) -> Vec<ResultPart<'a>> {
+        Vec::new()
+    }
+}
+
+/// A tool result as a stored message holds it apart from its call, and the display part
+/// key it projects under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultPart<'a> {
+    /// The model's id of the call the result answers.
+    pub tool_call_id: &'a str,
+    pub part: String,
+}
+
+/// A result entry the host chained after the reply making its call ([`EntryCodec::chained_result`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainedResult<'a> {
+    pub result: ResultPart<'a>,
+    /// The entry the host wrote this one after: the reply, or an earlier result of the
+    /// same reply.
+    pub after: &'a str,
 }
 
 /// Walk corresponding array members after a payload-only projection.

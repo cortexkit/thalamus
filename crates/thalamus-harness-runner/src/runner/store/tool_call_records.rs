@@ -348,6 +348,9 @@ impl Tx<'_> {
                 record.tool_route.as_ref().map(|route| serde_json::json!(route).to_string()),
             ],
         )?;
+        if changed == 1 {
+            self.forget_result_cut(&record.call_key)?;
+        }
         Ok(changed == 1)
     }
 
