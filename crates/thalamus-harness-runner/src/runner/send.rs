@@ -3660,14 +3660,11 @@ impl Runner {
         super::send_clock::mark("routing");
         // Ordered sends on an idle session have no run until observation chooses
         // their mode. Their durable receipt can be answered before that pass too.
+        // A send that starts its own run on an idle session is answered the same way,
+        // whatever its delivery: an `interrupt` with no run active has nothing to stop,
+        // so it is an ordinary start and answers `pending` like a queued one.
         let idle_ordered = send.ordered.is_some() && idle && !blocked;
-        if idle_ordered
-            || (starts_now
-                && !joins
-                && active.is_none()
-                && delivery != "interrupt"
-                && decision_ready)
-        {
+        if idle_ordered || (starts_now && !joins && active.is_none() && decision_ready) {
             let reply = self.recorded_reply(session_ref, &send_id)?;
             let runner = self.self_ref.clone();
             let session_ref = session_ref.to_owned();
