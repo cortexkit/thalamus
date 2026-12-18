@@ -546,6 +546,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::plan_note_undo::real_opencode2_plan_note_undo_preserves_the_request_prefix",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_holds_system_and_tool_changes",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_change_applies_a_waiting_plan_change",
+    # A waiting change that adds a tool installs at a run's first request: admission registers it.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_waiting_change_that_adds_a_tool_installs_at_a_runs_first_request",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_tool_change_strips_earlier_signed_reasoning",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_view",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_the_pages_apps_read",

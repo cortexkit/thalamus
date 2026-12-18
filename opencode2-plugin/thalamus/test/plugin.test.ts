@@ -113,6 +113,17 @@ test("a prompt registers the plan's tools once, top level", async () => {
   assert.equal(ctx.reloads, 1);
 });
 
+test("a prompt also registers the tools a pending plan change adds", async () => {
+  const ctx = context();
+  const added = { name: "notes", description: "The notes.", input_schema: schema };
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": { ...plan, register_tools: [added] } }).call });
+  const delivered = prompted({ sessionID: "ses_1", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } });
+  await thalamus.prompt(ctx, delivered);
+  assert.ok(ctx.registered.has(registryKey("board")));
+  assert.ok(ctx.registered.has(registryKey("notes")));
+  assert.equal(ctx.reloads, 1);
+});
+
 test("an object without properties is registered and offered as a no-argument tool", async () => {
   const input = { type: "object", additionalProperties: false };
   const submit = { type: "object" };

@@ -144,6 +144,10 @@ export type Surface = {
   // On a prompt's admission: why the first request of the run it starts must ask the
   // module (`asks`, the module's `Runner::run_start_asks`), or null when it need not.
   run_start?: { asks?: string | null };
+  // On a prompt's admission: the tools a pending plan change adds, which the plugin
+  // registers with the server then. The run's first request may install the change, and a
+  // request can only carry tools registered before it was built.
+  register_tools?: PlanTool[];
   // The answer to the request's `held` (the module's `opencode2::short_answer`). `same`
   // says the plugin's kept request is still what this one starts with and its counted
   // numbers are the plan's: `tail` is then the plan's items for the appended messages,

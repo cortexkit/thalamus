@@ -3871,7 +3871,62 @@ async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
     rig.running.shutdown().await;
 }
-/// A model request whose plugin still holds the session's last request goes out joined
+
+/// A waiting change that adds a tool the server has never registered, applied at a run
+/// whose first request reaches its reconcile point (here a model change): the prompt's
+/// admission registers the added tool, so that request installs the change and goes out
+/// with it instead of being refused for a tool the server doesn't have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_waiting_change_that_adds_a_tool_installs_at_a_runs_first_request() {
+    let rig = Rig::start_claude("real-opencode2-plan-adds-tool").await;
+    let binding = rig.binding("ses_noteadds");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": {"provider": "claude", "model": "claude-opus-5-5"},
+                "plan": without_tool(plan(&["aft", "prefrontal-core"]), "bash")}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let first = claude_requests(&rig)
+        .last()
+        .cloned()
+        .expect("no Claude request");
+    assert!(
+        !claude_tools(&first).contains(&"bash".to_owned()),
+        "{first}"
+    );
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": plan(&["aft", "prefrontal-core"]),
+                "policy": "notes_until_rebuild", "generation": 1}),
+        )
+        .await;
+    assert_eq!(reply["applies_from_next_run"], false, "{reply}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "second",
+                "model": {"provider": "claude", "model": "claude-sonnet-4-6"}}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let second = claude_requests(&rig)
+        .into_iter()
+        .rfind(|request| request.to_string().contains("Second turn."))
+        .unwrap();
+    assert!(
+        claude_tools(&second).contains(&"bash".to_owned()),
+        "{second}"
+    );
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    rig.running.shutdown().await;
+}
 /// from it: the module answers without system text, tools or plan (or isn't asked at
 /// all), and the plugin sends what it sent before plus the new messages, numbered by its
 /// own count. Three turns run, the first with a tool call. The session's first request

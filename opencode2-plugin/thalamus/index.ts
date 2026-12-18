@@ -1109,14 +1109,18 @@ export function createThalamus({
   }
 
   // A request's tool list is fixed before its `context` hook runs, so the session's plan
-  // tools are registered when each prompt is admitted, ahead of the run's requests.
+  // tools are registered when each prompt is admitted, ahead of the run's requests, with
+  // the tools a pending plan change adds, which the run's first request may install.
   async function admit(ctx: HostContext, sessionID: string) {
     const surface = await surfaceOf(sessionID);
     runOver.delete(sessionID);
     promptAdmitted(sessionID, surface.run_start, surface.generation, surface.tools);
     takeRunCache(sessionID, surface.cache);
     takeRunLimits(sessionID, surface.limits);
-    await ensure(ctx, surface.tools);
+    const ahead = Array.isArray(surface.register_tools)
+      ? surface.register_tools.filter((tool) => typeof tool?.name === "string")
+      : [];
+    await ensure(ctx, [...surface.tools, ...ahead]);
   }
 
   // Each model request of a hosted session carries exactly its plan's system text and

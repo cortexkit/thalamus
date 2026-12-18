@@ -1471,6 +1471,13 @@ impl Endpoint {
                         surface["limits"] = json!({"max_output_tokens": cap, "output_exact": true});
                     }
                     surface["run_start"] = json!({"asks": asks});
+                    if let Some(tools) = self
+                        .runner
+                        .pending_tools_to_register(reference, &surface)
+                        .map_err(|_| "shim_unavailable")?
+                    {
+                        surface["register_tools"] = tools;
+                    }
                 }
                 self.runner
                     .answer_media_limits_if_full(reference, &mut surface)

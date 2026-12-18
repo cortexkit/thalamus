@@ -425,6 +425,40 @@ pub(super) fn changed_surfaces(tools: bool, system_text: bool) -> Vec<&'static s
 /// Where a session's record keeps the tool definitions its host installs itself.
 pub const HOST_TOOLS: &str = "host_tools";
 
+/// The tool definitions in `definitions` whose names `answer["tools"]` doesn't list, or
+/// `None` when there are none.
+fn tools_not_listed(definitions: &Value, answer: &Value) -> Option<Value> {
+    let listed: std::collections::BTreeSet<&str> = answer["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    let added: Vec<Value> = definitions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tool| {
+            tool["name"]
+                .as_str()
+                .is_some_and(|name| !listed.contains(name))
+        })
+        .cloned()
+        .collect();
+    (!added.is_empty()).then_some(Value::Array(added))
+}
+
+#[test]
+fn only_tools_the_answer_does_not_list_are_registered_ahead() {
+    let answer = json!({"tools": [{"name": "board", "description": "old"}]});
+    let pending = json!([{"name": "board", "description": "new"}, {"name": "notes"}]);
+    assert_eq!(
+        tools_not_listed(&pending, &answer),
+        Some(json!([{"name": "notes"}]))
+    );
+    assert_eq!(tools_not_listed(&json!([{"name": "board"}]), &answer), None);
+}
+
 /// The surface `pending` offers a host that installs it itself: the session's surface
 /// with the change's system text and tools, marked `install` and with its `required`
 /// marker.
@@ -2468,6 +2502,30 @@ impl Runner {
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
         self.surface_for_active_run(session_ref, &session)
+    }
+
+    /// The tools a pending plan change adds that `answer` doesn't list, for a host that
+    /// registers a tool before a request can carry it. A prompt's admission registers them,
+    /// so a run whose first request reaches the change's reconcile point can install it
+    /// there instead of being refused for a tool the host doesn't have yet. `None` when the
+    /// change adds no tool, or none is pending.
+    pub fn pending_tools_to_register(
+        &self,
+        session_ref: &str,
+        answer: &Value,
+    ) -> Result<Option<Value>, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(None);
+        };
+        if session.launch.no_tools {
+            return Ok(None);
+        }
+        let definitions = session
+            .change
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.tool_definitions.as_deref());
+        Ok(definitions.and_then(|definitions| tools_not_listed(definitions, answer)))
     }
 
     /// [`Self::surface_in_effect`] read from the session's record without taking its lock:
