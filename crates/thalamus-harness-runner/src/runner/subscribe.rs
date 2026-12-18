@@ -2337,7 +2337,7 @@ pub(super) fn record_anthropic(
 }
 
 /// What became of a Claude Code call as a live `tool_finished` tells it, and the size
-/// of the result that says so: the outcome `run.tool_calls` lists for it
+/// of the text Claude Code saved for it: the outcome `run.tool_calls` lists for it
 /// ([`super::tool_calls::anthropic_outcome`]) in the live event's terms. A call its
 /// record still holds open (Claude Code stopped waiting for it) is told by the result
 /// Claude Code stored for it. A failure of a call that was stopped (its record holds a
@@ -2354,20 +2354,9 @@ fn anthropic_live_outcome(
     let settled =
         record.filter(|record| matches!(record.state, CallState::Done | CallState::Tombstone));
     let outcome = super::tool_calls::anthropic_outcome(settled, Some(stored), permission);
-    let bytes = match settled {
-        Some(record) if record.state == CallState::Done => {
-            // A settled withdrawal records its normalized outcome as well as the raw
-            // withdrawal reply. Only the outcome can be rendered as a tool result.
-            record.outcome.as_ref().map_or(0, |outcome| {
-                let result = crate::runner::store::entry_codec::anthropic_formats::outcome_result(
-                    outcome,
-                    Some(&record.provider),
-                );
-                anthropic_result_content_bytes(&result["content"])
-            })
-        }
-        _ => anthropic_result_content_bytes(&stored["content"]),
-    };
+    // `stored` is the tool_result block from Claude Code's session file. Its text is the
+    // content llm-runner's output_bytes measures, even when Claude Code shortened an error.
+    let bytes = anthropic_result_content_bytes(&stored["content"]);
     let stopped = record.is_some_and(|record| record.withdrawal.is_some())
         || run.is_some_and(|run| run.cancel_requested || run.state == "cancelled");
     let outcome = match outcome {
@@ -3455,7 +3444,7 @@ mod display_state_tests {
     }
 
     #[test]
-    fn anthropic_tool_finished_counts_recorded_text() {
+    fn anthropic_tool_finished_counts_stored_text_for_a_completed_call() {
         let stored = json!({"type":"tool_result", "content":"a different result"});
         for result in [
             json!("sent"),
@@ -3464,7 +3453,7 @@ mod display_state_tests {
             let record = settled_anthropic_call(json!({"outcome":"completed", "result":result}));
             assert_eq!(
                 anthropic_live_outcome(Some(&record), &stored, None, None),
-                ("ok", 4)
+                ("ok", 18)
             );
         }
     }
@@ -3488,28 +3477,50 @@ mod display_state_tests {
     }
 
     #[test]
-    fn anthropic_tool_finished_counts_error_text() {
+    fn anthropic_tool_finished_uses_the_error_flag_and_saved_text() {
         let stored = json!({"type":"tool_result", "is_error":true, "content":"échec"});
         assert_eq!(
             anthropic_live_outcome(None, &stored, None, None),
             ("error", 6)
         );
-        let record =
-            settled_anthropic_call(json!({"outcome":"provider_unavailable", "provider":"relay"}));
-        assert_eq!(
-            anthropic_live_outcome(Some(&record), &stored, None, None),
-            ("error", "provider_unavailable: relay".len() as u64)
-        );
+        for outcome in [
+            json!({"outcome":"provider_unavailable", "provider":"relay"}),
+            json!({"outcome":"completed", "result":{
+                "content":[{"type":"text", "text":"the provider's whole error"}],
+                "isError":true
+            }}),
+        ] {
+            let record = settled_anthropic_call(outcome);
+            assert_eq!(
+                anthropic_live_outcome(Some(&record), &stored, None, None),
+                ("error", 6)
+            );
+        }
     }
 
     #[test]
-    fn anthropic_tool_finished_counts_the_outcome_text_of_a_settled_withdrawal() {
+    fn anthropic_tool_finished_keeps_cancellation_and_withdrawal_above_an_error() {
         let stored = json!({"type":"tool_result", "is_error":true, "content":"stopped"});
-        let mut record = settled_anthropic_call(json!({"outcome":"completed", "result":"sent"}));
-        record.withdrawal = Some(json!({"answer":"completed", "result":"sent"}));
+        let outcome = json!({"outcome":"completed", "result":{
+            "content":[{"type":"text", "text":"the provider's whole error"}],
+            "isError":true
+        }});
+        let cancelled: RunRecord = serde_json::from_value(json!({
+            "run_id":"run", "lineage":"lineage", "send_id":"send",
+            "state":"cancelled", "cancel_requested":true
+        }))
+        .unwrap();
+        let record = settled_anthropic_call(outcome.clone());
         assert_eq!(
-            anthropic_live_outcome(Some(&record), &stored, None, None),
-            ("cancelled", 4)
+            anthropic_live_outcome(Some(&record), &stored, None, Some(&cancelled)),
+            ("cancelled", 7)
+        );
+
+        let mut withdrawn = settled_anthropic_call(outcome);
+        withdrawn.withdrawal = Some(json!({"answer":"completed", "result":"sent"}));
+        assert_eq!(
+            anthropic_live_outcome(Some(&withdrawn), &stored, None, None),
+            ("cancelled", 7)
         );
     }
 

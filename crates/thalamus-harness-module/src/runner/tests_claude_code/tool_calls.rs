@@ -522,6 +522,37 @@ async fn a_calls_outcome_comes_from_its_record_then_its_stored_result() {
     }
 }
 
+/// An MCP result can complete at the provider and still be an error. Claude Code's saved
+/// `tool_result` carries the same failure, so run history must not read `completed` alone as
+/// success.
+#[tokio::test]
+async fn a_completed_call_with_an_mcp_error_result_reads_failed() {
+    let user = says("user", "return an error");
+    let mut script = Script::default();
+    script.prompt(&user).reply(
+        "msg_mcp_error",
+        vec![call("toolu_mcp_error", json!({}))],
+        vec![(
+            result("toolu_mcp_error", "the saved error", true),
+            accepted(),
+        )],
+        "tool_use",
+        SPENT,
+    );
+    let rig = Rig::new(&script.text()).await;
+    let run = ended_turn(&rig, &user, "mcp-error-run");
+    rig.dispatched("msg_mcp_error/toolu_mcp_error", "pin-error");
+    rig.settled(
+        "msg_mcp_error/toolu_mcp_error",
+        r#"{"outcome":"completed","result":{"content":[{"type":"text","text":"the provider's whole error"}],"isError":true}}"#,
+    );
+    rig.catch_up().await;
+
+    let listed = rig.listed(&run, 50).await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["outcome"], "failed", "{listed:?}");
+}
+
 /// The calls of [`a_calls_outcome_comes_from_its_record_then_its_stored_result`] the gate
 /// recorded.
 const RECORDED: [&str; 5] = ["done_ok", "done_err", "withdrawn", "held", "unknown"];

@@ -694,6 +694,116 @@ async fn real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens() {
     watch.each_once_and_ended_last(&run);
 }
 
+/// The live finish and `run.tool_calls` honor the tool's error flag, not merely the
+/// provider's completion. The live size is the saved text's byte length, including when Claude
+/// Code itself shortens a long error. Session reads are the independent source of that text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.352 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_tool_finishes_use_saved_errors_and_sizes() {
+    let rig = Rig::start("real-claude-code-tool-error-events").await;
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-tool-error-events");
+    let mut watch = Watch::live(&rig, &binding).await;
+    // The long error fits the module's ordinary MCP lane (64 KiB), but exceeds Claude Code
+    // 2.1.352's own 11,024 UTF-16-unit error limit. This rig doesn't negotiate the shared cut.
+    let cases = [
+        ("short-error", "tool failed: é🙂".to_owned(), true),
+        ("long-error", "x".repeat(50_000), true),
+        ("success", "echo succeeded: é🙂".to_owned(), false),
+    ];
+    for (index, (label, reply, error)) in cases.into_iter().enumerate() {
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("prefrontal-core".into(), "echo".into()),
+            json!({"content":[{"type":"text", "text":reply}], "isError":error}),
+        );
+        let mid = format!("msg_tool_outcome_{label}");
+        let call = format!("toolu_tool_outcome_{label}");
+        routed.answer([
+            answer(&mid, "Calling echo.", Some(&call)),
+            answer(&format!("{mid}_done"), "The tool answered.", None),
+        ]);
+        let mut send = json!({"prompt":"Call echo.", "send_id":label});
+        if index == 0 {
+            send["model"] = model();
+            send["plan"] = plan();
+        }
+        let run = rig.start_run(&binding, send).await;
+        watch.until_ended(&rig, &run).await;
+        let status = rig
+            .call(&binding, "run.status", json!({"run_id":run}))
+            .await;
+        assert_eq!(status["state"], "completed", "{label}: {status}");
+
+        let history = rig
+            .call(&binding, "run.tool_calls", json!({"run_id":run}))
+            .await;
+        let calls = history["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{label}: {history}");
+        assert_eq!(
+            calls[0]["outcome"],
+            if error { "failed" } else { "succeeded" },
+            "{label}: {history}"
+        );
+
+        let read = entries(
+            &rig.call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal":1, "limit":100}),
+            )
+            .await,
+        );
+        let stored = read
+            .iter()
+            .find_map(|entry| {
+                entry["message"]["content"]
+                    .as_array()?
+                    .iter()
+                    .find(|block| block["tool_use_id"] == call)
+            })
+            .unwrap_or_else(|| panic!("{label}: no saved tool result: {read:?}"));
+        assert_eq!(stored["is_error"] == true, error, "{label}: {stored}");
+        let saved = match &stored["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter(|part| part["type"] == "text")
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
+            other => panic!("{label}: unexpected saved content: {other}"),
+        };
+        match label {
+            "long-error" => {
+                assert!(reply.encode_utf16().count() > 11_024);
+                assert!(
+                    saved.len() < reply.len() && saved.contains("characters truncated"),
+                    "Claude Code did not shorten its own error: {} saved bytes",
+                    saved.len()
+                );
+            }
+            _ => assert_eq!(saved, reply, "{label}: Claude Code changed a short result"),
+        }
+
+        let finishes: Vec<&Value> = watch
+            .events()
+            .iter()
+            .filter(|event| event["type"] == "tool_finished" && event["tool_call_id"] == call)
+            .collect();
+        assert_eq!(finishes.len(), 1, "{label}: {finishes:?}");
+        let finished = finishes[0];
+        assert_eq!(
+            finished["outcome"],
+            if error { "error" } else { "ok" },
+            "{label}: {finished}"
+        );
+        assert_eq!(
+            finished["output_bytes"],
+            json!(saved.len() as u64),
+            "{label}: live finish disagrees with session.read: {finished} vs {stored}"
+        );
+    }
+}
+
 /// If Claude Code dies with a tool call in flight, the run cannot resume. It ends
 /// `interrupted` once the rows the process wrote are stored: its end is published exactly
 /// once, and last.

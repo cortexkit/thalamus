@@ -161,8 +161,8 @@ fn record_bytes(record: &ToolCallRecord) -> Option<u64> {
 
 /// What became of a Claude Code call, from the first of these that tells:
 /// - its record, while the record holds the call's outcome (`succeeded` when its provider
-///   completed it unstopped, else `failed`) or the call is out or may have run
-///   (`indeterminate`, no result);
+///   completed it unstopped with a result whose MCP `isError` isn't true, else `failed`) or the
+///   call is still running or has no known result (`indeterminate`);
 /// - otherwise (a tombstoned record, whose outcome Claude Code's own result now carries,
 ///   or no record: the call never reached the gate, or ran before calls were recorded, or
 ///   its tombstone was pruned) the `tool_result` Claude Code stored for it: `not_executed`
@@ -173,6 +173,7 @@ fn record_bytes(record: &ToolCallRecord) -> Option<u64> {
 /// A missing record alone never makes a call `not_executed`. A record that was not
 /// tombstoned because its outcome differs from the stored result (a call stopped, then
 /// settled by a late result) is what this answers, not the stored result the model read.
+/// That is why a kept record's own error flag takes priority over the stored result's flag.
 pub(super) fn anthropic_outcome(
     record: Option<&ToolCallRecord>,
     stored: Option<&Value>,
@@ -182,10 +183,9 @@ pub(super) fn anthropic_outcome(
     match record.map(|record| (record, record.state)) {
         Some((record, Recorded::Done)) => {
             let succeeded = record.withdrawal.is_none()
-                && record
-                    .outcome
-                    .as_ref()
-                    .is_some_and(|outcome| outcome["outcome"] == "completed");
+                && record.outcome.as_ref().is_some_and(|outcome| {
+                    outcome["outcome"] == "completed" && outcome["result"]["isError"] != true
+                });
             if succeeded {
                 outcomes::SUCCEEDED
             } else {
