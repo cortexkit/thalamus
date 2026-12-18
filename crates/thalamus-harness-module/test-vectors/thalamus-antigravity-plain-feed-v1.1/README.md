@@ -23,11 +23,20 @@ feed goes quiet. The transport headers and setup calls are not included.
 | `session-history-display` | The stored display page after the turn, requested with `{"form":"display"}`. |
 
 The [v1 recording](../thalamus-antigravity-plain-feed-v1/) shows the tool call
-only in history. This feed includes `tool_started` and `tool_finished`. Both
-identify the tool call by the assistant message ID and tool call ID in the
-stored display page. The start and the display page both use the plan name
-`echo`; the finish reports `ok` and the byte length of the stored echo result.
-The recorder does not fill in any missing live events.
+only in history. The `mid` of each live text delta matches its stored assistant
+row. The `tool_started` and `tool_finished` controls carry that same assistant
+`mid`, and their `tool_call_id` and `call_key` match the stored display call.
+The start and the display page both use the plan name `echo`; the finish
+reports `ok` and the byte length of the stored echo result. The recorder does
+not fill in any missing live events.
+
+Neither `session.read` nor `session.history` serves an in-progress assistant
+step from the live turn. The host indexes a model step only when its journal
+status is terminal: `DONE` (3), `INVALID` (4), `CLEARED` (5), `CANCELED` (6),
+`ERROR` (7), or `INTERRUPTED` (12). A successful final reply is indexed after
+the remaining ACP text updates have drained. The recorder reads both raw pages
+during the turn and checks that every assistant row it sees is a completed
+step (`DONE` in this successful turn).
 
 ## Re-record on Linux
 

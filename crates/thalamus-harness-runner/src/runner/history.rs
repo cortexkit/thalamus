@@ -554,9 +554,16 @@ impl Runner {
         if profile == crate::compaction::GEMINI_SERIALIZER_PROFILE && role == "assistant" {
             self.store.snapshot(reference, |tx| {
                 for call in row.tool_calls_mut() {
-                    let times = tx.call_times(&format!("{}/{}", entry.mid, call.tool_call_id))?;
+                    let keyed = keys.derived(
+                        &super::call_identity::index_of(tx),
+                        &entry.mid,
+                        format!("{}/{}", entry.mid, call.tool_call_id),
+                    )?;
+                    let times = keyed.times(tx)?;
                     call.started_at = times.dispatched_at;
                     call.finished_at = times.answered_at;
+                    call.call_carrier = keyed.carrier;
+                    call.call_key = Some(keyed.key);
                 }
                 Ok(())
             })?;

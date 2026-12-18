@@ -166,9 +166,25 @@ async fn real_antigravity_records_plain_feed() {
         .start_run_planned(&owner, "plain-feed", PROMPT, planned)
         .await;
     let mut frames = Vec::new();
+    let mut read_during_turn = false;
     timeout(Duration::from_secs(45), async {
         loop {
             let frame = body(route.receive().await, 4, FrameType::StreamData);
+            let event = &frame["event"];
+            if event["type"] == "text_delta" {
+                check_stored_replies(&module, &reader, None).await;
+            } else if event["type"] == "tool_started" {
+                let mid = event["mid"].as_str().expect("the live call's message ID");
+                check_stored_replies(&module, &reader, Some(mid)).await;
+                read_during_turn =
+                    module
+                        .runner
+                        .admitted_run(&session)
+                        .unwrap()
+                        .is_some_and(|active| {
+                            active.state == "active" && run.as_str() == Some(active.run_id.as_str())
+                        });
+            }
             let ended = frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == run;
             frames.push(frame);
             if ended {
@@ -189,6 +205,10 @@ async fn real_antigravity_records_plain_feed() {
     let history_request = request("session.history", json!({"form":"display"}));
     let history = route.answer(5, &history_request, FrameType::Response).await;
     check_turn(&frames, &history["result"], &run);
+    assert!(
+        read_during_turn,
+        "did not read a stored reply during the run"
+    );
     check_planner_tool_parts(&rig);
     route.close().await;
     module.stop().await;
@@ -208,6 +228,29 @@ async fn real_antigravity_records_plain_feed() {
                 ("session-history-display", &history_request, history),
             ],
         );
+    }
+}
+
+async fn check_stored_replies(module: &Module, reader: &Binding, expected_mid: Option<&str>) {
+    for method in ["session.read", "session.history"] {
+        let page = module.call(reader, method, json!({})).await;
+        let replies = page["messages"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected a raw page from {method}: {page}"))
+            .iter()
+            .filter(|entry| entry["role"] == "assistant" || entry["message"]["role"] == "model");
+        let mut found = expected_mid.is_none();
+        for entry in replies {
+            // This successful echo turn has no failed or cancelled model steps.
+            assert_eq!(
+                entry["message"]["status"],
+                history::STEP_DONE,
+                "{method}: {entry}"
+            );
+            assert!(entry["message"]["finishedAt"].is_u64(), "{method}: {entry}");
+            found |= expected_mid.is_some_and(|mid| entry["mid"] == mid);
+        }
+        assert!(found, "{method} has no row for {expected_mid:?}: {page}");
     }
 }
 
@@ -234,15 +277,18 @@ fn check_turn(frames: &[Value], history: &Value, run: &Value) {
         events("run_started").any(|event| event["run_id"] == *run),
         "{frames:#?}"
     );
-    let text: String = events("text_delta")
-        .filter_map(|event| event["delta"].as_str())
-        .collect();
-    assert!(text.contains("I will echo the streamed text."), "{text}");
-    assert!(text.contains(FINAL_REPLY), "{text}");
-
     let rows = history["messages"]
         .as_array()
         .expect("a display history page");
+    let assistant = || rows.iter().filter(|row| row["row"]["role"] == "assistant");
+    for row in assistant() {
+        let text: String = events("text_delta")
+            .filter(|event| event["mid"] == row["mid"])
+            .filter_map(|event| event["delta"].as_str())
+            .collect();
+        assert_eq!(text.trim(), row["row"]["text"].as_str().unwrap(), "{row}");
+    }
+    assert!(events("text_delta").all(|event| assistant().any(|row| row["mid"] == event["mid"])));
     let parts: Vec<_> = rows
         .iter()
         .flat_map(|row| row["row"]["parts"].as_array().into_iter().flatten())
@@ -293,6 +339,11 @@ fn check_turn(frames: &[Value], history: &Value, run: &Value) {
     };
     let started = display("tool_started");
     let finished = display("tool_finished");
+    let key = call["call_key"]
+        .as_str()
+        .expect("the stored tool call's key");
+    assert_eq!(started["event"]["call_key"], key);
+    assert_eq!(finished["event"]["call_key"], key);
     assert_eq!(call["name"], "echo");
     assert_eq!(started["event"]["name"], call["name"]);
     assert_eq!(started["event"]["arguments"], call["arguments"]);
