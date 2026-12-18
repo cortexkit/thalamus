@@ -134,7 +134,11 @@ impl<'a, W: Write> Transcript<'a, W> {
         };
         for (part, bound) in cuts {
             let answers = parts.get(part).is_some_and(|call| {
-                message["role"] == "user" && bound.call_key.ends_with(&format!("/{call}"))
+                message["role"] == "user"
+                    && bound
+                        .call_key
+                        .split_once('/')
+                        .is_some_and(|(answer, id)| !answer.is_empty() && id == *call)
             });
             if !answers {
                 return Err(unmatched_cut(&source.mid));
@@ -195,15 +199,15 @@ impl<'a, W: Write> Transcript<'a, W> {
         if let Some(pending) = &mut self.pending {
             let remaining = super::SOURCE_PAGE_BYTES - pending.bytes;
             pending.bytes += super::transcript::bounded_json(io::sink(), result, remaining)?;
-            // The counts go to this call's tool part under the call id, so the call id
-            // must name one tool part of the row.
-            let same_id = pending.row["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|part| part["type"] == "tool" && part["id"] == call_id)
-                .count();
             if let Some(cut) = cut {
+                // Only counted results require proof that the destination
+                // call key identifies exactly one tool part.
+                let same_id = pending.row["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "tool" && part["id"] == call_id)
+                    .count();
                 if same_id != 1 {
                     return Err(io::Error::other(format!(
                         "the result of call {call_id} can't be told apart to carry its cut counts"

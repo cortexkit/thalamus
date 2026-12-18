@@ -665,6 +665,17 @@ async fn harness_move_reverse_refuses_counts_it_cannot_place() {
     let (rows, cuts) = forward_rows();
     let (finished, _) = map_counted(&rows, cuts).unwrap();
     let mut bound = finished.list.messages.carried_cuts();
+    // The first slash separates the answer from the full model call ID.
+    // A different ID with the same suffix is not the call in the journal.
+    let mut suffix = bound.clone();
+    suffix[0].0 = suffix[0].0.replacen('/', "/different/", 1);
+    let (f, reference, _, _) = parked_claude_source(&suffix).await;
+    let refusal = map_parked(&f, &reference)
+        .await
+        .err()
+        .expect("accepted a suffix instead of the full call ID");
+    assert!(refusal.message.contains("don't match"), "{refusal:?}");
+
     // Point the uncut neighbour's part at the bound call.
     bound[0].2 = Some("1".into());
     let (f, reference, _, _) = parked_claude_source(&bound).await;
