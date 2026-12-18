@@ -59,6 +59,7 @@ LOCAL_ROLLBACK_PROBES = {
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_records_plain_feed",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_records_chat_reader_pages",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_admits_plan_named_readers",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_reports_a_suspended_login_to_the_vault",

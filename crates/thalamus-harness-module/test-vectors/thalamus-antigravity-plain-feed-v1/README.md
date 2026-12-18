@@ -1,0 +1,53 @@
+# Antigravity plain chat feed v1
+
+Chat Views (Occipital) asks for ordered reply blocks only when the bound route's
+`role.describe` declares `block_order`. The OpenCode 2 comparison declares it;
+Antigravity does not. A request for ordering on Antigravity gets an
+`invalid_params` error. The same reader can omit `block_order` to follow the
+turn as a plain feed.
+
+Each pair contains the request and response JSON bodies as served by the module's
+wire loop. Unary successes retain the `result` envelope. The subscription error
+is the ERROR body; the successful subscription has no acknowledgement, and its
+reply file is an array of all STREAM_DATA bodies in arrival order, including
+send and delivery state changes as well as display events. The subscription
+stays open after the turn; recording stops once the run has finished and the
+feed goes quiet. The transport headers and setup calls are not included.
+
+| File stem | What it shows |
+| --- | --- |
+| `antigravity-role-describe` | The Antigravity route does not declare `block_order`. |
+| `opencode2-role-describe` | The OpenCode 2 route declares `block_order`; no real OpenCode process is used. |
+| `ordered-subscribe` | The refusal for `session.subscribe` with `block_order: true`. |
+| `plain-subscribe` | The live turn on the same Antigravity session, with streamed text and run lifecycle events. |
+| `session-history-display` | The stored display page after the turn, requested with `{"form":"display"}` as in the declared block-order reader recorder. |
+
+The recorded turn runs one echo tool. The stored page shows the call and its
+result; the recorder does not fill in any events the live feed did not send.
+
+## Re-record on Linux
+
+The recorder uses the real Antigravity 1.5.29 agent, the loopback Cloud Code
+model in `probes/antigravity-linux/stand-in.py`, and a fake `echo` provider. The
+plan names `occipital` as a reader, and a separate owner sends the synthetic
+prompt. No Google account or external model is used. The module generates the
+IDs and times, so re-recorded bytes need not match.
+
+Fetch and verify the archive with `bash probes/antigravity-linux/fetch.sh <destination>`.
+Extract it on an offline Linux builder and set `THALAMUS_ANTIGRAVITY_BIN` to the
+absolute path to the extracted `antigravity` executable. From the repository root:
+
+```sh
+unset THALAMUS_TEST_BLOCK_ORDER
+cargo build --locked -p thalamus-harness-module --features test-support --bin ck-thalamus-harness
+out=$(mktemp -d)
+printf '[profile.default]\nslow-timeout = { period = "90s", terminate-after = 2 }\n' > "$out/nextest.toml"
+THALAMUS_TEST_HOLDER_IMAGE="$PWD/target/debug/ck-thalamus-harness" \
+THALAMUS_RECORD_ANTIGRAVITY_PLAIN_FEED="$out/samples" \
+  cargo nextest run --locked --config-file "$out/nextest.toml" -p thalamus-harness-module \
+    --features test-support --lib --run-ignored only \
+    -E 'test(=antigravity::host::tests_real::plain_feed::real_antigravity_records_plain_feed)'
+```
+
+The output directory must not already exist. Verify the complete set with
+`sha256sum -c SHA256SUMS` from the sample directory.

@@ -1,0 +1,296 @@
+use super::*;
+use crate::runner::Binding;
+use cortexkit_role_llm_runner::describe::check_describe;
+use subc_protocol::{Flags, Frame, FrameType, Principal, Priority};
+use tokio::{io::DuplexStream, sync::mpsc, task::JoinHandle, time::timeout};
+
+const READER: &str = "occipital";
+const PROMPT: &str = "ANTIGRAVITY_STREAMED_TOOL: Please echo the streamed text.";
+const FINAL_REPLY: &str = "The streamed echo is complete.";
+const README: &str =
+    include_str!("../../../../test-vectors/thalamus-antigravity-plain-feed-v1/README.md");
+
+/// A test peer binds the caller, scope, and session as a daemon would, then reads
+/// the actual response bodies, including errors and bare stream frames.
+struct Route {
+    peer: DuplexStream,
+    replies: mpsc::Receiver<Frame>,
+    serving: JoinHandle<Result<(), crate::Error>>,
+}
+
+impl Route {
+    const CHANNEL: u16 = 7;
+    const EPOCH: u32 = 7;
+
+    async fn bind(runner: Arc<Runner>, binding: &Binding) -> Self {
+        let (peer, mut module) = tokio::io::duplex(8192);
+        let (tx, replies) = mpsc::channel(64);
+        let serving = tokio::spawn(async move {
+            crate::wire::serve_with_runner(
+                &mut module,
+                &tx,
+                Arc::new(crate::health::Health::default()),
+                None,
+                Some(runner),
+            )
+            .await
+        });
+        let mut route = Self {
+            peer,
+            replies,
+            serving,
+        };
+        route
+            .send(0, 0, 1, &json!({"op":"route.bind","route_channel":Self::CHANNEL,
+                "epoch":Self::EPOCH,"target":{"kind":"management_surface","module_id":"thalamus-harness"},
+                "identity":binding.identity,"principal":binding.principal,"scope":binding.stamp}))
+            .await;
+        assert_eq!(route.receive().await.header.ty, FrameType::Response);
+        route
+    }
+
+    async fn send(&mut self, channel: u16, epoch: u32, corr: u64, body: &Value) {
+        let frame = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            channel,
+            epoch,
+            corr,
+            serde_json::to_vec(body).unwrap(),
+        )
+        .unwrap();
+        subc_transport::write_frame(&mut self.peer, &frame)
+            .await
+            .unwrap();
+    }
+
+    async fn request(&mut self, corr: u64, body: &Value) {
+        self.send(Self::CHANNEL, Self::EPOCH, corr, body).await;
+    }
+
+    async fn receive(&mut self) -> Frame {
+        timeout(Duration::from_secs(45), self.replies.recv())
+            .await
+            .expect("the route did not answer")
+            .expect("the route closed")
+    }
+
+    async fn answer(&mut self, corr: u64, request: &Value, ty: FrameType) -> Value {
+        self.request(corr, request).await;
+        let answer = self.receive().await;
+        body(answer, corr, ty)
+    }
+
+    async fn close(self) {
+        drop(self.peer);
+        self.serving.await.unwrap().unwrap();
+    }
+}
+
+fn body(frame: Frame, corr: u64, ty: FrameType) -> Value {
+    assert_eq!(frame.header.corr, corr);
+    let value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(frame.header.ty, ty, "{value}");
+    value
+}
+
+fn request(method: &str, params: Value) -> Value {
+    json!({"method": method, "params": params})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_records_plain_feed() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let owner = rig.binding();
+    let mut reader = owner.clone();
+    reader.principal = Some(Principal::Reserved {
+        module_id: READER.into(),
+    });
+    let mut route = Route::bind(module.runner.clone(), &reader).await;
+
+    let describe_request = request("role.describe", json!({}));
+    let describe = route
+        .answer(2, &describe_request, FrameType::Response)
+        .await;
+    let checked = check_describe(&describe["result"]).unwrap();
+    assert!(!checked.declares("block_order"));
+    assert!(checked.declares("history_display"));
+
+    let fake = crate::runner::stand_in::fixture();
+    let opencode = crate::runner::stand_in::binding_as(READER);
+    let mut comparison = Route::bind(fake.runner.clone(), &opencode).await;
+    let opencode_describe = comparison
+        .answer(2, &describe_request, FrameType::Response)
+        .await;
+    assert!(check_describe(&opencode_describe["result"])
+        .unwrap()
+        .declares("block_order"));
+    comparison.close().await;
+
+    let ordered_request = request("session.subscribe", json!({"block_order":true}));
+    let refusal = route.answer(3, &ordered_request, FrameType::Error).await;
+    assert_eq!(
+        refusal,
+        json!({"code":"invalid_params",
+        "message":"invalid or unsupported parameter block_order","detail":{"field":"block_order"}})
+    );
+
+    let plain_request = request("session.subscribe", json!({}));
+    route.request(4, &plain_request).await;
+    // A successful subscription has no acknowledgement. Wait for it to listen before
+    // sending the first prompt so the record starts before any turn or display event.
+    let session = reader.session_ref().unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if module
+                .runner
+                .live_events
+                .lock()
+                .unwrap()
+                .get(&session)
+                .is_some_and(|state| state.subscribers() == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the plain subscription did not open");
+
+    let mut planned = plan();
+    planned["readers"] = json!([READER]);
+    let run = module
+        .start_run_planned(&owner, "plain-feed", PROMPT, planned)
+        .await;
+    let mut frames = Vec::new();
+    timeout(Duration::from_secs(45), async {
+        loop {
+            let frame = body(route.receive().await, 4, FrameType::StreamData);
+            let ended = frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == run;
+            frames.push(frame);
+            if ended {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the plain feed never reported the run's end");
+    let status = settle(&module.runner, &owner, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // The stream stays open after the turn. Keep any frames that follow run_finished
+    // until the session goes quiet, without adding a synthetic end-of-stream body.
+    while let Ok(frame) = timeout(Duration::from_millis(500), route.receive()).await {
+        frames.push(body(frame, 4, FrameType::StreamData));
+    }
+
+    let history_request = request("session.history", json!({"form":"display"}));
+    let history = route.answer(5, &history_request, FrameType::Response).await;
+    check_turn(&frames, &history["result"], &run);
+    route.close().await;
+    module.stop().await;
+
+    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_PLAIN_FEED") {
+        write_samples(
+            Path::new(&dir),
+            [
+                ("antigravity-role-describe", &describe_request, describe),
+                (
+                    "opencode2-role-describe",
+                    &describe_request,
+                    opencode_describe,
+                ),
+                ("ordered-subscribe", &ordered_request, refusal),
+                ("plain-subscribe", &plain_request, Value::Array(frames)),
+                ("session-history-display", &history_request, history),
+            ],
+        );
+    }
+}
+
+fn check_turn(frames: &[Value], history: &Value, run: &Value) {
+    for (i, frame) in frames.iter().enumerate() {
+        assert_eq!(frame["seq"], i + 1, "{frame}");
+        assert_ne!(frame["kind"], "block_started", "{frame}");
+        assert!(
+            !matches!(
+                frame["event"]["type"].as_str(),
+                Some("block_started" | "display_gap")
+            ),
+            "{frame}"
+        );
+        assert!(frame["event"].get("order").is_none(), "{frame}");
+    }
+    let events = |kind| {
+        frames
+            .iter()
+            .map(|frame| &frame["event"])
+            .filter(move |event| event["type"] == kind)
+    };
+    assert!(
+        events("run_started").any(|event| event["run_id"] == *run),
+        "{frames:#?}"
+    );
+    let text: String = events("text_delta")
+        .filter_map(|event| event["delta"].as_str())
+        .collect();
+    assert!(text.contains("I will echo the streamed text."), "{text}");
+    assert!(text.contains(FINAL_REPLY), "{text}");
+
+    let rows = history["messages"]
+        .as_array()
+        .expect("a display history page");
+    let parts: Vec<_> = rows
+        .iter()
+        .flat_map(|row| row["row"]["parts"].as_array().into_iter().flatten())
+        .collect();
+    let [prompt, reply, call, result, final_reply] = parts.as_slice() else {
+        panic!("expected a prompt, reply, single tool call, result and final reply: {history}");
+    };
+    assert_eq!(prompt["text"], PROMPT);
+    assert_eq!(reply["text"], "I will echo the streamed text.");
+    assert_eq!(call["type"], "tool_call");
+    assert_eq!(call["name"], "mcp_thalamus_echo");
+    assert_eq!(result["type"], "tool_result");
+    assert_eq!(result["content"], "ECHO_RECOVERED");
+    let id = call["tool_call_id"]
+        .as_str()
+        .expect("the stored tool call's ID");
+    assert_eq!(result["tool_call_id"], id);
+    assert_eq!(final_reply["text"], FINAL_REPLY);
+    assert!(
+        rows.iter().all(|row| row.get("part_orders").is_none()),
+        "{history}"
+    );
+}
+
+fn write_samples(dir: &Path, samples: [(&str, &Value, Value); 5]) {
+    let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let hostname = hostname.trim().to_ascii_lowercase();
+    assert!(!hostname.is_empty(), "the Linux recording host has no name");
+    std::fs::create_dir(dir).unwrap();
+    let mut sums = String::new();
+    let mut write = |name: &str, text: &str| {
+        assert!(
+            crate::runner::tests::private(text).is_none(),
+            "personal data in {name}"
+        );
+        assert!(
+            !text.to_ascii_lowercase().contains(&hostname),
+            "recording host name in {name}"
+        );
+        std::fs::write(dir.join(name), text).unwrap();
+        use std::fmt::Write as _;
+        writeln!(sums, "{:x}  {name}", Sha256::digest(text.as_bytes())).unwrap();
+    };
+    for (stem, request, reply) in samples {
+        for (suffix, body) in [("request", request), ("reply", &reply)] {
+            let text = serde_json::to_string_pretty(body).unwrap() + "\n";
+            write(&format!("{stem}.{suffix}.json"), &text);
+        }
+    }
+    write("README.md", README);
+    std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+}

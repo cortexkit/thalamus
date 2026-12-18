@@ -14,6 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use subc_protocol::BindIdentity;
 
+mod plain_feed;
 mod turn_receipt;
 
 const SYSTEM: &str = "Antigravity sealed plan text.";
