@@ -471,6 +471,10 @@ impl FakeRoute {
 
 #[async_trait]
 impl Route for FakeRoute {
+    fn declares_tool_result_v1(&self) -> bool {
+        true
+    }
+
     fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::Acquire)
     }
