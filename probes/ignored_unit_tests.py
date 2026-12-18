@@ -663,9 +663,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::aft_notices::real_opencode2_aft_notice_without_key_delivers_waiting_reminders",
     "thalamus-harness-module runner::tests_opencode2_real::aft_notices::real_opencode2_aft_notice_expired_reminder_never_delivered",
     "thalamus-harness-module runner::tests_opencode2_real::aft_notices::real_opencode2_aft_notice_delivered_reminder_is_not_replaced",
+    # A steer that reaches OpenCode after the next turn started belongs to that turn,
+    # with the replies after it, when OpenCode's stored order proves it.
+    "thalamus-harness-module runner::tests_opencode2_real::steer_before_start::late_steer::real_opencode2_a_late_steer_and_its_reply_belong_to_the_successor",
     # A waiting tool notice reserved for the run an owner's queued prompt starts goes to the
     # server after that prompt, so the turn starts on the prompt and the run is active.
-    "thalamus-harness-module runner::tests_opencode2_real::steer_before_start::late_steer::real_opencode2_a_late_steer_and_its_reply_belong_to_the_successor",
     "thalamus-harness-module runner::tests_opencode2_real::steer_before_start::real_opencode2_run_started_behind_a_waiting_steer_is_active_while_its_turn_runs",
     # The same server with a stand-in for the Anthropic auth plugin: turn notes fall
     # through to a ride while the model takes none, and once it does, a note is listed
