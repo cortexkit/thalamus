@@ -397,12 +397,11 @@ impl AntigravityHost {
             live
         };
         // Every open, at launch or here, starts a process whose first prompt waits for
-        // the agent to list the plan's tools. A process that never lists them is retired,
-        // so the next send starts another.
+        // the agent to list the plan's tools. A process that never lists them is stopped,
+        // so the next send starts another; it stays the session's process until then, so
+        // a send without a model of its own still finds the session's model on it.
         if let Err(error) = live.tools_listed().await {
-            if let Some(live) = current.take() {
-                live.stop().await;
-            }
+            live.stop().await;
             return Err(error);
         }
         Ok(live)
