@@ -441,3 +441,461 @@ async fn a_bound_part_shows_its_calls_counts_and_nothing_else_does() {
     assert_eq!(cuts(&row), vec![Some(ResultCut::new(1, 2)), None]);
     assert_eq!(cuts(&other), vec![None, None]);
 }
+
+/// A Pi session on the stand-in host, its prompt journaled as Pi writes it: the fixture,
+/// its binding, its reference, how its calls are keyed by reply and call id, and the
+/// prompt's entry id.
+async fn pi_session() -> (Fixture, Binding, String, String, String) {
+    let f = fixture_for(host::PI);
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(host::PI, "s1");
+    let reference = binding.session_ref().unwrap();
+    f.call(&binding, "session.send", send("go", "go"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    {
+        let mut sessions = f.host.sessions.lock().unwrap();
+        let rows = &mut sessions.values_mut().next().unwrap().rows;
+        // The stand-in writes the prompt in OpenCode 2's shape; Pi journals it as an entry.
+        for row in rows.iter_mut() {
+            let id = row["id"].clone();
+            *row = json!({"type": "message", "id": id, "parentId": null,
+                "timestamp": pi_stamp(0), "message": {"role": "user", "content": "go"}});
+        }
+    }
+    let prompt = f
+        .host
+        .session(|session| session.rows[0]["id"].as_str().unwrap().to_owned());
+    let session = f.runner.session(&reference).unwrap().unwrap().session;
+    (f, binding, reference, session, prompt)
+}
+
+fn pi_stamp(s: u32) -> String {
+    format!("2026-11-06T00:00:{s:02}.000Z")
+}
+
+fn pi_reply(id: &str, parent: &str, s: u32, calls: &[&str]) -> Value {
+    let calls: Vec<Value> = calls
+        .iter()
+        .map(|call| json!({"type": "toolCall", "id": call, "name": "read", "arguments": {}}))
+        .collect();
+    json!({"type": "message", "id": id, "parentId": parent, "timestamp": pi_stamp(s),
+        "message": {"role": "assistant", "stopReason": "toolUse", "content": calls}})
+}
+
+fn pi_result(id: &str, parent: &str, s: u32, call: &str) -> Value {
+    json!({"type": "message", "id": id, "parentId": parent, "timestamp": pi_stamp(s),
+        "message": {"role": "toolResult", "toolCallId": call, "toolName": "read",
+            "isError": false, "content": [{"type": "text", "text": "kept"}]}})
+}
+
+fn pi_user(id: &str, parent: &str, s: u32) -> Value {
+    json!({"type": "message", "id": id, "parentId": parent, "timestamp": pi_stamp(s),
+        "message": {"role": "user", "content": "meanwhile"}})
+}
+
+/// How a call handed back early is recorded, for a test's call `key`.
+fn handed_back(key: &str) -> crate::native_tools::HandedBack {
+    crate::native_tools::HandedBack {
+        call: cortexkit_role_llm_runner::call_yield::YieldedCall::new("module", key),
+        provider: "aft".into(),
+        tool: "read".into(),
+        scope: serde_json::from_value(
+            json!({"owner": "reserved:prefrontal-core", "ref": "scope", "epoch": 1}),
+        )
+        .unwrap(),
+    }
+}
+
+/// Record call `key` (model id `call`) and settle it with `cut`.
+fn cut_call(f: &Fixture, reference: &str, key: &str, call: &str, cut: Option<ResultCut>) {
+    assert!(f
+        .runner
+        .record_tool_call(reference, &record(key, call))
+        .unwrap());
+    assert!(settle(f, reference, key, "run-1", cut));
+}
+
+fn bound_in(f: &Fixture, reference: &str, mid: &str) -> BTreeMap<String, ResultCut> {
+    f.runner
+        .store
+        .snapshot(reference, |tx| tx.result_cuts_in(mid))
+        .unwrap()
+}
+
+fn only_part(cut: ResultCut) -> BTreeMap<String, ResultCut> {
+    BTreeMap::from([("0".to_owned(), cut)])
+}
+
+/// Keep the host's first `n` messages, as a person's undo on the host leaves them.
+fn host_keeps(f: &Fixture, n: usize) {
+    let mut sessions = f.host.sessions.lock().unwrap();
+    sessions.values_mut().next().unwrap().rows.truncate(n);
+}
+
+/// Cut the session's line back to just before entry `mid`, as an undo cuts in place.
+fn cut_line_before(f: &Fixture, reference: &str, mid: &str) -> Vec<String> {
+    let lineage = f.runner.session(reference).unwrap().unwrap().lineage;
+    f.runner
+        .store
+        .write(reference, |tx| {
+            let end = tx.entry_catalog(&lineage)?.end;
+            let keep_end = tx.entry_ordinal(&lineage, mid)?.expect("a stored entry");
+            let cut = store::truncate::LineCut {
+                lineage: lineage.clone(),
+                end,
+                keep_end,
+            };
+            match tx.truncate_line(&cut, crate::now().0)? {
+                store::truncate::CutOutcome::Cut(removed) => Ok(removed),
+                other => panic!("the line wasn't cut: {other:?}"),
+            }
+        })
+        .unwrap()
+}
+
+/// A Pi result binds only when its chain is proven from the line's index: its parent is
+/// the entry stored right before it, and only results of the same reply stand between it
+/// and that reply. A sibling result chained after an earlier result binds; a result
+/// stored after a person's message binds nothing, whichever entry it names as parent.
+#[tokio::test]
+async fn a_chained_result_binds_only_after_its_reply_or_a_sibling_result() {
+    let (mut f, binding, reference, session, prompt) = pi_session().await;
+    let key = |reply: &str, call: &str| format!("{session}/{reply}/{call}");
+    for (reply, call) in [
+        ("pa", "call_1"),
+        ("pa", "call_2"),
+        ("pb", "call_3"),
+        ("pc", "call_4"),
+    ] {
+        cut_call(
+            &f,
+            &reference,
+            &key(reply, call),
+            call,
+            Some(ResultCut::new(1, 2)),
+        );
+    }
+    f.host
+        .push(pi_reply("pa", &prompt, 1, &["call_1", "call_2"]));
+    f.host.push(pi_result("pr1", "pa", 2, "call_1"));
+    // A sibling: chained after the reply's first result.
+    f.host.push(pi_result("pr2", "pr1", 3, "call_2"));
+    f.host.push(pi_reply("pb", "pr2", 4, &["call_3"]));
+    f.host.push(pi_user("u1", "pb", 5));
+    // Chained after a person's message, not after a result of `pb`.
+    f.host.push(pi_result("pr3", "u1", 6, "call_3"));
+    f.host.push(pi_reply("pc", "pr3", 7, &["call_4"]));
+    f.host.push(pi_user("u2", "pc", 8));
+    // Names the reply as its parent, but a person's message was stored in between.
+    f.host.push(pi_result("pr4", "pc", 9, "call_4"));
+    f.observe(&reference).await;
+    for _ in 0..2 {
+        let cut = only_part(ResultCut::new(1, 2));
+        assert_eq!(bound_in(&f, &reference, "pr1"), cut);
+        assert_eq!(bound_in(&f, &reference, "pr2"), cut);
+        assert!(bound_in(&f, &reference, "pr3").is_empty());
+        assert!(bound_in(&f, &reference, "pr4").is_empty());
+        let shown = shown_results(&f, &binding, None).await;
+        assert_eq!(
+            shown["call_2"]["cut"],
+            json!({"lines_omitted": 1, "bytes_omitted": 2}),
+            "{shown:?}"
+        );
+        assert!(shown["call_3"].get("cut").is_none(), "{shown:?}");
+        f.restart();
+        f.observe(&reference).await;
+    }
+}
+
+/// Two stored results claiming one call make it ambiguous: neither shows its counts,
+/// and nothing binds it again. Taking in the same result again is not a second claim.
+#[tokio::test]
+async fn a_call_two_results_claim_shows_its_counts_on_neither() {
+    let (mut f, _binding, reference, session, prompt) = pi_session().await;
+    let key = format!("{session}/pd/call_5");
+    cut_call(&f, &reference, &key, "call_5", Some(ResultCut::new(4, 5)));
+    let first = pi_result("pr5", "pd", 2, "call_5");
+    f.host.push(pi_reply("pd", &prompt, 1, &["call_5"]));
+    f.host.push(first.clone());
+    f.observe(&reference).await;
+    assert_eq!(
+        bound_in(&f, &reference, "pr5"),
+        only_part(ResultCut::new(4, 5))
+    );
+    // The same result taken in again (a re-read after a restart) keeps its counts.
+    let session_record = f.runner.session(&reference).unwrap().unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let codec = store::entry_codec::for_session(&session_record)?;
+            call_records::bind_chained_result(
+                tx,
+                codec,
+                &call_identity::CallKeys::of(&session_record),
+                &session_record.lineage,
+                "pr5",
+                &first,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        bound_in(&f, &reference, "pr5"),
+        only_part(ResultCut::new(4, 5))
+    );
+    f.host.push(pi_result("pr6", "pr5", 3, "call_5"));
+    f.observe(&reference).await;
+    for _ in 0..2 {
+        assert!(bound_in(&f, &reference, "pr5").is_empty());
+        assert!(bound_in(&f, &reference, "pr6").is_empty());
+        assert_eq!(stored_cut(&f, &reference, &key), None);
+        f.restart();
+        f.observe(&reference).await;
+    }
+}
+
+/// Withdrawing an ambiguous call's counts keeps the result format a late reply to it
+/// still needs.
+#[tokio::test]
+async fn withdrawing_a_cut_keeps_the_calls_format_proof() {
+    use crate::native_tools::result_intake::Format;
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("go", "go"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let key = "msg_p/call_p";
+    assert!(f
+        .runner
+        .record_tool_call(&reference, &record(key, "call_p"))
+        .unwrap());
+    let attempt = || store::tool_result::ResultDispatch {
+        incarnation: "run-1",
+        dispatches: 1,
+        provider_key: key,
+    };
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.record_result_dispatch(key, "aft", "pin", attempt(), Format::V1, 1)?;
+            tx.record_result_cut(key, ResultCut::new(1, 1))?;
+            assert!(tx.bind_result_part(key, "user-1", "0")?);
+            tx.withdraw_result_cut(key)
+        })
+        .unwrap();
+    f.runner
+        .store
+        .snapshot(&reference, |tx| {
+            assert_eq!(tx.result_cut(key)?, None);
+            assert_eq!(tx.result_binding(key)?, None);
+            assert!(tx.result_cuts_in("user-1")?.is_empty());
+            assert_eq!(tx.result_dispatch_format(key, attempt())?, Format::V1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// An undo that cuts Pi entries in place: a removed result takes its call's counts with
+/// it, so a result stored again under the same id shows none; a removed reply takes the
+/// counts of the calls it made, keyed under the session's name, whether or not their
+/// results were stored; a call keyed again later starts with none. What the undo keeps
+/// keeps its counts, also past its tombstone's expiry, and erasing the session's content
+/// takes the rest.
+#[tokio::test]
+async fn an_undo_removes_the_counts_of_removed_pi_calls_and_results() {
+    use crate::native_tools::result_intake::Format;
+    let (mut f, _binding, reference, session, prompt) = pi_session().await;
+    let key = |reply: &str, call: &str| format!("{session}/{reply}/{call}");
+    cut_call(
+        &f,
+        &reference,
+        &key("pa", "call_1"),
+        "call_1",
+        Some(ResultCut::new(1, 1)),
+    );
+    let pb_key = key("pb", "call_2");
+    let attempt = || store::tool_result::ResultDispatch {
+        incarnation: "run-1",
+        dispatches: 1,
+        provider_key: &pb_key,
+    };
+    // `pb`'s call was handed back, and its late reply is still owed: the format proof
+    // that reply needs outlives the call's stored interim result.
+    assert!(f
+        .runner
+        .record_tool_call(&reference, &record(&pb_key, "call_2"))
+        .unwrap());
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.record_result_dispatch(&pb_key, "aft", "pin", attempt(), Format::V1, 1)
+        })
+        .unwrap();
+    assert!(f
+        .runner
+        .settle_yielded_answer(
+            &reference,
+            &pb_key,
+            "run-1",
+            1,
+            CallAnswer {
+                outcome: &completed("interim"),
+                cut: Some(ResultCut::new(2, 2)),
+            },
+            &handed_back(&pb_key),
+        )
+        .unwrap());
+    f.host.push(pi_reply("pa", &prompt, 1, &["call_1"]));
+    f.host.push(pi_result("pr1", "pa", 2, "call_1"));
+    f.host.push(pi_reply("pb", "pr1", 3, &["call_2"]));
+    f.host.push(pi_result("pr2", "pb", 4, "call_2"));
+    f.observe(&reference).await;
+    assert_eq!(
+        bound_in(&f, &reference, "pr1"),
+        only_part(ResultCut::new(1, 1))
+    );
+    assert_eq!(
+        bound_in(&f, &reference, "pr2"),
+        only_part(ResultCut::new(2, 2))
+    );
+    // The tombstones expire: the counts stay with their stored results.
+    f.runner
+        .store
+        .prune_tool_call_tombstones(crate::now().0 + TOMBSTONE_KEPT_MS + 1)
+        .unwrap();
+    assert_eq!(
+        bound_in(&f, &reference, "pr1"),
+        only_part(ResultCut::new(1, 1))
+    );
+
+    // Undo the result alone: the reply that made the call stays.
+    let kept = f.host.session(|session| session.rows.len()) - 1;
+    host_keeps(&f, kept);
+    assert_eq!(cut_line_before(&f, &reference, "pr2"), vec!["pr2"]);
+    assert_eq!(stored_cut(&f, &reference, &pb_key), None);
+    assert!(bound_in(&f, &reference, "pr2").is_empty());
+    let format = f
+        .runner
+        .store
+        .snapshot(&reference, |tx| {
+            tx.result_dispatch_format(&pb_key, attempt())
+        })
+        .unwrap();
+    assert_eq!(format, Format::V1, "the late reply's format stays");
+    // A result stored again under the removed one's id shows nothing.
+    f.host.push(pi_result("pr2", "pb", 5, "call_2"));
+    f.observe(&reference).await;
+    assert!(bound_in(&f, &reference, "pr2").is_empty());
+
+    // A call whose result isn't stored yet, then an undo of its reply and everything
+    // after `pa`'s result.
+    cut_call(
+        &f,
+        &reference,
+        &key("pc", "call_3"),
+        "call_3",
+        Some(ResultCut::new(3, 3)),
+    );
+    f.host.push(pi_reply("pc", "pr2", 6, &["call_3"]));
+    f.observe(&reference).await;
+    let kept = f.host.session(|session| session.rows.len()) - 3;
+    host_keeps(&f, kept);
+    assert_eq!(
+        cut_line_before(&f, &reference, "pb"),
+        vec!["pb", "pr2", "pc"]
+    );
+    for removed in [key("pb", "call_2"), key("pc", "call_3")] {
+        let left: i64 = f
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM harness_runner_tool_result WHERE session_ref=?1 AND call_key=?2",
+                    rusqlite::params![reference, removed],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(left, 0, "{removed}");
+    }
+    assert_eq!(
+        bound_in(&f, &reference, "pr1"),
+        only_part(ResultCut::new(1, 1))
+    );
+    // The same reply id written again, its call answered again whole: the record the
+    // undo left doesn't carry the removed counts back.
+    f.host.push(pi_reply("pc", "pr1", 7, &["call_3"]));
+    f.host.push(pi_result("pr3", "pc", 8, "call_3"));
+    f.observe(&reference).await;
+    f.restart();
+    f.observe(&reference).await;
+    assert!(bound_in(&f, &reference, "pr3").is_empty());
+    assert_eq!(
+        bound_in(&f, &reference, "pr1"),
+        only_part(ResultCut::new(1, 1))
+    );
+
+    // Erasing the session's content takes every row.
+    f.runner
+        .store
+        .write(&reference, |tx| tx.erase_session_tables())
+        .unwrap();
+    let left: i64 = f
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM harness_runner_tool_result WHERE session_ref=?1",
+                [&reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// A yielded call's counts are its interim's: the first applied answer owns them, and
+/// neither a repeated hand-back, its late result nor its notice changes them.
+#[tokio::test]
+async fn a_yielded_calls_first_answer_owns_its_counts() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("go", "go"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    let key = "msg_y/call_y";
+    assert!(f
+        .runner
+        .record_tool_call(&reference, &record(key, "call_y"))
+        .unwrap());
+    let handed = handed_back(key);
+    let interim = completed("interim");
+    let yielded = |cut| {
+        f.runner
+            .settle_yielded_answer(
+                &reference,
+                key,
+                "run-1",
+                1,
+                CallAnswer {
+                    outcome: &interim,
+                    cut: Some(cut),
+                },
+                &handed,
+            )
+            .unwrap()
+    };
+    assert!(yielded(ResultCut::new(0, 3)));
+    assert!(!yielded(ResultCut::new(7, 7)), "handed back once");
+    assert!(!settle(
+        &f,
+        &reference,
+        key,
+        "run-1",
+        Some(ResultCut::new(8, 8))
+    ));
+    f.runner.yielded_call_noticed(&reference, key).unwrap();
+    assert_eq!(stored_cut(&f, &reference, key), Some(ResultCut::new(0, 3)));
+}

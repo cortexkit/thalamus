@@ -354,6 +354,7 @@ impl Tx<'_> {
         // What is keyed by the removed messages' ids.
         // Keep block order signatures: a host can bring a message back under the
         // same id on a later page. Signatures are erased with the session.
+        let call_keys = crate::runner::call_identity::CallKeys::of(&session);
         for entry in &removed {
             let mid = entry.mid.as_str();
             let at_mid = params![self.session_ref, lineage, mid];
@@ -371,9 +372,24 @@ impl Tx<'_> {
                 // the keys from `<mid>/` up to, not including, `<mid>0` ('0' follows '/').
                 "DELETE FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
                 "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
-                "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND result_mid=?2",
+                // A removed result's counts go, so a result stored later under the same
+                // id never shows them. A call still waiting for a late reply keeps the
+                // format that reply needs.
+                "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND result_mid=?2
+                   AND result_format IS NULL",
+                "UPDATE harness_runner_tool_result
+                   SET lines_omitted=NULL,bytes_omitted=NULL,result_mid=NULL,result_part=NULL
+                   WHERE session_ref=?1 AND result_mid=?2",
             ] {
                 self.cut_execute(sql, of_mid)?;
+            }
+            // The counts of calls keyed under the session's own name (Pi's
+            // `<session>/<mid>/<call id>`), by the same exact key range.
+            for stem in call_keys.named_stems(mid) {
+                self.cut_execute(
+                    "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
+                    params![self.session_ref, stem],
+                )?;
             }
         }
         let mids: Vec<&str> = removed.iter().map(|entry| entry.mid.as_str()).collect();

@@ -685,3 +685,47 @@ async fn runner_snapshot_size_at_80k_messages() {
     drop(conn);
     crate::agent_streams::measure_runner_state_append(bytes).await;
 }
+
+/// A computer move keeps what the runner's cut left out of a surviving call's result, and
+/// the stored result message and part it shows on, as they were.
+#[test]
+fn a_moved_session_keeps_its_tool_result_cut_and_binding() {
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, crate::runner::host::PI);
+    let key = format!("{NATIVE}/reply/call_1");
+    source
+        .execute(
+            "INSERT INTO harness_runner_tool_result(session_ref,call_key,lines_omitted,bytes_omitted,result_mid,result_part)
+             VALUES (?1,?2,2,7,'user','0')",
+            params![reference, key],
+        )
+        .unwrap();
+    let bytes = snapshot(&source, &reference).unwrap();
+    let mut receiver = store();
+    let target = receiver.transaction().unwrap();
+    apply(&target, &bytes).unwrap();
+    write_session(
+        &target,
+        &reference,
+        &json!({"harness":"pi","session":NATIVE,"lineage":"receiver-line"}),
+    );
+    assert!(take_pending(&target, &reference).unwrap());
+    let moved: (String, i64, i64, String, String) = target
+        .query_row(
+            "SELECT call_key,lines_omitted,bytes_omitted,result_mid,result_part
+             FROM harness_runner_tool_result WHERE session_ref=?1",
+            [&reference],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(moved, (key, 2, 7, "user".into(), "0".into()));
+}

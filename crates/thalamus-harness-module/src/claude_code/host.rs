@@ -59,6 +59,7 @@ use live_forward::forward_live;
 mod session_keys;
 use session_keys::SessionKeys;
 mod mid_run;
+mod result_cuts;
 mod resume_merges;
 mod run_start;
 use resume_merges::ResumeMerges;
@@ -2195,7 +2196,18 @@ impl ClaudeCodeHost {
             .collect();
         // Where each new message holds a call's result, as the file proves it, so the
         // call's cut counts show on that result ([`Runner::bind_result_parts`]).
-        let result_joins = result_joins(&journal, &fresh, &bodies);
+        let result_joins = match result_cuts::result_joins(&journal, &fresh, &bodies) {
+            Ok(joins) => joins,
+            Err(result_cuts::JoinError::Journal(error)) => {
+                return self.hold_up(&runner, session, &error.to_string())
+            }
+            Err(result_cuts::JoinError::Store(error)) => {
+                tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                    "stored results couldn't be linked to their calls; the next pass tries again");
+                session.retry_later();
+                return;
+            }
+        };
         // A present answer is held only when the pass included it; no pending answer is
         // expected while a running turn's next request already carries all earlier ones.
         let pass = Pass {
@@ -2224,8 +2236,14 @@ impl ClaudeCodeHost {
         }
         if !fresh.is_empty() {
             // Bound before the messages are handed over: a restart between the two can't
-            // lose the link, and no read sees a result before its counts.
-            self.bind_result_parts(&runner, session, result_joins);
+            // lose the link, and no read sees a result before its counts. A link that
+            // can't be written stops the pass, and the next pass takes the messages in.
+            if let Err(error) = result_cuts::bind(&runner, &session.reference, result_joins) {
+                tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                    "stored results weren't linked to their calls; the next pass tries again");
+                session.retry_later();
+                return;
+            }
             // A rewrite's survivors and the messages after them are taken in by one write.
             if let Err(error) = self
                 .hand_over(
@@ -2273,33 +2291,6 @@ impl ClaudeCodeHost {
         // other hosts, and a marker due at its view's cut is asked for. A pass that read
         // Claude Code's marker rows has the runner count that marker written.
         runner.compaction_wrote(&session.reference);
-    }
-
-    /// Bind the results `joins` names to their calls' cut counts, for each call whose
-    /// record would be tombstoned on the stored result ([`Self::results_stored`]): its
-    /// record has its outcome, no withdrawal answer, wasn't cut off by a stop, and ended
-    /// as the stored result says. A result Claude Code wrote itself in place of the call's
-    /// answer gets no counts.
-    fn bind_result_parts(
-        &self,
-        runner: &Runner,
-        session: &Session,
-        joins: Vec<(super::journal::StoredResult, crate::runner::ResultJoin)>,
-    ) {
-        let joins: Vec<_> = joins
-            .into_iter()
-            .filter(|(stored, join)| {
-                matches!(runner.tool_call_record(&session.reference, &join.call_key),
-                    Ok(Some(record)) if record.withdrawal.is_none()
-                        && !record.stopped_unanswered()
-                        && recorded_result(&record) == Some(*stored))
-            })
-            .map(|(_, join)| join)
-            .collect();
-        if let Err(error) = runner.bind_result_parts(&session.reference, &joins) {
-            tracing::warn!(target: "claude_code", session = %session.reference, %error,
-                "stored results weren't linked to their calls' cut counts");
-        }
     }
 
     /// The runner now holds the messages carrying the results of `session`'s calls among
@@ -3877,54 +3868,6 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
 
 fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": code, "message": message.to_string()})
-}
-
-/// The results the new entries `fresh` other than answers hold, each with how it ended
-/// and the call the file proves it answers ([`Journal::result_answer`]), at the entry and
-/// display part showing it. A `tool_use` id one message holds twice is left out.
-fn result_joins(
-    journal: &Journal,
-    fresh: &[&super::journal::EntryRef],
-    bodies: &HashMap<String, Value>,
-) -> Vec<(super::journal::StoredResult, crate::runner::ResultJoin)> {
-    let Ok(codec) =
-        crate::runner::store::entry_codec::for_harness(crate::runner::host::CLAUDE_CODE)
-    else {
-        return Vec::new();
-    };
-    let mut joins = Vec::new();
-    for entry in fresh.iter().filter(|entry| entry.role != "assistant") {
-        let Some(body) = bodies.get(&entry.mid) else {
-            continue;
-        };
-        let parts = codec.result_parts(body);
-        for part in &parts {
-            let id = part.tool_call_id;
-            if parts
-                .iter()
-                .filter(|other| other.tool_call_id == id)
-                .count()
-                != 1
-            {
-                continue;
-            }
-            let Some(answer) = journal.result_answer(&entry.body_hash, id) else {
-                continue;
-            };
-            let Ok(Some(stored)) = journal.stored_result(&answer, id) else {
-                continue;
-            };
-            joins.push((
-                stored,
-                crate::runner::ResultJoin {
-                    call_key: format!("{answer}/{id}"),
-                    mid: entry.mid.clone(),
-                    part: part.part.clone(),
-                },
-            ));
-        }
-    }
-    joins
 }
 
 /// How a call ended as its record tells, in the terms of a stored result

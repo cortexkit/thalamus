@@ -108,11 +108,17 @@ pub(super) fn show_bound_cuts(
 
 /// Bind the counts of the call whose result entry `mid` holds to that entry, when its host
 /// chained it after the reply that made the call ([`EntryCodec::chained_result`]). The
-/// reply is the newest assistant entry stored before the result in the session's lineage,
-/// the reply `session.tool_calls` pairs such results with, and the host must have written
-/// the result right after it or after one of its earlier results. The call is then the
-/// one that reply made, under its durable key: a model call id is never matched across
-/// replies. A call with no counts gets no binding.
+/// chain is proven from the line's index alone, never from a body: the entry the result
+/// names as its parent is the one stored right before it, and every entry between the
+/// result and the newest host assistant entry before it is a host result entry like it
+/// (that reply's earlier results). Any other entry in between (a person's message, a
+/// runner entry) proves nothing, and the result binds nothing. The call is the one that
+/// reply made, under its durable key, whose record names the same model call id: a model
+/// call id is never matched across replies.
+///
+/// A call with no counts gets no binding, and taking in the same result again changes
+/// nothing. A second result of the same chain claiming the same call makes the call
+/// ambiguous: its counts are withdrawn, so neither result shows them.
 pub(super) fn bind_chained_result(
     tx: &store::Tx<'_>,
     codec: &dyn EntryCodec,
@@ -124,31 +130,53 @@ pub(super) fn bind_chained_result(
     let Some(chained) = codec.chained_result(message) else {
         return Ok(());
     };
-    let Some(at) = tx.entry_ordinal(lineage, mid)? else {
+    let Some(entry) = tx.entry_index_by_mid(lineage, mid)? else {
         return Ok(());
     };
-    let Some(reply) = tx.assistant_before(lineage, at)? else {
-        return Ok(());
+    let at = entry.ordinal;
+    // The line's ordinals are contiguous, so the parent is the entry at `at - 1`.
+    let parent = match at.checked_sub(1) {
+        Some(before) => tx.entry_mid(lineage, before)?,
+        None => None,
     };
-    let Some(reply_at) = tx.entry_ordinal(lineage, &reply)? else {
-        return Ok(());
-    };
-    let chained_after_reply = chained.after == reply
-        || tx
-            .entry_ordinal(lineage, chained.after)?
-            .is_some_and(|after| reply_at < after && after < at);
-    if !chained_after_reply {
+    if parent.as_deref() != Some(chained.after) {
         return Ok(());
     }
-    let keyed = keys.of_chained_result(
-        &call_identity::index_of(tx),
-        &reply,
-        chained.result.tool_call_id,
-    )?;
+    let Some((reply_at, reply, role, origin)) =
+        tx.newest_entry_outside(lineage, at, &entry.role)?
+    else {
+        return Ok(());
+    };
+    if role != "assistant" || origin != "host" {
+        return Ok(());
+    }
+    let call = chained.result.tool_call_id;
+    let part = &chained.result.part;
+    let keyed = keys.of_chained_result(&call_identity::index_of(tx), &reply, call)?;
     keyed.recorded(|key| {
-        Ok(tx
-            .bind_result_part(key, mid, &chained.result.part)?
-            .then_some(()))
+        let Some(record) = tx.tool_call_record(key)? else {
+            return Ok(None);
+        };
+        if record.tool_call_id != call {
+            return Ok(Some(()));
+        }
+        match tx.result_binding(key)? {
+            None => {}
+            Some(None) => {
+                tx.bind_result_part(key, mid, part)?;
+            }
+            Some(Some((bound, bound_part))) if bound == mid && bound_part == *part => {}
+            Some(Some((bound, _))) => {
+                // Another result of this reply's chain already claimed the call.
+                let sibling = tx
+                    .entry_ordinal(lineage, &bound)?
+                    .is_some_and(|ordinal| reply_at < ordinal && ordinal < at);
+                if sibling {
+                    tx.withdraw_result_cut(key)?;
+                }
+            }
+        }
+        Ok(Some(()))
     })?;
     Ok(())
 }
@@ -270,6 +298,32 @@ impl Runner {
                 tx.bind_result_part(&join.call_key, &join.mid, &join.part)?;
             }
             Ok(())
+        })
+    }
+
+    /// The records of the calls among `keys` whose answers the runner cut, in one read:
+    /// a host's intake checks these before it binds their stored results
+    /// ([`Self::bind_result_parts`]), and a batch with no cut call needs no write at all.
+    /// Each key is one lookup by the table's key, never a scan.
+    pub fn cut_call_records(
+        &self,
+        session_ref: &str,
+        keys: &[&str],
+    ) -> Result<Vec<ToolCallRecord>, Error> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.store.snapshot(session_ref, |tx| {
+            let mut records = Vec::new();
+            for key in keys {
+                if tx.result_cut(key)?.is_none() {
+                    continue;
+                }
+                if let Some(record) = tx.tool_call_record(key)? {
+                    records.push(record);
+                }
+            }
+            Ok(records)
         })
     }
 

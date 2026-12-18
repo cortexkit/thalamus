@@ -239,6 +239,19 @@ impl CallKeys {
         self.pi_named(index, reply, call)
     }
 
+    /// The stems of the durable keys this session gives the calls message `mid` made under
+    /// its own name, besides the bare `<mid>` every host keyed by message shares: a key is
+    /// `<stem>/<call id>`. Pi's keys name the runner session (`<session>/<mid>`), and a
+    /// hosted Pi's dispatch the journal's own session id as well. Deleting by each stem's
+    /// exact range removes this message's calls and no other's.
+    pub(in crate::runner) fn named_stems(&self, mid: &str) -> Vec<String> {
+        let mut stems = vec![format!("{}/{mid}", self.session)];
+        if let Some(names) = &self.pi_names {
+            stems.push(format!("{}/{mid}", names.journal));
+        }
+        stems
+    }
+
     /// The served key of a call this module keys `own` in message `mid` on a harness whose
     /// keys don't name the session (OpenCode 2).
     pub(crate) fn derived(

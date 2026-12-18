@@ -142,6 +142,44 @@ impl Tx<'_> {
         )? == 1)
     }
 
+    /// The stored message and display part call `key`'s counts are bound to: `None` for a
+    /// call with no counts, `Some(None)` for counts not bound yet.
+    pub(in crate::runner) fn result_binding(
+        &self,
+        key: &str,
+    ) -> rusqlite::Result<Option<Option<(String, String)>>> {
+        self.tx
+            .query_row(
+                "SELECT result_mid,result_part FROM harness_runner_tool_result
+                 WHERE session_ref=?1 AND call_key=?2 AND lines_omitted IS NOT NULL",
+                params![self.session_ref, key],
+                |row| {
+                    let mid: Option<String> = row.get(0)?;
+                    let part: Option<String> = row.get(1)?;
+                    Ok(mid.zip(part))
+                },
+            )
+            .optional()
+    }
+
+    /// Call `key` turned out to have two stored results claiming it, so neither may show
+    /// its counts: drop the counts and their binding, keeping only a format proof a late
+    /// reply still needs. With no counts left, nothing can bind the call again.
+    pub(in crate::runner) fn withdraw_result_cut(&self, key: &str) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_tool_result
+             WHERE session_ref=?1 AND call_key=?2 AND result_format IS NULL",
+            params![self.session_ref, key],
+        )?;
+        self.tx.execute(
+            "UPDATE harness_runner_tool_result
+             SET lines_omitted=NULL,bytes_omitted=NULL,result_mid=NULL,result_part=NULL
+             WHERE session_ref=?1 AND call_key=?2",
+            params![self.session_ref, key],
+        )?;
+        Ok(())
+    }
+
     /// The counts bound to the results message `mid` holds, by display part key. One
     /// indexed lookup per message; a part bound twice is ambiguous and gets none.
     pub(in crate::runner) fn result_cuts_in(
