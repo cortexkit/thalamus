@@ -30,6 +30,7 @@ pub(super) mod provider_error;
 mod request;
 pub mod services;
 mod stream;
+pub mod system;
 
 #[cfg(test)]
 pub(super) mod tests;

@@ -94,7 +94,22 @@ impl Spec<'_> {
         format!("thalamus-{}", self.id.simple())
     }
 
-    fn prepare(&self) -> io::Result<McpConfigFile> {
+    fn agent_header(&self) -> String {
+        format!(
+            "---\nname: {}\ndescription: Thalamus session\nmainAgent: true\nsubagent: false\ntools: []\nmodel: inherit\n---\n\n",
+            self.agent()
+        )
+    }
+
+    /// Write the launch's files, answering the plan text the custom agent file holds.
+    ///
+    /// The agent reads that file only at `session/new` and keeps its text with the
+    /// conversation: a resumed or reloaded session keeps the text it started with,
+    /// whatever the file says then. So the file is written once, for the session's first
+    /// launch, and a later launch of the same session leaves it as it is. The module's
+    /// gateway renders the plan in effect over the text answered here, which is the text
+    /// every request of the session carries ([`super::gateway::system`]).
+    fn prepare(&self) -> io::Result<(McpConfigFile, String)> {
         private_dir(self.folder)?;
         for dir in directories(self.folder).values() {
             private_dir(dir)?;
@@ -108,48 +123,34 @@ impl Spec<'_> {
         private_dir(&config)?;
         let agents = config.join("agents");
         private_dir(&agents)?;
-        let name = self.agent();
-        let agent = format!(
-            "---\nname: {name}\ndescription: Thalamus session\nmainAgent: true\nsubagent: false\ntools: []\nmodel: inherit\n---\n\n{}",
-            self.system
-        );
-        contained::write_private(&agents.join(format!("{name}.md")), agent.as_bytes())?;
-        let names: Vec<_> = self
-            .tools
-            .iter()
-            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-            .collect();
-        hook::install(&config, self.module, &names)?;
-
-        let eager: Map<_, _> = names
-            .into_iter()
-            .map(|name| (name, json!({"eager": true})))
-            .collect();
-        // Thalamus never waits past reply.max_ms for a declared tool, even when
-        // an argument sets the wait. Leave time for the result to reach the agent.
-        let longest_ms = self
-            .tools
-            .iter()
-            .map(|tool| {
-                tool["reply"]["max_ms"]
-                    .as_u64()
-                    .unwrap_or(UNDECLARED_REPLY_MS)
-            })
-            .max()
-            .unwrap_or(UNDECLARED_REPLY_MS);
-        let timeout_seconds = (longest_ms.div_ceil(1_000) + 30).max(600);
-        let registration = json!({"mcpServers": {"thalamus": {
-            "serverUrl": self.mcp_url,
-            "headers": {(mcp::TOKEN_HEADER): self.mcp_token},
-            "timeoutSeconds": timeout_seconds,
-            "tools": eager,
-        }}});
-        let mcp_config = McpConfigFile(config.join("mcp_config.json"));
-        contained::write_private(&mcp_config.0, registration.to_string().as_bytes())?;
-        Ok(mcp_config)
+        let agent_file = agents.join(format!("{}.md", self.agent()));
+        let header = self.agent_header();
+        let kept = match std::fs::read_to_string(&agent_file) {
+            Ok(written) => written.strip_prefix(&header).map(str::to_owned),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let start_text = match kept {
+            Some(text) => text,
+            None => {
+                contained::write_private(
+                    &agent_file,
+                    format!("{header}{}", self.system).as_bytes(),
+                )?;
+                self.system.to_owned()
+            }
+        };
+        let mcp_config = write_tool_config(
+            self.folder,
+            self.tools,
+            self.mcp_url,
+            self.mcp_token,
+            self.module,
+        )?;
+        Ok((McpConfigFile(mcp_config), start_text))
     }
 
-    pub async fn start(&self) -> Result<(Process, ChildStdin, ChildStdout), String> {
+    pub async fn start(&self) -> Result<(Process, String, ChildStdin, ChildStdout), String> {
         // Do not race a supervisor retiring the previous process against a new reader of
         // the same agent database. PID reuse is not proof that the old launch is alive.
         if let Some(record) = contained::earlier_launch(self.folder)? {
@@ -161,7 +162,7 @@ impl Spec<'_> {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
-        let mcp_config = self.prepare().map_err(|error| error.to_string())?;
+        let (mcp_config, start_text) = self.prepare().map_err(|error| error.to_string())?;
         let agent = self.agent();
         let args = [
             "acp",
@@ -212,10 +213,57 @@ impl Spec<'_> {
                 child,
                 _mcp_config: mcp_config,
             },
+            start_text,
             stdin,
             stdout,
         ))
     }
+}
+
+/// Write the tool files a launch's agent reads for `tools`, served at `mcp_url` under
+/// `mcp_token`: the PreToolUse hook and the plan's tool names it reads, and the MCP
+/// config, which marks each plan tool eager so the model is offered it by its own name.
+/// Answers the MCP config's path. Written again when a plan change puts other tools on a
+/// running agent, before it is told they changed.
+pub(super) fn write_tool_config(
+    folder: &Path,
+    tools: &[Value],
+    mcp_url: &str,
+    mcp_token: &str,
+    module: &Path,
+) -> io::Result<PathBuf> {
+    let config = home(folder).join(".gemini/config");
+    let names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect();
+    hook::install(&config, module, &names)?;
+
+    let eager: Map<_, _> = names
+        .into_iter()
+        .map(|name| (name, json!({"eager": true})))
+        .collect();
+    // Thalamus never waits past reply.max_ms for a declared tool, even when
+    // an argument sets the wait. Leave time for the result to reach the agent.
+    let longest_ms = tools
+        .iter()
+        .map(|tool| {
+            tool["reply"]["max_ms"]
+                .as_u64()
+                .unwrap_or(UNDECLARED_REPLY_MS)
+        })
+        .max()
+        .unwrap_or(UNDECLARED_REPLY_MS);
+    let timeout_seconds = (longest_ms.div_ceil(1_000) + 30).max(600);
+    let registration = json!({"mcpServers": {"thalamus": {
+        "serverUrl": mcp_url,
+        "headers": {(mcp::TOKEN_HEADER): mcp_token},
+        "timeoutSeconds": timeout_seconds,
+        "tools": eager,
+    }}});
+    let path = config.join("mcp_config.json");
+    contained::write_private(&path, registration.to_string().as_bytes())?;
+    Ok(path)
 }
 
 // The token is only useful for this launch. Don't leave its file behind on a
@@ -281,7 +329,8 @@ mod tests {
             module: Path::new("ck-thalamus-harness"),
             gateway: true,
         };
-        let mcp_config = spec.prepare().unwrap();
+        let (mcp_config, start_text) = spec.prepare().unwrap();
+        assert_eq!(start_text, spec.system);
         let config = home(root.path()).join(".gemini/config");
         let agent =
             std::fs::read_to_string(config.join("agents").join(format!("{}.md", spec.agent())))
@@ -325,7 +374,7 @@ mod tests {
             module: Path::new("ck-thalamus-harness"),
             gateway: true,
         };
-        let written = spec.prepare().unwrap();
+        let (written, _) = spec.prepare().unwrap();
         let path = root.path().join("home/.gemini/config/mcp_config.json");
         assert_eq!(written.0, path);
         #[cfg(unix)]
@@ -354,5 +403,43 @@ mod tests {
         );
         drop(written);
         assert!(!path.exists());
+    }
+
+    /// The agent keeps the text a session started with, so a later launch of the same
+    /// session leaves the agent file alone and answers that text, while the tool files
+    /// follow the launch's tools.
+    #[test]
+    fn a_later_launch_keeps_the_agent_file_and_answers_its_start_text() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = |system, tools| Spec {
+            executable: Path::new("unused"),
+            folder: root.path(),
+            id: uuid::Uuid::nil(),
+            system,
+            tools,
+            mcp_url: "http://127.0.0.1:99/mcp",
+            mcp_token: "test-only-token",
+            module: Path::new("ck-thalamus-harness"),
+            gateway: true,
+        };
+        let first_tools = [json!({"name": "echo"})];
+        let (_first, started) = spec("Start text A", &first_tools).prepare().unwrap();
+        assert_eq!(started, "Start text A");
+        let later_tools = [json!({"name": "extra"})];
+        let later = spec("Applied text B", &later_tools);
+        let (written, kept) = later.prepare().unwrap();
+        assert_eq!(kept, "Start text A");
+        let agent = std::fs::read_to_string(
+            home(root.path())
+                .join(".gemini/config/agents")
+                .join(format!("{}.md", later.agent())),
+        )
+        .unwrap();
+        assert_eq!(agent, format!("{}Start text A", later.agent_header()));
+        let config: Value = serde_json::from_slice(&std::fs::read(&written.0).unwrap()).unwrap();
+        assert_eq!(
+            config["mcpServers"]["thalamus"]["tools"],
+            json!({"extra": {"eager": true}})
+        );
     }
 }

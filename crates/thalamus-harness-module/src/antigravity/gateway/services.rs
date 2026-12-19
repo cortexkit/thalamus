@@ -123,4 +123,17 @@ pub trait Compaction: Send + Sync {
     /// A planner request was refused for its compaction (`why`): never sent, so its run
     /// ends `compaction_unavailable`.
     async fn refused(&self, session: &Session, why: &str);
+
+    /// The plan text the session's agent puts in each request's system text, which is
+    /// the text its session started with, and the plan in effect's system text, for the
+    /// gateway to render the second over the first ([`super::system`]). `None` when the
+    /// gateway forwards the agent's system text as it is.
+    async fn plan_texts(&self, _session: &Session) -> Result<Option<(String, String)>, String> {
+        Ok(None)
+    }
+
+    /// A request was refused because its system text couldn't be rendered from the plan
+    /// in effect (`why`): never sent, so its run ends `step_refused` with
+    /// [`super::system::PLAN_RENDER_FAILED`].
+    async fn plan_render_failed(&self, _session: &Session, _why: &str) {}
 }

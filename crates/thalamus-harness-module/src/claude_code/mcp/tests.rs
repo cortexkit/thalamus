@@ -549,8 +549,8 @@ async fn a_session_is_told_on_its_event_stream_that_its_tools_changed() {
             .events
             .lock()
             .unwrap()
-            .as_ref()
-            .is_some_and(|events| events.is_closed())
+            .iter()
+            .all(|events| events.is_closed())
     })
     .await;
     let started = Instant::now();
@@ -561,6 +561,64 @@ async fn a_session_is_told_on_its_event_stream_that_its_tools_changed() {
             .await
     );
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+/// A client with two MCP connections, each keeping an event stream open, is told on both
+/// that its tools changed, and the sender waits until it has listed them once for each.
+/// With only one stream open, one connection would keep its old list, so it isn't told.
+#[tokio::test]
+async fn a_client_is_told_on_every_event_stream_and_lists_again_on_each() {
+    let served = serve().await;
+    let token = served
+        .server
+        .admit("s1", Fake::new(vec![echo_tool()], None, json!({})));
+    let url = &served.listener.url;
+    let (first, _first_connection) =
+        send(url, request(Method::GET, Some(&token), &json!({}))).await;
+    let mut first = first.into_body();
+    read_until(&mut first, |text| text.contains(": open")).await;
+    let started = Instant::now();
+    assert!(served
+        .server
+        .list_changed_on_connections(&token, 2, Duration::from_secs(5))
+        .await
+        .is_none());
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let (second, _second_connection) =
+        send(url, request(Method::GET, Some(&token), &json!({}))).await;
+    let mut second = second.into_body();
+    read_until(&mut second, |text| text.contains(": open")).await;
+    let server = served.server.clone();
+    let told_token = token.clone();
+    let told = tokio::spawn(async move {
+        server
+            .list_changed_on_connections(&told_token, 2, Duration::from_secs(5))
+            .await
+    });
+    for stream in [&mut first, &mut second] {
+        let (text, _) = read_until(stream, |text| {
+            text.contains("notifications/tools/list_changed")
+        })
+        .await;
+        assert_eq!(
+            events(&text),
+            [json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})]
+        );
+    }
+    // One list is not enough: the other connection still holds the old one.
+    rpc(url, &token, "tools/list", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!told.is_finished());
+    rpc(url, &token, "tools/list", json!({})).await;
+    assert!(told.await.unwrap().is_some());
+
+    // A client that doesn't list again in time leaves the sender with no answer.
+    assert!(served
+        .server
+        .list_changed_on_connections(&token, 2, Duration::from_millis(200))
+        .await
+        .is_none());
 }
 
 /// A client's tools count as listed once every MCP connection it initialized has had the

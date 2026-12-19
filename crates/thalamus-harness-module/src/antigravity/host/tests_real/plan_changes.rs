@@ -1,0 +1,488 @@
+//! Antigravity: a plan change goes on the running agent at the next run's start. The
+//! agent keeps its process and conversation; its tools change through the plan-tool
+//! server, which tells it on each MCP connection that its list changed and waits for it
+//! to list them again, and its system text changes in the gateway, which renders the plan
+//! in effect over the text the session started with.
+use super::*;
+use serde_json::value::RawValue;
+
+/// The system text the changed plans' provider answers.
+const CHANGED_TEXT: &str = "Changed Antigravity plan text, applied from the next run.";
+
+/// [`plan`] offering the provider's tools `tools`, with its system-text item's params set
+/// to `role`, so a refresh to it is a new plan whatever its text and tools.
+fn plan_with(tools: &[&str], role: &str) -> Value {
+    let mut plan = plan();
+    plan["system_text_items"][0]["params"]["role"] = json!(role);
+    plan["composition"]["providers"] = json!([{
+        "provider": "prefrontal-core",
+        "tools": tools.iter().map(|name| json!({"name": name, "capabilities": ["prefrontal-core:knowhow.read/v1"]})).collect::<Vec<_>>(),
+    }]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+/// A planner request the stand-in received, as the gateway forwarded its bytes.
+struct Forwarded {
+    /// Each `contents` item's bytes.
+    contents: Vec<String>,
+    system: String,
+    /// The `systemInstruction` member's bytes.
+    system_raw: String,
+    tools: String,
+    /// The plan tools a request declares, in order.
+    declared: Vec<String>,
+    /// Each declared tool's description, by name.
+    descriptions: std::collections::BTreeMap<String, String>,
+}
+
+/// The planner requests (those declaring tools) the stand-in received, from position
+/// `from` of its log on.
+fn forwarded_from(rig: &Rig, from: usize) -> Vec<Forwarded> {
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        request: Request<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow)]
+        contents: Vec<&'a RawValue>,
+        #[serde(rename = "systemInstruction", borrow)]
+        system: &'a RawValue,
+        #[serde(borrow)]
+        tools: Option<&'a RawValue>,
+    }
+    let log = std::fs::read_to_string(rig.out.join("requests.jsonl")).unwrap_or_default();
+    log.lines()
+        .skip(from)
+        .filter_map(|line| {
+            let envelope: Envelope = serde_json::from_str(line).ok()?;
+            let tools = envelope.request.tools?;
+            let parsed: Value = serde_json::from_str(tools.get()).unwrap();
+            let declarations: Vec<Value> = parsed
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|group| {
+                    group["functionDeclarations"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect();
+            let system: Value = serde_json::from_str(envelope.request.system.get()).unwrap();
+            Some(Forwarded {
+                contents: envelope
+                    .request
+                    .contents
+                    .iter()
+                    .map(|item| item.get().to_owned())
+                    .collect(),
+                system: system["parts"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                system_raw: envelope.request.system.get().to_owned(),
+                tools: tools.get().to_owned(),
+                declared: declarations
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .filter(|name| name.starts_with("mcp_thalamus_"))
+                    .map(str::to_owned)
+                    .collect(),
+                descriptions: declarations
+                    .iter()
+                    .filter_map(|tool| {
+                        Some((
+                            tool["name"].as_str()?.to_owned(),
+                            tool["description"].as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// How many lines the stand-in's request log holds.
+fn logged(rig: &Rig) -> usize {
+    std::fs::read_to_string(rig.out.join("requests.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// The session's running agent, as the host holds it.
+async fn live_of(module: &Module, reference: &str) -> Arc<Live> {
+    let session = module
+        .host
+        .open_session(reference)
+        .expect("the session is open on the host");
+    let live = session.live.lock().await;
+    live.clone().expect("the session's agent runs")
+}
+
+/// Change the session's plan to `plan`, to apply at the next run's start.
+async fn refresh(module: &Module, binding: &crate::runner::Binding, plan: Value, generation: u64) {
+    let reply = module
+        .call(
+            binding,
+            "session.refresh",
+            json!({"plan": plan, "policy": "immediately", "generation": generation, "required": false}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], generation, "{reply}");
+}
+
+/// Run `prompt` to its end as send `id`, answering the run's final status.
+async fn run(module: &Module, binding: &crate::runner::Binding, id: &str, prompt: &str) -> Value {
+    let run = module
+        .start_run_with(binding, json!({"send_id": id, "prompt": prompt}))
+        .await;
+    let status = settle(&module.runner, binding, &run, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    status
+}
+
+/// The plan's tools in effect, as the model is offered them, in the plan's order.
+fn plan_order(module: &Module, reference: &str) -> Vec<String> {
+    module.runner.surface_on_record(reference).unwrap()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| format!("mcp_thalamus_{}", tool["name"].as_str().unwrap()))
+        .collect()
+}
+
+fn applied_generation(module: &Module, reference: &str) -> u64 {
+    module
+        .runner
+        .session(reference)
+        .unwrap()
+        .unwrap()
+        .baseline
+        .applied_generation
+}
+
+fn schema() -> Value {
+    json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]})
+}
+
+/// A rig whose provider also offers `extra` and `gone`, beside the plan's `echo`.
+fn rig_with_tools() -> Rig {
+    let rig = Rig::new();
+    for name in ["extra", "gone"] {
+        rig.provider
+            .tool_schemas
+            .lock()
+            .unwrap()
+            .insert(("prefrontal-core".into(), name.into()), schema());
+    }
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "extra".into()),
+        json!({"content":[{"type":"text","text":"EXTRA_ANSWERED"}]}),
+    );
+    rig
+}
+
+/// A plan change between two runs that adds `extra`, changes `echo`'s description and
+/// removes `gone` reaches the second run's first request: the agent declares the plan's
+/// tools under their own names, and the model's call of the added tool runs. The first
+/// run's request kept the tools it had, the agent's process and conversation stayed the
+/// same, and every earlier contents item went out again byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_takes_added_changed_and_removed_tools_at_the_next_run() {
+    let rig = rig_with_tools();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let first = module
+        .start_run_with(
+            &binding,
+            json!({"send_id": "first", "prompt": "ANTIGRAVITY_PLAN_FIRST",
+                "model": {"provider": "google", "model": AGENT_MODEL},
+                "plan": plan_with(&["gone", "echo"], "first")}),
+        )
+        .await;
+    assert_eq!(
+        settle(&module.runner, &binding, &first, 60).await["state"],
+        "completed"
+    );
+    let reference = binding.session_ref().unwrap();
+    let before = forwarded_from(&rig, 0);
+    let first_request = before.last().expect("the first run's request");
+    let mut names = first_request.declared.clone();
+    names.sort();
+    assert_eq!(names, ["mcp_thalamus_echo", "mcp_thalamus_gone"]);
+    eprintln!(
+        "plan order {:?}, declared order {:?}",
+        plan_order(&module, &reference),
+        first_request.declared
+    );
+    let live = live_of(&module, &reference).await;
+
+    const DESCRIPTION: &str = "Echo, as the changed plan describes it.";
+    rig.provider.tool_descriptions.lock().unwrap().insert(
+        ("prefrontal-core".into(), "echo".into()),
+        DESCRIPTION.into(),
+    );
+    refresh(&module, &binding, plan_with(&["extra", "echo"], "changed"), 1).await;
+    assert_eq!(applied_generation(&module, &reference), 0);
+    let from = logged(&rig);
+    run(&module, &binding, "second", "ANTIGRAVITY_CALL_EXTRA").await;
+    assert_eq!(applied_generation(&module, &reference), 1);
+
+    let after = forwarded_from(&rig, from);
+    let second = after.first().expect("the second run's request");
+    let mut names = second.declared.clone();
+    names.sort();
+    assert_eq!(names, ["mcp_thalamus_echo", "mcp_thalamus_extra"]);
+    eprintln!(
+        "plan order {:?}, declared order {:?}",
+        plan_order(&module, &reference),
+        second.declared
+    );
+    assert!(
+        second.descriptions["mcp_thalamus_echo"].contains(DESCRIPTION),
+        "{:?}",
+        second.descriptions
+    );
+    assert!(
+        !first_request.descriptions["mcp_thalamus_echo"].contains(DESCRIPTION),
+        "{:?}",
+        first_request.descriptions
+    );
+    assert_eq!(
+        second.contents[..first_request.contents.len()],
+        first_request.contents[..],
+        "an earlier contents item changed"
+    );
+    // The first run's request is the one it sent: nothing rewrote it after the change.
+    assert_eq!(forwarded_from(&rig, 0)[before.len() - 1].tools, first_request.tools);
+    assert_eq!(
+        rig.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["name"] == "extra")
+            .count(),
+        1,
+        "the model's call of the added tool didn't run once"
+    );
+    let still = live_of(&module, &reference).await;
+    assert!(
+        Arc::ptr_eq(&live, &still),
+        "the agent's process was started again"
+    );
+    assert_eq!(
+        module.runner.session(&reference).unwrap().unwrap().host.unwrap().native_id.0,
+        live.gate.ready.get().unwrap().native
+    );
+    module.stop().await;
+}
+
+/// A plan change between two runs that changes only the system text reaches the second
+/// run's requests: the gateway renders the applied text in place of the text the session
+/// started with, and every other byte of the system text, the tools and the earlier
+/// contents items go out as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_renders_a_changed_system_text_from_the_next_run() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let first = module
+        .start_run_planned(&binding, "first", "ANTIGRAVITY_TOOL_CASE", plan())
+        .await;
+    let status = settle(&module.runner, &binding, &first, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let start = module.runner.surface_on_record(&reference).unwrap()["system_text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before = forwarded_from(&rig, 0);
+    let last = before.last().expect("the first run's requests");
+    assert_eq!(
+        last.system.matches(&start).count(),
+        1,
+        "the agent's system text doesn't hold the plan text once: {}",
+        last.system
+    );
+    let live = live_of(&module, &reference).await;
+
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), CHANGED_TEXT.into());
+    refresh(&module, &binding, plan_with(&["echo"], "changed"), 1).await;
+    let applied = {
+        let from = logged(&rig);
+        run(&module, &binding, "second", "ANTIGRAVITY_PLAN_SECOND").await;
+        forwarded_from(&rig, from)
+    };
+    let applied_text = module.runner.surface_on_record(&reference).unwrap()["system_text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(applied_text.contains(CHANGED_TEXT), "{applied_text}");
+    let second = applied.first().expect("the second run's request");
+    assert_eq!(
+        second.system,
+        last.system.replacen(&start, &applied_text, 1),
+        "the system text changed beyond the plan text"
+    );
+    assert_eq!(second.tools, last.tools, "the tools changed");
+    assert_eq!(
+        second.contents[..last.contents.len()],
+        last.contents[..],
+        "an earlier contents item changed"
+    );
+    assert!(Arc::ptr_eq(&live, &live_of(&module, &reference).await));
+    module.stop().await;
+}
+
+/// A plan change accepted while a run is going waits for that run to end: the run's
+/// model request after the change keeps the system text and tools it started with, the
+/// agent isn't told its tools changed, and the change applies at the next run's start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_applies_a_change_made_during_a_run_only_after_it_ends() {
+    let rig = rig_with_tools();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let paused = module
+        .start_run_planned(&binding, "paused", "ANTIGRAVITY_PAUSED_TOOL", plan())
+        .await;
+    rig.held().await;
+    let reference = binding.session_ref().unwrap();
+    let live = live_of(&module, &reference).await;
+    let listed = live.gate.listing();
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), CHANGED_TEXT.into());
+    refresh(&module, &binding, plan_with(&["echo", "extra"], "changed"), 1).await;
+    std::fs::write(rig.out.join("release"), b"").unwrap();
+    let status = settle(&module.runner, &binding, &paused, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let during = forwarded_from(&rig, 0);
+    assert!(
+        during.len() >= 2,
+        "the paused run made no model request after the change"
+    );
+    for request in &during {
+        assert!(!request.system.contains(CHANGED_TEXT), "{}", request.system);
+        assert_eq!(request.declared, ["mcp_thalamus_echo"]);
+    }
+    assert_eq!(live.gate.listing(), listed);
+    assert_eq!(applied_generation(&module, &reference), 0);
+
+    let from = logged(&rig);
+    run(&module, &binding, "next", "ANTIGRAVITY_PLAN_NEXT").await;
+    assert_eq!(applied_generation(&module, &reference), 1);
+    let next = forwarded_from(&rig, from);
+    let first = next.first().expect("the next run's request");
+    assert!(first.system.contains(CHANGED_TEXT), "{}", first.system);
+    assert_eq!(first.declared, ["mcp_thalamus_echo", "mcp_thalamus_extra"]);
+    module.stop().await;
+}
+
+/// A plan change that keeps the system text and the tools (another identity only) leaves
+/// the next run's request as it was: the same system text and tool bytes, and the earlier
+/// contents items unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_internal_only_plan_change_keeps_the_request_bytes() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let first = module
+        .start_run_planned(&binding, "first", "ANTIGRAVITY_PLAN_FIRST", plan())
+        .await;
+    assert_eq!(
+        settle(&module.runner, &binding, &first, 60).await["state"],
+        "completed"
+    );
+    let reference = binding.session_ref().unwrap();
+    let before = forwarded_from(&rig, 0);
+    let last = before.last().expect("the first run's request");
+    refresh(&module, &binding, plan_with(&["echo"], "internal"), 1).await;
+    let from = logged(&rig);
+    run(&module, &binding, "second", "ANTIGRAVITY_PLAN_SECOND").await;
+    assert_eq!(applied_generation(&module, &reference), 1);
+    let after = forwarded_from(&rig, from);
+    let second = after.first().expect("the second run's request");
+    assert_eq!(second.system_raw, last.system_raw);
+    assert_eq!(second.tools, last.tools);
+    assert_eq!(second.contents[..last.contents.len()], last.contents[..]);
+    module.stop().await;
+}
+
+/// A session whose agent file no longer holds the text the conversation started with (as
+/// an earlier build left it, rewriting the file on a plan change) can't have a changed
+/// system text rendered: the gateway finds no start text in the request and refuses the
+/// step unsent, and the run ends `step_refused` with `plan_render_failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_refuses_a_step_whose_system_text_lacks_the_start_text() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let first = module
+        .start_run_planned(&binding, "first", "ANTIGRAVITY_PLAN_FIRST", plan())
+        .await;
+    assert_eq!(
+        settle(&module.runner, &binding, &first, 60).await["state"],
+        "completed"
+    );
+    let reference = binding.session_ref().unwrap();
+    let folder = module.host.open_session(&reference).unwrap().folder.clone();
+    module.stop().await;
+    // The conversation keeps its start text; the file now says something else.
+    let agents = process::home(&folder).join(".gemini/config/agents");
+    let file = std::fs::read_dir(&agents)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .expect("the session's agent file");
+    let written = std::fs::read_to_string(&file).unwrap();
+    let (header, _) = written.split_once("---\n\n").unwrap();
+    std::fs::write(
+        &file,
+        format!("{header}---\n\nA text the conversation never held."),
+    )
+    .unwrap();
+
+    let module = rig.start().await;
+    module.runner.background_recovery().await;
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), CHANGED_TEXT.into());
+    refresh(&module, &binding, plan_with(&["echo"], "changed"), 1).await;
+    let from = logged(&rig);
+    let run = module
+        .start_run_with(
+            &binding,
+            json!({"send_id": "refused", "prompt": "ANTIGRAVITY_PLAN_REFUSED"}),
+        )
+        .await;
+    let status = settle(&module.runner, &binding, &run, 60).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["provider_code"], "step_refused", "{status}");
+    assert_eq!(status["error"]["reason"], "plan_render_failed", "{status}");
+    assert!(
+        forwarded_from(&rig, from).is_empty(),
+        "a request went out with a system text the plan doesn't hold"
+    );
+    module.stop().await;
+}

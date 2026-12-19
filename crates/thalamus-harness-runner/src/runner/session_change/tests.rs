@@ -88,6 +88,45 @@ async fn next_view_describe_and_baseline_samples_on_supported_hosts() {
 }
 
 #[tokio::test]
+async fn antigravity_lists_and_takes_only_the_immediate_rung() {
+    let f = crate::runner::stand_in::fixture_for(host::ANTIGRAVITY);
+    let binding = owner_on(host::ANTIGRAVITY);
+    admit_on(&f, &binding, worker_plan()).await;
+    let baseline = f
+        .call(&binding, "session.baseline", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(baseline["baseline"]["rungs"]["tools"], json!(["immediately"]));
+    assert_eq!(
+        baseline["baseline"]["rungs"]["system_text"],
+        json!(["immediately"])
+    );
+    // A change that would wait for a reconcile point is refused, not left waiting.
+    let refusal = f
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": without_bash(), "policy": "on_prefix_rebuild", "generation": 1}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "rung_unsupported");
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"surface": "tools", "rung": "on_prefix_rebuild"}))
+    );
+    let accepted = f
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": without_bash(), "policy": "immediately", "generation": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted["accepted_generation"], 1);
+}
+
+#[tokio::test]
 async fn next_view_legacy_requires_a_render_and_uses_the_same_lists_for_acceptance() {
     let f = fixture();
     let reference = admit_on(&f, &owner(), worker_plan()).await;

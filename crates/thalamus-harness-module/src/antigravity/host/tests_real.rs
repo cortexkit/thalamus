@@ -15,6 +15,7 @@ use std::time::Duration;
 use subc_protocol::BindIdentity;
 
 mod plain_feed;
+mod plan_changes;
 mod tool_lists;
 mod turn_receipt;
 

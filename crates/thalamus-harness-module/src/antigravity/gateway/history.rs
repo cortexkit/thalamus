@@ -744,6 +744,31 @@ impl HistoryRender {
             why,
         )
     }
+
+    /// Render the plan in effect's system text into `body` over the text the session
+    /// started with ([`super::system`]), or refuse the request unsent when it can't.
+    async fn render_system(
+        &self,
+        body: &mut Value,
+        session: &super::Session,
+    ) -> Result<(), super::Refusal> {
+        let rendered = match self.compaction.plan_texts(session).await {
+            Ok(None) => return Ok(()),
+            Ok(Some((start, applied))) => super::system::render(body, &start, &applied),
+            Err(why) => Err(why),
+        };
+        let Err(why) = rendered else {
+            return Ok(());
+        };
+        tracing::warn!(target: "antigravity", session = %session.session_ref, reason = %why,
+            "a request was refused: its system text can't be rendered from the plan in effect");
+        self.compaction.plan_render_failed(session, &why).await;
+        Err(super::Refusal::new(
+            hyper::StatusCode::BAD_REQUEST,
+            "PLAN_RENDER_FAILED",
+            why,
+        ))
+    }
 }
 
 /// Whether the agent sent its own summary in place of its history: after its checkpoint
@@ -784,6 +809,10 @@ impl super::Render for HistoryRender {
         class: super::RequestClass,
         session: &super::Session,
     ) -> Result<super::ModelRequest, super::Refusal> {
+        // The title generator's request carries its own system text, not the plan's.
+        if class != super::RequestClass::Title {
+            self.render_system(&mut request.body, session).await?;
+        }
         if class != super::RequestClass::Planner {
             return Ok(request);
         }

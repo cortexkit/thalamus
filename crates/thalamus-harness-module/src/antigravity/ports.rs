@@ -362,8 +362,9 @@ impl Compaction for HistoryPort {
                 &digest,
                 Some((&system, &surface["tools"])),
                 Some(crate::now().0),
-                // A plan change goes in effect when the agent's process starts again, never
-                // offered at a run's first request.
+                // A plan change goes in effect at a run's start before its prompt reaches
+                // the agent (`AntigravityHost::install_due_change`), never offered at a
+                // run's first request.
                 None,
                 crate::runner::compaction::RequestFacts {
                     thinking: Some(thinking),
@@ -429,6 +430,34 @@ impl Compaction for HistoryPort {
             runner.refuse_step(
                 &session.session_ref,
                 crate::runner::steps::COMPACTION_UNAVAILABLE,
+            );
+        }
+    }
+
+    async fn plan_texts(&self, session: &Session) -> Result<Option<(String, String)>, String> {
+        let runner = self.runner.upgrade().ok_or("the runner isn't attached")?;
+        let host = self.host.upgrade().ok_or("the Antigravity host stopped")?;
+        let reference = &session.session_ref;
+        let start = host
+            .start_text(reference)
+            .await
+            .ok_or("the session's agent isn't running on the Antigravity host")?;
+        let surface = runner
+            .surface_in_effect(reference)
+            .await
+            .map_err(|refusal| refusal.message)?;
+        let applied = surface["system_text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        Ok(Some((start, applied)))
+    }
+
+    async fn plan_render_failed(&self, session: &Session, _why: &str) {
+        if let Some(runner) = self.runner.upgrade() {
+            runner.refuse_step(
+                &session.session_ref,
+                super::gateway::system::PLAN_RENDER_FAILED,
             );
         }
     }

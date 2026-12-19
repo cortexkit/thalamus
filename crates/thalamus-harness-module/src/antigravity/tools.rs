@@ -17,12 +17,14 @@ pub(super) fn model_tool_name(name: &str) -> String {
 }
 
 pub(super) struct Gate {
-    pub listing: Vec<Value>,
+    /// The plan tools the server lists to the agent: the plan in effect's, or a due
+    /// change's while the host puts it on the agent before a run ([`Gate::replace`]).
+    listing: Mutex<Vec<Value>>,
     pub ready: OnceLock<Ready>,
     pub floor: AtomicI64,
     calls: Mutex<HashMap<String, Call>>,
     submitted: AtomicBool,
-    offers_submit: bool,
+    offers_submit: AtomicBool,
 }
 
 struct Call {
@@ -37,18 +39,34 @@ pub(super) struct Ready {
     pub lane: Arc<dyn PlanTools>,
 }
 
+fn offers_submit(listing: &[Value]) -> bool {
+    listing.iter().any(|tool| tool["name"] == SUBMIT_RESULT_TOOL)
+}
+
 impl Gate {
     pub fn new(listing: Vec<Value>) -> Self {
         Self {
-            offers_submit: listing
-                .iter()
-                .any(|tool| tool["name"] == SUBMIT_RESULT_TOOL),
-            listing,
+            offers_submit: AtomicBool::new(offers_submit(&listing)),
+            listing: Mutex::new(listing),
             ready: OnceLock::new(),
             floor: AtomicI64::new(i64::MAX),
             calls: Mutex::default(),
             submitted: AtomicBool::new(false),
         }
+    }
+
+    /// The tools the server lists to the agent now.
+    pub fn listing(&self) -> Vec<Value> {
+        self.listing.lock().unwrap().clone()
+    }
+
+    /// List `listing` to the agent from now on, answering the tools it listed before.
+    /// Only between runs: a call the running turn makes is checked against the listing
+    /// its turn started with.
+    pub fn replace(&self, listing: Vec<Value>) -> Vec<Value> {
+        self.offers_submit
+            .store(offers_submit(&listing), Ordering::Release);
+        std::mem::replace(&mut *self.listing.lock().unwrap(), listing)
     }
 
     pub fn start(&self, after: i64) {
@@ -184,7 +202,8 @@ impl CallKeys for Keys {
         let gate = self.0.upgrade()?;
         let calls = gate.calls.lock().unwrap();
         let call = calls.get(id)?;
-        (gate.offers_submit && history::index(mid) == Some(call.model)).then_some(call.order)
+        (gate.offers_submit.load(Ordering::Acquire) && history::index(mid) == Some(call.model))
+            .then_some(call.order)
     }
 
     fn accepted_submit(&self, _key: &str) {
@@ -197,7 +216,7 @@ impl CallKeys for Keys {
 #[async_trait::async_trait]
 impl PlanTools for Gate {
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
-        Ok(self.listing.clone())
+        Ok(self.listing())
     }
 
     async fn native_call_id(&self, params: &Value) -> Option<String> {
@@ -214,7 +233,7 @@ impl PlanTools for Gate {
     }
 
     async fn structured(&self, call: &Value) -> Result<Option<Value>, &'static str> {
-        if !self.offers_submit {
+        if !self.offers_submit.load(Ordering::Acquire) {
             return Ok(None);
         }
         self.ready

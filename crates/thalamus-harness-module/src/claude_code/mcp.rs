@@ -220,9 +220,11 @@ struct Admitted {
     /// The calls running for the session, by their JSON-RPC request id (as JSON text),
     /// each with the way to stop it.
     calls: Mutex<Calls>,
-    /// The event stream Claude Code opened with a `GET` for the server's own messages,
-    /// while it is open: the newest one, if it opened more than one.
-    events: Mutex<Option<tokio::sync::mpsc::Sender<Bytes>>>,
+    /// The event streams the client opened with a `GET` for the server's own messages,
+    /// oldest first, each while it is open. Claude Code keeps one and is told on the
+    /// newest ([`Server::list_changed`]); Antigravity keeps one per MCP connection and is
+    /// told on each ([`Server::list_changed_on_connections`]).
+    events: Mutex<Vec<tokio::sync::mpsc::Sender<Bytes>>>,
     /// How many times the session's tool list was served, so a change's sender can tell
     /// that Claude Code asked for it again ([`Server::list_changed`]).
     listed: tokio::sync::watch::Sender<u64>,
@@ -440,12 +442,7 @@ impl Server {
         let Some(admitted) = admitted else {
             return false;
         };
-        let events = admitted
-            .events
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .filter(|events| !events.is_closed());
+        let events = admitted.open_events().pop();
         let Some(events) = events else {
             return false;
         };
@@ -486,6 +483,48 @@ impl Server {
         .await
         .ok()?
         .ok()?;
+        let last = *admitted
+            .last_listed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        last
+    }
+
+    /// Tell the client given `token` that its tools changed, on every event stream it keeps
+    /// open, and wait up to `wait` until it has asked for the list again once for each of
+    /// those streams. A client with fewer than `connections` streams open isn't told: one
+    /// of its MCP connections would keep its old list. Answers when the list was last
+    /// served, or `None` when the token isn't served, too few streams are open, or `wait`
+    /// passed first.
+    pub async fn list_changed_on_connections(
+        &self,
+        token: &str,
+        connections: u64,
+        wait: Duration,
+    ) -> Option<tokio::time::Instant> {
+        let admitted = self.admitted(token)?;
+        let streams = admitted.open_events();
+        let told = u64::try_from(streams.len()).ok()?;
+        if told < connections.max(1) {
+            return None;
+        }
+        // Watched from before the notifications go out, so a list served at once counts.
+        let mut listed = admitted.listed.subscribe();
+        let before = *listed.borrow_and_update();
+        let notification =
+            event(&json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+        tokio::time::timeout(wait, async {
+            for stream in &streams {
+                stream.send(notification.clone()).await.ok()?;
+            }
+            listed
+                .wait_for(|count| *count >= before + told)
+                .await
+                .ok()?;
+            Some(())
+        })
+        .await
+        .ok()??;
         let last = *admitted
             .last_listed
             .lock()
@@ -556,13 +595,24 @@ impl Admitted {
         }
     }
 
-    /// The event stream Claude Code opens with a `GET` for the server's own messages: it
-    /// carries the notification that the session's tools changed. It replaces any stream
-    /// the session opened before, and stays open until Claude Code closes it, carrying a
+    /// The event streams still open, oldest first; closed ones are forgotten.
+    fn open_events(&self) -> Vec<tokio::sync::mpsc::Sender<Bytes>> {
+        let mut events = self.events.lock().unwrap_or_else(|p| p.into_inner());
+        events.retain(|events| !events.is_closed());
+        events.clone()
+    }
+
+    /// The event stream a client opens with a `GET` for the server's own messages: it
+    /// carries the notification that the session's tools changed. It joins the streams
+    /// the session opened before, and stays open until the client closes it, carrying a
     /// comment every [`keepalive`] so an idle stream isn't taken for a dead one.
     fn event_stream(&self) -> Response<Body> {
         let (frames, stream) = tokio::sync::mpsc::channel::<Bytes>(8);
-        *self.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(frames.clone());
+        {
+            let mut events = self.events.lock().unwrap_or_else(|p| p.into_inner());
+            events.retain(|events| !events.is_closed());
+            events.push(frames.clone());
+        }
         tokio::spawn(async move {
             let _ = frames.send(Bytes::from_static(b": open\n\n")).await;
             loop {

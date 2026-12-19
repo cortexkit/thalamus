@@ -62,7 +62,6 @@ struct Session {
     turn: Mutex<Option<Arc<turns::Turn>>>,
 }
 
-#[derive(PartialEq, Eq)]
 struct Surface {
     system: String,
     tools: Vec<Value>,
@@ -77,7 +76,15 @@ struct Live {
     /// Whether the agent had listed the plan's tools before this process's first prompt
     /// ([`Live::tools_listed`]).
     listed: AtomicBool,
-    surface: Surface,
+    /// The plan text the session's custom agent file holds: the text the session started
+    /// with, which the agent puts in every request's system text. The gateway renders the
+    /// plan in effect over it ([`gateway::system`]).
+    start_text: String,
+    /// Where the process's tool files are, for a plan change that puts other tools on it
+    /// ([`process::write_tool_config`]).
+    folder: PathBuf,
+    mcp_url: String,
+    module: PathBuf,
     model: RunModel,
 }
 
@@ -96,6 +103,10 @@ const TOOLS_LISTED_WAIT: Duration = Duration::from_secs(15);
 /// measured offline against 1.5.29, every prompt sent 50 ms or more after the answer
 /// carried them, and most prompts sent within 20 ms did not.
 const TOOLS_SETTLE: Duration = Duration::from_millis(250);
+/// How long the agent may take to list a plan change's tools again once told they
+/// changed, before the run's prompt is refused unsent. It asks on both connections within
+/// milliseconds (measured offline against 1.5.29); the bound is the first prompt's.
+const TOOLS_RELISTED_WAIT: Duration = TOOLS_LISTED_WAIT;
 /// For tests: what each first prompt waited in [`Live::tools_listed`], for the agent's
 /// tool lists and then for the settle after them.
 #[cfg(test)]
@@ -204,12 +215,25 @@ impl AntigravityHost {
 
     /// The stored-step journal of the open session the runner names `reference`.
     pub(super) fn journal(&self, reference: &str) -> Option<Arc<history::Journal>> {
+        self.open_session(reference)
+            .map(|session| session.journal.clone())
+    }
+
+    fn open_session(&self, reference: &str) -> Option<Arc<Session>> {
         self.sessions
             .lock()
             .unwrap()
             .values()
             .find(|session| session.reference == reference)
-            .map(|session| session.journal.clone())
+            .cloned()
+    }
+
+    /// The plan text the running agent of the session the runner names `reference` puts
+    /// in its requests' system text: the text the session started with.
+    pub(super) async fn start_text(&self, reference: &str) -> Option<String> {
+        let session = self.open_session(reference)?;
+        let live = session.live.lock().await;
+        live.as_ref().map(|live| live.start_text.clone())
     }
 
     fn session(&self, key: &str, id: &SessionId) -> Option<Arc<Session>> {
@@ -302,7 +326,7 @@ impl AntigravityHost {
             module: &module,
             gateway: selected == Mode::Gateway,
         };
-        let (process, stdin, stdout) = spec.start().await?;
+        let (process, start_text, stdin, stdout) = spec.start().await?;
         let acp = acp::Connection::new(stdin, stdout);
         let gateway_url = registration.as_ref().map(|session| session.handle.url());
         let auth = match (&registration, gateway_url.as_deref()) {
@@ -349,7 +373,10 @@ impl AntigravityHost {
                 gate,
                 mcp,
                 listed: AtomicBool::new(false),
-                surface,
+                start_text,
+                folder,
+                mcp_url: url,
+                module,
                 model: model.clone(),
             }),
         ))
@@ -362,14 +389,12 @@ impl AntigravityHost {
         route_id: &'static str,
     ) -> Result<Arc<Live>, String> {
         let runner = self.runner().ok_or("the runner is not attached")?;
-        let surface = Surface::from_record(&runner, &session.reference)?;
         let mut current = session.live.lock().await;
         let mut reusable = None;
         if let Some(live) = current.as_ref() {
-            if live.surface == surface
-                && live.model == *model
-                && live.process.lock().await.is_some()
-            {
+            // A plan change doesn't start the agent again: it goes on the running process
+            // at the next run's start ([`Self::install_due_change`]).
+            if live.model == *model && live.process.lock().await.is_some() {
                 reusable = Some(live.clone());
             }
         }
@@ -383,6 +408,7 @@ impl AntigravityHost {
             if self.closing.load(Ordering::Acquire) {
                 return Err("Antigravity host stopped".into());
             }
+            let surface = Surface::from_record(&runner, &session.reference)?;
             let (_, _, live) = self
                 .start_live(
                     &session.reference,
@@ -404,7 +430,111 @@ impl AntigravityHost {
             live.stop().await;
             return Err(error);
         }
+        // A due plan change goes on the process before the run's prompt reaches it; a
+        // process that doesn't take its tools is stopped the same way.
+        if let Err(error) = self
+            .install_due_change(&runner, &session.reference, &live)
+            .await
+        {
+            live.stop().await;
+            return Err(error);
+        }
         Ok(live)
+    }
+
+    /// Put the plan change due at this run's start on the running agent, before its
+    /// prompt: the runner offers it at the run's start (`run_start_surface`) and it goes
+    /// in effect once confirmed (`confirm_surface`). Neither the process nor the
+    /// conversation is started again.
+    ///
+    /// - Tools: when the change's tools differ from those the agent listed, the plan-tool
+    ///   server lists the change's from now on, the tool files name them, and the agent is
+    ///   told on each of its MCP connections that its tools changed. The prompt waits
+    ///   until every connection has listed them again and [`TOOLS_SETTLE`] after that: the
+    ///   agent takes a new list from its next prompt on. One that doesn't list them
+    ///   within [`TOOLS_RELISTED_WAIT`] gets back the tools it had, the change stays
+    ///   pending with the reason recorded, and the prompt is refused unsent: it never goes
+    ///   out with a list the plan doesn't hold.
+    /// - System text: nothing to put on the process. The agent keeps the text its session
+    ///   started with, and the gateway renders the plan in effect over it in every
+    ///   request ([`gateway::system`]).
+    async fn install_due_change(
+        &self,
+        runner: &Runner,
+        reference: &str,
+        live: &Live,
+    ) -> Result<(), String> {
+        let offer = runner
+            .run_start_surface(reference)
+            .await
+            .map_err(|refusal| refusal.message)?;
+        if offer["install"] != true {
+            return Ok(());
+        }
+        let generation = offer["generation"].as_u64().unwrap_or_default();
+        let tools = offer["tools"].as_array().cloned().unwrap_or_default();
+        let previous = live.gate.listing();
+        if tools != previous {
+            if let Err(why) = self.relist(live, tools).await {
+                if let Err(error) = self.relist(live, previous).await {
+                    tracing::warn!(target: "antigravity", session = %reference, %error,
+                        "Antigravity did not list its earlier tools again either");
+                }
+                let _ = runner.confirm_surface(reference, generation, false, &why).await;
+                return Err(why);
+            }
+        }
+        let applied = runner
+            .confirm_surface(reference, generation, true, "")
+            .await
+            .map_err(|refusal| refusal.message)?;
+        // A newer change can replace the one offered while it was put on the agent; the
+        // runner then answers the surface in effect, whose tools the agent must list.
+        let applied = applied["tools"].as_array().cloned().unwrap_or_default();
+        if applied != live.gate.listing() {
+            self.relist(live, applied).await?;
+        }
+        tracing::info!(target: "antigravity", session = %reference, generation,
+            "a plan change is in effect from this run's start, on the running agent");
+        Ok(())
+    }
+
+    /// Have the running agent list `tools`: served from now on, named in its tool files,
+    /// and announced on each MCP connection, waiting for every connection to list them
+    /// again and then [`TOOLS_SETTLE`].
+    async fn relist(&self, live: &Live, tools: Vec<Value>) -> Result<(), String> {
+        process::write_tool_config(
+            &live.folder,
+            &tools,
+            &live.mcp_url,
+            &live.mcp.token,
+            &live.module,
+        )
+        .map_err(|error| format!("Antigravity's tool files could not be written: {error}"))?;
+        let plan = crate::runner::store::transcript::digest(&json!(tools));
+        live.gate.replace(tools);
+        let lane = self
+            .services
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|services| services.tools.lane.clone());
+        if let (Some(lane), Some(ready)) = (lane, live.gate.ready.get()) {
+            lane.register_plan(&ready.native, &plan);
+        }
+        let last = live
+            .mcp
+            .server
+            .list_changed_on_connections(&live.mcp.token, MCP_CONNECTIONS, TOOLS_RELISTED_WAIT)
+            .await
+            .ok_or_else(|| {
+                format!(
+                    "Antigravity did not list the plan change's tools again on each of its connections within {} s; the prompt was not sent",
+                    TOOLS_RELISTED_WAIT.as_secs()
+                )
+            })?;
+        tokio::time::sleep_until(last + TOOLS_SETTLE).await;
+        Ok(())
     }
 
     pub async fn shutdown(&self) {
@@ -585,9 +715,15 @@ impl Host for AntigravityHost {
         tools::model_tool_name(name).into()
     }
 
-    /// The module's tool server serves the agent exactly admission's tools; a changed plan
-    /// starts the agent's process again.
+    /// The module's tool server serves the agent exactly admission's tools.
     fn serves_admitted_tools(&self) -> bool {
+        true
+    }
+
+    /// A plan change goes on the running agent at the next run's start, before its prompt
+    /// ([`AntigravityHost::install_due_change`]): its tools through the plan-tool server,
+    /// its system text through the gateway. The agent's process isn't started again.
+    fn reinstalls_in_place(&self) -> bool {
         true
     }
 

@@ -117,6 +117,21 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'text': 'The streamed echo'}, False)
                 time.sleep(.6)
                 self.send_part({'text': ' is complete.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
+            elif 'ANTIGRAVITY_PAUSED_TOOL' in prompt and echo not in answers:
+                # Hold the run's first reply until the test releases it, then call a tool,
+                # so the run asks for another model step after the test has acted.
+                self.send_part({'text': 'Paused before the tool.'}, False)
+                (self.out / 'held').touch()
+                deadline = time.monotonic() + 45
+                while not (self.out / 'release').exists() and time.monotonic() < deadline:
+                    time.sleep(.025)
+                self.send_part({'functionCall': {'name': echo, 'args': {'text': 'after pause', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnUGF1c2U='}, True)
+            elif 'ANTIGRAVITY_PAUSED_TOOL' in prompt:
+                self.send_part({'text': 'The paused run is complete.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
+            elif 'ANTIGRAVITY_CALL_EXTRA' in prompt and 'mcp_thalamus_extra' not in answers:
+                self.send_part({'functionCall': {'name': 'mcp_thalamus_extra', 'args': {'text': 'added tool', 'toolSummary': 'Call the added tool'}}, 'thoughtSignature': 'YWd5U2lnRXh0cmE='}, True)
+            elif 'ANTIGRAVITY_CALL_EXTRA' in prompt:
+                self.send_part({'text': 'The added tool answered.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
             elif 'ANTIGRAVITY_HOLD' in prompt:
                 self.send_part({'text': 'Held partial response.'}, False)
                 (self.out / 'held').touch()
