@@ -14,6 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use subc_protocol::BindIdentity;
 
+mod call_identity;
 mod plain_feed;
 mod plan_changes;
 mod tool_lists;
@@ -926,6 +927,7 @@ async fn real_antigravity_records_chat_reader_pages() {
     assert!(checked.declares("host_history"));
     assert!(checked.declares("history_display"));
     assert!(checked.declares("read_display_facts"));
+    assert!(checked.declares("call_identity"));
     assert!(!checked.declares("send_ids"));
 
     let head = module.call(&binding, "session.head", json!({})).await;
@@ -1017,24 +1019,28 @@ async fn real_antigravity_records_chat_reader_pages() {
             if part["type"] == "tool_call" {
                 assert_eq!(part["name"], "echo");
                 part["name"] = json!("mcp_thalamus_echo");
+                let key = json!(format!(
+                    "{}/{}",
+                    raw["mid"].as_str().unwrap(),
+                    part["tool_call_id"].as_str().unwrap()
+                ));
                 assert_eq!(
                     part.as_object_mut().unwrap().remove("call_key"),
-                    Some(json!(format!(
-                        "{}/{}",
-                        raw["mid"].as_str().unwrap(),
-                        part["tool_call_id"].as_str().unwrap()
-                    )))
+                    Some(key.clone())
                 );
                 let [time] = fact["tool_times"].as_array().unwrap().as_slice() else {
                     panic!("expected one opted-in call fact: {fact}");
                 };
                 assert_eq!(time["tool_call_id"], part["tool_call_id"]);
-                for field in ["started_at", "finished_at"] {
+                assert_eq!(time["call_key"], key);
+                // The display row and the tool time carry the same stored facts.
+                for field in ["started_at", "finished_at", "schema_pin"] {
                     assert_eq!(
                         part.as_object_mut().unwrap().remove(field).as_ref(),
                         time.get(field)
                     );
                 }
+                assert!(time["schema_pin"].is_string(), "{time}");
             }
         }
         assert_eq!(
@@ -1780,7 +1786,7 @@ async fn real_antigravity_keeps_history_while_a_tool_turn_streams() {
 /// llm-runner §5), under the same key its display row names: the module it was dispatched
 /// to, and that it is answered. The read changes no served byte: each body is the agent's
 /// journal row, its stored digest is unchanged, and the history version holds. Antigravity
-/// declares no `call_identity`, so its tool times carry no call key or schema pin.
+/// declares `call_identity`, so its tool time carries that key and the call's schema pin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_reads_a_plan_call_with_its_attribution() {
@@ -1938,8 +1944,9 @@ async fn real_antigravity_reads_a_plan_call_with_its_attribution() {
         panic!("expected one tool time: {fact}");
     };
     assert_eq!(time["tool_call_id"], json!(call_id));
-    assert!(time.get("call_key").is_none(), "{time}");
-    assert!(time.get("schema_pin").is_none(), "{time}");
+    assert_eq!(time["call_key"], json!(key), "{time}");
+    assert!(time["schema_pin"].is_string(), "{time}");
+    assert_eq!(shown_call["schema_pin"], time["schema_pin"], "{row}");
     module.stop().await;
 }
 

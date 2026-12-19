@@ -492,12 +492,10 @@ impl AntigravityHost {
                     // rewrites a model row in place as its reply streams, and a stored
                     // row that later changes reads as a rewrite of the session's
                     // history; the streaming words reach readers as live events instead.
-                    if body["kind"] == "tool"
-                        && !matches!(
-                            body["status"].as_u64(),
-                            Some(history::STEP_DONE | history::STEP_INVALID)
-                        )
-                    {
+                    // A tool row is final once the agent gives it a final status, a failed
+                    // call's (ERROR) included, so the failure reaches readers while the turn
+                    // goes on, as an answered call does.
+                    if body["kind"] == "tool" && !history::written(&body) {
                         break;
                     }
                     if body["kind"] == "model" && !history::written(&body) {
