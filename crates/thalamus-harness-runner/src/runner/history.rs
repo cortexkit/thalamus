@@ -569,13 +569,9 @@ impl Runner {
                     // The pin of the definition the lane dispatched the call against, as
                     // its tool time on `session.read` carries it; none for a call the lane
                     // never ran.
-                    call.schema_pin = super::call_identity::dispatch_of(
-                        tx,
-                        &keyed,
-                        &call.tool_call_id,
-                        false,
-                    )?
-                    .map(|(_, pin)| pin);
+                    call.schema_pin =
+                        super::call_identity::dispatch_of(tx, &keyed, &call.tool_call_id, false)?
+                            .map(|(_, pin)| pin);
                     call.call_carrier = keyed.carrier;
                     call.call_key = Some(keyed.key);
                 }
@@ -1230,7 +1226,10 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(serde_json::to_value(&beside.tool_times).unwrap(), json!(facts));
+        assert_eq!(
+            serde_json::to_value(&beside.tool_times).unwrap(),
+            json!(facts)
+        );
 
         let entry = HistoryEntry::new(2, "step-1", 1, message);
         let mut row = f

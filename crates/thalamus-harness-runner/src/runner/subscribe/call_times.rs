@@ -390,7 +390,13 @@ mod tests {
             "outcome":"error", "output_bytes":4});
         store
             .write(&reference, |tx| {
-                record_canonical(tx, crate::runner::host::ANTIGRAVITY, &start, Some("assistant"), 1)
+                record_canonical(
+                    tx,
+                    crate::runner::host::ANTIGRAVITY,
+                    &start,
+                    Some("assistant"),
+                    1,
+                )
             })
             .unwrap();
         assert!(
@@ -405,14 +411,22 @@ mod tests {
             .unwrap();
         assert_eq!(
             controls("call_1"),
-            [json!({"type":"tool_started", "mid":"step-1", "tool_call_id":"call_1",
-                "call_key":"step-1/call_1", "started_at":100})]
+            [
+                json!({"type":"tool_started", "mid":"step-1", "tool_call_id":"call_1",
+                "call_key":"step-1/call_1", "started_at":100})
+            ]
         );
 
         store
             .write(&reference, |tx| {
                 tx.record_call_answered_at("step-1/call_1", 200)?;
-                record_canonical(tx, crate::runner::host::ANTIGRAVITY, &finish, Some("assistant"), 2)
+                record_canonical(
+                    tx,
+                    crate::runner::host::ANTIGRAVITY,
+                    &finish,
+                    Some("assistant"),
+                    2,
+                )
             })
             .unwrap();
         assert_eq!(
@@ -425,13 +439,21 @@ mod tests {
         let native = json!({"type":"tool_started", "mid":"step-1", "tool_call_id":"native"});
         store
             .write(&reference, |tx| {
-                record_canonical(tx, crate::runner::host::ANTIGRAVITY, &native, Some("assistant"), 3)
+                record_canonical(
+                    tx,
+                    crate::runner::host::ANTIGRAVITY,
+                    &native,
+                    Some("assistant"),
+                    3,
+                )
             })
             .unwrap();
         assert_eq!(
             controls("native"),
-            [json!({"type":"tool_started", "mid":"step-1", "tool_call_id":"native",
-                "call_key":"step-1/native"})]
+            [
+                json!({"type":"tool_started", "mid":"step-1", "tool_call_id":"native",
+                "call_key":"step-1/native"})
+            ]
         );
     }
 }

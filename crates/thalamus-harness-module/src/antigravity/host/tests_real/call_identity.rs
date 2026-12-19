@@ -231,7 +231,13 @@ async fn real_antigravity_serves_each_calls_identity_and_times() {
             .iter()
             .find(|part| part["type"] == "tool_call")
             .unwrap();
-        for field in ["tool_call_id", "call_key", "schema_pin", "started_at", "finished_at"] {
+        for field in [
+            "tool_call_id",
+            "call_key",
+            "schema_pin",
+            "started_at",
+            "finished_at",
+        ] {
             assert_eq!(shown_call[field], time[field], "{field}: {shown}");
         }
 
@@ -288,7 +294,10 @@ async fn real_antigravity_serves_each_calls_identity_and_times() {
     for request in rig.requests() {
         let text = request.to_string();
         for fact in keys.iter().chain(&pins) {
-            assert!(!text.contains(fact.as_str()), "{fact} reached the model: {text}");
+            assert!(
+                !text.contains(fact.as_str()),
+                "{fact} reached the model: {text}"
+            );
         }
         assert!(!text.contains("plan_tool"), "{text}");
     }
