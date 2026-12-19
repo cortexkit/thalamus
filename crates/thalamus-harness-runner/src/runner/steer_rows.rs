@@ -30,11 +30,19 @@ impl SteerRow {
             FrameFacts::Single(frame) => facts.with_host_frame(frame),
             FrameFacts::List(frames) => facts.with_host_frames(frames),
         };
-        let mut row = display::project_with_facts(profile, message, limits, &facts)
+        // The runner names Antigravity's profile by its compaction serializer, while the
+        // contract projects the agent's steps as `gemini-steps`.
+        let gemini = profile == crate::compaction::GEMINI_SERIALIZER_PROFILE;
+        let projected = if gemini {
+            cortexkit_role_llm_runner::serializer_profile::GEMINI_STEPS
+        } else {
+            profile
+        };
+        let mut row = display::project_with_facts(projected, message, limits, &facts)
             .map_err(|_| Refusal::transient("host display projection unavailable"))?;
         // A steer's row replaces the plain display row, so it names Antigravity's plan
         // tools by their plan names just as that row does.
-        if profile == crate::compaction::GEMINI_SERIALIZER_PROFILE {
+        if gemini {
             entry_codec::gemini_name_plan_tools(&mut row);
         }
         Ok(row)
@@ -143,17 +151,19 @@ mod tests {
         row.tool_calls_mut().map(|call| call.name.clone()).collect()
     }
 
-    /// A steer's row replaces the plain display row, so an Antigravity plan call in it reads
-    /// by the plan's name, as the plain row and the live tool events name it. The agent's
-    /// own tools keep their names, and the stored body keeps the agent's names.
+    /// A steer's row replaces the plain display row, so an Antigravity steer projects as a
+    /// `gemini-steps` body and a plan call in it reads by the plan's name, as the plain row
+    /// and the live tool events name it. The agent's own tools keep their names, and the
+    /// stored body keeps the agent's names.
     #[test]
     fn an_antigravity_steer_row_names_plan_tools_by_their_plan_names() {
         let body = json!({"id":"step-1","kind":"model","role":"model","status":3,"parts":[
             {"functionCall":{"id":"plan","name":"mcp_thalamus_echo","args":{}}},
             {"functionCall":{"id":"own","name":"manage_task","args":{}}}]});
         let before = body.clone();
+        // A frame that matches no part of the body: the row projects as a plain row would.
         let steer = SteerRow {
-            frames: FrameFacts::List(Vec::new()),
+            frames: FrameFacts::Single(HostFrame::new(0, "steer", 1, 1)),
             facts: SendFacts::default(),
         };
         let profile = crate::compaction::GEMINI_SERIALIZER_PROFILE;
