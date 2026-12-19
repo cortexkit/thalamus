@@ -27,6 +27,8 @@ enum AppMove {
     Forward,
     Reverse,
     BrocaFromClaude,
+    /// OpenCode 2 to Claude Code through the app, a turn there, then on to Antigravity.
+    ClaudeThenAntigravity,
 }
 
 async fn call(
@@ -354,6 +356,17 @@ async fn real_app_harness_move_claude_to_opencode() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2, a move-proven Claude Code release, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, the module image and python3; loopback models"]
+async fn real_app_harness_move_claude_to_antigravity() {
+    forward_move(
+        "ses_1234567890abcdef1234567890abcdef",
+        false,
+        Some(AppMove::ClaudeThenAntigravity),
+    )
+    .await;
+}
+
 async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) {
     const ID: &str = "ses_harness_move_source";
     use super::super::tests_claude_code_real::{real_claude_version, standin};
@@ -495,6 +508,14 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
         fork_tools: false,
     };
     let claude = ClaudeCodeHost::new(rig.ledger.clone(), config, &rig.root);
+    let to_agy = matches!(app, Some(AppMove::ClaudeThenAntigravity));
+    let agy = to_agy.then(|| {
+        super::harness_move_agy::antigravity_host(
+            &rig,
+            std::env::var_os("THALAMUS_ANTIGRAVITY_BIN")
+                .expect("set THALAMUS_ANTIGRAVITY_BIN to Antigravity 1.5.29"),
+        )
+    });
     let opencode = Arc::new(crate::opencode2::Opencode2Host::new(
         rig.ledger.clone(),
         rig.config.clone(),
@@ -502,20 +523,27 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     ));
     opencode.set_generation(rig.generation + 1);
     opencode.set_secrets(rig.secrets.clone());
+    let mut hosts = BTreeMap::from([
+        (
+            crate::runner::host::OPENCODE2.into(),
+            opencode.clone() as Arc<dyn super::super::host::Host>,
+        ),
+        (
+            claude_code::HARNESS.into(),
+            claude.clone() as Arc<dyn super::super::host::Host>,
+        ),
+    ]);
+    if let Some(agy) = &agy {
+        hosts.insert(
+            crate::runner::host::ANTIGRAVITY.into(),
+            agy.clone() as Arc<dyn super::super::host::Host>,
+        );
+    }
     let runner = Runner::with_hosts(
         rig.store.clone(),
         crate::high_water::test_handle(&rig.store),
         rig.ledger.clone(),
-        BTreeMap::from([
-            (
-                crate::runner::host::OPENCODE2.into(),
-                opencode.clone() as Arc<dyn super::super::host::Host>,
-            ),
-            (
-                claude_code::HARNESS.into(),
-                claude.clone() as Arc<dyn super::super::host::Host>,
-            ),
-        ]),
+        hosts,
         Some(Arc::new(ProviderHandle(rig.provider.clone()))),
     )
     .unwrap();
@@ -543,6 +571,16 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
         url: listener.url.clone(),
         lane: mcp::ModuleLane::new(runner.clone(), rig.ledger.clone()),
     });
+    let agy_out = rig.root.join("agy-upstream");
+    let _agy = match &agy {
+        Some(agy) => {
+            let (upstream, addr) = super::harness_move_agy::upstream(&agy_out);
+            let running =
+                super::harness_move_agy::start_antigravity(&runner, &rig, agy, addr).await;
+            Some((upstream, running))
+        }
+        None => None,
+    };
 
     let mut samples = BTreeMap::new();
     let target_model = json!({"provider":"anthropic","model":"claude-haiku-5-5"});
@@ -634,7 +672,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     ));
     assert!(runner.store.cuts.gate.check(&source_ref).is_ok());
 
-    let app_forward = matches!(app, Some(AppMove::Forward));
+    let app_forward = matches!(app, Some(AppMove::Forward | AppMove::ClaudeThenAntigravity));
     let (moved, list) = if app_forward {
         let (moved, list) = app_translate(&runner, &source, &translate).await;
         app_install(&runner, &source, route_name, &list).await;
@@ -860,6 +898,29 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     assert_eq!(finished["state"], "completed", "{finished}");
     if matches!(app, Some(AppMove::BrocaFromClaude)) {
         assert_broca_export(&runner, &destination, None).await;
+        rig.running.shutdown().await;
+        return;
+    }
+    if to_agy {
+        // The Claude Code head, a turn after its own move, moves on to Antigravity.
+        let claude_ref = destination.session_ref().unwrap();
+        let record = runner.session(&claude_ref).unwrap().unwrap();
+        let newest = runner
+            .store
+            .read(&claude_ref, |tx| tx.entry_catalog(&record.lineage))
+            .unwrap()
+            .last_mid
+            .unwrap();
+        super::harness_move_agy::move_and_continue(
+            &runner,
+            &destination,
+            &claude_ref,
+            &newest,
+            &plan,
+            &agy_out,
+            None,
+        )
+        .await;
         rig.running.shutdown().await;
         return;
     }

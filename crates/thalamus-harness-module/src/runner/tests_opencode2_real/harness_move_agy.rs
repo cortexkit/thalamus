@@ -13,9 +13,9 @@ use std::process::{Command, Stdio};
 const ID: &str = "ses_harness_move_agy_source";
 const TAIL: &str = "NEWEST-SYNTHETIC-ANSWER";
 const AFTER: &str = "ANTIGRAVITY-AFTER-MOVE please answer";
-const MODEL: &str = "antigravity-gemini-4-neon";
+pub(super) const MODEL: &str = "antigravity-gemini-4-neon";
 
-struct Upstream(std::process::Child);
+pub(super) struct Upstream(std::process::Child);
 
 impl Drop for Upstream {
     fn drop(&mut self) {
@@ -36,7 +36,7 @@ async fn call(
         .map(|response| serde_json::from_str(&response).unwrap())
 }
 
-fn upstream(out: &std::path::Path) -> (Upstream, std::net::SocketAddr) {
+pub(super) fn upstream(out: &std::path::Path) -> (Upstream, std::net::SocketAddr) {
     std::fs::create_dir_all(out).unwrap();
     let mut child = Command::new("python3")
         .arg(concat!(
@@ -103,15 +103,7 @@ async fn real_app_harness_move_opencode_to_antigravity() {
     rig.running.release().await;
     let out = rig.root.join("agy-upstream");
     let (_upstream, addr) = upstream(&out);
-    let agy = crate::antigravity::host::AntigravityHost::new(
-        rig.ledger.clone(),
-        crate::antigravity::Config {
-            executable: std::path::PathBuf::from(agy_bin).canonicalize().unwrap(),
-            version: crate::antigravity::PINNED_VERSION.into(),
-            gateway: true,
-        },
-        &rig.root,
-    );
+    let agy = antigravity_host(&rig, agy_bin);
     let opencode = Arc::new(crate::opencode2::Opencode2Host::new(
         rig.ledger.clone(),
         rig.config.clone(),
@@ -148,10 +140,49 @@ async fn real_app_harness_move_opencode_to_antigravity() {
         .unwrap();
     opencode.start_server().await.unwrap();
     runner.background_recovery().await;
-    agy.attach_runner(&runner);
-    let deps = crate::antigravity::ports::deps(
+    let _agy_running = start_antigravity(&runner, &rig, &agy, addr).await;
+    let _watcher = runner.spawn_watcher();
+
+    move_and_continue(
         &runner,
-        &agy,
+        &source,
+        &source_ref,
+        &newest,
+        &plan,
+        &out,
+        Some(TAIL),
+    )
+    .await;
+}
+
+/// The module's Antigravity host for `rig`, run from the agent at `agy_bin`.
+pub(super) fn antigravity_host(
+    rig: &Rig,
+    agy_bin: std::ffi::OsString,
+) -> Arc<crate::antigravity::host::AntigravityHost> {
+    crate::antigravity::host::AntigravityHost::new(
+        rig.ledger.clone(),
+        crate::antigravity::Config {
+            executable: std::path::PathBuf::from(agy_bin).canonicalize().unwrap(),
+            version: crate::antigravity::PINNED_VERSION.into(),
+            gateway: true,
+        },
+        &rig.root,
+    )
+}
+
+/// The Antigravity host served by `runner`, its gateway forwarding to the loopback
+/// stand-in at `addr`.
+pub(super) async fn start_antigravity(
+    runner: &Arc<Runner>,
+    rig: &Rig,
+    agy: &Arc<crate::antigravity::host::AntigravityHost>,
+    addr: std::net::SocketAddr,
+) -> crate::wire::Antigravity {
+    agy.attach_runner(runner);
+    let deps = crate::antigravity::ports::deps(
+        runner,
+        agy,
         crate::antigravity::ports::Upstream::Loopback {
             addr,
             synthetic_account: true,
@@ -159,12 +190,24 @@ async fn real_app_harness_move_opencode_to_antigravity() {
         None,
     )
     .unwrap();
-    let _agy_running =
-        crate::wire::start_antigravity_with_deps(&runner, &rig.ledger, agy.clone(), deps)
-            .await
-            .unwrap();
-    let _watcher = runner.spawn_watcher();
+    crate::wire::start_antigravity_with_deps(runner, &rig.ledger, agy.clone(), deps)
+        .await
+        .unwrap()
+}
 
+/// Moves the head bound as `source` to Antigravity through the app's flow, starts it
+/// there, and runs one turn: the moved steps take the move list's numbers, the newest moved
+/// step reads back holding `newest_text` when given, and the turn's request carries that
+/// step's text (the move's view keeps only the newest moved message under its summary).
+pub(super) async fn move_and_continue(
+    runner: &Runner,
+    source: &Binding,
+    source_ref: &str,
+    newest: &str,
+    plan: &Value,
+    out: &std::path::Path,
+    newest_text: Option<&str>,
+) {
     let target = json!({"provider":"google","model":MODEL});
     let translate = json!({"method":harness_move::TRANSLATE,"params":{
         "session_ref":source_ref,"to":"antigravity","through_mid":newest,"model":target,
@@ -224,7 +267,12 @@ async fn real_app_harness_move_opencode_to_antigravity() {
     )
     .await
     .unwrap();
-    assert!(read.to_string().contains(TAIL), "{read}");
+    assert_eq!(read["messages"].as_array().map(Vec::len), Some(1), "{read}");
+    if let Some(text) = newest_text {
+        assert!(read.to_string().contains(text), "{read}");
+    }
+    let carried = first_text(&read["messages"][0])
+        .unwrap_or_else(|| panic!("the newest moved step has no text: {read}"));
 
     let seen = std::fs::read_to_string(out.join("requests.jsonl"))
         .unwrap_or_default()
@@ -262,7 +310,21 @@ async fn real_app_harness_move_opencode_to_antigravity() {
         .find(|row| row.to_string().contains("ANTIGRAVITY-AFTER-MOVE"))
         .unwrap_or_else(|| panic!("no request carried the new prompt: {requests:?}"));
     assert!(
-        planner.to_string().contains(TAIL),
+        planner.to_string().contains(&carried),
         "the request after the move must carry the moved history"
     );
+}
+
+/// The first non-empty `text` member anywhere in `value`.
+fn first_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => map
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .or_else(|| map.values().find_map(first_text)),
+        Value::Array(items) => items.iter().find_map(first_text),
+        _ => None,
+    }
 }
