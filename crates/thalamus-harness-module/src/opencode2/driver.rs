@@ -308,6 +308,10 @@ impl Driver {
                     .is_some_and(|runner| runner.block_order_on(crate::runner::host::OPENCODE2)))
         {
             self.live(native, event);
+        } else if live::ends_display(kind) {
+            // Ordered blocks are off, so the live lane makes no frame for a step's end,
+            // but its task still logs how the reply streamed once the reply ends.
+            self.live_reply_ended(native, event);
         }
         // Each durable event carries its place in the session's own sequence.
         let durable = &event["durable"];
@@ -354,6 +358,18 @@ impl Driver {
             // The event stream itself is intact. Only the live projection fell behind;
             // read the session's rows to recover what it couldn't show in real time.
             self.wake(native);
+        }
+    }
+
+    /// Queue `event`'s reply-end marker for `native`'s live task, if the session has one.
+    fn live_reply_ended(&self, native: &str, event: &Value) {
+        let Some(mid) = event["data"]["assistantMessageID"].as_str() else {
+            return;
+        };
+        let queue = self.live.lock().unwrap().get(native).cloned();
+        if let Some(queue) = queue {
+            queue.push(serde_json::json!({"type": live::REPLY_ENDED,
+                "data": {"assistantMessageID": mid}}));
         }
     }
 
@@ -2358,8 +2374,8 @@ mod live {
         let mut lost = false;
         for event in events {
             if event["type"] == RECONNECTED {
-                lost |= !replies.is_empty();
-                replies.clear();
+                lost |= replies.values().any(|reply| !reply.pending);
+                forget(replies, "reconnected");
             } else {
                 made.extend(frames(replies, event));
             }
@@ -2373,12 +2389,130 @@ mod live {
     /// its content items by position, so a fragment's part is the position of the item its
     /// start added. A tool call's name comes only with its input's start, so the reply
     /// keeps each call's position and name, by call id, when its input starts.
+    ///
+    /// OpenCode 2 publishes a reply's step and item starts as durable events and its
+    /// fragments as ephemeral ones, and the two can reach the stream out of order: a
+    /// fragment can arrive before the start of its item, or of its reply. Such a fragment
+    /// waits in `early` until that start arrives and then streams in order. A reply known
+    /// only from such fragments is `pending`: it has no positions until its step's start.
     #[derive(Default)]
     pub(super) struct Reply {
         next: u32,
         text: HashMap<u64, u32>,
         reasoning: HashMap<u64, u32>,
         tools: HashMap<String, (u32, String)>,
+        pending: bool,
+        early: Vec<Early>,
+        early_bytes: usize,
+        /// Early fragments outgrew [`EARLY_BYTES`]: the reply's text reaches readers once
+        /// it's stored, as a reply with unknown positions does.
+        overflowed: bool,
+        seen: Seen,
+    }
+
+    /// A fragment that arrived before its item's start.
+    struct Early {
+        text: bool,
+        ordinal: u64,
+        delta: String,
+    }
+
+    /// How much early text one reply may hold while it waits for a start.
+    const EARLY_BYTES: usize = 256 * 1024;
+
+    /// How one reply's fragments reached the live lane, logged once when the reply ends
+    /// or is forgotten: how many fragments the stream carried, how many went out as live
+    /// frames, how many waited for a start (and how many of those went out once it came),
+    /// and how many could never be placed.
+    #[derive(Default)]
+    struct Seen {
+        fragments: u64,
+        framed: u64,
+        early: u64,
+        flushed: u64,
+        unplaced: u64,
+        first: Option<std::time::Instant>,
+        last: Option<std::time::Instant>,
+    }
+
+    /// The type of the marker the driver queues when a reply's step ends while ordered
+    /// blocks are off, so the reply's summary is logged at its end. No OpenCode event has
+    /// it, and it makes no frame.
+    pub(super) const REPLY_ENDED: &str = "thalamus.reply.ended";
+
+    impl Reply {
+        fn placeholder() -> Self {
+            Self {
+                pending: true,
+                ..Self::default()
+            }
+        }
+
+        /// Log how this reply's fragments reached the live lane, once.
+        fn report(&mut self, mid: &str, why: &str) {
+            if self.seen.fragments == 0 && self.seen.early == 0 {
+                return;
+            }
+            let seen = std::mem::take(&mut self.seen);
+            let span_ms = seen.first.zip(seen.last).map_or(0, |(first, last)| {
+                last.duration_since(first).as_millis() as u64
+            });
+            tracing::info!(target: "opencode2", mid, why, fragments = seen.fragments,
+                framed = seen.framed, early = seen.early, flushed = seen.flushed,
+                unplaced = seen.unplaced, waiting = self.early.len(),
+                overflowed = self.overflowed, span_ms,
+                "a reply's live text reached the runner");
+        }
+
+        /// Hold `delta` until its item's start arrives, within [`EARLY_BYTES`].
+        fn wait(&mut self, text: bool, ordinal: u64, delta: &str) {
+            if self.overflowed || self.early_bytes + delta.len() > EARLY_BYTES {
+                self.overflowed = true;
+                self.early.clear();
+                self.early_bytes = 0;
+                self.seen.unplaced += 1;
+                return;
+            }
+            self.seen.early += 1;
+            self.early_bytes += delta.len();
+            self.early.push(Early {
+                text,
+                ordinal,
+                delta: delta.to_owned(),
+            });
+        }
+
+        /// The early fragments of the item `(text, ordinal)` just started at `part`, as
+        /// live frames in the order they arrived.
+        fn release(&mut self, mid: &str, text: bool, ordinal: u64, part: u32) -> Vec<Value> {
+            let mut out = Vec::new();
+            let mut kept = Vec::new();
+            for early in std::mem::take(&mut self.early) {
+                if early.text == text && early.ordinal == ordinal {
+                    self.early_bytes -= early.delta.len();
+                    self.seen.flushed += 1;
+                    self.seen.framed += 1;
+                    out.push(delta_frame(mid, text, part, &early.delta));
+                } else {
+                    kept.push(early);
+                }
+            }
+            self.early = kept;
+            out
+        }
+    }
+
+    fn delta_frame(mid: &str, text: bool, part: u32, delta: &str) -> Value {
+        json!({"kind": "display", "event": {
+            "type": if text { "text_delta" } else { "reasoning_delta" },
+            "mid": mid, "part": part.to_string(), "delta": delta}})
+    }
+
+    /// Forget every reply in `replies`, logging each one's summary first.
+    pub(super) fn forget(replies: &mut HashMap<String, Reply>, why: &str) {
+        for (mid, mut reply) in replies.drain() {
+            reply.report(&mid, why);
+        }
     }
 
     /// The live frames `event` makes, given the reply whose start this stream saw. A
@@ -2390,7 +2524,11 @@ mod live {
 
         let kind = event["type"].as_str().unwrap_or_default();
         if drains_display(kind) {
-            let mut mids: Vec<_> = replies.keys().map(String::as_str).collect();
+            let mut mids: Vec<_> = replies
+                .iter()
+                .filter(|(_, reply)| !reply.pending)
+                .map(|(mid, _)| mid.as_str())
+                .collect();
             mids.sort_unstable();
             return if mids.is_empty() {
                 Vec::new()
@@ -2405,27 +2543,41 @@ mod live {
         let ordinal = data["ordinal"].as_u64();
         match kind {
             "session.step.started" => {
-                replies.clear();
-                replies.insert(mid.to_owned(), Reply::default());
+                let mut reply = match replies.remove(mid) {
+                    Some(early) if early.pending => Reply {
+                        pending: false,
+                        ..early
+                    },
+                    _ => Reply::default(),
+                };
+                forget(replies, "next_reply");
+                if reply.seen.first.is_none() {
+                    reply.seen.first = Some(std::time::Instant::now());
+                }
+                replies.insert(mid.to_owned(), reply);
                 vec![json!({"kind": "control", "role": "assistant",
                     "event": {"type": "message_started", "mid": mid, "unless_stored": true}})]
             }
             kind @ ("session.text.started" | "session.reasoning.started") => {
-                if let (Some(reply), Some(ordinal)) = (replies.get_mut(mid), ordinal) {
+                let reply = replies.get_mut(mid).filter(|reply| !reply.pending);
+                if let (Some(reply), Some(ordinal)) = (reply, ordinal) {
                     let at = reply.next;
                     reply.next += 1;
-                    let (fragments, block) = if kind == "session.text.started" {
+                    let text = kind == "session.text.started";
+                    let (fragments, block) = if text {
                         (&mut reply.text, "text")
                     } else {
                         (&mut reply.reasoning, "reasoning")
                     };
                     fragments.insert(ordinal, at);
-                    return vec![block_started(BlockMessage::Mid(mid), at, block, None)];
+                    let mut out = vec![block_started(BlockMessage::Mid(mid), at, block, None)];
+                    out.extend(reply.release(mid, text, ordinal, at));
+                    return out;
                 }
                 Vec::new()
             }
             "session.tool.input.started" => {
-                if let Some(reply) = replies.get_mut(mid) {
+                if let Some(reply) = replies.get_mut(mid).filter(|reply| !reply.pending) {
                     let at = reply.next;
                     reply.next += 1;
                     let call = data["id"].as_str();
@@ -2459,7 +2611,10 @@ mod live {
                 let Some(call) = data["id"].as_str().filter(|call| !call.is_empty()) else {
                     return Vec::new();
                 };
-                let Some((_, name)) = replies.get(mid).and_then(|reply| reply.tools.get(call))
+                let Some((_, name)) = replies
+                    .get(mid)
+                    .filter(|reply| !reply.pending)
+                    .and_then(|reply| reply.tools.get(call))
                 else {
                     return Vec::new();
                 };
@@ -2473,24 +2628,47 @@ mod live {
             }
             kind @ ("session.text.delta" | "session.reasoning.delta") => {
                 let text = kind == "session.text.delta";
-                let part = replies.get(mid).zip(ordinal).and_then(|(reply, ordinal)| {
+                let (Some(ordinal), Some(delta)) = (ordinal, data["delta"].as_str()) else {
+                    return Vec::new();
+                };
+                let reply = replies
+                    .entry(mid.to_owned())
+                    .or_insert_with(Reply::placeholder);
+                let now = std::time::Instant::now();
+                reply.seen.fragments += 1;
+                reply.seen.first.get_or_insert(now);
+                reply.seen.last = Some(now);
+                let part = if reply.pending {
+                    None
+                } else {
                     if text { &reply.text } else { &reply.reasoning }
                         .get(&ordinal)
                         .copied()
-                });
-                match (part, data["delta"].as_str()) {
-                    (Some(part), Some(delta)) => vec![json!({"kind": "display", "event": {
-                        "type": if text { "text_delta" } else { "reasoning_delta" },
-                        "mid": mid, "part": part.to_string(), "delta": delta}})],
-                    _ => Vec::new(),
+                };
+                if let Some(part) = part {
+                    reply.seen.framed += 1;
+                    return vec![delta_frame(mid, text, part, delta)];
                 }
+                reply.wait(text, ordinal, delta);
+                Vec::new()
             }
             // OpenCode 2 replaced the reply's content outright: positions no longer hold.
             "session.message.content.updated" => {
-                replies.remove(mid);
+                if let Some(mut reply) = replies.remove(mid) {
+                    reply.report(mid, "replaced");
+                }
+                Vec::new()
+            }
+            REPLY_ENDED => {
+                if let Some(reply) = replies.get_mut(mid) {
+                    reply.report(mid, "ended");
+                }
                 Vec::new()
             }
             kind if ends_display(kind) => {
+                if let Some(reply) = replies.get_mut(mid) {
+                    reply.report(mid, "ended");
+                }
                 vec![crate::bridge::shim_v4::display_ended(mid)]
             }
             _ => Vec::new(),
@@ -2502,14 +2680,11 @@ mod live {
     /// lost while the stream was down.
     pub(super) async fn follow(driver: Weak<Driver>, native: String, queue: Arc<Queue>) {
         let mut replies: HashMap<String, Reply> = HashMap::new();
-        let mut streamed: HashMap<String, Streamed> = HashMap::new();
         while let Some((events, dropped)) = queue.take().await {
             if dropped {
-                replies.clear();
-                streamed.clear();
+                forget(&mut replies, "queue_overflow");
             }
             let (batch, lost) = batch(&mut replies, &events);
-            note_streamed(&native, &mut streamed, &events, &batch);
             let gap = dropped || lost;
             if batch.is_empty() && !gap {
                 continue;
@@ -2526,87 +2701,6 @@ mod live {
             let batch = crate::bridge::shim_v4::EventBatch { batch, gap };
             if let Err(error) = runner.ingest_events(&reference, batch).await {
                 tracing::debug!(target: "opencode2", session = %native, error, "live frames were not taken");
-            }
-        }
-    }
-
-    /// How one reply's text reached the live lane: the text fragments OpenCode 2's event
-    /// stream carried, how many became live frames, how often OpenCode 2 replaced the
-    /// reply's content while it streamed (which forgets every fragment's position), in how
-    /// many takes of the queue they came, and how far apart the first and last arrived.
-    pub(super) struct Streamed {
-        fragments: u64,
-        replaced: u64,
-        framed: u64,
-        bytes: usize,
-        takes: u64,
-        first: std::time::Instant,
-        last: std::time::Instant,
-    }
-
-    fn note_streamed(
-        native: &str,
-        streamed: &mut HashMap<String, Streamed>,
-        events: &[Value],
-        batch: &[Value],
-    ) {
-        let now = std::time::Instant::now();
-        let mut taken = std::collections::HashSet::new();
-        for event in events {
-            let Some(mid) = event["data"]["assistantMessageID"].as_str() else {
-                continue;
-            };
-            let kind = event["type"].as_str();
-            if !matches!(
-                kind,
-                Some("session.text.delta" | "session.message.content.updated")
-            ) {
-                continue;
-            }
-            let reply = streamed.entry(mid.to_owned()).or_insert(Streamed {
-                fragments: 0,
-                replaced: 0,
-                framed: 0,
-                bytes: 0,
-                takes: 0,
-                first: now,
-                last: now,
-            });
-            if kind == Some("session.message.content.updated") {
-                reply.replaced += 1;
-                continue;
-            }
-            reply.fragments += 1;
-            reply.bytes += event["data"]["delta"].as_str().map_or(0, str::len);
-            reply.last = now;
-            if taken.insert(mid.to_owned()) {
-                reply.takes += 1;
-            }
-        }
-        for frame in batch {
-            let event = &frame["event"];
-            if event["type"] == "text_delta" {
-                if let Some(reply) = event["mid"].as_str().and_then(|mid| streamed.get_mut(mid)) {
-                    reply.framed += 1;
-                }
-            }
-        }
-        for event in events {
-            if !matches!(
-                event["type"].as_str(),
-                Some("session.step.ended" | "session.step.failed")
-            ) {
-                continue;
-            }
-            let Some(mid) = event["data"]["assistantMessageID"].as_str() else {
-                continue;
-            };
-            if let Some(reply) = streamed.remove(mid) {
-                tracing::info!(target: "opencode2", session = %native, mid,
-                    fragments = reply.fragments, framed = reply.framed,
-                    replaced = reply.replaced, bytes = reply.bytes, takes = reply.takes,
-                    span_ms = reply.last.duration_since(reply.first).as_millis() as u64,
-                    "a reply's live text reached the runner");
             }
         }
     }
@@ -2676,35 +2770,206 @@ mod live {
             assert_eq!(reasoning[0]["event"]["type"], "reasoning_delta");
         }
 
-        /// A reply whose start the stream didn't see, or whose content OpenCode replaced,
-        /// streams nothing: its position is unknown.
+        /// A reply whose step start the stream never saw, or whose content OpenCode
+        /// replaced, streams nothing: its positions are unknown.
         #[test]
         fn a_reply_without_known_positions_streams_nothing() {
             let mut replies = HashMap::new();
             let delta = json!({"assistantMessageID": "msg_b", "ordinal": 0, "delta": "x"});
             assert!(frames(&mut replies, &event("session.text.delta", delta.clone())).is_empty());
+            let start = json!({"assistantMessageID": "msg_b", "ordinal": 0});
+            assert!(frames(&mut replies, &event("session.text.started", start.clone())).is_empty());
+            assert!(frames(&mut replies, &event("session.text.delta", delta.clone())).is_empty());
             frames(
                 &mut replies,
                 &event(
                     "session.step.started",
-                    json!({"assistantMessageID": "msg_b"}),
+                    json!({"assistantMessageID": "msg_c"}),
                 ),
             );
             frames(
                 &mut replies,
                 &event(
                     "session.text.started",
-                    json!({"assistantMessageID": "msg_b", "ordinal": 0}),
+                    json!({"assistantMessageID": "msg_c", "ordinal": 0}),
                 ),
             );
             frames(
                 &mut replies,
                 &event(
                     "session.message.content.updated",
-                    json!({"assistantMessageID": "msg_b"}),
+                    json!({"assistantMessageID": "msg_c"}),
                 ),
             );
-            assert!(frames(&mut replies, &event("session.text.delta", delta)).is_empty());
+            let late = json!({"assistantMessageID": "msg_c", "ordinal": 0, "delta": "y"});
+            assert!(frames(&mut replies, &event("session.text.delta", late)).is_empty());
+        }
+
+        /// OpenCode 2 can publish a fragment before the start of its item (a durable
+        /// event) reaches the stream. The fragment waits for that start and then goes out
+        /// right after it, under the item's position, in the order the fragments came.
+        #[test]
+        fn a_fragment_before_its_items_start_streams_once_the_start_arrives() {
+            let mut replies = HashMap::new();
+            let at = |ordinal| json!({"assistantMessageID": "msg_a", "ordinal": ordinal});
+            let delta = |ordinal, text: &str| {
+                let mut delta = at(ordinal);
+                delta["delta"] = json!(text);
+                delta
+            };
+            frames(
+                &mut replies,
+                &event(
+                    "session.step.started",
+                    json!({"assistantMessageID": "msg_a"}),
+                ),
+            );
+            frames(&mut replies, &event("session.reasoning.started", at(0)));
+            assert!(frames(&mut replies, &event("session.text.delta", delta(0, "Hel"))).is_empty());
+            assert!(frames(&mut replies, &event("session.text.delta", delta(0, "lo"))).is_empty());
+            let started = frames(&mut replies, &event("session.text.started", at(0)));
+            assert_eq!(started.len(), 3, "{started:?}");
+            assert_eq!(
+                started[0],
+                crate::bridge::shim_v4::block_started(
+                    crate::bridge::shim_v4::BlockMessage::Mid("msg_a"),
+                    1,
+                    "text",
+                    None
+                )
+            );
+            assert_eq!(
+                started[1]["event"],
+                json!({"type": "text_delta", "mid": "msg_a", "part": "1", "delta": "Hel"})
+            );
+            assert_eq!(started[2]["event"]["delta"], "lo");
+            let next = frames(&mut replies, &event("session.text.delta", delta(0, "!")));
+            assert_eq!(next[0]["event"]["part"], "1");
+        }
+
+        /// A fragment can come before its reply's step start too. The reply then waits
+        /// without positions; its step start and item start place the fragment.
+        #[test]
+        fn a_fragment_before_its_replys_start_streams_once_both_starts_arrive() {
+            let mut replies = HashMap::new();
+            let early = json!({"assistantMessageID": "msg_a", "ordinal": 0, "delta": "Hi"});
+            assert!(frames(&mut replies, &event("session.text.delta", early)).is_empty());
+            let started = frames(
+                &mut replies,
+                &event(
+                    "session.step.started",
+                    json!({"assistantMessageID": "msg_a"}),
+                ),
+            );
+            assert_eq!(started[0]["event"]["type"], "message_started");
+            let text = frames(
+                &mut replies,
+                &event(
+                    "session.text.started",
+                    json!({"assistantMessageID": "msg_a", "ordinal": 0}),
+                ),
+            );
+            assert_eq!(
+                text[1]["event"],
+                json!({"type": "text_delta", "mid": "msg_a", "part": "0", "delta": "Hi"})
+            );
+        }
+
+        /// Early text beyond the bound is dropped whole: the reply reaches readers once
+        /// it's stored, and nothing partial streams.
+        #[test]
+        fn early_text_beyond_its_bound_waits_for_the_stored_reply() {
+            let mut replies = HashMap::new();
+            frames(
+                &mut replies,
+                &event(
+                    "session.step.started",
+                    json!({"assistantMessageID": "msg_a"}),
+                ),
+            );
+            let chunk = "x".repeat(EARLY_BYTES / 2 + 1);
+            for _ in 0..2 {
+                let delta = json!({"assistantMessageID": "msg_a", "ordinal": 0, "delta": chunk});
+                assert!(frames(&mut replies, &event("session.text.delta", delta)).is_empty());
+            }
+            let started = frames(
+                &mut replies,
+                &event(
+                    "session.text.started",
+                    json!({"assistantMessageID": "msg_a", "ordinal": 0}),
+                ),
+            );
+            assert_eq!(
+                started,
+                vec![crate::bridge::shim_v4::block_started(
+                    crate::bridge::shim_v4::BlockMessage::Mid("msg_a"),
+                    0,
+                    "text",
+                    None
+                )]
+            );
+        }
+
+        /// The marker the driver queues at a step's end makes no frame, and logs the
+        /// reply's summary once: here two fragments that waited for their start and went
+        /// out with it, and one that went out at once.
+        #[test]
+        fn the_reply_end_marker_makes_no_frame() {
+            #[derive(Clone, Default)]
+            struct Logs(Arc<Mutex<Vec<u8>>>);
+            impl std::io::Write for Logs {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let logs = Logs::default();
+            let capture = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || capture.clone())
+                .finish();
+            let mut replies = HashMap::new();
+            let text = |kind: &str, delta: Option<&str>| {
+                let mut data = json!({"assistantMessageID": "msg_a", "ordinal": 0});
+                if let Some(delta) = delta {
+                    data["delta"] = json!(delta);
+                }
+                event(kind, data)
+            };
+            let ended = json!({"type": REPLY_ENDED, "data": {"assistantMessageID": "msg_a"}});
+            tracing::subscriber::with_default(subscriber, || {
+                frames(
+                    &mut replies,
+                    &event(
+                        "session.step.started",
+                        json!({"assistantMessageID": "msg_a"}),
+                    ),
+                );
+                frames(&mut replies, &text("session.text.delta", Some("a")));
+                frames(&mut replies, &text("session.text.delta", Some("b")));
+                frames(&mut replies, &text("session.text.started", None));
+                frames(&mut replies, &text("session.text.delta", Some("c")));
+                assert!(frames(&mut replies, &ended).is_empty());
+                assert!(frames(&mut replies, &ended).is_empty());
+            });
+            let out = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let lines: Vec<_> = out.lines().collect();
+            assert_eq!(lines.len(), 1, "{out}");
+            for field in [
+                "why=\"ended\"",
+                "fragments=3",
+                "framed=3",
+                "early=2",
+                "flushed=2",
+                "unplaced=0",
+            ] {
+                assert!(lines[0].contains(field), "{field} in {out}");
+            }
         }
 
         /// A reply that hands a tool call to execution starts the call at once, with the
