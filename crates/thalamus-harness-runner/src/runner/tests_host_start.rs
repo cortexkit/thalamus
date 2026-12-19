@@ -94,6 +94,46 @@ fn antigravity_describe_declares_its_reader_groups() {
     assert!(describe.declares(groups::APP_READERS));
     assert!(describe.declares(groups::CALL_IDENTITY));
     assert!(!describe.declares(groups::SEND_IDS));
+    // A head moved here is started with `harness.host_start` and adopted under its plan.
+    let text = value.to_string();
+    assert!(
+        text.contains(&format!("\"{}\"", ops::SESSION_ADOPT)),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("\"{HOST_START_EXTENSION}\"")),
+        "{text}"
+    );
+}
+
+/// Every describe body names the same same-runner moves, and only them: a reader takes a
+/// declared member as the whole list of what this runner moves.
+#[test]
+fn every_describe_names_the_moves_between_this_runners_harnesses() {
+    use crate::runner::host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2};
+    use cortexkit_role_llm_runner::harness_move::HarnessPair;
+
+    for description in [
+        describe_opencode2(),
+        describe_pi(),
+        describe_claude_code(),
+        serde_json::to_value(describe_antigravity_contract()).unwrap(),
+        describe(),
+    ] {
+        let describe = check_describe(&description).expect("the describe is valid");
+        assert!(describe.declares(groups::HARNESS_MOVE));
+        let member = describe.harness_move.expect("the harness_move member");
+        assert!(member.exports.is_empty() && member.imports.is_empty());
+        assert_eq!(
+            member.within.expect("same-runner pairs"),
+            vec![
+                HarnessPair::new(OPENCODE2, CLAUDE_CODE),
+                HarnessPair::new(CLAUDE_CODE, OPENCODE2),
+                HarnessPair::new(OPENCODE2, ANTIGRAVITY),
+                HarnessPair::new(CLAUDE_CODE, ANTIGRAVITY),
+            ]
+        );
+    }
 }
 
 #[test]

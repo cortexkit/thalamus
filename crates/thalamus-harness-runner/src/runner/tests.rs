@@ -139,7 +139,11 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     let expected: Vec<_> = GROUPS
         .iter()
         .copied()
-        .chain([groups::SERVES, cortexkit_role_agent_data::PROVIDES])
+        .chain([
+            groups::SERVES,
+            cortexkit_role_agent_data::PROVIDES,
+            groups::HARNESS_MOVE,
+        ])
         .collect();
     assert_eq!(decoded.capabilities, expected);
     assert_eq!(
@@ -175,7 +179,14 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     // Every op listed is one this module answers, and every op a declared group needs
     // is listed.
     for (group, ops) in cortexkit_role_llm_runner::capabilities::GROUPS {
-        if decoded.declares(group) {
+        // A runner that lists only same-runner `within` moves serves none of the package
+        // ops (llm-runner §9.29.1).
+        let package_ops = *group != groups::HARNESS_MOVE
+            || decoded
+                .harness_move
+                .as_ref()
+                .is_some_and(cortexkit_role_llm_runner::harness_move::HarnessMove::requires_ops);
+        if decoded.declares(group) && package_ops {
             for op in *ops {
                 assert!(OPS.contains(op), "{group} needs {op}");
             }

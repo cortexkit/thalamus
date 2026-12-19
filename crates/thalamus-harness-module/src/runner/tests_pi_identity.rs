@@ -131,6 +131,8 @@ fn pi_describe_lists_exactly_the_head_groups() {
     expected.push(groups::SERVES.to_owned());
     expected.push("agent-data/v1".to_owned());
     expected.push(groups::SERVICE_TIER.to_owned());
+    // The same-runner moves this module makes, declared on every harness's describe.
+    expected.push(groups::HARNESS_MOVE.to_owned());
     expected.sort();
     assert_eq!(capabilities, expected);
     // Every op a declared group requires is served, and nothing else beyond the

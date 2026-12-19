@@ -1174,6 +1174,9 @@ pub const OPS_ANTIGRAVITY: &[&str] = &[
     ops::RUN_RESULT,
     ops::RUN_STATUS,
     ops::RUN_CANCEL,
+    // A head moved here from OpenCode 2 or Claude Code is started with
+    // `harness.host_start` and adopted under its plan, as on those hosts.
+    ops::SESSION_ADOPT,
 ];
 
 /// The capability groups a session on `harness` is checked against: Pi's for Pi heads,
@@ -1261,9 +1264,27 @@ fn declared_host_groups_with_block_order(harness: &str, enabled: bool) -> Vec<&'
 fn host_groups(harness: &str) -> Vec<String> {
     declared_host_groups(harness)
         .into_iter()
-        .chain([groups::SERVES, cortexkit_role_agent_data::PROVIDES])
+        .chain([
+            groups::SERVES,
+            cortexkit_role_agent_data::PROVIDES,
+            groups::HARNESS_MOVE,
+        ])
         .map(str::to_owned)
         .collect()
+}
+
+/// What this runner moves between its own harnesses (`role.describe.harness_move`, runner
+/// contract §9.29.1). Thalamus moves a head with its own `harness_move` operations, never
+/// as a package, so it lists same-runner `within` pairs and no exports or imports. A reader
+/// takes a declared member as the whole list, so every pair this runner moves is named.
+fn harness_moves() -> cortexkit_role_llm_runner::harness_move::HarnessMove {
+    use cortexkit_role_llm_runner::harness_move::{HarnessMove, HarnessPair};
+    HarnessMove::new(Vec::new(), Vec::new()).with_within(vec![
+        HarnessPair::new(host::OPENCODE2, host::CLAUDE_CODE),
+        HarnessPair::new(host::CLAUDE_CODE, host::OPENCODE2),
+        HarnessPair::new(host::OPENCODE2, host::ANTIGRAVITY),
+        HarnessPair::new(host::CLAUDE_CODE, host::ANTIGRAVITY),
+    ])
 }
 
 /// The `role.describe` of the module serving OpenCode 2 sessions.
@@ -1292,6 +1313,7 @@ fn describe_opencode2_contract(
         env!("CARGO_PKG_VERSION"),
     )
     .with_capabilities(host_groups(crate::runner::host::OPENCODE2))
+    .with_harness_move(harness_moves())
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
@@ -1325,6 +1347,7 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
         env!("CARGO_PKG_VERSION"),
     )
     .with_capabilities(host_groups(crate::runner::host::PI))
+    .with_harness_move(harness_moves())
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
@@ -1357,6 +1380,7 @@ fn describe_claude_code_contract(
         env!("CARGO_PKG_VERSION"),
     )
     .with_capabilities(host_groups(crate::runner::host::CLAUDE_CODE))
+    .with_harness_move(harness_moves())
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(
@@ -1384,9 +1408,11 @@ fn describe_antigravity_contract() -> cortexkit_role_llm_runner::describe::RoleD
         env!("CARGO_PKG_VERSION"),
     )
     .with_capabilities(host_groups(host::ANTIGRAVITY))
+    .with_harness_move(harness_moves())
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(vec!["idle_start".to_owned()])
+    .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
 }
 
 /// The description send admission checks a delivery list against for a session on
@@ -1468,6 +1494,7 @@ fn describe_contract(
     }
     capabilities.push(groups::SERVES.to_owned());
     capabilities.push(cortexkit_role_agent_data::PROVIDES.to_owned());
+    capabilities.push(groups::HARNESS_MOVE.to_owned());
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
@@ -1477,6 +1504,7 @@ fn describe_contract(
         env!("CARGO_PKG_VERSION"),
     )
     .with_capabilities(capabilities)
+    .with_harness_move(harness_moves())
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_steer_receipt(cortexkit_role_llm_runner::describe::steer_receipt::CONFIRM)
