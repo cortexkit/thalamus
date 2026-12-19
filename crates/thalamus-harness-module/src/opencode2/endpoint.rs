@@ -1646,11 +1646,24 @@ impl Endpoint {
             ROUTING => Ok(self.runner.route_account_reply(reference, &value).await),
             // The host is writing a compaction marker: its text and checkpoint, when the
             // runner asked for one; otherwise an empty answer, and the plugin refuses it.
-            MARKER => Ok(self
-                .runner
-                .compaction_marker(reference)
-                .map_err(|_| "shim_unavailable")?
-                .unwrap_or_else(|| json!({}))),
+            // The marker the runner's record says it asked for is noted first: a refusal
+            // forgets it there, and the failure OpenCode then records after the finished
+            // turn must still read as that marker's (`Opencode2Host::asked_markers`).
+            MARKER => {
+                let asked = self
+                    .runner
+                    .compaction()
+                    .and_then(|compaction| compaction.sessions.awaited_marker(reference).ok())
+                    .flatten();
+                if let Some(marker) = asked {
+                    self.host.marker_asked(session, &marker.id);
+                }
+                Ok(self
+                    .runner
+                    .compaction_marker(reference)
+                    .map_err(|_| "shim_unavailable")?
+                    .unwrap_or_else(|| json!({})))
+            }
             // The plugin refused a model request: the run ends with its reason.
             STEP_REFUSED => {
                 let reason = value["reason"].as_str().ok_or("invalid_request")?;

@@ -1175,7 +1175,7 @@ impl Driver {
         fresh: &[Value],
     ) {
         let mut ends = Vec::new();
-        for end in turn_ends(fresh) {
+        for end in turn_ends(fresh, |id| self.host.is_asked_marker(native, id)) {
             let mut prompts = end.switches;
             match end.prompt {
                 Some(prompt) => prompts.push(prompt),
@@ -1412,7 +1412,14 @@ impl IdleEnding {
 /// The turn still ended as the first `idle` row says. A drain that does run something (a
 /// retried step, say) writes a reply first, and its own `idle` row is then the turn's
 /// last word.
-pub(crate) fn turn_ends(fresh: &[Value]) -> Vec<TurnEnd> {
+///
+/// A failed compaction row whose id `asked` names as a marker the runner asked for, and
+/// a failed `idle` row right after it, aren't the turn's last word either. OpenCode runs
+/// such a marker (queued by the runner) only once the turn is over, in the same drain
+/// (2.5.1 and 2.6.4 `SessionRunner.drain`), and when the module refuses it because the
+/// view it was asked for is gone, that drain fails: the failure is the marker's, after a
+/// turn that had already finished. Any other failed `idle` row ends its turn as above.
+pub(crate) fn turn_ends(fresh: &[Value], asked: impl Fn(&str) -> bool) -> Vec<TurnEnd> {
     let mut ends = Vec::new();
     let mut turn = TurnEnd {
         prompt: None,
@@ -1422,12 +1429,24 @@ pub(crate) fn turn_ends(fresh: &[Value]) -> Vec<TurnEnd> {
     let mut said = false;
     // Whether the turn's last word so far is an `idle` row.
     let mut idled = false;
+    // Whether the newest row read is a failed marker the runner asked for, whose failed
+    // `idle` row is then passed over too.
+    let mut marker_failed = false;
     for row in fresh {
         let id = row["id"].as_str().map(str::to_owned);
         match row["type"].as_str() {
             Some("model-switched" | "location-switched") => turn.switches.extend(id),
             Some("agent-switched") => {}
+            Some("compaction")
+                if row["status"] == "failed" && id.as_deref().is_some_and(&asked) =>
+            {
+                marker_failed = true;
+            }
+            Some("idle") if marker_failed && row["outcome"] == "failed" => {
+                marker_failed = false;
+            }
             _ if model_role(row) == Some("user") => {
+                marker_failed = false;
                 let next = TurnEnd {
                     prompt: id,
                     switches: Vec::new(),
@@ -1439,8 +1458,9 @@ pub(crate) fn turn_ends(fresh: &[Value]) -> Vec<TurnEnd> {
                     ends.push(ended);
                 }
             }
-            Some("idle") if idled => {}
+            Some("idle") if idled => marker_failed = false,
             _ => {
+                marker_failed = false;
                 said = true;
                 idled = row["type"] == "idle";
                 turn.ended = IdleEnding::of(row);
@@ -2904,7 +2924,28 @@ impl TestDriver {
     pub(crate) fn pass_succeeded(&self) {
         self.driver.note(&self.native, &Ok(Activity::Busy));
     }
+
+    /// Record that the runner asked OpenCode for a compaction marker under message id `id`,
+    /// as asking for one does ([`Opencode2Host::marker_asked`]).
+    pub(crate) fn marker_asked(&self, id: &str) {
+        self.driver.host.marker_asked(&self.native, id);
+    }
+
+    /// How the host reports the turn whose newest prompt is `latest_user` ended, as the
+    /// runner asks it ([`crate::runner::host::Host::local_turn_ending`]).
+    pub(crate) fn turn_ending(&self, latest_user: &str) -> Option<crate::runner::host::TurnEnding> {
+        crate::runner::host::Host::local_turn_ending(
+            &*self.driver.host,
+            "test-driver",
+            &super::SessionId(self.native.clone()),
+            &[],
+            Some(latest_user),
+        )
+    }
 }
+
+#[cfg(test)]
+mod marker_refused_tests;
 
 #[cfg(test)]
 mod rewrite_tests;
@@ -2979,6 +3020,8 @@ mod tests {
         let failed = json!({"id": "msg_idle", "type": "idle", "outcome": "failed",
             "error": error, "time": {"created": 2}});
         let succeeded = json!({"id": "msg_done", "type": "idle", "outcome": "succeeded"});
+        // No row is a marker the runner asked for.
+        let none = |_: &str| false;
         let end = |prompt: Option<&str>, switches: &[&str], failed: Option<&Value>| TurnEnd {
             prompt: prompt.map(str::to_owned),
             switches: switches.iter().map(|id| (*id).to_owned()).collect(),
@@ -2995,7 +3038,7 @@ mod tests {
             succeeded.clone(),
         ];
         assert_eq!(
-            turn_ends(&fresh),
+            turn_ends(&fresh, none),
             vec![
                 end(None, &["msg_model"], Some(&error)),
                 end(Some("msg_next"), &[], None)
@@ -3009,12 +3052,12 @@ mod tests {
             failed.clone(),
         ];
         assert_eq!(
-            turn_ends(&fresh),
+            turn_ends(&fresh, none),
             vec![end(Some("msg_prompt"), &["msg_place"], Some(&error))]
         );
         // The turn went on after its failed row: no failure.
         let fresh = [failed.clone(), row("msg_more", "assistant")];
-        assert_eq!(turn_ends(&fresh), vec![end(None, &[], None)]);
+        assert_eq!(turn_ends(&fresh, none), vec![end(None, &[], None)]);
         // As OpenCode 2.2.3 and 2.3.0 write a turn whose steered step the provider
         // refused: the failed reply, the failed `idle` row, and right after it the `idle`
         // row of a drain that ran nothing. That last row says nothing about the turn,
@@ -3026,7 +3069,7 @@ mod tests {
             succeeded.clone(),
         ];
         assert_eq!(
-            turn_ends(&fresh),
+            turn_ends(&fresh, none),
             vec![end(None, &["msg_model"], Some(&error))]
         );
         // A drain after the failure that does run something writes its reply before its
@@ -3037,7 +3080,7 @@ mod tests {
             row("msg_retried", "assistant"),
             succeeded.clone(),
         ];
-        assert_eq!(turn_ends(&fresh), vec![end(None, &[], None)]);
+        assert_eq!(turn_ends(&fresh, none), vec![end(None, &[], None)]);
         // An interrupted turn ends so, and a drain that runs nothing after it changes
         // nothing either.
         let interrupted = json!({"id": "msg_stop", "type": "idle", "outcome": "interrupted"});
@@ -3047,7 +3090,7 @@ mod tests {
             succeeded.clone(),
         ];
         assert_eq!(
-            turn_ends(&fresh),
+            turn_ends(&fresh, none),
             vec![TurnEnd {
                 prompt: Some("msg_prompt".into()),
                 switches: Vec::new(),
@@ -3056,8 +3099,80 @@ mod tests {
         );
         // A prompt with nothing after it yet: its turn says nothing, and the stored
         // messages' turn has no row here at all.
-        assert_eq!(turn_ends(&[row("msg_new", "user")]), Vec::new());
-        assert_eq!(turn_ends(&[]), Vec::new());
+        assert_eq!(turn_ends(&[row("msg_new", "user")], none), Vec::new());
+        assert_eq!(turn_ends(&[], none), Vec::new());
+    }
+
+    /// OpenCode runs a compaction marker the runner asked for once the turn is over, in the
+    /// same drain, and a refused marker fails that drain: its failed compaction row and the
+    /// failed `idle` row right after it are the marker's failure, not the finished turn's.
+    /// A failed compaction OpenCode ran of its own accord (one the runner never asked for)
+    /// still fails its turn, and so does a failed `idle` row with another row between it
+    /// and the marker.
+    #[test]
+    fn a_refused_marker_the_runner_asked_for_does_not_fail_the_finished_turn() {
+        let refused = json!({"type": "unknown", "message": "thalamus_compaction_refused"});
+        let row = |id: &str, kind: &str| json!({"id": id, "type": kind, "time": {"created": 1}});
+        let reply = json!({"id": "msg_reply", "type": "assistant", "finish": "stop"});
+        let compaction = |id: &str| {
+            json!({"id": id, "type": "compaction", "status": "failed",
+            "reason": "manual", "error": refused})
+        };
+        let failed = json!({"id": "msg_idle", "type": "idle", "outcome": "failed",
+            "error": refused});
+        let asked = |id: &str| id == "msg_marker";
+        let end = |prompt: Option<&str>, failed: bool| TurnEnd {
+            prompt: prompt.map(str::to_owned),
+            switches: Vec::new(),
+            ended: failed.then(|| IdleEnding::Failed(refused.clone())),
+        };
+        // The turn's final reply, the refused marker and the drain's failure, read in one
+        // pass: the turn ends as its reply says.
+        let fresh = [
+            row("msg_prompt", "user"),
+            reply.clone(),
+            compaction("msg_marker"),
+            failed.clone(),
+        ];
+        assert_eq!(
+            turn_ends(&fresh, asked),
+            vec![end(Some("msg_prompt"), false)]
+        );
+        // The same failure read in a pass after the reply's: nothing is said of the turn.
+        let fresh = [compaction("msg_marker"), failed.clone()];
+        assert_eq!(turn_ends(&fresh, asked), Vec::new());
+        // The next turn's rows follow as usual.
+        let fresh = [
+            reply.clone(),
+            compaction("msg_marker"),
+            failed.clone(),
+            row("msg_next", "user"),
+            row("msg_answer", "assistant"),
+        ];
+        assert_eq!(
+            turn_ends(&fresh, asked),
+            vec![end(None, false), end(Some("msg_next"), false)]
+        );
+        // A compaction the runner didn't ask for (OpenCode's own, or a person's) still
+        // fails the turn it ran in.
+        let fresh = [
+            row("msg_prompt", "user"),
+            reply.clone(),
+            compaction("msg_other"),
+            failed.clone(),
+        ];
+        assert_eq!(
+            turn_ends(&fresh, asked),
+            vec![end(Some("msg_prompt"), true)]
+        );
+        // Only the failed `idle` row right after the marker is passed over.
+        let fresh = [
+            reply.clone(),
+            compaction("msg_marker"),
+            row("msg_step", "assistant"),
+            failed.clone(),
+        ];
+        assert_eq!(turn_ends(&fresh, asked), vec![end(None, true)]);
     }
 
     /// A session that stops being hosted takes its schedule, live queue and handed rows

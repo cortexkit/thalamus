@@ -983,6 +983,14 @@ pub struct Opencode2Host {
     /// as how the run's turn ended ([`Host::turn_ending`]). Kept by the driver from the rows
     /// its passes read ([`driver::turn_ends`]); memory only, the newest few per session.
     ended_turns: Mutex<HashMap<String, Vec<EndedTurn>>>,
+    /// Per session, the ids of the compaction markers the runner asked OpenCode for, newest
+    /// last. OpenCode runs such a marker only once the turn is over, in the same drain, so
+    /// when the module refuses it (its view was dropped meanwhile) the drain fails after
+    /// the turn has finished; the driver reads that failure as the marker's, never the
+    /// turn's ([`driver::turn_ends`]). Recorded when the marker is asked for, and again
+    /// from the runner's own record when OpenCode's compaction asks for its text, so an
+    /// instance started after the ask knows it too. Memory only, the newest few per session.
+    asked_markers: Mutex<HashMap<String, Vec<String>>>,
     /// Fork answers on this server's sessions: each head's newest served request and each
     /// question a fork is asking now (`runner::fork`).
     forks: Arc<crate::runner::fork::Forks>,
@@ -994,6 +1002,10 @@ pub struct Opencode2Host {
 /// The most ended turns [`Opencode2Host::ended_turns`] keeps per session. Only the turn
 /// of a run still active is ever asked about, which is one of the newest.
 const ENDED_TURNS_KEPT: usize = 8;
+
+/// The most marker ids [`Opencode2Host::asked_markers`] keeps per session. The runner
+/// asks for one marker at a time, so only the newest ever runs.
+const ASKED_MARKERS_KEPT: usize = 8;
 
 /// A turn OpenCode failed or interrupted itself ([`Opencode2Host::ended_turns`]).
 struct EndedTurn {
@@ -1492,6 +1504,7 @@ impl Opencode2Host {
             listed: Mutex::new(std::collections::BTreeSet::new()),
             runner: OnceLock::new(),
             ended_turns: Mutex::new(HashMap::new()),
+            asked_markers: Mutex::new(HashMap::new()),
             forks: Arc::default(),
             unresolved: Default::default(),
         }
@@ -2022,6 +2035,7 @@ impl Opencode2Host {
             transcripts.reading.remove(native);
         }
         self.ended_turns.lock().unwrap().remove(native);
+        self.asked_markers.lock().unwrap().remove(native);
         if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
             driver.forget(native);
         }
@@ -2030,6 +2044,29 @@ impl Opencode2Host {
     /// Whether the host keeps an ended turn of `native` ([`Self::ended_turns`]).
     pub(crate) fn keeps_ended_turns(&self, native: &str) -> bool {
         self.ended_turns.lock().unwrap().contains_key(native)
+    }
+
+    /// Record that the runner asked OpenCode for a compaction marker of `native` under
+    /// message id `id` ([`Self::asked_markers`]).
+    pub(crate) fn marker_asked(&self, native: &str, id: &str) {
+        let mut asked = self.asked_markers.lock().unwrap();
+        let ids = asked.entry(native.to_owned()).or_default();
+        if ids.iter().any(|known| known == id) {
+            return;
+        }
+        ids.push(id.to_owned());
+        let over = ids.len().saturating_sub(ASKED_MARKERS_KEPT);
+        ids.drain(..over);
+    }
+
+    /// Whether message `id` of `native` is a compaction marker the runner asked for
+    /// ([`Self::asked_markers`]).
+    pub(crate) fn is_asked_marker(&self, native: &str, id: &str) -> bool {
+        self.asked_markers
+            .lock()
+            .unwrap()
+            .get(native)
+            .is_some_and(|ids| ids.iter().any(|known| known == id))
     }
 
     /// Take how turns of `native` ended, as a driver pass read them: for each turn, the
@@ -3793,6 +3830,9 @@ impl Host for Opencode2Host {
             .filter(|attached| attached == session)
             .ok_or("the session isn't hosted here")?;
         let client = self.client().await.map_err(|error| error.to_string())?;
+        // Recorded before asking: the server may take the ask even when its answer is
+        // lost.
+        self.marker_asked(&session.0, id);
         client
             .compact(&session.0, id)
             .await
