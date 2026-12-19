@@ -564,6 +564,12 @@ impl Runner {
                 return Ok(false);
             }
         };
+        if self
+            .end_turn_finished_before_cut(reference, guard, &session.key, &native.id, host)
+            .await?
+        {
+            return Ok(false);
+        }
         let Some((run_id, trigger, original_delivery, awaiting_step)) =
             self.store.write(reference, |tx| {
                 let Some(mut run) = tx
@@ -655,6 +661,163 @@ impl Runner {
             }
         }
         Ok(false)
+    }
+
+    /// Before the first resume prompt is offered for a run a restart cut, check whether the
+    /// host had already finished the run's turn. A crash can stop the runner after the host
+    /// took a tool result but before the runner took in the final answer the host wrote
+    /// next. Resuming that turn would start one more turn that nobody asked for.
+    ///
+    /// The host is asked for what it stored since the runner last looked
+    /// ([`super::host::Host::catch_up`], which reads only the messages after the newest one
+    /// the runner holds). The turn counts as finished only when that history proves it:
+    /// the run's newest reply comes after the cut step, is the newest message the host
+    /// stored, answers the run's newest prompt, and is a final answer (completed, or ended
+    /// with an error the host reported), and every tool call of the run has its result.
+    /// Then the run stops waiting, nothing is offered to the host, and the next observation
+    /// ends the run from that history, as it would have ended without the restart. Without
+    /// that proof (a failed read, a later message, a call without a result, a reply that
+    /// isn't final), the run resumes as before. Answers whether the run stopped waiting.
+    async fn end_turn_finished_before_cut(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        key: &str,
+        native: &thalamus_harness::contract::SessionId,
+        host: &std::sync::Arc<dyn super::host::Host>,
+    ) -> Result<bool, Error> {
+        // Only a run that was never offered a resume, and whose wait is a restart's, not a
+        // spending limit's: a step a spending limit stopped never reached the model, and a
+        // host that stored a trigger may already be running the resumed turn.
+        let first_offer = |restart: &Restart| {
+            restart.awaits_restart() && restart.trigger.is_none() && restart.spend_grant.is_none()
+        };
+        let waiting = self.store.snapshot(reference, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .find(RunRecord::is_waiting_for_restart)
+                .filter(|run| run.restart.as_ref().is_some_and(first_offer))
+                .map(|run| run.run_id))
+        })?;
+        let Some(run_id) = waiting else {
+            return Ok(false);
+        };
+        let caught_up = self
+            .session_io_host(reference, guard, host.catch_up(key, native))
+            .await?;
+        if let Err(error) = caught_up {
+            tracing::info!(target: "runner", session = %reference, run = %run_id, %error,
+                "the host's history after a restart's cut couldn't be read; the cut step resumes");
+            return Ok(false);
+        }
+        let candidate = self.store.snapshot(reference, |tx| {
+            let Some(run) = tx.run_state::<RunRecord>(&run_id)? else {
+                return Ok(None);
+            };
+            let Some(restart) = run
+                .restart
+                .as_ref()
+                .filter(|restart| !run.terminal() && first_offer(restart))
+            else {
+                return Ok(None);
+            };
+            finished_reply_after_cut(tx, &run, restart)
+        })?;
+        let Some(candidate) = candidate else {
+            return Ok(false);
+        };
+        let FinishedCandidate {
+            entry,
+            read,
+            through,
+            latest_user,
+            deliveries,
+            cancel_requested,
+        } = candidate;
+        let mid = entry.mid.clone();
+        let filled = match self
+            .fill_bodies_unlocked(reference, guard, vec![entry], read.map(|read| read.cached()))
+            .await?
+        {
+            Ok(mut filled) => filled.pop(),
+            Err(error) => {
+                tracing::info!(target: "runner", session = %reference, run = %run_id, %error,
+                    "the newest reply after a restart's cut couldn't be read; the cut step resumes");
+                return Ok(false);
+            }
+        };
+        let Some(raw) = filled
+            .filter(|entry| entry.mid == mid)
+            .and_then(|entry| serde_json::value::RawValue::from_string(entry.raw).ok())
+        else {
+            return Ok(false);
+        };
+        let mut rows = super::read::parse_indexed(vec![(mid.clone(), raw)]);
+        let Some(row) = rows.first_mut().filter(|row| row.id == mid) else {
+            return Ok(false);
+        };
+        // The reply follows the run's newest prompt (checked against the index above), so
+        // it answers that prompt, as an observation reads it.
+        row.parent = latest_user.clone();
+        if !row.tool_calls.is_empty() {
+            return Ok(false);
+        }
+        let finished = match super::read::outcome(&[&*row], cancel_requested, latest_user.as_deref())
+        {
+            Some((state, _)) if state == "completed" => true,
+            // A host that retries a failed reply within its turn may still have been
+            // retrying when the restart cut it: only its own report that the turn failed
+            // proves the turn over.
+            Some((state, _)) if state == "error" && host.retries_failed_replies() => {
+                let reported = if !host.reports_turn_endings() {
+                    None
+                } else if host.turn_endings_local() {
+                    host.local_turn_ending(key, native, &deliveries, latest_user.as_deref())
+                } else {
+                    self.session_io(
+                        reference,
+                        guard,
+                        host.turn_ending(key, native, &deliveries, latest_user.as_deref()),
+                    )
+                    .await?
+                };
+                matches!(reported, Some(super::host::TurnEnding::Failed(_)))
+            }
+            Some((state, _)) => state == "error",
+            None => false,
+        };
+        if !finished {
+            return Ok(false);
+        }
+        // Nothing may have changed while the session's lock was released for the reads:
+        // the run still waits for its first resume offer at the same cut, and the reply
+        // is still the newest message the host stored.
+        let ended = self.store.write(reference, |tx| {
+            let Some(mut run) = tx.run_state::<RunRecord>(&run_id)? else {
+                return Ok(false);
+            };
+            if run.terminal() || tx.newest_host_mid(&run.lineage)?.as_deref() != Some(&mid) {
+                return Ok(false);
+            }
+            let Some(restart) = run
+                .restart
+                .as_mut()
+                .filter(|restart| first_offer(restart) && restart.through == through)
+            else {
+                return Ok(false);
+            };
+            restart.resumed();
+            tx.put_run_state(&run_id, &run)?;
+            Ok(true)
+        })?;
+        if ended {
+            tracing::info!(target: "runner", session = %reference, run = %run_id, reply = %mid,
+                "the host finished the turn a restart cut before the runner read it; the run ends from the host's history without a resume");
+            self.publish_wait_status(reference, None);
+            self.wake.notify_one();
+        }
+        Ok(ended)
     }
 
     pub fn excluded_host_message(&self, reference: &str, mid: &str) -> Result<bool, Error> {
@@ -774,6 +937,96 @@ fn end(
     tx.put_run(&run.run_id, run)?;
     tx.event(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state, "reason": run.reason}));
     Ok(())
+}
+
+/// The run's newest reply, as its index row, when the runner's index shows it may end a
+/// turn the host finished after a restart's cut, with what the caller needs to read and
+/// judge it ([`Runner::end_turn_finished_before_cut`]).
+struct FinishedCandidate {
+    entry: store::entries::Entry,
+    read: Option<store::entries::BodyRead>,
+    through: Option<String>,
+    latest_user: Option<String>,
+    deliveries: Vec<thalamus_harness::contract::DeliveryId>,
+    cancel_requested: bool,
+}
+
+/// [`FinishedCandidate`] for `run`, cut at `restart`, from the runner's index alone, or
+/// `None` when the index already rules a finished turn out. The run's newest reply must
+/// come after the cut step and after the run's newest prompt, and be the newest message
+/// the host stored, with no later entry of any run. The run must have no tool call
+/// without its result. A reply the restart left out (`excluded_message_ids`) proves
+/// nothing.
+fn finished_reply_after_cut(
+    tx: &store::Tx<'_>,
+    run: &RunRecord,
+    restart: &Restart,
+) -> rusqlite::Result<Option<FinishedCandidate>> {
+    let lineage = run.lineage.as_str();
+    if !restart.indeterminate_tool_calls.is_empty()
+        || run
+            .calls
+            .iter()
+            .any(|call| call.call_key.is_some() && call.result_ordinal.is_none())
+        || !tx.open_tool_call_records()?.is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(through) = restart.through.as_deref() else {
+        return Ok(None);
+    };
+    let Some(cut) = tx.entry_ordinal(lineage, through)? else {
+        return Ok(None);
+    };
+    let Some(mut entry) = tx.last_assistant_index_of_run(lineage, &run.run_id)? else {
+        return Ok(None);
+    };
+    if entry.origin != "host"
+        || entry.ordinal <= cut
+        || tx.newest_host_mid(lineage)?.as_deref() != Some(entry.mid.as_str())
+        || tx.newest_entry_run(lineage)?.flatten().as_deref() != Some(run.run_id.as_str())
+    {
+        return Ok(None);
+    }
+    let latest_user = tx.latest_native_user_mid(lineage, &run.run_id)?;
+    let asked = match &latest_user {
+        Some(mid) => tx.entry_ordinal(lineage, mid)?,
+        None => None,
+    };
+    if !asked.is_some_and(|asked| asked < entry.ordinal) {
+        return Ok(None);
+    }
+    let excluded = tx
+        .session_projection::<(
+            Option<std::collections::BTreeSet<String>>,
+            serde::de::IgnoredAny,
+        )>(&["$.excluded_message_ids", "$.lineage"])?
+        .and_then(|(excluded, _)| excluded)
+        .unwrap_or_default();
+    if excluded.contains(&entry.mid) {
+        return Ok(None);
+    }
+    let mut deliveries = Vec::new();
+    for send_id in std::iter::once(&run.send_id)
+        .chain(&run.steers)
+        .filter(|id| !id.is_empty())
+    {
+        if let Some(send) = tx
+            .send::<SendRecord>(send_id)?
+            .filter(|send| !send.delivery_id.is_empty())
+        {
+            deliveries.push(thalamus_harness::contract::DeliveryId(send.delivery_id));
+        }
+    }
+    let read = tx.body_read(std::slice::from_mut(&mut entry))?;
+    Ok(Some(FinishedCandidate {
+        entry,
+        read,
+        through: restart.through.clone(),
+        latest_user,
+        deliveries,
+        cancel_requested: run.cancel_requested,
+    }))
 }
 
 fn cut_through(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::Result<Option<String>> {
@@ -1312,5 +1565,186 @@ mod tests {
         assert!(!second.too_many_cuts());
         assert!(Restart::cut(Some(&second), Some("prompt".into()), 3).too_many_cuts());
         assert!(!Restart::cut(Some(&second), Some("tool-result".into()), 3).too_many_cuts());
+    }
+
+    /// A run whose first step called a tool and got its result, both taken in by the
+    /// runner, then cut by a restart that stopped its host. `after_cut` are the rows the
+    /// host stored after that step, before it stopped, which the runner hasn't read.
+    async fn cut_after_a_tool_step(
+        f: &Fixture,
+        after_cut: &[Value],
+    ) -> (super::super::Binding, String, Value) {
+        f.host.restart_waits_for_step.store(true, Ordering::SeqCst);
+        let (binding, reference, run) = started(f).await;
+        f.host.push(json!({"id": "step-1", "type": "assistant",
+            "time": {"created": 1_000, "completed": 1_001}, "finish": "tool-calls",
+            "content": [{"type": "tool", "id": "call_1", "name": "read", "state": {
+                "status": "completed", "input": {"filePath": "/x"},
+                "content": [{"type": "text", "text": "ok"}]}}]}));
+        f.runner.catch_up(&reference).await;
+        for row in after_cut {
+            f.host.push(row.clone());
+        }
+        f.host.stop_turn(&f.host.only());
+        f.runner
+            .seal_session_restart(&reference, "host_exited")
+            .await
+            .unwrap();
+        assert!(f.runner.waits_for_restart(&reference).unwrap());
+        let through = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                let run = tx.live_runs::<RunRecord>()?.pop().unwrap();
+                Ok(run.restart.unwrap().through)
+            })
+            .unwrap();
+        assert_eq!(through.as_deref(), Some("step-1"));
+        (binding, reference, run)
+    }
+
+    async fn offer_restart(f: &Fixture, reference: &str) -> bool {
+        let mut guard = Some(f.runner.lock(reference).await);
+        let offered = f
+            .runner
+            .try_restart_turn(reference, &mut guard)
+            .await
+            .unwrap();
+        drop(guard);
+        offered
+    }
+
+    /// The host finished the turn (its final answer is stored after the cut step) before
+    /// the runner read it. The run ends `completed` with that answer, held once, and the
+    /// host is never asked to resume the turn.
+    #[tokio::test]
+    async fn a_turn_the_host_finished_before_the_cut_ends_completed_without_a_resume() {
+        let f = fixture();
+        let (binding, reference, run) = cut_after_a_tool_step(
+            &f,
+            &[json!({"id": "final-reply", "type": "assistant",
+                "time": {"created": 1_002, "completed": 1_003}, "finish": "stop",
+                "content": [{"type": "text", "text": "the final answer"}]})],
+        )
+        .await;
+        let rows = f.host.session(|s| s.rows.len());
+        assert!(!offer_restart(&f, &reference).await);
+        assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 0);
+        assert!(!f.runner.waits_for_restart(&reference).unwrap());
+        f.observe(&reference).await;
+        let result = f
+            .call(&binding, "run.result", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "completed", "{result}");
+        assert_eq!(result["final_message"]["mid"], "final-reply", "{result}");
+        assert_eq!(result["final_message"]["text"], "the final answer");
+        let read = f
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 20}),
+            )
+            .await
+            .unwrap();
+        let held = read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["mid"] == "final-reply")
+            .count();
+        assert_eq!(held, 1, "{read}");
+        assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 0);
+        assert_eq!(f.host.session(|s| s.rows.len()), rows, "nothing was posted");
+    }
+
+    /// The host stored a further step after the cut, but that step still waits on a tool
+    /// call: the turn isn't over, so the cut step resumes as before.
+    #[tokio::test]
+    async fn a_cut_turn_whose_newest_step_still_calls_a_tool_resumes() {
+        let f = fixture();
+        let (binding, reference, run) = cut_after_a_tool_step(
+            &f,
+            &[json!({"id": "step-2", "type": "assistant",
+                "time": {"created": 1_002, "completed": 1_003}, "finish": "tool-calls",
+                "content": [{"type": "text", "text": "reading once more"},
+                    {"type": "tool", "id": "call_2", "name": "read", "state": {
+                        "status": "running", "input": {"filePath": "/y"}}}]})],
+        )
+        .await;
+        assert!(offer_restart(&f, &reference).await);
+        assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 1);
+        assert!(f.runner.waits_for_restart(&reference).unwrap());
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "paused", "{status}");
+    }
+
+    /// The host's turn ended with an error it stored before the cut. The run ends with
+    /// that error, and the host is never asked to resume the turn.
+    #[tokio::test]
+    async fn a_turn_the_host_ended_with_an_error_before_the_cut_ends_with_that_error() {
+        let f = fixture();
+        let (binding, reference, run) = cut_after_a_tool_step(
+            &f,
+            &[json!({"id": "failed-reply", "type": "assistant",
+                "time": {"created": 1_002, "completed": 1_003}, "finish": "error",
+                "error": {"type": "provider.invalid-request", "status": 400,
+                    "message": "the provider refused the request"},
+                "content": []})],
+        )
+        .await;
+        assert!(!offer_restart(&f, &reference).await);
+        assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 0);
+        f.observe(&reference).await;
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "error", "{status}");
+        assert_eq!(
+            status["error"]["message"], "the provider refused the request",
+            "{status}"
+        );
+        assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 0);
+    }
+
+    /// A host that retries a failed reply within its turn may have been retrying when the
+    /// restart cut it. A failed reply alone doesn't prove the turn over: without the host's
+    /// report that the turn failed, the cut step resumes. With it, the run ends with the
+    /// error.
+    #[tokio::test]
+    async fn a_failed_reply_of_a_retrying_host_ends_the_run_only_with_the_hosts_report() {
+        let failed = json!({"id": "failed-reply", "type": "assistant",
+            "time": {"created": 1_002, "completed": 1_003}, "finish": "error",
+            "error": {"type": "provider.invalid-request", "status": 400,
+                "message": "the provider refused the request"},
+            "content": []});
+
+        let unreported = fixture();
+        unreported.host.retries_failed.store(true, Ordering::SeqCst);
+        let (_, reference, _) = cut_after_a_tool_step(&unreported, &[failed.clone()]).await;
+        assert!(offer_restart(&unreported, &reference).await);
+        assert_eq!(unreported.host.restart_offers.load(Ordering::SeqCst), 1);
+
+        let f = fixture();
+        f.host.retries_failed.store(true, Ordering::SeqCst);
+        let (binding, reference, run) = cut_after_a_tool_step(&f, &[failed]).await;
+        *f.host.failed_turn.lock().unwrap() = Some(json!({"type": "provider.invalid-request",
+            "status": 400, "message": "the provider refused the request"}));
+        assert!(!offer_restart(&f, &reference).await);
+        assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 0);
+        f.observe(&reference).await;
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "error", "{status}");
+        assert_eq!(
+            status["error"]["message"], "the provider refused the request",
+            "{status}"
+        );
     }
 }
