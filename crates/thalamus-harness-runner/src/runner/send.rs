@@ -1795,6 +1795,7 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         send_gate: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Value, Refusal> {
+        let mut clock = super::send_clock::Admission::start(session_ref);
         let selected_host = self.host_for_harness(binding.harness())?;
         let (mut model, mut variant) = parse_model(object.get("model"))?;
         let head_selection = self.declares_head_selection(binding.harness());
@@ -2018,6 +2019,7 @@ impl Runner {
             None
         };
         let open_id = launch_id(session_ref, lineage_no, 0);
+        clock.step("records");
         // A host can check a new session's project folder before admission asks that
         // folder for its model catalog.
         if let Some(check) = folder.as_deref().and_then(|project_root| {
@@ -2033,6 +2035,7 @@ impl Runner {
                 .await?
                 .map_err(|reply| launch_refusal(reply, &[]))?;
         }
+        clock.step("root_check");
         let (admitted, plan_identity) = match &plan {
             None => (None, None),
             Some(plan) => {
@@ -2077,6 +2080,7 @@ impl Runner {
                         project_root,
                     )
                     .await?;
+                clock.step("plan_model");
                 if let Some((provider, model)) =
                     super::head_selection::named(&Value::Object(plan.clone()))
                 {
@@ -2107,12 +2111,14 @@ impl Runner {
                         plan::fetch(&spec, &provider, &bind.identity, scope),
                     )
                     .await??;
+                clock.step("plan_fetch");
                 self.session_io(
                     session_ref,
                     guard,
                     self.admit_step_items(&spec, project_root, None),
                 )
                 .await??;
+                clock.step("step_declare");
                 step_items = spec.step_items.clone();
                 turn_end_word = spec.turn_end_word.clone();
                 reply_method = spec.reply_method;
@@ -2198,6 +2204,7 @@ impl Runner {
             )
             .await?;
         }
+        clock.step("model_checks");
         // Structured output is checked against the tools the run is offered: none with
         // `tools: []`, otherwise the plan's.
         let structured = super::structured::parse(&object)?;
@@ -2326,6 +2333,7 @@ impl Runner {
             )
             .await?;
         }
+        clock.step("launch");
         // A host that serves admission's own tools (`serves_admitted_tools`) runs them in
         // the module: there is no second fetch to drift.
         let mut launched = launched;
@@ -2654,6 +2662,10 @@ impl Runner {
                 }
             }
         };
+        clock.step("pre_user");
+        // The line is logged here, before the send is written: what the send's `prepare`
+        // part holds beyond it is the first send's own checks and its run's setup.
+        drop(clock);
         self.accept_boxed(
             session_ref,
             session,

@@ -652,6 +652,7 @@ pub(super) async fn fetch_with_refetch(
             }
             None => request,
         };
+        let asked = std::time::Instant::now();
         let fetched = get(item.provider.clone(), request.clone())
             .await
             .map_err(|(reason, code)| fetch_unavailable(&item.provider, reason, code.as_deref()))?;
@@ -682,6 +683,7 @@ pub(super) async fn fetch_with_refetch(
             .map(|tool| json!([tool["name"], tool["version"], tool["schema_digest"]]))
             .collect();
         tracing::info!(target: "thalamus-harness.runner", module = item.provider, catalog_digest = answer.catalog_digest,
+            elapsed_us = u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX),
             tools = %served, "a plan item's tool catalog was fetched");
         for tool in &answer.tools {
             let mut definition = serde_json::to_value(tool).map_err(|_| invalid("tools"))?;

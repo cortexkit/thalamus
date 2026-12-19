@@ -106,6 +106,73 @@ impl Clock {
     }
 }
 
+/// The steps a new session's admission spends its `prepare` time in, in order:
+/// - `records`: reading what the store holds for the session reference (a move, an
+///   import, an earlier lineage, a copy's server);
+/// - `root_check`: the host's check of a missing project folder;
+/// - `plan_model`: asking the host whether it can select the plan's model;
+/// - `plan_fetch`: the plan's tool catalogs and system texts from their providers;
+/// - `step_declare`: the plan's step-transform providers' declarations;
+/// - `model_checks`: the send's own model and a non-standard service tier;
+/// - `launch`: the host's launch of the session, which may start the host itself;
+/// - `pre_user`: the plan's `pre_user` hooks on the first prompt.
+const ADMISSION_STEPS: [&str; 8] = [
+    "records",
+    "root_check",
+    "plan_model",
+    "plan_fetch",
+    "step_declare",
+    "model_checks",
+    "launch",
+    "pre_user",
+];
+
+/// Times one admission's steps and logs one `send admission timed` line when it is
+/// dropped: when admission hands the send on to be written, or when it is refused
+/// partway, with the steps it reached.
+pub(super) struct Admission {
+    session: String,
+    started: Instant,
+    last: Instant,
+    steps: [u64; ADMISSION_STEPS.len()],
+}
+
+impl Admission {
+    pub(super) fn start(session: &str) -> Self {
+        let now = Instant::now();
+        Self {
+            session: session.to_owned(),
+            started: now,
+            last: now,
+            steps: [0; ADMISSION_STEPS.len()],
+        }
+    }
+
+    /// End the step called `name`, one of [`ADMISSION_STEPS`]: the time since the step
+    /// before it ended is added to it.
+    pub(super) fn step(&mut self, name: &str) {
+        let now = Instant::now();
+        if let Some(index) = ADMISSION_STEPS.iter().position(|step| *step == name) {
+            self.steps[index] =
+                self.steps[index].saturating_add(micros(now.duration_since(self.last)));
+        }
+        self.last = now;
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let [records, root_check, plan_model, plan_fetch, step_declare, model_checks, launch, pre_user] =
+            self.steps;
+        tracing::info!(target: "runner", session = %self.session,
+            elapsed_us = micros(self.started.elapsed()),
+            records_us = records, root_check_us = root_check, plan_model_us = plan_model,
+            plan_fetch_us = plan_fetch, step_declare_us = step_declare,
+            model_checks_us = model_checks, launch_us = launch, pre_user_us = pre_user,
+            "send admission timed");
+    }
+}
+
 /// `time` in whole microseconds.
 fn micros(time: std::time::Duration) -> u64 {
     u64::try_from(time.as_micros()).unwrap_or(u64::MAX)

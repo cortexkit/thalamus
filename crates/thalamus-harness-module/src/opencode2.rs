@@ -2827,6 +2827,7 @@ impl Opencode2Host {
     ) -> Result<Arc<Client>, Value> {
         self.check_machine_config()?;
         self.loader.reset();
+        let started = std::time::Instant::now();
         #[cfg(test)]
         if let Some(seam) = self.seams.launch.get() {
             return seam();
@@ -3074,6 +3075,9 @@ impl Opencode2Host {
             .login_outcomes
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = prepared.login_outcomes.into();
+        tracing::info!(target: "opencode2", server = self.role.holder_id(),
+            elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            "started a new OpenCode 2 server");
         Ok(client)
     }
 
