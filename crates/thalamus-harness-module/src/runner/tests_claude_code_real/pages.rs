@@ -133,7 +133,7 @@ fn answer(id: &str, say: Say<'_>) -> Reply {
 }
 
 /// Answer `id` saying only `text`.
-fn says(id: &str, text: &str) -> Reply {
+pub(super) fn says(id: &str, text: &str) -> Reply {
     answer(
         id,
         Say {
@@ -144,7 +144,7 @@ fn says(id: &str, text: &str) -> Reply {
 }
 
 /// Answer `id` saying `text` and calling `echo` with `input` as call `call`.
-fn calls_echo(id: &str, text: Option<&str>, call: &str, input: Value) -> Reply {
+pub(super) fn calls_echo(id: &str, text: Option<&str>, call: &str, input: Value) -> Reply {
     answer(
         id,
         Say {
@@ -156,7 +156,7 @@ fn calls_echo(id: &str, text: Option<&str>, call: &str, input: Value) -> Reply {
 }
 
 /// The bodies of the model requests the gateway's stand-in provider received, in order.
-fn received(routed: &Routed) -> Vec<Value> {
+pub(super) fn received(routed: &Routed) -> Vec<Value> {
     routed
         .upstream
         .received

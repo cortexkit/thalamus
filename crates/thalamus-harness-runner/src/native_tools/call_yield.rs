@@ -664,7 +664,8 @@ fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_member(
             TerminalReply::Payload(reply.clone()),
             Policy {
                 cut: true,
-                format: Format::V1
+                format: Format::V1,
+                host: None,
             }
         ),
         (false, "model text".into())
@@ -674,7 +675,8 @@ fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_member(
             TerminalReply::Payload(reply),
             Policy {
                 cut: false,
-                format: Format::V1
+                format: Format::V1,
+                host: None,
             }
         ),
         (false, "not an envelope".into())

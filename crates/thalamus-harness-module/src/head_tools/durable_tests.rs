@@ -636,7 +636,7 @@ async fn recovered_unproven_custody_uses_the_active_limit_and_does_not_replace_t
             winner["result"],
             json!({"outcome":"completed", "result":{"content":[
                 {"type":"text", "text":"x".repeat(51_200)},
-                {"type":"text", "text":"[The runner cut this result: 0 more lines (14337 bytes) were left out.]"}
+                {"type":"text", "text":"\n[The runner cut this result: 0 more lines (14337 bytes) were left out.]"}
             ]}})
         );
         assert_eq!(f.cut_counts(), [(0, 14_337)]);

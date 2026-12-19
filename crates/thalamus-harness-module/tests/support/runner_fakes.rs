@@ -6,7 +6,9 @@
 //! through `hm`.
 use super::hm::{
     management::SessionScope,
-    native_tools::{LateResultsDeclaration, OpenedRoute, Outcome, Provider, Route, RouteOpenError},
+    native_tools::{
+        LateResultsDeclaration, OpenedRoute, Outcome, Provider, Route, RouteOpenError, ToolFailure,
+    },
 };
 use async_trait::async_trait;
 use cortexkit_role_tool_provider::{
@@ -51,6 +53,9 @@ pub struct FakeProvider {
     pub tool_replies_by_input: Mutex<InputReplies>,
     /// Scripted dispatch errors, delivered after the tool gate permits the reply.
     pub tool_errors: Mutex<ToolErrors>,
+    /// Scripted refusals the provider itself answers a call with (a provider error reply,
+    /// not a transport failure), one per call, in order.
+    pub tool_refusals: Mutex<ToolErrors>,
     /// Requests dropped by the fake transport before the provider receives them.
     pub undelivered_tools: Mutex<BTreeSet<(String, String)>>,
     pub undelivered_count: std::sync::atomic::AtomicUsize,
@@ -477,6 +482,35 @@ impl Route for FakeRoute {
 
     fn is_closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn request_model_tool(
+        &self,
+        body: Value,
+        timeout: Duration,
+    ) -> Result<Value, ToolFailure> {
+        let refusal = body["name"].as_str().and_then(|name| {
+            self.provider
+                .tool_refusals
+                .lock()
+                .unwrap()
+                .get_mut(&(self.module.clone(), name.to_owned()))
+                .and_then(VecDeque::pop_front)
+        });
+        if let Some(outcome) = refusal {
+            self.provider
+                .requests
+                .lock()
+                .unwrap()
+                .push((self.module.clone(), body));
+            return Err(ToolFailure {
+                outcome,
+                provider_refusal: true,
+            });
+        }
+        self.request_tool(body, timeout)
+            .await
+            .map_err(ToolFailure::from)
     }
 
     async fn request(&self, body: Value, _timeout: Duration) -> Result<Value, Outcome> {

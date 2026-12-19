@@ -290,3 +290,24 @@ fn a_reserved_result_matches_both_parts_of_the_dispatch_key() {
     gate.start(8);
     assert!(keys.result_slot("step-4/c/1").is_none());
 }
+
+/// Antigravity's agent takes the same MCP result as Claude Code, but no limit of its own
+/// for failed results is known, so a failed result keeps the shared limits. Its note
+/// starts its own line however the agent joins the result's text parts.
+#[cfg(test)]
+#[test]
+fn antigravity_reads_the_cut_note_on_its_own_line() {
+    use crate::claude_code::mcp::tests::cut_note::{joined, mcp_result};
+    let kept = "x".repeat(51_200);
+    for failed in [false, true] {
+        let mut reply =
+            serde_json::json!({"content": [{"type": "text", "text": format!("{kept}y")}]});
+        if failed {
+            reply["isError"] = serde_json::json!(true);
+            reply["errorCode"] = serde_json::json!("tool_failed");
+        }
+        let (result, note) = mcp_result(reply, None);
+        assert_eq!(joined(&result, ""), format!("{kept}\n{note}"), "{failed}");
+        assert_eq!(result["isError"] == true, failed);
+    }
+}

@@ -243,7 +243,7 @@ async fn yielded_result_and_late_notice_each_use_their_own_cut() {
         if expected_cut.is_some() {
             assert_eq!(
                 result["result"]["content"][1]["text"],
-                "[The runner cut this result: 0 more lines (1 bytes) were left out.]"
+                "\n[The runner cut this result: 0 more lines (1 byte) were left out.]"
             );
         }
         assert_eq!(*rig.log.interim_cut.lock().unwrap(), expected_cut);
@@ -270,7 +270,7 @@ async fn yielded_result_and_late_notice_each_use_their_own_cut() {
             );
             assert!(notice
                 .text
-                .contains("[The runner cut this result: 1 more line (1 bytes) was left out.]"));
+                .contains("[The runner cut this result: 1 more line (1 byte) was left out.]"));
             assert!(!notice.text.contains("y\r\nz"));
         } else {
             assert!(!notice.text.contains("[The runner cut this result:"));
@@ -369,6 +369,7 @@ impl Rig {
                     log: Some(log),
                     late_ready: None,
                     kept_restart: None,
+                    cut: crate::native_tools::result_intake::CutSettings::shared(),
                 },
                 json!({}),
             )

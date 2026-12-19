@@ -673,7 +673,7 @@ impl Call {
                 }
                 Err(failure) => {
                     policy
-                        .failure(failure.outcome, failure.provider_refusal)
+                        .failure(failure.outcome, failure.provider_refusal, &self.key)
                         .outcome
                 }
             };

@@ -2470,6 +2470,43 @@ mod tests {
         assert_eq!(opencode2_answer_output_bytes(&failed, false), 12);
     }
 
+    /// The text OpenCode 2 keeps of a cut answer: a success's text parts as they are, a
+    /// failure's joined with `\n` into its error message (`completedToolResult`). Either
+    /// way the runner's note starts its own line, and `output_bytes` counts that text.
+    #[test]
+    fn a_cut_answer_starts_its_note_on_its_own_line_in_what_opencode_keeps() {
+        use cortexkit_role_llm_runner::tool_result_limit::cut_note;
+        // One line with no line end: only the note part's own `\n` can start its line.
+        let kept = "x".repeat(51_200);
+        for failed in [false, true] {
+            let mut reply = json!({"content":[{"type":"text","text":format!("{kept}y")}]});
+            if failed {
+                reply["isError"] = json!(true);
+                reply["errorCode"] = json!("tool_failed");
+            }
+            let (outcome, cut) = crate::native_tools::cut_reply_for_test(reply, None);
+            let note = cut_note(&cut.expect("the answer is over the shared limit"));
+            let answer = json!({"accepted":true,"result":outcome});
+            let texts: Vec<&str> = answer["result"]["result"]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect();
+            let (kept_text, expected) = if failed {
+                (texts.join("\n"), format!("{kept}\n\n{note}"))
+            } else {
+                (texts.concat(), format!("{kept}\n{note}"))
+            };
+            assert_eq!(kept_text, expected, "failed: {failed}");
+            assert_eq!(
+                opencode2_answer_output_bytes(&answer, !failed),
+                expected.len(),
+                "failed: {failed}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_failed_tool_answer_counts_the_saved_error_and_cut_note() {
         let f = request_fixture(json!({})).await;
@@ -2498,7 +2535,8 @@ mod tests {
             .await
             .unwrap();
         let kept = "x".repeat(51_200);
-        let note = "[The runner cut this result: 0 more lines (10001 bytes) were left out.]";
+        // The cut's note part starts with its own line break (llm-runner §11.3.1).
+        let note = "\n[The runner cut this result: 0 more lines (10001 bytes) were left out.]";
         let saved_error = format!("{kept}\n{note}");
         let request = json!({"call_id":"failed","call_key":"reply/failed"});
         let answer = json!({"accepted":true,"result":{"outcome":"completed","result":{

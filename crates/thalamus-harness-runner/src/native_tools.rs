@@ -593,13 +593,33 @@ impl SubcProvider {
 pub(crate) mod result_intake;
 pub mod subc_route;
 pub mod tool_routes;
-pub use result_intake::Intake;
+pub use result_intake::{
+    claude_code_failed_results, cut_refusal_for_host_rendered, HostFailedResults, Intake,
+    REFUSAL_FIT_ATTEMPTS, REFUSAL_TOO_LONG_FOR_HOST,
+};
 use result_intake::{Format, Policy, TerminalReply};
 
 /// Module tests and the conformance adapter check the compiled policy independently
 /// of the tool answer they receive.
 #[cfg(any(feature = "test-seams", feature = "test-support"))]
 pub const EXPECT_RESULT_CUT: bool = result_intake::CUT_TOOL_RESULTS;
+
+/// The runner's cut of a negotiated `tool-result/v1` reply, as intake applies it with the
+/// cut on, on a host with `host`'s limit for failed results: the outcome the host is
+/// handed and what the cut left out. For module tests of how each host passes a cut
+/// result on to its model.
+#[cfg(any(feature = "test-seams", feature = "test-support"))]
+pub fn cut_reply_for_test(
+    reply: Value,
+    host: Option<HostFailedResults>,
+) -> (Outcome, Option<cortexkit_role_llm_runner::tool_result_limit::ResultCut>) {
+    let intake = Policy::with(
+        Format::V1,
+        result_intake::CutSettings { cut: true, host },
+    )
+    .payload(reply);
+    (intake.outcome, intake.cut)
+}
 
 /// The reason a provider's reply holds the call, when the reply is a held reply
 /// this harness should wait on. Only a tool that answers in `tool-result/v1` can
@@ -867,6 +887,8 @@ pub(crate) struct CallIdentity<'a> {
     /// recovery (`head_tools`), so the lane doesn't wait on the call's custody entry
     /// itself. `None` when the caller keeps no record that recovery could take up.
     pub kept_restart: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    /// How the runner's cut applies to this call's answer on its session's host.
+    pub cut: result_intake::CutSettings,
 }
 
 /// A call's durable record, as the lane running the call updates it.
@@ -3583,7 +3605,7 @@ impl OwnerLane {
         // Only recorded calls can be handed back: their late notice survives restart.
         let can_hand_back = identity.log.is_some()
             && call_yield::can_hand_back(tool, self.late_results)
-            && (!result_intake::CUT_TOOL_RESULTS || route.declares_tool_result_v1());
+            && (!identity.cut.cut || route.declares_tool_result_v1());
         let listed = std::sync::OnceLock::new();
         let generation = identity.upgrade.map(|upgrade| upgrade.generation());
         let mut outbound = route.request_model_tool(body, budget);
@@ -3745,10 +3767,10 @@ impl OwnerLane {
             let pin = tool.schema_pin().encode().expect("validated frozen pin");
             let budget = Duration::from_millis(Self::deadline(tool, &args));
             let deadline = tokio::time::Instant::now() + budget;
-            let mut policy = Policy::current(Format::at_dispatch(
-                route.as_ref(),
-                tool.result_format.as_ref(),
-            ));
+            let mut policy = Policy::with(
+                Format::at_dispatch(route.as_ref(), tool.result_format.as_ref()),
+                identity.cut,
+            );
             let record = |format| {
                 identity
                     .record
@@ -3967,7 +3989,7 @@ impl OwnerLane {
                                 &route, &session, tool, &identity, target, None, policy,
                             );
                         }
-                        policy.failure(outcome, provider_refusal)
+                        policy.failure(outcome, provider_refusal, call_id)
                     }
                 }
             }

@@ -416,7 +416,7 @@ async fn real_opencode2_tool_finished_output_bytes_match_session_read() {
             json!({"content":[{"type":"text","text":long.clone()}],"isError":true,"errorCode":"probe_failed"}),
             "error",
             if crate::native_tools::EXPECT_RESULT_CUT {
-                51_272
+                51_273
             } else {
                 long.len()
             },
@@ -513,7 +513,7 @@ async fn real_opencode2_tool_finished_output_bytes_match_session_read() {
             if name == "long-failure" {
                 let expected = if crate::native_tools::EXPECT_RESULT_CUT {
                     format!(
-                        "{}\n[The runner cut this result: 0 more lines (10001 bytes) were left out.]",
+                        "{}\n\n[The runner cut this result: 0 more lines (10001 bytes) were left out.]",
                         "x".repeat(51_200)
                     )
                 } else {

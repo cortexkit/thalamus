@@ -1,7 +1,11 @@
 use super::*;
 
 fn policy(cut: bool, format: Format) -> Policy {
-    Policy { cut, format }
+    Policy {
+        cut,
+        format,
+        host: None,
+    }
 }
 
 fn completed(outcome: Outcome) -> Value {
@@ -32,9 +36,9 @@ fn legacy_tool_result_keeps_the_old_inclusive_byte_limit_and_refusal_text() {
         message: "x".repeat(size),
         detail: json!({"raw":true}),
     };
-    assert_eq!(off.failure(refusal(65_536), true).outcome, refusal(65_536));
+    assert_eq!(off.failure(refusal(65_536), true, "call").outcome, refusal(65_536));
     assert_eq!(
-        json!(off.failure(refusal(65_537), true).outcome),
+        json!(off.failure(refusal(65_537), true, "call").outcome),
         json!({
             "outcome":"provider_error", "code":"refused", "detail":{"raw":true},
             "message":"The tool call was refused, and the refusal's message exceeded 64 KiB and was discarded. The call must not be repeated just to see the message."
@@ -63,7 +67,7 @@ fn legacy_tool_result_cut_keeps_error_and_other_members() {
     assert_eq!(result["content"][0]["text"].as_str().unwrap().len(), 51_200);
     assert_eq!(
         result["content"][1]["text"],
-        "[The runner cut this result: 0 more lines (204 bytes) were left out.]"
+        "\n[The runner cut this result: 0 more lines (204 bytes) were left out.]"
     );
 }
 
@@ -107,7 +111,7 @@ fn validated_tool_result_cuts_before_rendering_but_never_measures_its_own_note()
         result["content"],
         json!([
             {"type":"text","text":"x".repeat(51_200)}, body["content"][1],
-            {"type":"text","text":"[The runner cut this result: 0 more lines (1 bytes) were left out.]"}
+            {"type":"text","text":"\n[The runner cut this result: 0 more lines (1 byte) were left out.]"}
         ])
     );
     assert_eq!(result["structuredContent"], body["structuredContent"]);
@@ -162,19 +166,19 @@ fn tool_result_intake_keeps_inclusive_line_and_byte_boundaries() {
             format!("{crlf_lines}y"),
             Some(crlf_lines),
             Some(ResultCut::new(1, 1)),
-            "[The runner cut this result: 1 more line (1 bytes) was left out.]",
+            "[The runner cut this result: 1 more line (1 byte) was left out.]",
         ),
         (
             format!("{}é", "x".repeat(51_199)),
             Some("x".repeat(51_199)),
             Some(ResultCut::new(0, 2)),
-            "[The runner cut this result: 0 more lines (2 bytes) were left out.]",
+            "\n[The runner cut this result: 0 more lines (2 bytes) were left out.]",
         ),
         (
             format!("{}\r\n", "x".repeat(51_199)),
             Some("x".repeat(51_199)),
             Some(ResultCut::new(0, 2)),
-            "[The runner cut this result: 0 more lines (2 bytes) were left out.]",
+            "\n[The runner cut this result: 0 more lines (2 bytes) were left out.]",
         ),
     ] {
         let body = json!({"content":[{"type":"text","text":input}]});
@@ -202,7 +206,7 @@ fn tool_result_intake_keeps_a_provider_note_and_images_but_drops_later_unknown_p
     assert_eq!(
         completed(intake.outcome),
         json!({"content":[provider_note, unknown, text, image,
-            {"type":"text","text":"[The runner cut this result: 1 more line (17 bytes) was left out.]"}]})
+            {"type":"text","text":"\n[The runner cut this result: 1 more line (17 bytes) was left out.]"}]})
     );
 }
 
@@ -222,17 +226,17 @@ fn tool_result_controls_are_not_cut_and_only_provider_errors_are_refusals() {
         message: "x".repeat(51_201),
         detail: Value::Null,
     };
-    let synthetic = on.failure(refusal.clone(), false);
+    let synthetic = on.failure(refusal.clone(), false, "call");
     assert_eq!(synthetic.cut, None);
     assert_eq!(synthetic.outcome, refusal);
-    let provider = on.failure(refusal, true);
+    let provider = on.failure(refusal, true, "call");
     assert_eq!(provider.cut, Some(ResultCut::new(0, 1)));
     let result = json!(provider.outcome);
     assert_eq!(result["code"], "own_code");
     assert_eq!(
         result["message"],
         format!(
-            "{}\n[The runner cut this result: 0 more lines (1 bytes) were left out.]",
+            "{}\n[The runner cut this result: 0 more lines (1 byte) were left out.]",
             "x".repeat(51_200)
         )
     );
@@ -286,4 +290,214 @@ async fn withdrawal_tool_result_cuts_only_a_retained_payload() {
         super::super::finish_withdrawal(Ok(json!({"answer":"withdrawn"})), None, on).await;
     assert_eq!(withdrawn.cut, None);
     assert_eq!(withdrawn.outcome, Outcome::Cancelled);
+}
+
+/// The runner's cut with Claude Code's own limit for failed results.
+fn claude_code(format: Format) -> Policy {
+    Policy {
+        cut: true,
+        format,
+        host: Some(claude_code_failed_results()),
+    }
+}
+
+/// The text Claude Code receives for a completed reply: its MCP result's text parts,
+/// joined as Claude Code joins them, with one `\n`.
+fn claude_code_text(result: &Value) -> String {
+    let rendered = crate::runner::store::entry_codec::anthropic_formats::outcome_result(
+        &json!({"outcome":"completed","result":result}),
+        None,
+    );
+    rendered["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["text"].as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn utf16(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+#[test]
+fn claude_code_failed_text_results_are_cut_to_its_limit_and_successes_keep_the_shared_limits() {
+    let host = claude_code(Format::V1);
+    // One line, so the cut falls at a character and fills the limit exactly.
+    for size in [11_025, 20_000] {
+        let body = json!({"content":[{"type":"text","text":"a".repeat(size)}],
+            "isError":true, "errorCode":"tool_failed"});
+        let intake = host.payload(body);
+        let cut = intake.cut.expect("a failed result over Claude Code's limit is cut");
+        let result = completed(intake.outcome);
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["errorCode"], "tool_failed");
+        let kept = size - cut.bytes_omitted;
+        assert_eq!(cut, ResultCut::new(0, size - kept));
+        // The note starts its own line inside its part, after Claude Code's own joiner.
+        assert_eq!(
+            result["content"],
+            json!([{"type":"text","text":"a".repeat(kept)},
+                {"type":"text","text":format!("\n{}", limit::cut_note(&cut))}])
+        );
+        assert_eq!(utf16(&claude_code_text(&result)), 11_024, "{size}");
+    }
+
+    // A failed result at the limit, and a successful one past it, are left whole.
+    for (size, error) in [(11_024, true), (20_000, false), (51_200, false)] {
+        let mut body = json!({"content":[{"type":"text","text":"a".repeat(size)}]});
+        if error {
+            body["isError"] = json!(true);
+            body["errorCode"] = json!("tool_failed");
+        }
+        let intake = host.payload(body.clone());
+        assert_eq!(intake.cut, None, "{size} {error}");
+        assert_eq!(completed(intake.outcome), body);
+    }
+}
+
+/// Lines a model reads as `ab"c<BEL>d`: 7 UTF-16 units each, 14 once Claude Code's MCP
+/// server writes the refusal as JSON.
+const ESCAPED_LINE: &str = "ab\"c\u{7}d\n";
+
+#[test]
+fn claude_code_refusal_is_cut_to_its_limit_as_claude_code_receives_it() {
+    let message = ESCAPED_LINE.repeat(3_000);
+    let refusal = Outcome::ProviderError {
+        code: "own_code".into(),
+        message: message.clone(),
+        detail: json!({"raw":"tab\there"}),
+    };
+    assert_eq!(
+        utf16(&claude_code_refusal_text(&Outcome::ProviderError {
+            code: "own_code".into(),
+            message: ESCAPED_LINE.into(),
+            detail: Value::Null,
+        })) - utf16(&claude_code_refusal_text(&Outcome::ProviderError {
+            code: "own_code".into(),
+            message: String::new(),
+            detail: Value::Null,
+        })),
+        14
+    );
+    let intake = claude_code(Format::V1).failure(refusal.clone(), true, "call");
+    let cut = intake.cut.expect("the refusal is cut");
+    let Outcome::ProviderError {
+        code,
+        message: shown,
+        detail,
+    } = &intake.outcome
+    else {
+        panic!("a refusal stays a refusal: {:?}", intake.outcome);
+    };
+    assert_eq!(code, "own_code");
+    assert_eq!(detail, &json!({"raw":"tab\there"}));
+    let kept = &message[..message.len() - cut.bytes_omitted];
+    assert!(kept.ends_with('\n'));
+    assert_eq!(
+        cut.lines_omitted,
+        result::text_lines(&message) - result::text_lines(kept)
+    );
+    // The kept text already ends a line, so the note follows it directly.
+    assert_eq!(shown, &format!("{kept}{}", limit::cut_note(&cut)));
+    assert!(utf16(&claude_code_refusal_text(&intake.outcome)) <= 11_024);
+
+    // Keeping one more line would take Claude Code past its limit.
+    let longer = &message[..kept.len() + ESCAPED_LINE.len()];
+    let one_more = Outcome::ProviderError {
+        code: code.clone(),
+        message: format!(
+            "{longer}{}",
+            limit::cut_note(&ResultCut::new(
+                cut.lines_omitted - 1,
+                cut.bytes_omitted - ESCAPED_LINE.len()
+            ))
+        ),
+        detail: detail.clone(),
+    };
+    assert!(utf16(&claude_code_refusal_text(&one_more)) > 11_024);
+
+    // A refusal Claude Code passes whole is left alone.
+    let short = Outcome::ProviderError {
+        code: "own_code".into(),
+        message: ESCAPED_LINE.repeat(10),
+        detail: Value::Null,
+    };
+    let intake = claude_code(Format::V1).failure(short.clone(), true, "call");
+    assert_eq!(intake.cut, None);
+    assert_eq!(intake.outcome, short);
+}
+
+#[test]
+fn a_refusal_no_cut_fits_is_replaced_and_keeps_its_code() {
+    let limit: &'static HostErrorLimit = Box::leak(Box::new(HostErrorLimit::new(
+        limit::HostUnit::Utf16CodeUnits,
+        300,
+        "\n",
+    )));
+    let host = Policy {
+        cut: true,
+        format: Format::V1,
+        host: Some(HostFailedResults {
+            limit,
+            refusal_text: claude_code_refusal_text,
+        }),
+    };
+    // The detail alone leaves no room for any message, even the note by itself.
+    let message = "\u{1}".repeat(3_000);
+    let refusal = Outcome::ProviderError {
+        code: "own_code".into(),
+        message: message.clone(),
+        detail: json!({"blob":"d".repeat(400)}),
+    };
+    let intake = host.failure(refusal, true, "call");
+    let all = ResultCut::new(1, 3_000);
+    assert_eq!(intake.cut, Some(all));
+    assert!(utf16(&claude_code_refusal_text(&intake.outcome)) <= 300);
+    assert_eq!(
+        intake.outcome,
+        Outcome::ProviderError {
+            code: "own_code".into(),
+            message: format!("{REFUSAL_TOO_LONG_FOR_HOST}\n{}", limit::cut_note(&all)),
+            detail: Value::Null,
+        }
+    );
+
+    // The same message without the detail fits as a cut of its own.
+    let intake = host.failure(
+        Outcome::ProviderError {
+            code: "own_code".into(),
+            message,
+            detail: Value::Null,
+        },
+        true,
+        "call",
+    );
+    let Outcome::ProviderError { message: shown, .. } = &intake.outcome else {
+        panic!("{:?}", intake.outcome);
+    };
+    assert!(!shown.starts_with(REFUSAL_TOO_LONG_FOR_HOST), "{shown:?}");
+    assert!(utf16(&claude_code_refusal_text(&intake.outcome)) <= 300);
+}
+
+#[test]
+fn the_rendered_fit_gives_up_after_its_attempts() {
+    let limit = HostErrorLimit::new(limit::HostUnit::Utf16CodeUnits, 200, "\n");
+    let mut renders = 0;
+    let mut message = "x".repeat(1_000);
+    // A host whose text never fits, whatever the message holds.
+    let (cut, fitted) = cut_refusal_for_host_rendered(&mut message, &limit, |text| {
+        renders += 1;
+        format!("{}{text}", "e".repeat(500))
+    });
+    assert!(!fitted);
+    let all = ResultCut::new(1, 1_000);
+    assert_eq!(cut, Some(all));
+    assert_eq!(
+        message,
+        format!("{REFUSAL_TOO_LONG_FOR_HOST}\n{}", limit::cut_note(&all))
+    );
+    // The envelope, then each attempt and the note it carried when it didn't fit.
+    assert!(renders <= 1 + 2 * REFUSAL_FIT_ATTEMPTS, "{renders}");
 }

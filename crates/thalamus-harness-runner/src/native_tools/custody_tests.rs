@@ -370,6 +370,7 @@ impl Rig {
                     upgrade: None,
                     late_ready: None,
                     kept_restart: Some(&kept),
+                    cut: crate::native_tools::result_intake::CutSettings::shared(),
                 },
                 json!({}),
             )
@@ -440,6 +441,7 @@ async fn tool_result_dispatch_uses_the_frozen_catalog_and_the_bind_that_received
                     upgrade: None,
                     late_ready: None,
                     kept_restart: None,
+                    cut: crate::native_tools::result_intake::CutSettings::shared(),
                 },
                 json!({}),
             )
@@ -464,7 +466,7 @@ async fn tool_result_dispatch_uses_the_frozen_catalog_and_the_bind_that_received
                 assert_eq!(result["content"][0]["text"].as_str().unwrap().len(), 51_200);
                 assert_eq!(
                     result["content"][1]["text"],
-                    "[The runner cut this result: 0 more lines (8876 bytes) were left out.]"
+                    "\n[The runner cut this result: 0 more lines (8876 bytes) were left out.]"
                 );
                 assert!(result.get("structuredContent").is_none());
             }
@@ -743,7 +745,7 @@ async fn a_custody_entry_for_a_directly_answered_call_is_acknowledged_without_be
     let mut expected = vec![json!({"type":"text","text":"x".repeat(51_201)})];
     if result_intake::CUT_TOOL_RESULTS {
         expected[0]["text"] = json!("x".repeat(51_200));
-        expected.push(json!({"type":"text","text":"[The runner cut this result: 0 more lines (1 bytes) were left out.]"}));
+        expected.push(json!({"type":"text","text":"\n[The runner cut this result: 0 more lines (1 byte) were left out.]"}));
     }
     assert_eq!(
         outcome,

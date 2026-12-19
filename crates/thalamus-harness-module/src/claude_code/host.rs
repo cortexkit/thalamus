@@ -3903,6 +3903,12 @@ impl ClaudeCodeHost {
 
 #[async_trait]
 impl Host for ClaudeCodeHost {
+    /// Claude Code shortens a failed result made only of text past its own limit
+    /// (llm-runner §11.3.1), so the runner's cut fits such results to it first.
+    fn failed_results(&self) -> Option<crate::native_tools::HostFailedResults> {
+        Some(crate::native_tools::claude_code_failed_results())
+    }
+
     async fn tool_position(
         &self,
         reference: &str,

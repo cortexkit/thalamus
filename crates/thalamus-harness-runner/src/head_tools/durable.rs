@@ -960,7 +960,10 @@ impl HeadTools {
                         // The provider kept the earlier sending's result after all: it is
                         // the call's outcome, and the call isn't sent again.
                         *prior_outcome.lock().unwrap() =
-                            Some(result.intake(Policy::current(*prior_format)));
+                            Some(result.intake(Policy::with(
+                                *prior_format,
+                                runner.cut_settings(&sent.reference),
+                            )));
                         return Err(());
                     }
                 }
@@ -1028,6 +1031,7 @@ impl HeadTools {
                     upgrade: Some(&runner.daemon_upgrade),
                     late_ready: Some(late_ready),
                     kept_restart: Some(&kept_restart),
+                    cut: runner.cut_settings(&sent.reference),
                 };
                 match &sent.remote {
                     Some((provider, route)) => {
@@ -1370,7 +1374,10 @@ impl HeadTools {
         settled: watch::Sender<Option<Value>>,
         recovery: Recovery,
     ) {
-        let policy = Policy::current(self.runner.result_dispatch_format(&reference, &record));
+        let policy = Policy::with(
+            self.runner.result_dispatch_format(&reference, &record),
+            self.runner.cut_settings(&reference),
+        );
         let deadline = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
         let until = instant_at(record.deadline_at);
         let log = RecordLog {
@@ -1643,7 +1650,10 @@ impl HeadTools {
             &scope,
             self.carrier,
         ) {
-            let intake = result.intake(Policy::current(prior_format));
+            let intake = result.intake(Policy::with(
+                prior_format,
+                self.runner.cut_settings(reference),
+            ));
             return match self.runner.settle_tool_answer(
                 reference,
                 &record.call_key,
@@ -2015,7 +2025,7 @@ impl HeadTools {
                 source,
                 target,
                 Some(done),
-                Policy::current(waiting.format),
+                Policy::with(waiting.format, self.runner.notice_cut_settings()),
             );
             tokio::spawn(async move {
                 deliver.await;
@@ -2178,8 +2188,9 @@ pub async fn await_late(
     }
     let missing = result.is_none();
     let outcome = match result {
-        Some(outcome) => Some(outcome.intake(Policy::current(
+        Some(outcome) => Some(outcome.intake(Policy::with(
             runner.result_dispatch_format(&reference, &record),
+            runner.cut_settings(&reference),
         ))),
         None if record.state == CallState::Held && matches!(recovery, Recovery::Restart) => Some(
             Outcome::unknown(
@@ -2249,6 +2260,9 @@ fn watch_recovered_late(
         target,
         None,
         withdrawal,
-        Policy::current(runner.result_dispatch_format(reference, record)),
+        Policy::with(
+            runner.result_dispatch_format(reference, record),
+            runner.notice_cut_settings(),
+        ),
     ));
 }

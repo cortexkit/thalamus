@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod lane;
-mod reply;
+pub(crate) mod reply;
 
 pub use crate::runner::structured::SubmitOrder;
 pub use lane::{CallKeys, ModuleLane, Unkeyed, AMBIGUOUS, NOT_FOUND, NO_LONGER_HELD};
@@ -1308,4 +1308,4 @@ where
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

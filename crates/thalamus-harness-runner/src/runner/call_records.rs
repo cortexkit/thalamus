@@ -1,7 +1,7 @@
 //! The runner's side of the durable records of the plan tool calls a host plugin runs in
 //! the module (`head_tools`, [`store::tool_call_records`]).
 use super::*;
-use crate::native_tools::result_intake::Format;
+use crate::native_tools::result_intake::{CutSettings, Format};
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use store::entry_codec::{CallState as HostCallState, EntryCodec};
 use store::tool_call_records::{TombstonePrune, ToolCallRecord};
@@ -248,6 +248,50 @@ impl Runner {
                 )
             })
             .unwrap_or_default()
+    }
+
+    /// Whether this runner cuts provider results (llm-runner §11.3.1): the shipped
+    /// switch, unless a test turned the cut on for this runner.
+    pub(crate) fn cut_tool_results(&self) -> bool {
+        #[cfg(any(test, feature = "test-seams"))]
+        if self
+            .tool_result_cut_for_test
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return true;
+        }
+        crate::native_tools::result_intake::CUT_TOOL_RESULTS
+    }
+
+    /// How the runner's cut applies to a tool answer of the session `reference` names:
+    /// the switch, and the session host's own limit for failed results, if it has one.
+    pub(crate) fn cut_settings(&self, reference: &str) -> CutSettings {
+        let host = self.session(reference).ok().flatten().and_then(|session| {
+            self.host_for(&session)
+                .ok()
+                .and_then(|host| host.failed_results())
+        });
+        CutSettings {
+            cut: self.cut_tool_results(),
+            host,
+        }
+    }
+
+    /// The cut for a late result the runner hands the session as a notice: the notice
+    /// is not a failed tool result, so no host limit for failed results applies.
+    pub(crate) fn notice_cut_settings(&self) -> CutSettings {
+        CutSettings {
+            cut: self.cut_tool_results(),
+            host: None,
+        }
+    }
+
+    /// Turn the cut on for this runner whatever the shipped switch says, so a test can
+    /// drive the cut through a host before it ships.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn enable_tool_result_cut_for_test(&self) {
+        self.tool_result_cut_for_test
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     pub(crate) async fn model_tool_position(
         &self,

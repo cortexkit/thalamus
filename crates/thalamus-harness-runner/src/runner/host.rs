@@ -463,6 +463,13 @@ pub trait Host: std::any::Any + Send + Sync {
         name.into()
     }
 
+    /// This host's own limit for failed tool results, when it shortens such results
+    /// itself (llm-runner §11.3.1). The runner's cut then fits them to it. None by default:
+    /// only a limit measured on the host belongs here.
+    fn failed_results(&self) -> Option<crate::native_tools::HostFailedResults> {
+        None
+    }
+
     /// The assistant message and lower tool-call positions the host knows for `key`.
     /// An older host that cannot identify the message or position returns nothing.
     async fn tool_position(

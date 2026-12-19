@@ -1182,6 +1182,13 @@ LOCAL_HOST_BINARY = {
     # thirteen cases) into THALAMUS_RECORD_DIR when that is set, refusing to write one that
     # holds an email address or a machine's home or temporary folder.
     "thalamus-harness-module runner::tests_claude_code_real::pages::real_claude_code_records_the_pages_apps_read",
+    # Claude Code's own limit for failed results (llm-runner §11.3.1): with the runner's
+    # cut on, a failed result and a refusal reach the model whole within 11,024 UTF-16
+    # units with the runner's note; with it off, Claude Code still shortens a failed
+    # result one unit past that limit.
+    "thalamus-harness-module runner::tests_claude_code_real::error_limit::real_claude_code_reads_a_failed_result_cut_to_its_own_limit_whole",
+    "thalamus-harness-module runner::tests_claude_code_real::error_limit::real_claude_code_still_shortens_a_failed_result_one_unit_past_its_limit",
+    "thalamus-harness-module runner::tests_claude_code_real::error_limit::real_claude_code_reads_a_refusal_cut_to_its_own_limit_whole",
     # Compaction on Claude Code: the host's table of model limits held to Claude Code
     # 2.1.318's own window (as its get_context_usage control request reports it) and the
     # max_tokens its request journal records; and the runner's marker written through

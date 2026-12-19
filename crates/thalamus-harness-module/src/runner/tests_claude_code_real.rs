@@ -32,6 +32,7 @@ mod child;
 mod compaction;
 mod compaction_live;
 mod effort_cache;
+mod error_limit;
 mod forks;
 mod groups;
 mod host_parts;

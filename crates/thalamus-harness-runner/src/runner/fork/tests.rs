@@ -556,7 +556,7 @@ async fn oversized_fork_tool_and_replayed_ask_do_not_write_the_head() {
             Outcome::Completed {
                 result: json!({"content":[
                     {"type":"text", "text":"x".repeat(51_200)},
-                    {"type":"text", "text":"[The runner cut this result: 0 more lines (14337 bytes) were left out.]"}
+                    {"type":"text", "text":"\n[The runner cut this result: 0 more lines (14337 bytes) were left out.]"}
                 ]})
             }
         );
