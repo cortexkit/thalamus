@@ -8,7 +8,7 @@
 use super::pages::{calls_echo, received, says};
 use super::*;
 use crate::native_tools::Outcome;
-use crate::runner::test_fakes::model_tool_results;
+use crate::runner::test_fakes::{model_tool_result_bytes, model_tool_results, record_cut_pages};
 use cortexkit_role_llm_runner::tool_result_limit::{cut_note, ResultCut};
 
 /// Claude Code's limit for failed results made only of text, in UTF-16 code units.
@@ -28,12 +28,11 @@ enum Answer {
 }
 
 /// Run one turn in which the model calls `echo`, answered with `answer`, and return the
-/// `tool_result` block of the model request that carried it.
+/// `tool_result` block of the model request that carried it. A second turn after a
+/// module restart must send the model the same block. Each stage's reader pages are
+/// recorded for the cut sample sets as `claude-code-<case>-<stage>`.
 async fn delivered(case: &str, answer: Answer, cut: bool) -> Value {
-    let rig = Rig::start(&format!("cc-error-limit-{case}")).await;
-    if cut {
-        rig.runner.enable_tool_result_cut_for_test();
-    }
+    let mut rig = Rig::start(&format!("cc-error-limit-{case}")).await;
     let key = ("prefrontal-core".to_owned(), "echo".to_owned());
     rig.provider
         .result_formats
@@ -53,30 +52,52 @@ async fn delivered(case: &str, answer: Answer, cut: bool) -> Value {
         }
     }
     let binding = rig.binding(&format!("cc-error-limit-{case}"));
-    let routed = rig.route_through_gateway().await;
-    routed.answer([
-        calls_echo(
-            "msg_tool",
-            Some("Calling echo."),
-            "toolu_limit",
-            json!({"text": "hello"}),
-        ),
-        says("msg_done", "Done."),
-    ]);
-    let status = rig
-        .turn(
+    let mut first: Option<Value> = None;
+    for stage in ["first", "restart"] {
+        if stage == "restart" {
+            rig.restart().await;
+        }
+        if cut {
+            rig.runner.enable_tool_result_cut_for_test();
+        }
+        let routed = rig.route_through_gateway().await;
+        let mut send = json!({"send_id": stage, "model": model(), "prompt": "Reply with done."});
+        if stage == "first" {
+            send["plan"] = plan();
+            send["prompt"] = json!("Call echo.");
+            routed.answer([calls_echo(
+                "msg_tool",
+                Some("Calling echo."),
+                "toolu_limit",
+                json!({"text": "hello"}),
+            )]);
+        }
+        routed.answer([says(&format!("msg_{stage}"), "Done.")]);
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{case} {stage}: {status}");
+        let last = received(&routed).pop().expect("no model request");
+        let results = model_tool_results(&json!({ "body": last }), true);
+        let [result] = results.as_slice() else {
+            panic!("{case} {stage}: expected one tool result: {results:?}");
+        };
+        assert_eq!(result["is_error"], true, "{case} {stage}: {result}");
+        record_cut_pages(
+            &rig.runner,
             &binding,
-            json!({"send_id": "first", "model": model(), "plan": plan(), "prompt": "Call echo."}),
+            &format!("claude-code-{case}-{stage}"),
+            cut,
         )
         .await;
-    assert_eq!(status["state"], "completed", "{case}: {status}");
-    let last = received(&routed).pop().expect("no model request");
-    let results = model_tool_results(&json!({ "body": last }), true);
-    let [result] = results.as_slice() else {
-        panic!("{case}: expected one tool result: {results:?}");
-    };
-    assert_eq!(result["is_error"], true, "{case}: {result}");
-    result.clone()
+        match &first {
+            None => first = Some(result.clone()),
+            Some(first) => assert_eq!(
+                model_tool_result_bytes(result),
+                model_tool_result_bytes(first),
+                "{case}: the restart changed what the model reads"
+            ),
+        }
+    }
+    first.unwrap()
 }
 
 /// The text Claude Code handed the model as the failed result.
@@ -112,7 +133,7 @@ async fn real_claude_code_reads_a_failed_result_cut_to_its_own_limit_whole() {
 async fn real_claude_code_still_shortens_a_failed_result_one_unit_past_its_limit() {
     real_claude_version();
     for (size, shortened) in [(LIMIT, false), (LIMIT + 1, true)] {
-        let case = format!("uncut-{size}");
+        let case = format!("failed-{size}");
         let body = json!({"content": [{"type": "text", "text": "a".repeat(size)}],
             "isError": true, "errorCode": "echo_failed"});
         let text = text_of(&case, &delivered(&case, Answer::Reply(body), false).await);
@@ -152,4 +173,29 @@ async fn real_claude_code_reads_a_refusal_cut_to_its_own_limit_whole() {
     let lines = |text: &str| cortexkit_role_tool_provider::result::text_lines(text);
     let omitted = ResultCut::new(lines(&message) - lines(kept), message.len() - kept.len());
     assert_eq!(note, cut_note(&omitted));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.353 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_reads_a_refusal_no_cut_fits_as_the_fixed_text() {
+    use crate::native_tools::REFUSAL_TOO_LONG_FOR_HOST;
+    real_claude_version();
+    // A detail longer than the limit leaves no room for any cut of the message.
+    let message = "\u{1}".repeat(3_000);
+    let refusal = Outcome::ProviderError {
+        code: "echo_refused".into(),
+        message: message.clone(),
+        detail: json!({"blob": "d".repeat(12_000)}),
+    };
+    let text = text_of("fallback", &delivered("fallback", Answer::Refusal(refusal), true).await);
+    assert!(!text.contains(CLAUDE_CODE_MARKER), "{text}");
+    assert!(utf16(&text) <= LIMIT, "{}", utf16(&text));
+    let shown: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(shown["code"], "echo_refused", "{shown}");
+    assert_eq!(shown["detail"], Value::Null, "{shown}");
+    let all = ResultCut::new(1, message.len());
+    assert_eq!(
+        shown["message"],
+        format!("{REFUSAL_TOO_LONG_FOR_HOST}\n{}", cut_note(&all))
+    );
 }

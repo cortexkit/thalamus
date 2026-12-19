@@ -1441,3 +1441,102 @@ async fn a_stored_result_shows_its_calls_cut_counts_bound_from_its_own_row() {
         rig.catch_up().await;
     }
 }
+
+/// A provider's completed answer that is itself an error, as Claude Code stores it: a
+/// failed `tool_result`.
+const FAILED_RESULT: &str = r#"{"outcome":"completed","result":{"content":[{"type":"text","text":"the provider's error"}],"isError":true,"errorCode":"echo_failed"}}"#;
+
+/// One call whose provider answered with an error result, stored by Claude Code as a
+/// failed `tool_result`; the call's record is written after that result was stored.
+async fn failed_result_rig() -> (Rig, String) {
+    let user = says("user", "fail please");
+    let mut script = Script::default();
+    script
+        .prompt(&user)
+        .reply(
+            "msg_fail",
+            vec![call("toolu_fail", json!({}))],
+            vec![(result("toolu_fail", "the provider's error", true), accepted())],
+            "tool_use",
+            SPENT,
+        )
+        .reply(
+            "msg_fail_last",
+            vec![json!({"type":"text","text":"failed"})],
+            vec![],
+            "end_turn",
+            SPENT,
+        );
+    let rig = Rig::new(&script.text()).await;
+    let run = ended_turn(&rig, &user, "failed-result-run");
+    rig.dispatched("msg_fail/toolu_fail", "pin-fail");
+    (rig, run)
+}
+
+/// The runner's cut counts of a call whose provider answered with an error result show
+/// on the failed result Claude Code stored: the record and the stored result agree that
+/// the call failed.
+#[tokio::test]
+async fn a_failed_provider_result_shows_its_calls_cut_counts() {
+    use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
+    let (rig, _) = failed_result_rig().await;
+    let failed: Value = serde_json::from_str(FAILED_RESULT).unwrap();
+    assert!(rig
+        .runner
+        .settle_cut_tool_call_for_test(
+            &rig.reference(),
+            "msg_fail/toolu_fail",
+            "this",
+            1,
+            &failed,
+            ResultCut::new(1, 2),
+        )
+        .unwrap());
+    rig.catch_up().await;
+    let display = rig
+        .call("session.history", json!({"form": "display", "limit": 50}))
+        .await;
+    let cuts: Vec<Value> = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["row"]["parts"].as_array().cloned().unwrap_or_default())
+        .filter(|part| part["type"] == "tool_result")
+        .map(|part| part["cut"].clone())
+        .collect();
+    assert_eq!(
+        cuts,
+        [json!({"lines_omitted": 1, "bytes_omitted": 2})],
+        "{display}"
+    );
+}
+
+/// The record of a call whose provider answered with an error result is tombstoned once
+/// Claude Code has stored that result, as a successful call's is, and keeps reading
+/// failed across a module restart.
+#[tokio::test]
+async fn a_failed_provider_results_record_tombstones_and_reads_failed_across_a_restart() {
+    let (mut rig, run) = failed_result_rig().await;
+    rig.settled("msg_fail/toolu_fail", FAILED_RESULT);
+    rig.catch_up().await;
+    let reference = rig.reference();
+    let state = |rig: &Rig| {
+        rig.runner
+            .tool_call_record(&reference, "msg_fail/toolu_fail")
+            .unwrap()
+            .map(|record| record.state)
+    };
+    assert_eq!(state(&rig), Some(CallState::Tombstone));
+    let outcomes = |listed: &[Value]| -> Vec<Value> {
+        listed.iter().map(|call| call["outcome"].clone()).collect()
+    };
+    assert_eq!(outcomes(&rig.listed(&run, 50).await), [json!("failed")]);
+    rig.restart().await;
+    rig.catch_up().await;
+    assert_eq!(state(&rig), Some(CallState::Tombstone), "after a restart");
+    assert_eq!(
+        outcomes(&rig.listed(&run, 50).await),
+        [json!("failed")],
+        "after a restart"
+    );
+}

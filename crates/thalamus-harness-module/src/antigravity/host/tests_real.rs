@@ -1772,3 +1772,47 @@ async fn real_antigravity_keeps_history_while_a_tool_turn_streams() {
     drop(session);
     module.stop().await;
 }
+
+/// Records Antigravity's cases of the reader sample sets `thalamus-read-cut-v2` and
+/// `thalamus-display-cut-v2` (`record_cut_pages`), with the runner's cut off and on:
+/// the agent calls `echo`, whose reply is the `bytes` or the failed `error` cut case
+/// (`cut_case_reply`). Antigravity has no measured limit of its own for failed results,
+/// so both take the shared limits. One stage only: the case ends with the first turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3; records the cut sample sets"]
+async fn real_antigravity_records_the_cut_sample_sets() {
+    use crate::runner::test_fakes::{cut_case_reply, record_cut_pages};
+    const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
+    for cut in [false, true] {
+        for case in ["bytes", "error"] {
+            let rig = Rig::new();
+            let key = ("prefrontal-core".to_owned(), "echo".to_owned());
+            rig.provider
+                .result_formats
+                .lock()
+                .unwrap()
+                .insert(key.clone(), "tool-result/v1".into());
+            rig.provider
+                .tool_replies
+                .lock()
+                .unwrap()
+                .insert(key, cut_case_reply(case));
+            let module = rig.start().await;
+            if cut {
+                module.runner.enable_tool_result_cut_for_test();
+            }
+            let binding = rig.binding();
+            let run = module.start_run(&binding, "first", PROMPT).await;
+            let status = settle(&module.runner, &binding, &run, 45).await;
+            assert_eq!(status["state"], "completed", "{case}: {status}");
+            record_cut_pages(
+                &module.runner,
+                &binding,
+                &format!("antigravity-{case}-first"),
+                cut,
+            )
+            .await;
+            module.stop().await;
+        }
+    }
+}

@@ -545,3 +545,57 @@ async fn real_opencode2_tool_finished_output_bytes_match_session_read() {
     rig.provider.tool_gates_by_call.lock().unwrap().clear();
     rig.running.shutdown().await;
 }
+
+/// Records OpenCode 2's cases of the reader sample sets `thalamus-read-cut-v2` and
+/// `thalamus-display-cut-v2` (`record_cut_pages`), with the runner's cut off and on: the
+/// session calls `probe_no_properties`, whose reply is one of the cut cases
+/// (`cut_case_reply`), then the module restarts and the session takes one more turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model; records the cut sample sets"]
+async fn real_opencode2_records_the_cut_sample_sets() {
+    use crate::runner::test_fakes::{cut_case_reply, record_cut_pages};
+    for cut in [false, true] {
+        for case in ["bytes", "error", "lines"] {
+            let state = if cut { "on" } else { "off" };
+            let mut rig = Rig::start(&format!("real-opencode2-cut-{state}-{case}")).await;
+            let binding = rig.binding(&format!("ses_cut_{state}_{case}"));
+            let mut plan = plan(&["aft", "prefrontal-core"]);
+            rig.provider.no_argument_probes(&mut plan, "aft");
+            let key = ("aft".to_owned(), "probe_no_properties".to_owned());
+            rig.provider
+                .result_formats
+                .lock()
+                .unwrap()
+                .insert(key.clone(), "tool-result/v1".into());
+            rig.provider
+                .tool_replies
+                .lock()
+                .unwrap()
+                .insert(key, cut_case_reply(case));
+            for stage in ["first", "restart"] {
+                if stage == "restart" {
+                    rig.restart().await;
+                }
+                if cut {
+                    rig.runner.enable_tool_result_cut_for_test();
+                }
+                let send = if stage == "first" {
+                    json!({"prompt": format!("NO_PROPERTIES_PROBE {case}"), "send_id": stage,
+                        "plan": plan, "model": model()})
+                } else {
+                    json!({"prompt": "Reply with done.", "send_id": stage, "model": model()})
+                };
+                let status = rig.turn(&binding, send).await;
+                assert_eq!(status["state"], "completed", "{case} {stage}: {status}");
+                record_cut_pages(
+                    &rig.runner,
+                    &binding,
+                    &format!("opencode2-{case}-{stage}"),
+                    cut,
+                )
+                .await;
+            }
+            rig.running.shutdown().await;
+        }
+    }
+}

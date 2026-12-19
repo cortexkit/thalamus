@@ -380,11 +380,74 @@ pub fn record_tool_result_sample(name: &str, body: &Value) {
     let Some(directory) = std::env::var_os("THALAMUS_TOOL_RESULT_ERROR_SAMPLES") else {
         return;
     };
-    let directory = std::path::PathBuf::from(directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    let path = std::path::PathBuf::from(directory).join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut bytes = serde_json::to_vec_pretty(body).unwrap();
     bytes.push(b'\n');
-    std::fs::write(directory.join(name), bytes).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Record one stage of a cut case into the reader sample sets, under
+/// `THALAMUS_TOOL_RESULT_ERROR_SAMPLES` (nothing is written when it is unset):
+/// `thalamus-read-cut-v2/<name>.json`, the `session.read` page with display facts (with
+/// the cut on only), and `thalamus-display-cut-v2/<on|off>-<name>-<display|limited>.json`,
+/// the display history plain and with the display limits apps use. `name` is
+/// `<host>-<case>-<stage>`.
+pub async fn record_cut_pages(
+    runner: &super::hm::runner::Runner,
+    owner: &super::hm::runner::Binding,
+    name: &str,
+    cut: bool,
+) {
+    if std::env::var_os("THALAMUS_TOOL_RESULT_ERROR_SAMPLES").is_none() {
+        return;
+    }
+    let page = |method: &str, params: Value| {
+        let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+        async move {
+            let text = Box::pin(runner.dispatch(owner, &body))
+                .await
+                .unwrap_or_else(|refusal| panic!("{name}: refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    if cut {
+        let read = page(
+            "session.read",
+            json!({"from_ordinal": 1, "include_display_facts": true}),
+        )
+        .await;
+        record_tool_result_sample(&format!("thalamus-read-cut-v2/{name}.json"), &read);
+    }
+    let state = if cut { "on" } else { "off" };
+    let display = page("session.history", json!({"form": "display"})).await;
+    record_tool_result_sample(
+        &format!("thalamus-display-cut-v2/{state}-{name}-display.json"),
+        &display,
+    );
+    let limits = json!({"arguments_bytes": 2048, "result_bytes": 16384, "error_result_bytes": 65536});
+    let limited = page(
+        "session.history",
+        json!({"form": "display", "limits": limits}),
+    )
+    .await;
+    record_tool_result_sample(
+        &format!("thalamus-display-cut-v2/{state}-{name}-limited.json"),
+        &limited,
+    );
+}
+
+/// The provider reply of each case in the cut sample sets: `bytes` one byte over the
+/// shared byte limit, `lines` one line over the shared line limit (CRLF line ends), and
+/// `error` a failed reply over the byte limit.
+pub fn cut_case_reply(case: &str) -> Value {
+    match case {
+        "bytes" => json!({"content": [{"type": "text", "text": "x".repeat(51_201)}]}),
+        "lines" => json!({"content": [{"type": "text", "text": "a\r\n".repeat(2_001)}]}),
+        "error" => json!({"content": [{"type": "text", "text": "z".repeat(70_000)}],
+            "isError": true, "errorCode": "echo_failed"}),
+        other => panic!("no cut case {other}"),
+    }
 }
 
 /// The `system_text` item a catalog request carries, as JSON, or `None` for a tool request.

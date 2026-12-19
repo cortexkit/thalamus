@@ -1189,6 +1189,12 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::error_limit::real_claude_code_reads_a_failed_result_cut_to_its_own_limit_whole",
     "thalamus-harness-module runner::tests_claude_code_real::error_limit::real_claude_code_still_shortens_a_failed_result_one_unit_past_its_limit",
     "thalamus-harness-module runner::tests_claude_code_real::error_limit::real_claude_code_reads_a_refusal_cut_to_its_own_limit_whole",
+    "thalamus-harness-module runner::tests_claude_code_real::error_limit::real_claude_code_reads_a_refusal_no_cut_fits_as_the_fixed_text",
+    # Record the reader sample sets thalamus-read-cut-v2 and thalamus-display-cut-v2 into
+    # THALAMUS_TOOL_RESULT_ERROR_SAMPLES when that is set, with the runner's cut off and on.
+    "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_records_the_cut_sample_sets",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_records_the_cut_sample_sets",
+    "thalamus-harness-module antigravity::host::tests_real::real_antigravity_records_the_cut_sample_sets",
     # Compaction on Claude Code: the host's table of model limits held to Claude Code
     # 2.1.318's own window (as its get_context_usage control request reports it) and the
     # max_tokens its request journal records; and the runner's marker written through

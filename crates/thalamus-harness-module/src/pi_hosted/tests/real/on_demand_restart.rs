@@ -284,3 +284,108 @@ async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
     }
     hosted.shutdown().await;
 }
+
+/// Records Pi's cases of the reader sample sets `thalamus-read-cut-v2` and
+/// `thalamus-display-cut-v2` (`record_cut_pages`), with the runner's cut off and on: a
+/// session Pi starts on its first send calls `probe_no_properties`, whose reply is one
+/// of the cut cases (`cut_case_reply`), then the module restarts and the session takes
+/// one more turn. `pi-idle` restarts the module while the session is idle; `pi-busy`
+/// restarts it while a second turn is held at the model, which finishes on the same Pi
+/// after the restart before the last turn starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3; records the cut sample sets"]
+async fn real_pi_records_the_cut_sample_sets() {
+    use crate::runner::test_fakes::{cut_case_reply, record_cut_pages};
+    let model = json!({"provider": "probe", "model": "probe"});
+    for cut in [false, true] {
+        for busy in [false, true] {
+            for case in ["bytes", "error", "lines"] {
+                let host_case = format!("{}-{case}", if busy { "pi-busy" } else { "pi-idle" });
+                let mut rig = rig().await;
+                let (hosted, owner) = super::on_demand::start_sessions(&rig);
+                let runner = open_tests::runner(&rig.f);
+                if cut {
+                    runner.enable_tool_result_cut_for_test();
+                }
+                let provider = open_tests::provider(&rig.f);
+                let mut plan = open_tests::head_plan(false, false, false);
+                provider.no_argument_probes(&mut plan, "aft");
+                let key = ("aft".to_owned(), "probe_no_properties".to_owned());
+                provider
+                    .result_formats
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), "tool-result/v1".into());
+                provider
+                    .tool_replies
+                    .lock()
+                    .unwrap()
+                    .insert(key, cut_case_reply(case));
+                let turn = open_tests::went_out(
+                    &runner,
+                    &owner,
+                    &json!({"send_id": "first", "prompt": format!("NO_PROPERTIES_PROBE {case}"),
+                        "plan": plan, "model": model}),
+                )
+                .await;
+                let end = ended(&runner, &owner, &turn["run_id"], 60).await;
+                assert_eq!(end["state"], "completed", "{host_case}: {end}");
+                record_cut_pages(&runner, &owner, &format!("{host_case}-first"), cut).await;
+
+                let marker = "HOLD_TURN replay across a restart";
+                let across = if busy {
+                    let across = open_tests::went_out(
+                        &runner,
+                        &owner,
+                        &json!({"send_id": "across", "prompt": marker}),
+                    )
+                    .await;
+                    rig.requested(marker).await;
+                    Some(across)
+                } else {
+                    None
+                };
+                let reference = owner.session_ref().unwrap();
+                let generation = runner
+                    .session(&reference)
+                    .unwrap()
+                    .unwrap()
+                    .host
+                    .unwrap()
+                    .host
+                    .id
+                    .0;
+                drop(runner);
+                rig.go_away(hosted).await;
+                rig.generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let hosted = boot(&rig);
+                let runner = open_tests::runner(&rig.f);
+                if cut {
+                    runner.enable_tool_result_cut_for_test();
+                }
+                if let Some(across) = across {
+                    let host = open_tests::host(&rig.f);
+                    until("the held Pi to reopen", 60, &rig.stderr, || {
+                        host.session_generation(&generation)
+                            .is_some_and(|generation| generation.is_active())
+                    })
+                    .await;
+                    open_tests::release_held_reply(rig.mock.1);
+                    let end = ended(&runner, &owner, &across["run_id"], 60).await;
+                    assert_eq!(end["state"], "completed", "{host_case}: {end}");
+                }
+                let turn = open_tests::went_out(
+                    &runner,
+                    &owner,
+                    &json!({"send_id": "restart", "prompt": "Reply with done."}),
+                )
+                .await;
+                let end = ended(&runner, &owner, &turn["run_id"], 60).await;
+                assert_eq!(end["state"], "completed", "{host_case}: {end}");
+                record_cut_pages(&runner, &owner, &format!("{host_case}-restart"), cut).await;
+                hosted.shutdown().await;
+            }
+        }
+    }
+}
