@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod structured;
 pub(super) use structured::{carries_submit_result, refused_submits, stored_submit};
 
-const MCP_PREFIX: &str = "mcp_thalamus_";
+// The runner owns the prefix and its reader mapping, so the names the module gives the
+// agent and the names readers see come from one definition.
+use crate::neutral::antigravity::{plan_tool_name, PLAN_TOOL_PREFIX as MCP_PREFIX};
 
 pub(super) fn model_tool_name(name: &str) -> String {
     format!("{MCP_PREFIX}{name}")
@@ -19,8 +21,7 @@ pub(super) fn model_tool_name(name: &str) -> String {
 /// Whether the agent's tool name `name` is one of the plan's tools, which the agent calls
 /// through the module's MCP server, rather than one of the agent's own tools.
 pub(super) fn is_plan_tool(name: &str) -> bool {
-    name.strip_prefix(MCP_PREFIX)
-        .is_some_and(|plan| !plan.is_empty())
+    plan_tool_name(name).is_some()
 }
 
 pub(super) struct Gate {

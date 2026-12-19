@@ -30,8 +30,14 @@ impl SteerRow {
             FrameFacts::Single(frame) => facts.with_host_frame(frame),
             FrameFacts::List(frames) => facts.with_host_frames(frames),
         };
-        display::project_with_facts(profile, message, limits, &facts)
-            .map_err(|_| Refusal::transient("host display projection unavailable"))
+        let mut row = display::project_with_facts(profile, message, limits, &facts)
+            .map_err(|_| Refusal::transient("host display projection unavailable"))?;
+        // A steer's row replaces the plain display row, so it names Antigravity's plan
+        // tools by their plan names just as that row does.
+        if profile == crate::compaction::GEMINI_SERIALIZER_PROFILE {
+            entry_codec::gemini_name_plan_tools(&mut row);
+        }
+        Ok(row)
     }
 
     pub fn host_parts(row: &DisplayRow) -> Vec<HostPart> {
@@ -125,5 +131,38 @@ impl Runner {
         Ok(self.store.snapshot(session_ref, |tx| {
             SteerRow::recorded(tx, mid, candidates, list)
         })?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call_names(mut row: DisplayRow) -> Vec<String> {
+        row.tool_calls_mut().map(|call| call.name.clone()).collect()
+    }
+
+    /// A steer's row replaces the plain display row, so an Antigravity plan call in it reads
+    /// by the plan's name, as the plain row and the live tool events name it. The agent's
+    /// own tools keep their names, and the stored body keeps the agent's names.
+    #[test]
+    fn an_antigravity_steer_row_names_plan_tools_by_their_plan_names() {
+        let body = json!({"id":"step-1","kind":"model","role":"model","status":3,"parts":[
+            {"functionCall":{"id":"plan","name":"mcp_thalamus_echo","args":{}}},
+            {"functionCall":{"id":"own","name":"manage_task","args":{}}}]});
+        let before = body.clone();
+        let steer = SteerRow {
+            frames: FrameFacts::List(Vec::new()),
+            facts: SendFacts::default(),
+        };
+        let profile = crate::compaction::GEMINI_SERIALIZER_PROFILE;
+        let row = steer
+            .project(profile, &body, None)
+            .unwrap_or_else(|_| panic!("the steer row did not project"));
+        let plain = entry_codec::gemini_display_row(&body, None).unwrap();
+        assert_eq!(call_names(row), ["echo", "manage_task"]);
+        assert_eq!(call_names(plain), ["echo", "manage_task"]);
+        assert_eq!(body, before);
     }
 }

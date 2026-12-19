@@ -260,6 +260,8 @@ async fn real_antigravity_serves_each_calls_identity_and_times() {
         assert_eq!(start["schema_pin"], json!(pin), "{start}");
         assert_eq!(start["started_at"], json!(started), "{start}");
         assert_eq!(start["name"], "echo", "{start}");
+        // A running call and its landed row read by the same name.
+        assert_eq!(shown_call["name"], start["name"], "{shown}");
         let finish = event("tool_finished");
         assert_eq!(finish["mid"], json!(mid), "{finish}");
         assert_eq!(finish["call_key"], json!(key), "{finish}");
@@ -339,5 +341,131 @@ async fn real_antigravity_serves_each_calls_identity_and_times() {
             std::fs::write(dir.join(name), text + "\n").unwrap();
         }
     }
+    module.stop().await;
+}
+
+/// A reader sees each call by one name, whether it reads the running call's live start or
+/// the stored step's display row: the plan's name for a plan tool, as every other host
+/// names it, and the agent's own name for one of the agent's tools. Only those reader
+/// projections are renamed: the served `gemini-steps` bodies, their digests and the
+/// planner requests the gateway forwards keep the name the agent's model used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_names_each_call_alike_live_and_on_display() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    // The agent first calls its own `manage_task`, which the hook denies, then the plan's
+    // `echo`.
+    let run = module
+        .start_run(&binding, "tool-case", "ANTIGRAVITY_TOOL_CASE")
+        .await;
+    let mut subscription = module
+        .runner
+        .subscribe(&binding, &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let mut frames = Vec::new();
+    follow_until_finished(&module, &mut subscription, &mut frames, &run).await;
+    drop(subscription);
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let reference = binding.session_ref().unwrap();
+    let read = module.call(&binding, "session.read", json!({})).await;
+    let display = module
+        .call(&binding, "session.history", json!({"form": "display"}))
+        .await;
+    let stored = module.runner.session(&reference).unwrap().unwrap();
+    let session = module
+        .host
+        .session(&stored.key, &stored.host.unwrap().id)
+        .unwrap();
+    let journal: std::collections::BTreeMap<String, Value> = session
+        .journal
+        .page(-1)
+        .unwrap()
+        .into_iter()
+        .map(|(idx, row)| (history::mid(idx), row))
+        .collect();
+    drop(session);
+
+    // Each served body is the agent's own step under its stored digest, naming each call
+    // as the agent did.
+    let rows = read["messages"].as_array().unwrap();
+    let mut calls = Vec::new();
+    for row in rows {
+        let mid = row["mid"].as_str().unwrap();
+        assert_eq!(row["message"], journal[mid], "{mid}");
+        let entry = module
+            .runner
+            .stored_entry_by_mid(&reference, mid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entry.entry_digest,
+            super::turns::digest(&journal[mid]),
+            "{mid}"
+        );
+        for part in row["message"]["parts"].as_array().into_iter().flatten() {
+            if let Some(call) = part.get("functionCall") {
+                calls.push((
+                    mid.to_owned(),
+                    call["id"].as_str().unwrap().to_owned(),
+                    call["name"].as_str().unwrap().to_owned(),
+                ));
+            }
+        }
+    }
+    let native: Vec<_> = calls.iter().map(|(_, _, name)| name.as_str()).collect();
+    assert_eq!(native, ["manage_task", "mcp_thalamus_echo"], "{read}");
+
+    let live = tool_frames(&frames);
+    for ((mid, id, _), reader_name) in calls.iter().zip(["manage_task", "echo"]) {
+        let starts: Vec<_> = live
+            .iter()
+            .map(|frame| &frame["event"])
+            .filter(|event| event["type"] == "tool_started" && event["tool_call_id"] == *id)
+            .collect();
+        let [start] = starts.as_slice() else {
+            panic!("expected one tool_started for {id}: {live:#?}");
+        };
+        assert_eq!(start["mid"], json!(mid), "{start}");
+        let shown = display["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["mid"] == *mid)
+            .unwrap_or_else(|| panic!("no display row for {mid}: {display}"));
+        let shown_call = shown["row"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["type"] == "tool_call" && part["tool_call_id"] == *id)
+            .unwrap_or_else(|| panic!("no display call {id}: {shown}"));
+        assert_eq!(start["name"], reader_name, "{start}");
+        assert_eq!(shown_call["name"], start["name"], "{shown}");
+    }
+
+    // The gateway forwarded every call and result to the model under the agent's name.
+    let mut forwarded = std::collections::BTreeSet::new();
+    for request in planners_from(&rig, 0) {
+        for part in request["contents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
+        {
+            for key in ["functionCall", "functionResponse"] {
+                if let Some(name) = part[key]["name"].as_str() {
+                    forwarded.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    assert_eq!(
+        forwarded,
+        ["manage_task".to_owned(), "mcp_thalamus_echo".to_owned()].into()
+    );
     module.stop().await;
 }

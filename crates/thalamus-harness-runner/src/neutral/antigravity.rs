@@ -12,6 +12,25 @@ use serde_json::Value;
 
 use super::{Known, Unreadable};
 
+/// The prefix before the name of each plan tool, as the Antigravity agent and its model see
+/// it. The pinned agent names each tool of an MCP server `mcp_<server>_<tool>`, and the
+/// module serves the plan's tools from its own server named `thalamus`. The agent's stored
+/// steps, and so the served `gemini-steps` bodies and the model's requests, keep this name.
+pub const PLAN_TOOL_PREFIX: &str = "mcp_thalamus_";
+
+/// The plan's own name for the agent's tool `name` (`echo` for `mcp_thalamus_echo`), or
+/// `None` for one of the agent's own tools, which the module's MCP server never serves.
+pub fn plan_tool_name(name: &str) -> Option<&str> {
+    name.strip_prefix(PLAN_TOOL_PREFIX)
+        .filter(|plan| !plan.is_empty())
+}
+
+/// The name readers see for the agent's tool `name`: a plan tool's plan name, as every
+/// other host names it, and any other tool's name unchanged.
+pub fn reader_tool_name(name: &str) -> &str {
+    plan_tool_name(name).unwrap_or(name)
+}
+
 fn parts(value: &Value) -> impl Iterator<Item = &Value> {
     value["parts"].as_array().into_iter().flatten()
 }
@@ -149,6 +168,17 @@ pub(crate) fn entry(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn antigravity_reader_names_strip_only_the_plan_tool_prefix() {
+        assert_eq!(plan_tool_name("mcp_thalamus_echo"), Some("echo"));
+        assert_eq!(reader_tool_name("mcp_thalamus_echo"), "echo");
+        // The agent's own tools, and a bare prefix, keep their names.
+        for name in ["manage_task", "mcp_other_echo", "mcp_thalamus_", "echo"] {
+            assert_eq!(plan_tool_name(name), None, "{name}");
+            assert_eq!(reader_tool_name(name), name);
+        }
+    }
 
     #[test]
     fn antigravity_maps_a_checkpoint_and_joins_a_separate_tool_result() {

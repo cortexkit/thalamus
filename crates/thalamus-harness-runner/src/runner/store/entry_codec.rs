@@ -10,6 +10,7 @@ pub mod pi_delivery;
 mod server_fallback;
 
 pub(crate) use gemini::display_row as gemini_display_row;
+pub(crate) use gemini::name_plan_tools as gemini_name_plan_tools;
 
 pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
 pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";

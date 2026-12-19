@@ -16,12 +16,15 @@ fn calls(value: &Value) -> impl Iterator<Item = &Value> {
     parts(value).filter_map(|part| part.get("functionCall"))
 }
 
-// The prefix identifies Antigravity's private MCP server. Strip it from reader
-// projections, not from the native calls that the planner receives on replay.
-fn plan_name(name: &str) -> &str {
-    name.strip_prefix("mcp_thalamus_")
-        .filter(|name| !name.is_empty())
-        .unwrap_or(name)
+use crate::neutral::antigravity::reader_tool_name;
+
+/// Rename each plan tool call in `row`, a projection of a `gemini-steps` body, by the
+/// plan's name. Only reader projections are renamed: the stored and served bodies, and the
+/// calls the planner receives on replay, keep the name the agent's model used.
+pub(crate) fn name_plan_tools(row: &mut display::DisplayRow) {
+    for call in row.tool_calls_mut() {
+        call.name = reader_tool_name(&call.name).to_owned();
+    }
 }
 
 pub(crate) fn display_row(
@@ -29,15 +32,13 @@ pub(crate) fn display_row(
     limits: Option<&display::Limits>,
 ) -> Result<display::DisplayRow, display::ProjectionError> {
     let mut row = display::gemini_steps(value, limits)?;
-    for call in row.tool_calls_mut() {
-        call.name = plan_name(&call.name).to_owned();
-    }
+    name_plan_tools(&mut row);
     Ok(row)
 }
 
 fn tool_ref(value: &Value, call: &Value) -> Option<ToolCallRef> {
     Some(ToolCallRef {
-        name: plan_name(call["name"].as_str()?).to_owned(),
+        name: reader_tool_name(call["name"].as_str()?).to_owned(),
         input: call.get("args")?.clone(),
         call_key: Some(format!(
             "{}/{}",
