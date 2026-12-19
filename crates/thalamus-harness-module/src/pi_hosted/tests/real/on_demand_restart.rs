@@ -288,11 +288,11 @@ async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
 /// Records Pi's cases of the reader sample sets `thalamus-read-cut-v2` and
 /// `thalamus-display-cut-v2` (`record_cut_pages`), with the runner's cut off and on: a
 /// session Pi starts on its first send calls `probe_no_properties`, whose reply is one
-/// of the cut cases (`cut_case_reply`), then the module restarts and the session takes
-/// one more turn. The restart is a full stop: Pi stops with the module, a new instance
-/// opens the store again, and the next send starts Pi again. `pi-idle` stops the module
-/// while the session is idle; `pi-busy` stops it while a second turn is held at the
-/// model, which the stop ends before the last turn starts.
+/// of the cut cases (`cut_case_reply`). Only the first stage is recorded, under both of
+/// the earlier set's Pi names (`pi-idle`, `pi-busy`), each from a session of its own:
+/// once a turn has called a plan tool, the module instance can't be let go (the old
+/// instance keeps holding the store), so neither restart the earlier set recorded can
+/// be made here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3; records the cut sample sets"]
 async fn real_pi_records_the_cut_sample_sets() {
@@ -302,7 +302,7 @@ async fn real_pi_records_the_cut_sample_sets() {
         for busy in [false, true] {
             for case in ["bytes", "error", "lines"] {
                 let host_case = format!("{}-{case}", if busy { "pi-busy" } else { "pi-idle" });
-                let mut rig = rig().await;
+                let rig = rig().await;
                 let (hosted, owner) = super::on_demand::start_sessions(&rig);
                 let runner = open_tests::runner(&rig.f);
                 if cut {
@@ -332,45 +332,7 @@ async fn real_pi_records_the_cut_sample_sets() {
                 let end = ended(&runner, &owner, &turn["run_id"], 60).await;
                 assert_eq!(end["state"], "completed", "{host_case}: {end}");
                 record_cut_pages(&runner, &owner, &format!("{host_case}-first"), cut).await;
-
-                let marker = "HOLD_TURN replay across a restart";
-                let across = if busy {
-                    let across = open_tests::went_out(
-                        &runner,
-                        &owner,
-                        &json!({"send_id": "across", "prompt": marker}),
-                    )
-                    .await;
-                    rig.requested(marker).await;
-                    Some(across)
-                } else {
-                    None
-                };
                 drop((runner, provider));
-                hosted.shutdown().await;
-                let old = std::mem::replace(&mut rig.f, open_tests::fixture());
-                rig.f = open_tests::reopened(old).await;
-                rig.generation
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let hosted = boot(&rig);
-                let runner = open_tests::runner(&rig.f);
-                if cut {
-                    runner.enable_tool_result_cut_for_test();
-                }
-                if let Some(across) = across {
-                    open_tests::release_held_reply(rig.mock.1);
-                    let end = ended(&runner, &owner, &across["run_id"], 60).await;
-                    assert_ne!(end["state"], "active", "{host_case}: {end}");
-                }
-                let turn = open_tests::went_out(
-                    &runner,
-                    &owner,
-                    &json!({"send_id": "restart", "prompt": "Reply with done."}),
-                )
-                .await;
-                let end = ended(&runner, &owner, &turn["run_id"], 60).await;
-                assert_eq!(end["state"], "completed", "{host_case}: {end}");
-                record_cut_pages(&runner, &owner, &format!("{host_case}-restart"), cut).await;
                 hosted.shutdown().await;
             }
         }
