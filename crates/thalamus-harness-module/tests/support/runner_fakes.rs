@@ -417,13 +417,16 @@ pub async fn record_cut_pages(
             json!({"from_ordinal": 1, "include_display_facts": true}),
         )
         .await;
-        record_tool_result_sample(&format!("thalamus-read-cut-v2/{name}.json"), &read);
+        record_tool_result_sample(
+            &format!("thalamus-read-cut-v2/{name}.json"),
+            &scratch_paths(&read),
+        );
     }
     let state = if cut { "on" } else { "off" };
     let display = page("session.history", json!({"form": "display"})).await;
     record_tool_result_sample(
         &format!("thalamus-display-cut-v2/{state}-{name}-display.json"),
-        &display,
+        &scratch_paths(&display),
     );
     let limits = json!({"arguments_bytes": 2048, "result_bytes": 16384, "error_result_bytes": 65536});
     let limited = page(
@@ -433,8 +436,30 @@ pub async fn record_cut_pages(
     .await;
     record_tool_result_sample(
         &format!("thalamus-display-cut-v2/{state}-{name}-limited.json"),
-        &limited,
+        &scratch_paths(&limited),
     );
+}
+
+/// `page` with each test's temporary folder (`<temp dir>/.tmpXXXXXX`, which a page shows
+/// in a Pi session's working folder or a host's note naming a file) written as
+/// `/scratch`, so a recorded page holds no path of the machine it ran on.
+fn scratch_paths(page: &Value) -> Value {
+    let temp = std::env::temp_dir();
+    let prefix = format!("{}/.tmp", temp.to_string_lossy().trim_end_matches('/'));
+    let text = page.to_string();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(&prefix) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + prefix.len()..];
+        let name = after
+            .find(|ch: char| !ch.is_ascii_alphanumeric())
+            .unwrap_or(after.len());
+        out.push_str("/scratch");
+        rest = &after[name..];
+    }
+    out.push_str(rest);
+    serde_json::from_str(&out).unwrap()
 }
 
 /// The provider reply of each case in the cut sample sets: `bytes` one byte over the
