@@ -762,7 +762,8 @@ impl Runner {
 
     /// Whether the runner's index, kept current by the caller, proves that the host
     /// finished the turn of `run_id`, which a restart cut. The turn counts as finished only
-    /// when the run's newest reply comes after the cut step, is the newest message the host
+    /// when the run's newest reply is the last entry the runner kept at the cut or comes
+    /// after it, is the newest message the host
     /// stored, answers the run's newest prompt, and is a final answer (completed, or ended
     /// with an error the host reported), and every tool call of the run has its result.
     /// Then the run stops waiting, nothing is offered to the host, and the next observation
@@ -1051,9 +1052,11 @@ struct FinishedCandidate {
 }
 
 /// [`FinishedCandidate`] for `run`, cut at `restart`, from the runner's index alone, or
-/// the reason the index already rules a finished turn out. The run's newest reply must
-/// come after the cut step and after the run's newest prompt, and be the newest message
-/// the host stored, with no later entry of any run. The run must have no tool call
+/// the reason the index already rules a finished turn out. The run's newest reply must be
+/// the cut's last kept entry or come after it, come after the run's newest prompt, and be
+/// the newest message the host stored, with no later entry of any run. The cut's last
+/// kept entry can itself be the final answer: the runner may have taken it in, and the
+/// crash came before an observation ended the run. The run must have no tool call
 /// without its result. A reply the restart left out (`excluded_message_ids`) proves
 /// nothing.
 fn finished_reply_after_cut(
@@ -1082,7 +1085,7 @@ fn finished_reply_after_cut(
     let Some(mut entry) = tx.last_assistant_index_of_run(lineage, &run.run_id)? else {
         return Ok(Err("no_reply"));
     };
-    if entry.origin != "host" || entry.ordinal <= cut {
+    if entry.origin != "host" || entry.ordinal < cut {
         return Ok(Err("no_reply_after_cut"));
     }
     if tx.newest_host_mid(lineage)?.as_deref() != Some(entry.mid.as_str())
@@ -1836,6 +1839,49 @@ mod tests {
             .unwrap();
         assert_eq!(result["state"], "completed", "{result}");
         assert_eq!(result["final_message"]["mid"], "final-reply", "{result}");
+    }
+
+    /// The runner had already taken in the host's final answer when the crash came, but no
+    /// observation had ended the run yet: the cut's last kept entry is that answer. The run
+    /// ends `completed` with it, and the host is never asked to resume the turn.
+    #[tokio::test]
+    async fn a_final_answer_the_runner_took_in_before_the_cut_ends_the_run_completed() {
+        let f = fixture();
+        f.host.restart_waits_for_step.store(true, Ordering::SeqCst);
+        let (binding, reference, run) = started(&f).await;
+        f.host.push(json!({"id": "step-1", "type": "assistant",
+            "time": {"created": 1_000, "completed": 1_001}, "finish": "tool-calls",
+            "content": [{"type": "tool", "id": "call_1", "name": "read", "state": {
+                "status": "completed", "input": {"filePath": "/x"},
+                "content": [{"type": "text", "text": "ok"}]}}]}));
+        f.host.push(json!({"id": "final-reply", "type": "assistant",
+            "time": {"created": 1_002, "completed": 1_003}, "finish": "stop",
+            "content": [{"type": "text", "text": "the final answer"}]}));
+        f.runner.catch_up(&reference).await;
+        f.host.stop_turn(&f.host.only());
+        f.runner
+            .seal_session_restart(&reference, "host_exited")
+            .await
+            .unwrap();
+        let through = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                let run = tx.live_runs::<RunRecord>()?.pop().unwrap();
+                Ok(run.restart.unwrap().through)
+            })
+            .unwrap();
+        assert_eq!(through.as_deref(), Some("final-reply"));
+        assert!(!offer_restart(&f, &reference).await);
+        assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 0);
+        f.observe(&reference).await;
+        let result = f
+            .call(&binding, "run.result", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "completed", "{result}");
+        assert_eq!(result["final_message"]["mid"], "final-reply", "{result}");
+        assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 0);
     }
 
     /// The host's turn ended with an error it stored before the cut. The run ends with

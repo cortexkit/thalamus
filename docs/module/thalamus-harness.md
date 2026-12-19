@@ -386,4 +386,4 @@ If the relay can't open, OpenCode 2 and Pi still start but their auth plugins ca
 
 ### A run shows as waiting after a restart
 
-A run cut by a restart waits with reason `restart` until the module and its host are back, then continues its cut step. If the host had already finished the turn before the cut (its stored history holds the turn's final answer or its error after the cut step), the run ends from that history instead, and the host is sent nothing. It ends `interrupted` when a tool call was in flight, when the same step was cut three times (`restart_loop`), or after an hour (`restart_expired`).
+A run cut by a restart waits with reason `restart` until the module and its host are back, then continues its cut step. If the host had already finished the turn before the cut (the run's newest reply in the host's stored history is the turn's final answer or its error, with nothing after it), the run ends from that history instead, and the host is sent nothing. It ends `interrupted` when a tool call was in flight, when the same step was cut three times (`restart_loop`), or after an hour (`restart_expired`).

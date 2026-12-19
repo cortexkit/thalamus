@@ -762,14 +762,15 @@ continues. `run.status` and `session.head` show `awaits {party: "runner", reason
 cut step from the stored history, leaving out the half-written reply.
 
 The host may have finished the turn before the cut, with the runner stopped before it
-read the end. So before the runner first offers the resume, it reads what the host
-stored since its last look. The turn counts as finished when, after the cut step, the
-host stored the run's final answer, or a reply ending the turn with an error the host
-reported, with no message after it and every tool call of the run answered. A host that
-retries a failed reply within its turn must also report that the turn failed. Then
-nothing is sent to the host. The run ends from that history, as it would have ended
-without the restart: `completed`, or `error` with the host's error. A history that
-doesn't prove the turn finished, or can't be read, resumes the cut step.
+ended the run. So before the resume is sent, the runner reads what the host stored
+since its last look. The turn counts as finished when the run's newest reply is the
+run's final answer, or a reply ending the turn with an error the host reported, with
+no message after it and every tool call of the run answered. That reply may be one the
+runner took in before the cut or one the host stored after it. A host that retries a
+failed reply within its turn must also report that the turn failed. Then nothing is
+sent to the host. The run ends from that history, as it would have ended without the
+restart: `completed`, or `error` with the host's error. A history that doesn't prove
+the turn finished, or can't be read, resumes the cut step.
 
 On an accepting daemon shutdown, the runner gives a tool call it dispatched but
 could not finish an `outcome_unknown` result: the call may have run. If the host
