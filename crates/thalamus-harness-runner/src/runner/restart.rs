@@ -737,7 +737,12 @@ impl Runner {
         } = candidate;
         let mid = entry.mid.clone();
         let filled = match self
-            .fill_bodies_unlocked(reference, guard, vec![entry], read.map(|read| read.cached()))
+            .fill_bodies_unlocked(
+                reference,
+                guard,
+                vec![entry],
+                read.map(|read| read.cached()),
+            )
             .await?
         {
             Ok(mut filled) => filled.pop(),
@@ -763,30 +768,30 @@ impl Runner {
         if !row.tool_calls.is_empty() {
             return Ok(false);
         }
-        let finished = match super::read::outcome(&[&*row], cancel_requested, latest_user.as_deref())
-        {
-            Some((state, _)) if state == "completed" => true,
-            // A host that retries a failed reply within its turn may still have been
-            // retrying when the restart cut it: only its own report that the turn failed
-            // proves the turn over.
-            Some((state, _)) if state == "error" && host.retries_failed_replies() => {
-                let reported = if !host.reports_turn_endings() {
-                    None
-                } else if host.turn_endings_local() {
-                    host.local_turn_ending(key, native, &deliveries, latest_user.as_deref())
-                } else {
-                    self.session_io(
-                        reference,
-                        guard,
-                        host.turn_ending(key, native, &deliveries, latest_user.as_deref()),
-                    )
-                    .await?
-                };
-                matches!(reported, Some(super::host::TurnEnding::Failed(_)))
-            }
-            Some((state, _)) => state == "error",
-            None => false,
-        };
+        let finished =
+            match super::read::outcome(&[&*row], cancel_requested, latest_user.as_deref()) {
+                Some((state, _)) if state == "completed" => true,
+                // A host that retries a failed reply within its turn may still have been
+                // retrying when the restart cut it: only its own report that the turn failed
+                // proves the turn over.
+                Some((state, _)) if state == "error" && host.retries_failed_replies() => {
+                    let reported = if !host.reports_turn_endings() {
+                        None
+                    } else if host.turn_endings_local() {
+                        host.local_turn_ending(key, native, &deliveries, latest_user.as_deref())
+                    } else {
+                        self.session_io(
+                            reference,
+                            guard,
+                            host.turn_ending(key, native, &deliveries, latest_user.as_deref()),
+                        )
+                        .await?
+                    };
+                    matches!(reported, Some(super::host::TurnEnding::Failed(_)))
+                }
+                Some((state, _)) => state == "error",
+                None => false,
+            };
         if !finished {
             return Ok(false);
         }
@@ -1725,7 +1730,7 @@ mod tests {
 
         let unreported = fixture();
         unreported.host.retries_failed.store(true, Ordering::SeqCst);
-        let (_, reference, _) = cut_after_a_tool_step(&unreported, &[failed.clone()]).await;
+        let (_, reference, _) = cut_after_a_tool_step(&unreported, std::slice::from_ref(&failed)).await;
         assert!(offer_restart(&unreported, &reference).await);
         assert_eq!(unreported.host.restart_offers.load(Ordering::SeqCst), 1);
 
