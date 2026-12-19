@@ -2531,10 +2531,12 @@ mod live {
     }
 
     /// How one reply's text reached the live lane: the text fragments OpenCode 2's event
-    /// stream carried, how many became live frames, in how many takes of the queue they
-    /// came, and how far apart the first and last arrived.
+    /// stream carried, how many became live frames, how often OpenCode 2 replaced the
+    /// reply's content while it streamed (which forgets every fragment's position), in how
+    /// many takes of the queue they came, and how far apart the first and last arrived.
     pub(super) struct Streamed {
         fragments: u64,
+        replaced: u64,
         framed: u64,
         bytes: usize,
         takes: u64,
@@ -2542,9 +2544,6 @@ mod live {
         last: std::time::Instant,
     }
 
-    /// Count `events`' text fragments per reply, and log each reply's count once its step
-    /// ends, so live text that reaches readers in one piece can be told apart from a host
-    /// that sent it in one piece.
     fn note_streamed(
         native: &str,
         streamed: &mut HashMap<String, Streamed>,
@@ -2557,21 +2556,31 @@ mod live {
             let Some(mid) = event["data"]["assistantMessageID"].as_str() else {
                 continue;
             };
-            if event["type"] == "session.text.delta" {
-                let reply = streamed.entry(mid.to_owned()).or_insert(Streamed {
-                    fragments: 0,
-                    framed: 0,
-                    bytes: 0,
-                    takes: 0,
-                    first: now,
-                    last: now,
-                });
-                reply.fragments += 1;
-                reply.bytes += event["data"]["delta"].as_str().map_or(0, str::len);
-                reply.last = now;
-                if taken.insert(mid.to_owned()) {
-                    reply.takes += 1;
-                }
+            let kind = event["type"].as_str();
+            if !matches!(
+                kind,
+                Some("session.text.delta" | "session.message.content.updated")
+            ) {
+                continue;
+            }
+            let reply = streamed.entry(mid.to_owned()).or_insert(Streamed {
+                fragments: 0,
+                replaced: 0,
+                framed: 0,
+                bytes: 0,
+                takes: 0,
+                first: now,
+                last: now,
+            });
+            if kind == Some("session.message.content.updated") {
+                reply.replaced += 1;
+                continue;
+            }
+            reply.fragments += 1;
+            reply.bytes += event["data"]["delta"].as_str().map_or(0, str::len);
+            reply.last = now;
+            if taken.insert(mid.to_owned()) {
+                reply.takes += 1;
             }
         }
         for frame in batch {
@@ -2595,7 +2604,7 @@ mod live {
             if let Some(reply) = streamed.remove(mid) {
                 tracing::info!(target: "opencode2", session = %native, mid,
                     fragments = reply.fragments, framed = reply.framed,
-                    bytes = reply.bytes, takes = reply.takes,
+                    replaced = reply.replaced, bytes = reply.bytes, takes = reply.takes,
                     span_ms = reply.last.duration_since(reply.first).as_millis() as u64,
                     "a reply's live text reached the runner");
             }
