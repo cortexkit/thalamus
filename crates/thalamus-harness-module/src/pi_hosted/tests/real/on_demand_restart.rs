@@ -288,11 +288,12 @@ async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
 /// Records Pi's cases of the reader sample sets `thalamus-read-cut-v2` and
 /// `thalamus-display-cut-v2` (`record_cut_pages`), with the runner's cut off and on: a
 /// session Pi starts on its first send calls `probe_no_properties`, whose reply is one
-/// of the cut cases (`cut_case_reply`). Only the first stage is recorded, under both of
-/// the earlier set's Pi names (`pi-idle`, `pi-busy`), each from a session of its own:
-/// once a turn has called a plan tool, the module instance can't be let go (the old
-/// instance keeps holding the store), so neither restart the earlier set recorded can
-/// be made here.
+/// of the cut cases (`cut_case_reply`). Only the first stage is recorded, under both Pi
+/// names of `thalamus-read-cut-v1` and `thalamus-display-cut-v1` (`pi-idle`, `pi-busy`),
+/// each from a session of its own. Those v1 sets also restarted the module after the
+/// turn, while the session was idle (`pi-idle`) or held a second turn (`pi-busy`). Neither
+/// restart can be made here: once a turn has called a plan tool, the module instance
+/// can't be let go (the old instance keeps holding the store).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3; records the cut sample sets"]
 async fn real_pi_records_the_cut_sample_sets() {
