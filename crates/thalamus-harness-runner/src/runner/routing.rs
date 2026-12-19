@@ -390,6 +390,29 @@ impl Runner {
         .admission
     }
 
+    /// The run error routing's answer gives `run` after routing refused its model request
+    /// an account and the caller sent nothing ([`Self::admit_gateway_account`] withholds
+    /// such a request): the llm-runner contract's mapping of the refusal
+    /// (`account_limit_exhausted` for an exhausted pool, say, with routing's code and
+    /// wait). A gateway that ends the run's turn itself ends it with this error. `None`
+    /// when routing's latest answer for the run was no such refusal.
+    pub fn withheld_refusal_error(
+        &self,
+        session: &str,
+        run: &str,
+    ) -> Option<cortexkit_role_llm_runner::run::RunError> {
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        match relay.account_wait(session, run)? {
+            event @ crate::routing::AccountEvent::Refused { .. } => Some(event.run_error()),
+            _ => None,
+        }
+    }
+
     /// Select the account for a Claude Code main-thread step. The digest binds a
     /// resumed routing grant but is not part of the routing request. The verdict
     /// belongs to the later spend gate, which knows which lease was actually picked.

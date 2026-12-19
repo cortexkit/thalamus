@@ -1100,6 +1100,44 @@ async fn read_end(
     (status, head)
 }
 
+/// A gateway that asks routing for each run's account and withholds a refused request
+/// (Antigravity's) ends the run's turn itself, with the error routing's answer builds: the
+/// same mapping a run that ended on its host's error is given. A refusal the request went
+/// out despite, or no refusal at all, builds nothing.
+#[tokio::test]
+async fn a_gateway_refusal_builds_the_runs_error_from_routings_answer() {
+    let (f, _binding, session, fake) = started(false).await;
+    let run = f.runner.active_run_id(&session).unwrap();
+    assert!(f.runner.withheld_refusal_error(&session, &run).is_none());
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted",
+        "detail": {"retry_after_s": 120, "limit_window": "seven_day"}}));
+    let admission = f
+        .runner
+        .admit_gateway_account(&session, "anthropic", "opus")
+        .await;
+    assert!(matches!(admission, Admission::Refused(_)), "{admission:?}");
+    let error = f
+        .runner
+        .withheld_refusal_error(&session, &run)
+        .expect("routing's refusal builds the run's error");
+    assert_eq!(
+        serde_json::to_value(&error).unwrap(),
+        json!({"class": "transient",
+            "message": "the account's usage limit is reached; continue the work once it resets",
+            "provider_code": "account_limit_exhausted", "retry_after_secs": 120.0,
+            "routing_code": "account_pool_exhausted", "limit_window": "seven_day"})
+    );
+    refuse(
+        &f,
+        &fake,
+        &session,
+        json!({"code": "account_pool_exhausted"}),
+        false,
+    )
+    .await;
+    assert!(f.runner.withheld_refusal_error(&session, &run).is_none());
+}
+
 /// A run whose request routing refused an account, and which the host then failed for
 /// want of one, ends with routing's answer as its error, never the host's text: the
 /// mapped code, routing's code verbatim, routing's wait and the usage limit it named.
