@@ -21,20 +21,9 @@ fn prepare_on_demand_agent(rig: &Rig) -> PathBuf {
             "contextWindow": 32768, "maxTokens": 1024, "reasoning": false}]
     });
     std::fs::write(agent.join("models.json"), models.to_string()).unwrap();
-
-    // The package asks for consent interactively. Seed only that flag so the package
-    // still has to find the test key in the vault listing and write the placeholder.
-    let state = agent.join("claustrum-auth");
-    let mut directory = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
-    directory.create(&state).unwrap();
-    std::fs::write(
-        state.join("pi-activation.json"),
-        json!({"version": 1, "providers": {"deepseek": {"consented": true, "released": false}}})
-            .to_string(),
-    )
-    .unwrap();
+    // No consent is seeded. On a Thalamus-hosted Pi, claustrum-auth 0.6 and later take
+    // the vault grant as consent when the provider's auth.json slot is empty, so the
+    // package must find the test key in the vault listing and write its placeholder.
     agent
 }
 
@@ -445,19 +434,28 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
         .is_empty());
     let serves = &answer["serves"];
     let roster = serves["harnesses"]["pi"].as_array().unwrap();
+    // DeepSeek has a vault key and an empty auth.json slot and no seeded consent. On a
+    // Thalamus-hosted Pi, claustrum-auth 0.6 and later take the vault grant as consent
+    // for an empty slot, so Pi can run DeepSeek requests without a person's step.
     assert_eq!(
         roster
             .iter()
             .map(|entry| entry["provider"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["anthropic", "google", "openai"]
+        ["anthropic", "deepseek", "google", "openai"],
+        "{roster:?}"
     );
     assert_eq!(roster[0]["models"], "all");
+    // This test seeds no models.json, so DeepSeek's models are Pi's own catalog entries.
     assert!(roster[1]["models"]
         .as_array()
         .unwrap()
-        .contains(&json!("antigravity-gemini-4-carbon")));
+        .contains(&json!("deepseek-v4-pro")));
     assert!(roster[2]["models"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("antigravity-gemini-4-carbon")));
+    assert!(roster[3]["models"]
         .as_array()
         .unwrap()
         .contains(&json!("gpt-5.6-luna")));
@@ -655,17 +653,9 @@ async fn real_hosted_pi_runs_google_models_on_claustrums_google_platform_provide
     let mock = Mock::start_script(&upstream);
     let rig = rig_with_commit("012345678".into()).await;
     std::fs::remove_file(rig.home.join(".pi/agent/settings.json")).unwrap();
-    // claustrum-auth asks for consent before it serves an API key. Seed only that flag,
-    // so the package still has to find the key in its vault share.
-    let state = agent_folder(&rig.data, "demo").join("claustrum-auth");
-    std::fs::create_dir_all(&state).unwrap();
-    let consent = json!({"consented": true, "released": false});
-    std::fs::write(
-        state.join("pi-activation.json"),
-        json!({"version": 1, "providers": {"google": consent, "google-platform": consent}})
-            .to_string(),
-    )
-    .unwrap();
+    // No consent is seeded: the head's auth.json has no google or google-platform entry,
+    // and on a Thalamus-hosted Pi claustrum-auth 0.6 and later take the vault grant as
+    // consent for an empty slot. The package still has to find the key in its vault share.
 
     let vault = StandIn::new();
     receipt(&vault, GEMINI, GEMINI_KEY);

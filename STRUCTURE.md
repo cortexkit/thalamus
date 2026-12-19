@@ -148,8 +148,8 @@ stand-in model. Each needs its pinned version:
   ```sh
   auth_dir=$(mktemp -d)
   npm install --ignore-scripts --no-audit --no-fund --prefix "$auth_dir" \
-    @earendil-works/pi-coding-agent@1.10.0 @cortexkit/pi-anthropic-auth@2.24.1 \
-    @cortexkit/pi-openai-auth@1.28.2 @cortexkit/pi-claustrum-auth@0.5.6 \
+    @earendil-works/pi-coding-agent@1.10.0 @cortexkit/pi-anthropic-auth@2.26.0 \
+    @cortexkit/pi-openai-auth@1.28.4 @cortexkit/pi-claustrum-auth@0.6.3 \
     @cortexkit/pi-antigravity-auth@3.2.14
   export THALAMUS_TEST_PI_AUTH_PACKAGES="$auth_dir/node_modules/@cortexkit"
   ```
