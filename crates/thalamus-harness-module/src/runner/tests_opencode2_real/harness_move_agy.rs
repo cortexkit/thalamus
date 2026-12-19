@@ -212,7 +212,7 @@ pub(super) async fn move_and_continue(
     let translate = json!({"method":harness_move::TRANSLATE,"params":{
         "session_ref":source_ref,"to":"antigravity","through_mid":newest,"model":target,
     }});
-    let (moved, list) = app_translate(&runner, &source, &translate).await;
+    let (moved, list) = app_translate(runner, source, &translate).await;
     let native = moved["session_id_new"].as_str().unwrap().to_owned();
     uuid::Uuid::parse_str(&native).expect("an Antigravity conversation is named by a UUID");
     assert_eq!(
@@ -229,14 +229,14 @@ pub(super) async fn move_and_continue(
         assert_eq!(*mid, format!("step-{index}"), "{list}");
     }
     assert_eq!(list["newest"]["ordinal"], numbered.len() as u64);
-    app_install(&runner, &source, &native, &list).await;
+    app_install(runner, source, &native, &list).await;
 
     let mut destination = source.clone();
     destination.identity = BindIdentity::new("antigravity", &native);
     let destination_ref = destination.session_ref().unwrap();
     assert_eq!(moved["session_ref_new"], destination_ref);
     let started = call(
-        &runner,
+        runner,
         &destination,
         "harness.host_start",
         json!({"plan":plan,"send_id":"dest-start","model":target}),
@@ -245,7 +245,7 @@ pub(super) async fn move_and_continue(
     .unwrap();
     assert_eq!(started["started"], true, "{started}");
     call(
-        &runner,
+        runner,
         &destination,
         "session.adopt",
         json!({"plan":plan,"send_id":"dest-adopt"}),
@@ -260,7 +260,7 @@ pub(super) async fn move_and_continue(
         .collect();
     assert_eq!(indexed, numbered, "{index:?}");
     let read = call(
-        &runner,
+        runner,
         &destination,
         "session.read",
         json!({"from_ordinal":numbered.len(),"limit":1}),
@@ -281,7 +281,7 @@ pub(super) async fn move_and_continue(
     let run = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let accepted = call(
-                &runner,
+                runner,
                 &destination,
                 "session.send",
                 json!({"send_id":"after-move","prompt":AFTER}),
@@ -297,7 +297,7 @@ pub(super) async fn move_and_continue(
     })
     .await
     .expect("the send after the move never named its run");
-    let status = crate::runner::tests::settle(&runner, &destination, &run, 60).await;
+    let status = crate::runner::tests::settle(runner, &destination, &run, 60).await;
     assert_eq!(status["state"], "completed", "{status}");
     let requests: Vec<Value> = std::fs::read_to_string(out.join("requests.jsonl"))
         .unwrap()
