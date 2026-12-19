@@ -86,12 +86,13 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
 }
 
 #[test]
-fn antigravity_describe_declares_history_display_read_facts_and_app_readers() {
+fn antigravity_describe_declares_its_reader_groups() {
     let value = serde_json::to_value(describe_antigravity_contract()).unwrap();
     let describe = check_describe(&value).expect("Antigravity describe is valid");
     assert!(describe.declares(groups::HISTORY_DISPLAY));
     assert!(describe.declares(groups::READ_DISPLAY_FACTS));
     assert!(describe.declares(groups::APP_READERS));
+    assert!(describe.declares(groups::CALL_IDENTITY));
     assert!(!describe.declares(groups::SEND_IDS));
 }
 
