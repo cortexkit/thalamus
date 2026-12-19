@@ -664,16 +664,17 @@ impl Runner {
     }
 
     /// Before the first resume prompt is offered for a run a restart cut, check whether the
-    /// host had already finished the run's turn. A crash can stop the runner after the host
-    /// took a tool result but before the runner took in the final answer the host wrote
+    /// host had already finished the run's turn. A crash can stop the runner after it took
+    /// in the host's final answer but before an observation ended the run, or after the
+    /// host took a tool result but before the runner took in the answer the host wrote
     /// next. Resuming that turn would start one more turn that nobody asked for.
     ///
-    /// The host is asked for what it stored since the runner last looked
-    /// ([`super::host::Host::catch_up`], which reads only the messages after the newest one
-    /// the runner holds), and [`Self::end_proven_finished_turn`] judges the result. A host
-    /// that can't be read yet (a server still starting after the restart) brings nothing
-    /// in here; OpenCode 2 checks again right before it posts its resume prompt
-    /// ([`Self::end_finished_cut_turn`]). Answers whether the run stopped waiting.
+    /// This check reads only what the runner's index already holds, and
+    /// [`Self::end_proven_finished_turn`] judges it. It asks the host for nothing new, so
+    /// the offer that follows reaches the host just as it did before this check existed. A
+    /// host that can bring in what it stored since does so where it posts its resume
+    /// prompt, and asks again there (OpenCode 2, [`Self::end_finished_cut_turn`]). Answers
+    /// whether the run stopped waiting.
     async fn end_turn_finished_before_cut(
         &self,
         reference: &str,
@@ -697,14 +698,6 @@ impl Runner {
         let Some(run_id) = waiting else {
             return Ok(false);
         };
-        let caught_up = self
-            .session_io_host(reference, guard, host.catch_up(key, native))
-            .await?;
-        if let Err(error) = caught_up {
-            tracing::info!(target: "runner", session = %reference, run = %run_id, %error,
-                "the host's history after a restart's cut couldn't be read; the cut step resumes");
-            return Ok(false);
-        }
         self.end_proven_finished_turn(reference, guard, key, native, host, &run_id, None)
             .await
     }
@@ -1674,7 +1667,8 @@ mod tests {
 
     /// A run whose first step called a tool and got its result, both taken in by the
     /// runner, then cut by a restart that stopped its host. `after_cut` are the rows the
-    /// host stored after that step, before it stopped, which the runner hasn't read.
+    /// host stored after that step, before it stopped, which the runner takes in only once
+    /// the run waits.
     async fn cut_after_a_tool_step(
         f: &Fixture,
         after_cut: &[Value],
@@ -1696,6 +1690,9 @@ mod tests {
             .await
             .unwrap();
         assert!(f.runner.waits_for_restart(&reference).unwrap());
+        // The rows the host stored after the cut step reach the runner while the run
+        // waits, as an OpenCode 2 driver pass over the replacement server brings them in.
+        f.runner.catch_up(&reference).await;
         let through = f
             .runner
             .store
