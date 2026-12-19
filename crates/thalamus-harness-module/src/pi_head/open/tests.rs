@@ -447,6 +447,42 @@ async fn tools_execute_after_restart_keeps_reading_a_delayed_held_result() {
     );
 }
 
+/// A module instance whose head ran plan tool calls is let go as soon as it stops: once a
+/// call's answer is out, nothing of the call keeps the runner, and with it the store, while
+/// the answer waits for the host to collect it. A new instance in the same process then
+/// opens the store again, as the hosted Pi rigs' restarts do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_that_ran_plan_tool_calls_lets_its_store_go_when_it_stops() {
+    let f = fixture();
+    let token = open(&f, "pi-one").await["session_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"RAN"}]}),
+    );
+    // Pi names each call by a durable key; a call without one is known by its id alone.
+    for (id, key) in [("keyed", Some("message/keyed")), ("unkeyed", None)] {
+        let mut call = json!({"protocol_version":4, "session_id":"pi-one",
+            "request_id":uuid::Uuid::new_v4(), "call_id":id, "tool":"bash",
+            "args":{"command":"true"}});
+        if let Some(key) = key {
+            call["call_key"] = json!(key);
+        }
+        let (status, answer) = f
+            .endpoint
+            .exchange(&token, shim_v4::PI_TOOLS_EXECUTE, call)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    }
+    let before = epoch(&f);
+    // Waits for the old instance's last store handle, and fails if it outlives the wait.
+    let f = reopened(f).await;
+    assert!(epoch(&f) > before);
+}
+
 fn fixture_with(
     serve: impl FnOnce(fakes::ProviderHandle) -> Arc<dyn crate::native_tools::Provider>,
 ) -> Fixture {

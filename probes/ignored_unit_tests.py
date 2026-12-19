@@ -314,6 +314,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence",
     "thalamus-harness-module pi_hosted::tests::real::restart_execute::real_hosted_pi_a_cut_execute_does_not_run_before_the_resumed_step",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_turn_survives_module_restart",
+    # After a turn that called a plan tool, the old instance lets its store go at once.
+    "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_tool_turn_survives_module_restart",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_roots_and_payer_rows_survive_reattach",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_send_started_call_joins_its_journal_dispatch",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_starts_from_a_worker_plan",

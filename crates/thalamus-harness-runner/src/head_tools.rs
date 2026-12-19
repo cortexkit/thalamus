@@ -54,6 +54,30 @@ struct RunningCall {
     cancelled: Arc<Mutex<bool>>,
 }
 
+/// Forget call `key`'s answer in `running` after [`UNCOLLECTED`], unless the key names a
+/// newer call by then. The wait runs on a task of its own that holds only the running
+/// calls and the answer's sender. The task that ran the call ends once its answer is out,
+/// and with it its hold on the runner (directly, through the transport and through the
+/// notice target) and on the call's lane and its provider routes: a module instance that
+/// stops is let go at once, not [`UNCOLLECTED`] after its last plan tool call, so its
+/// store can be opened again in the same process.
+fn forget_uncollected_call(
+    running: Running,
+    key: (String, String),
+    settled: tokio::sync::watch::Sender<Option<Value>>,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(UNCOLLECTED).await;
+        let mut running = running.lock().unwrap();
+        if running
+            .get(&key)
+            .is_some_and(|current| current.answer.same_channel(&settled.subscribe()))
+        {
+            running.remove(&key);
+        }
+    });
+}
+
 /// The lane each call sent to its provider runs in, by native session id and the key the
 /// provider was sent, while the call runs. A stop reaches the call through the lane that
 /// holds it, even after a plan change replaced the session's lane.
@@ -750,14 +774,7 @@ impl HeadTools {
             dispatch_guard.finished(known, false);
             // The host collects the answer with its next request; one it never asks for
             // again is dropped after a while, unless the key now names a newer call.
-            tokio::time::sleep(UNCOLLECTED).await;
-            let mut running = running.lock().unwrap();
-            if running
-                .get(&forget)
-                .is_some_and(|current| current.answer.same_channel(&settled.subscribe()))
-            {
-                running.remove(&forget);
-            }
+            forget_uncollected_call(running, forget, settled);
         });
         Ok(self.settle(running_key, answer).await)
     }

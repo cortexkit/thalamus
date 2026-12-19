@@ -119,6 +119,80 @@ async fn real_pi_session_turn_survives_module_restart() {
     hosted.shutdown().await;
 }
 
+/// [`real_pi_session_turn_survives_module_restart`] after a turn that called a plan tool
+/// (`probe_no_properties` on `aft`): the instance that ran the call is let go at once, so
+/// the next instance opens the store again (`open_tests::reopened` waits for the old
+/// instance's last store handle), and the session takes another turn under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_session_tool_turn_survives_module_restart() {
+    let mut rig = rig().await;
+    assert_eq!(
+        run(args(&[
+            "remove",
+            "--data",
+            rig.data.to_str().unwrap(),
+            "--name",
+            "demo"
+        ])),
+        0
+    );
+    let agent = crate::pi_hosted::sessions::prepare_agent(&rig.data, None).unwrap();
+    std::fs::write(
+        agent.join("models.json"),
+        probe_models(rig.mock.1).to_string(),
+    )
+    .unwrap();
+    std::fs::write(agent.join("settings.json"), json!({
+        "defaultProvider":"probe", "defaultModel":"probe", "compaction":{"enabled":false}, "cacheWarming":"off"
+    }).to_string()).unwrap();
+    let mut owner = crate::runner::stand_in::owner();
+    owner.identity.harness = "pi".into();
+    owner.identity.session = "on-demand-tool-restart-worker".into();
+    owner.set_folder(rig.data.parent().unwrap().join("work"));
+    let hosted = boot(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let provider = open_tests::provider(&rig.f);
+    let mut plan = open_tests::head_plan(false, false, false);
+    provider.no_argument_probes(&mut plan, "aft");
+    let turn = open_tests::went_out(
+        &runner,
+        &owner,
+        &json!({"send_id": "tool", "prompt": "NO_PROPERTIES_PROBE before a restart",
+            "plan": plan, "model": {"provider": "probe", "model": "probe"}}),
+    )
+    .await;
+    let end = ended(&runner, &owner, &turn["run_id"], 60).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    assert!(
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(module, body)| module == "aft" && body["name"] == "probe_no_properties"),
+        "the turn called no plan tool"
+    );
+    let epoch = open_tests::epoch(&rig.f);
+    drop((runner, provider));
+
+    rig.go_away(hosted).await;
+    assert!(open_tests::epoch(&rig.f) > epoch);
+    rig.generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let hosted = boot(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let turn = open_tests::went_out(
+        &runner,
+        &owner,
+        &json!({"send_id": "after", "prompt": "Reply with done."}),
+    )
+    .await;
+    let end = ended(&runner, &owner, &turn["run_id"], 60).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    hosted.shutdown().await;
+}
+
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -291,9 +365,9 @@ async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
 /// of the cut cases (`cut_case_reply`). Only the first stage is recorded, under both Pi
 /// names of `thalamus-read-cut-v1` and `thalamus-display-cut-v1` (`pi-idle`, `pi-busy`),
 /// each from a session of its own. Those v1 sets also restarted the module after the
-/// turn, while the session was idle (`pi-idle`) or held a second turn (`pi-busy`). Neither
-/// restart can be made here: once a turn has called a plan tool, the module instance
-/// can't be let go (the old instance keeps holding the store).
+/// turn, while the session was idle (`pi-idle`) or held a second turn (`pi-busy`); the
+/// published v2 sets hold no restart stage, so none is made here. The restart after a plan
+/// tool turn is checked by `real_pi_session_tool_turn_survives_module_restart`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3; records the cut sample sets"]
 async fn real_pi_records_the_cut_sample_sets() {

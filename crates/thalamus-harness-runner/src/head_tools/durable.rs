@@ -437,6 +437,30 @@ struct Sending {
     pure: bool,
 }
 
+/// Forget keyed call `map_key`'s answer after [`UNCOLLECTED`], unless the key names a
+/// newer call by then. The wait runs on a task of its own that holds only the keyed calls
+/// and the answer's sender. The task that sent the call ends once its answer is out, and
+/// with it its hold on the runner (directly, through the transport, the call's record log
+/// and its notice target) and on the call's lane and its provider routes: a module
+/// instance that stops is let go at once, not [`UNCOLLECTED`] after its last plan tool
+/// call, so its store can be opened again in the same process.
+fn forget_keyed_answer(
+    keyed: Keyed,
+    map_key: (String, String),
+    settled: watch::Sender<Option<Value>>,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(UNCOLLECTED).await;
+        let mut keyed = keyed.lock().unwrap();
+        if keyed
+            .get(&map_key)
+            .is_some_and(|current| current.answer.same_channel(&settled.subscribe()))
+        {
+            keyed.remove(&map_key);
+        }
+    });
+}
+
 /// How sending a lost call again went.
 enum Resend {
     /// Sent, or settled from a result its provider kept: the sender given carries its
@@ -959,11 +983,10 @@ impl HeadTools {
                     {
                         // The provider kept the earlier sending's result after all: it is
                         // the call's outcome, and the call isn't sent again.
-                        *prior_outcome.lock().unwrap() =
-                            Some(result.intake(Policy::with(
-                                *prior_format,
-                                runner.cut_settings(&sent.reference),
-                            )));
+                        *prior_outcome.lock().unwrap() = Some(result.intake(Policy::with(
+                            *prior_format,
+                            runner.cut_settings(&sent.reference),
+                        )));
                         return Err(());
                     }
                 }
@@ -1175,14 +1198,7 @@ impl HeadTools {
             sending
                 .dispatch
                 .finished(known, log.handed_back.load(Ordering::Acquire));
-            tokio::time::sleep(UNCOLLECTED).await;
-            let mut keyed = keyed.lock().unwrap();
-            if keyed
-                .get(&map_key)
-                .is_some_and(|current| current.answer.same_channel(&settled.subscribe()))
-            {
-                keyed.remove(&map_key);
-            }
+            forget_keyed_answer(keyed, map_key, settled);
         });
     }
 
