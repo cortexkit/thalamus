@@ -35,7 +35,15 @@ use std::collections::BTreeSet;
 ///    it has the session's sweep move it to the digest of its new text
 ///    (`Runner::reseal_found`); the session is raised in that same write, so the text
 ///    never changes under a history version a reader already holds.
-pub(crate) const DISPLAY_RULES: u64 = 6;
+/// 7. An assistant reply stored with a server fallback marker shows `model_fallback` and
+///    its host parts. Very few sessions hold such a reply, and which do is known only by
+///    reading their replies, so this rule raises no session at start either. A session
+///    recorded before it serves no such facts until a read finds one of its replies
+///    carrying them; the session's sweep then raises its history version and marks it
+///    in one write ([`Tx::serve_server_fallback`]), and only from that write on do reads
+///    serve the facts. A session first recorded under this rule starts marked
+///    ([`SERVES_SERVER_FALLBACK`]).
+pub(crate) const DISPLAY_RULES: u64 = 7;
 
 /// The first display rules whose change a start leaves to the media backfill.
 const MEDIA_BACKFILL_RULES: u64 = 4;
@@ -43,13 +51,17 @@ const MEDIA_BACKFILL_RULES: u64 = 4;
 /// The first display rules under which a descriptors read lists every OpenCode 2 part.
 const PART_DIGEST_RULES: u64 = 5;
 
+/// The session record member that says reads serve the session's server fallback facts
+/// (rule 7 of [`DISPLAY_RULES`]; `SessionRecord::serves_server_fallback`).
+pub(crate) const SERVES_SERVER_FALLBACK: &str = "serves_server_fallback";
+
 /// Whether moving a store from display rules `applied` to this build's changes how
 /// `session_ref`'s stored messages are shown. `with_rides` lists the sessions holding an
 /// entry stored for a send delivered with a tool result.
 fn raised_by(applied: u64, session_ref: &str, with_rides: &BTreeSet<String>) -> bool {
     // Rules 1 and 2 change how every session is shown; rule 3 only those with such an
     // entry. A store behind rule 2 is raised everywhere anyway.
-    // Rules 4 to 6 raise no session here: each raises the sessions it changes later,
+    // Rules 4 to 7 raise no session here: each raises the sessions it changes later,
     // when it finds them.
     applied < 2 || (applied < 3 && with_rides.contains(session_ref))
 }
@@ -180,6 +192,42 @@ impl Tx<'_> {
         )?;
         Ok(true)
     }
+
+    /// Raise this session's history version by one and mark its record to serve server
+    /// fallback facts, in this one write: reads serve the facts only under the raised
+    /// version (rule 7 of [`DISPLAY_RULES`]). `false`, writing nothing, for a session
+    /// already marked, one with no record, or one already expired.
+    pub(crate) fn serve_server_fallback(&self, now: u64) -> rusqlite::Result<bool> {
+        let marked: Option<bool> = self
+            .tx
+            .query_row(
+                "SELECT json_extract(record, '$.serves_server_fallback') IS 1
+                 FROM harness_runner_session WHERE session_ref=?1",
+                [self.session_ref],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if marked != Some(false) || !self.raise_history_version(now)? {
+            return Ok(false);
+        }
+        self.change_session_record(
+            self.session_ref,
+            "UPDATE harness_runner_session SET record=json_set(record,'$.serves_server_fallback',json('true')) WHERE session_ref=?1",
+            &[],
+        )?;
+        Ok(true)
+    }
+
+    /// Take the mark [`Self::serve_server_fallback`] sets, as a record written before
+    /// rule 7 lacks it.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(crate) fn forget_server_fallback_for_test(&self) -> rusqlite::Result<()> {
+        self.change_session_record(
+            self.session_ref,
+            "UPDATE harness_runner_session SET record=json_remove(record,'$.serves_server_fallback') WHERE session_ref=?1",
+            &[],
+        )
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +331,85 @@ mod tests {
             before.1,
             "nothing changed in this session's pages"
         );
+    }
+
+    /// Rule 7's mark: a new record starts with it, a typed rewrite from a copy without it
+    /// keeps it, and on a record from before rule 7 the write that sets it raises the
+    /// history version once, in the same transaction. A raise of the display rules
+    /// raises no session for rule 7.
+    #[test]
+    fn rule_seven_marks_new_sessions_and_raises_an_older_one_once_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        db.with_conn_fenced(|tx| {
+            tx.execute("UPDATE harness_runner_display_rules SET applied=6", [])
+        })
+        .unwrap();
+        let store = Store::open(db).unwrap();
+        let record = |reference: &str| {
+            store
+                .read(reference, |tx| tx.session::<Value>())
+                .unwrap()
+                .unwrap()
+        };
+        let marked = |reference: &str| record(reference)[SERVES_SERVER_FALLBACK] == true;
+        let version = |reference: &str| record(reference)["history_version"].as_u64().unwrap();
+        for reference in ["older", "gone"] {
+            let expired = if reference == "gone" {
+                json!(9)
+            } else {
+                Value::Null
+            };
+            store
+                .write(reference, |tx| {
+                    tx.put_session(
+                        &json!({"lineage": format!("lin_{reference}"), "expired_at": expired}),
+                        1,
+                    )
+                })
+                .unwrap();
+            assert!(marked(reference), "a new record starts marked");
+        }
+        let stale = record("older");
+        store
+            .write("older", |tx| tx.put_session(&stale, 2))
+            .unwrap();
+        assert!(marked("older"), "a rewrite keeps the mark");
+        assert!(
+            !store
+                .write("older", |tx| tx.serve_server_fallback(3))
+                .unwrap(),
+            "a marked session is not raised"
+        );
+        assert_eq!(store.raise_history_for_display_rules(3).unwrap(), 0);
+        for reference in ["older", "gone"] {
+            store
+                .write(reference, |tx| tx.forget_server_fallback_for_test())
+                .unwrap();
+        }
+        let (before, expired) = (version("older"), version("gone"));
+        let stale = record("older");
+        assert!(store
+            .write("older", |tx| tx.serve_server_fallback(4))
+            .unwrap());
+        assert!(marked("older"));
+        assert_eq!(version("older"), before + 1);
+        store
+            .write("older", |tx| tx.put_session(&stale, 5))
+            .unwrap();
+        assert!(
+            marked("older"),
+            "a copy read before the raise took the facts away again"
+        );
+        assert!(!store
+            .write("older", |tx| tx.serve_server_fallback(6))
+            .unwrap());
+        assert_eq!(version("older"), before + 1, "raised once");
+        assert!(!store
+            .write("gone", |tx| tx.serve_server_fallback(6))
+            .unwrap());
+        assert_eq!(version("gone"), expired, "an expired session is left alone");
+        assert!(!marked("gone"));
     }
 }
 

@@ -29,6 +29,13 @@ pub struct ServerFallbackFacts {
     pub(crate) model_fallback: Option<ModelFallback>,
 }
 
+impl ServerFallbackFacts {
+    /// Whether serving these facts leaves the entry and its display row as they were.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.host_parts.is_empty() && self.model_fallback.is_none()
+    }
+}
+
 pub trait EntryCodec: Sync {
     /// The serializer profile whose strip list gives this harness's served form.
     fn profile(&self) -> &'static str;

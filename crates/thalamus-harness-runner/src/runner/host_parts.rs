@@ -13,7 +13,8 @@
 //!   The entry codec only gives codes to the three fixed continuation texts.
 //!
 //! The separate stored fallback declaration gates assistant host parts and `model_fallback`,
-//! the requested and answering model IDs. Both facts come from the entry codec.
+//! the requested and answering model IDs. Both facts come from the entry codec, and a
+//! session serves them only once its record is marked to (display rule 7).
 //!
 //! Raw `session.history` entries carry no host facts: the contract has no such member on
 //! them. Model requests never change: the facts sit beside the stored body.
@@ -23,8 +24,15 @@ use cortexkit_role_llm_runner::read::HostPart;
 use serde_json::Value;
 
 impl Runner {
+    /// The server fallback facts a read serves beside assistant entry `message` of
+    /// `session`. Empty while the switch is off, for any other role, and for a session
+    /// whose record isn't marked to serve them ([`SessionRecord::serves_server_fallback`]):
+    /// such a session keeps the bytes readers already hold until its history version is
+    /// raised. A reply there that carries facts notes the session, so its next sweep
+    /// visit raises and marks it ([`Self::serve_found_server_fallback`]).
     pub(super) fn stored_server_fallback_facts(
         &self,
+        session_ref: &str,
         session: &SessionRecord,
         role: &str,
         message: &Value,
@@ -34,7 +42,49 @@ impl Runner {
         }
         let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| Refusal::transient("the entry codec is unreadable"))?;
-        Ok(codec.server_fallback_facts(message))
+        let facts = codec.server_fallback_facts(message);
+        if session.serves_server_fallback {
+            return Ok(facts);
+        }
+        if !facts.is_empty() {
+            self.server_fallback_found
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session_ref.to_owned());
+        }
+        Ok(Default::default())
+    }
+
+    /// If a read found a reply carrying server fallback facts in `session_ref` while its
+    /// record wasn't marked to serve them, raise the session's history version and mark
+    /// it in one write ([`super::store::Tx::serve_server_fallback`]): from that write on,
+    /// reads serve the facts under the new version. A session no read found such a reply
+    /// in is never written. The write reads nothing from the host, so the caller may hold
+    /// the session's lock.
+    pub(crate) fn serve_found_server_fallback(&self, session_ref: &str) {
+        if !self
+            .server_fallback_found
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref)
+        {
+            return;
+        }
+        let now = self.now();
+        match self
+            .store
+            .write(session_ref, |tx| tx.serve_server_fallback(now))
+        {
+            Ok(true) => {
+                tracing::info!(target: "runner", session = session_ref,
+                    "server fallback labels are served from now on, under a raised history version");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(target: "runner", session = session_ref, %error,
+                    "raising the history version to serve server fallback labels failed; the next read of such a reply tries again");
+            }
+        }
     }
 
     /// The host-written parts of entry `mid` of `session`, whose role the index recorded

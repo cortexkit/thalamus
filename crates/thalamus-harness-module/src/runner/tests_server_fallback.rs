@@ -48,6 +48,8 @@ async fn check_pages(runner: &Runner, binding: &Binding, profile: &str, provider
     ]);
     let read = |params| call(runner, binding, "session.read", params);
     let history = |params| call(runner, binding, "session.history", params);
+    // The bytes from before the facts were served, which a reader already holds.
+    runner.set_server_fallback_display(false);
     let raw_off = history(json!({})).await;
     let plain_off = read(json!({"from_ordinal":1, "limit":50})).await;
     let history_params = json!({"form":"display", "from_mid":MID, "limit":1});

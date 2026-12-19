@@ -2350,7 +2350,7 @@ impl Runner {
             }
         }
         if beside.role.unwrap_or(role) == "assistant" {
-            let facts = self.stored_server_fallback_facts(session, role, message)?;
+            let facts = self.stored_server_fallback_facts(session_ref, session, role, message)?;
             beside.host_parts = facts.host_parts;
             beside.model_fallback = facts.model_fallback;
         } else if beside.host_frame.is_none() && beside.host_frames.is_empty() {

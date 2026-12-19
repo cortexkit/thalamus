@@ -177,6 +177,39 @@ async fn a_calls_tag_resolves_to_the_message_its_request_showed() {
     assert_eq!(decoded.entry.mid, s.mid());
 }
 
+/// The facts an opted-in read, a display row and a `tag_read` answer serve for message
+/// `mid`, and the session's history version, as a reader sees them.
+async fn fallback_stage(s: &Seeded, key: &str, mid: &str) -> (Value, Value, Value, Value, u64) {
+    let entry = facts(&s.f)
+        .await
+        .into_iter()
+        .find(|entry| entry["mid"] == mid)
+        .unwrap();
+    let display =
+        s.f.call(
+            &owner(),
+            "session.history",
+            json!({"form":"display", "from_mid":mid, "limit":1}),
+        )
+        .await
+        .unwrap();
+    let row = display["messages"][0]["row"].clone();
+    assert_eq!(display["messages"][0]["mid"], mid, "{display}");
+    let marker = s.tag_read(&owner(), TAG, key).await.unwrap();
+    // The second number is given only where the session holds a part to give it to.
+    let text = s.tag_read(&owner(), TAG + 1, key).await.unwrap_or_default();
+    let version = s.f.call(&owner(), "session.head", json!({})).await.unwrap()["history_version"]
+        .as_u64()
+        .unwrap();
+    (entry, row, marker, text, version)
+}
+
+/// A stored server fallback reply in a session recorded before the facts were served
+/// (its record not marked) is served as before, with no facts, by reads, display rows
+/// and `tag_read` alike, and a read raises nothing. The session's next sweep visit raises
+/// its history version and marks it in one write: a live subscription opened before that
+/// is told its pages are gone (`display_gap`), and from then on all three serve the facts,
+/// agreeing with each other, under the raised version. Later visits raise nothing.
 #[tokio::test]
 async fn server_fallback_markers_agree_with_the_opted_in_entry_on_tag_reads() {
     let s = seeded().await;
@@ -206,17 +239,57 @@ async fn server_fallback_markers_agree_with_the_opted_in_entry_on_tag_reads() {
     s.called(key, 3_500);
     // The fallback declaration is independent of the existing user and synthetic facts.
     s.f.runner.set_host_parts(false);
+    s.f.runner.set_server_fallback_display(false);
     let off = s.tag_read(&owner(), TAG + 1, key).await.unwrap();
     assert!(off["entry"].get("model_fallback").is_none(), "{off}");
     assert!(off["entry"].get("host_parts").is_none(), "{off}");
 
-    s.f.runner.set_server_fallback_display(true);
-    let on = s.tag_read(&owner(), TAG + 1, key).await.unwrap();
-    let entry = facts(&s.f)
-        .await
-        .into_iter()
-        .find(|entry| entry["mid"] == mid)
+    // As a session recorded before the facts were served.
+    s.f.runner
+        .store
+        .write(&s.reference, |tx| tx.forget_server_fallback_for_test())
         .unwrap();
+    s.f.runner.set_server_fallback_display(true);
+    let mut live = s.f.runner.subscribe(&owner(), &json!({})).await.unwrap();
+    let (entry, row, marker, text, before) = fallback_stage(&s, key, mid).await;
+    assert_eq!(text, off, "the facts appeared under a version readers hold");
+    assert_eq!(text["entry"], entry);
+    assert_eq!(marker["entry"], entry);
+    assert!(marker.get("host").is_none(), "{marker}");
+    assert!(row.get("model_fallback").is_none(), "{row}");
+    assert!(
+        row["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|part| part.get("host").is_none()),
+        "{row}"
+    );
+    let (_, _, _, _, again) = fallback_stage(&s, key, mid).await;
+    assert_eq!(again, before, "a read raises nothing");
+    assert!(
+        !s.f.runner
+            .poll(&mut live)
+            .unwrap()
+            .iter()
+            .any(|frame| frame["event"]["type"] == "display_gap"),
+        "nothing changed yet"
+    );
+
+    // The session's next sweep visit.
+    s.f.runner.serve_found_server_fallback(&s.reference);
+    let gap = s.f.runner.poll(&mut live).unwrap();
+    assert!(
+        gap.iter()
+            .any(|frame| frame["event"]["type"] == "display_gap"),
+        "a subscriber kept pages served without the facts: {gap:?}"
+    );
+    let (entry, row, marker, on, after) = fallback_stage(&s, key, mid).await;
+    assert_eq!(
+        after,
+        before + 1,
+        "the facts came under the version readers hold"
+    );
     assert_eq!(on["entry"], entry);
     assert_eq!(on["part"], 1);
     assert!(on.get("host").is_none());
@@ -224,15 +297,91 @@ async fn server_fallback_markers_agree_with_the_opted_in_entry_on_tag_reads() {
         on["entry"]["model_fallback"]["answered"],
         "anthropic/claude-opus-4-8"
     );
-    let marker = s.tag_read(&owner(), TAG, key).await.unwrap();
+    assert_eq!(row["model_fallback"], entry["model_fallback"], "{row}");
+    assert_eq!(row["parts"][0]["host_code"], "server_fallback", "{row}");
     assert_eq!(marker["part"], 0);
     assert_eq!(marker["entry"], entry);
     assert_eq!(marker["host"], true);
     assert_eq!(marker["host_code"], "server_fallback");
     serde_json::from_value::<cortexkit_role_llm_runner::read::TagReadAnswer>(marker).unwrap();
+    // A subscription opened under the raised version follows it.
+    let mut follow = s.f.runner.subscribe(&owner(), &json!({})).await.unwrap();
+    s.f.runner.serve_found_server_fallback(&s.reference);
+    let (_, _, _, _, later) = fallback_stage(&s, key, mid).await;
+    s.f.runner.serve_found_server_fallback(&s.reference);
+    assert_eq!(later, after, "a marked session is raised once");
+    assert!(!s
+        .f
+        .runner
+        .poll(&mut follow)
+        .unwrap()
+        .iter()
+        .any(|frame| frame["event"]["type"] == "display_gap"));
 
     s.f.runner.set_server_fallback_display(false);
     assert_eq!(s.tag_read(&owner(), TAG + 1, key).await.unwrap(), off);
+}
+
+/// A session holding no server fallback reply serves the same bytes whether or not its
+/// record is marked, so reads of it never raise its history version or mark it.
+#[tokio::test]
+async fn a_session_without_a_fallback_reply_is_never_raised_or_marked() {
+    let s = seeded().await;
+    s.f.runner
+        .store
+        .write(&s.reference, |tx| tx.forget_server_fallback_for_test())
+        .unwrap();
+    s.f.runner.set_server_fallback_display(true);
+    let reply = facts(&s.f)
+        .await
+        .into_iter()
+        .find(|entry| entry["role"] == "assistant")
+        .unwrap();
+    let reply_mid = reply["mid"].as_str().unwrap().to_owned();
+    assert!(reply.get("model_fallback").is_none(), "{reply}");
+    s.numbered(1_000, TAG, &reply_mid, "0");
+    s.rendered(1_000, vec![TAG], TAG);
+    let key = "msg_citing/call_1";
+    s.called(key, 1_500);
+    let (_, row, cited, _, before) = fallback_stage(&s, key, &reply_mid).await;
+    assert_eq!(cited["entry"], reply);
+    assert!(row.get("model_fallback").is_none(), "{row}");
+    s.f.runner.serve_found_server_fallback(&s.reference);
+    let (_, _, _, _, after) = fallback_stage(&s, key, &reply_mid).await;
+    assert_eq!(after, before, "nothing it serves changed");
+    assert!(
+        !s.f.runner
+            .session(&s.reference)
+            .unwrap()
+            .unwrap()
+            .serves_server_fallback,
+        "a session found holding no such reply is not marked"
+    );
+}
+
+/// The mark is one optional member of the session record. The record type takes no
+/// `deny_unknown_fields`, as in every earlier build, so a build from before the mark
+/// reads a marked record and ignores it, and this build reads a record written before it
+/// as unmarked.
+#[tokio::test]
+async fn a_marked_record_reads_without_the_mark_and_with_members_it_does_not_know() {
+    let s = seeded().await;
+    let stored = serde_json::to_value(s.f.runner.session(&s.reference).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        stored["serves_server_fallback"], true,
+        "a session first recorded by this build starts marked"
+    );
+    let mut older = stored.clone();
+    older
+        .as_object_mut()
+        .unwrap()
+        .remove("serves_server_fallback");
+    let read: SessionRecord = serde_json::from_value(older).unwrap();
+    assert!(!read.serves_server_fallback);
+    let mut newer = stored;
+    newer["a_later_member"] = json!("kept by no one");
+    let read: SessionRecord = serde_json::from_value(newer).unwrap();
+    assert!(read.serves_server_fallback);
 }
 
 /// The meaning is the one the number had when the call's request was rendered: a later

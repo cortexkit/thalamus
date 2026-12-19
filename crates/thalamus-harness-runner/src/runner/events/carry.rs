@@ -79,6 +79,7 @@ pub(crate) fn carry_concurrent_writes(
         launch_commit: _,
         // Kept by the store's session transaction, whatever a writer's copy holds.
         history_version: _,
+        serves_server_fallback: _,
     } = stored;
     macro_rules! carry {
         ($($field:ident).+) => {

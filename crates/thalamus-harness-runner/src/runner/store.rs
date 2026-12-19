@@ -879,6 +879,14 @@ impl Tx<'_> {
         if old.is_null() {
             self.mark_replies_resealed()?;
         }
+        // Reads serve a session's server fallback facts once its record says so (display
+        // rule 7, `display_rules`). A new record has no page served without them, so it
+        // starts marked; an older record keeps the mark once set, whatever a writer's copy
+        // holds, since a copy read before the raise that set it would otherwise clear it
+        // and take the facts away under the raised version.
+        if old.is_null() || old[display_rules::SERVES_SERVER_FALLBACK] == true {
+            next[display_rules::SERVES_SERVER_FALLBACK] = true.into();
+        }
         // The render fence belongs to the session, not a lineage or its window.
         // Typed session rewrites, cuts and expiry must preserve its high-water mark.
         next["render_seq"] = serde_json::json!(self

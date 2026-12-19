@@ -436,6 +436,8 @@ impl Runner {
                     step_items: spec.step_items.clone(),
                     imported_calls: Vec::new(),
                     excluded_message_ids: Default::default(),
+                    // Set by the store when it writes a new record (`Tx::put_session`).
+                    serves_server_fallback: false,
                 };
                 // Publish the key/file association before a new session row can
                 // be seen by a concurrent admission. A failed insert publishes no session.

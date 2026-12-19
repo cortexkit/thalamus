@@ -535,7 +535,8 @@ impl Runner {
             super::host_parts::mark_row(&mut row, &host);
         }
         if role == "assistant" {
-            let facts = self.stored_server_fallback_facts(session, role, &entry.message)?;
+            let facts =
+                self.stored_server_fallback_facts(reference, session, role, &entry.message)?;
             super::host_parts::mark_fallback_row(&mut row, facts);
         }
         if super::declares_group(&session.harness, groups::NOTICES) {

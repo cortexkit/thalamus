@@ -4453,6 +4453,9 @@ impl Runner {
         // written, so a note waits for the session's next visit: at most one backstop
         // pass, after which reads go on serving the earlier text meanwhile.
         self.reseal_found(session_ref, &session).await;
+        // Likewise a session in which a read found a server fallback reply it may not
+        // serve the facts of yet: one write raises its history version and marks it.
+        self.serve_found_server_fallback(session_ref);
         let backfill = self.backfill_media(session_ref, &session).await;
         let cut = self.cut_work_pending(session_ref).unwrap_or(false);
         if cut {

@@ -2526,6 +2526,8 @@ impl Runner {
             step_items,
             imported_calls: Vec::new(),
             excluded_message_ids: Default::default(),
+            // Set by the store when it writes a new record (`Tx::put_session`).
+            serves_server_fallback: false,
         };
         if head.is_some() {
             // Until the record is written, a refusal undoes the launch, so a refused start
