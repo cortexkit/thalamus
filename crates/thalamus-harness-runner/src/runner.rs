@@ -1123,6 +1123,11 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::HOST_HISTORY,
     groups::HISTORY_DISPLAY,
     groups::READ_DISPLAY_FACTS,
+    // Each call carries its key, `<step id>/<call id>`, on reads, display rows and live tool
+    // events, and the schema pin the module's MCP lane dispatched it under. A plan call's
+    // start waits for that dispatch, which records the call's start time; the lane records
+    // its finish time when the provider answers.
+    groups::CALL_IDENTITY,
     // The plan's named readers (Chat Views, say) are admitted to the session's reads by
     // the shared runner, as on every other host: the head, the journal's raw and display
     // pages, a run's status and the live subscription. Any other module is refused, and a

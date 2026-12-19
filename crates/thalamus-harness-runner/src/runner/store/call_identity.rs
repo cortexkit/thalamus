@@ -12,7 +12,14 @@ impl Tx<'_> {
     ) -> rusqlite::Result<()> {
         self.record_call_dispatch(key, module, pin)?;
         match self.entry_harness()?.as_deref() {
-            Some(crate::runner::host::PI | crate::runner::host::CLAUDE_CODE) => {
+            // These hosts store no time of their own for a call, so the dispatch time the
+            // lane records here is the call's `started_at` on reads, display rows and live
+            // `tool_started`. Antigravity runs its plan tools on Claude Code's MCP lane.
+            Some(
+                crate::runner::host::PI
+                | crate::runner::host::CLAUDE_CODE
+                | crate::runner::host::ANTIGRAVITY,
+            ) => {
                 self.record_call_dispatched_at(key, at)?;
             }
             Some(crate::runner::host::OPENCODE2) => {}

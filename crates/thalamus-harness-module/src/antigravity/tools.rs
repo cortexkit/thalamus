@@ -16,6 +16,13 @@ pub(super) fn model_tool_name(name: &str) -> String {
     format!("{MCP_PREFIX}{name}")
 }
 
+/// Whether the agent's tool name `name` is one of the plan's tools, which the agent calls
+/// through the module's MCP server, rather than one of the agent's own tools.
+pub(super) fn is_plan_tool(name: &str) -> bool {
+    name.strip_prefix(MCP_PREFIX)
+        .is_some_and(|plan| !plan.is_empty())
+}
+
 pub(super) struct Gate {
     /// The plan tools the server lists to the agent: the plan in effect's, or a due
     /// change's while the host puts it on the agent before a run ([`Gate::replace`]).

@@ -566,6 +566,16 @@ impl Runner {
                     let times = keyed.times(tx)?;
                     call.started_at = times.dispatched_at;
                     call.finished_at = times.answered_at;
+                    // The pin of the definition the lane dispatched the call against, as
+                    // its tool time on `session.read` carries it; none for a call the lane
+                    // never ran.
+                    call.schema_pin = super::call_identity::dispatch_of(
+                        tx,
+                        &keyed,
+                        &call.tool_call_id,
+                        false,
+                    )?
+                    .map(|(_, pin)| pin);
                     call.call_carrier = keyed.carrier;
                     call.call_key = Some(keyed.key);
                 }
@@ -1155,6 +1165,97 @@ mod tests {
             )
             .unwrap();
         assert_eq!(display().model.as_deref(), Some("bound-model"));
+    }
+
+    /// On Antigravity, which declares `call_identity`, each call of a step is keyed
+    /// `<step id>/<call id>` on its display row and on its tool time on `session.read`,
+    /// and both carry the same stored facts: the schema pin the lane dispatched it under
+    /// and the times the lane recorded. A call the lane never ran (one of the agent's own
+    /// tools) carries its key alone, and a call not yet answered has no finish time.
+    #[tokio::test]
+    async fn antigravity_display_and_read_carry_each_calls_key_pin_and_times() {
+        let f = fixture();
+        let binding = owner();
+        let reference = binding.session_ref().unwrap();
+        f.call(
+            &binding,
+            "session.send",
+            json!({"prompt": "hello", "send_id": "start"}),
+        )
+        .await
+        .unwrap();
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.harness = super::super::host::ANTIGRAVITY.into();
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                for (key, pin, dispatched) in [
+                    ("step-1/answered", "tp1:echo:digest-a:s", 1_000),
+                    ("step-1/running", "tp1:echo:digest-b:s", 1_500),
+                ] {
+                    tx.record_call_dispatch(key, "prefrontal-core", pin)?;
+                    tx.record_call_dispatched_at(key, dispatched)?;
+                }
+                tx.record_call_answered_at("step-1/answered", 2_000)
+            })
+            .unwrap();
+        let message = json!({"id": "step-1", "kind": "model", "role": "model", "status": 3,
+            "parts": [
+            {"text": "I will echo."},
+            {"functionCall": {"id": "answered", "name": "mcp_thalamus_echo", "args": {}}},
+            {"functionCall": {"id": "running", "name": "mcp_thalamus_echo", "args": {}}},
+            {"functionCall": {"id": "native", "name": "view_file", "args": {}}},
+        ]});
+        let facts = [
+            json!({"tool_call_id": "answered", "call_key": "step-1/answered",
+                "schema_pin": "tp1:echo:digest-a:s", "started_at": 1_000, "finished_at": 2_000}),
+            json!({"tool_call_id": "running", "call_key": "step-1/running",
+                "schema_pin": "tp1:echo:digest-b:s", "started_at": 1_500}),
+            json!({"tool_call_id": "native", "call_key": "step-1/native"}),
+        ];
+
+        let beside = f
+            .runner
+            .beside(
+                &reference,
+                &session,
+                2,
+                "step-1",
+                "assistant",
+                &message,
+                None,
+                super::super::read::ReadOptions {
+                    display_facts: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(serde_json::to_value(&beside.tool_times).unwrap(), json!(facts));
+
+        let entry = HistoryEntry::new(2, "step-1", 1, message);
+        let mut row = f
+            .runner
+            .display_row(
+                &reference,
+                &session,
+                crate::compaction::GEMINI_SERIALIZER_PROFILE,
+                "assistant",
+                &entry,
+                None,
+            )
+            .unwrap();
+        let shown: Vec<Value> = row
+            .tool_calls_mut()
+            .map(|call| {
+                let mut call = serde_json::to_value(&*call).unwrap();
+                let call = call.as_object_mut().unwrap();
+                for projected in ["type", "part", "name", "arguments"] {
+                    call.remove(projected);
+                }
+                Value::Object(call.clone())
+            })
+            .collect();
+        assert_eq!(shown, facts);
     }
 
     #[tokio::test]

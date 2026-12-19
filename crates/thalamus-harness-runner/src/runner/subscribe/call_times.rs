@@ -318,4 +318,120 @@ mod tests {
         assert!(refused[0].get("started_at").is_none(), "{refused:?}");
         assert!(refused[1].get("finished_at").is_none(), "{refused:?}");
     }
+
+    /// An Antigravity session on the stand-in fixture with an active run, as Antigravity's
+    /// host reports its calls: once the step holding them is stored.
+    async fn antigravity_session() -> (stand_in::Fixture, String) {
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
+        let reference = owner.session_ref().unwrap();
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt":"echo", "send_id":"test",
+            "model":{"provider":"google", "model":"antigravity-gemini-4-neon"}}),
+        )
+        .await
+        .unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut session = tx.session::<SessionRecord>()?.unwrap();
+                session.harness = crate::runner::host::ANTIGRAVITY.into();
+                tx.put_session(&session, 1)
+            })
+            .unwrap();
+        (f, reference)
+    }
+
+    /// Antigravity runs its plan calls on the module's MCP lane, as Claude Code does, and
+    /// the lane's dispatch and answer are the only times its calls have: both are kept.
+    #[tokio::test]
+    async fn antigravity_keeps_the_lanes_dispatch_and_answer_times() {
+        let (f, reference) = antigravity_session().await;
+        let times = f
+            .runner
+            .store
+            .write(&reference, |tx| {
+                tx.record_timed_call_dispatch("step-1/call_1", "provider", "pin", 100)?;
+                // A retried dispatch keeps the first time.
+                tx.record_timed_call_dispatch("step-1/call_1", "provider", "pin", 900)?;
+                tx.record_call_answered_at("step-1/call_1", 200)?;
+                tx.call_times("step-1/call_1")
+            })
+            .unwrap();
+        assert_eq!(times.dispatched_at, Some(100));
+        assert_eq!(times.answered_at, Some(200));
+    }
+
+    /// Antigravity reports a call's start and finish once the steps holding the call and
+    /// its result are stored. Both are keyed `<step id>/<call id>`. A plan call's start
+    /// waits for the lane's dispatch and carries its time, and its finish carries the time
+    /// the lane recorded its answer. One of the agent's own tools, which the lane never
+    /// runs, starts at once and has no times.
+    #[tokio::test]
+    async fn antigravity_plan_call_starts_at_its_dispatch_and_finishes_with_its_answer() {
+        let (f, reference) = antigravity_session().await;
+        let store = &f.runner.store;
+        let controls = |call: &str| {
+            store
+                .events_after(&reference, None, 100)
+                .unwrap()
+                .into_iter()
+                .map(|(_, frame)| frame["event"].clone())
+                .filter(|event| event["tool_call_id"] == call)
+                .collect::<Vec<_>>()
+        };
+        let start = json!({"type":"tool_started", "mid":"step-1", "tool_call_id":"call_1",
+            "plan_tool":true});
+        let finish = json!({"type":"tool_finished", "mid":"step-1", "tool_call_id":"call_1",
+            "outcome":"error", "output_bytes":4});
+        store
+            .write(&reference, |tx| {
+                record_canonical(tx, crate::runner::host::ANTIGRAVITY, &start, Some("assistant"), 1)
+            })
+            .unwrap();
+        assert!(
+            controls("call_1").is_empty(),
+            "a plan call started before the lane dispatched it"
+        );
+
+        store
+            .write(&reference, |tx| {
+                tx.record_timed_call_dispatch("step-1/call_1", "provider", "pin", 100)
+            })
+            .unwrap();
+        assert_eq!(
+            controls("call_1"),
+            [json!({"type":"tool_started", "mid":"step-1", "tool_call_id":"call_1",
+                "call_key":"step-1/call_1", "started_at":100})]
+        );
+
+        store
+            .write(&reference, |tx| {
+                tx.record_call_answered_at("step-1/call_1", 200)?;
+                record_canonical(tx, crate::runner::host::ANTIGRAVITY, &finish, Some("assistant"), 2)
+            })
+            .unwrap();
+        assert_eq!(
+            controls("call_1")[1],
+            json!({"type":"tool_finished", "mid":"step-1", "tool_call_id":"call_1",
+                "outcome":"error", "output_bytes":4, "call_key":"step-1/call_1",
+                "finished_at":200})
+        );
+
+        let native = json!({"type":"tool_started", "mid":"step-1", "tool_call_id":"native"});
+        store
+            .write(&reference, |tx| {
+                record_canonical(tx, crate::runner::host::ANTIGRAVITY, &native, Some("assistant"), 3)
+            })
+            .unwrap();
+        assert_eq!(
+            controls("native"),
+            [json!({"type":"tool_started", "mid":"step-1", "tool_call_id":"native",
+                "call_key":"step-1/native"})]
+        );
+    }
 }

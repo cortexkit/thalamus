@@ -723,6 +723,9 @@ enum StoredTool {
     Call {
         mid: String,
         id: String,
+        /// The module's lane runs the call: one of the plan's tools, which the agent calls
+        /// through the module's MCP server, not one of its own.
+        plan_tool: bool,
     },
     Result {
         id: String,
@@ -741,6 +744,9 @@ fn stored_tools(row: &Value) -> impl Iterator<Item = StoredTool> + '_ {
                 return Some(StoredTool::Call {
                     mid: row["id"].as_str()?.to_owned(),
                     id: call["id"].as_str()?.to_owned(),
+                    plan_tool: call["name"]
+                        .as_str()
+                        .is_some_and(crate::antigravity::tools::is_plan_tool),
                 });
             }
             let result = part.get("functionResponse")?;
@@ -763,9 +769,15 @@ fn tool_frames(mids: &mut HashMap<String, String>, tools: Vec<StoredTool>) -> Ve
         .into_iter()
         .filter_map(|tool| {
             let event = match tool {
-                StoredTool::Call { mid, id } => {
+                StoredTool::Call { mid, id, plan_tool } => {
                     mids.insert(id.clone(), mid.clone());
-                    json!({"type":"tool_started","mid":mid,"tool_call_id":id})
+                    let mut started = json!({"type":"tool_started","mid":mid,"tool_call_id":id});
+                    // The runner holds a plan call's start until the lane dispatches it,
+                    // so the start carries the call's dispatch time and schema pin.
+                    if plan_tool {
+                        started["plan_tool"] = json!(true);
+                    }
+                    started
                 }
                 StoredTool::Result {
                     id,
@@ -792,13 +804,13 @@ mod tests {
         let assistant = json!({"id":"step-7","parts":[
             {"text":"Running two tools."},
             {"functionCall":{"id":"a","name":"mcp_thalamus_echo","args":{}}},
-            {"functionCall":{"id":"b","name":"mcp_thalamus_echo","args":{}}},
+            {"functionCall":{"id":"b","name":"view_file","args":{}}},
         ]});
         assert_eq!(
             tool_frames(&mut mids, stored_tools(&assistant).collect()),
             [
                 json!({"kind":"control","role":"assistant","event":{
-                    "type":"tool_started","mid":"step-7","tool_call_id":"a"}}),
+                    "type":"tool_started","mid":"step-7","tool_call_id":"a","plan_tool":true}}),
                 json!({"kind":"control","role":"assistant","event":{
                     "type":"tool_started","mid":"step-7","tool_call_id":"b"}}),
             ]

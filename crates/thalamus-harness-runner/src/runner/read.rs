@@ -2358,6 +2358,11 @@ impl Runner {
                 self.host_parts_of(session_ref, session, mid, role, message, sent)?;
         }
         if session.harness == super::host::ANTIGRAVITY {
+            // Each call is keyed `<step id>/<call id>`, as its attribution and display row
+            // are, and carries the schema pin and the times the lane recorded when it
+            // dispatched and settled the call. A call the lane never ran (one of the
+            // agent's own tools) has its key and nothing else.
+            let keys = super::call_identity::CallKeys::of(session);
             beside.tool_times = self.store.snapshot(session_ref, |tx| {
                 message["parts"]
                     .as_array()
@@ -2365,11 +2370,24 @@ impl Runner {
                     .flatten()
                     .filter_map(|part| part["functionCall"]["id"].as_str())
                     .map(|id| {
-                        let times = tx.call_times(&format!("{mid}/{id}"))?;
+                        let keyed = keys.derived(
+                            &super::call_identity::index_of(tx),
+                            mid,
+                            format!("{mid}/{id}"),
+                        )?;
+                        let times = keyed.times(tx)?;
                         let mut call = cortexkit_role_llm_runner::read::ToolTime::new(id);
                         call.started_at = times.dispatched_at;
                         call.finished_at = times.answered_at;
-                        Ok(call)
+                        if let Some((_, pin)) =
+                            super::call_identity::dispatch_of(tx, &keyed, id, false)?
+                        {
+                            call = call.with_schema_pin(pin);
+                        }
+                        if let Some(carrier) = &keyed.carrier {
+                            call = call.with_call_carrier(carrier);
+                        }
+                        Ok(call.with_call_key(keyed.key))
                     })
                     .collect::<rusqlite::Result<_>>()
             })?;

@@ -1935,9 +1935,11 @@ fn record_canonical(
             // event is served, because they come from the call's dispatch record:
             // `schema_pin`, the digest of the tool definition the call was dispatched
             // against, and, only on a call a moved session imported, `call_carrier`, naming
-            // the runner whose key the call keeps.
+            // the runner whose key the call keeps. On Antigravity: the step holding it and
+            // its call id, as its display row and attribution key it.
             let opencode2 = harness == crate::runner::host::OPENCODE2;
             let pi = harness == crate::runner::host::PI;
+            let antigravity = harness == crate::runner::host::ANTIGRAVITY;
             let call_key = if call.is_empty() {
                 None
             } else if pi {
@@ -1949,7 +1951,7 @@ fn record_canonical(
                     keys.pi_named(&super::call_identity::index_of(tx), mid, call)?
                         .key,
                 )
-            } else if opencode2 {
+            } else if opencode2 || antigravity {
                 Some(format!("{mid}/{call}"))
             } else {
                 None
@@ -1971,6 +1973,16 @@ fn record_canonical(
                     .find(|run| run.state == "active");
                 let mut kept = false;
                 let mut plan_tool = false;
+                if antigravity {
+                    // Antigravity reports a call once the step holding it is stored, so
+                    // a reader takes its name and arguments from that step. The host says
+                    // whether the module's lane runs the call (a plan tool): its start then
+                    // waits for the lane's dispatch, which records its time and pin.
+                    plan_tool = event["plan_tool"] == true;
+                    if let Some(owner) = &owner {
+                        tool["run_id"] = json!(owner.run_id);
+                    }
+                }
                 if let (Some(owner), Some(name)) = (owner, event["name"].as_str()) {
                     let input = event["arguments"]
                         .as_str()
@@ -2063,7 +2075,7 @@ fn record_canonical(
                 if let Some(key) = &call_key {
                     finished["call_key"] = json!(key);
                 }
-                if (pi || opencode2) && call_key.is_some() {
+                if (pi || opencode2 || antigravity) && call_key.is_some() {
                     finish = Some(finished);
                 } else {
                     control(tx, finished);
