@@ -135,13 +135,10 @@ async fn run_cancel_leaves_a_pending_run_whose_send_is_not_handed_over() {
     let run = reply["run_id"].as_str().unwrap().to_owned();
     tokio::time::timeout(wait, waiting).await.unwrap().unwrap();
     assert_eq!(stored_run(&f, &run).state, "pending");
-    let answer = tokio::time::timeout(
-        wait,
-        f.call(&owner(), "run.cancel", json!({"run_id": run})),
-    )
-    .await
-    .expect("run.cancel waited on the hand-over")
-    .unwrap();
+    let answer = tokio::time::timeout(wait, f.call(&owner(), "run.cancel", json!({"run_id": run})))
+        .await
+        .expect("run.cancel waited on the hand-over")
+        .unwrap();
     assert_eq!(answer, "not_active");
     assert!(!stored_run(&f, &run).cancel_requested);
     resume.send(()).unwrap();
