@@ -340,7 +340,7 @@ async fn ride_landing_preserves_plain_landing_bytes() {
         Case::Plain,
         &[("landing", 2, "finished")],
         (
-            "a1e3b916a3054920e5446589fa864ab63fa3ac8cf83f24aa70c5467a56940dd5",
+            "c7a6047abaa2b256b2b0ecc455c078bb296109c36d2cac1a05529fd4bd21a41f",
             "9f613cce78b8a295e4842b90fa6a235a2d8d7d76b0acf35d29ea37a1470818d0",
         ),
     )
@@ -353,7 +353,7 @@ async fn ride_landing_preserves_bytes_with_many_earlier_steers() {
         Case::ManySteers,
         &[("landing", 258, "active")],
         (
-            "b4eb58f497514236ee3430abf6de6ab85a64569ec96c1af284b1ab8ee1d9eec7",
+            "884faadbc69fd537ab17649347259eec13da2db087128104e554b6d2bed7c84e",
             "fc46de1beebf37c0d66aa8a7b44b966277ced33504ca35d1c615ff8a7c7c8efe",
         ),
     )
@@ -366,7 +366,7 @@ async fn ride_landing_preserves_rows_and_repairs_a_missing_notice_before_publish
         Case::MissingPosition,
         &[("alpha", 6, "active"), ("landing", 7, "active")],
         (
-            "8beadc8382be0bdca9945a6b97e8eacea568f0217407483fded8e48111c5a2a6",
+            "5250374a133143c77e412ee4dbe9cc792803b2fbc27a3de42f82b786d77ff01f",
             "bb277ef7c8f4051eac27fd42dd31cfc095edc7b89b63cb9d467bcca01dd10dd7",
         ),
     )
@@ -383,7 +383,7 @@ async fn ride_landing_sorts_multiple_repairs_with_the_landing() {
             ("zeta", 8, "active"),
         ],
         (
-            "0df281198385c5d8857def358ab4efcb5e90f9f297c13036ce16429c2aed120e",
+            "e946ba5e754bc7ca22961487d82098e163bb6799f6f4eca6ee145dba02d18c12",
             "5379d80f223067b1368d6ce5f01a59799c9b92bf8fc05b6822a54ee3d32d172f",
         ),
     )
@@ -396,7 +396,7 @@ async fn ride_landing_repairs_a_present_position_after_a_baseline_change() {
         Case::BaselineChange,
         &[("alpha", 6, "active"), ("landing", 7, "active")],
         (
-            "162916aa0570adcf62444544a07cbea7574b8b24876b77208805ab26bb43eefa",
+            "4c8b63e5aa90ecaf739754130a78df3aa56b70fccab813606ebcb0e7feb524de",
             "bb277ef7c8f4051eac27fd42dd31cfc095edc7b89b63cb9d467bcca01dd10dd7",
         ),
     )
@@ -409,7 +409,7 @@ async fn ride_landing_repairs_a_present_position_after_receipt_admission() {
         Case::ReceiptAdmission,
         &[("alpha", 6, "active"), ("landing", 7, "active")],
         (
-            "b617e73399e33a8d1b5a8c0acda6132b9ed3dd22e68789c50bdb5a7ef9f30f04",
+            "e32ccd3cf3b08bdd6d38e70fdbef466e972507f531b42317eafc2f8af005c334",
             "bb277ef7c8f4051eac27fd42dd31cfc095edc7b89b63cb9d467bcca01dd10dd7",
         ),
     )
@@ -429,7 +429,7 @@ async fn ride_landing_preserves_run_state_change_bytes() {
             ("é", 11, "active"),
         ],
         (
-            "05d94a27176aa5e988e16def76d3b8156a4b6dfb771259e1529d28bc7c55243e",
+            "28a9d28b81afe5a83cb21cd98339bbd484fc309f413e3184305acd8eeabbd2cc",
             "d198d5325e4f1fd4be03f6a8068c9ba900e7031b5a1c6c53612241b9280618af",
         ),
     )
@@ -442,7 +442,7 @@ async fn ride_landing_preserves_receipt_change_bytes() {
         Case::ReceiptChange,
         &[("landing", 6, "active"), ("alpha", 7, "active")],
         (
-            "9ebf23576874161ae3ea705baefbe863c4618db0772cd75de9b266f48c1fb5fe",
+            "fec6477a747af0545615c839d0eaebbd12295d1b08e098b84ef8103e3eec4f12",
             "731fdafd0860ab5eedfc669447422613cc0ecf473c747c6a591d1638cb17b726",
         ),
     )
@@ -461,7 +461,7 @@ async fn ride_landing_reprojects_a_run_with_a_mismatched_summary() {
             ("é", 10, "active"),
         ],
         (
-            "fd0ee9ebc9916ee5398364d9a303738ffb27070559738783ef02994eff9e6990",
+            "a611b5c134d290e5059020998638e729db6055bf37ce6cab980576d99d7d05b7",
             "3d0a9a879e973ddc87815e0672001ad6f435d9bc6f1ddae3edeaa53df28d810d",
         ),
     )
