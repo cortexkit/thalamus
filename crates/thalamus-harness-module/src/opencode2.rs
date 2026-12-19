@@ -4259,6 +4259,21 @@ impl Host for Opencode2Host {
             if driver.bring_in(&session.0).await.is_err() {
                 return Ok(false);
             }
+            // The server may have finished the cut turn on its own before the restart, and
+            // the runner may have looked before this server could be read: with the
+            // history just brought in, a turn it proves finished ends from that history,
+            // and the trigger, not stored above, is never posted.
+            let runner = self.runner.get().and_then(std::sync::Weak::upgrade);
+            if let (Some(runner), Some((_, reference))) = (runner, self.hosted(&session.0)) {
+                match runner.end_finished_cut_turn(&reference, trigger).await {
+                    Ok(true) => return Ok(false),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(target: "opencode2", session = %session.0, %error,
+                            "couldn't check whether the cut turn had finished; it resumes");
+                    }
+                }
+            }
         }
         let body = json!({"id": trigger, "text": RESTART_PROMPT, "delivery": "queue"});
         Ok(self

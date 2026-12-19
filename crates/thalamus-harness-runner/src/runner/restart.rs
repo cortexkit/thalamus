@@ -670,14 +670,10 @@ impl Runner {
     ///
     /// The host is asked for what it stored since the runner last looked
     /// ([`super::host::Host::catch_up`], which reads only the messages after the newest one
-    /// the runner holds). The turn counts as finished only when that history proves it:
-    /// the run's newest reply comes after the cut step, is the newest message the host
-    /// stored, answers the run's newest prompt, and is a final answer (completed, or ended
-    /// with an error the host reported), and every tool call of the run has its result.
-    /// Then the run stops waiting, nothing is offered to the host, and the next observation
-    /// ends the run from that history, as it would have ended without the restart. Without
-    /// that proof (a failed read, a later message, a call without a result, a reply that
-    /// isn't final), the run resumes as before. Answers whether the run stopped waiting.
+    /// the runner holds), and [`Self::end_proven_finished_turn`] judges the result. A host
+    /// that can't be read yet (a server still starting after the restart) brings nothing
+    /// in here; OpenCode 2 checks again right before it posts its resume prompt
+    /// ([`Self::end_finished_cut_turn`]). Answers whether the run stopped waiting.
     async fn end_turn_finished_before_cut(
         &self,
         reference: &str,
@@ -686,18 +682,16 @@ impl Runner {
         native: &thalamus_harness::contract::SessionId,
         host: &std::sync::Arc<dyn super::host::Host>,
     ) -> Result<bool, Error> {
-        // Only a run that was never offered a resume, and whose wait is a restart's, not a
-        // spending limit's: a step a spending limit stopped never reached the model, and a
-        // host that stored a trigger may already be running the resumed turn.
-        let first_offer = |restart: &Restart| {
-            restart.awaits_restart() && restart.trigger.is_none() && restart.spend_grant.is_none()
-        };
         let waiting = self.store.snapshot(reference, |tx| {
             Ok(tx
                 .live_runs::<RunRecord>()?
                 .into_iter()
                 .find(RunRecord::is_waiting_for_restart)
-                .filter(|run| run.restart.as_ref().is_some_and(first_offer))
+                .filter(|run| {
+                    run.restart
+                        .as_ref()
+                        .is_some_and(|restart| unoffered(restart, None))
+                })
                 .map(|run| run.run_id))
         })?;
         let Some(run_id) = waiting else {
@@ -711,6 +705,82 @@ impl Runner {
                 "the host's history after a restart's cut couldn't be read; the cut step resumes");
             return Ok(false);
         }
+        self.end_proven_finished_turn(reference, guard, key, native, host, &run_id, None)
+            .await
+    }
+
+    /// For a host whose resume prompt is a message it stores (OpenCode 2), called by its
+    /// [`super::host::Host::restart_turn`] right before it posts `trigger`: once it has
+    /// brought the runner up to date with what it stored, and found `trigger` not among
+    /// it. The runner's own check before the offer can come while the host's server is
+    /// still starting after the restart and can't be read; this one reads a running server.
+    /// When the history proves the cut turn finished ([`Self::end_proven_finished_turn`]),
+    /// the run stops waiting and forgets `trigger`, and the host must not post it. Answers
+    /// whether it did.
+    pub async fn end_finished_cut_turn(
+        &self,
+        reference: &str,
+        trigger: &str,
+    ) -> Result<bool, Error> {
+        if !self.resume_after_restart() {
+            return Ok(false);
+        }
+        let mut guard = Some(self.lock(reference).await);
+        let Some(session) = self.session(reference).map_err(|refusal| refusal.message)? else {
+            return Ok(false);
+        };
+        let Some(native) = &session.host else {
+            return Ok(false);
+        };
+        let host = self.host_for(&session)?.clone();
+        let waiting = self.store.snapshot(reference, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .find(RunRecord::is_waiting_for_restart)
+                .filter(|run| {
+                    run.restart
+                        .as_ref()
+                        .is_some_and(|restart| unoffered(restart, Some(trigger)))
+                })
+                .map(|run| run.run_id))
+        })?;
+        let Some(run_id) = waiting else {
+            return Ok(false);
+        };
+        self.end_proven_finished_turn(
+            reference,
+            &mut guard,
+            &session.key,
+            &native.id,
+            &host,
+            &run_id,
+            Some(trigger),
+        )
+        .await
+    }
+
+    /// Whether the runner's index, kept current by the caller, proves that the host
+    /// finished the turn of `run_id`, which a restart cut. The turn counts as finished only
+    /// when the run's newest reply comes after the cut step, is the newest message the host
+    /// stored, answers the run's newest prompt, and is a final answer (completed, or ended
+    /// with an error the host reported), and every tool call of the run has its result.
+    /// Then the run stops waiting, nothing is offered to the host, and the next observation
+    /// ends the run from that history, as it would have ended without the restart. Without
+    /// that proof (a failed read, a later message, a call without a result, a reply that
+    /// isn't final), the run resumes as before. `offered` is a resume trigger the host
+    /// proved it doesn't hold; any other recorded trigger keeps the run resuming.
+    #[allow(clippy::too_many_arguments)]
+    async fn end_proven_finished_turn(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        key: &str,
+        native: &thalamus_harness::contract::SessionId,
+        host: &std::sync::Arc<dyn super::host::Host>,
+        run_id: &str,
+        offered: Option<&str>,
+    ) -> Result<bool, Error> {
         // Each way the proof fails is logged with its reason: the run then resumes, and the
         // reason says why a turn that looks finished was resumed all the same.
         let resume = |reason: &str| -> Result<bool, Error> {
@@ -719,13 +789,13 @@ impl Runner {
             Ok(false)
         };
         let candidate = self.store.snapshot(reference, |tx| {
-            let Some(run) = tx.run_state::<RunRecord>(&run_id)? else {
+            let Some(run) = tx.run_state::<RunRecord>(run_id)? else {
                 return Ok(Err("run_gone"));
             };
             let Some(restart) = run
                 .restart
                 .as_ref()
-                .filter(|restart| !run.terminal() && first_offer(restart))
+                .filter(|restart| !run.terminal() && unoffered(restart, offered))
             else {
                 return Ok(Err("wait_changed"));
             };
@@ -807,10 +877,10 @@ impl Runner {
             return resume(reason);
         }
         // Nothing may have changed while the session's lock was released for the reads:
-        // the run still waits for its first resume offer at the same cut, and the reply
-        // is still the newest message the host stored.
+        // the run still waits, unoffered, at the same cut, and the reply is still the
+        // newest message the host stored.
         let ended = self.store.write(reference, |tx| {
-            let Some(mut run) = tx.run_state::<RunRecord>(&run_id)? else {
+            let Some(mut run) = tx.run_state::<RunRecord>(run_id)? else {
                 return Ok(false);
             };
             if run.terminal() || tx.newest_host_mid(&run.lineage)?.as_deref() != Some(&mid) {
@@ -819,12 +889,15 @@ impl Runner {
             let Some(restart) = run
                 .restart
                 .as_mut()
-                .filter(|restart| first_offer(restart) && restart.through == through)
+                .filter(|restart| unoffered(restart, offered) && restart.through == through)
             else {
                 return Ok(false);
             };
+            // A trigger the host never stored starts nothing: forgotten, it can't make an
+            // observation take the turn for a resumed one (`RunRecord::resumed_turn`).
+            restart.trigger = None;
             restart.resumed();
-            tx.put_run_state(&run_id, &run)?;
+            tx.put_run_state(run_id, &run)?;
             Ok(true)
         })?;
         if ended {
@@ -953,6 +1026,16 @@ fn end(
     tx.put_run(&run.run_id, run)?;
     tx.event(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state, "reason": run.reason}));
     Ok(())
+}
+
+/// Whether `restart` is a restart's wait (not a spending limit's) that no resume reached
+/// the host for: no trigger recorded, or only `offered`, which the host proved it doesn't
+/// hold. A step a spending limit stopped never reached the model, so its history proves
+/// nothing about the turn; and a host that holds a trigger may already run the resumed turn.
+fn unoffered(restart: &Restart, offered: Option<&str>) -> bool {
+    restart.awaits_restart()
+        && restart.spend_grant.is_none()
+        && (restart.trigger.is_none() || restart.trigger.as_deref() == offered)
 }
 
 /// The run's newest reply, as its index row, when the runner's index shows it may end a
@@ -1701,6 +1784,60 @@ mod tests {
         assert_eq!(status["state"], "paused", "{status}");
     }
 
+    /// The runner's check before the first offer can come while the host can't be read yet
+    /// (an OpenCode 2 server still starting after the restart), so the offer goes ahead
+    /// and records a trigger the host doesn't take. A host that then brings in the finished
+    /// turn right before posting that trigger asks again; the run then ends `completed`
+    /// without it. Another trigger, which the host may hold, proves nothing.
+    #[tokio::test]
+    async fn a_turn_found_finished_right_before_the_resume_is_posted_ends_without_it() {
+        let f = fixture();
+        let (binding, reference, run) = cut_after_a_tool_step(&f, &[]).await;
+        *f.host.restart_answer.lock().unwrap() = Some(Ok(false));
+        assert!(offer_restart(&f, &reference).await);
+        assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 1);
+        let trigger = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                let run = tx.live_runs::<RunRecord>()?.pop().unwrap();
+                Ok(run.restart.unwrap().trigger.unwrap())
+            })
+            .unwrap();
+        f.host.push(json!({"id": "final-reply", "type": "assistant",
+            "time": {"created": 1_002, "completed": 1_003}, "finish": "stop",
+            "content": [{"type": "text", "text": "the final answer"}]}));
+        f.runner.catch_up(&reference).await;
+        assert!(!f
+            .runner
+            .end_finished_cut_turn(&reference, "another-trigger")
+            .await
+            .unwrap());
+        assert!(f.runner.waits_for_restart(&reference).unwrap());
+        assert!(f
+            .runner
+            .end_finished_cut_turn(&reference, &trigger)
+            .await
+            .unwrap());
+        assert!(!f.runner.waits_for_restart(&reference).unwrap());
+        let restart = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                let run = tx.live_runs::<RunRecord>()?.pop().unwrap();
+                Ok(run.restart.unwrap())
+            })
+            .unwrap();
+        assert!(restart.trigger.is_none(), "{restart:?}");
+        f.observe(&reference).await;
+        let result = f
+            .call(&binding, "run.result", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "completed", "{result}");
+        assert_eq!(result["final_message"]["mid"], "final-reply", "{result}");
+    }
+
     /// The host's turn ended with an error it stored before the cut. The run ends with
     /// that error, and the host is never asked to resume the turn.
     #[tokio::test]
@@ -1744,7 +1881,8 @@ mod tests {
 
         let unreported = fixture();
         unreported.host.retries_failed.store(true, Ordering::SeqCst);
-        let (_, reference, _) = cut_after_a_tool_step(&unreported, std::slice::from_ref(&failed)).await;
+        let (_, reference, _) =
+            cut_after_a_tool_step(&unreported, std::slice::from_ref(&failed)).await;
         assert!(offer_restart(&unreported, &reference).await);
         assert_eq!(unreported.host.restart_offers.load(Ordering::SeqCst), 1);
 
