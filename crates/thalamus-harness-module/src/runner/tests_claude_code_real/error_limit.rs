@@ -137,7 +137,11 @@ async fn real_claude_code_still_shortens_a_failed_result_one_unit_past_its_limit
         let body = json!({"content": [{"type": "text", "text": "a".repeat(size)}],
             "isError": true, "errorCode": "echo_failed"});
         let text = text_of(&case, &delivered(&case, Answer::Reply(body), false).await);
-        assert_eq!(text.contains(CLAUDE_CODE_MARKER), shortened, "{case}: {text}");
+        assert_eq!(
+            text.contains(CLAUDE_CODE_MARKER),
+            shortened,
+            "{case}: {text}"
+        );
         if !shortened {
             assert_eq!(text, "a".repeat(size), "{case}");
         }
@@ -157,7 +161,10 @@ async fn real_claude_code_reads_a_refusal_cut_to_its_own_limit_whole() {
         message: message.clone(),
         detail: json!({"raw": "tab\there"}),
     };
-    let text = text_of("refusal", &delivered("refusal", Answer::Refusal(refusal), true).await);
+    let text = text_of(
+        "refusal",
+        &delivered("refusal", Answer::Refusal(refusal), true).await,
+    );
     assert!(!text.contains(CLAUDE_CODE_MARKER), "{text}");
     assert!(utf16(&text) <= LIMIT, "{}", utf16(&text));
     // A line more would not have fitted: the cut kept as much as Claude Code passes on.
@@ -169,7 +176,10 @@ async fn real_claude_code_reads_a_refusal_cut_to_its_own_limit_whole() {
     let shown = shown["message"].as_str().unwrap();
     let at = shown.find("[The runner cut this result:").unwrap();
     let (kept, note) = shown.split_at(at);
-    assert!(kept.ends_with('\n') && message.starts_with(kept), "{kept:?}");
+    assert!(
+        kept.ends_with('\n') && message.starts_with(kept),
+        "{kept:?}"
+    );
     let lines = |text: &str| cortexkit_role_tool_provider::result::text_lines(text);
     let omitted = ResultCut::new(lines(&message) - lines(kept), message.len() - kept.len());
     assert_eq!(note, cut_note(&omitted));
@@ -187,7 +197,10 @@ async fn real_claude_code_reads_a_refusal_no_cut_fits_as_the_fixed_text() {
         message: message.clone(),
         detail: json!({"blob": "d".repeat(12_000)}),
     };
-    let text = text_of("fallback", &delivered("fallback", Answer::Refusal(refusal), true).await);
+    let text = text_of(
+        "fallback",
+        &delivered("fallback", Answer::Refusal(refusal), true).await,
+    );
     assert!(!text.contains(CLAUDE_CODE_MARKER), "{text}");
     assert!(utf16(&text) <= LIMIT, "{}", utf16(&text));
     let shown: Value = serde_json::from_str(&text).unwrap();

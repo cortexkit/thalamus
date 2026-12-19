@@ -3884,12 +3884,9 @@ fn recorded_result(
         return None;
     }
     let succeeded = record.withdrawal.is_none()
-        && record
-            .outcome
-            .as_ref()
-            .is_some_and(|outcome| {
-                outcome["outcome"] == "completed" && outcome["result"]["isError"] != true
-            });
+        && record.outcome.as_ref().is_some_and(|outcome| {
+            outcome["outcome"] == "completed" && outcome["result"]["isError"] != true
+        });
     Some(if succeeded {
         StoredResult::Succeeded
     } else {

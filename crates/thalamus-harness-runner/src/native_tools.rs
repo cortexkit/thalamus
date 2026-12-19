@@ -612,12 +612,12 @@ pub const EXPECT_RESULT_CUT: bool = result_intake::CUT_TOOL_RESULTS;
 pub fn cut_reply_for_test(
     reply: Value,
     host: Option<HostFailedResults>,
-) -> (Outcome, Option<cortexkit_role_llm_runner::tool_result_limit::ResultCut>) {
-    let intake = Policy::with(
-        Format::V1,
-        result_intake::CutSettings { cut: true, host },
-    )
-    .payload(reply);
+) -> (
+    Outcome,
+    Option<cortexkit_role_llm_runner::tool_result_limit::ResultCut>,
+) {
+    let intake =
+        Policy::with(Format::V1, result_intake::CutSettings { cut: true, host }).payload(reply);
     (intake.outcome, intake.cut)
 }
 

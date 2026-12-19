@@ -428,7 +428,8 @@ pub async fn record_cut_pages(
         &format!("thalamus-display-cut-v2/{state}-{name}-display.json"),
         &scratch_paths(&display),
     );
-    let limits = json!({"arguments_bytes": 2048, "result_bytes": 16384, "error_result_bytes": 65536});
+    let limits =
+        json!({"arguments_bytes": 2048, "result_bytes": 16384, "error_result_bytes": 65536});
     let limited = page(
         "session.history",
         json!({"form": "display", "limits": limits}),

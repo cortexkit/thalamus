@@ -1456,7 +1456,10 @@ async fn failed_result_rig() -> (Rig, String) {
         .reply(
             "msg_fail",
             vec![call("toolu_fail", json!({}))],
-            vec![(result("toolu_fail", "the provider's error", true), accepted())],
+            vec![(
+                result("toolu_fail", "the provider's error", true),
+                accepted(),
+            )],
             "tool_use",
             SPENT,
         )
@@ -1500,7 +1503,12 @@ async fn a_failed_provider_result_shows_its_calls_cut_counts() {
         .as_array()
         .unwrap()
         .iter()
-        .flat_map(|entry| entry["row"]["parts"].as_array().cloned().unwrap_or_default())
+        .flat_map(|entry| {
+            entry["row"]["parts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
         .filter(|part| part["type"] == "tool_result")
         .map(|part| part["cut"].clone())
         .collect();

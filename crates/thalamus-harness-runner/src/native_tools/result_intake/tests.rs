@@ -36,7 +36,10 @@ fn legacy_tool_result_keeps_the_old_inclusive_byte_limit_and_refusal_text() {
         message: "x".repeat(size),
         detail: json!({"raw":true}),
     };
-    assert_eq!(off.failure(refusal(65_536), true, "call").outcome, refusal(65_536));
+    assert_eq!(
+        off.failure(refusal(65_536), true, "call").outcome,
+        refusal(65_536)
+    );
     assert_eq!(
         json!(off.failure(refusal(65_537), true, "call").outcome),
         json!({
@@ -329,7 +332,9 @@ fn claude_code_failed_text_results_are_cut_to_its_limit_and_successes_keep_the_s
         let body = json!({"content":[{"type":"text","text":"a".repeat(size)}],
             "isError":true, "errorCode":"tool_failed"});
         let intake = host.payload(body);
-        let cut = intake.cut.expect("a failed result over Claude Code's limit is cut");
+        let cut = intake
+            .cut
+            .expect("a failed result over Claude Code's limit is cut");
         let result = completed(intake.outcome);
         assert_eq!(result["isError"], true);
         assert_eq!(result["errorCode"], "tool_failed");

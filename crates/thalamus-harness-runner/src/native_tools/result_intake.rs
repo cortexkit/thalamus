@@ -177,7 +177,12 @@ impl Policy {
     }
 
     /// `call` names the call in a warning when a refusal can't be fitted to the host.
-    pub(crate) fn failure(self, mut outcome: Outcome, provider_refusal: bool, call: &str) -> Intake {
+    pub(crate) fn failure(
+        self,
+        mut outcome: Outcome,
+        provider_refusal: bool,
+        call: &str,
+    ) -> Intake {
         if !self.cut {
             return bounded(outcome).into();
         }
@@ -251,7 +256,8 @@ pub fn claude_code_failed_results() -> HostFailedResults {
 /// (`anthropic_formats::outcome_result`).
 fn claude_code_refusal_text(outcome: &Outcome) -> String {
     let value = serde_json::to_value(outcome).expect("an outcome is JSON");
-    let rendered = crate::runner::store::entry_codec::anthropic_formats::outcome_result(&value, None);
+    let rendered =
+        crate::runner::store::entry_codec::anthropic_formats::outcome_result(&value, None);
     rendered["content"][0]["text"]
         .as_str()
         .unwrap_or_default()
@@ -301,8 +307,8 @@ pub fn cut_refusal_for_host_rendered(
         let note_rendered = measure(note).saturating_sub(envelope);
         let kept_rendered = rendered.saturating_sub(envelope + note_rendered).max(1);
         let kept_units = limit.unit.measure(kept);
-        let fits = room.saturating_sub(note_rendered) as u128 * kept_units as u128
-            / kept_rendered as u128;
+        let fits =
+            room.saturating_sub(note_rendered) as u128 * kept_units as u128 / kept_rendered as u128;
         let next = usize::try_from(fits).unwrap_or(usize::MAX) + limit.unit.measure(note);
         // Always leave less room than the attempt that didn't fit.
         max = next.min(max.saturating_sub(1));
