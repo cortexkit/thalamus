@@ -2502,11 +2502,14 @@ mod live {
     /// lost while the stream was down.
     pub(super) async fn follow(driver: Weak<Driver>, native: String, queue: Arc<Queue>) {
         let mut replies: HashMap<String, Reply> = HashMap::new();
+        let mut streamed: HashMap<String, Streamed> = HashMap::new();
         while let Some((events, dropped)) = queue.take().await {
             if dropped {
                 replies.clear();
+                streamed.clear();
             }
             let (batch, lost) = batch(&mut replies, &events);
+            note_streamed(&native, &mut streamed, &events, &batch);
             let gap = dropped || lost;
             if batch.is_empty() && !gap {
                 continue;
@@ -2523,6 +2526,78 @@ mod live {
             let batch = crate::bridge::shim_v4::EventBatch { batch, gap };
             if let Err(error) = runner.ingest_events(&reference, batch).await {
                 tracing::debug!(target: "opencode2", session = %native, error, "live frames were not taken");
+            }
+        }
+    }
+
+    /// How one reply's text reached the live lane: the text fragments OpenCode 2's event
+    /// stream carried, how many became live frames, in how many takes of the queue they
+    /// came, and how far apart the first and last arrived.
+    pub(super) struct Streamed {
+        fragments: u64,
+        framed: u64,
+        bytes: usize,
+        takes: u64,
+        first: std::time::Instant,
+        last: std::time::Instant,
+    }
+
+    /// Count `events`' text fragments per reply, and log each reply's count once its step
+    /// ends, so live text that reaches readers in one piece can be told apart from a host
+    /// that sent it in one piece.
+    fn note_streamed(
+        native: &str,
+        streamed: &mut HashMap<String, Streamed>,
+        events: &[Value],
+        batch: &[Value],
+    ) {
+        let now = std::time::Instant::now();
+        let mut taken = std::collections::HashSet::new();
+        for event in events {
+            let Some(mid) = event["data"]["assistantMessageID"].as_str() else {
+                continue;
+            };
+            if event["type"] == "session.text.delta" {
+                let reply = streamed.entry(mid.to_owned()).or_insert(Streamed {
+                    fragments: 0,
+                    framed: 0,
+                    bytes: 0,
+                    takes: 0,
+                    first: now,
+                    last: now,
+                });
+                reply.fragments += 1;
+                reply.bytes += event["data"]["delta"].as_str().map_or(0, str::len);
+                reply.last = now;
+                if taken.insert(mid.to_owned()) {
+                    reply.takes += 1;
+                }
+            }
+        }
+        for frame in batch {
+            let event = &frame["event"];
+            if event["type"] == "text_delta" {
+                if let Some(reply) = event["mid"].as_str().and_then(|mid| streamed.get_mut(mid)) {
+                    reply.framed += 1;
+                }
+            }
+        }
+        for event in events {
+            if !matches!(
+                event["type"].as_str(),
+                Some("session.step.ended" | "session.step.failed")
+            ) {
+                continue;
+            }
+            let Some(mid) = event["data"]["assistantMessageID"].as_str() else {
+                continue;
+            };
+            if let Some(reply) = streamed.remove(mid) {
+                tracing::info!(target: "opencode2", session = %native, mid,
+                    fragments = reply.fragments, framed = reply.framed,
+                    bytes = reply.bytes, takes = reply.takes,
+                    span_ms = reply.last.duration_since(reply.first).as_millis() as u64,
+                    "a reply's live text reached the runner");
             }
         }
     }
