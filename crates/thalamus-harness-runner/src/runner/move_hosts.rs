@@ -28,6 +28,51 @@ pub struct ScenarioCopy {
     pub content: Option<ContentLocator>,
 }
 
+/// One step of a moved chat as the destination writes it into Antigravity's own history:
+/// a prompt, a model reply with its calls, or one call's result. The staged file holds one
+/// per line, oldest first; the Antigravity host encodes each as the agent stores it.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AntigravityStep {
+    Prompt {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        media: Vec<AntigravityMedia>,
+        at_ms: u64,
+    },
+    Model {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        calls: Vec<AntigravityCall>,
+        at_ms: u64,
+    },
+    Tool {
+        call: AntigravityCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        at_ms: u64,
+    },
+}
+
+/// A call as Antigravity names it: plan tools carry the agent's `mcp_thalamus_` prefix.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+}
+
+/// Inline media of a moved prompt, `data` in standard base64.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityMedia {
+    pub mime: String,
+    pub data: String,
+}
+
 pub struct ClaudeJournalFormat {
     pub version: &'static str,
     pub line_limit: usize,
@@ -91,4 +136,35 @@ pub trait MoveHosts: Send + Sync {
     fn claude_model_tool_name<'a>(&self, name: &'a str) -> Option<&'a str>;
     /// Whether the Claude Code session file at `path` holds a reply the model wrote.
     fn claude_has_model_reply(&self, path: &Path) -> Result<bool, String>;
+
+    /// Whether the Antigravity host runs, so a chat can move onto it.
+    fn has_antigravity(&self) -> bool {
+        false
+    }
+
+    /// The context window and output limit Antigravity reports for `model`.
+    fn antigravity_limits(&self, _model: &OpenModel) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Create the moved chat's Antigravity conversation under the id `id`, in its own
+    /// private folder, holding the staged `steps` ([`AntigravityStep`], one per line).
+    /// Repeating it for the same id starts the conversation over.
+    async fn publish_antigravity(
+        &self,
+        _id: Uuid,
+        _model: &OpenModel,
+        _steps: File,
+    ) -> Result<(), Refusal> {
+        Err(Refusal::new(
+            "unavailable",
+            "the Antigravity host is not enabled",
+            None,
+        ))
+    }
+
+    /// Remove the conversation [`Self::publish_antigravity`] created for `id`, if any.
+    async fn abort_antigravity(&self, _id: Uuid) -> Result<(), Refusal> {
+        Ok(())
+    }
 }

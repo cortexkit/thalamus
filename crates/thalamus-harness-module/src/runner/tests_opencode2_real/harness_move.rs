@@ -61,7 +61,11 @@ async fn app_call(
     Box::pin(harness_move::serve_route(runner, route, request.as_bytes())).await
 }
 
-async fn app_translate(runner: &Runner, source: &Binding, request: &Value) -> (Value, Value) {
+pub(super) async fn app_translate(
+    runner: &Runner,
+    source: &Binding,
+    request: &Value,
+) -> (Value, Value) {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use sha2::{Digest, Sha256};
 
@@ -127,7 +131,12 @@ async fn app_translate(runner: &Runner, source: &Binding, request: &Value) -> (V
     (artifacts, list)
 }
 
-async fn app_install(runner: &Runner, source: &Binding, destination: &str, list: &Value) {
+pub(super) async fn app_install(
+    runner: &Runner,
+    source: &Binding,
+    destination: &str,
+    list: &Value,
+) {
     let cut = list["newest"]["ordinal"].as_u64().unwrap() - 1;
     let cut = list["messages"]
         .as_array()

@@ -216,6 +216,40 @@ fn results_follow_their_calls_edits_and_a_dropped_first_call() {
     assert_eq!(out[3], items[6]);
 }
 
+/// A reply moved here from another harness holds a call Google never signed. Its first
+/// call goes with Google's placeholder signature, and a signed call keeps its own.
+#[test]
+fn a_moved_reply_s_unsigned_first_call_takes_the_placeholder() {
+    let mut steps = steps();
+    steps[1].body["parts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("thoughtSignature");
+    let mut items = items();
+    items[1]["parts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("thoughtSignature");
+    let known = pair(&items, &steps).unwrap().unwrap().known;
+    let plan = plan(
+        json!([
+            {"item": "entry", "ordinal": 2, "mid": "step-1", "parts": [{"id": "c1", "prefix": false}]},
+            {"item": "entry", "ordinal": 4, "mid": "step-3", "parts": [
+                {"id": "c2", "prefix": false}, {"id": "c3", "prefix": false}
+            ]},
+            {"item": "entry", "ordinal": 7, "mid": "step-6", "parts": [{"id": "0", "prefix": false}]}
+        ]),
+        json!({}),
+        Some("step-6"),
+    );
+    let out = render(&items, &known, &HashSet::new(), &plan).unwrap();
+    assert_eq!(
+        out[0],
+        json!({"role": "model", "parts": [{"functionCall": {"name": "echo", "args": {"text": "a"}}, "thoughtSignature": "skip_thought_signature_validator"}]})
+    );
+    assert_eq!(out[2], items[3]);
+}
+
 #[test]
 fn a_replaced_text_loses_its_signature_and_two_adjacent_replies_are_refused() {
     let items = items();

@@ -1,0 +1,268 @@
+//! An OpenCode 2 head moves to Antigravity and goes on there: the move writes its
+//! history into a new Antigravity conversation, the destination's intake indexes the
+//! moved steps as the move list numbered them, and a turn after the move runs on the
+//! moved history.
+
+use super::harness_move::{app_install, app_translate};
+use super::*;
+use crate::runner::{harness_move, Binding, Refusal};
+use std::collections::BTreeMap;
+use std::io::BufRead;
+use std::process::{Command, Stdio};
+
+const ID: &str = "ses_harness_move_agy_source";
+const TAIL: &str = "NEWEST-SYNTHETIC-ANSWER";
+const AFTER: &str = "ANTIGRAVITY-AFTER-MOVE please answer";
+const MODEL: &str = "antigravity-gemini-4-neon";
+
+struct Upstream(std::process::Child);
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn call(
+    runner: &Runner,
+    binding: &Binding,
+    method: &str,
+    params: Value,
+) -> Result<Value, Refusal> {
+    let body = json!({"method":method,"params":params}).to_string();
+    Box::pin(runner.dispatch(binding, body.as_bytes()))
+        .await
+        .map(|response| serde_json::from_str(&response).unwrap())
+}
+
+fn upstream(out: &std::path::Path) -> (Upstream, std::net::SocketAddr) {
+    std::fs::create_dir_all(out).unwrap();
+    let mut child = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../probes/antigravity-linux/stand-in.py"
+        ))
+        .arg(out)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut port = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    (
+        Upstream(child),
+        (
+            std::net::Ipv4Addr::LOCALHOST,
+            port.trim().parse::<u16>().unwrap(),
+        )
+            .into(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, the module image and python3; loopback models"]
+async fn real_app_harness_move_opencode_to_antigravity() {
+    let agy_bin = std::env::var_os("THALAMUS_ANTIGRAVITY_BIN")
+        .expect("set THALAMUS_ANTIGRAVITY_BIN to Antigravity 1.5.29");
+    let mc = Arc::new(super::super::test_providers::Mc::default());
+    let mut rig = Rig::start_with("opencode-agy-move", Some(mc.clone())).await;
+    let (seed, template) = moved_rows::template(&rig).await;
+    let mut rows = moved_rows::history(&template, &seed, ID, 2);
+    rows.retain(|row| matches!(row["type"].as_str(), Some("user" | "assistant")));
+    let last = rows.last_mut().unwrap();
+    assert_eq!(last["type"], "assistant");
+    last["content"] = json!([{"type":"text","text":TAIL}]);
+    let newest = last["id"].as_str().unwrap().to_owned();
+    let mut source = rig.binding(ID);
+    let stamp = source.stamp.as_mut().unwrap();
+    stamp.kind = subc_protocol::scope::ScopeKind::Head;
+    stamp.owner_authorized = true;
+    stamp.attributes.agent_id = Some("synthetic-agent".into());
+    stamp.project_id = Some("synthetic-project".into());
+    let cwd = source.project_root().unwrap().canonicalize().unwrap();
+    moved_rows::import(&rig, ID, &cwd, &rows);
+    let mut plan = plan(&["prefrontal-core"]);
+    plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
+    rig.call(
+        &source,
+        "harness.host_start",
+        json!({"plan":plan,"send_id":"source-start","model":model()}),
+    )
+    .await;
+    rig.call(
+        &source,
+        "session.adopt",
+        json!({"plan":plan,"send_id":"source-adopt"}),
+    )
+    .await;
+    let source_ref = source.session_ref().unwrap();
+
+    rig._watcher.abort();
+    rig.running.release().await;
+    let out = rig.root.join("agy-upstream");
+    let (_upstream, addr) = upstream(&out);
+    let agy = crate::antigravity::host::AntigravityHost::new(
+        rig.ledger.clone(),
+        crate::antigravity::Config {
+            executable: std::path::PathBuf::from(agy_bin).canonicalize().unwrap(),
+            version: crate::antigravity::PINNED_VERSION.into(),
+            gateway: true,
+        },
+        &rig.root,
+    );
+    let opencode = Arc::new(crate::opencode2::Opencode2Host::new(
+        rig.ledger.clone(),
+        rig.config.clone(),
+        &rig.root,
+    ));
+    opencode.set_generation(rig.generation + 1);
+    opencode.set_secrets(rig.secrets.clone());
+    let runner = Runner::with_hosts(
+        rig.store.clone(),
+        crate::high_water::test_handle(&rig.store),
+        rig.ledger.clone(),
+        BTreeMap::from([
+            (
+                crate::runner::host::OPENCODE2.into(),
+                opencode.clone() as Arc<dyn super::super::host::Host>,
+            ),
+            (
+                crate::runner::host::ANTIGRAVITY.into(),
+                agy.clone() as Arc<dyn super::super::host::Host>,
+            ),
+        ]),
+        Some(Arc::new(ProviderHandle(rig.provider.clone()))),
+    )
+    .unwrap();
+    super::super::test_providers::attach_with_moved_views(
+        &runner,
+        &rig.store,
+        &mc,
+        Some(rig.root.join("translated-moved-views")),
+    );
+    runner.set_harness_move_root(rig.root.clone());
+    rig.running = crate::opencode2::start(&runner, opencode.clone())
+        .await
+        .unwrap();
+    opencode.start_server().await.unwrap();
+    runner.background_recovery().await;
+    agy.attach_runner(&runner);
+    let deps = crate::antigravity::ports::deps(
+        &runner,
+        &agy,
+        crate::antigravity::ports::Upstream::Loopback {
+            addr,
+            synthetic_account: true,
+        },
+        None,
+    )
+    .unwrap();
+    let _agy_running =
+        crate::wire::start_antigravity_with_deps(&runner, &rig.ledger, agy.clone(), deps)
+            .await
+            .unwrap();
+    let _watcher = runner.spawn_watcher();
+
+    let target = json!({"provider":"google","model":MODEL});
+    let translate = json!({"method":harness_move::TRANSLATE,"params":{
+        "session_ref":source_ref,"to":"antigravity","through_mid":newest,"model":target,
+    }});
+    let (moved, list) = app_translate(&runner, &source, &translate).await;
+    let native = moved["session_id_new"].as_str().unwrap().to_owned();
+    uuid::Uuid::parse_str(&native).expect("an Antigravity conversation is named by a UUID");
+    assert_eq!(
+        list["session"],
+        json!({"runner": crate::runner_module("antigravity"), "harness": "antigravity", "session": native})
+    );
+    let messages = list["messages"].as_array().unwrap();
+    let numbered: Vec<_> = messages
+        .iter()
+        .filter_map(|row| Some((row["entry"].as_u64()?, row["mid"].as_str()?.to_owned())))
+        .collect();
+    for (index, (entry, mid)) in numbered.iter().enumerate() {
+        assert_eq!(*entry, index as u64 + 1, "{list}");
+        assert_eq!(*mid, format!("step-{index}"), "{list}");
+    }
+    assert_eq!(list["newest"]["ordinal"], numbered.len() as u64);
+    app_install(&runner, &source, &native, &list).await;
+
+    let mut destination = source.clone();
+    destination.identity = BindIdentity::new("antigravity", &native);
+    let destination_ref = destination.session_ref().unwrap();
+    assert_eq!(moved["session_ref_new"], destination_ref);
+    let started = call(
+        &runner,
+        &destination,
+        "harness.host_start",
+        json!({"plan":plan,"send_id":"dest-start","model":target}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["started"], true, "{started}");
+    call(
+        &runner,
+        &destination,
+        "session.adopt",
+        json!({"plan":plan,"send_id":"dest-adopt"}),
+    )
+    .await
+    .unwrap();
+    // Intake numbers the moved steps exactly as the move list did.
+    let index = runner.stored_entry_index(&destination_ref).unwrap();
+    let indexed: Vec<_> = index
+        .iter()
+        .map(|entry| (entry.ordinal, entry.mid.clone()))
+        .collect();
+    assert_eq!(indexed, numbered, "{index:?}");
+    let read = call(
+        &runner,
+        &destination,
+        "session.read",
+        json!({"from_ordinal":numbered.len(),"limit":1}),
+    )
+    .await
+    .unwrap();
+    assert!(read.to_string().contains(TAIL), "{read}");
+
+    let seen = std::fs::read_to_string(out.join("requests.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .count();
+    let run = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let accepted = call(
+                &runner,
+                &destination,
+                "session.send",
+                json!({"send_id":"after-move","prompt":AFTER}),
+            )
+            .await
+            .unwrap();
+            if accepted["run_id"].is_string() {
+                return accepted["run_id"].clone();
+            }
+            assert_eq!(accepted["state"], "pending", "{accepted}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the send after the move never named its run");
+    let status = crate::runner::tests::settle(&runner, &destination, &run, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests: Vec<Value> = std::fs::read_to_string(out.join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .skip(seen)
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let planner = requests
+        .iter()
+        .find(|row| row.to_string().contains("ANTIGRAVITY-AFTER-MOVE"))
+        .unwrap_or_else(|| panic!("no request carried the new prompt: {requests:?}"));
+    assert!(
+        planner.to_string().contains(TAIL),
+        "the request after the move must carry the moved history"
+    );
+}

@@ -694,9 +694,10 @@ billing wait in force.
 has run `/ctx-wrapup` (so the compaction provider's summaries reach its newest message)
 and prefrontal holds the agent (`runner_head.switch_harness` `prepare`), send
 `{session_ref, to, through_mid, model: {provider, model}}`. Use `to: "claude-code"`
-for an OpenCode 2 head and `to: "opencode2"` for a Claude Code head. Give the same
+for an OpenCode 2 head and `to: "opencode2"` for a Claude Code head. Either head can
+also move with `to: "antigravity"` when the Antigravity host runs. Give the same
 target model to the controller's switch preparation and host start; for Claude Code
-it must be an Anthropic model. `session_ref` is the source head's hosted reference
+it must be an Anthropic model, and for Antigravity a Google model the host routes. `session_ref` is the source head's hosted reference
 and `through_mid` is its newest message at wrap-up. Translation freezes writes to
 the source (reads still work) and returns `{session_ref_new, session_id_new, move_list}`.
 For `to: "claude-code"` pass `session_name` (prefrontal's prepared `session_id`).
@@ -704,7 +705,14 @@ It becomes the destination's route name and is returned unchanged as `session_id
 The reply also has `native_session_id` (the separate Claude Code UUID) and `file`
 (the native journal). For `to: "opencode2"` omit `session_name`; OpenCode imports
 the history into a new session and its ID becomes `session_id_new`.
-In both directions the source session stays frozen. With `dry_run: true`,
+For `to: "antigravity"` omit `session_name` too: the module creates a new
+Antigravity conversation in a private folder named by its UUID, which becomes
+`session_id_new`. It writes the history there as Antigravity's own steps: one step for
+each prompt, each model reply with its calls, and each call's result. A call left
+without a result gets a result saying it was interrupted. Reasoning isn't carried,
+because it isn't Google's signed reasoning. Each step is one destination entry,
+numbered from 1 in that order.
+In every direction the source session stays frozen. With `dry_run: true`,
 `through_mid` is optional and the reply is `{move_list, would_refuse?}`; only the
 move-list file is written. A disabled destination still produces a preview and a
 `would_refuse` explanation. With OpenCode 2 disabled there is no model catalog, so

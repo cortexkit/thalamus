@@ -1,7 +1,8 @@
 //! Durable switch state on the existing agent-move cut and reply tables.
 
 use super::{
-    Direction, Files, Translate, Value, CLAUDE_CODE, FREEZE, INSTALL_VIEW, OPENCODE2, TRANSLATE,
+    Direction, Files, Translate, Value, ANTIGRAVITY, CLAUDE_CODE, FREEZE, INSTALL_VIEW, OPENCODE2,
+    TRANSLATE,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -11,11 +12,13 @@ use uuid::Uuid;
 
 // Older builds look up only forward moves and assume their output is a Claude Code journal.
 const REVERSE: &str = "harness_move.translate.opencode2";
+// Builds before Antigravity moves don't look up these; abort an open one before rolling back.
+const TO_ANTIGRAVITY: &str = "harness_move.translate.antigravity";
 
 pub fn owns_cut(tx: &Connection, cut_id: &str) -> rusqlite::Result<bool> {
     tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4))",
-        params![cut_id, TRANSLATE, REVERSE, FREEZE],
+        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4,?5))",
+        params![cut_id, TRANSLATE, REVERSE, FREEZE, TO_ANTIGRAVITY],
         |row| row.get(0),
     )
 }
@@ -68,8 +71,8 @@ pub(super) fn demote(tx: &Connection, intent: &Intent) -> rusqlite::Result<()> {
 
 pub(super) fn has_staging(tx: &Connection, id: Uuid) -> rusqlite::Result<bool> {
     tx.query_row(
-        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3)",
-        params![id.simple().to_string(), TRANSLATE, REVERSE],
+        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4)",
+        params![id.simple().to_string(), TRANSLATE, REVERSE, TO_ANTIGRAVITY],
         decode::<Recorded>,
     )
     .optional()
@@ -145,6 +148,8 @@ impl Intent {
     pub(super) fn direction(&self) -> Direction {
         if self.destination == Direction::ToOpenCode.reference(self.id) {
             Direction::ToOpenCode
+        } else if self.destination == Direction::ToAntigravity.reference(self.id) {
+            Direction::ToAntigravity
         } else {
             Direction::ToClaude
         }
@@ -170,6 +175,7 @@ impl Intent {
         match self.direction() {
             Direction::ToClaude => TRANSLATE,
             Direction::ToOpenCode => REVERSE,
+            Direction::ToAntigravity => TO_ANTIGRAVITY,
         }
     }
 
@@ -243,8 +249,8 @@ pub fn at_source(
 ) -> rusqlite::Result<Option<(Intent, Phase, Option<Ready>)>> {
     tx.query_row(
         "SELECT r.reply FROM runner_move_freeze f JOIN runner_move_reply r USING(cut_id)
-         WHERE f.session_ref=?1 AND r.op IN (?2,?3)",
-        params![source, TRANSLATE, REVERSE],
+         WHERE f.session_ref=?1 AND r.op IN (?2,?3,?4)",
+        params![source, TRANSLATE, REVERSE, TO_ANTIGRAVITY],
         |row| {
             let data: Recorded = decode(row)?;
             Ok((data.intent, data.phase, data.ready))
@@ -329,16 +335,18 @@ pub fn admission(
 ) -> rusqlite::Result<Option<(Intent, Option<Ready>)>> {
     let record = match harness {
         CLAUDE_CODE => claude_destination(tx, reference)?,
-        OPENCODE2 => {
-            let Some(id) = id
-                .strip_prefix("ses_")
-                .and_then(|id| Uuid::parse_str(id).ok())
-            else {
+        OPENCODE2 | ANTIGRAVITY => {
+            let (id, op) = if harness == OPENCODE2 {
+                (id.strip_prefix("ses_"), REVERSE)
+            } else {
+                (Some(id), TO_ANTIGRAVITY)
+            };
+            let Some(id) = id.and_then(|id| Uuid::parse_str(id).ok()) else {
                 return Ok(None);
             };
             tx.query_row(
                 "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
-                params![id.simple().to_string(), REVERSE],
+                params![id.simple().to_string(), op],
                 decode::<Recorded>,
             )
             .optional()?
@@ -490,10 +498,13 @@ pub fn unclaim_open_code_tail(
     intent: &Intent,
     ready: Option<&Ready>,
 ) -> rusqlite::Result<()> {
-    if intent.direction() == Direction::ToOpenCode {
+    if matches!(
+        intent.direction(),
+        Direction::ToOpenCode | Direction::ToAntigravity
+    ) {
         // The snapshot includes the newest message id to validate its saved part
-        // numbers. OpenCode's driver stops scanning at the first indexed message.
-        // Remove the newest id at host start so the driver takes in the full history.
+        // numbers. OpenCode's driver and Antigravity's intake both read on from the newest
+        // indexed message. Remove it at host start so intake takes in the full history.
         let tail = &ready.ok_or(rusqlite::Error::InvalidQuery)?.tail;
         let removed = tx.execute(
             "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2 AND ordinal=?3",

@@ -22,6 +22,7 @@ mod first_send_hooks;
 mod fork_effort;
 mod google_platform;
 mod harness_move;
+mod harness_move_agy;
 mod head_effort;
 #[cfg(unix)]
 mod host_unavailable;

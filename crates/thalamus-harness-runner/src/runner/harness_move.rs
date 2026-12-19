@@ -1,5 +1,6 @@
 //! Translate a frozen head into a pending admission on another harness.
 
+pub mod agy;
 pub mod app;
 pub mod broca;
 pub mod files;
@@ -14,7 +15,7 @@ pub mod transcript;
 
 use super::{
     agent_data::{durable_reason, reason},
-    host::{CLAUDE_CODE, OPENCODE2},
+    host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2},
     move_hosts::{self, MoveHosts, OpenCodeMove},
     route_session_ref,
     store::message_numbers::{Numbers, Stored},
@@ -55,6 +56,8 @@ pub const STAGING_BUDGET: std::time::Duration = std::time::Duration::from_secs(3
 pub enum Direction {
     ToClaude,
     ToOpenCode,
+    /// From an OpenCode 2 or Claude Code head into a new Antigravity conversation.
+    ToAntigravity,
 }
 
 pub struct Target {
@@ -68,8 +71,9 @@ impl Direction {
         match harness {
             CLAUDE_CODE => Ok(Self::ToClaude),
             OPENCODE2 => Ok(Self::ToOpenCode),
+            ANTIGRAVITY => Ok(Self::ToAntigravity),
             _ => Err(unsupported(
-                "only OpenCode 2 and Claude Code heads can be translated",
+                "only OpenCode 2, Claude Code and Antigravity heads can be translated to",
             )),
         }
     }
@@ -78,19 +82,23 @@ impl Direction {
         match self {
             Self::ToClaude => CLAUDE_CODE,
             Self::ToOpenCode => OPENCODE2,
+            Self::ToAntigravity => ANTIGRAVITY,
         }
     }
 
-    pub fn source(self) -> &'static str {
+    /// The one harness a move in this direction starts from; `None` when it takes either
+    /// OpenCode 2 or Claude Code.
+    pub fn source(self) -> Option<&'static str> {
         match self {
-            Self::ToClaude => OPENCODE2,
-            Self::ToOpenCode => CLAUDE_CODE,
+            Self::ToClaude => Some(OPENCODE2),
+            Self::ToOpenCode => Some(CLAUDE_CODE),
+            Self::ToAntigravity => None,
         }
     }
 
     pub fn native(self, id: Uuid) -> String {
         match self {
-            Self::ToClaude => id.to_string(),
+            Self::ToClaude | Self::ToAntigravity => id.to_string(),
             Self::ToOpenCode => format!("ses_{}", id.simple()),
         }
     }
@@ -202,6 +210,7 @@ pub fn disabled_target(direction: Direction) -> Refusal {
     let name = match direction {
         Direction::ToClaude => "Claude Code",
         Direction::ToOpenCode => "OpenCode 2",
+        Direction::ToAntigravity => "Antigravity",
     };
     unavailable(format!("the {name} host is not enabled"))
 }
@@ -209,6 +218,7 @@ pub fn disabled_target(direction: Direction) -> Refusal {
 enum Destination<'a, W> {
     Claude(mapping::Mapping, Transcript<'a, W>),
     OpenCode(reverse::Transcript<'a, W>),
+    Antigravity(agy::Steps<W>),
 }
 
 impl<'a, W: Write> Destination<'a, W> {
@@ -240,6 +250,11 @@ impl<'a, W: Write> Destination<'a, W> {
                 )
                 .map_err(unavailable)?,
             )),
+            Direction::ToAntigravity => Ok(Self::Antigravity(agy::Steps::new(
+                out,
+                list,
+                source.harness == OPENCODE2,
+            ))),
         }
     }
 
@@ -268,6 +283,9 @@ impl<'a, W: Write> Destination<'a, W> {
             Self::OpenCode(transcript) => transcript
                 .push_counted(source, body, &cuts)
                 .map_err(unavailable)?,
+            Self::Antigravity(steps) => steps
+                .push(source, body, rides, &cuts)
+                .map_err(unavailable)?,
         }
         Ok(())
     }
@@ -277,6 +295,7 @@ impl<'a, W: Write> Destination<'a, W> {
         match self {
             Self::Claude(..) => true,
             Self::OpenCode(transcript) => transcript.carries_cuts(),
+            Self::Antigravity(_) => false,
         }
     }
 
@@ -289,6 +308,7 @@ impl<'a, W: Write> Destination<'a, W> {
                 transcript.finish(numbers)
             }
             Self::OpenCode(transcript) => transcript.finish(numbers),
+            Self::Antigravity(steps) => steps.finish(numbers),
         }
         .map_err(unavailable)
     }
@@ -333,7 +353,17 @@ impl Head {
         tx: &super::store::Tx<'_>,
         direction: Direction,
     ) -> rusqlite::Result<Result<Self, Refusal>> {
-        Self::read_source(tx, Some(direction.source()))
+        let head = Self::read_source(tx, direction.source())?;
+        if direction == Direction::ToAntigravity {
+            if let Ok(head) = &head {
+                if !matches!(head.session.harness.as_str(), OPENCODE2 | CLAUDE_CODE) {
+                    return Ok(Err(unsupported(
+                        "only OpenCode 2 and Claude Code heads can move to Antigravity",
+                    )));
+                }
+            }
+        }
+        Ok(head)
     }
 
     fn read_source(
@@ -559,6 +589,7 @@ impl Runner {
         }
         let limits = match direction {
             Direction::ToClaude => self.move_hosts.claude_limits(&model),
+            Direction::ToAntigravity => self.move_hosts.antigravity_limits(&model),
             Direction::ToOpenCode => self
                 .move_opencode()?
                 .opencode_limits(&model, &source.project_root)
@@ -615,7 +646,26 @@ impl Runner {
                 ));
             }
             (Direction::ToOpenCode, None) => None,
+            (Direction::ToAntigravity, Some(_)) => {
+                return Err(invalid_session_name(
+                    "Antigravity moves do not take session_name",
+                ));
+            }
+            (Direction::ToAntigravity, None) => None,
         };
+        if direction == Direction::ToAntigravity
+            && (request.model.provider != "google"
+                || self
+                    .move_hosts
+                    .antigravity_limits(&request.model.open())
+                    .is_none())
+        {
+            return Err(Refusal::new(
+                "invalid_params",
+                "the target must be a Google model whose limits Antigravity reports",
+                Some(json!({"field":"model"})),
+            ));
+        }
         if direction == Direction::ToClaude
             && (request.model.provider != "anthropic"
                 || self
@@ -849,7 +899,7 @@ impl Runner {
                         return Ok(Err(Refusal::new(code, text, None)));
                     }
                 };
-                let refs = source_refs(reference, direction.source())?;
+                let refs = source_refs(reference, &head.session.harness)?;
                 cuts::begin(
                     tx,
                     &cut,
@@ -1180,7 +1230,7 @@ impl Runner {
         mut destination: Destination<'_, W>,
         numbers: Numbers,
     ) -> Result<Finished, Refusal> {
-        let forward = matches!(destination, Destination::Claude(..));
+        let forward = head.session.harness == OPENCODE2;
         let carry_cuts = destination.carries_cuts();
         let parked = (!forward && (head.session.host.is_none() || head.session.content.is_some()))
             .then(|| ParkedJournal::open(reference, &head.session, &self.store.content))
@@ -1371,6 +1421,12 @@ impl Runner {
                 ));
             }
         }
+        if intent.direction() == Direction::ToAntigravity {
+            let steps = ready.journal.open(&files.staged_file)?;
+            self.move_hosts
+                .publish_antigravity(intent.id, &intent.setup.model.open(), steps)
+                .await?;
+        }
         files.publish(&ready.journal, &ready.list)?;
         let newest = &ready.tail;
         self.store
@@ -1489,6 +1545,9 @@ impl Runner {
             self.move_opencode()?
                 .abort_opencode(&opencode_move(intent, ready))
                 .await?;
+        }
+        if intent.direction() == Direction::ToAntigravity {
+            self.move_hosts.abort_antigravity(intent.id).await?;
         }
         let staged_cleanup = files.discard(ready.map(|ready| (&ready.journal, &ready.list)));
         if ready.is_some() {

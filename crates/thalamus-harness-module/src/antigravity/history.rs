@@ -333,7 +333,7 @@ pub(super) const STEP_DONE: u64 = 3;
 pub(super) const STEP_INVALID: u64 = 4;
 const STEP_CLEARED: u64 = 5;
 const STEP_CANCELED: u64 = 6;
-const STEP_ERROR: u64 = 7;
+pub(super) const STEP_ERROR: u64 = 7;
 const STEP_INTERRUPTED: u64 = 12;
 
 /// Whether the agent has finished writing the step: its status is final, so the row's

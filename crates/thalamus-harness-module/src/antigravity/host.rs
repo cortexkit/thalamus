@@ -1,5 +1,6 @@
 //! One sealed ACP process and one agent-owned step journal per runner session.
 
+mod moved;
 #[cfg(all(test, target_os = "linux"))]
 mod tests_real;
 mod turns;
@@ -861,13 +862,18 @@ impl Host for AntigravityHost {
             (session, LaunchCommit::default())
         } else {
             // The runner gives each relaunch a fresh open ID. Resume must use the
-            // original ID because it names the private home holding the native journal.
-            let launch_id = match self.runner().filter(|_| native.is_some()) {
-                Some(runner) => runner
+            // original ID because it names the private home holding the native journal;
+            // a conversation a move created lives in the folder named by its own id.
+            let launch_id = match (
+                native.and_then(|native| self.moved_launch(native)),
+                self.runner().filter(|_| native.is_some()),
+            ) {
+                (Some(moved), _) => moved,
+                (None, Some(runner)) => runner
                     .session(reference)
                     .map_err(|error| refused(error.message))?
                     .map_or(launch.open_id, |record| record.launch.open_id),
-                None => launch.open_id,
+                (None, None) => launch.open_id,
             };
             let surface = if let Some(surface) = &launch.open_surface {
                 Surface {

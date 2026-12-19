@@ -13,7 +13,8 @@ async fn parked_reply_method_source(
     capture_runner: Option<&runner::Runner>,
 ) -> (Fixture, Binding, Translate, [String; 4]) {
     let direction = Direction::ToOpenCode;
-    let f = runner::stand_in::fixture_for_harness_move(direction.source(), direction.target());
+    let f =
+        runner::stand_in::fixture_for_harness_move(direction.source().unwrap(), direction.target());
     let (f, mut owner, mut request) = source_with_fixture(direction, false, f, true).await;
     let mut session = f.runner.session(&request.session_ref).unwrap().unwrap();
     let reader = capture_runner.unwrap_or(&f.runner);

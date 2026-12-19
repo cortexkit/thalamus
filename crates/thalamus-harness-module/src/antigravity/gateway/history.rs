@@ -474,6 +474,20 @@ pub fn render(
                 .into());
         }
     }
+    // A chat moved here from another harness holds calls Google never signed. A step's
+    // first call must carry a signature, so such a call carries Google's documented
+    // placeholder for calls it didn't generate. The agent's own steps are signed already.
+    for item in out.iter_mut().filter(|item| item["role"] == "model") {
+        if let Some(call) = item["parts"].as_array_mut().and_then(|parts| {
+            parts
+                .iter_mut()
+                .find(|part| part.get("functionCall").is_some())
+        }) {
+            if call.get("thoughtSignature").is_none() {
+                call["thoughtSignature"] = json!(SKIP_SIGNATURE);
+            }
+        }
+    }
     Ok(out)
 }
 

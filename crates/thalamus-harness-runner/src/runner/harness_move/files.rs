@@ -106,7 +106,12 @@ fn children(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEnt
 
 impl Files {
     pub fn new(root: &Path, intent: &Intent, hosts: &dyn MoveHosts) -> Self {
-        if intent.direction() == Direction::ToOpenCode {
+        if matches!(
+            intent.direction(),
+            Direction::ToOpenCode | Direction::ToAntigravity
+        ) {
+            // The destination host takes the staged rows at publish: OpenCode 2 imports
+            // them, and Antigravity writes them into a conversation of its own.
             let session = root.join("harness-moves").join(intent.native());
             return Self {
                 file: None,

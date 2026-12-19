@@ -30,8 +30,10 @@ const MC: &str = "magic-context";
 
 async fn app_source(active: bool) -> (Fixture, Binding, Translate) {
     let direction = Direction::ToClaude;
-    let f =
-        crate::runner::stand_in::fixture_for_harness_move(direction.source(), direction.target());
+    let f = crate::runner::stand_in::fixture_for_harness_move(
+        direction.source().unwrap(),
+        direction.target(),
+    );
     let result = source_with_fixture(direction, active, f, !active).await;
     result
         .0

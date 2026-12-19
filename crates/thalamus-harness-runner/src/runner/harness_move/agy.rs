@@ -1,0 +1,557 @@
+//! A moved chat as Antigravity steps: one step per prompt, model reply and call result,
+//! the way the pinned agent stores its own history. Every step is one entry of the
+//! agent's numbering, so the move list numbers the steps in the order they're written.
+//!
+//! The source rows are read in Anthropic's message form: a Claude Code source's rows
+//! already are, and an OpenCode 2 source's rows go through the same mapping a move to
+//! Claude Code uses. Reasoning isn't carried: it isn't Google's signed reasoning, and
+//! reasoning is never sent to a model as plain text.
+
+use super::{
+    mapping::{self, Role, Row, Source},
+    result_cuts::SourceCuts,
+    spool::Spool,
+    transcript::{Finished, MoveList, Position},
+};
+use crate::runner::move_hosts::{AntigravityCall, AntigravityMedia, AntigravityStep};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, Write};
+
+/// The name the agent gives a plan tool of the module's MCP server.
+const PLAN_TOOL_PREFIX: &str = crate::neutral::antigravity::PLAN_TOOL_PREFIX;
+/// A move to Claude Code bounds a merged user row by Claude Code's line limit; the steps
+/// file has no such limit, so only a runaway merge is refused.
+const MERGE_LIMIT: usize = 256 * 1024 * 1024;
+const INTERRUPTED: &str = "The call was interrupted before it returned a result.";
+
+pub struct Steps<W> {
+    out: W,
+    list: MoveList,
+    /// The position before the newest step: the move's cut.
+    cut: Option<Position>,
+    tail: Option<Tail>,
+    /// Calls of the newest model step that no result has answered yet, by call id.
+    open: Vec<AntigravityCall>,
+    /// Set for an OpenCode 2 source.
+    mapping: Option<mapping::Mapping>,
+}
+
+struct Tail {
+    source: Option<Source>,
+    role: Role,
+    has_tools: bool,
+    body: Value,
+}
+
+impl<W: Write> Steps<W> {
+    pub fn new(out: W, list: MoveList, opencode_source: bool) -> Self {
+        Self {
+            out,
+            list,
+            cut: None,
+            tail: None,
+            open: Vec::new(),
+            mapping: opencode_source.then(|| mapping::Mapping::new(MERGE_LIMIT)),
+        }
+    }
+
+    pub fn push(
+        &mut self,
+        source: Source,
+        body: Option<&Value>,
+        rides: BTreeMap<String, String>,
+        cuts: &SourceCuts,
+    ) -> Result<(), String> {
+        if let Some(mapping) = self.mapping.as_mut() {
+            let Some(body) = body else {
+                return self.row(Row::NoEntry {
+                    source,
+                    merged: false,
+                });
+            };
+            let rows = mapping.push_counted(source, body, rides, cuts, &self.list.messages)?;
+            for row in rows {
+                self.row(row)?;
+            }
+            return Ok(());
+        }
+        // A Claude Code source: its served rows hold the message as Claude Code sent it.
+        let role = match body
+            .filter(|row| row["type"] == "message")
+            .and_then(|row| row["message"]["role"].as_str())
+        {
+            Some("assistant") => Role::Assistant,
+            Some("user") => Role::User,
+            _ => {
+                return self.row(Row::NoEntry {
+                    source,
+                    merged: false,
+                })
+            }
+        };
+        let row = body.expect("a message row has a body");
+        let blocks = match &row["message"]["content"] {
+            Value::String(text) => vec![json!({"type":"text","text":text})],
+            Value::Array(blocks) => blocks.clone(),
+            _ => Vec::new(),
+        };
+        self.row(Row::Entry(mapping::Entry {
+            source: Some(source),
+            role,
+            blocks,
+            time_ms: row["time"]["created"].as_u64().unwrap_or_default(),
+            model: None,
+            cuts: Vec::new(),
+        }))
+    }
+
+    fn row(&mut self, row: Row) -> Result<(), String> {
+        match row {
+            Row::FlushDeferred => self
+                .list
+                .messages
+                .flush_deferred(self.list.newest.as_ref().map(|pos| pos.ordinal))
+                .map_err(|error| error.to_string()),
+            Row::NoEntry { source, merged } => {
+                let merged_into = if merged {
+                    Some(
+                        self.list
+                            .newest
+                            .as_ref()
+                            .ok_or("the merged source row has no carrying step")?
+                            .ordinal,
+                    )
+                } else {
+                    None
+                };
+                self.list
+                    .missing(source, merged_into)
+                    .map_err(|error| error.to_string())
+            }
+            Row::Entry(entry) => {
+                let steps = self.steps(&entry);
+                let Some(_) = steps.first() else {
+                    return match entry.source {
+                        Some(source) => self
+                            .list
+                            .missing(source, None)
+                            .map_err(|error| error.to_string()),
+                        None => Ok(()),
+                    };
+                };
+                let mut source = entry.source;
+                for step in steps {
+                    let first = source.take();
+                    self.write(first, step)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The steps `entry` becomes. Results answer the newest model step's calls; any call
+    /// left unanswered when other words follow gets an interrupted result first, so each
+    /// call the agent loads is answered before the conversation goes on.
+    fn steps(&mut self, entry: &mapping::Entry) -> Vec<AntigravityStep> {
+        let at_ms = entry.time_ms;
+        let mut steps = Vec::new();
+        match entry.role {
+            Role::Assistant => {
+                steps.extend(self.interrupt_open(at_ms));
+                let mut text = Vec::new();
+                let mut calls = Vec::new();
+                for block in &entry.blocks {
+                    match block["type"].as_str() {
+                        Some("text") => text.extend(
+                            block["text"]
+                                .as_str()
+                                .filter(|text| !text.trim().is_empty()),
+                        ),
+                        Some("tool_use") => {
+                            let (Some(id), Some(name)) =
+                                (block["id"].as_str(), block["name"].as_str())
+                            else {
+                                continue;
+                            };
+                            let args = Some(&block["input"])
+                                .filter(|input| input.is_object())
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            calls.push(AntigravityCall {
+                                id: id.to_owned(),
+                                name: agent_name(name),
+                                args,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                if !text.is_empty() || !calls.is_empty() {
+                    self.open = calls.clone();
+                    steps.push(AntigravityStep::Model {
+                        text: text.join("\n\n"),
+                        calls,
+                        at_ms,
+                    });
+                }
+            }
+            Role::User => {
+                let mut text = Vec::new();
+                let mut media = Vec::new();
+                for block in &entry.blocks {
+                    match block["type"].as_str() {
+                        Some("tool_result") => {
+                            let id = block["tool_use_id"].as_str().unwrap_or_default();
+                            let (output, error) = result(block);
+                            match self.open.iter().position(|call| call.id == id) {
+                                Some(index) => steps.push(AntigravityStep::Tool {
+                                    call: self.open.remove(index),
+                                    output,
+                                    error,
+                                    at_ms,
+                                }),
+                                // A result whose call isn't in the moved history stays as
+                                // words of the prompt, never as an unmatched response.
+                                None => text.push(format!(
+                                    "[Result of an earlier tool call]\n{}",
+                                    error.or(output).unwrap_or_default()
+                                )),
+                            }
+                        }
+                        Some("text") => text.extend(
+                            block["text"]
+                                .as_str()
+                                .filter(|text| !text.trim().is_empty())
+                                .map(str::to_owned),
+                        ),
+                        Some("image" | "document") => match inline(block) {
+                            Inline::Media(item) => media.push(item),
+                            Inline::Text(words) => text.push(words),
+                        },
+                        _ => {}
+                    }
+                }
+                if !text.is_empty() || !media.is_empty() {
+                    steps.extend(self.interrupt_open(at_ms));
+                    steps.push(AntigravityStep::Prompt {
+                        text: text.join("\n\n"),
+                        media,
+                        at_ms,
+                    });
+                }
+            }
+        }
+        steps
+    }
+
+    fn interrupt_open(&mut self, at_ms: u64) -> Vec<AntigravityStep> {
+        std::mem::take(&mut self.open)
+            .into_iter()
+            .map(|call| AntigravityStep::Tool {
+                call,
+                output: None,
+                error: Some(INTERRUPTED.into()),
+                at_ms,
+            })
+            .collect()
+    }
+
+    fn write(&mut self, source: Option<Source>, step: AntigravityStep) -> Result<(), String> {
+        let ordinal = self.list.newest.as_ref().map_or(1, |pos| pos.ordinal + 1);
+        // The agent numbers its steps from 0 and the runner its entries from 1.
+        let mid = format!("step-{}", ordinal - 1);
+        let body = body(&mid, &step);
+        let (role, has_tools) = match &step {
+            AntigravityStep::Model { calls, .. } => (Role::Assistant, !calls.is_empty()),
+            AntigravityStep::Tool { .. } => (Role::User, true),
+            AntigravityStep::Prompt { .. } => (Role::User, false),
+        };
+        serde_json::to_writer(&mut self.out, &step).map_err(|error| error.to_string())?;
+        self.out
+            .write_all(b"\n")
+            .map_err(|error| error.to_string())?;
+        self.cut = self
+            .list
+            .entry(source.as_ref(), mid)
+            .map_err(|error| error.to_string())?;
+        self.tail = Some(Tail {
+            source,
+            role,
+            has_tools,
+            body,
+        });
+        Ok(())
+    }
+
+    pub fn finish(mut self, numbers: super::Numbers) -> io::Result<Finished> {
+        let checkpoint = self.list.checkpoint(numbers);
+        let mut tail_source = None;
+        let mut tail_role = None;
+        let mut tail_has_tools = !self.open.is_empty();
+        if let Some(tail) = self.tail.take() {
+            let newest = self
+                .list
+                .newest
+                .as_mut()
+                .expect("a written step is numbered");
+            let mapped = crate::neutral::antigravity::entry(
+                &tail.body,
+                &newest.mid,
+                tail.body["createdAt"].as_u64().unwrap_or_default(),
+                newest.ordinal,
+                &Default::default(),
+                &HashMap::new(),
+            )
+            .map_err(|why| io::Error::other(why.reason))?;
+            let mut mapped = [mapped];
+            crate::neutral::number(checkpoint, &mut mapped);
+            newest.digest = Some(mapped[0].digest.clone());
+            tail_has_tools |= tail.has_tools;
+            tail_role = Some(tail.role);
+            tail_source = tail.source;
+        }
+        self.out.flush()?;
+        self.list
+            .messages
+            .finish(self.list.tag_floor, &self.list.newest)?;
+        Ok(Finished {
+            list: self.list,
+            cut: self.cut,
+            tail_source,
+            tail_role,
+            tail_has_tools,
+        })
+    }
+
+    pub fn spool(&self) -> &Spool {
+        &self.list.messages
+    }
+}
+
+/// The agent's name for a call the source made: a plan tool's plain name gets the
+/// agent's prefix for the module's MCP server.
+fn agent_name(name: &str) -> String {
+    let plain = name.strip_prefix("mcp__thalamus__").unwrap_or(name);
+    if plain.starts_with(PLAN_TOOL_PREFIX) {
+        plain.to_owned()
+    } else {
+        format!("{PLAN_TOOL_PREFIX}{plain}")
+    }
+}
+
+/// A result block's output, or its error when the call failed.
+fn result(block: &Value) -> (Option<String>, Option<String>) {
+    let words = match &block["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item["type"].as_str() {
+                Some("text") => item["text"].as_str().unwrap_or_default().to_owned(),
+                _ => "[attachment not carried]".to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    if block["is_error"] == true {
+        (None, Some(words))
+    } else {
+        (Some(words), None)
+    }
+}
+
+enum Inline {
+    Media(AntigravityMedia),
+    Text(String),
+}
+
+fn inline(block: &Value) -> Inline {
+    let source = &block["source"];
+    match (source["type"].as_str(), source["data"].as_str()) {
+        (Some("base64"), Some(data)) => Inline::Media(AntigravityMedia {
+            mime: source["media_type"]
+                .as_str()
+                .unwrap_or("application/octet-stream")
+                .to_owned(),
+            data: data.to_owned(),
+        }),
+        (Some("text"), Some(text)) => Inline::Text(text.to_owned()),
+        _ => Inline::Text("[attachment not carried]".to_owned()),
+    }
+}
+
+/// The step as the Antigravity history reader serves it: the parts the neutral mapping
+/// reads, so the destination's newest entry can be sealed before the agent stores it.
+pub fn body(mid: &str, step: &AntigravityStep) -> Value {
+    match step {
+        AntigravityStep::Prompt { text, media, at_ms } => {
+            let mut parts = Vec::new();
+            if !text.is_empty() {
+                parts.push(json!({"text":text}));
+            }
+            for item in media {
+                parts.push(json!({"inlineData":{"mimeType":item.mime,"data":item.data}}));
+            }
+            json!({"id":mid,"role":"user","kind":"prompt","parts":parts,"createdAt":at_ms})
+        }
+        AntigravityStep::Model { text, calls, at_ms } => {
+            let mut parts = Vec::new();
+            if !text.is_empty() {
+                parts.push(json!({"text":text}));
+            }
+            for call in calls {
+                parts
+                    .push(json!({"functionCall":{"id":call.id,"name":call.name,"args":call.args}}));
+            }
+            json!({"id":mid,"role":"model","kind":"model","parts":parts,"createdAt":at_ms})
+        }
+        AntigravityStep::Tool {
+            call,
+            output,
+            error,
+            at_ms,
+        } => {
+            let response = match (output, error) {
+                (_, Some(error)) => {
+                    json!({"error":format!("Encountered error in tool execution: {error}")})
+                }
+                (output, None) => json!({"output":output.as_deref().unwrap_or_default()}),
+            };
+            json!({"id":mid,"role":"user","kind":"tool",
+                "parts":[{"functionResponse":{"id":call.id,"name":call.name,"response":response}}],
+                "createdAt":at_ms})
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(mid: &str, ordinal: u64) -> Source {
+        Source {
+            mid: mid.into(),
+            ordinal: Some(ordinal),
+        }
+    }
+
+    fn claude(role: &str, content: Value, at: u64) -> Value {
+        json!({"type":"message","message":{"role":role,"content":content},"time":{"created":at}})
+    }
+
+    fn steps(rows: &[(Source, Value)]) -> (Vec<AntigravityStep>, Finished) {
+        let mut out = Vec::new();
+        let mut writer = Steps::new(&mut out, MoveList::new(0, Spool::memory()), false);
+        for (source, row) in rows {
+            writer
+                .push(
+                    source.clone(),
+                    Some(row),
+                    BTreeMap::new(),
+                    &SourceCuts::new(),
+                )
+                .unwrap();
+        }
+        let finished = writer.finish(None).unwrap();
+        let written = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        (written, finished)
+    }
+
+    #[test]
+    fn a_claude_code_chat_becomes_one_step_per_prompt_reply_and_result() {
+        let (written, finished) = steps(&[
+            (
+                source("u1", 1),
+                claude("user", json!("first question"), 1_000),
+            ),
+            (
+                source("a1", 2),
+                claude(
+                    "assistant",
+                    json!([
+                        {"type":"thinking","thinking":"never carried","signature":"anthropic"},
+                        {"type":"text","text":"Looking."},
+                        {"type":"tool_use","id":"call_1","name":"mcp__thalamus__bash","input":{"cmd":"ls"}},
+                    ]),
+                    2_000,
+                ),
+            ),
+            (
+                source("u2", 3),
+                claude(
+                    "user",
+                    json!([{"type":"tool_result","tool_use_id":"call_1","content":"a b"}]),
+                    3_000,
+                ),
+            ),
+            (
+                source("a2", 4),
+                claude("assistant", json!([{"type":"text","text":"Done."}]), 4_000),
+            ),
+        ]);
+        let call = AntigravityCall {
+            id: "call_1".into(),
+            name: "mcp_thalamus_bash".into(),
+            args: json!({"cmd":"ls"}),
+        };
+        assert_eq!(
+            written,
+            vec![
+                AntigravityStep::Prompt {
+                    text: "first question".into(),
+                    media: vec![],
+                    at_ms: 1_000
+                },
+                AntigravityStep::Model {
+                    text: "Looking.".into(),
+                    calls: vec![call.clone()],
+                    at_ms: 2_000
+                },
+                AntigravityStep::Tool {
+                    call,
+                    output: Some("a b".into()),
+                    error: None,
+                    at_ms: 3_000
+                },
+                AntigravityStep::Model {
+                    text: "Done.".into(),
+                    calls: vec![],
+                    at_ms: 4_000
+                },
+            ]
+        );
+        let newest = finished.list.newest.clone().unwrap();
+        assert_eq!((newest.mid.as_str(), newest.ordinal), ("step-3", 4));
+        assert!(newest.digest.is_some());
+        assert_eq!(finished.cut.unwrap().mid, "step-2");
+        assert_eq!(finished.tail_source, Some(source("a2", 4)));
+        assert_eq!(finished.tail_role, Some(Role::Assistant));
+        assert!(!finished.tail_has_tools);
+    }
+
+    #[test]
+    fn an_unanswered_call_gets_an_interrupted_result_before_the_next_prompt() {
+        let (written, _) = steps(&[
+            (
+                source("a1", 1),
+                claude(
+                    "assistant",
+                    json!([{"type":"tool_use","id":"c","name":"mcp__thalamus__read","input":{}}]),
+                    1,
+                ),
+            ),
+            (source("u1", 2), claude("user", json!("stop that"), 2)),
+            (source("a2", 3), claude("assistant", json!("ok"), 3)),
+        ]);
+        assert!(matches!(
+            &written[1],
+            AntigravityStep::Tool { error: Some(error), output: None, .. } if error == INTERRUPTED
+        ));
+        assert!(matches!(&written[2], AntigravityStep::Prompt { text, .. } if text == "stop that"));
+    }
+}

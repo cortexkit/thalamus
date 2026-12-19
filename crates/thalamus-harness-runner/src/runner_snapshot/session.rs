@@ -149,7 +149,7 @@ pub(super) fn check_identity(reference: &str, record: &Map<String, Value>) -> Re
         .get("lineage")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !matches!(harness, "opencode2" | "pi" | "claude-code")
+    if !matches!(harness, "opencode2" | "pi" | "claude-code" | "antigravity")
         || session.is_empty()
         || lineage.is_empty()
         || move_sessions::session_ref(crate::MODULE_ID, harness, session) != reference

@@ -500,8 +500,10 @@ async fn parked_claude_source(
     bound: &[Row],
 ) -> (Fixture, String, Vec<String>, BTreeMap<String, Value>) {
     let direction = Direction::ToOpenCode;
-    let f =
-        crate::runner::stand_in::fixture_for_harness_move(direction.source(), direction.target());
+    let f = crate::runner::stand_in::fixture_for_harness_move(
+        direction.source().unwrap(),
+        direction.target(),
+    );
     let (f, mut owner, request) = source_with_fixture(direction, false, f, true).await;
     let mut session = f.runner.session(&request.session_ref).unwrap().unwrap();
     let name = Uuid::nil().to_string();

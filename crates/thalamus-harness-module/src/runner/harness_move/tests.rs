@@ -984,7 +984,7 @@ async fn source(active: bool) -> (Fixture, Binding, Translate) {
 }
 
 async fn source_in(direction: Direction, active: bool) -> (Fixture, Binding, Translate) {
-    let f = crate::runner::stand_in::fixture_for(direction.source());
+    let f = crate::runner::stand_in::fixture_for(direction.source().unwrap());
     source_with_fixture(direction, active, f, true).await
 }
 
@@ -995,7 +995,7 @@ async fn source_with_fixture(
     compaction: bool,
 ) -> (Fixture, Binding, Translate) {
     let mut binding = owner();
-    binding.identity = subc_protocol::BindIdentity::new(direction.source(), "s1");
+    binding.identity = subc_protocol::BindIdentity::new(direction.source().unwrap(), "s1");
     binding.set_folder(f._dir.path().to_str().unwrap());
     let reference = binding.session_ref().unwrap();
     Box::pin(f.call(&binding, "session.send", send("First turn", "test-first")))
@@ -2132,7 +2132,7 @@ async fn harness_move_cut_is_not_an_agent_data_cut() {
         }).unwrap();
         let kind = crate::agent_data::REF_KINDS
             .iter()
-            .find(|(harness, _)| *harness == direction.source())
+            .find(|(harness, _)| Some(*harness) == direction.source())
             .unwrap()
             .1;
         let check_destination = |f: &Fixture| {

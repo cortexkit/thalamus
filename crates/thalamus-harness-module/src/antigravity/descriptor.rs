@@ -306,6 +306,18 @@ impl Decoder {
             .ok_or_else(|| "Antigravity Step protobuf is malformed".into())
     }
 
+    /// The number of `kind`'s field `name`, and the message type it holds if any; `None`
+    /// when the executable describes no such message or field.
+    pub(super) fn field(&self, kind: &str, name: &str) -> Option<(u32, Option<&str>)> {
+        let attribute = self.0.get(kind)?.get(name)?;
+        Some((attribute.number, attribute.message.as_deref()))
+    }
+
+    /// Whether the executable describes the message `kind`.
+    pub(super) fn describes(&self, kind: &str) -> bool {
+        self.0.contains_key(kind)
+    }
+
     fn message<'a>(&'a self, kind: &str, bytes: &'a [u8]) -> Option<Message<'a>> {
         Some(Message {
             decoder: self,

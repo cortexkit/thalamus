@@ -22,12 +22,16 @@ use uuid::Uuid;
 
 pub(super) struct Adapters {
     opencode2: Option<Arc<Opencode2Host>>,
+    antigravity: Option<Arc<crate::antigravity::host::AntigravityHost>>,
 }
 
 impl Adapters {
     #[cfg(test)]
     pub(super) const fn without_opencode2() -> Self {
-        Self { opencode2: None }
+        Self {
+            opencode2: None,
+            antigravity: None,
+        }
     }
 
     pub(super) fn from_hosts(hosts: &BTreeMap<String, Arc<dyn Host>>) -> Self {
@@ -35,7 +39,16 @@ impl Adapters {
             let host: Arc<dyn Any + Send + Sync> = host.clone();
             host.downcast().ok()
         });
-        Self { opencode2 }
+        let antigravity = hosts
+            .get(crate::runner::host::ANTIGRAVITY)
+            .and_then(|host| {
+                let host: Arc<dyn Any + Send + Sync> = host.clone();
+                host.downcast().ok()
+            });
+        Self {
+            opencode2,
+            antigravity,
+        }
     }
 
     fn opencode2(&self) -> &Opencode2Host {
@@ -47,6 +60,36 @@ impl Adapters {
 
 #[async_trait::async_trait]
 impl MoveHosts for Adapters {
+    fn has_antigravity(&self) -> bool {
+        self.antigravity.is_some()
+    }
+
+    fn antigravity_limits(&self, model: &OpenModel) -> Option<(u64, u64)> {
+        self.antigravity.as_ref()?.move_limits(model)
+    }
+
+    async fn publish_antigravity(
+        &self,
+        id: Uuid,
+        model: &OpenModel,
+        steps: File,
+    ) -> Result<(), Refusal> {
+        let host = self
+            .antigravity
+            .as_ref()
+            .ok_or_else(|| unavailable("the Antigravity host is not enabled"))?;
+        host.publish_moved(id, model, steps)
+            .await
+            .map_err(|why| unavailable(format!("Antigravity could not take the moved chat: {why}")))
+    }
+
+    async fn abort_antigravity(&self, id: Uuid) -> Result<(), Refusal> {
+        match &self.antigravity {
+            Some(host) => host.abort_moved(id).await.map_err(unavailable),
+            None => Ok(()),
+        }
+    }
+
     fn has_opencode2(&self) -> bool {
         self.opencode2.is_some()
     }
