@@ -133,7 +133,7 @@ stand-in model. Each needs its pinned version:
 
 - **OpenCode 2.5.1:** `probes/opencode-linux/fetch.sh <folder>` fetches the default
   Linux build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`.
-  Pass `2.6.4`, `2.6.3`, `2.6.2`, `2.6.1` or `2.6.0` explicitly for validation, or `2.5.0` for an earlier rollback.
+  Pass `2.6.5`, `2.6.4`, `2.6.3`, `2.6.2`, `2.6.1` or `2.6.0` explicitly for validation, or `2.5.0` for an earlier rollback.
   The two-version request tests also need
   `THALAMUS_OPENCODE2_COMPARE_BIN` pointing to the other version's executable.
   OpenCode 2.5.0, 2.4.6, 2.4.5, 2.4.4, 2.4.3, 2.4.2 and 2.4.1 are still accepted, and probes that name 2.3.2
