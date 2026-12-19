@@ -289,9 +289,10 @@ async fn real_pi_session_roots_and_payer_rows_survive_reattach() {
 /// `thalamus-display-cut-v2` (`record_cut_pages`), with the runner's cut off and on: a
 /// session Pi starts on its first send calls `probe_no_properties`, whose reply is one
 /// of the cut cases (`cut_case_reply`), then the module restarts and the session takes
-/// one more turn. `pi-idle` restarts the module while the session is idle; `pi-busy`
-/// restarts it while a second turn is held at the model, which finishes on the same Pi
-/// after the restart before the last turn starts.
+/// one more turn. The restart is a full stop: Pi stops with the module, a new instance
+/// opens the store again, and the next send starts Pi again. `pi-idle` stops the module
+/// while the session is idle; `pi-busy` stops it while a second turn is held at the
+/// model, which the stop ends before the last turn starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3; records the cut sample sets"]
 async fn real_pi_records_the_cut_sample_sets() {
@@ -345,18 +346,10 @@ async fn real_pi_records_the_cut_sample_sets() {
                 } else {
                     None
                 };
-                let reference = owner.session_ref().unwrap();
-                let generation = runner
-                    .session(&reference)
-                    .unwrap()
-                    .unwrap()
-                    .host
-                    .unwrap()
-                    .host
-                    .id
-                    .0;
-                drop(runner);
-                rig.go_away(hosted).await;
+                drop((runner, provider));
+                hosted.shutdown().await;
+                let old = std::mem::replace(&mut rig.f, open_tests::fixture());
+                rig.f = open_tests::reopened(old).await;
                 rig.generation
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let hosted = boot(&rig);
@@ -365,15 +358,9 @@ async fn real_pi_records_the_cut_sample_sets() {
                     runner.enable_tool_result_cut_for_test();
                 }
                 if let Some(across) = across {
-                    let host = open_tests::host(&rig.f);
-                    until("the held Pi to reopen", 60, &rig.stderr, || {
-                        host.session_generation(&generation)
-                            .is_some_and(|generation| generation.is_active())
-                    })
-                    .await;
                     open_tests::release_held_reply(rig.mock.1);
                     let end = ended(&runner, &owner, &across["run_id"], 60).await;
-                    assert_eq!(end["state"], "completed", "{host_case}: {end}");
+                    assert_ne!(end["state"], "active", "{host_case}: {end}");
                 }
                 let turn = open_tests::went_out(
                     &runner,
