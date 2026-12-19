@@ -420,10 +420,54 @@ impl Runner {
         else {
             return Ok(Vec::new());
         };
-        Ok(self
+        let entries = self
             .store
             .snapshot(session_ref, |tx| tx.full_entry_index(&session.lineage))?
-            .entries)
+            .entries;
+        #[cfg(any(test, feature = "test-seams"))]
+        count_index_rows(session_ref, entries.len());
+        Ok(entries)
+    }
+
+    /// Up to `count` entries of `session_ref`'s current history line just before ordinal
+    /// `before` (the newest ones when `None`), oldest first, read from the index alone: no
+    /// message body is read. No entries for a session not recorded, or past the line's
+    /// start.
+    pub fn stored_entries_before(
+        &self,
+        session_ref: &str,
+        before: Option<u64>,
+        count: usize,
+    ) -> Result<StoredRows, crate::Error> {
+        let Some(session) = self
+            .session(session_ref)
+            .map_err(|refusal| refusal.message)?
+        else {
+            return Ok(StoredRows::default());
+        };
+        let rows = self.store.snapshot(session_ref, |tx| {
+            let catalog = tx.entry_catalog(&session.lineage)?;
+            Ok(StoredRows {
+                first_ordinal: catalog.first_ordinal,
+                host_count: catalog.host_count,
+                entries: tx.entry_index_before(&session.lineage, before, count)?,
+            })
+        })?;
+        #[cfg(any(test, feature = "test-seams"))]
+        count_index_rows(session_ref, rows.entries.len());
+        Ok(rows)
+    }
+
+    /// For tests: how many index rows [`Self::stored_entry_index`] and
+    /// [`Self::stored_entries_before`] have read for `session_ref`.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn index_rows_read(&self, session_ref: &str) -> u64 {
+        INDEX_ROWS_READ
+            .lock()
+            .unwrap()
+            .get(session_ref)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Whether `session_ref`'s history holds message `mid`, read from the index alone.
@@ -667,4 +711,30 @@ impl WindowIngest for Runner {
             .snapshot(session, |tx| tx.lifetime())
             .map_err(unreadable!())
     }
+}
+
+/// For tests: index rows read per session ([`Runner::index_rows_read`]).
+#[cfg(any(test, feature = "test-seams"))]
+static INDEX_ROWS_READ: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(test, feature = "test-seams"))]
+fn count_index_rows(session_ref: &str, rows: usize) {
+    *INDEX_ROWS_READ
+        .lock()
+        .unwrap()
+        .entry(session_ref.to_owned())
+        .or_default() += rows as u64;
+}
+
+/// A page of a session's stored entries ([`Runner::stored_entries_before`]), with the
+/// counts of the line it was read from.
+#[derive(Debug, Default)]
+pub struct StoredRows {
+    /// The ordinal the line's retained window starts at.
+    pub first_ordinal: u64,
+    /// How many of the line's retained entries are the host's.
+    pub host_count: u64,
+    /// The page, oldest first.
+    pub entries: Vec<super::store::entries::Entry>,
 }

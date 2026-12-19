@@ -447,9 +447,12 @@ impl AntigravityHost {
                 .ok_or("Antigravity's recorded step is missing")?;
             if digest(&point) != tip.entry_digest {
                 // Only the recorded tip can be rewritten. An older changed body
-                // fails the runner's stored digest on a point read instead.
-                let original = runner.stored_entry_index(&session.reference)?;
-                let first = original.first().map_or(tip.ordinal, |entry| entry.ordinal);
+                // fails the runner's stored digest on a point read instead. The cut
+                // counts the entries before the tip, from where the stored window starts,
+                // which the index tells without reading its rows.
+                let first = runner
+                    .stored_entries_before(&session.reference, None, 0)?
+                    .first_ordinal;
                 let count = usize::try_from(
                     tip.ordinal
                         .checked_sub(first)

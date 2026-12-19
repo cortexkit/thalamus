@@ -1671,27 +1671,24 @@ async fn real_claude_code_reads_its_unchanged_file_again_without_a_rewrite() {
         "a turn that only extends stored earlier entries again"
     );
 
-    // A module start: the new host compares the runner's whole index with the file, which
-    // nothing has changed since.
+    // A module start: the new host walks the runner's stored history back against the
+    // file, which nothing has changed since. The newest stretch agrees, so the pass reads
+    // one short stretch of index rows, not the whole index.
     rig.restart().await;
     attach_to_runner(&rig.runner, &rig.store, &mc);
     super::follow_again(&rig, &reference).await;
     let session = rig.runner.session(&reference).unwrap().unwrap();
     let handle = session.host.clone().unwrap();
-    let id: uuid::Uuid = handle.id.0.parse().unwrap();
-    let reads = || {
-        crate::claude_code::host::INDEX_READS
-            .lock()
-            .unwrap()
-            .get(&id)
-            .copied()
-            .unwrap_or_default()
-    };
+    let before = rig.runner.index_rows_read(&reference);
     super::super::host::Host::catch_up(&*rig.host, &session.key, &handle.id)
         .await
         .unwrap();
     holds_the_file(&rig, &reference, &file).await;
-    assert!(reads() >= 1, "the module start compared the whole index");
+    let walked = rig.runner.index_rows_read(&reference) - before;
+    assert!(
+        walked <= 16,
+        "the module start read {walked} stored index rows, not one short stretch"
+    );
     assert_eq!(
         version(&rig),
         start,

@@ -594,10 +594,11 @@ async fn every_media_mode_reads_each_entry_under_the_id_the_host_gave_it() {
 }
 
 /// While the session file only grows, each pass takes in what follows the entries the
-/// host already handed over, without reading the runner's whole entry index: that read
-/// costs time in proportion to the history's length, and a busy session makes a pass
-/// for every change Claude Code writes. Only the first pass, which knows nothing of what
-/// the runner holds, and a pass over a message Claude Code rewrote, read it.
+/// host already handed over, reading no index rows at all. A pass over a message Claude
+/// Code rewrote walks the runner's stored history back from its newest entry only until
+/// the file agrees, a short page of index rows: the runner's whole entry index is never
+/// read, since that costs time in proportion to the history's length on every pass of a
+/// busy session.
 #[tokio::test]
 async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
     let rig = Rig::new("").await;
@@ -635,21 +636,130 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
         std::fs::write(&rig.file, text).unwrap();
         rig.catch_up().await;
     }
+    // Read before the check below, which reads the whole index itself.
+    let walked = rig.runner.index_rows_read(&rig.reference());
     let expected: Vec<String> = rig.journal_entries().into_iter().map(|e| e.mid).collect();
     assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap(), expected);
-    let id: uuid::Uuid = rig.handle.0.parse().unwrap();
-    let reads = crate::claude_code::host::INDEX_READS
-        .lock()
-        .unwrap()
-        .get(&id)
-        .copied()
-        .unwrap_or_default();
-    assert_eq!(
-        reads,
-        1 + rewrites,
-        "index reads over {} passes, {rewrites} of them over a rewrite",
+    // Each rewrite reads at most the walk's first page of eight rows; growth reads none.
+    assert!(
+        walked <= 8 * rewrites,
+        "{walked} index rows read over {} passes, {rewrites} of them over a rewrite",
         cuts.len()
     );
+}
+
+/// A session file of `turns` plain turns, each a prompt and a one-block reply, with the
+/// request Claude Code sent for each, and the messages in order.
+fn plain_turns(turns: usize) -> (String, Vec<Value>) {
+    let mut lines = Vec::new();
+    let mut messages = Vec::new();
+    let mut previous: Option<Value> = None;
+    for turn in 1..=turns {
+        let user = says("user", &format!("prompt {turn}"));
+        lines.push(json!({"type":"user","message":user}).to_string());
+        let id = format!("plain-{turn}");
+        let base = (turn > 1).then(|| format!("plain-{}", turn - 1));
+        let tail: Vec<&Value> = previous.iter().chain([&user]).collect();
+        let keep = if turn > 1 { 2 * turn - 3 } else { 0 };
+        lines.push(request(&id, base.as_deref(), keep, &tail));
+        let answer = says("assistant", &format!("reply {turn}"));
+        messages.push(user.clone());
+        messages.push(answer.clone());
+        let mut row: Value = serde_json::from_str(&facts_row(
+            &format!("msg_plain_{turn}"),
+            answer["content"].clone(),
+            turn as u8,
+            "end_turn",
+            10,
+            2,
+        ))
+        .unwrap();
+        row["requestRef"] = json!(id);
+        lines.push(row.to_string());
+        previous = Some(answer);
+    }
+    (lines.join("\n") + "\n", messages)
+}
+
+/// A module start knows nothing of what its host handed the runner, so its first pass
+/// learns where the session file and the stored history agree. It walks the stored
+/// history back from the newest entry, which the unchanged file still holds, so it reads
+/// one short page of index rows however long the history is, and changes nothing.
+#[tokio::test]
+async fn a_module_start_reads_only_the_newest_index_rows_of_a_long_history() {
+    let mut rig = Rig::new(&plain_turns(30).0).await;
+    rig.catch_up().await;
+    let reference = rig.reference();
+    let expected: Vec<String> = rig.journal_entries().into_iter().map(|e| e.mid).collect();
+    assert_eq!(expected.len(), 60);
+    assert_eq!(rig.runner.stored_mids(&reference).unwrap(), expected);
+    let version = rig.history_version().await;
+    let before = rig.runner.index_rows_read(&reference);
+    rig.restart().await;
+    rig.catch_up().await;
+    let walked = rig.runner.index_rows_read(&reference) - before;
+    assert!(
+        walked <= 16,
+        "the module start read {walked} of 60 index rows, not one short page"
+    );
+    assert_eq!(
+        rig.history_version().await,
+        version,
+        "reading the unchanged file again rewrote the history"
+    );
+    assert_eq!(rig.runner.stored_mids(&reference).unwrap(), expected);
+}
+
+/// A resumed process stores the newest reply again with other bytes under its id, as
+/// Claude Code does a reply it resumes from. The pass cuts the stored history back to
+/// just before that reply and stores it again, reading one short page of index rows on a
+/// long history, never the whole index.
+#[tokio::test]
+async fn a_rewritten_newest_reply_is_found_from_the_end_of_a_long_history() {
+    let (text, messages) = plain_turns(30);
+    let rig = Rig::new(&text).await;
+    rig.catch_up().await;
+    let reference = rig.reference();
+    let version = rig.history_version().await;
+    let before_reply: Vec<&Value> = messages[..59].iter().collect();
+    let rewritten = says("assistant", "reply 30, said otherwise");
+    let resumed: Vec<&Value> = before_reply.iter().copied().chain([&rewritten]).collect();
+    rig.append(&[
+        request("plain-resume", None, 0, &before_reply),
+        facts_row(
+            "msg_plain_30",
+            rewritten["content"].clone(),
+            31,
+            "end_turn",
+            10,
+            2,
+        ),
+        request("plain-31", None, 0, &resumed),
+    ]);
+    let before = rig.runner.index_rows_read(&reference);
+    rig.catch_up().await;
+    let walked = rig.runner.index_rows_read(&reference) - before;
+    assert!(
+        walked <= 8,
+        "the pass over the rewrite read {walked} of 60 index rows, not one short page"
+    );
+    assert_ne!(
+        rig.history_version().await,
+        version,
+        "the rewritten reply wasn't stored again"
+    );
+    let expected: Vec<String> = rig.journal_entries().into_iter().map(|e| e.mid).collect();
+    assert_eq!(rig.runner.stored_mids(&reference).unwrap(), expected);
+    let read = rig
+        .call("session.read", json!({"from_ordinal": 59, "limit": 5}))
+        .await;
+    let texts: Vec<&str> = read["messages"][1]["message"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    assert_eq!(texts, ["reply 30, said otherwise"], "{read}");
 }
 
 /// The host's follower takes in what the session file gained even when another reader of
@@ -977,57 +1087,31 @@ fn intake_digest(message: &Value, cleans: bool) -> String {
 /// A reply that echoed a tag number is stored under the digest of its cleaned form, while
 /// the session file keeps the bytes the model wrote. The comparison a pass makes of the
 /// runner's entries with the file's finds such a reply unchanged, as it does a reply
-/// stored before the session began cleaning replies; a reply with other words, or another
-/// message at the same position, still ends the agreement there.
+/// stored before the session began cleaning replies; a reply with other words is changed.
 #[test]
 fn the_comparison_finds_a_cleaned_reply_unchanged_and_a_rewritten_one_changed() {
-    use crate::claude_code::host::agreed_prefix;
-    let user = says("user", "hello");
+    use crate::claude_code::host::same_body;
     let reply = says("assistant", "§3§ Hello back.");
     // Cleaning changes this reply, so its stored digest isn't that of the file's bytes.
     assert_ne!(intake_digest(&reply, true), intake_digest(&reply, false));
-    let bodies = std::collections::HashMap::from([
-        ("u".to_owned(), user.clone()),
-        ("r".to_owned(), reply.clone()),
-    ]);
-    let stored = [
-        indexed_as("u", intake_digest(&user, true)),
-        indexed_as("r", intake_digest(&reply, true)),
-    ];
-    assert_eq!(agreed_prefix(&stored, ["u", "r"], &bodies, true), 2);
+    let cleaned = indexed_as("r", intake_digest(&reply, true));
+    assert!(same_body(&cleaned, &reply, true));
     // A reply stored before the session served replies cleaned kept its raw form's digest.
-    let before_cleaning = [
-        indexed_as("u", intake_digest(&user, false)),
-        indexed_as("r", intake_digest(&reply, false)),
-    ];
-    assert_eq!(
-        agreed_prefix(&before_cleaning, ["u", "r"], &bodies, true),
-        2
-    );
+    let before_cleaning = indexed_as("r", intake_digest(&reply, false));
+    assert!(same_body(&before_cleaning, &reply, true));
     // A session that doesn't clean its replies stores and compares the raw form.
-    assert_eq!(
-        agreed_prefix(&before_cleaning, ["u", "r"], &bodies, false),
-        2
-    );
+    assert!(same_body(&before_cleaning, &reply, false));
     // Claude Code rewrote the reply under the same id.
-    let rewritten = std::collections::HashMap::from([
-        ("u".to_owned(), user.clone()),
-        ("r".to_owned(), says("assistant", "§3§ Other words.")),
-    ]);
-    assert_eq!(agreed_prefix(&stored, ["u", "r"], &rewritten, true), 1);
-    // Another message stands where the reply stood.
-    let moved = std::collections::HashMap::from([
-        ("u".to_owned(), user.clone()),
-        ("x".to_owned(), reply.clone()),
-    ]);
-    assert_eq!(agreed_prefix(&stored, ["u", "x"], &moved, true), 1);
-    // The file holds fewer messages than the runner does.
-    assert_eq!(agreed_prefix(&stored, ["u"], &bodies, true), 1);
+    assert!(!same_body(
+        &cleaned,
+        &says("assistant", "§3§ Other words."),
+        true
+    ));
 }
 
 /// A tool-using turn whose replies echo the tag numbers the model was shown, in a session
-/// that serves its replies cleaned of them. A module start reads the runner's whole index
-/// against the unchanged file and changes nothing: no entry is stored again and the
+/// that serves its replies cleaned of them. A module start walks the runner's stored
+/// history back against the unchanged file and changes nothing: no entry is stored again and the
 /// history version stays. A later turn that only extends the file doesn't rewrite either.
 /// When Claude Code then really rewrites the newest reply, the history is cut back to
 /// exactly the entries before it, the cleaned reply among them.
@@ -1098,8 +1182,8 @@ async fn an_unchanged_file_with_cleaned_replies_is_read_again_without_a_rewrite(
     assert_eq!(first[1].entry_digest, intake_digest(&calling, true));
     let version = rig.history_version().await;
 
-    // A module start: the new host knows nothing of what was handed over, so it compares
-    // the runner's whole index with the file, which hasn't changed.
+    // A module start: the new host knows nothing of what was handed over, so it walks the
+    // runner's stored history back against the file, which hasn't changed.
     rig.restart().await;
     rig.catch_up().await;
     assert_eq!(

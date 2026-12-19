@@ -64,6 +64,7 @@ mod resume_merges;
 mod run_start;
 use resume_merges::ResumeMerges;
 mod structured;
+mod tail_agree;
 #[cfg(test)]
 mod test_seams;
 #[cfg(test)]
@@ -555,11 +556,20 @@ impl Handed {
 
     /// Whether the journal's `history` begins with what was handed. The entries that were
     /// settled when handed still are, unchanged; only the later ones are compared.
+    #[cfg(test)]
     fn begins(&self, history: &super::journal::HistoryView, named: Named) -> bool {
-        history.len() >= self.len
-            && (self.settled..self.len)
-                .zip(&self.prints)
-                .all(|(at, print)| entry_print(history, named, at) == *print)
+        history.len() >= self.len && self.unchanged_before(history, named) == self.len
+    }
+
+    /// How many of the handed entries, from the first, the journal's `history` still holds
+    /// unchanged by their fingerprints. The entries that were settled when handed still
+    /// are; only the later ones are compared, in memory.
+    fn unchanged_before(&self, history: &super::journal::HistoryView, named: Named) -> usize {
+        let end = self.len.min(history.len());
+        (self.settled..end)
+            .zip(&self.prints)
+            .find(|(at, print)| entry_print(history, named, *at) != **print)
+            .map_or(end, |(at, _)| at)
     }
 }
 
@@ -593,39 +603,22 @@ impl Named {
     }
 }
 
-/// How many of the runner's stored entries `stored` (oldest first) the session file's
-/// entries still agree with, counted from the first: the entry at each position has the id
-/// `mids` names there, and the message `bodies` holds under that id is the one the runner
-/// stored under the entry's digest.
+/// Whether the file's message `body` is the one the runner stored as `held`.
 ///
 /// The runner stores each message under the digest of its served form, not of the bytes
-/// Claude Code wrote ([`served_if_unchanged`]). Under `cleans_replies` a model reply is
-/// served without the tag number the model echoed at the start of its text, so a reply
-/// that echoed one is stored under a digest its raw bytes never have. The file's message
-/// is therefore brought to its served form before the digests are compared; comparing
-/// the raw message's digest judged every such reply changed, so each read of an unchanged
+/// Claude Code wrote ([`served_if_unchanged`]). Under `cleans` a model reply is served
+/// without the tag number the model echoed at the start of its text, so a reply that
+/// echoed one is stored under a digest its raw bytes never have. The file's message is
+/// therefore brought to its served form before the digests are compared; comparing the
+/// raw message's digest judged every such reply changed, so each read of an unchanged
 /// file cut the history back to just before the first one and stored the rest again.
 ///
 /// [`served_if_unchanged`]: crate::runner::store::harness_content::served_if_unchanged
-pub(crate) fn agreed_prefix<'a>(
-    stored: &[crate::runner::store::entries::Entry],
-    mids: impl IntoIterator<Item = &'a str>,
-    bodies: &HashMap<String, Value>,
-    cleans_replies: bool,
-) -> usize {
-    stored
-        .iter()
-        .zip(mids)
-        .take_while(|(held, mid)| {
-            held.mid == *mid
-                && bodies
-                    .get(*mid)
-                    .is_some_and(|body| same_body(held, body, cleans_replies))
-        })
-        .count()
-}
-
-fn same_body(held: &crate::runner::store::entries::Entry, body: &Value, cleans: bool) -> bool {
+pub(crate) fn same_body(
+    held: &crate::runner::store::entries::Entry,
+    body: &Value,
+    cleans: bool,
+) -> bool {
     crate::runner::store::harness_content::served_if_unchanged(
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
         cleans,
@@ -2055,58 +2048,42 @@ impl ClaudeCodeHost {
         }
         // How much of the journal's history the runner holds. While the journal still
         // begins with what this host handed over and the runner's newest entry is still
-        // the last of that, the runner holds exactly those host entries; otherwise (the
-        // first pass after a module restart, or Claude Code rewrote a message) the
-        // runner's whole entry index is read, which costs time in proportion to the
-        // history's length.
+        // the last of that, the runner holds exactly those host entries. Otherwise (the
+        // first pass after a module restart, or Claude Code rewrote its newest messages)
+        // the stored history is walked back from its newest entry until the file agrees
+        // with it ([`tail_agree`]), a bounded page at a time: never the whole index, nor
+        // every message.
         let handed = session
             .handed
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
-            .filter(|handed| handed.begins(&history, named))
             .filter(|handed| {
                 runner
                     .newest_stored_mid(&session.reference)
                     .is_ok_and(|newest| newest == handed.newest)
             });
+        let changed_from = handed
+            .as_ref()
+            .map(|handed| handed.unchanged_before(&history, named));
+        // If the journal is only a shorter prefix, leave the stored host entries for a
+        // later pass. A rewrite can be changed bytes under the same id, an interrupted
+        // prompt merged with its marker, or a content-hash answer named by its provider id.
         let (stored, common, rewrite, changed) = match handed {
-            Some(handed) => (handed.len, handed.len, None, None),
-            None => {
+            Some(handed) if changed_from == Some(handed.len) && len >= handed.len => {
+                (handed.len, handed.len, None, None)
+            }
+            _ => {
                 #[cfg(test)]
-                {
-                    *INDEX_READS.lock().unwrap().entry(session.id).or_default() += 1;
-                }
-                let index = runner.stored_entry_index(&session.reference);
-                #[cfg(test)]
-                let index = if tests::FAILED_INDEX_READS
+                if tests::FAILED_INDEX_READS
                     .lock()
                     .unwrap()
                     .remove(&session.id)
                 {
-                    Err("test: transient index read failure".into())
-                } else {
-                    index
-                };
-                let mut stored = match index {
-                    Ok(stored) => stored,
-                    Err(error) => {
-                        tracing::warn!(target: "claude_code", session = %session.reference, %error, "the runner's entries couldn't be read");
-                        session.retry_later();
-                        return;
-                    }
-                };
-                let first_ordinal = stored.first().map_or(0, |entry| entry.ordinal);
-                // Runner entries are readable in transcript order but have no position
-                // in Claude Code's journal. Only host entries can disagree with it.
-                stored.retain(|entry| entry.origin == "host");
-                let compared: Vec<_> = (0..stored.len().min(len))
-                    .map(|at| named.mid(&history, at))
-                    .collect();
-                let compared = match journal.bodies(&compared) {
-                    Ok(bodies) => bodies,
-                    Err(error) => return self.hold_up(&runner, session, &error.to_string()),
-                };
+                    tracing::warn!(target: "claude_code", session = %session.reference, error = "test: transient index read failure", "the runner's entries couldn't be read");
+                    session.retry_later();
+                    return;
+                }
                 // Whether the session serves its model replies cleaned decides the form
                 // each stored reply's digest was taken over.
                 let cleans_replies = match runner.session(&session.reference) {
@@ -2119,27 +2096,24 @@ impl ClaudeCodeHost {
                         return;
                     }
                 };
-                let common = agreed_prefix(
-                    &stored,
-                    (0..len).map(|at| named.mid(&history, at)),
-                    &compared,
+                match tail_agree::agree(
+                    &runner,
+                    &session.reference,
+                    &history,
+                    named,
+                    &journal,
                     cleans_replies,
-                );
-                // Replace only when both host histories continue after the common
-                // prefix. The cut counts all physical entries before the first
-                // divergent host row, including any runner entries there.
-                let rewrite = (common < stored.len() && common < len)
-                    .then(|| (stored[common].ordinal - first_ordinal) as usize);
-                let changed = stored[common..].iter().find_map(|held| {
-                    let body = compared.get(&held.mid)?;
-                    (!same_body(held, body, cleans_replies)).then_some(held.ordinal)
-                });
-                (stored.len(), common, rewrite, changed)
+                    changed_from,
+                ) {
+                    Ok(found) => (found.stored, found.common, found.rewrite, found.changed),
+                    Err(error) => {
+                        tracing::warn!(target: "claude_code", session = %session.reference, %error, "the runner's entries couldn't be read");
+                        session.retry_later();
+                        return;
+                    }
+                }
             }
         };
-        // If the journal is only a shorter prefix, leave the stored host entries for a
-        // later pass. A rewrite can be changed bytes under the same id, an interrupted
-        // prompt merged with its marker, or a content-hash answer named by its provider id.
         let held = if rewrite.is_some() { common } else { stored };
         let fresh: Vec<super::journal::EntryRef> =
             (held..len).map(|at| named.entry(&history, at)).collect();

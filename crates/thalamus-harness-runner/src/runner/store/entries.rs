@@ -2034,6 +2034,32 @@ impl Tx<'_> {
         Ok(Page { catalog, entries })
     }
 
+    /// Up to `count` index rows of `lineage` just before ordinal `before` (or the newest
+    /// ones when `None`), oldest first: no body is read. A host that walks its file's
+    /// history back from the newest end against the runner's reads these pages instead
+    /// of [`Self::full_entry_index`], so its cost follows how far back the two differ,
+    /// not the history's length.
+    pub fn entry_index_before(
+        &self,
+        lineage: &str,
+        before: Option<u64>,
+        count: usize,
+    ) -> rusqlite::Result<Vec<Entry>> {
+        let before = before.map_or(i64::MAX, |before| i64::try_from(before).unwrap_or(i64::MAX));
+        let mut statement = self.tx.prepare(&format!(
+            "SELECT {COLUMNS} FROM harness_runner_entry
+                WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 ORDER BY ordinal DESC LIMIT ?4"
+        ))?;
+        let mut entries: Vec<Entry> = statement
+            .query_map(
+                params![self.session_ref, lineage, before, sql_i64(count)?],
+                extract,
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        entries.reverse();
+        Ok(entries)
+    }
+
     /// Read the retained window without fetching bodies from the harness. Entries the
     /// runner holds no body for keep an empty `raw`, so callers can compare the line
     /// with the harness even if it has deleted a message.

@@ -8,10 +8,6 @@ use std::sync::{Arc, Mutex};
 pub(super) static FOLLOW_PASSES: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
     Mutex::new(std::collections::BTreeMap::new());
 
-/// For tests: how many times a pass read the runner's whole entry index, by session id.
-pub(crate) static INDEX_READS: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
-    Mutex::new(std::collections::BTreeMap::new());
-
 /// For tests: sessions, by reference, whose model requests the gateway sends as Claude
 /// Code wrote them (apart from tool names), as builds before the gateway rendered each
 /// request from the plan did, so a test can hold the requests such a build sent.
