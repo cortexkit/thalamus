@@ -3145,6 +3145,49 @@ mod tests {
         f
     }
 
+    /// A keyed call that comes while a restart keeping the host is under way is answered
+    /// `503 recovering` and sent nowhere, so no provider route the daemon is closing can
+    /// swallow it. Asked again once the restart is over, it runs once.
+    #[tokio::test]
+    async fn a_keyed_call_during_a_restart_that_keeps_the_host_waits_for_the_next_instance() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let reference = owner().session_ref().unwrap();
+        f.host.held.store(true, std::sync::atomic::Ordering::SeqCst);
+        f.runner.set_carry_containment(true);
+        f.runner.set_resume_after_restart(true);
+        f.runner.set_restarting_with_hosts(true);
+        let call = json!({"session_id":f.host.only(), "request_id":uuid::Uuid::new_v4(),
+            "call_id":"drain", "call_key":"message/drain", "tool":"bash", "args":{"command":"true"}});
+        let (status, answer) = endpoint
+            .exchange(endpoint.token(), TOOLS_EXECUTE, call.clone())
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(answer, json!({"error":"recovering"}));
+        assert!(f
+            .runner
+            .tool_call_record(&reference, "message/drain")
+            .unwrap()
+            .is_none());
+        let bash_requests = || {
+            f.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, body)| body["name"] == "bash")
+                .count()
+        };
+        assert_eq!(bash_requests(), 0);
+        f.runner.set_restarting_with_hosts(false);
+        let (status, answer) = endpoint
+            .exchange(endpoint.token(), TOOLS_EXECUTE, call)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+        assert_eq!(bash_requests(), 1);
+    }
+
     #[tokio::test]
     async fn a_keyed_tool_catalog_away_is_503_and_the_same_request_runs_once_afterward() {
         use crate::native_tools::open_test_support::{refusal, Opening, Opens};

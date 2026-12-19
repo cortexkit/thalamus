@@ -857,6 +857,16 @@ impl HeadTools {
         if record.ended_reason.is_some() || record.expired_at.is_some() {
             return Err("session_not_served");
         }
+        // A restart that keeps this session's host has begun, and the daemon is closing
+        // the provider routes. A call sent now could reach a route that never delivers it,
+        // and the next instance could then only answer that it may have run. A keyed call
+        // is asked again by its host (`503 recovering`), so the next instance sends it,
+        // once, on routes it can follow to the answer.
+        if value["call_key"].as_str().is_some()
+            && self.runner.restarting_with_held_session(reference)
+        {
+            return Err(crate::runner::steps::RECOVERING);
+        }
         let (withheld, removed, mid_run_removed) = self
             .transport
             .lifetime(reference)
