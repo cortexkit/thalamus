@@ -136,4 +136,9 @@ pub trait Compaction: Send + Sync {
     /// in effect (`why`): never sent, so its run ends `step_refused` with
     /// [`super::system::PLAN_RENDER_FAILED`].
     async fn plan_render_failed(&self, _session: &Session, _why: &str) {}
+
+    /// A planner request rendered under the plan in effect is about to be forwarded:
+    /// the newest step the session's plan view names (`session.plan_view`'s
+    /// `newest_step`).
+    async fn forwarding(&self, _session: &Session) {}
 }

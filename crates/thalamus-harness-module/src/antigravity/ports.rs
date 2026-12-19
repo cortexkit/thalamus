@@ -461,4 +461,13 @@ impl Compaction for HistoryPort {
             );
         }
     }
+
+    async fn forwarding(&self, session: &Session) {
+        let Some(runner) = self.runner.upgrade() else {
+            return;
+        };
+        if let Ok(Some(record)) = runner.session(&session.session_ref) {
+            runner.request_handed(&session.session_ref, record.baseline.applied_generation);
+        }
+    }
 }

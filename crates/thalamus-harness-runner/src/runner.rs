@@ -1128,6 +1128,21 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // pages, a run's status and the live subscription. Any other module is refused, and a
     // reader is never a sender.
     groups::APP_READERS,
+    // The owner's plan changes, under the `immediately` rung only: the session's baseline
+    // lists no other, and a refresh under another is refused `rung_unsupported`, since the
+    // gateway finds no reconcile point and delivers no plan notes. A change accepted while
+    // a run is going waits for it to end (no `mid_run_apply`). It goes on the running agent
+    // at the next run's start, before the prompt (`antigravity::host`): its tools through
+    // the plan-tool server, which tells the agent on each MCP connection and waits until
+    // every connection has listed them again, and its system text through the gateway,
+    // which renders it over the text the session started with in every request, byte for
+    // byte (`antigravity::gateway::system`). Neither the agent's process nor its
+    // conversation starts again.
+    groups::SESSION_CHANGE,
+    // The applied plan's system text and tools (`runner::plan_view`): the agent declares
+    // the plan's tools in the plan's order, under the plan's names, and the gateway
+    // reports each planner request it forwards as the plan's newest step.
+    groups::PLAN_VIEW,
 ];
 
 pub const OPS_ANTIGRAVITY: &[&str] = &[
@@ -1137,9 +1152,13 @@ pub const OPS_ANTIGRAVITY: &[&str] = &[
     ops::SESSION_SEND_STATUS,
     ops::SEND_STATUS,
     ops::SESSION_READ,
+    ops::SESSION_PLAN_VIEW,
     ops::SESSION_HISTORY,
     ops::SESSION_HEAD,
     ops::SESSION_SUBSCRIBE,
+    ops::SESSION_REFRESH,
+    ops::SESSION_REFRESH_POLICY,
+    ops::SESSION_FLUSH_PREFIX,
     ops::RUN_RESULT,
     ops::RUN_STATUS,
     ops::RUN_CANCEL,

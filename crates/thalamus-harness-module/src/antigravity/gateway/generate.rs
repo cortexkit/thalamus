@@ -66,13 +66,28 @@ pub(super) async fn serve(
         }
     }
     let digest = format!("{:x}", Sha256::digest(request.body["contents"].to_string()));
-    let rendered = deps.render.render(request, class, session).await?;
+    let rendered = match deps.render.render(request, class, session).await {
+        Ok(rendered) => rendered,
+        Err(refusal) => {
+            // The agent doesn't end a turn whose request was refused: end it here, so the
+            // run ends with the refusal's reason rather than waiting on the agent.
+            if refusal.code == super::system::REFUSAL_STATUS {
+                registration
+                    .terminal
+                    .send_replace(Some(super::system::run_error()));
+            }
+            return Err(refusal);
+        }
+    };
     if rendered.model != session.run.route_id || !rendered.body.is_object() {
         return Err(Refusal::invalid(
             "the renderer returned an invalid request for this run",
         ));
     }
     let prompt_cap = rendered.reported_prompt_cap;
+    if class == RequestClass::Planner {
+        deps.render.forwarding(session).await;
+    }
 
     // Keep selection and terminal account refusals in the same lane. Concurrent side
     // requests must not pick a second account or retry one just refused for this run.

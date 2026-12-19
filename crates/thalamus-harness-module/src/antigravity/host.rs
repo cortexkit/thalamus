@@ -430,22 +430,14 @@ impl AntigravityHost {
             live.stop().await;
             return Err(error);
         }
-        // A due plan change goes on the process before the run's prompt reaches it; a
-        // process that doesn't take its tools is stopped the same way.
-        if let Err(error) = self
-            .install_due_change(&runner, &session.reference, &live)
-            .await
-        {
-            live.stop().await;
-            return Err(error);
-        }
         Ok(live)
     }
 
     /// Put the plan change due at this run's start on the running agent, before its
     /// prompt: the runner offers it at the run's start (`run_start_surface`) and it goes
     /// in effect once confirmed (`confirm_surface`). Neither the process nor the
-    /// conversation is started again.
+    /// conversation is started again. Runs once the run's prompt is handed over, before
+    /// it is written to the agent (`turns::watch_turn`).
     ///
     /// - Tools: when the change's tools differ from those the agent listed, the plan-tool
     ///   server lists the change's from now on, the tool files name them, and the agent is
@@ -480,7 +472,9 @@ impl AntigravityHost {
                     tracing::warn!(target: "antigravity", session = %reference, %error,
                         "Antigravity did not list its earlier tools again either");
                 }
-                let _ = runner.confirm_surface(reference, generation, false, &why).await;
+                let _ = runner
+                    .confirm_surface(reference, generation, false, &why)
+                    .await;
                 return Err(why);
             }
         }

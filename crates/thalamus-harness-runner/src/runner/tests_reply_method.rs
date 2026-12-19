@@ -53,10 +53,13 @@ async fn reply_method_admission_and_read_opt_in_follow_declaration() {
         host::PI,
         host::CLAUDE_CODE,
         host::ANTIGRAVITY,
+        "fallback",
     ] {
         let f = fixture_for(harness);
         let binding = binding_on(harness);
-        let enabled = harness != host::ANTIGRAVITY;
+        // Every hosted harness serves the plan view the group requires; the fallback
+        // list doesn't.
+        let enabled = harness != "fallback";
         let described = f.call(&binding, "role.describe", json!({})).await.unwrap();
         let contract = cortexkit_role_llm_runner::describe::check_describe(&described).unwrap();
         assert_eq!(

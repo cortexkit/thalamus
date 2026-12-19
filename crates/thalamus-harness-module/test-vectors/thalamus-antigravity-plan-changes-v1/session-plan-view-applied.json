@@ -1,0 +1,52 @@
+{
+  "as_planned": true,
+  "generation": 1,
+  "newest_step": {
+    "at_ms": 1797643701154
+  },
+  "system": {
+    "text": "Changed Antigravity plan text, applied from the next run."
+  },
+  "tools": [
+    {
+      "description": "echo from prefrontal-core",
+      "input_schema": {
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "echo",
+      "provider": "prefrontal-core",
+      "tokens": {
+        "count": 37,
+        "exact": false
+      }
+    },
+    {
+      "description": "gone from prefrontal-core",
+      "input_schema": {
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "name": "gone",
+      "provider": "prefrontal-core",
+      "tokens": {
+        "count": 37,
+        "exact": false
+      }
+    }
+  ]
+}

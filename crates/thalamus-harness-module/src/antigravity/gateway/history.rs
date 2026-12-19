@@ -765,7 +765,7 @@ impl HistoryRender {
         self.compaction.plan_render_failed(session, &why).await;
         Err(super::Refusal::new(
             hyper::StatusCode::BAD_REQUEST,
-            "PLAN_RENDER_FAILED",
+            super::system::REFUSAL_STATUS,
             why,
         ))
     }
@@ -801,6 +801,10 @@ fn thinking_mode(body: &Value) -> crate::runner::ThinkingMode {
 impl super::Render for HistoryRender {
     async fn hold_submit_request(&self, session: &super::Session, body: &Value) -> bool {
         self.compaction.hold_submit_request(session, body).await
+    }
+
+    async fn forwarding(&self, session: &super::Session) {
+        self.compaction.forwarding(session).await;
     }
 
     async fn render(

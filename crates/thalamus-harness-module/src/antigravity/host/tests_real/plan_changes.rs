@@ -205,7 +205,7 @@ async fn real_antigravity_takes_added_changed_and_removed_tools_at_the_next_run(
             &binding,
             json!({"send_id": "first", "prompt": "ANTIGRAVITY_PLAN_FIRST",
                 "model": {"provider": "google", "model": AGENT_MODEL},
-                "plan": plan_with(&["gone", "echo"], "first")}),
+                "plan": plan_with(&["echo", "gone"], "first")}),
         )
         .await;
     assert_eq!(
@@ -230,7 +230,13 @@ async fn real_antigravity_takes_added_changed_and_removed_tools_at_the_next_run(
         ("prefrontal-core".into(), "echo".into()),
         DESCRIPTION.into(),
     );
-    refresh(&module, &binding, plan_with(&["extra", "echo"], "changed"), 1).await;
+    refresh(
+        &module,
+        &binding,
+        plan_with(&["echo", "extra"], "changed"),
+        1,
+    )
+    .await;
     assert_eq!(applied_generation(&module, &reference), 0);
     let from = logged(&rig);
     run(&module, &binding, "second", "ANTIGRAVITY_CALL_EXTRA").await;
@@ -262,7 +268,10 @@ async fn real_antigravity_takes_added_changed_and_removed_tools_at_the_next_run(
         "an earlier contents item changed"
     );
     // The first run's request is the one it sent: nothing rewrote it after the change.
-    assert_eq!(forwarded_from(&rig, 0)[before.len() - 1].tools, first_request.tools);
+    assert_eq!(
+        forwarded_from(&rig, 0)[before.len() - 1].tools,
+        first_request.tools
+    );
     assert_eq!(
         rig.provider
             .requests
@@ -280,7 +289,15 @@ async fn real_antigravity_takes_added_changed_and_removed_tools_at_the_next_run(
         "the agent's process was started again"
     );
     assert_eq!(
-        module.runner.session(&reference).unwrap().unwrap().host.unwrap().native_id.0,
+        module
+            .runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .host
+            .unwrap()
+            .native_id
+            .0,
         live.gate.ready.get().unwrap().native
     );
     module.stop().await;
@@ -369,7 +386,13 @@ async fn real_antigravity_applies_a_change_made_during_a_run_only_after_it_ends(
         .lock()
         .unwrap()
         .insert("prefrontal-core".into(), CHANGED_TEXT.into());
-    refresh(&module, &binding, plan_with(&["echo", "extra"], "changed"), 1).await;
+    refresh(
+        &module,
+        &binding,
+        plan_with(&["echo", "extra"], "changed"),
+        1,
+    )
+    .await;
     std::fs::write(rig.out.join("release"), b"").unwrap();
     let status = settle(&module.runner, &binding, &paused, 60).await;
     assert_eq!(status["state"], "completed", "{status}");
@@ -423,6 +446,245 @@ async fn real_antigravity_internal_only_plan_change_keeps_the_request_bytes() {
     assert_eq!(second.system_raw, last.system_raw);
     assert_eq!(second.tools, last.tools);
     assert_eq!(second.contents[..last.contents.len()], last.contents[..]);
+    module.stop().await;
+}
+
+/// An agent that doesn't list a plan change's tools again never gets the run's prompt:
+/// after [`TOOLS_RELISTED_WAIT`] the run ends `host_relaunch_failed`, naming why, with no
+/// model request sent, and the change stays pending. Once the agent lists its tools again,
+/// the next run takes the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_keeps_the_prompt_from_an_agent_that_never_lists_the_change() {
+    let rig = rig_with_tools();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let first = module
+        .start_run_planned(&binding, "first", "ANTIGRAVITY_PLAN_FIRST", plan())
+        .await;
+    assert_eq!(
+        settle(&module.runner, &binding, &first, 60).await["state"],
+        "completed"
+    );
+    let reference = binding.session_ref().unwrap();
+    refresh(
+        &module,
+        &binding,
+        plan_with(&["echo", "extra"], "changed"),
+        1,
+    )
+    .await;
+    let server = module
+        .host
+        .services
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the Antigravity services run")
+        .tools
+        .server
+        .clone();
+    server.hold_tool_lists(true);
+    let from = logged(&rig);
+    let held = module
+        .start_run_with(
+            &binding,
+            json!({"send_id": "held", "prompt": "ANTIGRAVITY_PLAN_HELD"}),
+        )
+        .await;
+    let status = settle(&module.runner, &binding, &held, 90).await;
+    server.hold_tool_lists(false);
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(
+        status["error"]["provider_code"], "host_relaunch_failed",
+        "{status}"
+    );
+    assert_eq!(status["error"]["reason"], "plan_tools_unlisted", "{status}");
+    assert!(
+        forwarded_from(&rig, from).is_empty(),
+        "a model request went out before the agent listed the change's tools"
+    );
+    assert_eq!(applied_generation(&module, &reference), 0);
+
+    let from = logged(&rig);
+    run(&module, &binding, "listed", "ANTIGRAVITY_PLAN_LISTED").await;
+    assert_eq!(applied_generation(&module, &reference), 1);
+    let next = forwarded_from(&rig, from);
+    assert_eq!(
+        next.first().expect("the next run's request").declared,
+        ["mcp_thalamus_echo", "mcp_thalamus_extra"]
+    );
+    module.stop().await;
+}
+
+/// Write `value` as sample `name` when `THALAMUS_RECORD_ANTIGRAVITY_PLAN_CHANGES` names a
+/// folder.
+fn sample(name: &str, value: &Value) {
+    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_PLAN_CHANGES") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(name),
+            format!("{}\n", serde_json::to_string_pretty(value).unwrap()),
+        )
+        .unwrap();
+    }
+}
+
+/// `method`'s answer, or its refusal as the wire's error body.
+async fn answer(
+    module: &Module,
+    binding: &crate::runner::Binding,
+    method: &str,
+    params: Value,
+) -> Result<Value, Value> {
+    let request = json!({"method": method, "params": params}).to_string();
+    Box::pin(module.runner.dispatch(binding, request.as_bytes()))
+        .await
+        .map(|answer| serde_json::from_str(&answer).unwrap())
+        .map_err(|refusal| {
+            json!({"code": refusal.code, "message": refusal.message, "detail": refusal.detail})
+        })
+}
+
+/// The tool names a plan view lists, as the agent declares them.
+fn viewed(view: &Value) -> Vec<String> {
+    view["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a plan view without tools: {view}"))
+        .iter()
+        .map(|tool| format!("mcp_thalamus_{}", tool["name"].as_str().unwrap()))
+        .collect()
+}
+
+/// `session.plan_view` names the plan's tools in the order the agent declares them, which
+/// is the frozen plan's order even where that isn't the names' order (set here directly
+/// in the record, since a provider's catalog answers its tools by name). With each
+/// forwarded request reported, the view names the newest step. The session's baseline
+/// lists only the `immediately` rung, a deferred rung is refused, and a change under
+/// `immediately` is viewed pending until the next run applies it. Recorded for the
+/// readers with `THALAMUS_RECORD_ANTIGRAVITY_PLAN_CHANGES`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_plan_view_follows_the_agents_tool_order() {
+    let rig = rig_with_tools();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let first = module
+        .start_run_with(
+            &binding,
+            json!({"send_id": "first", "prompt": "ANTIGRAVITY_PLAN_FIRST",
+                "model": {"provider": "google", "model": AGENT_MODEL},
+                "plan": plan_with(&["echo", "gone"], "first")}),
+        )
+        .await;
+    assert_eq!(
+        settle(&module.runner, &binding, &first, 60).await["state"],
+        "completed"
+    );
+    let reference = binding.session_ref().unwrap();
+    let mut session = module.runner.session(&reference).unwrap().unwrap();
+    let mut tools = session
+        .frozen
+        .get(crate::runner::HOST_TOOLS)
+        .unwrap()
+        .clone();
+    tools.as_array_mut().unwrap().reverse();
+    session
+        .frozen
+        .make_mut()
+        .insert(crate::runner::HOST_TOOLS.into(), tools);
+    module
+        .runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, crate::now().0))
+        .unwrap();
+    module.stop().await;
+
+    // A new module resumes the session in a new process, listing the record's tools. Its
+    // runner keeps each session's newest request in its compaction state, as a module
+    // serving compaction providers does.
+    let module = rig.start().await;
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&module.runner, &rig.store, &mc);
+    module.runner.background_recovery().await;
+    let from = logged(&rig);
+    run(&module, &binding, "second", "ANTIGRAVITY_PLAN_SECOND").await;
+    let declared = forwarded_from(&rig, from)
+        .first()
+        .expect("the second run's request")
+        .declared
+        .clone();
+    let view = answer(&module, &binding, "session.plan_view", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(declared, ["mcp_thalamus_gone", "mcp_thalamus_echo"]);
+    assert_eq!(viewed(&view), declared, "{view}");
+    assert!(view["newest_step"].is_object(), "{view}");
+    sample("session-plan-view.json", &view);
+
+    let describe = answer(&module, &binding, "role.describe", json!({}))
+        .await
+        .unwrap();
+    let checked = cortexkit_role_llm_runner::describe::check_describe(&describe).unwrap();
+    for group in ["plans", "plan_view", "reply_method", "session_change"] {
+        assert!(checked.declares(group), "{group}: {describe}");
+    }
+    sample("role-describe.json", &describe);
+    let baseline = answer(&module, &binding, "session.baseline", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        baseline["baseline"]["rungs"]["tools"],
+        json!(["immediately"])
+    );
+    assert_eq!(
+        baseline["baseline"]["rungs"]["system_text"],
+        json!(["immediately"])
+    );
+    sample("session-baseline.json", &baseline);
+
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), CHANGED_TEXT.into());
+    let changed = plan_with(&["echo", "gone"], "viewed");
+    let refused = answer(
+        &module,
+        &binding,
+        "session.refresh",
+        json!({"plan": changed, "policy": "on_prefix_rebuild", "generation": 1}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused["code"], "rung_unsupported", "{refused}");
+    sample("session-refresh-deferred-refused.json", &refused);
+    refresh(&module, &binding, changed, 1).await;
+    let refused = answer(
+        &module,
+        &binding,
+        "session.refresh_policy",
+        json!({"send_id": "deferred-policy", "generation": 1, "policy": "on_prefix_rebuild"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused["code"], "rung_unsupported", "{refused}");
+    sample("session-refresh-policy-deferred-refused.json", &refused);
+    let pending = answer(&module, &binding, "session.plan_view", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(pending["generation"], 0, "{pending}");
+    assert!(pending["pending"].is_object(), "{pending}");
+    sample("session-plan-view-pending.json", &pending);
+    run(&module, &binding, "third", "ANTIGRAVITY_PLAN_THIRD").await;
+    let applied = answer(&module, &binding, "session.plan_view", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(applied["generation"], 1, "{applied}");
+    assert!(applied["newest_step"].is_object(), "{applied}");
+    assert!(applied.to_string().contains(CHANGED_TEXT), "{applied}");
+    sample("session-plan-view-applied.json", &applied);
     module.stop().await;
 }
 

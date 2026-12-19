@@ -157,9 +157,10 @@ async fn each_declaring_harness_describes_the_group_with_its_prerequisites() {
         assert!(groups_for_harness(harness).contains(&groups::TURN_END_WORD));
         sample(&format!("role-describe-{name}.json"), &describe);
     }
-    // Neither serves `session.plan_view`, which the group requires.
+    // The fallback list serves no `session.plan_view`, which the group requires; Antigravity
+    // serves the view but not the word yet.
+    assert!(!GROUPS.contains(&groups::PLAN_VIEW));
     for listed in [GROUPS_ANTIGRAVITY, GROUPS] {
-        assert!(!listed.contains(&groups::PLAN_VIEW));
         assert!(!listed.contains(&groups::TURN_END_WORD));
     }
 }

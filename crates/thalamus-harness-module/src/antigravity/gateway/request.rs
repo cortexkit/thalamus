@@ -47,6 +47,9 @@ pub trait Render: Send + Sync {
     async fn hold_submit_request(&self, _session: &Session, _body: &Value) -> bool {
         false
     }
+
+    /// A planner request rendered for `session` is about to be forwarded upstream.
+    async fn forwarding(&self, _session: &Session) {}
 }
 
 /// Relay the parsed request without edits.

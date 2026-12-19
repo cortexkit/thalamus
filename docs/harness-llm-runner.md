@@ -46,17 +46,48 @@ Its delivery modes use `turn_system`, not `turn_system_cleared`.
 
 Antigravity sessions declare much less. Their ops are `role.describe`,
 `session.baseline`, `session.send`, `session.send_status`, `send.status`,
-`session.read`, `session.history`, `session.head`,
-`session.subscribe`, `run.result`, `run.status` and `run.cancel`. Their capabilities
-are `tool_routes`, `plans`, `structured_output`, `submit_streamed_siblings`, `queue`,
-`send_status`, `run_status`, `run_ops`, `run_cancel`, `run_cancel_by_interrupt`,
-`delivery_order`, `transcript_reads`, `host_history`, `history_display`,
-`read_display_facts`, `app_readers`, `serves` and `agent-data/v1`. With `app_readers`,
-the modules a plan names in `readers` (Chat Views, say) may read the session's head,
-its raw and display pages, a run's status and its subscription; any other module is
-refused `scope_owner_mismatch`, and a reader may not send. The only delivery mode is
-`idle_start`. `max_bytes` and `session_capabilities_from` are as above. Antigravity
-declares no `retention`, `fork_idle_s`, `step_events`, `step_hooks` or `extensions`.
+`session.read`, `session.plan_view`, `session.history`, `session.head`,
+`session.subscribe`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`,
+`run.result`, `run.status` and `run.cancel`. Their capabilities are `tool_routes`, `plans`,
+`structured_output`, `submit_streamed_siblings`, `queue`, `send_status`, `run_status`,
+`run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
+`transcript_reads`, `host_history`, `history_display`, `read_display_facts`,
+`app_readers`, `session_change`, `plan_view`, `reply_method`, `serves` and
+`agent-data/v1`. With `app_readers`, the modules a plan names in `readers` (Chat Views,
+say) may read the session's head, its raw and display pages, a run's status and its
+subscription; any other module is refused `scope_owner_mismatch`, and a reader may not
+send. The only delivery mode is `idle_start`. `max_bytes` and
+`session_capabilities_from` are as above. Antigravity declares no `retention`,
+`fork_idle_s`, `step_events`, `step_hooks` or `extensions`.
+
+An Antigravity session takes a plan change (`session_change`) under the `immediately`
+rung only. Its `session.baseline` lists just that rung for tools and system text, and a
+`session.refresh` under any other rung is refused `rung_unsupported`, as is a
+`session.refresh_policy` that moves a waiting change to one: the module's
+gateway finds no reconcile point and delivers no plan notes yet. There is no
+`mid_run_apply`, so a change accepted while a run is going waits for that run to end. It
+goes on the running agent at the next run's start, before the prompt; the agent's process
+and conversation id stay the same:
+
+- Tools: when the change's tools differ from those the agent listed, the module's
+  plan-tool server lists the new ones and the agent's MCP config names them, and the
+  agent is sent `notifications/tools/list_changed` on each of its MCP connections. The
+  prompt waits until every connection has listed the tools again, plus a short settle,
+  within the bound the first prompt of a session has. An agent that doesn't list them in
+  time gets back the tools it had, the change stays pending with the reason recorded,
+  and the run ends `error` (`host_relaunch_failed`, reason `plan_tools_unlisted`)
+  without its prompt being sent.
+- System text: the agent keeps the text its session started with, which its custom
+  agent file holds for the session's life. The gateway renders the plan in effect's text
+  in its place in every request's `systemInstruction`, byte for byte, leaving Google's
+  wrapper sections and the agent's `<mcp_servers>` section as the agent wrote them. A
+  request whose system text doesn't hold the start text exactly once is refused, and its
+  run ends `error` (`step_refused`, reason `plan_render_failed`).
+
+A change that keeps the system text and the tools leaves the request bytes as they were.
+`session.plan_view` lists the plan's tools in the frozen plan's order, which is the order
+the agent declares them in, and names the newest planner request the gateway forwarded.
+Samples: [`thalamus-antigravity-plan-changes-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-plan-changes-v1/).
 
 OpenCode 2 and Pi declare Fast and Ultrafast for models that use
 `openai.chatgpt_responses`. Standard is the default and does not need a declaration.
@@ -1266,9 +1297,9 @@ of its own but the paging cursors it hands out.
 ### The applied plan (`session.plan_view`)
 
 `session.plan_view` (`plan_view`) serves the plan in force as the plan built it, on
-OpenCode 2, Claude Code and Pi heads, admitted as `session.read` is (owner, and the
-plan's `readers`). It is a read of what the runner holds: it writes nothing and asks no
-host or provider.
+OpenCode 2, Claude Code, Antigravity and Pi heads, admitted as `session.read` is (owner,
+and the plan's `readers`). It is a read of what the runner holds: it writes nothing and
+asks no host or provider.
 
 - `generation` is the applied generation; `system.text` is the plan's providers' system
   text joined as the plan built it. Only the joined text is kept, so `system.items` is
@@ -1301,16 +1332,17 @@ host or provider.
 - `applied_at_ms` is never served: no build records when a plan applied.
 - `newest_step` names the newest model request the runner handed over under the plan in
   force, `at_ms` being the runner's clock when it released the request to its host
-  (OpenCode 2, Pi) or forwarded it (Claude Code), not the provider's. It is kept in
+  (OpenCode 2, Pi) or forwarded it (Claude Code, Antigravity), not the provider's. It is kept in
   memory only, so it is absent after a restart and after a newer plan applies until the
   next request. `reply_mid` is never served: the runner doesn't link a request to its
   reply.
 - `pending` names a newer plan accepted and not yet applied. Its `notes` are what the
   model was told of it through a plan note (OpenCode 2, Claude Code), each text exactly
   as the model got it, as a message (OpenCode 2) or block (Claude Code) of its own, in
-  that order; absent while the model hasn't been told.
+  that order; absent while the model hasn't been told. Antigravity tells the model
+  nothing before a change applies, so its `pending` carries no `notes`.
 - `reply_method` tells readers how the plan expects the assistant to answer: through the `say`
-  tool or in plain `text`. OpenCode 2, Pi and Claude Code report the applied method in
+  tool or in plain `text`. OpenCode 2, Pi, Claude Code and Antigravity report the applied method in
   `session.plan_view`. Each assistant reply keeps the method in force when it was
   written, even if the plan later changes. Display history includes it; `session.read`
   includes it only with `include_reply_method: true`. An absent method is unknown.
@@ -1333,8 +1365,9 @@ host or provider.
   At admission (`plan::PlanSpec::decode_with`, before anything is fetched or written) a
   word is refused `invalid_params {field: "plan.turn_end_word"}` unless it is a string
   of 1 to 32 bytes with no leading or trailing whitespace, control character or line
-  break, and on Antigravity and the fallback list, which serve no `session.plan_view`
-  and so can't declare the group, any word is refused the same way. A build from
+  break, and on Antigravity, which doesn't declare the group yet, and the fallback list,
+  which serves no `session.plan_view` and so can't declare it, any word is refused the
+  same way. A build from
   before the group ignores the stored member and drops it when it rewrites the record,
   so after a rollback and a return the view leaves the word out until the next plan
   applies.

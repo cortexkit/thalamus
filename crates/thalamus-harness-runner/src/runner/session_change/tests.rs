@@ -96,7 +96,10 @@ async fn antigravity_lists_and_takes_only_the_immediate_rung() {
         .call(&binding, "session.baseline", json!({}))
         .await
         .unwrap();
-    assert_eq!(baseline["baseline"]["rungs"]["tools"], json!(["immediately"]));
+    assert_eq!(
+        baseline["baseline"]["rungs"]["tools"],
+        json!(["immediately"])
+    );
     assert_eq!(
         baseline["baseline"]["rungs"]["system_text"],
         json!(["immediately"])
@@ -124,6 +127,16 @@ async fn antigravity_lists_and_takes_only_the_immediate_rung() {
         .await
         .unwrap();
     assert_eq!(accepted["accepted_generation"], 1);
+    // Moving the waiting change to a deferred rung is refused the same way.
+    let refusal = f
+        .call(
+            &binding,
+            "session.refresh_policy",
+            json!({"send_id": "deferred", "generation": 1, "policy": "on_prefix_rebuild"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "rung_unsupported");
 }
 
 #[tokio::test]

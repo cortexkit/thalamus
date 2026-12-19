@@ -10,6 +10,9 @@ const JOURNAL_WAIT: Duration = Duration::from_secs(30);
 const JOURNAL_POLL: Duration = Duration::from_millis(50);
 const TURN_WAIT: Duration = Duration::from_secs(30 * 60);
 const REFUSAL_CANCEL_WAIT: Duration = Duration::from_secs(2);
+/// The reason a run ends with when its prompt was kept from the agent because the agent
+/// didn't list the tools of the plan change due at the run's start.
+const PLAN_TOOLS_UNLISTED: &str = "plan_tools_unlisted";
 
 type TerminalRefusal = Option<watch::Receiver<Option<RunError>>>;
 
@@ -33,6 +36,9 @@ pub(super) struct Turn {
     landed: AtomicBool,
     hold_final_row: AtomicBool,
     tool_mids: Mutex<HashMap<String, String>>,
+    /// Why the turn's prompt was never written to the agent: the plan change due at the
+    /// run's start couldn't be put on it ([`AntigravityHost::install_due_change`]).
+    unsent: Mutex<Option<RunError>>,
     outcome: Mutex<Option<TurnOutcome>>,
 }
 
@@ -227,6 +233,7 @@ impl AntigravityHost {
             landed: AtomicBool::new(false),
             hold_final_row: AtomicBool::new(true),
             tool_mids: Mutex::default(),
+            unsent: Mutex::default(),
             outcome: Mutex::new(None),
         });
         *current = Some(turn.clone());
@@ -273,16 +280,23 @@ impl AntigravityHost {
             // unproven turn. Retire it and resume its session on the next send.
             turn.live.stop().await;
         }
-        let refused_unsent = error.map(|error| {
-            ending = TurnEnding::Failed(Box::new(error));
-            match self.refusal_landing(&session.journal, &turn) {
-                Ok(landed) => !landed,
-                Err(error) => {
-                    tracing::warn!(target:"antigravity", %error, "could not verify whether the refused prompt landed");
-                    false
+        let unsent = turn.unsent.lock().unwrap().take();
+        let refused_unsent = if let Some(unsent) = unsent {
+            // The prompt never reached the agent, and can't any more: its process is gone.
+            ending = TurnEnding::Failed(Box::new(unsent));
+            Some(true)
+        } else {
+            error.map(|error| {
+                ending = TurnEnding::Failed(Box::new(error));
+                match self.refusal_landing(&session.journal, &turn) {
+                    Ok(landed) => !landed,
+                    Err(error) => {
+                        tracing::warn!(target:"antigravity", %error, "could not verify whether the refused prompt landed");
+                        false
+                    }
                 }
-            }
-        });
+            })
+        };
         if let Err(error) = self.sync(&session).await {
             tracing::warn!(target:"antigravity", %error, "Antigravity could not index the end of a turn");
         }
@@ -316,6 +330,24 @@ impl AntigravityHost {
         self.sync(session)
             .await
             .map_err(|error| error.to_string())?;
+        // A plan change due at this run's start goes on the agent before its prompt.
+        // One the agent doesn't take keeps the prompt from it: the run ends with why.
+        if let Some(runner) = self.runner() {
+            if let Err(why) = self
+                .install_due_change(&runner, &session.reference, &turn.live)
+                .await
+            {
+                *turn.unsent.lock().unwrap() = Some(
+                    RunError::new(
+                        "runner",
+                        why.clone(),
+                        cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED,
+                    )
+                    .with_reason(PLAN_TOOLS_UNLISTED.to_owned()),
+                );
+                return Err(why);
+            }
+        }
         let (send, mut updates) = mpsc::channel(128);
         let prompt = turn
             .live

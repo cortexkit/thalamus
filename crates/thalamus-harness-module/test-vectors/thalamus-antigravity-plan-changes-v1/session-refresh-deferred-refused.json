@@ -1,0 +1,8 @@
+{
+  "code": "rung_unsupported",
+  "detail": {
+    "rung": "on_prefix_rebuild",
+    "surface": "system_text"
+  },
+  "message": "the session does not support this plan change rung on the surface"
+}

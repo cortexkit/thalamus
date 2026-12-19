@@ -40,7 +40,9 @@ pub(super) struct Ready {
 }
 
 fn offers_submit(listing: &[Value]) -> bool {
-    listing.iter().any(|tool| tool["name"] == SUBMIT_RESULT_TOOL)
+    listing
+        .iter()
+        .any(|tool| tool["name"] == SUBMIT_RESULT_TOOL)
 }
 
 impl Gate {

@@ -15,6 +15,21 @@ use serde_json::Value;
 /// text couldn't be rendered from the plan in effect.
 pub const PLAN_RENDER_FAILED: &str = "plan_render_failed";
 
+/// The status the gateway answers such a request with.
+pub const REFUSAL_STATUS: &str = "PLAN_RENDER_FAILED";
+
+/// The error such a run ends with, as the runner's own refused step reads
+/// (`step_refused` with the reason [`PLAN_RENDER_FAILED`]): the agent doesn't end a turn
+/// whose request was refused, so the gateway ends it with this error.
+pub fn run_error() -> cortexkit_role_llm_runner::run::RunError {
+    cortexkit_role_llm_runner::run::RunError::new(
+        "runner",
+        format!("the model step was refused: {PLAN_RENDER_FAILED}"),
+        "step_refused",
+    )
+    .with_reason(PLAN_RENDER_FAILED.to_owned())
+}
+
 /// Render `applied`, the plan in effect's system text, into `body`'s `systemInstruction`
 /// in place of `start`, the text the session started with. Leaves the body untouched when
 /// the two are the same. Answers why it couldn't, without changing the body.
