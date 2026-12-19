@@ -711,22 +711,26 @@ impl Runner {
                 "the host's history after a restart's cut couldn't be read; the cut step resumes");
             return Ok(false);
         }
+        // Each way the proof fails is logged with its reason: the run then resumes, and the
+        // reason says why a turn that looks finished was resumed all the same.
+        let resume = |reason: &str| -> Result<bool, Error> {
+            tracing::info!(target: "runner", session = %reference, run = %run_id, reason,
+                "the history after a restart's cut doesn't prove the turn finished; the cut step resumes");
+            Ok(false)
+        };
         let candidate = self.store.snapshot(reference, |tx| {
             let Some(run) = tx.run_state::<RunRecord>(&run_id)? else {
-                return Ok(None);
+                return Ok(Err("run_gone"));
             };
             let Some(restart) = run
                 .restart
                 .as_ref()
                 .filter(|restart| !run.terminal() && first_offer(restart))
             else {
-                return Ok(None);
+                return Ok(Err("wait_changed"));
             };
             finished_reply_after_cut(tx, &run, restart)
         })?;
-        let Some(candidate) = candidate else {
-            return Ok(false);
-        };
         let FinishedCandidate {
             entry,
             read,
@@ -734,7 +738,10 @@ impl Runner {
             latest_user,
             deliveries,
             cancel_requested,
-        } = candidate;
+        } = match candidate {
+            Ok(candidate) => candidate,
+            Err(reason) => return resume(reason),
+        };
         let mid = entry.mid.clone();
         let filled = match self
             .fill_bodies_unlocked(
@@ -756,21 +763,21 @@ impl Runner {
             .filter(|entry| entry.mid == mid)
             .and_then(|entry| serde_json::value::RawValue::from_string(entry.raw).ok())
         else {
-            return Ok(false);
+            return resume("reply_unreadable");
         };
         let mut rows = super::read::parse_indexed(vec![(mid.clone(), raw)]);
         let Some(row) = rows.first_mut().filter(|row| row.id == mid) else {
-            return Ok(false);
+            return resume("reply_unreadable");
         };
         // The reply follows the run's newest prompt (checked against the index above), so
         // it answers that prompt, as an observation reads it.
         row.parent = latest_user.clone();
         if !row.tool_calls.is_empty() {
-            return Ok(false);
+            return resume("reply_calls_tools");
         }
         let finished =
             match super::read::outcome(&[&*row], cancel_requested, latest_user.as_deref()) {
-                Some((state, _)) if state == "completed" => true,
+                Some((state, _)) if state == "completed" => Ok(()),
                 // A host that retries a failed reply within its turn may still have been
                 // retrying when the restart cut it: only its own report that the turn failed
                 // proves the turn over.
@@ -787,13 +794,17 @@ impl Runner {
                         )
                         .await?
                     };
-                    matches!(reported, Some(super::host::TurnEnding::Failed(_)))
+                    match reported {
+                        Some(super::host::TurnEnding::Failed(_)) => Ok(()),
+                        _ => Err("failed_reply_without_turn_report"),
+                    }
                 }
-                Some((state, _)) => state == "error",
-                None => false,
+                Some((state, _)) if state == "error" => Ok(()),
+                Some(_) => Err("reply_interrupted"),
+                None => Err("reply_not_final"),
             };
-        if !finished {
-            return Ok(false);
+        if let Err(reason) = finished {
+            return resume(reason);
         }
         // Nothing may have changed while the session's lock was released for the reads:
         // the run still waits for its first resume offer at the same cut, and the reply
@@ -957,7 +968,7 @@ struct FinishedCandidate {
 }
 
 /// [`FinishedCandidate`] for `run`, cut at `restart`, from the runner's index alone, or
-/// `None` when the index already rules a finished turn out. The run's newest reply must
+/// the reason the index already rules a finished turn out. The run's newest reply must
 /// come after the cut step and after the run's newest prompt, and be the newest message
 /// the host stored, with no later entry of any run. The run must have no tool call
 /// without its result. A reply the restart left out (`excluded_message_ids`) proves
@@ -966,32 +977,35 @@ fn finished_reply_after_cut(
     tx: &store::Tx<'_>,
     run: &RunRecord,
     restart: &Restart,
-) -> rusqlite::Result<Option<FinishedCandidate>> {
+) -> rusqlite::Result<Result<FinishedCandidate, &'static str>> {
     let lineage = run.lineage.as_str();
     if !restart.indeterminate_tool_calls.is_empty()
         || run
             .calls
             .iter()
             .any(|call| call.call_key.is_some() && call.result_ordinal.is_none())
-        || !tx.open_tool_call_records()?.is_empty()
     {
-        return Ok(None);
+        return Ok(Err("call_without_result"));
+    }
+    if !tx.open_tool_call_records()?.is_empty() {
+        return Ok(Err("open_tool_call"));
     }
     let Some(through) = restart.through.as_deref() else {
-        return Ok(None);
+        return Ok(Err("no_cut_point"));
     };
     let Some(cut) = tx.entry_ordinal(lineage, through)? else {
-        return Ok(None);
+        return Ok(Err("cut_point_not_stored"));
     };
     let Some(mut entry) = tx.last_assistant_index_of_run(lineage, &run.run_id)? else {
-        return Ok(None);
+        return Ok(Err("no_reply"));
     };
-    if entry.origin != "host"
-        || entry.ordinal <= cut
-        || tx.newest_host_mid(lineage)?.as_deref() != Some(entry.mid.as_str())
+    if entry.origin != "host" || entry.ordinal <= cut {
+        return Ok(Err("no_reply_after_cut"));
+    }
+    if tx.newest_host_mid(lineage)?.as_deref() != Some(entry.mid.as_str())
         || tx.newest_entry_run(lineage)?.flatten().as_deref() != Some(run.run_id.as_str())
     {
-        return Ok(None);
+        return Ok(Err("later_message"));
     }
     let latest_user = tx.latest_native_user_mid(lineage, &run.run_id)?;
     let asked = match &latest_user {
@@ -999,7 +1013,7 @@ fn finished_reply_after_cut(
         None => None,
     };
     if !asked.is_some_and(|asked| asked < entry.ordinal) {
-        return Ok(None);
+        return Ok(Err("reply_before_newest_prompt"));
     }
     let excluded = tx
         .session_projection::<(
@@ -1009,7 +1023,7 @@ fn finished_reply_after_cut(
         .and_then(|(excluded, _)| excluded)
         .unwrap_or_default();
     if excluded.contains(&entry.mid) {
-        return Ok(None);
+        return Ok(Err("reply_left_out"));
     }
     let mut deliveries = Vec::new();
     for send_id in std::iter::once(&run.send_id)
@@ -1024,7 +1038,7 @@ fn finished_reply_after_cut(
         }
     }
     let read = tx.body_read(std::slice::from_mut(&mut entry))?;
-    Ok(Some(FinishedCandidate {
+    Ok(Ok(FinishedCandidate {
         entry,
         read,
         through: restart.through.clone(),

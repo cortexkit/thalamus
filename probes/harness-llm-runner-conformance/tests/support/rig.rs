@@ -1349,9 +1349,8 @@ impl Harness for Subject {
         .into_iter()
         // On Claude Code the runner records no tool result itself: it rebuilds a run's
         // calls at each read from Claude Code's session file (`runner::tool_calls`), so no
-        // transaction closes a call and ToolResultRecorded is never reached there. OpenCode 2
-        // and Pi results are taken in as host rows, whose ingest closes the call.
-        .filter(|(point, _)| self.host != Host::ClaudeCode || *point != TOOL_RESULT_RECORDED)
+        // transaction closes a call and ToolResultRecorded is never reached there.
+        .filter(|(point, _)| self.host == Host::OpenCode2 || *point != TOOL_RESULT_RECORDED)
         .map(|(point, note)| PointDeclaration {
             point: KillPoint::new(point),
             mechanisms: vec![if point == RELEASE_PENDING {
