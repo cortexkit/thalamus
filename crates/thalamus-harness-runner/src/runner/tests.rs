@@ -29,6 +29,9 @@ mod host_start_tests;
 #[path = "tests_no_surface.rs"]
 mod no_surface;
 #[cfg(test)]
+#[path = "tests_pending_endings.rs"]
+mod pending_endings;
+#[cfg(test)]
 #[path = "fixtures/pi/contract_tests.rs"]
 mod pi_fixtures;
 #[cfg(test)]

@@ -2324,6 +2324,47 @@ impl Runner {
                 }
                 not_sent = matches!(receipt.state, ReceiptState::NotSent { .. });
                 if receipt.state == ReceiptState::OutcomeUnknown {
+                    // The host's turn is over (the host is idle or gone) for a run whose
+                    // prompt it may or may not have taken. A run whose model step the
+                    // module refused for want of a compaction view ends now with that
+                    // refusal, and one its caller cancelled ends `cancelled`: neither
+                    // waits out the reconcile deadline, which only settles the send.
+                    let turn_over = matches!(state, host::HostState::Idle | host::HostState::Ended);
+                    let compaction_refused = refusal_error
+                        .as_ref()
+                        .filter(|(run_id, error)| {
+                            *run_id == send.run_id
+                                && error.provider_code == super::steps::COMPACTION_UNAVAILABLE
+                        })
+                        .map(|(_, error)| error.clone());
+                    if let Some(run) = runs.iter_mut().find(|r| {
+                        turn_over
+                            && r.run_id == send.run_id
+                            && r.send_id == send.send_id
+                            && r.state == "pending"
+                            && (r.cancel_requested || compaction_refused.is_some())
+                    }) {
+                        if run.cancel_requested {
+                            run.state =
+                                cortexkit_role_llm_runner::run::states::CANCELLED.to_owned();
+                        } else {
+                            run.state = cortexkit_role_llm_runner::run::states::ERROR.to_owned();
+                            run.error = compaction_refused
+                                .map(crate::neutral::media_refusal::run_error_wire);
+                        }
+                        refusal_reported |= refusal_error
+                            .as_ref()
+                            .is_some_and(|(run_id, _)| *run_id == run.run_id);
+                        run.ended_at = Some(now);
+                        changed_runs.insert(run.run_id.clone());
+                        session.last_activity = now;
+                        tracing::info!(target: "runner", session = session_ref, run = %run.run_id,
+                            state = %run.state, "a pending run whose prompt's outcome is unknown ended once its host's turn was over");
+                        events.push(
+                            json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}),
+                        );
+                        continue;
+                    }
                     if deadline.is_some_and(|deadline| now >= deadline) {
                         if send.delivered.is_none() {
                             send.delivered = Some(Delivered::new("unknown"));
@@ -3003,6 +3044,16 @@ impl Runner {
             let Some((ending, proof)) = unsent_runs.remove(&run.run_id) else {
                 continue;
             };
+            // A run whose model step the module refused for want of a compaction view ends
+            // with that refusal, whatever the host made of the refused step, as a started
+            // run does.
+            let compaction_refused = refusal_error
+                .as_ref()
+                .filter(|(run_id, error)| {
+                    *run_id == run.run_id
+                        && error.provider_code == super::steps::COMPACTION_UNAVAILABLE
+                })
+                .map(|(_, error)| error.clone());
             if let Some((index, delivery)) = proof {
                 mark_not_delivered(
                     &mut sends[index],
@@ -3010,7 +3061,8 @@ impl Runner {
                 );
                 changed_sends.push(index);
                 retire_refused.push(delivery);
-            } else if matches!(ending, host::TurnEnding::Failed(_)) {
+            } else if matches!(ending, host::TurnEnding::Failed(_)) && compaction_refused.is_none()
+            {
                 host_failed.insert(run.run_id.clone());
             }
             let interruption = if matches!(ending, host::TurnEnding::HostExited) {
@@ -3018,7 +3070,13 @@ impl Runner {
             } else {
                 HOST_INTERRUPTED
             };
-            let (terminal, error) = unsent_ending(ending);
+            let (terminal, error) = match compaction_refused {
+                Some(refused) => {
+                    refusal_reported = true;
+                    (cortexkit_role_llm_runner::run::states::ERROR, Some(refused))
+                }
+                None => unsent_ending(ending),
+            };
             // A run its caller cancelled ends `cancelled`, as one whose turn started does.
             run.state = if run.cancel_requested {
                 cortexkit_role_llm_runner::run::states::CANCELLED.to_owned()

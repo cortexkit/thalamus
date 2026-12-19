@@ -157,9 +157,15 @@ impl Runner {
         let run: Option<RunRecord> = self
             .store
             .read(&session_ref, |tx| tx.run(&request.run_id))?;
-        let Some(mut run) = run.filter(|r| {
-            r.lineage == session.lineage && (r.state == "active" || r.is_spend_paused())
-        }) else {
+        let run = run.filter(|r| r.lineage == session.lineage);
+        let handed = match &run {
+            Some(run) if run.state == "pending" => {
+                self.pending_run_handed_over(&session_ref, run)?
+            }
+            _ => false,
+        };
+        let Some(mut run) = run.filter(|r| r.state == "active" || r.is_spend_paused() || handed)
+        else {
             return Ok(json!("not_active"));
         };
         if run.is_spend_paused() {
@@ -206,5 +212,28 @@ impl Runner {
         }
         self.observe_locked(&session_ref, &mut _guard).await;
         Ok(json!("ack"))
+    }
+
+    /// Whether `run`, still `pending`, has its prompt in its host's hands: its send was
+    /// handed to the host (`HandedToHost`), or handed with its outcome not yet known and
+    /// not yet settled. `run.status` reads such a run as `active`, and `run.cancel` stops
+    /// it as it does a started run. A send still queued, not handed to the host, is
+    /// withdrawn with `session.retract` instead.
+    fn pending_run_handed_over(&self, session_ref: &str, run: &RunRecord) -> Result<bool, Error> {
+        let send: Option<SendRecord> = self.store.read(session_ref, |tx| tx.send(&run.send_id))?;
+        let Some(send) = send.filter(|send| !send.delivery_id.is_empty()) else {
+            return Ok(false);
+        };
+        let Some(receipt) = self
+            .receipts
+            .record(&DeliveryId(send.delivery_id.clone()))?
+        else {
+            return Ok(false);
+        };
+        Ok(match receipt.state {
+            ReceiptState::HandedToHost => true,
+            ReceiptState::OutcomeUnknown => send.delivered.is_none(),
+            _ => false,
+        })
     }
 }
