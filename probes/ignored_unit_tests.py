@@ -61,6 +61,7 @@ LOCAL_ROLLBACK_PROBES = {
 LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_records_plain_feed",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_records_chat_reader_pages",
+    "thalamus-harness-module antigravity::host::tests_real::real_antigravity_reads_a_plan_call_with_its_attribution",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_admits_plan_named_readers",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_reports_a_suspended_login_to_the_vault",
     "thalamus-harness-module antigravity::host::tests_real::real_antigravity_ends_a_quota_limited_run",

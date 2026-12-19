@@ -114,7 +114,8 @@ fn anthropic_body(value: &Value) -> bool {
     value.get("type").is_none() && value["role"].is_string() && !gemini_body(value)
 }
 
-fn gemini_body(value: &Value) -> bool {
+/// Whether `value` is a `gemini-steps` body: one stored step of Antigravity's agent.
+pub(super) fn gemini_body(value: &Value) -> bool {
     value["stepDigest"].is_string() && value["parts"].is_array()
 }
 

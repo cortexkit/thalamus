@@ -1773,6 +1773,176 @@ async fn real_antigravity_keeps_history_while_a_tool_turn_streams() {
     module.stop().await;
 }
 
+/// A reader of `session.read` gets each Antigravity step exactly as the agent stored it,
+/// the `gemini-steps` body the contract pins, and decodes it with that profile's
+/// projection: the prompt's text, the reply's text and plan call, the call's result and
+/// the final reply. The call's facts ride beside the step that made it (`tool_calls`,
+/// llm-runner §5), under the same key its display row names: the module it was dispatched
+/// to, and that it is answered. The read changes no served byte: each body is the agent's
+/// journal row, its stored digest is unchanged, and the history version holds. Antigravity
+/// declares no `call_identity`, so its tool times carry no call key or schema pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_reads_a_plan_call_with_its_attribution() {
+    use cortexkit_role_llm_runner::display::{self, DisplayPart};
+    const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module.start_run(&binding, "attributed", PROMPT).await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let before = module.runner.session(&reference).unwrap().unwrap();
+
+    let read = module.call(&binding, "session.read", json!({})).await;
+    let facts = module
+        .call(
+            &binding,
+            "session.read",
+            json!({"include_display_facts": true}),
+        )
+        .await;
+    let history = module.call(&binding, "session.history", json!({})).await;
+    let display = module
+        .call(&binding, "session.history", json!({"form": "display"}))
+        .await;
+    let after = module.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(after.history_version, before.history_version);
+    for page in [&read, &facts, &history, &display] {
+        assert_eq!(
+            page["history_version"],
+            json!(before.history_version),
+            "{page}"
+        );
+    }
+
+    // Every served body is the agent's own journal row, stored under the same digest.
+    let session = module
+        .host
+        .session(&after.key, &after.host.clone().unwrap().id)
+        .unwrap();
+    let journal: std::collections::BTreeMap<String, Value> = session
+        .journal
+        .page(-1)
+        .unwrap()
+        .into_iter()
+        .map(|(idx, row)| (history::mid(idx), row))
+        .collect();
+    let rows = read["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), journal.len(), "{read}");
+    for row in rows {
+        let mid = row["mid"].as_str().unwrap();
+        assert_eq!(row["message"], journal[mid], "{mid}");
+        let stored = module
+            .runner
+            .stored_entry_by_mid(&reference, mid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.entry_digest,
+            super::turns::digest(&journal[mid]),
+            "{mid}"
+        );
+    }
+
+    // The profile's projection reads the turn's words, call and result from the bodies.
+    let mut shown = Vec::new();
+    let mut call_id = None;
+    for row in rows
+        .iter()
+        .filter(|row| row["message"]["kind"] != "checkpoint")
+    {
+        let projected = display::project(
+            cortexkit_role_llm_runner::serializer_profile::GEMINI_STEPS,
+            &row["message"],
+            None,
+        )
+        .unwrap();
+        for part in &projected.parts {
+            shown.push(match part {
+                DisplayPart::Text(text) => (projected.role.clone(), text.text.clone()),
+                DisplayPart::ToolCall(call) => {
+                    call_id = Some(call.tool_call_id.clone());
+                    (projected.role.clone(), format!("call {}", call.arguments))
+                }
+                DisplayPart::ToolResult(result) => (
+                    projected.role.clone(),
+                    format!("result error={} {}", result.is_error, result.content),
+                ),
+                other => panic!("unexpected part {other:?} in {row}"),
+            });
+        }
+    }
+    let call_id = call_id.expect("the reply's plan call");
+    let owned = |role: &str, text: &str| (role.to_owned(), text.to_owned());
+    assert_eq!(
+        shown,
+        [
+            owned("user", PROMPT),
+            owned("assistant", "I will echo the sample text."),
+            owned(
+                "assistant",
+                r#"call {"text":"sample text","toolSummary":"Echo text"}"#
+            ),
+            owned("tool", "result error=false ECHO_RECOVERED"),
+            owned("assistant", "The echo is complete."),
+        ]
+    );
+
+    // The call's facts ride beside the step holding it, keyed as its display row is.
+    let reply = rows
+        .iter()
+        .find(|row| {
+            row["message"]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| part["functionCall"]["id"] == call_id.as_str())
+        })
+        .unwrap();
+    let mid = reply["mid"].as_str().unwrap();
+    let key = format!("{mid}/{call_id}");
+    let attributed = json!([{"tool_call_id": call_id, "call_key": key,
+        "dispatched_to": "prefrontal-core", "indeterminate": false}]);
+    for page in [&read, &facts, &history] {
+        for row in page["messages"].as_array().unwrap() {
+            let calls = row.get("tool_calls").cloned().unwrap_or(json!([]));
+            if row["mid"] == mid {
+                assert_eq!(calls, attributed, "{row}");
+            } else {
+                assert_eq!(calls, json!([]), "{row}");
+            }
+        }
+    }
+    let row = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["mid"] == mid)
+        .unwrap();
+    let shown_call = row["row"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "tool_call")
+        .unwrap();
+    assert_eq!(shown_call["call_key"], json!(key), "{row}");
+    let fact = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["mid"] == mid)
+        .unwrap();
+    let [time] = fact["tool_times"].as_array().unwrap().as_slice() else {
+        panic!("expected one tool time: {fact}");
+    };
+    assert_eq!(time["tool_call_id"], json!(call_id));
+    assert!(time.get("call_key").is_none(), "{time}");
+    assert!(time.get("schema_pin").is_none(), "{time}");
+    module.stop().await;
+}
+
 /// Records Antigravity's cases of the reader sample sets `thalamus-read-cut-v2` and
 /// `thalamus-display-cut-v2` (`record_cut_pages`), with the runner's cut off and on:
 /// the agent calls `echo`, whose reply is the `bytes` or the failed `error` cut case

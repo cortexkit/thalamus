@@ -509,8 +509,50 @@ pub(super) fn attribution(
             })
             .collect();
     }
+    if super::read::gemini_body(message) {
+        return gemini_attribution(tx, keys, message);
+    }
     // No other host's message keeps its calls in a form read here.
     Ok(Vec::new())
+}
+
+/// The calls of an Antigravity step (`gemini-steps`): one per `functionCall` part, in the
+/// order the model wrote them. Each is keyed `<step id>/<call id>`, the key its dispatch is
+/// recorded under and its display row's tool call carries. Its result arrives in a later
+/// `tool` step, so a dispatched call stays indeterminate while its record still waits for
+/// an answer.
+fn gemini_attribution(
+    tx: &store::Tx<'_>,
+    keys: &CallKeys,
+    step: &Value,
+) -> rusqlite::Result<Vec<ToolCallAttribution>> {
+    let mid = step["id"].as_str().unwrap_or_default();
+    step["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["functionCall"]["id"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(|id| {
+            let keyed = keys.derived(&index_of(tx), mid, format!("{mid}/{id}"))?;
+            let mut call = ToolCallAttribution::new(id);
+            if let Some((module, _)) = dispatch_of(tx, &keyed, id, false)? {
+                call.dispatched_to = Some(module);
+                call.indeterminate = keyed
+                    .recorded(|key| tx.tool_call_record(key))?
+                    .is_some_and(|record| record.state.open());
+            }
+            if let Some((provider, choice)) = route_of(tx, &keyed)? {
+                if let Some(route) = choice.remote() {
+                    call.dispatched_to = Some(provider);
+                    call.tool_route = Some(route.clone());
+                }
+            }
+            call.call_key = Some(keyed.key);
+            call.call_carrier = keyed.carrier;
+            Ok(call)
+        })
+        .collect()
 }
 
 pub(super) fn display(
@@ -585,4 +627,97 @@ pub(super) fn display(
     }
     // No other host's message keeps its calls in a form read here.
     Ok(())
+}
+
+#[cfg(test)]
+mod gemini_tests {
+    use super::*;
+    use store::tool_call_records::{CallState, ToolCallRecord};
+
+    fn record(key: &str, call: &str) -> ToolCallRecord {
+        ToolCallRecord {
+            tool_route: None,
+            call_key: key.into(),
+            tool_call_id: call.into(),
+            incarnation: "run-1".into(),
+            provider: "prefrontal-core".into(),
+            tool: "echo".into(),
+            schema_pin: "pin".into(),
+            args_digest: "digest".into(),
+            args: None,
+            execution_mode: None,
+            scope: "{}".into(),
+            deadline_at: u64::MAX / 2,
+            state: CallState::Dispatched,
+            outcome: None,
+            provider_key: key.into(),
+            dispatches: 1,
+            withdrawal: None,
+        }
+    }
+
+    /// An Antigravity model step carries its calls as Gemini `functionCall` parts. A read
+    /// serves one attribution per call, keyed `<step id>/<call id>` as its display row
+    /// is: the module it was dispatched to, and whether it still waits for its answer.
+    /// A call the runner never dispatched (one of the agent's own tools) has its key and
+    /// nothing else, and a step with no calls has none.
+    #[test]
+    fn an_antigravity_steps_calls_are_attributed_by_their_step_key() {
+        let step = json!({"id": "step-1", "kind": "model", "role": "model", "status": 3,
+            "createdAt": 1, "finishedAt": 2, "stepDigest": "d", "stopReason": 2,
+            "toolCallId": "", "toolName": "", "trajectoryId": "", "parts": [
+            {"text": "I will echo the sample text."},
+            {"functionCall": {"id": "answered", "name": "mcp_thalamus_echo",
+                "args": {"text": "a"}}, "thoughtSignature": "c2ln"},
+            {"functionCall": {"id": "running", "name": "mcp_thalamus_echo",
+                "args": {"text": "b"}}},
+            {"functionCall": {"id": "native", "name": "view_file", "args": {}}},
+        ]});
+        let result = json!({"id": "step-2", "kind": "tool", "role": "user", "status": 3,
+            "stepDigest": "e", "toolCallId": "answered", "toolName": "mcp_thalamus_echo",
+            "parts": [{"functionResponse": {"id": "answered", "name": "mcp_thalamus_echo",
+                "response": {"output": "ok"}}}]});
+        let fixture = super::super::stand_in::fixture();
+        fixture
+            .runner
+            .store
+            .write("test", |tx| {
+                for (key, call) in [
+                    ("step-1/answered", "answered"),
+                    ("step-1/running", "running"),
+                ] {
+                    tx.record_tool_call(&record(key, call), 1)?;
+                    tx.record_call_dispatch(key, "prefrontal-core", "pin")?;
+                }
+                assert!(tx.settle_tool_call(
+                    "step-1/answered",
+                    "run-1",
+                    1,
+                    &json!({"outcome": "completed", "result": {"content": []}}),
+                    2,
+                )?);
+                Ok(())
+            })
+            .unwrap();
+        let attributed = |message: &Value, mid: &str| {
+            fixture
+                .runner
+                .store
+                .read("test", |tx| {
+                    attribution_for_entry(tx, &CallKeys::native("test"), message, mid)
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            serde_json::to_value(attributed(&step, "step-1")).unwrap(),
+            json!([
+                {"tool_call_id": "answered", "call_key": "step-1/answered",
+                    "dispatched_to": "prefrontal-core", "indeterminate": false},
+                {"tool_call_id": "running", "call_key": "step-1/running",
+                    "dispatched_to": "prefrontal-core", "indeterminate": true},
+                {"tool_call_id": "native", "call_key": "step-1/native", "indeterminate": false},
+            ])
+        );
+        assert!(attributed(&result, "step-2").is_empty());
+    }
 }
