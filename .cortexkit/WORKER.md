@@ -4,7 +4,7 @@ Standing rules for every worker in this repository. A brief can tighten them but
 
 ## Build and test remotely
 
-- Run builds and tests on the Linux build server. For `thalamus-harness-module` tests, set `runon: "linux,8c,16gb"` in the `bash` tool call. A cold build needs the cores, but reserving 24 GiB can leave the job in the queue until it expires. Smaller crates and one crate's lint fit `runon: "linux,4c"`. Run one cargo job at a time. Run code that needs macOS (including `thalamus-host-supervisor`'s macOS path and restart-survival's real-host cases) on the macOS build server (`runon: "macos"`) at `nice -n 10`.
+- Run builds and tests on the Linux build server. For `thalamus-harness-module` tests, set `runon: "linux,8c,16gb"` in the `bash` tool call. A cold build needs the cores, but reserving 24 GiB can leave the job in the queue until it expires. Smaller crates and one crate's lint fit `runon: "linux,4c"`. Run one cargo job at a time. Run code that needs macOS (including `thalamus-host-supervisor`'s macOS path and the macOS restart-survival target) on the macOS build server (`runon: "macos"`) at `nice -n 10`.
 - Keep the normal build directory. A separate `CARGO_TARGET_DIR` per run forces a cold build every time.
 - The harness module's tests need its test seams: `cargo test -p thalamus-harness-module --features test-support`.
 - Real host tests are `#[ignore]`d and name the binary they drive. Run the ones covering what you changed whenever you touch a host, its plugin or extension, the bridge or the runner's host path. Use the versions pinned in your checkout. For jobs that also fetch the hosts, use `runon: "linux,8c,16gb,net"`. If the brief requires offline tests, stage the verified inputs separately.
@@ -66,6 +66,10 @@ rigs' output folder. Neither setting uses a discovery file.
 ## Ask when
 
 A decision changes the runner contract's behaviour, what the model sees, a cache rebuild, the store's schema, or a published sample. Otherwise decide, and record the decision in your report.
+
+## Restart survival on Linux
+
+The `restart_survival_real` target runs on the Linux build server; card validation runs it there. Extract the daemon pinned in `[workspace.metadata.subc-test-daemon]` with `scripts/extract-pinned-tree.sh <archive> <commit object> <folder> <rev>` (the archive and the commit object are untracked job inputs your head gives you), build its `ck-subc`, and set `THALAMUS_SUBCONSCIOUS_ROOT`, `THALAMUS_SUBCONSCIOUS_BIN`, `PI_BIN`, `THALAMUS_OPENCODE2_BIN` and `THALAMUS_CLAUDE_CODE_BIN`. Then, on `runon: "linux,8c,16gb,net"`: `cargo nextest run --locked -p thalamus-harness-module --features restart-survival-real --test restart_survival_real --run-ignored all --test-threads 1 --no-fail-fast -E 'all()'`. Use the macOS target below only when a brief asks for macOS.
 
 ## macOS restart-survival target
 
