@@ -26,3 +26,29 @@ pub(crate) fn compaction_unavailable(
     error.provider = Some(provider.clone());
     Some(error)
 }
+
+/// Build the run error for a run whose model step was refused `compaction_unavailable`
+/// and never sent: the session's compaction provider may well have a view, but the step
+/// couldn't be rendered from it. `why` is the refusal's own reason when the runner still
+/// holds it (it is kept in memory only, so a restarted runner has none), appended to
+/// the message. `None` when the session's plan names no compaction provider.
+pub(crate) fn compaction_step_refused(
+    session: &SessionRecord,
+    why: Option<&str>,
+) -> Option<cortexkit_role_llm_runner::run::RunError> {
+    let provider = &session.compaction.as_ref()?.provider;
+    let mut message = format!(
+        "a model step couldn't be rendered from the session's compaction view ({provider})"
+    );
+    if let Some(why) = why.filter(|why| !why.is_empty()) {
+        message.push_str(": ");
+        message.push_str(why);
+    }
+    let mut error = cortexkit_role_llm_runner::run::RunError::new(
+        "compaction",
+        message,
+        COMPACTION_UNAVAILABLE,
+    );
+    error.provider = Some(provider.clone());
+    Some(error)
+}

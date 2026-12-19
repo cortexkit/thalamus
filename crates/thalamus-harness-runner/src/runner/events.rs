@@ -1397,7 +1397,13 @@ impl Runner {
         let refusal_error = refusal
             .as_ref()
             .filter(|_| refusal_live && limit_stop.is_none())
-            .map(|refusal| (refusal.run_id.clone(), refusal.run_error(&session)));
+            .map(|refusal| {
+                let why = self.step_refusal_why(session_ref, refusal);
+                (
+                    refusal.run_id.clone(),
+                    refusal.run_error(&session, why.as_deref()),
+                )
+            });
         let mut refusal_reported = false;
         let mut pi_reservation = None;
         // Receipt reconciliation reads only the message named by an uncertain handoff.
@@ -3999,6 +4005,13 @@ impl Runner {
             }
             if let Some(over) = media_refused {
                 self.media_refused(session_ref, over);
+            }
+            // The refusal this pass consumed takes the reason kept for it along.
+            if let Some(consumed) = refusal
+                .as_ref()
+                .filter(|_| refusal_reported || refusal_stale)
+            {
+                self.forget_step_refusal_why(session_ref, consumed);
             }
             for notice in retired {
                 notice.publish();

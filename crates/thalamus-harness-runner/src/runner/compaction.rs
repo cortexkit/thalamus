@@ -112,6 +112,14 @@ pub struct Handed {
     pub at_ms: u64,
 }
 
+/// The reason a host or the runner gave for a step refusal it recorded, beside the
+/// refusal (run and code) it was recorded as: a later refusal of the session replaces
+/// both.
+pub(crate) struct RefusalWhy {
+    refusal: StepRefusal,
+    why: String,
+}
+
 /// The sessions whose notice is being prepared or sent, each with whether its
 /// transcript changed again since that notice began. A session has one notice at a time:
 /// the writes that come in meanwhile are covered by one more pass once it ends, not by
@@ -2133,7 +2141,11 @@ impl Runner {
         facts.reported_floor =
             self.reported_floor(session_ref, &session, facts.signed_floor.clone())?;
         let refuse = |runner: &Runner, refusal: Refusal| {
-            runner.refuse_step(session_ref, super::steps::COMPACTION_UNAVAILABLE);
+            runner.refuse_step_because(
+                session_ref,
+                super::steps::COMPACTION_UNAVAILABLE,
+                Some(&refusal.message),
+            );
             refusal
         };
         if !self.implements_compaction_for(&session.harness) {
@@ -2680,7 +2692,14 @@ impl Runner {
     /// Record a refused model step against its run. An intake pass can record the reason
     /// directly with [`Self::record_step_refusal`] when it hasn't seen a refused step.
     pub fn refuse_step(&self, session_ref: &str, reason: &str) {
-        match self.record_step_refusal(session_ref, reason) {
+        self.refuse_step_because(session_ref, reason, None);
+    }
+
+    /// [`Self::refuse_step`], with `why`: the refusal's own account of what went wrong,
+    /// which the run's error carries if the run ends on this refusal. It names no message
+    /// text, only what failed (a message's place and hash, say).
+    pub fn refuse_step_because(&self, session_ref: &str, reason: &str, why: Option<&str>) {
+        match self.record_step_refusal_because(session_ref, reason, why) {
             Ok(true) => {}
             Ok(false) => {
                 tracing::warn!(target: "runner", session = session_ref, reason,
@@ -2700,6 +2719,15 @@ impl Runner {
     /// a step before the runner has seen that run's prompt land (OpenCode 2 starts the
     /// step as soon as it stores the prompt), and the run stays `pending` until then.
     pub fn record_step_refusal(&self, session_ref: &str, reason: &str) -> Result<bool, Error> {
+        self.record_step_refusal_because(session_ref, reason, None)
+    }
+
+    fn record_step_refusal_because(
+        &self,
+        session_ref: &str,
+        reason: &str,
+        why: Option<&str>,
+    ) -> Result<bool, Error> {
         let run = self.store.read(session_ref, |tx| {
             let runs = tx.live_runs::<RunRecord>()?;
             let newest = |state: &'static str| {
@@ -2720,8 +2748,91 @@ impl Runner {
         self.store.write(session_ref, |tx| {
             tx.set_step_refusal(Some(&refusal), self.now())
         })?;
+        // The record replaced any earlier one, so an earlier reason must not outlive it.
+        let mut whys = self
+            .step_refusal_whys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match why.filter(|why| !why.is_empty()) {
+            Some(why) => {
+                whys.insert(
+                    session_ref.to_owned(),
+                    RefusalWhy {
+                        refusal: refusal.clone(),
+                        why: why.to_owned(),
+                    },
+                );
+            }
+            None => {
+                whys.remove(session_ref);
+            }
+        }
+        drop(whys);
         tracing::info!(target: "runner", session = session_ref, run = %refusal.run_id, state,
-            reason, "a step refusal is recorded against its run");
+            reason, why, "a step refusal is recorded against its run");
+        Ok(true)
+    }
+
+    /// The reason given for `refusal`, the session's stored step refusal, when this
+    /// process recorded it with one ([`Self::refuse_step_because`]).
+    pub(crate) fn step_refusal_why(
+        &self,
+        session_ref: &str,
+        refusal: &StepRefusal,
+    ) -> Option<String> {
+        self.step_refusal_whys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .filter(|kept| kept.refusal == *refusal)
+            .map(|kept| kept.why.clone())
+    }
+
+    /// Forget the reason kept for `refusal` once its record is gone.
+    pub(crate) fn forget_step_refusal_why(&self, session_ref: &str, refusal: &StepRefusal) {
+        let mut whys = self
+            .step_refusal_whys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if whys
+            .get(session_ref)
+            .is_some_and(|kept| kept.refusal == *refusal)
+        {
+            whys.remove(session_ref);
+        }
+    }
+
+    /// A model step of run `run_id` went out to the model provider. A refused step's
+    /// record against that run is dropped: the host sent the step again after the refusal
+    /// (Claude Code resends a request its gateway refused), so not every attempt of the
+    /// run was refused, and the run ends as its host reports it, not with the refusal. A
+    /// run-limit stop is kept: the runner chose to end the run there, whatever went out
+    /// before the host stopped. Reports whether a record was dropped.
+    pub fn step_forwarded(&self, session_ref: &str, run_id: &str) -> Result<bool, Error> {
+        // Every forwarded step lands here, and nearly all find no refusal: read before
+        // taking the writer.
+        let refused = self.store.read(session_ref, |tx| tx.step_refusal())?;
+        if !refused
+            .as_ref()
+            .is_some_and(|refusal| refusal.run_id == run_id && !refusal.stops_at_run_limit())
+        {
+            return Ok(false);
+        }
+        let dropped = self.store.write(session_ref, |tx| {
+            let current = tx.step_refusal()?;
+            if current.is_none() || current != refused {
+                return Ok(None);
+            }
+            tx.set_step_refusal(None, self.now())?;
+            Ok(current)
+        })?;
+        let Some(dropped) = dropped else {
+            return Ok(false);
+        };
+        self.forget_step_refusal_why(session_ref, &dropped);
+        tracing::info!(target: "runner", session = session_ref, run = run_id,
+            reason = %dropped.reason,
+            "a refused step's record is dropped: a later step of its run went out");
         Ok(true)
     }
 

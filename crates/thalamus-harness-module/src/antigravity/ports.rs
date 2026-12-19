@@ -445,11 +445,12 @@ impl Compaction for HistoryPort {
             })
     }
 
-    async fn refused(&self, session: &Session, _why: &str) {
+    async fn refused(&self, session: &Session, why: &str) {
         if let Some(runner) = self.runner.upgrade() {
-            runner.refuse_step(
+            runner.refuse_step_because(
                 &session.session_ref,
                 crate::runner::steps::COMPACTION_UNAVAILABLE,
+                Some(why),
             );
         }
     }

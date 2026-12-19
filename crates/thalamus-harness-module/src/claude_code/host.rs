@@ -1638,7 +1638,11 @@ impl ClaudeCodeHost {
         tracing::warn!(target: "claude_code", session = %session_ref, code, why,
             "a model request was refused for its session's compaction; its run ends compaction_unavailable");
         if let Some(runner) = self.runner() {
-            runner.refuse_step(session_ref, crate::runner::steps::COMPACTION_UNAVAILABLE);
+            runner.refuse_step_because(
+                session_ref,
+                crate::runner::steps::COMPACTION_UNAVAILABLE,
+                Some(why),
+            );
         }
     }
 
@@ -3555,6 +3559,26 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     fn forwarded(&self, session_ref: &str, generation: u64) {
         if let Some(runner) = self.runner() {
             runner.request_handed(session_ref, generation);
+        }
+    }
+
+    /// Claude Code resends a request its gateway refused (a 400 it may retry despite
+    /// `x-should-retry: false`): once a step of the same run goes out, that run no longer
+    /// ends with the refusal.
+    fn step_forwarded(&self, session_ref: &str, run_id: Option<&str>) {
+        let Some(runner) = self.runner() else {
+            return;
+        };
+        let run_id = match run_id {
+            Some(run_id) => run_id.to_owned(),
+            None => match runner.admitted_run(session_ref) {
+                Ok(Some(run)) => run.run_id,
+                _ => return,
+            },
+        };
+        if let Err(error) = runner.step_forwarded(session_ref, &run_id) {
+            tracing::warn!(target: "claude_code", session = %session_ref, run = %run_id, %error,
+                "a forwarded step couldn't drop its run's earlier refusal");
         }
     }
 

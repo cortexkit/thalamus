@@ -122,6 +122,8 @@ struct Sessions {
     no_boundary: std::sync::atomic::AtomicBool,
     /// The plan generation of each request the gateway handed to the provider.
     forwarded: Mutex<Vec<u64>>,
+    /// The run of each main-thread request the gateway handed to the provider.
+    step_forwards: Mutex<Vec<Option<String>>>,
     hosted: Mutex<HashMap<String, HostedSession>>,
     /// What routing answers `account_for` with, in turn; the last one again once the
     /// others are used.
@@ -389,6 +391,13 @@ impl GatewaySessions for Sessions {
 
     fn forwarded(&self, _session_ref: &str, generation: u64) {
         self.forwarded.lock().unwrap().push(generation);
+    }
+
+    fn step_forwarded(&self, _session_ref: &str, run_id: Option<&str>) {
+        self.step_forwards
+            .lock()
+            .unwrap()
+            .push(run_id.map(str::to_owned));
     }
 
     async fn wrote_boundary(&self, _session_ref: &str) -> bool {
@@ -2716,6 +2725,46 @@ async fn a_refused_compaction_step_is_answered_with_an_error_claude_code_doesnt_
     assert_eq!(refused[0].0, COMPACTION_UNAVAILABLE);
     assert_eq!(rig.received(), 0);
     assert!(rig.vault.reads.lock().unwrap().is_empty());
+}
+
+/// A step the gateway refused because one of its messages wasn't in the session file yet
+/// is not its run's last attempt: Claude Code sends the request again, and once the
+/// message is there the resend goes out. Only the resend tells the module that a step of
+/// the run went out, which keeps the run from ending with the earlier refusal.
+#[tokio::test]
+async fn a_resend_after_a_refused_compaction_step_goes_out_and_tells_the_module() {
+    let rig = rig().await;
+    let captured = &main_requests()[3];
+    compacting(&rig.sessions, captured);
+    let value: Value = serde_json::from_str(&captured.body).unwrap();
+    let first = crate::claude_code::journal::message_hash(&value["messages"][0]);
+    // The session file doesn't hold the request's first message yet.
+    let held = rig.sessions.known.lock().unwrap().remove(&first).unwrap();
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    let refused = rig.sessions.refused_steps.lock().unwrap().clone();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].0, COMPACTION_UNAVAILABLE);
+    assert!(
+        refused[0].1.starts_with("message 1 of the request"),
+        "{refused:?}"
+    );
+    assert_eq!(rig.received(), 0);
+    assert!(rig.sessions.step_forwards.lock().unwrap().is_empty());
+
+    // The message lands, and Claude Code sends the same request again.
+    rig.sessions.known.lock().unwrap().insert(first, held);
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(rig.received(), 1);
+    assert_eq!(rig.sessions.refused_steps.lock().unwrap().len(), 1);
+    let run = rig.sessions.run.load(Ordering::SeqCst).to_string();
+    assert_eq!(*rig.sessions.step_forwards.lock().unwrap(), [Some(run)]);
 }
 
 /// The pass-through mode, which sends Claude Code's own credential upstream instead of

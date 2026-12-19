@@ -1689,7 +1689,8 @@ impl Endpoint {
                 if reason == crate::runner::media_limits::TOO_LARGE {
                     self.runner.refuse_media_step_wire(reference, &value)?;
                 } else {
-                    self.runner.refuse_step(reference, reason);
+                    self.runner
+                        .refuse_step_because(reference, reason, Some(&detail));
                 }
                 Ok(json!({}))
             }

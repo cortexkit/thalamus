@@ -599,6 +599,12 @@ pub trait GatewaySessions: Send + Sync {
     /// being forwarded to the provider now.
     fn forwarded(&self, _session_ref: &str, _generation: u64) {}
 
+    /// A main-thread request of the session's run `run_id` (`None` when the admitted run
+    /// named none) is being forwarded to the provider now, whatever plan it was rendered
+    /// from. A step of that run the gateway refused earlier was then not the run's last
+    /// attempt: Claude Code sent it again.
+    fn step_forwarded(&self, _session_ref: &str, _run_id: Option<&str>) {}
+
     /// A main-thread request of the session rendered under the plan surface `system` and
     /// `tools`, from compaction view `view` (`None` before the session's first view), is
     /// being forwarded now. When its step writes the provider's prompt cache again instead
@@ -1525,6 +1531,9 @@ async fn serve(
     // account, a vault that can't answer, headers that can't be built) never went out,
     // so it must not show as the session's newest step.
     let record_handoff = || async {
+        state
+            .sessions
+            .step_forwarded(&hosted.session_ref, media_run_id);
         if let Some(generation) = handed {
             state.sessions.forwarded(&hosted.session_ref, generation);
         }

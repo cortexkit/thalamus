@@ -2251,6 +2251,10 @@ pub struct Runner {
     #[cfg(any(test, feature = "test-seams"))]
     block_order_for_test: Mutex<Option<bool>>,
     run_waits: Mutex<host_retry::RunWaits>,
+    /// The reason given for each session's newest recorded step refusal, with the run and
+    /// code it was recorded under ([`Runner::step_refusal_why`]). Memory only: the stored
+    /// refusal keeps its code, and a run that ends on it after a restart reads without it.
+    step_refusal_whys: Mutex<BTreeMap<String, compaction::RefusalWhy>>,
     /// Per session on a held host, what this instance still has to settle of the
     /// deliveries it found handed but unproven when it reattached to that host after a
     /// restart ([`reattach_evidence`]).
@@ -2371,9 +2375,15 @@ impl StepRefusal {
         )
     }
 
-    fn run_error(&self, session: &SessionRecord) -> cortexkit_role_llm_runner::run::RunError {
+    /// The error the refusal's run ends with. `why` is the refusal's own reason, when the
+    /// runner still holds it ([`Runner::step_refusal_why`]).
+    fn run_error(
+        &self,
+        session: &SessionRecord,
+        why: Option<&str>,
+    ) -> cortexkit_role_llm_runner::run::RunError {
         (self.reason == steps::COMPACTION_UNAVAILABLE)
-            .then(|| steps::compaction_unavailable(session))
+            .then(|| steps::compaction_step_refused(session, why))
             .flatten()
             .unwrap_or_else(|| {
                 cortexkit_role_llm_runner::run::RunError::new(
@@ -2674,6 +2684,7 @@ impl Runner {
             #[cfg(any(test, feature = "test-seams"))]
             block_order_for_test: Mutex::new(None),
             run_waits: Mutex::new(BTreeMap::new()),
+            step_refusal_whys: Mutex::new(BTreeMap::new()),
             reattach_evidence: Default::default(),
             restart_display_gaps,
             dispatched_calls: Default::default(),

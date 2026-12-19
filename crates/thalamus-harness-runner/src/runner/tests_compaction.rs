@@ -441,3 +441,104 @@ async fn the_tool_result_send_lookup_searches_its_index_by_message() {
         "{plan:#?}"
     );
 }
+
+/// The session's plan names a compaction provider, as a session whose steps can be
+/// refused `compaction_unavailable` does.
+fn names_a_compaction_provider(f: &Fixture, reference: &str) {
+    let mut session = f.runner.session(reference).unwrap().unwrap();
+    session.compaction = Some(crate::neutral::session::Item {
+        provider: "magic-context".into(),
+        preset: "head".into(),
+        params: Default::default(),
+        composition: Default::default(),
+    });
+    f.runner
+        .store
+        .write(reference, |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+}
+
+/// A started run whose model step was just refused, and its stored record.
+async fn run_with_a_refused_step(why: Option<&str>) -> (Fixture, String, String) {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("hello", "refused-step"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let run_id = f.runner.active_run_id(&reference).unwrap();
+    names_a_compaction_provider(&f, &reference);
+    f.runner.refuse_step_because(
+        &reference,
+        crate::runner::steps::COMPACTION_UNAVAILABLE,
+        why,
+    );
+    assert_eq!(
+        f.runner.step_refusal(&reference).map(|r| r.run_id),
+        Some(run_id.clone())
+    );
+    (f, reference, run_id)
+}
+
+fn stored_run(f: &Fixture, reference: &str, run_id: &str) -> RunRecord {
+    f.runner
+        .store
+        .read(reference, |tx| tx.run(run_id))
+        .unwrap()
+        .unwrap()
+}
+
+const MISSING_MESSAGE: &str =
+    "message 1 of the request (4b7578) isn't in the session file after 2000 ms";
+
+/// A run whose model step was refused for its compaction view, and whose host then sent
+/// a later step of the same run that went out (Claude Code resends a request its gateway
+/// refused), ends as its host reports: the model answered, so it is `completed`, not
+/// `error` with the refusal. Not every attempt of the run was refused.
+#[tokio::test]
+async fn a_refused_step_a_later_step_of_its_run_got_past_ends_by_its_answer() {
+    let (f, reference, run_id) = run_with_a_refused_step(Some(MISSING_MESSAGE)).await;
+    f.runner.step_forwarded(&reference, &run_id).unwrap();
+    f.host.answer(&f.host.only(), "answered after the resend");
+    f.observe(&reference).await;
+    let ended = stored_run(&f, &reference, &run_id);
+    assert_eq!(ended.state, "completed", "{ended:?}");
+    assert_eq!(ended.error, None, "{ended:?}");
+    assert_eq!(f.runner.step_refusal(&reference), None);
+}
+
+/// With no later step of its run sent, a refused step still ends its run `error`,
+/// `compaction_unavailable`, whether the host stopped the turn or wrote an answer, and the
+/// run's error carries the refusal's own reason when the runner has it. A step forwarded
+/// for another run leaves the record alone.
+#[tokio::test]
+async fn a_refused_step_no_later_step_got_past_ends_its_run_with_the_refusals_reason() {
+    for answered in [false, true] {
+        for why in [Some(MISSING_MESSAGE), None] {
+            let (f, reference, run_id) = run_with_a_refused_step(why).await;
+            assert!(!f.runner.step_forwarded(&reference, "another-run").unwrap());
+            assert!(f.runner.step_refusal(&reference).is_some());
+            if answered {
+                f.host
+                    .answer(&f.host.only(), "an answer the refusal outranks");
+            } else {
+                f.host.stop_turn(&f.host.only());
+            }
+            f.observe(&reference).await;
+            let ended = stored_run(&f, &reference, &run_id);
+            assert_eq!(ended.state, "error", "{answered} {why:?}: {ended:?}");
+            let error = ended.error.unwrap();
+            assert_eq!(error["provider_code"], "compaction_unavailable", "{error}");
+            assert_eq!(error["provider"], "magic-context", "{error}");
+            let generic =
+                "a model step couldn't be rendered from the session's compaction view (magic-context)";
+            let message = match why {
+                Some(why) => format!("{generic}: {why}"),
+                None => generic.to_owned(),
+            };
+            assert_eq!(error["message"], message, "{error}");
+            assert_eq!(f.runner.step_refusal(&reference), None);
+        }
+    }
+}
