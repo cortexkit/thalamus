@@ -71,10 +71,15 @@ pub(super) async fn serve(
         Err(refusal) => {
             // The agent doesn't end a turn whose request was refused: end it here, so the
             // run ends with the refusal's reason rather than waiting on the agent.
-            if refusal.code == super::system::REFUSAL_STATUS {
-                registration
-                    .terminal
-                    .send_replace(Some(super::system::run_error()));
+            let ending = match refusal.code {
+                super::system::REFUSAL_STATUS => Some(super::system::run_error()),
+                super::history::COMPACTION_UNAVAILABLE | super::history::COMPACTION_REFUSED => {
+                    Some(super::history::run_error())
+                }
+                _ => None,
+            };
+            if let Some(error) = ending {
+                registration.terminal.send_replace(Some(error));
             }
             return Err(refusal);
         }
@@ -97,7 +102,21 @@ pub(super) async fn serve(
         return Err(refusal.clone());
     }
     if run.choice.is_none() {
-        run.choice = Some(deps.routing.account_for(session, PROVIDER, PLANE).await?);
+        match deps.routing.account_for(session, PROVIDER, PLANE).await {
+            Ok(account) => run.choice = Some(account),
+            Err(refusal) => {
+                // Routing refused the run an account: nothing is sent, and the run ends
+                // with routing's answer rather than with whatever the agent makes of the
+                // refusal. Later requests of the run get the same refusal.
+                if let Some(error) = &refusal.run_error {
+                    run.terminal = Some(refusal.clone());
+                    registration
+                        .terminal
+                        .send_replace(Some(error.as_ref().clone()));
+                }
+                return Err(refusal);
+            }
+        }
     }
     let account = run.choice.as_ref().expect("selected above").clone();
     let mut receipt = receipt(state, &account, ReceiptRead::Current).await?;

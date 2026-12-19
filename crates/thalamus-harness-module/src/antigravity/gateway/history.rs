@@ -44,6 +44,26 @@ pub enum Known {
     /// The tool steps answering the model item just before it: for each `functionResponse`,
     /// the step's id and the call it answers.
     Results { results: Vec<(String, String)> },
+    /// The notice a resumed agent adds to its next request ([`NOTICE_PREFIX`]). The
+    /// reader serves the step the agent stores for it as a step it doesn't model, with no
+    /// text, so the item takes no step: it goes to the model as the agent sent it, right
+    /// after the item it follows.
+    Notice,
+}
+
+/// How the notice starts that the pinned agent (1.5.29) adds as the last item of its first
+/// planner request after it resumes a session: "The following is a <SYSTEM_MESSAGE> not
+/// actually sent by the user …", saying that its subagents and background tasks stopped
+/// when its server restarted. The agent sends the item again in every later request.
+pub const NOTICE_PREFIX: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user";
+
+/// Whether `item` is the agent's own notice ([`NOTICE_PREFIX`]).
+fn is_notice(item: &Value) -> bool {
+    item["role"] == "user"
+        && parts(item)
+            .first()
+            .and_then(|part| part["text"].as_str())
+            .is_some_and(|text| text.starts_with(NOTICE_PREFIX))
 }
 
 impl Known {
@@ -54,6 +74,7 @@ impl Known {
             Known::Results { results } => results
                 .last()
                 .and_then(|(mid, _)| super::super::history::index(mid)),
+            Known::Notice => None,
         }
     }
 }
@@ -118,7 +139,8 @@ pub struct Pairing {
 
 /// Pair request items with stored steps. `steps` are the stored steps after those already
 /// paired, oldest first; each call takes them in order. Steps the agent never sends are
-/// passed over and listed. `Ok(None)` when `steps` end before every item is paired: the
+/// passed over and listed, and the agent's notice takes none ([`Known::Notice`]). `Ok(None)`
+/// when `steps` end before every item is paired: the
 /// newest steps aren't stored yet.
 pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
     let sent = |step: &&Step| {
@@ -166,6 +188,22 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
             Some("model") => "model",
             _ => return Err(format!("item {at} has an unknown role")),
         };
+        // The agent's notice takes no step. A person's prompt that happens to start the
+        // same way still pairs with its own prompt step, whose stored text holds the
+        // same words (the item's text wraps the stored one).
+        if kind == "prompt"
+            && is_notice(item)
+            && !steps.peek().is_some_and(|step| {
+                step.body["kind"] == "prompt"
+                    && stored_parts(&step.body).iter().any(
+                        |part| matches!(part, Stored::Text { text, .. } if text.contains(NOTICE_PREFIX)),
+                    )
+                    && paired_parts(item, kind, &step.body).is_ok()
+            })
+        {
+            known.push(Known::Notice);
+            continue;
+        }
         let Some(step) = steps.next() else {
             return Ok(None);
         };
@@ -279,7 +317,8 @@ enum Slot {
 /// Render `plan` over `items`, the request's `contents`, given what each item is
 /// (`known`, by position) and the steps the agent never sends (`unsent`), which the plan
 /// may name and the render leaves out. Items newer than the plan covers go as they are,
-/// after the plan's own; the results of a kept reply's calls go right after it.
+/// after the plan's own; the results of a kept reply's calls go right after it, and so
+/// does the agent's notice ([`Known::Notice`]) after the item it follows.
 pub fn render(
     items: &[Value],
     known: &[Known],
@@ -301,6 +340,7 @@ pub fn render(
             Known::Results { results } => {
                 result_steps.extend(results.iter().map(|(mid, _)| mid.as_str()));
             }
+            Known::Notice => {}
         }
     }
     // Steps stored after the request's last item belong to the reply it asks for (the
@@ -385,6 +425,23 @@ pub fn render(
             slots.insert(slot + 1, Slot::Item(at));
         }
     }
+    // The agent's notice goes as it sent it, right after the item it follows, and is left
+    // out with that item (a cut through it, say).
+    for (at, item) in known.iter().enumerate() {
+        if !matches!(item, Known::Notice) {
+            continue;
+        }
+        let slot = match at.checked_sub(1) {
+            None => Some(0),
+            Some(before) => slots
+                .iter()
+                .position(|slot| matches!(slot, Slot::Item(sent) if *sent == before))
+                .map(|slot| slot + 1),
+        };
+        if let Some(slot) = slot {
+            slots.insert(slot, Slot::Item(at));
+        }
+    }
 
     let mut out: Vec<Value> = Vec::with_capacity(slots.len());
     for slot in slots {
@@ -397,10 +454,13 @@ pub fn render(
                 Known::Results { results } => {
                     let (owner_mid, owner_mode) = match &known[at - 1] {
                         Known::Entry { mid, .. } => (mid.as_str(), &modes[&(at - 1)]),
-                        Known::Results { .. } => unreachable!("results follow a reply"),
+                        Known::Results { .. } | Known::Notice => {
+                            unreachable!("results follow a reply")
+                        }
                     };
                     rendered_results(&items[at], results, owner_mid, owner_mode)?
                 }
+                Known::Notice => Some(items[at].clone()),
             },
         };
         if let Some(item) = rendered {
@@ -645,6 +705,27 @@ pub(crate) const REPORTED_PROMPT_CAP: u64 = 200_000;
 const CHECKPOINT_ANSWER: &str =
     "The conversation history is kept and condensed outside this summary; nothing to add.";
 
+/// The code a planner request is refused with when it can't be rendered from the
+/// session's compaction view.
+pub const COMPACTION_UNAVAILABLE: &str = "COMPACTION_UNAVAILABLE";
+
+/// The code a planner request is refused with when the session's compaction refused the
+/// step.
+pub const COMPACTION_REFUSED: &str = "COMPACTION_REFUSED";
+
+/// The error a run ends with when a planner request of its turn was refused for its
+/// compaction ([`COMPACTION_UNAVAILABLE`] or [`COMPACTION_REFUSED`]). The agent doesn't end
+/// a turn whose request was refused, so the gateway ends it with this error. The runner
+/// records the refusal against the run as well, and a run with that record ends with the
+/// runner's own error for it, which also names the compaction provider.
+pub fn run_error() -> cortexkit_role_llm_runner::run::RunError {
+    cortexkit_role_llm_runner::run::RunError::new(
+        "compaction",
+        "the model step was refused: no compaction view it can be rendered from",
+        crate::runner::steps::COMPACTION_UNAVAILABLE,
+    )
+}
+
 /// How long a planner request waits for its newest steps to be stored.
 const NEWEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -738,11 +819,7 @@ impl HistoryRender {
         tracing::warn!(target: "antigravity", session = %session.session_ref, reason = %why,
             "a planner request was refused: it can't be rendered from the session's compaction view");
         self.compaction.refused(session, &why).await;
-        super::Refusal::new(
-            hyper::StatusCode::BAD_REQUEST,
-            "COMPACTION_UNAVAILABLE",
-            why,
-        )
+        super::Refusal::new(hyper::StatusCode::BAD_REQUEST, COMPACTION_UNAVAILABLE, why)
     }
 
     /// Render the plan in effect's system text into `body` over the text the session
@@ -827,7 +904,7 @@ impl super::Render for HistoryRender {
             Err(code) => {
                 return Err(super::Refusal::new(
                     hyper::StatusCode::BAD_REQUEST,
-                    "COMPACTION_REFUSED",
+                    COMPACTION_REFUSED,
                     format!("the session's compaction refused the step ({code})"),
                 ))
             }
@@ -880,7 +957,7 @@ impl super::Render for HistoryRender {
                 Err(code) => {
                     return Err(super::Refusal::new(
                         hyper::StatusCode::BAD_REQUEST,
-                        "COMPACTION_REFUSED",
+                        COMPACTION_REFUSED,
                         format!("the session's compaction refused the step ({code})"),
                     ))
                 }

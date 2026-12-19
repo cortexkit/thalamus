@@ -319,3 +319,69 @@ fn a_step_stored_after_the_request_is_left_out() {
     let out = render(&items, &known, &HashSet::new(), &plan).unwrap();
     assert_eq!(out, vec![items[5].clone(), items[6].clone()]);
 }
+
+/// The notice the resumed agent adds as the last item of its next request, as captured
+/// from the pinned agent on the Linux rig (its time stamp shortened).
+fn notice() -> Value {
+    json!({"role": "user", "parts": [{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.\n</SYSTEM_MESSAGE>"}]})
+}
+
+/// After a resume the agent's request ends with its notice, which it stores as steps the
+/// reader doesn't model. The notice takes no step and goes as the agent sent it, right
+/// after the prompt it follows; every later request, which carries it again, pairs and
+/// renders it the same way.
+#[test]
+fn the_resumed_agents_notice_takes_no_step_and_goes_as_sent() {
+    let mut steps = steps();
+    steps.push(step(8, "other", "system", json!([])));
+    steps.push(step(9, "other", "system", json!([])));
+    let mut items = items();
+    items.push(notice());
+    let paired = pair(&items, &steps)
+        .unwrap()
+        .expect("the notice left the pairing open");
+    assert_eq!(paired.known[6], entry(7, &[Some("0"), Some("1")]));
+    assert_eq!(paired.known[7], Known::Notice);
+    let plan = plan(
+        json!([
+            {"item": "insert", "id": "summary", "role": "user", "texts": ["SUMMARY"]},
+            {"item": "entry", "ordinal": 7, "mid": "step-6", "parts": [{"id": "0", "prefix": false}]}
+        ]),
+        json!({}),
+        Some("step-6"),
+    );
+    let out = render(&items, &paired.known, &HashSet::new(), &plan).unwrap();
+    assert_eq!(
+        out,
+        vec![
+            json!({"role": "user", "parts": [{"text": "SUMMARY"}]}),
+            items[5].clone(),
+            items[6].clone(),
+            notice(),
+        ]
+    );
+
+    // The next request carries the notice again, then the reply to it.
+    steps.push(step(10, "model", "model", json!([{"text": "resumed"}])));
+    let mut later = items.clone();
+    later.push(json!({"role": "model", "parts": [{"text": "resumed"}]}));
+    let again = pair(&later, &steps).unwrap().unwrap();
+    assert_eq!(again.known[..8], paired.known[..]);
+    assert_eq!(again.known[8], entry(10, &[Some("0")]));
+    let out = render(&later, &again.known, &HashSet::new(), &plan).unwrap();
+    assert_eq!(out[3], notice());
+    assert_eq!(out[4], later[8]);
+}
+
+/// A prompt a person sent that starts with the notice's words is the person's prompt: it
+/// pairs with its own prompt step.
+#[test]
+fn a_prompt_that_starts_like_the_notice_still_takes_its_prompt_step() {
+    let text = format!("{NOTICE_PREFIX}, typed by a person");
+    let mut steps = steps();
+    steps.push(step(8, "prompt", "user", json!([{"text": text}])));
+    let mut items = items();
+    items.push(json!({"role": "user", "parts": [{"text": text}]}));
+    let known = pair(&items, &steps).unwrap().unwrap().known;
+    assert_eq!(known[7], entry(8, &[Some("0")]));
+}

@@ -157,11 +157,31 @@ impl Routing for Accounts {
         let admission = runner
             .admit_gateway_account(&session.session_ref, provider, &session.run.model)
             .await;
-        let crate::routing::Admission::Chosen(choice) = admission else {
-            return Err(unavailable(
-                "account_unavailable",
-                "routing did not admit an Antigravity account",
-            ));
+        let choice = match admission {
+            crate::routing::Admission::Chosen(choice) => choice,
+            // Routing refused the run an account. The relay keeps its answer, so the run
+            // ends with the error the llm-runner contract maps that answer to
+            // (`account_limit_exhausted` for an exhausted pool, say, with routing's code
+            // and wait), as a run on any host that withholds its request does.
+            crate::routing::Admission::Refused(code) => {
+                let refusal = Refusal::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "account_unavailable",
+                    format!("routing refused the session an account ({code})"),
+                );
+                return Err(
+                    match runner.withheld_refusal_error(&session.session_ref, &session.run.run_id) {
+                        Some(error) => refusal.ending_run(error),
+                        None => refusal,
+                    },
+                );
+            }
+            _ => {
+                return Err(unavailable(
+                    "account_unavailable",
+                    "routing did not admit an Antigravity account",
+                ))
+            }
         };
         let account = Account {
             account_id: choice.account_id.clone(),

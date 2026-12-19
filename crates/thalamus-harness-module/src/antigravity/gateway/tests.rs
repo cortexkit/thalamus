@@ -23,6 +23,8 @@ struct Services {
     vault_reports: Mutex<Vec<(u64, VaultReport)>>,
     spend_checks: Mutex<Vec<(String, String, String)>>,
     spend_refusal: AtomicBool,
+    /// What routing answers instead of an account, when set.
+    routing_refusal: Mutex<Option<Refusal>>,
     rows: Mutex<Vec<Row>>,
 }
 
@@ -36,6 +38,9 @@ impl Routing for Services {
     ) -> Result<Account, Refusal> {
         let mut choices = self.choices.lock().unwrap();
         choices.push((session.run.run_id.clone(), provider.into(), plane.into()));
+        if let Some(refusal) = self.routing_refusal.lock().unwrap().clone() {
+            return Err(refusal);
+        }
         Ok(Account {
             account_id: format!("account-{}", choices.len()),
             credential_id: format!("credential-{}", choices.len()),
@@ -823,6 +828,94 @@ async fn routing_choice_is_reused_within_a_run_but_not_across_runs() {
 }
 
 struct RecordingRender(Arc<Mutex<Vec<(RequestClass, String)>>>);
+
+/// Routing refused the run an account, with the run error its answer builds: nothing is
+/// sent, the run's turn ends at once with that error, and the run's later requests get
+/// the same refusal without asking routing again.
+#[tokio::test]
+async fn a_routing_refusal_ends_the_runs_turn_with_routings_answer_and_sends_nothing() {
+    let fixture = Fixture::new(vec![success()], IdentityRender).await;
+    let mut error = RunError::new(
+        "transient",
+        "the account's usage limit is reached; continue the work once it resets",
+        "account_limit_exhausted",
+    );
+    error.routing_code = Some("account_pool_exhausted".into());
+    *fixture.services.routing_refusal.lock().unwrap() = Some(
+        Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "account_unavailable",
+            "routing refused the session an account (account_pool_exhausted)",
+        )
+        .ending_run(error),
+    );
+    for _ in 0..2 {
+        let (status, body) = fixture.generate(planner()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"]["status"],
+            "account_unavailable"
+        );
+    }
+    let terminal = fixture.terminal.borrow();
+    let terminal = terminal
+        .as_ref()
+        .expect("the run's turn was not ended with routing's answer");
+    assert_eq!(terminal.provider_code, "account_limit_exhausted");
+    assert_eq!(
+        terminal.routing_code.as_deref(),
+        Some("account_pool_exhausted")
+    );
+    assert!(fixture.upstream.seen.lock().unwrap().is_empty());
+    assert!(fixture.services.reads.lock().unwrap().is_empty());
+    assert!(fixture.services.rows.lock().unwrap().is_empty());
+    assert_eq!(fixture.services.choices.lock().unwrap().len(), 1);
+}
+
+/// Refuses every request for the session's compaction, with the code it holds.
+struct CompactionRefusingRender(&'static str);
+
+#[async_trait::async_trait]
+impl Render for CompactionRefusingRender {
+    async fn render(
+        &self,
+        _request: ModelRequest,
+        _class: RequestClass,
+        _session: &Session,
+    ) -> Result<ModelRequest, Refusal> {
+        Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            self.0,
+            "the request can't be rendered from the session's compaction view",
+        ))
+    }
+}
+
+/// The agent doesn't end a turn whose planner request was refused. A request refused for
+/// the session's compaction ends the run's turn at once, with `compaction_unavailable`,
+/// and nothing reaches the upstream.
+#[tokio::test]
+async fn a_compaction_refusal_ends_the_runs_turn_with_compaction_unavailable() {
+    for code in [history::COMPACTION_UNAVAILABLE, history::COMPACTION_REFUSED] {
+        let fixture = Fixture::new(vec![success()], CompactionRefusingRender(code)).await;
+        let (status, body) = fixture.generate(planner()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{code}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"]["status"],
+            code
+        );
+        let terminal = fixture.terminal.borrow();
+        let terminal = terminal
+            .as_ref()
+            .unwrap_or_else(|| panic!("{code}: the run's turn was not ended"));
+        assert_eq!(terminal.provider_code, "compaction_unavailable", "{code}");
+        assert!(fixture.upstream.seen.lock().unwrap().is_empty(), "{code}");
+        assert!(
+            fixture.services.choices.lock().unwrap().is_empty(),
+            "{code}"
+        );
+    }
+}
 
 #[async_trait::async_trait]
 impl Render for RecordingRender {

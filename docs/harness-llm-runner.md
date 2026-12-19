@@ -742,7 +742,10 @@ there is one, and otherwise places the note according to the provider's message-
   `account_limit_exhausted`. The error stays the host's
   when anything shows the run went on after the account event: a later account routing
   chose, an auth plugin's `served` report for the session, or a stored finished answer
-  of the run. Claude Code's gateway withholds a request on a routing refusal. OpenCode 2
+  of the run. Claude Code's gateway withholds a request on a routing refusal. So does
+  Antigravity's gateway, which sends nothing upstream and ends the agent's turn at once
+  with the error routing's answer builds, as the agent doesn't end a turn whose request
+  was refused. OpenCode 2
   and Pi auth plugins can opt into typed refusals with `refusals: true` and withhold the
   request too. Without that opt-in, they receive a null choice, so a routing refusal
   does not replace the host's own error. A Pi `exhausted` report can explain a run's

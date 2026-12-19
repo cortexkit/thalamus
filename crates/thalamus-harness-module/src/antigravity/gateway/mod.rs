@@ -383,6 +383,9 @@ pub struct Refusal {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    /// The error the run ends with when this refusal ends it ([`Refusal::ending_run`]):
+    /// the gateway then ends the agent's turn at once rather than leaving it to the agent.
+    pub run_error: Option<Box<RunError>>,
 }
 
 impl Refusal {
@@ -391,7 +394,14 @@ impl Refusal {
             status,
             code,
             message: message.into(),
+            run_error: None,
         }
+    }
+
+    /// This refusal, ending the run with `error`.
+    pub fn ending_run(mut self, error: RunError) -> Self {
+        self.run_error = Some(Box::new(error));
+        self
     }
 
     fn invalid(message: &str) -> Self {
