@@ -40,7 +40,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
 | `ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <destination-ref> --source-ref <source-ref>` | Set aside an unused Claude Code destination admitted after its move was canceled (§4). |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
-| `ck-thalamus-harness repair-hidden-pi-replies --data <module data folder> --session <session_ref> [--apply]` | Check the runner's index for historical Pi error replies that Pi hid after intake. Dry run by default. Stop the module and the Pi head before using either mode. |
+| `ck-thalamus-harness repair-hidden-pi-replies --data <module data folder> --session <session_ref> [--apply]` | Check the runner's index for historical Pi error replies that Pi hid after intake. Dry run by default. Stop the module before using either mode. |
 
 Exactly one command is accepted. The whole argument list is parsed first, so an
 unknown argument is refused before the launch nonce, the connection file or the daemon
@@ -58,7 +58,9 @@ and no longer tracked by the provider's notice cursor. It leaves issued part
 numbers reserved, raises the session's history version once, and sends no
 compaction event. It also checks that the repaired replies read back from Pi's
 journal, the window still has the same served bytes, and SQLite's `quick_check`
-passes. Take a backup before applying. The command does not edit Pi's journal.
+passes. Take a backup before applying. The command does not edit Pi's journal. A Pi head
+kept under its holder may keep running: if Pi changes a reply in the window meanwhile, the
+window check fails and nothing is written.
 
 The module has one mode. It runs a host only if it is both enabled in the user
 settings and installed by the deployment file (§2.1).
