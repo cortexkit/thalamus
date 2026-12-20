@@ -144,15 +144,21 @@ async fn app_harness_move_freeze_ignores_a_live_call_left_on_an_ended_run() {
     let (f, owner, request) = app_source(true).await;
     let reference = &request.session_ref;
     f.observe(reference).await;
+    // The fixture's first turn, marked ended as a run whose reply was never taken in is.
     let run: String = f
         .store
         .with_conn_fenced(|tx| {
-            tx.query_row(
-                "SELECT run_id FROM harness_runner_run WHERE session_ref=?1
-                 AND json_extract(summary,'$.state')='completed' LIMIT 1",
+            let run: String = tx.query_row(
+                "SELECT run_id FROM harness_runner_run WHERE session_ref=?1 ORDER BY seq DESC LIMIT 1",
                 [reference],
                 |row| row.get(0),
-            )
+            )?;
+            tx.execute(
+                "UPDATE harness_runner_run SET summary=json_set(summary,'$.state','completed')
+                 WHERE session_ref=?1 AND run_id=?2",
+                rusqlite::params![reference, run],
+            )?;
+            Ok(run)
         })
         .unwrap();
     f.store
