@@ -117,7 +117,7 @@ impl<W: Write> Steps<W> {
             Row::FlushDeferred => self
                 .list
                 .messages
-                .flush_deferred(self.list.newest.as_ref().map(|pos| pos.ordinal))
+                .flush_deferred(self.carrier)
                 .map_err(|error| error.to_string()),
             Row::NoEntry { source, merged } => {
                 let merged_into = if merged {
@@ -294,6 +294,13 @@ impl<W: Write> Steps<W> {
     }
 
     pub fn finish(mut self, numbers: super::Numbers) -> io::Result<Finished> {
+        // The mapper holds results and consecutive prompts until another reply
+        // starts. At the end of the source there is no next reply to flush them.
+        if let Some(mut mapping) = self.mapping.take() {
+            for row in mapping.finish() {
+                self.row(row).map_err(io::Error::other)?;
+            }
+        }
         let checkpoint = self.list.checkpoint(numbers);
         let mut tail_source = None;
         let mut tail_role = None;
@@ -442,6 +449,46 @@ mod tests {
         Source {
             mid: mid.into(),
             ordinal: Some(ordinal),
+        }
+    }
+
+    #[test]
+    fn consecutive_prompts_after_a_tool_merge_into_the_numbered_step() {
+        for at_end in [false, true] {
+            let mut out = Vec::new();
+            let mut writer = Steps::new(&mut out, MoveList::new(0, Spool::memory()), true);
+            let mut inputs = vec![
+                json!({"type":"assistant","content":[{"type":"reasoning"},
+                    {"type":"tool","id":"c","name":"read","state":{"status":"completed",
+                     "input":{},"content":[{"type":"text","text":"result"}]}}]}),
+                json!({"type":"user","text":"first"}),
+                json!({"type":"user","text":"second"}),
+            ];
+            if !at_end {
+                inputs
+                    .push(json!({"type":"assistant","content":[{"type":"text","text":"answer"}]}));
+            }
+            for (i, input) in inputs.iter().enumerate() {
+                writer
+                    .push(
+                        source(&format!("m{i}"), i as u64 + 1),
+                        Some(input),
+                        BTreeMap::new(),
+                        &SourceCuts::new(),
+                    )
+                    .unwrap();
+            }
+            let finished = writer.finish(None).unwrap();
+            let rows = serde_json::to_value(&finished.list).unwrap()["messages"].clone();
+            assert_eq!(rows[1]["source_entry"], 2, "{rows}");
+            assert_eq!(rows[1]["entry"], 2, "{rows}");
+            assert_eq!(rows[2]["added"], true, "{rows}");
+            assert_eq!(rows[2]["entry"], 3, "{rows}");
+            assert_eq!(rows[3]["source_entry"], 3, "{rows}");
+            assert_eq!(rows[3]["merged_into"], 2, "{rows}");
+            assert!(String::from_utf8(out)
+                .unwrap()
+                .contains("first\\n\\nsecond"));
         }
     }
 
