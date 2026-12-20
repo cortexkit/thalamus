@@ -40,6 +40,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
 | `ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <destination-ref> --source-ref <source-ref>` | Set aside an unused Claude Code destination admitted after its move was canceled (§4). |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
+| `ck-thalamus-harness repair-hidden-pi-replies --data <module data folder> --session <session_ref> [--apply]` | Check the runner's index for historical Pi error replies that Pi hid after intake. Dry run by default. Stop the module and the Pi head before using either mode. |
 
 Exactly one command is accepted. The whole argument list is parsed first, so an
 unknown argument is refused before the launch nonce, the connection file or the daemon
@@ -48,6 +49,16 @@ is touched. Proven by `unknown_flag_is_refused_before_any_io` and
 
 `harness-move` writes the reply JSON to stdout and exits 0 for success or 1 for a
 refusal. It writes usage and transport errors to stderr and exits 2.
+
+`repair-hidden-pi-replies` takes the store lease in both modes. It reports the
+ordinals it can repair, the number already indexed in their hidden form, and any
+rows that block the repair. `--apply` updates only rows whose stored digests
+match the original reply and that are outside the current compaction window
+and no longer tracked by the provider's notice cursor. It leaves issued part
+numbers reserved, raises the session's history version once, and sends no
+compaction event. It also checks that the repaired replies read back from Pi's
+journal, the window still has the same served bytes, and SQLite's `quick_check`
+passes. Take a backup before applying. The command does not edit Pi's journal.
 
 The module has one mode. It runs a host only if it is both enabled in the user
 settings and installed by the deployment file (§2.1).

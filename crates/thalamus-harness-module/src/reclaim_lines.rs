@@ -369,7 +369,7 @@ fn room_for_a_copy(
     Ok(())
 }
 
-fn open_read_only(path: &Path) -> Result<Connection, String> {
+pub(crate) fn open_read_only(path: &Path) -> Result<Connection, String> {
     Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -381,7 +381,7 @@ fn open_read_only(path: &Path) -> Result<Connection, String> {
 /// refuses to open under any other as an ownership mismatch, and the daemon's descriptor
 /// names `default` for this module's live store. A store another module owns is refused
 /// here, before anything is opened for writing.
-fn recorded_namespace(path: &Path) -> Result<String, crate::Error> {
+pub(crate) fn recorded_namespace(path: &Path) -> Result<String, crate::Error> {
     let conn = open_read_only(path)?;
     let (module, namespace): (String, String) = conn
         .query_row(
@@ -403,7 +403,7 @@ fn recorded_namespace(path: &Path) -> Result<String, crate::Error> {
 
 /// Open the store the way the module does: under its writer lease, with its removals
 /// journal replayed. A running module holds the lease, and the open is refused by name.
-fn open_leased(
+pub(crate) fn open_leased(
     path: &Path,
     namespace: String,
 ) -> Result<Arc<cortexkit_store::SqliteStore>, crate::Error> {

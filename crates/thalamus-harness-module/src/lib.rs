@@ -77,6 +77,7 @@ pub mod pi_head;
 pub mod pi_hosted;
 pub mod preflight;
 pub mod reclaim_lines;
+pub mod repair_hidden_pi_replies;
 pub use thalamus_harness_runner::removals;
 pub mod restore_install;
 pub mod retention_apply_command;

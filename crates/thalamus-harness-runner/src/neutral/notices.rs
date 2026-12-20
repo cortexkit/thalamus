@@ -153,6 +153,16 @@ pub enum After {
 }
 
 impl Outbox {
+    /// Does a sent or in-flight notice still track the digest of this message?
+    pub(crate) fn tracks_entry(&self, mid: &str) -> bool {
+        self.sent_newest
+            .iter()
+            .chain(&self.sending_newest)
+            .chain(&self.sent_running)
+            .chain(&self.sending_running)
+            .any(|cursor| cursor.mid == mid)
+    }
+
     /// A Setup was answered `ready`. The provider reads the session's entries again, up
     /// to the one Setup named, so the next notice carries only what is newer than that
     /// entry or changed since Setup was built, not the window again (contract N6): a

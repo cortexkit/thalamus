@@ -75,6 +75,9 @@ fn make_harness_move(args: Vec<OsString>) -> Command {
 fn make_reclaim_lines(args: Vec<OsString>) -> Command {
     Command::ReclaimLines(args)
 }
+fn make_repair_hidden_pi_replies(args: Vec<OsString>) -> Command {
+    Command::RepairHiddenPiReplies(args)
+}
 
 /// Every operator command. Dispatch (`parse`) finds its entry here, and every usage
 /// string is built from here, so help cannot drift from what the binary accepts.
@@ -331,6 +334,19 @@ pub const COMMANDS: &[HelpCommand] = &[
         subcommands: &[],
         make: make_reclaim_lines,
     },
+    HelpCommand {
+        name: crate::repair_hidden_pi_replies::SUBCOMMAND,
+        summary: "Check or repair index rows for historical replies Pi hid after intake (offline).",
+        synopsis: &["repair-hidden-pi-replies --data <module data folder> --session <session_ref> [--apply]"],
+        options: &[
+            HelpOption { spec: "--data <module data folder>", description: "The stopped module's data folder, which holds store.db." },
+            HelpOption { spec: "--session <session_ref>", description: "The runner session reference, not Pi's native id." },
+            HelpOption { spec: "--apply", description: "Write the repair. Without this flag, report what would change." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_repair_hidden_pi_replies,
+    },
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -365,6 +381,7 @@ pub enum Command {
     HarnessMove(Vec<OsString>),
     /// `reclaim-lines` and the arguments after it, which its own parser reads.
     ReclaimLines(Vec<OsString>),
+    RepairHiddenPiReplies(Vec<OsString>),
     AntigravityPreToolUse(Vec<OsString>),
 }
 

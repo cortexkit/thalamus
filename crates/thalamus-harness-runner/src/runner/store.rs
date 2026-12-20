@@ -254,6 +254,7 @@ pub mod entry_codec;
 pub(super) mod event_prune;
 pub(crate) mod handed_back_calls;
 mod held_steps;
+pub mod repair_hidden_pi_replies;
 pub mod retention;
 pub mod retention_fence;
 // Fork answer records, kept apart from the head's own records.

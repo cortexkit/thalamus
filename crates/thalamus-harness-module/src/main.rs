@@ -77,6 +77,9 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
         Command::ReclaimLines(args) => {
             std::process::exit(thalamus_harness_module::reclaim_lines::run(args))
         }
+        Command::RepairHiddenPiReplies(args) => {
+            std::process::exit(thalamus_harness_module::repair_hidden_pi_replies::run(args))
+        }
         Command::AntigravityPreToolUse(args) => {
             thalamus_harness_module::antigravity::hook::run(args)?
         }
