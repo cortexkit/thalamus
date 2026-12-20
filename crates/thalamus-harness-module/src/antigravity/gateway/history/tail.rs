@@ -32,7 +32,7 @@ pub(super) fn slots(items: &[Value]) -> usize {
         .sum()
 }
 
-pub(crate) fn read(journal: &Journal, slots: usize) -> Result<Vec<Step>, String> {
+pub(in crate::antigravity) fn read(journal: &Journal, slots: usize) -> Result<Vec<Step>, String> {
     let mut before = i64::MAX;
     let mut steps = Vec::new();
     let mut count = 0;
