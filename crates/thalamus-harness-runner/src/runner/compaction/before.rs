@@ -1681,9 +1681,10 @@ mod line_tests {
             .iter()
             .map(|row| (row["id"].as_str().unwrap().to_owned(), row.clone()))
             .collect();
-        assert_eq!(unanswered(ANTIGRAVITY, &at, &order, &by_mid), [6..=7]);
+        let expected = std::iter::once(6..=7).collect::<Vec<_>>();
+        assert_eq!(unanswered(ANTIGRAVITY, &at, &order, &by_mid), expected);
         order.insert(7, "step-6".into());
-        assert_eq!(unanswered(ANTIGRAVITY, &at, &order, &by_mid), [6..=7]);
+        assert_eq!(unanswered(ANTIGRAVITY, &at, &order, &by_mid), expected);
         order.insert(6, "step-5".into());
         assert!(unanswered(ANTIGRAVITY, &at, &order, &by_mid).is_empty());
         let results = Results::of(ANTIGRAVITY, &order, &rows);
