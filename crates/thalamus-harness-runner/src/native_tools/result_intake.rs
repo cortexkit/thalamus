@@ -153,29 +153,37 @@ impl Policy {
                     .remove("output");
             }
             cut
-        } else if let Some((shortened, cut)) = limit::cut_legacy(&result) {
-            let mut shortened = json!(shortened);
-            if let (Some(original), Some(shortened_object)) =
-                (result.as_object(), shortened.as_object_mut())
-            {
-                // The legacy cutter returns the model-facing content without the rest of
-                // the provider's envelope. Restore members it did not change, but keep its
-                // shortened value for every member it returned.
-                for (key, value) in original {
-                    shortened_object
-                        .entry(key.clone())
-                        .or_insert_with(|| value.clone());
-                }
-            }
-            result = shortened;
-            Some(cut)
         } else {
-            None
+            self.cut_legacy(&mut result)
         };
         Intake {
             outcome: Outcome::Completed { result },
             cut,
         }
+    }
+
+    fn cut_legacy(self, result: &mut Value) -> Option<ResultCut> {
+        // The cutter returns text, not the original error state. Choose the limit
+        // from the original body and keep that state in the stored envelope.
+        let host = if result["isError"] == true {
+            self.failed.map(|host| host.limit)
+        } else {
+            self.succeeded
+        };
+        let (shortened, cut) = match host {
+            Some(host) => limit::cut_legacy_for_host(result, host),
+            None => limit::cut_legacy(result),
+        }?;
+        if let Some(envelope) = result.as_object_mut() {
+            envelope.insert("content".into(), json!(shortened.content));
+            // Adapters prefer a legacy output string to content. Don't let it hide the cut.
+            if envelope.get("output").is_some_and(Value::is_string) {
+                envelope.remove("output");
+            }
+        } else {
+            *result = json!(shortened);
+        }
+        Some(cut)
     }
 
     /// `call` names the call in a warning when a refusal can't be fitted to the host.

@@ -75,6 +75,107 @@ fn legacy_tool_result_cut_keeps_error_and_other_members() {
     );
 }
 
+fn legacy_byte_limits() -> Policy {
+    use std::sync::LazyLock;
+
+    static SUCCESS: LazyLock<HostErrorLimit> =
+        LazyLock::new(|| HostErrorLimit::new(limit::HostUnit::Utf8Bytes, 10_240, "\n"));
+    static FAILURE: LazyLock<HostErrorLimit> =
+        LazyLock::new(|| HostErrorLimit::new(limit::HostUnit::Utf8Bytes, 49_115, "\n"));
+    Policy {
+        failed: Some(HostFailedResults {
+            limit: &FAILURE,
+            refusal_text: claude_code_refusal_text,
+        }),
+        succeeded: Some(&SUCCESS),
+        ..policy(true, Format::Legacy)
+    }
+}
+
+#[test]
+fn legacy_host_success_cuts_a_string_above_the_inclusive_byte_limit() {
+    let host = legacy_byte_limits();
+    let within = "é".repeat(5_120);
+    let intake = host.payload(json!(within));
+    assert_eq!(intake.cut, None);
+    assert_eq!(completed(intake.outcome), json!(within));
+
+    let body = json!(format!("{within}!"));
+    let off = Policy { cut: false, ..host }.payload(body.clone());
+    assert_eq!(off.cut, None);
+    assert_eq!(completed(off.outcome), body);
+
+    let intake = host.payload(body);
+    assert_eq!(intake.cut, Some(ResultCut::new(0, 71)));
+    let rendered = claude_code_text(&completed(intake.outcome));
+    assert_eq!(rendered.len(), 10_240);
+    assert_eq!(
+        rendered,
+        format!(
+            "{}\n\n[The runner cut this result: 0 more lines (71 bytes) were left out.]",
+            "é".repeat(5_085)
+        )
+    );
+}
+
+#[test]
+fn legacy_host_failure_uses_its_byte_limit_instead_of_the_success_limit() {
+    let host = legacy_byte_limits();
+    let prefix = r#"{"isError":true,"output":""#;
+    let suffix = "\"}";
+    let within = 49_115 - prefix.len() - suffix.len();
+    let mut body = json!({"isError":true,"output":"x".repeat(within)});
+    let intake = host.payload(body.clone());
+    assert_eq!(intake.cut, None);
+    assert_eq!(completed(intake.outcome), body);
+
+    body["output"] = json!("x".repeat(within + 1));
+    let intake = host.payload(body);
+    assert_eq!(intake.cut, Some(ResultCut::new(0, 71)));
+    let result = completed(intake.outcome);
+    assert_eq!(result["isError"], true);
+    assert!(result.get("output").is_none());
+    let rendered = claude_code_text(&result);
+    assert_eq!(rendered.len(), 49_115);
+    assert!(rendered.starts_with(prefix));
+}
+
+#[test]
+fn legacy_host_failure_cuts_canonical_envelope_text_and_preserves_metadata() {
+    let host = claude_code(Format::Legacy);
+    let body = json!({
+        "_meta":{"keep":true},
+        "a":1.0,
+        "content":[{"type":"text","text":"é".repeat(12_000)}],
+        "errorCode":"tool_failed",
+        "isError":true,
+        "output":"legacy precedence",
+        "structuredContent":{"keep":"data"},
+    });
+    let mut success = body.clone();
+    success["isError"] = json!(false);
+    let intake = host.payload(success.clone());
+    assert_eq!(intake.cut, None);
+    assert_eq!(completed(intake.outcome), success);
+
+    let intake = host.payload(body.clone());
+    let cut = intake.cut.expect("the failed legacy envelope is cut");
+    let result = completed(intake.outcome);
+    for key in ["_meta", "a", "errorCode", "isError", "structuredContent"] {
+        assert_eq!(result[key], body[key], "{key}");
+    }
+    assert!(result.get("output").is_none());
+
+    let prefix = r#"{"_meta":{"keep":true},"a":1,"content":[{"text":""#;
+    let suffix = r#"","type":"text"}],"errorCode":"tool_failed","isError":true,"output":"legacy precedence","structuredContent":{"keep":"data"}}"#;
+    let kept = format!("{prefix}{}", "é".repeat(10_952 - prefix.len()));
+    let canonical_bytes = prefix.len() + 24_000 + suffix.len();
+    assert_eq!(cut, ResultCut::new(0, canonical_bytes - kept.len()));
+    let rendered = claude_code_text(&result);
+    assert_eq!(rendered, format!("{kept}\n\n{}", limit::cut_note(&cut)));
+    assert_eq!(utf16(&rendered), 11_024);
+}
+
 #[test]
 fn tool_result_dispatch_requires_both_declarations_not_the_shape() {
     let body = json!({"content":[{"type":"text","text":"x"}], "structuredContent":{"blob":"x".repeat(60_000)}});
