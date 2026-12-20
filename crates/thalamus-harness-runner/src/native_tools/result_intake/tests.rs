@@ -4,7 +4,8 @@ fn policy(cut: bool, format: Format) -> Policy {
     Policy {
         cut,
         format,
-        host: None,
+        failed: None,
+        succeeded: None,
     }
 }
 
@@ -300,7 +301,8 @@ fn claude_code(format: Format) -> Policy {
     Policy {
         cut: true,
         format,
-        host: Some(claude_code_failed_results()),
+        failed: Some(claude_code_failed_results()),
+        succeeded: None,
     }
 }
 
@@ -444,10 +446,11 @@ fn a_refusal_no_cut_fits_is_replaced_and_keeps_its_code() {
     let host = Policy {
         cut: true,
         format: Format::V1,
-        host: Some(HostFailedResults {
+        failed: Some(HostFailedResults {
             limit,
             refusal_text: claude_code_refusal_text,
         }),
+        succeeded: None,
     };
     // The detail alone leaves no room for any message, even the note by itself.
     let message = "\u{1}".repeat(3_000);

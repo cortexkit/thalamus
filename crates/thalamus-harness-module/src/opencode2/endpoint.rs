@@ -2485,7 +2485,7 @@ mod tests {
                 reply["isError"] = json!(true);
                 reply["errorCode"] = json!("tool_failed");
             }
-            let (outcome, cut) = crate::native_tools::cut_reply_for_test(reply, None);
+            let (outcome, cut) = crate::native_tools::cut_reply_for_test(reply, None, None);
             let note = cut_note(&cut.expect("the answer is over the shared limit"));
             let answer = json!({"accepted":true,"result":outcome});
             let texts: Vec<&str> = answer["result"]["result"]["content"]

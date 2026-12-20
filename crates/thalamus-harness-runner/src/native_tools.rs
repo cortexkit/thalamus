@@ -604,20 +604,23 @@ use result_intake::{Format, Policy, TerminalReply};
 #[cfg(any(feature = "test-seams", feature = "test-support"))]
 pub const EXPECT_RESULT_CUT: bool = result_intake::CUT_TOOL_RESULTS;
 
-/// The runner's cut of a negotiated `tool-result/v1` reply, as intake applies it with the
-/// cut on, on a host with `host`'s limit for failed results: the outcome the host is
-/// handed and what the cut left out. For module tests of how each host passes a cut
-/// result on to its model.
+/// Apply intake's cut to a negotiated `tool-result/v1` reply with the supplied host
+/// limits. Returns the outcome handed to the host and what the cut left out.
 #[cfg(any(feature = "test-seams", feature = "test-support"))]
 pub fn cut_reply_for_test(
     reply: Value,
-    host: Option<HostFailedResults>,
+    failed: Option<HostFailedResults>,
+    succeeded: Option<&'static cortexkit_role_llm_runner::tool_result_limit::HostErrorLimit>,
 ) -> (
     Outcome,
     Option<cortexkit_role_llm_runner::tool_result_limit::ResultCut>,
 ) {
-    let intake =
-        Policy::with(Format::V1, result_intake::CutSettings { cut: true, host }).payload(reply);
+    let settings = result_intake::CutSettings {
+        cut: true,
+        failed,
+        succeeded,
+    };
+    let intake = Policy::with(Format::V1, settings).payload(reply);
     (intake.outcome, intake.cut)
 }
 

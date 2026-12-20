@@ -264,25 +264,29 @@ impl Runner {
     }
 
     /// How the runner's cut applies to a tool answer of the session `reference` names:
-    /// the switch, and the session host's own limit for failed results, if it has one.
+    /// the switch, and the session host's own limits for text-only results.
     pub(crate) fn cut_settings(&self, reference: &str) -> CutSettings {
-        let host = self.session(reference).ok().flatten().and_then(|session| {
-            self.host_for(&session)
-                .ok()
-                .and_then(|host| host.failed_results())
-        });
+        let (failed, succeeded) = self
+            .session(reference)
+            .ok()
+            .flatten()
+            .and_then(|session| self.host_for(&session).ok())
+            .map(|host| (host.failed_results(), host.successful_results()))
+            .unwrap_or_default();
         CutSettings {
             cut: self.cut_tool_results(),
-            host,
+            failed,
+            succeeded,
         }
     }
 
     /// The cut for a late result the runner hands the session as a notice: the notice
-    /// is not a failed tool result, so no host limit for failed results applies.
+    /// is not a tool result passed through the host, so the shared limits apply.
     pub(crate) fn notice_cut_settings(&self) -> CutSettings {
         CutSettings {
             cut: self.cut_tool_results(),
-            host: None,
+            failed: None,
+            succeeded: None,
         }
     }
 

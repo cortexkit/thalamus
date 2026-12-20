@@ -1,6 +1,7 @@
 use super::{AntigravityHost, Config, Host};
+use crate::claude_code::host::ClaudeCodeHost;
 use crate::claude_code::mcp::{reply, tests::cut_note::joined};
-use crate::native_tools::{claude_code_failed_results, cut_reply_for_test, Outcome};
+use crate::native_tools::{cut_reply_for_test, Outcome};
 use cortexkit_role_llm_runner::tool_result_limit::{cut_note, ResultCut};
 use serde_json::{json, Value};
 
@@ -16,7 +17,11 @@ fn intake(body: Value) -> (Value, Option<ResultCut>) {
         },
         temp.path(),
     );
-    let (outcome, cut) = cut_reply_for_test(body, host.failed_results());
+    intake_for_host(body, &*host)
+}
+
+fn intake_for_host(body: Value, host: &dyn Host) -> (Value, Option<ResultCut>) {
+    let (outcome, cut) = cut_reply_for_test(body, host.failed_results(), host.successful_results());
     (completed(outcome), cut)
 }
 
@@ -61,15 +66,15 @@ fn antigravity_failed_text_is_cut_to_49115_bytes() {
 }
 
 #[test]
-#[ignore = "needs llm-runner 0.10.48"]
 fn antigravity_success_at_10240_rendered_bytes_is_unchanged() {
-    let body = json!({"content":[text_part("a".repeat(5_120)), text_part("b".repeat(5_119))]});
+    let mut body = json!({"content":[text_part("a".repeat(5_120)), text_part("b".repeat(5_119))]});
     assert_eq!(rendered(&body).len(), 10_240);
-    assert_eq!(intake(body.clone()), (body, None));
+    assert_eq!(intake(body.clone()), (body.clone(), None));
+    body["content"][1] = text_part("b".repeat(5_120));
+    assert_eq!(intake(body).1, Some(ResultCut::new(0, 71)));
 }
 
 #[test]
-#[ignore = "needs llm-runner 0.10.48"]
 fn antigravity_success_at_10241_rendered_bytes_is_cut() {
     let first = "a".repeat(5_120);
     let body =
@@ -91,7 +96,6 @@ fn antigravity_success_at_10241_rendered_bytes_is_cut() {
 }
 
 #[test]
-#[ignore = "needs llm-runner 0.10.48"]
 fn antigravity_success_cut_keeps_multibyte_characters_whole() {
     let prefix = "x".repeat(10_168);
     let body = format!("{prefix}界{}", "y".repeat(150));
@@ -108,7 +112,6 @@ fn antigravity_success_cut_keeps_multibyte_characters_whole() {
 }
 
 #[test]
-#[ignore = "needs llm-runner 0.10.48"]
 fn antigravity_success_cut_keeps_crlf_together() {
     let tail = "y".repeat(200);
     // The complete first line fits with the note; the one-byte-longer line doesn't.
@@ -127,18 +130,29 @@ fn antigravity_success_cut_keeps_crlf_together() {
 }
 
 #[test]
-#[ignore = "needs llm-runner 0.10.48"]
 fn antigravity_success_with_an_image_keeps_shared_limits() {
-    let body = json!({"content":[text_part("x".repeat(20_480)),
+    let mut body = json!({"content":[text_part("x".repeat(20_480)),
         {"type":"image", "mimeType":"image/png", "data":"AA==", "width":1, "height":1}]});
-    assert_eq!(intake(body.clone()), (body, None));
+    assert_eq!(intake(body.clone()), (body.clone(), None));
+    body["content"].as_array_mut().unwrap().pop();
+    assert_eq!(intake(body).1, Some(ResultCut::new(0, 10_313)));
 }
 
 #[test]
-#[ignore = "needs llm-runner 0.10.48"]
 fn claude_code_success_at_10241_bytes_is_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, ledger) = crate::tests::open(&temp.path().join("store.db"));
+    let host = ClaudeCodeHost::new(
+        ledger,
+        crate::claude_code::Config {
+            executable: Default::default(),
+            version: crate::claude_code::process::PINNED_VERSION.into(),
+            plugin: None,
+            fork_tools: false,
+        },
+        temp.path(),
+    );
     let body = text_body("x".repeat(10_241));
-    let (outcome, cut) = cut_reply_for_test(body.clone(), Some(claude_code_failed_results()));
-    assert_eq!(cut, None);
-    assert_eq!(completed(outcome), body);
+    assert_eq!(intake_for_host(body.clone(), &*host), (body.clone(), None));
+    assert_eq!(intake(body).1, Some(ResultCut::new(0, 71)));
 }

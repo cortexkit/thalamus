@@ -665,7 +665,8 @@ fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_member(
             Policy {
                 cut: true,
                 format: Format::V1,
-                host: None,
+                failed: None,
+                succeeded: None,
             }
         ),
         (false, "model text".into())
@@ -676,7 +677,8 @@ fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_member(
             Policy {
                 cut: false,
                 format: Format::V1,
-                host: None,
+                failed: None,
+                succeeded: None,
             }
         ),
         (false, "not an envelope".into())

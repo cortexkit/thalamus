@@ -11,7 +11,7 @@ pub(crate) fn mcp_result(
     reply: Value,
     host: Option<crate::native_tools::HostFailedResults>,
 ) -> (Value, String) {
-    let (outcome, cut) = cut_reply_for_test(reply, host);
+    let (outcome, cut) = cut_reply_for_test(reply, host, None);
     let note = cut_note(&cut.expect("the reply is cut"));
     let answer = json!({"accepted": true, "result": outcome});
     (

@@ -481,6 +481,13 @@ pub trait Host: std::any::Any + Send + Sync {
         None
     }
 
+    /// The host's own limit for successful text-only tool results, if it shortens them.
+    fn successful_results(
+        &self,
+    ) -> Option<&'static cortexkit_role_llm_runner::tool_result_limit::HostErrorLimit> {
+        None
+    }
+
     /// The assistant message and lower tool-call positions the host knows for `key`.
     /// An older host that cannot identify the message or position returns nothing.
     async fn tool_position(

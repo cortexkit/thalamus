@@ -786,6 +786,11 @@ impl Host for AntigravityHost {
         })
     }
 
+    fn successful_results(&self) -> Option<&'static HostErrorLimit> {
+        static LIMIT: OnceLock<HostErrorLimit> = OnceLock::new();
+        Some(LIMIT.get_or_init(|| HostErrorLimit::new(HostUnit::Utf8Bytes, 10_240, "\n")))
+    }
+
     /// The module's tool server serves the agent exactly admission's tools.
     fn serves_admitted_tools(&self) -> bool {
         true

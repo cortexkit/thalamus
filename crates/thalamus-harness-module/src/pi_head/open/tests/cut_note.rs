@@ -15,7 +15,7 @@ fn pi_reads_the_cut_note_on_its_own_line() {
             reply["isError"] = json!(true);
             reply["errorCode"] = json!("tool_failed");
         }
-        let (outcome, cut) = crate::native_tools::cut_reply_for_test(reply, None);
+        let (outcome, cut) = crate::native_tools::cut_reply_for_test(reply, None, None);
         let note = cut_note(&cut.expect("the reply is over the shared limit"));
         let answer = json!(outcome);
         let text: String = answer["result"]["content"]

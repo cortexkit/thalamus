@@ -18,11 +18,12 @@ pub struct HostFailedResults {
 }
 
 /// How the runner's cut applies to one session's calls: whether it is on, and the
-/// session host's own limit for failed results, if it has one.
+/// session host's own limits for text-only results, when declared.
 #[derive(Clone, Copy)]
 pub struct CutSettings {
     pub(crate) cut: bool,
-    pub(crate) host: Option<HostFailedResults>,
+    pub(crate) failed: Option<HostFailedResults>,
+    pub(crate) succeeded: Option<&'static HostErrorLimit>,
 }
 
 impl CutSettings {
@@ -31,7 +32,8 @@ impl CutSettings {
     pub(crate) fn shared() -> Self {
         Self {
             cut: CUT_TOOL_RESULTS,
-            host: None,
+            failed: None,
+            succeeded: None,
         }
     }
 }
@@ -76,8 +78,8 @@ impl Format {
 pub(crate) struct Policy {
     pub(crate) cut: bool,
     pub(crate) format: Format,
-    /// The session host's own limit for failed results, applied with the cut.
-    pub(crate) host: Option<HostFailedResults>,
+    pub(crate) failed: Option<HostFailedResults>,
+    pub(crate) succeeded: Option<&'static HostErrorLimit>,
 }
 
 impl Policy {
@@ -89,7 +91,8 @@ impl Policy {
         Self {
             cut: settings.cut,
             format,
-            host: settings.host,
+            failed: settings.failed,
+            succeeded: settings.succeeded,
         }
     }
 
@@ -133,12 +136,11 @@ impl Policy {
             return bounded(Outcome::Completed { result }).into();
         }
         let cut = if let Some(mut typed) = decoded {
-            let cut = match self.host {
-                // A failed reply made only of text is cut to the host's limit too, so the
-                // host passes it on unchanged; any other reply keeps the shared limits.
-                Some(host) => limit::cut_for_host(&mut typed, host.limit),
-                None => limit::cut(&mut typed),
-            };
+            let cut = limit::cut_for_host_limits(
+                &mut typed,
+                self.failed.map(|host| host.limit),
+                self.succeeded,
+            );
             if cut.is_some() {
                 result["content"] = json!(typed.content);
             }
@@ -186,7 +188,7 @@ impl Policy {
         if !self.cut {
             return bounded(outcome).into();
         }
-        let cut = match (&mut outcome, self.host) {
+        let cut = match (&mut outcome, self.failed) {
             (Outcome::ProviderError { .. }, Some(host)) if provider_refusal => {
                 host.cut_refusal(&mut outcome, call)
             }

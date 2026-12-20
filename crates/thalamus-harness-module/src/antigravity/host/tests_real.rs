@@ -1955,15 +1955,15 @@ async fn real_antigravity_reads_a_plan_call_with_its_attribution() {
 
 /// Records Antigravity's cases of the reader sample sets `thalamus-read-cut-v2` and
 /// `thalamus-display-cut-v2` (`record_cut_pages`), with the runner's cut off and on:
-/// the agent calls `echo`, whose reply is the `bytes` or the failed `error` cut case
-/// (`cut_case_reply`). One stage only: the case ends with the first turn.
+/// the agent calls `echo` once. The 20 KiB success case also checks which note the
+/// model receives, and that display exposes the runner's cut counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3; records the cut sample sets"]
 async fn real_antigravity_records_the_cut_sample_sets() {
     use crate::runner::test_fakes::{cut_case_reply, record_cut_pages};
     const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
     for cut in [false, true] {
-        for case in ["bytes", "error"] {
+        for case in ["bytes", "error", "success"] {
             let rig = Rig::new();
             let key = ("prefrontal-core".to_owned(), "echo".to_owned());
             rig.provider
@@ -1971,11 +1971,14 @@ async fn real_antigravity_records_the_cut_sample_sets() {
                 .lock()
                 .unwrap()
                 .insert(key.clone(), "tool-result/v1".into());
-            rig.provider
-                .tool_replies
-                .lock()
-                .unwrap()
-                .insert(key, cut_case_reply(case));
+            rig.provider.tool_replies.lock().unwrap().insert(
+                key,
+                if case == "success" {
+                    json!({"content":[{"type":"text", "text":"x".repeat(20 * 1024)}]})
+                } else {
+                    cut_case_reply(case)
+                },
+            );
             let module = rig.start().await;
             if cut {
                 module.runner.enable_tool_result_cut_for_test();
@@ -1984,6 +1987,9 @@ async fn real_antigravity_records_the_cut_sample_sets() {
             let run = module.start_run(&binding, "first", PROMPT).await;
             let status = settle(&module.runner, &binding, &run, 45).await;
             assert_eq!(status["state"], "completed", "{case}: {status}");
+            if case == "success" {
+                check_success_cut(&rig, &module, &binding, cut).await;
+            }
             record_cut_pages(
                 &module.runner,
                 &binding,
@@ -1993,5 +1999,61 @@ async fn real_antigravity_records_the_cut_sample_sets() {
             .await;
             module.stop().await;
         }
+    }
+}
+
+async fn check_success_cut(
+    rig: &Rig,
+    module: &Module,
+    binding: &crate::runner::Binding,
+    cut: bool,
+) {
+    const AGENT_NOTE: &str = "The tool's output was truncated due to being too long.";
+    const RUNNER_NOTE: &str =
+        "[The runner cut this result: 0 more lines (10313 bytes) were left out.]";
+    let expected = format!("{}\n\n{RUNNER_NOTE}", "x".repeat(10_167));
+    let requests = rig.requests();
+    let mut outputs = requests
+        .iter()
+        .flat_map(|request| request["contents"].as_array().into_iter().flatten())
+        .flat_map(|content| content["parts"].as_array().into_iter().flatten())
+        .map(|part| &part["functionResponse"])
+        .filter(|reply| reply["name"] == "mcp_thalamus_echo")
+        .map(|reply| reply["response"]["output"].as_str().expect("echo text"))
+        .peekable();
+    assert!(outputs.peek().is_some(), "no echo result reached the model");
+    for output in outputs {
+        if cut {
+            assert!(
+                !output.contains(AGENT_NOTE),
+                "the agent truncated the runner's output"
+            );
+            assert!(output == expected, "the model did not receive the exact runner cut ({} bytes, runner note present: {})", output.len(), output.ends_with(RUNNER_NOTE));
+        } else {
+            assert!(
+                output.starts_with(AGENT_NOTE),
+                "the uncut reply did not hit the agent's limit"
+            );
+            assert!(!output.contains(RUNNER_NOTE));
+        }
+    }
+    let display = module
+        .call(binding, "session.history", json!({"form":"display"}))
+        .await;
+    let part = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["row"]["parts"].as_array().into_iter().flatten())
+        .find(|part| part["type"] == "tool_result")
+        .expect("an echo result in display history");
+    if cut {
+        assert_eq!(
+            part["cut"],
+            json!({"lines_omitted": 0, "bytes_omitted": 10_313})
+        );
+        assert_eq!(part["content"], expected);
+    } else {
+        assert!(part.get("cut").is_none());
     }
 }
