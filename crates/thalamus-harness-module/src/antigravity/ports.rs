@@ -395,6 +395,7 @@ impl Compaction for HistoryPort {
         {
             Ok(step) => Ok(step.map(|step| StepPlan {
                 plan: step.plan,
+                cut: step.cut,
                 view_version: step.view_version,
             })),
             Err(refusal) => {
@@ -417,6 +418,74 @@ impl Compaction for HistoryPort {
             .into_iter()
             .map(|(idx, body)| HistoryStep { idx, body })
             .collect())
+    }
+
+    async fn tail_steps(
+        &self,
+        session: &Session,
+        slots: usize,
+    ) -> Result<Vec<HistoryStep>, String> {
+        let host = self.host.upgrade().ok_or("the Antigravity host stopped")?;
+        let journal = host
+            .journal(&session.session_ref)
+            .ok_or("the session isn't open on the Antigravity host")?;
+        tokio::task::spawn_blocking(move || super::gateway::history::tail::read(&journal, slots))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+
+    async fn restore_checkpoint(
+        &self,
+        session: &Session,
+        items: &mut Vec<serde_json::Value>,
+        cut: Option<i64>,
+    ) -> Result<(), String> {
+        let host = self.host.upgrade().ok_or("the Antigravity host stopped")?;
+        let journal = host
+            .journal(&session.session_ref)
+            .ok_or("the session isn't open on the Antigravity host")?;
+        let runner = self.runner.upgrade().ok_or("the runner isn't attached")?;
+        let reference = session.session_ref.clone();
+        let mut contents = std::mem::take(items);
+        *items = tokio::task::spawn_blocking(move || {
+            super::gateway::history::checkpoint::restore(
+                &reference,
+                &journal,
+                &mut contents,
+                cut,
+                |rows| {
+                    let last = rows.last().ok_or("missing checkpoint rows")?.0;
+                    let Some(tip) = runner
+                        .newest_stored_entry(&reference)
+                        .map_err(|e| e.to_string())?
+                    else {
+                        return Err("checkpoint has no indexed history".into());
+                    };
+                    let through = tip.ordinal.min(last as u64 + 1);
+                    let indexed = runner
+                        .stored_entries_before(&reference, Some(through + 1), rows.len())
+                        .map_err(|e| e.to_string())?;
+                    for (idx, body) in rows.iter().filter(|(idx, _)| *idx < through as i64) {
+                        let mid = super::history::mid(*idx);
+                        if !indexed.entries.iter().any(|e| {
+                            e.mid == mid
+                                && e.ordinal == *idx as u64 + 1
+                                && e.entry_digest
+                                    == crate::runner::store::harness_content::entry_digest(body)
+                        }) {
+                            return Err(format!(
+                                "the stored checkpoint step {mid} does not match the index"
+                            ));
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok::<_, String>(contents)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(())
     }
 
     async fn render_failed(

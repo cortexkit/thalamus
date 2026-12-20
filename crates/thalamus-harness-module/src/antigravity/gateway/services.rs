@@ -84,6 +84,8 @@ pub trait PayerSink: Send + Sync {
 pub struct StepPlan {
     /// The render plan the request renders from.
     pub plan: crate::neutral::plan::HostPlan,
+    /// The cut of the same view that produced this plan.
+    pub cut: Option<String>,
     /// The applied view's version, `None` before the provider's first view.
     pub view_version: Option<u64>,
 }
@@ -120,6 +122,20 @@ pub trait Compaction: Send + Sync {
         mid: &str,
         part: &str,
     ) -> bool;
+    /// Only the newest journal rows needed when the previous request is missing
+    /// or the agent has removed the beginning of its history.
+    async fn tail_steps(
+        &self,
+        session: &Session,
+        slots: usize,
+    ) -> Result<Vec<super::history::Step>, String>;
+    /// Replace a proven native checkpoint with journal items for the current view.
+    async fn restore_checkpoint(
+        &self,
+        session: &Session,
+        items: &mut Vec<serde_json::Value>,
+        cut: Option<i64>,
+    ) -> Result<(), String>;
     /// A planner request was refused for its compaction (`why`): never sent, so its run
     /// ends `compaction_unavailable`.
     async fn refused(&self, session: &Session, why: &str);

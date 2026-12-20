@@ -235,6 +235,32 @@ pub(super) async fn move_and_continue(
     destination.identity = BindIdentity::new("antigravity", &native);
     let destination_ref = destination.session_ref().unwrap();
     assert_eq!(moved["session_ref_new"], destination_ref);
+    // The destination must advertise adoption before the caller can start the new chat.
+    let advertised = call(runner, &destination, "role.describe", json!({}))
+        .await
+        .unwrap();
+    let role = cortexkit_role_llm_runner::describe::check_describe(&advertised).unwrap();
+    assert!(role.declares("adopt") && role.declares("plans"));
+    assert!(advertised["majors"][0]["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|op| op == "session.baseline"));
+    let mut plan = plan.clone();
+    let fields = plan.as_object_mut().unwrap();
+    fields.remove("model");
+    fields.remove("compaction_item");
+    let refused = call(
+        runner,
+        &destination,
+        "harness.host_start",
+        json!({"plan":plan,"send_id":"dest-start","model":target}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "harness_move_plan_mismatch");
+    assert!(runner.session(&destination_ref).unwrap().is_none());
+    plan["compaction_item"] = json!({"provider":"magic-context","preset":"head","params":{}});
     let started = call(
         runner,
         &destination,

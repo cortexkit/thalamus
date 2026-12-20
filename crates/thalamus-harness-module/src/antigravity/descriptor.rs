@@ -408,7 +408,7 @@ pub(super) fn synthetic_decoder() -> Decoder {
         ("user_input", 29, Some(".gemini_coder.Prompt")),
         ("planner_response", 33, None),
         ("generic", 34, None),
-        ("checkpoint", 35, None),
+        ("checkpoint", 35, Some(".gemini_coder.Checkpoint")),
     ] {
         step.extend(attr(name, number, kind));
     }
@@ -416,5 +416,8 @@ pub(super) fn synthetic_decoder() -> Decoder {
     let mut prompt = field(1, "Prompt");
     prompt.extend(attr("user_response", 14, None));
     image.extend(field(4, prompt));
+    let mut checkpoint = field(1, "Checkpoint");
+    checkpoint.extend(attr("session_summary", 14, None));
+    image.extend(field(4, checkpoint));
     Decoder::from_binary(&image).unwrap()
 }

@@ -45,7 +45,24 @@ pub(super) async fn serve(
 ) -> Result<Response<Body>, Refusal> {
     let deps = &state.deps;
     let session = &registration.session;
-    let class = request::classify(&request.body);
+    let mut class = request::classify(&request.body);
+    if class == RequestClass::Checkpoint {
+        match deps.render.checkpoint_answer(session, &request.body).await {
+            Ok(request::Checkpoint::Answer(answer)) => {
+                tracing::info!(target: "antigravity", session = %session.session_ref,
+                    "answered the agent's own checkpoint request without calling the upstream");
+                return Ok(stream::answer(&answer));
+            }
+            Ok(request::Checkpoint::Planner) => class = RequestClass::Planner,
+            Ok(request::Checkpoint::Forward) => {}
+            Err(error) => {
+                registration
+                    .terminal
+                    .send_replace(Some(super::history::run_error()));
+                return Err(error);
+            }
+        }
+    }
     if class == RequestClass::Planner
         && deps
             .render
@@ -57,13 +74,6 @@ pub(super) async fn serve(
             "RUN_COMPLETED",
             "the run ended with submit_result",
         ));
-    }
-    if class == RequestClass::Checkpoint {
-        if let Some(answer) = deps.render.checkpoint_answer(session).await {
-            tracing::info!(target: "antigravity", session = %session.session_ref,
-                "answered the agent's own checkpoint request without calling the upstream");
-            return Ok(stream::answer(answer));
-        }
     }
     let digest = format!("{:x}", Sha256::digest(request.body["contents"].to_string()));
     let rendered = match deps.render.render(request, class, session).await {

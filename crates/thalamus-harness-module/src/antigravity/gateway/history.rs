@@ -1,7 +1,7 @@
 //! A planner request's history rendered from the session's compaction view.
 //!
-//! The agent sends its whole history on every planner request, as Gemini `contents`. Each
-//! request's items are the previous request's plus new ones at the end, and they follow
+//! The agent sends a suffix of its history as Gemini `contents`. A request can append
+//! to the previous request or start later in the journal. Its items follow
 //! the stored steps in order: a prompt step is one `user` item (the agent wraps its text
 //! and adds local time, settings notes and images inside it), a model step is one `model`
 //! item holding all its parallel calls, and the tool steps answering one model step are
@@ -17,6 +17,9 @@ use cortexkit_role_compaction::read::Role;
 use serde_json::{json, Map, Value};
 
 use crate::neutral::plan::HostPlan;
+
+pub(crate) mod checkpoint;
+pub(crate) mod tail;
 
 /// Google's documented value for a call whose real signature is gone: it takes the place
 /// of the first call's signature when a view leaves that call out of a parallel step
@@ -49,6 +52,8 @@ pub enum Known {
     /// text, so the item takes no step: it goes to the model as the agent sent it, right
     /// after the item it follows.
     Notice,
+    /// The agent's leading filler before a clipped model step, already below the cut.
+    Padding,
 }
 
 /// How the notice starts that the pinned agent (1.5.29) adds as the last item of its first
@@ -74,7 +79,7 @@ impl Known {
             Known::Results { results } => results
                 .last()
                 .and_then(|(mid, _)| super::super::history::index(mid)),
-            Known::Notice => None,
+            Known::Notice | Known::Padding => None,
         }
     }
 }
@@ -340,7 +345,7 @@ pub fn render(
             Known::Results { results } => {
                 result_steps.extend(results.iter().map(|(mid, _)| mid.as_str()));
             }
-            Known::Notice => {}
+            Known::Notice | Known::Padding => {}
         }
     }
     // Steps stored after the request's last item belong to the reply it asks for (the
@@ -454,13 +459,14 @@ pub fn render(
                 Known::Results { results } => {
                     let (owner_mid, owner_mode) = match &known[at - 1] {
                         Known::Entry { mid, .. } => (mid.as_str(), &modes[&(at - 1)]),
-                        Known::Results { .. } | Known::Notice => {
+                        Known::Results { .. } | Known::Notice | Known::Padding => {
                             unreachable!("results follow a reply")
                         }
                     };
                     rendered_results(&items[at], results, owner_mid, owner_mode)?
                 }
                 Known::Notice => Some(items[at].clone()),
+                Known::Padding => None,
             },
         };
         if let Some(item) = rendered {
@@ -714,11 +720,6 @@ mod tests;
 /// between 240,000 and 256,000 reported tokens (measured on 1.5.29).
 pub(crate) const REPORTED_PROMPT_CAP: u64 = 200_000;
 
-/// What the gateway answers the agent's own checkpoint request with, under a compaction
-/// view: the agent stores it as its summary, and Magic Context keeps the history.
-const CHECKPOINT_ANSWER: &str =
-    "The conversation history is kept and condensed outside this summary; nothing to add.";
-
 /// The code a planner request is refused with when it can't be rendered from the
 /// session's compaction view.
 pub const COMPACTION_UNAVAILABLE: &str = "COMPACTION_UNAVAILABLE";
@@ -743,11 +744,12 @@ pub fn run_error() -> cortexkit_role_llm_runner::run::RunError {
 /// How long a planner request waits for its newest steps to be stored.
 const NEWEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// What a session's previous planner request was paired with: its last item, each item's
+/// What a session's previous planner request was paired with: its digest, each item's
 /// steps, the steps passed over, and the newest step paired. A request that starts with
 /// that request's items pairs only the items after them.
 struct Paired {
-    last: Value,
+    digest: [u8; 32],
+    cut: Option<i64>,
     known: Vec<Known>,
     unsent: HashSet<String>,
     after: i64,
@@ -774,14 +776,20 @@ impl HistoryRender {
         &self,
         session: &super::Session,
         items: &[Value],
+        cut: Option<i64>,
     ) -> Result<(Vec<Known>, HashSet<String>), String> {
-        let held = {
-            let mut paired = self.paired.lock().unwrap_or_else(|p| p.into_inner());
-            paired.remove(&session.session_ref).filter(|held| {
-                let count = held.known.len();
-                count > 0 && items.len() >= count && items[count - 1] == held.last
-            })
-        };
+        let held = self
+            .paired
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&session.session_ref);
+        // A rolling suffix can end in exactly the same text as the previous request.
+        // Never reuse its coordinates on the strength of the last item alone.
+        let held = held.filter(|held| {
+            held.cut == cut
+                && items.len() > held.known.len()
+                && tail::digest(&items[..held.known.len()]) == held.digest
+        });
         let (mut known, mut unsent, after) = match held {
             Some(held) => (held.known, held.unsent, held.after),
             None => (Vec::new(), HashSet::new(), -1),
@@ -790,6 +798,23 @@ impl HistoryRender {
         let started = tokio::time::Instant::now();
         let mut steps: Vec<Step> = Vec::new();
         let paired = loop {
+            if let Some(cut) = cut.filter(|_| known.is_empty()) {
+                let rows = self
+                    .compaction
+                    .tail_steps(session, tail::slots(items))
+                    .await?;
+                match tail::align(items, &rows, cut) {
+                    Ok(Some(pairing)) => break pairing,
+                    Err(why) if started.elapsed() >= NEWEST_WAIT => return Err(why),
+                    _ if started.elapsed() >= NEWEST_WAIT => {
+                        return Err("the agent's history does not match the journal suffix".into())
+                    }
+                    _ => {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                }
+            }
             let from = steps.last().map_or(after, |step| step.idx);
             let page = self.compaction.steps_after(session, from).await?;
             let full = page.len() >= super::super::history::PAGE;
@@ -812,14 +837,16 @@ impl HistoryRender {
             .rev()
             .find_map(Known::last_idx)
             .unwrap_or(after);
-        if let Some(last) = items.last() {
+        if !items.is_empty() {
+            let digest = tail::digest(items);
             self.paired
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(
                     session.session_ref.clone(),
                     Paired {
-                        last: last.clone(),
+                        digest,
+                        cut,
                         known: known.clone(),
                         unsent: unsent.clone(),
                         after,
@@ -923,19 +950,23 @@ impl super::Render for HistoryRender {
                 ))
             }
         };
-        let items = request.body["contents"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        if summarized(&items) {
+        let cut = step.cut.as_deref().and_then(super::super::history::index);
+        let mut contents = request.body["contents"].take();
+        let Some(items) = contents.as_array_mut() else {
             return Err(self
-                .refuse(
-                    session,
-                    "the agent sent its own summary in place of its history".to_owned(),
-                )
+                .refuse(session, "the planner request has no contents".into())
                 .await);
+        };
+        if summarized(items) {
+            if let Err(why) = self
+                .compaction
+                .restore_checkpoint(session, items, cut)
+                .await
+            {
+                return Err(self.refuse(session, why).await);
+            }
         }
-        let (known, unsent) = match self.known(session, &items).await {
+        let (known, unsent) = match self.known(session, items, cut).await {
             Ok(paired) => paired,
             Err(why) => return Err(self.refuse(session, why).await),
         };
@@ -943,7 +974,7 @@ impl super::Render for HistoryRender {
         // the view without that part's edits, and after a second failure without the view.
         let mut round = 0;
         let rendered = loop {
-            let failed = match render(&items, &known, &unsent, &step.plan) {
+            let failed = match render(items, &known, &unsent, &step.plan) {
                 Ok(rendered) => break rendered,
                 Err(failed) => failed,
             };
@@ -960,7 +991,15 @@ impl super::Render for HistoryRender {
                 return Err(self.refuse(session, failed.why).await);
             }
             match self.compaction.step(session, thinking).await {
-                Ok(Some(next)) => step = next,
+                Ok(Some(next)) if next.cut == step.cut => step = next,
+                Ok(Some(_)) => {
+                    return Err(self
+                        .refuse(
+                            session,
+                            "the cut changed while rendering the request".into(),
+                        )
+                        .await)
+                }
                 Ok(None) => return Err(self
                     .refuse(
                         session,
@@ -982,10 +1021,23 @@ impl super::Render for HistoryRender {
         Ok(request)
     }
 
-    async fn checkpoint_answer(&self, session: &super::Session) -> Option<&'static str> {
-        self.compaction
-            .manages(session)
-            .await
-            .then_some(CHECKPOINT_ANSWER)
+    async fn checkpoint_answer(
+        &self,
+        session: &super::Session,
+        body: &Value,
+    ) -> Result<super::request::Checkpoint, super::Refusal> {
+        use super::request::Checkpoint;
+        if !self.compaction.manages(session).await {
+            return Ok(Checkpoint::Forward);
+        }
+        let steps = match self.compaction.tail_steps(session, 1).await {
+            Ok(rows) => rows,
+            Err(why) => return Err(self.refuse(session, why).await),
+        };
+        match checkpoint::answer(&session.session_ref, body, &steps) {
+            Ok(Some(marker)) => Ok(Checkpoint::Answer(marker)),
+            Ok(None) => Ok(Checkpoint::Planner),
+            Err(why) => Err(self.refuse(session, why).await),
+        }
     }
 }
