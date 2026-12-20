@@ -1156,6 +1156,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // the plan's tools in the plan's order, under the plan's names, and the gateway
     // reports each planner request it forwards as the plan's newest step.
     groups::PLAN_VIEW,
+    groups::TURN_END_WORD,
 ];
 
 pub const OPS_ANTIGRAVITY: &[&str] = &[

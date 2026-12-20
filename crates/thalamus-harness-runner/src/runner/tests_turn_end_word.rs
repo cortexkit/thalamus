@@ -11,10 +11,11 @@ use crate::runner::tests::{send, worker_plan};
 use cortexkit_role_llm_runner::rungs;
 use std::sync::atomic::Ordering;
 
-const HARNESSES: [(&str, &str); 3] = [
+const HARNESSES: [(&str, &str); 4] = [
     ("opencode2", host::OPENCODE2),
     ("pi", host::PI),
     ("claude-code", host::CLAUDE_CODE),
+    ("antigravity", host::ANTIGRAVITY),
 ];
 
 const PLAN_FIELD: &str = "plan.turn_end_word";
@@ -157,22 +158,17 @@ async fn each_declaring_harness_describes_the_group_with_its_prerequisites() {
         assert!(groups_for_harness(harness).contains(&groups::TURN_END_WORD));
         sample(&format!("role-describe-{name}.json"), &describe);
     }
-    // The fallback list serves no `session.plan_view`, which the group requires; Antigravity
-    // serves the view but not the word yet.
+    // The fallback list serves no `session.plan_view`, which the group requires.
     assert!(!GROUPS.contains(&groups::PLAN_VIEW));
-    for listed in [GROUPS_ANTIGRAVITY, GROUPS] {
-        assert!(!listed.contains(&groups::TURN_END_WORD));
-    }
+    assert!(!GROUPS.contains(&groups::TURN_END_WORD));
 }
 
 #[test]
 fn a_host_without_the_group_refuses_a_plan_carrying_the_word() {
     let plan = with_word(worker_plan(), json!("sent"));
-    for listed in [GROUPS_ANTIGRAVITY, GROUPS] {
-        let refused = plan::PlanSpec::decode(plan.as_object().unwrap(), false, listed).unwrap_err();
-        assert_eq!(refused.code, errors::INVALID_PARAMS);
-        assert_eq!(refused.detail, Some(json!({"field": PLAN_FIELD})));
-    }
+    let refused = plan::PlanSpec::decode(plan.as_object().unwrap(), false, GROUPS).unwrap_err();
+    assert_eq!(refused.code, errors::INVALID_PARAMS);
+    assert_eq!(refused.detail, Some(json!({"field": PLAN_FIELD})));
     for (_, harness) in HARNESSES {
         let spec = plan::PlanSpec::decode(
             plan.as_object().unwrap(),

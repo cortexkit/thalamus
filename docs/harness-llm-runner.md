@@ -1376,8 +1376,8 @@ asks no host or provider.
   Readers following a live turn start with `last_run_reply_method` at the head's cursor
   and follow `run_started` and `reply_method_changed`. A pending plan never changes
   the method. The method is for display only and does not change model requests.
-- `turn_end_word` (the `turn_end_word` group, llm-runner §9.27, on OpenCode 2, Claude
-  Code and Pi) is the plan in force's end-of-turn word, the fixed word its guidance tells
+- `turn_end_word` (the `turn_end_word` group, llm-runner §9.27, on all four harnesses)
+  is the current plan's end-of-turn word, the fixed word its guidance tells
   the model to end a turn with when it has already answered through a tool. Apps hide a
   closing line that is that word. It is absent when the plan in force carries none. A
   pending plan's word is never served: the runner keeps it with the pending change
