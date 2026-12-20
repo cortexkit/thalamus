@@ -161,6 +161,68 @@ fn operator_confirmation_declares_only_translation_and_copy_as_routine() {
     assert_eq!(advertised["routine_operations"], routine);
 }
 
+#[tokio::test]
+async fn repair_hidden_pi_online_refuses_non_operator_routes() {
+    let op = crate::repair_hidden_pi_replies::OPERATION;
+    for (principal, session) in [
+        (
+            Principal::Reserved {
+                module_id: "example".into(),
+            },
+            "",
+        ),
+        (Principal::Direct, "bound-chat"),
+    ] {
+        let mut daemon = Daemon::connect(Serving::Unavailable, principal, session).await;
+        for apply in [false, true] {
+            daemon
+                .call(
+                    op,
+                    json!({"session_ref":"chat","ordinals":[2],"apply":apply}),
+                )
+                .await;
+            assert_eq!(
+                daemon.reply(FrameType::Error).await["code"],
+                "caller_forbidden"
+            );
+        }
+        daemon.disconnect().await;
+    }
+}
+
+#[tokio::test]
+async fn repair_hidden_pi_online_apply_requires_confirmation_but_check_does_not() {
+    let op = crate::repair_hidden_pi_replies::OPERATION;
+    let mut daemon = Daemon::connect(Serving::Unavailable, Principal::Direct, "").await;
+    daemon
+        .call(op, json!({"session_ref":"chat","ordinals":[2]}))
+        .await;
+    assert_eq!(daemon.reply(FrameType::Error).await["code"], "unavailable");
+
+    let params = json!({"session_ref":"chat","ordinals":[2],"apply":true});
+    daemon.call(op, params.clone()).await;
+    let prompt = daemon.question(op, "chat").await;
+    daemon
+        .send(
+            FrameType::Error,
+            0,
+            0,
+            prompt,
+            json!({"code":"operator_presence_unavailable","message":"Cannot show prompt"}),
+        )
+        .await;
+    assert_eq!(
+        daemon.reply(FrameType::Error).await["code"],
+        "operator_presence_unavailable"
+    );
+
+    daemon.call(op, params).await;
+    let prompt = daemon.question(op, "chat").await;
+    daemon.approve(prompt).await;
+    assert_eq!(daemon.reply(FrameType::Error).await["code"], "unavailable");
+    daemon.disconnect().await;
+}
+
 #[test]
 fn operator_confirmation_summary_keeps_hostile_identifiers_on_one_line() {
     let id = format!("ses_\n\u{202e}{}", "a".repeat(200));

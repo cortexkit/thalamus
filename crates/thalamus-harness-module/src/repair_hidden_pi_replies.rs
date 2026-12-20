@@ -2,10 +2,54 @@
 
 use crate::reclaim_lines::{open_leased, open_read_only, recorded_namespace};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
-use std::{ffi::OsString, io::Write, path::PathBuf};
-use thalamus_harness_runner::runner::store::repair_hidden_pi_replies::{Repair, Report};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{ffi::OsString, io::Write, path::PathBuf, time::Duration};
+use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
+use subc_protocol::{BindIdentity, RouteTarget};
+use thalamus_harness_runner::runner::{
+    store::repair_hidden_pi_replies::{validate_ordinals, Repair, Report},
+    Refusal,
+};
 
 pub const SUBCOMMAND: &str = "repair-hidden-pi-replies";
+pub(crate) const OPERATION: &str = "operator.repair_hidden_pi_replies";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    pub session_ref: String,
+    pub ordinals: Vec<u64>,
+    #[serde(default)]
+    pub apply: bool,
+}
+
+pub(crate) fn is_request(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Method<'a> {
+        #[serde(borrow)]
+        method: Option<&'a str>,
+    }
+    serde_json::from_slice::<Method<'_>>(body)
+        .ok()
+        .and_then(|body| body.method)
+        == Some(OPERATION)
+}
+
+pub(crate) fn decode(body: &[u8]) -> Result<Request, Refusal> {
+    #[derive(Deserialize)]
+    struct Call {
+        params: Request,
+    }
+    let request = serde_json::from_slice::<Call>(body)
+        .map_err(|error| Refusal::new("invalid_params", &error.to_string(), None))?
+        .params;
+    if request.session_ref.trim().is_empty() {
+        return Err(Refusal::invalid("session_ref"));
+    }
+    validate_ordinals(&request.ordinals)?;
+    Ok(request)
+}
 
 struct Args {
     data: PathBuf,
@@ -13,10 +57,19 @@ struct Args {
     apply: bool,
 }
 
-fn parse(args: Vec<OsString>) -> Result<Args, String> {
+enum Command {
+    Offline(Args),
+    Online {
+        connection: PathBuf,
+        request: Request,
+    },
+}
+
+fn parse(args: Vec<OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
-    let mut data = None;
+    let (mut data, mut connection) = (None, None);
     let mut session = None;
+    let mut ordinals = Vec::new();
     let mut apply = false;
     while let Some(arg) = args.next() {
         let mut next = || {
@@ -27,6 +80,14 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             Some("--data") if data.is_none() => {
                 data = Some(next().ok_or("--data requires a value")?.into())
             }
+            Some("--connection") if connection.is_none() => {
+                connection = Some(next().ok_or("--connection requires a value")?.into())
+            }
+            Some("--ordinal") => ordinals.push(
+                next()
+                    .and_then(|v| v.into_string().ok()?.parse().ok())
+                    .ok_or("--ordinal requires a positive integer")?,
+            ),
             Some("--session") if session.is_none() => {
                 session = Some(
                     next()
@@ -43,11 +104,29 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             }
         }
     }
-    Ok(Args {
-        data: data.ok_or("--data is required")?,
-        session: session.ok_or("--session is required")?,
-        apply,
-    })
+    let session = session.ok_or("--session is required")?;
+    match (data, connection) {
+        (Some(_), Some(_)) => Err("use only one of --data and --connection".into()),
+        (Some(data), None) if ordinals.is_empty() => Ok(Command::Offline(Args {
+            data,
+            session,
+            apply,
+        })),
+        (Some(_), None) => Err("--ordinal requires --connection".into()),
+        (None, Some(connection)) => {
+            validate_ordinals(&ordinals)
+                .map_err(|_| "supply 1–256 distinct, positive --ordinal values")?;
+            Ok(Command::Online {
+                connection,
+                request: Request {
+                    session_ref: session,
+                    ordinals,
+                    apply,
+                },
+            })
+        }
+        (None, None) => Err("either --data or --connection is required".into()),
+    }
 }
 
 pub fn run(args: Vec<OsString>) -> i32 {
@@ -57,7 +136,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             return 0;
         }
     }
-    let args = match parse(args) {
+    let command = match parse(args) {
         Ok(args) => args,
         Err(error) => {
             eprintln!(
@@ -68,6 +147,21 @@ pub fn run(args: Vec<OsString>) -> i32 {
         }
     };
     let mut out = std::io::stdout().lock();
+    let args = match command {
+        Command::Offline(args) => args,
+        Command::Online {
+            connection,
+            request,
+        } => {
+            return match call_online(connection, request, &mut out) {
+                Ok(status) => status,
+                Err(error) => {
+                    eprintln!("{SUBCOMMAND}: {error}");
+                    2
+                }
+            };
+        }
+    };
     match repair(&args, &mut out) {
         Ok(()) => 0,
         Err(error) => {
@@ -76,6 +170,45 @@ pub fn run(args: Vec<OsString>) -> i32 {
             1
         }
     }
+}
+
+fn call_online(
+    connection: PathBuf,
+    request: Request,
+    out: &mut dyn Write,
+) -> Result<i32, crate::Error> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let reply = runtime.block_on(async {
+        let consumer = SubcConsumer::connect(&connection, ConsumerOptions::default()).await?;
+        let body = serde_json::to_vec(&json!({"method": OPERATION, "params": request}))?;
+        Ok::<_, crate::Error>(
+            consumer
+                .call(
+                    RouteTarget::ManagementSurface {
+                        module_id: crate::MODULE_ID.into(),
+                    },
+                    BindIdentity::new(SUBCOMMAND, ""),
+                    body,
+                    CallOptions {
+                        timeout: Duration::from_secs(300),
+                        ..CallOptions::default()
+                    },
+                )
+                .await,
+        )
+    })?;
+    let (body, status) = match reply {
+        Ok(body) => (body, 0),
+        Err(CallError::Module(body)) => (serde_json::to_vec(&body)?, 1),
+        Err(error) => return Err(error.into()),
+    };
+    out.write_all(&body)?;
+    if !body.ends_with(b"\n") {
+        writeln!(out)?;
+    }
+    Ok(status)
 }
 
 fn repair(args: &Args, out: &mut dyn Write) -> Result<(), crate::Error> {
@@ -136,7 +269,7 @@ fn repair(args: &Args, out: &mut dyn Write) -> Result<(), crate::Error> {
 
 fn print(out: &mut dyn Write, mode: &str, report: &Report) -> std::io::Result<()> {
     writeln!(out, "{mode}: {} candidates at ordinals {:?}; {} already hidden; {} blocked; {} part rows; history version {} -> {}",
-        report.ordinals.len(), report.ordinals, report.already_hidden, report.blocked.len(), report.part_rows,
+        report.ordinals.len(), report.ordinals, report.already_hidden.len(), report.blocked.len(), report.part_rows,
         report.history_before, report.history_after)?;
     for (ordinal, reason) in &report.blocked {
         writeln!(out, "blocked ordinal {ordinal}: {reason}")?;

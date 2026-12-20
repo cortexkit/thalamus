@@ -265,6 +265,13 @@ pub(super) fn summary(operation: &str, body: &[u8]) -> String {
         harness_move::RESET_DESTINATION => {
             format!("Erase the staged destination for chat {}", chat())
         }
+        crate::repair_hidden_pi_replies::OPERATION => {
+            let count = params["ordinals"].as_array().map_or(0, Vec::len);
+            format!(
+                "Repair the hidden Pi reply index for {count} selected rows in chat {}",
+                chat()
+            )
+        }
         crate::scenario_copy::OPERATION => {
             format!(
                 "Copy the completed history of OpenCode chat {}",

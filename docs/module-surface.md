@@ -4,8 +4,8 @@ Thalamus (Third-Party Harnesses) runs `ck-thalamus-harness` as the daemon module
 `thalamus-harness`, which hosts
 OpenCode 2 sessions, Pi heads and Claude Code sessions. The subconscious daemon starts
 the module with `--subc <connection-file>`. Operators run the other commands below
-directly. Some work offline; `restore-agents`, `retention-apply` and `harness-move`
-contact the running module.
+directly. Some work offline; `restore-agents`, `retention-apply`, `harness-move`,
+and `repair-hidden-pi-replies --connection` contact the running module.
 
 Requests reach a module through the daemon as `{"method": "<op>", "params": {...}}`. A
 successful reply is `{"result": ...}`; a refusal is an error frame whose body is
@@ -41,6 +41,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <destination-ref> --source-ref <source-ref>` | Set aside an unused Claude Code destination admitted after its move was canceled (§4). |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
 | `ck-thalamus-harness repair-hidden-pi-replies --data <module data folder> --session <session_ref> [--apply]` | Check the runner's index for historical Pi error replies that Pi hid after intake. Dry run by default. Stop the module before using either mode. |
+| `ck-thalamus-harness repair-hidden-pi-replies --connection <file> --session <session_ref> --ordinal <n> [--ordinal <n> …] [--apply]` | Check only the listed ordinals while the module is running. With `--apply`, approve the daemon's operator prompt to repair them (§4). Do not combine with `--data`. |
 
 Exactly one command is accepted. The whole argument list is parsed first, so an
 unknown argument is refused before the launch nonce, the connection file or the daemon
@@ -50,7 +51,7 @@ is touched. Proven by `unknown_flag_is_refused_before_any_io` and
 `harness-move` writes the reply JSON to stdout and exits 0 for success or 1 for a
 refusal. It writes usage and transport errors to stderr and exits 2.
 
-`repair-hidden-pi-replies` takes the store lease in both modes. It reports the
+`repair-hidden-pi-replies --data` takes the store lease in both check and apply modes. It reports the
 ordinals it can repair, the number already indexed in their hidden form, and any
 rows that block the repair. `--apply` updates only rows whose stored digests
 match the original reply and that are outside the current compaction window
@@ -58,7 +59,7 @@ and no longer tracked by the provider's notice cursor. It leaves issued part
 numbers reserved, raises the session's history version once, and sends no
 compaction event. It also checks that the repaired replies read back from Pi's
 journal, the window still has the same served bytes, and SQLite's `quick_check`
-passes. Take a backup before applying. The command does not edit Pi's journal. A Pi head
+passes. Only the offline command runs `quick_check`. Take a backup before applying. The command does not edit Pi's journal. A Pi head
 kept under its holder may keep running: if Pi changes a reply in the window meanwhile, the
 window check fails and nothing is written.
 
@@ -598,11 +599,12 @@ request before doing any work. From a terminal or other plain connection:
 | Operation | Confirmation |
 |---|---|
 | `agent_streams.restore`, `session.retention_apply`, `harness_move.abort`, `harness_move.reset_destination` | Ask: the person must approve the prompt each time. At Locked, the daemon refuses these operations without prompting. |
+| `operator.repair_hidden_pi_replies` with `apply: true` | Ask: the person must approve the prompt each time. At Locked, the daemon refuses the apply without prompting. The check does not ask. |
 | `harness_move.translate`, `scenario.copy` | Routine: the daemon can approve without a prompt at Open. At Balanced and Locked, the person must approve the prompt. |
 
 A decline (`operator_declined`) or an unavailable prompt (`operator_presence_unavailable`)
-leaves the operation undone. Confirmation applies to one request, including preview
-requests; an approval does not carry over to a subsequent write. The session-bound
+leaves the operation undone. Where required, confirmation applies to one request,
+including previews; an approval does not carry over to a subsequent write. The session-bound
 module routes for `harness_move.freeze`, `harness_move.translate`, `harness_move.list_page`
 and `harness_move.abort` keep their existing admission and do not ask for confirmation.
 
@@ -680,6 +682,31 @@ are historical: listing no longer performs the old-shape check. The
 are historical: their lists predate `parts`, `source_parts` and Pi row metadata.
 
 ### Other management operations
+
+`operator.repair_hidden_pi_replies` (mutate) admits only an unscoped, unbound operator on
+the module's management surface. Send `{session_ref, ordinals, apply?}`. `ordinals` is
+a list of 1–256 distinct positive index ordinals on the current line of an unexpired
+Pi chat. `apply` defaults to `false`: the check considers only the named rows for
+repair and writes nothing. For example, to check ordinals 2 and 5, run:
+
+```sh
+ck-thalamus-harness repair-hidden-pi-replies --connection "$connection_file" --session "$session_ref" --ordinal 2 --ordinal 5
+```
+
+If the check reports no blocks, rerun with `--apply` and approve the daemon's prompt.
+The command prints the JSON reply (or the refusal) and exits 0 on success, 1 on a
+module refusal, or 2 on a usage or transport error.
+
+`result` contains the ordinal lists `eligible`, `repaired`, and `already_hidden`,
+`blocked` as `[{ordinal, reason}, …]`, `part_rows_to_remove`, `part_rows_removed`,
+`history_before`, `history_after`, and `writer_hold_ms`. A check or no-op reports zero
+writer time. A blocked apply returns `repair_blocked` with the report in `detail` and
+changes nothing. Rows in the current compaction window, at its cut, or still tracked
+by the notice cursor cannot be repaired. The apply rechecks the selection in one
+store write under the session lock, verifies the repaired bodies and the window's
+served bytes, and does not run SQLite's whole-store `quick_check`. It keeps issued
+part numbers reserved and wakes display subscribers under the raised history version.
+It neither records a history rewrite nor sends a compaction `TranscriptChanged`.
 
 `session.retention_apply` (mutate), which `retention-apply` calls, admits the same
 unscoped operator. Send `{owner, policy, sessions, dry_run?}` with up to 500 session

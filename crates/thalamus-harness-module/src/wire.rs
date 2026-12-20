@@ -1,8 +1,8 @@
 use crate::runner::import::app as chat_import;
 use crate::runner_assembly::UpgradeAssembly;
 use crate::{
-    cli, health::Health, management::SharedLedger, runner::retention::apply as retention_apply,
-    Error, MODULE_ID,
+    cli, health::Health, management::SharedLedger, repair_hidden_pi_replies as pi_repair,
+    runner::retention::apply as retention_apply, Error, MODULE_ID,
 };
 use cortexkit_role_routing::placement::HarnessCapability;
 use cortexkit_store::SqliteStore;
@@ -110,6 +110,11 @@ pub(crate) fn manifest_with_harnesses(
                     description: Some("Assign a retention policy to existing idle chats without one.".into()),
                 },
                 ManagementOperation {
+                    name: pi_repair::OPERATION.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Check or repair the index of selected historical Pi replies that Pi hid after intake.".into()),
+                },
+                ManagementOperation {
                     name: crate::runner::harness_move::TRANSLATE.into(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some(
@@ -199,6 +204,8 @@ pub(crate) fn manifest_with_harnesses(
         .expect("agent stream restore has a declared operation and a valid title")
         .operation_title(retention_apply::OPERATION, "Apply chat retention")
         .expect("retention apply has a declared operation and a valid title")
+        .operation_title(pi_repair::OPERATION, "Repair hidden Pi replies")
+        .expect("hidden Pi reply repair has a declared operation and a valid title")
         .operation_title(
             crate::runner::harness_move::TRANSLATE,
             "Move a chat between harnesses",
@@ -2236,7 +2243,10 @@ type RouteBinding = (
     Option<subc_protocol::BindIdentity>,
 );
 
-fn admit_retention_apply(binding: Option<&RouteBinding>) -> Result<(), (&'static str, String)> {
+fn admit_operator_management(
+    operation: &str,
+    binding: Option<&RouteBinding>,
+) -> Result<(), (&'static str, String)> {
     let principal = binding.and_then(|(principal, target, stamp, identity)| match target {
         subc_protocol::RouteTarget::ManagementSurface { .. }
             if stamp.is_none() && identity.as_ref().is_none_or(|id| id.session.is_empty()) =>
@@ -2245,7 +2255,7 @@ fn admit_retention_apply(binding: Option<&RouteBinding>) -> Result<(), (&'static
         }
         _ => None,
     });
-    crate::agent_streams::admit_operator(retention_apply::OPERATION, principal, false)
+    crate::agent_streams::admit_operator(operation, principal, false)
 }
 
 /// Serve the control channel, `events_get`, and the `llm-runner/v1` surface wired to
@@ -2734,7 +2744,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         && frame.body.len() <= MAX_REQUEST_BYTES
                         && retention_apply::is_request(&frame.body)
                     {
-                        if let Err((code, message)) = admit_retention_apply(binding.as_ref()) {
+                        if let Err((code, message)) = admit_operator_management(retention_apply::OPERATION, binding.as_ref()) {
                             send(tx, error(&frame, code, &message)?).await?;
                             continue;
                         }
@@ -2756,6 +2766,49 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             let response = operator_confirm::then(&frame, Some(question), async {
                                 match served_once_started(runner).await {
                                     Ok((runner, _, _)) => match runner.apply_retention(request).await {
+                                        Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
+                                        Err(refusal) => refusal_frame(&frame, &refusal),
+                                    },
+                                    Err(why) => error(&frame, "unavailable", &why),
+                                }
+                            }).await;
+                            if let Ok(response) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
+                    if !frame.header.flags.is_binary()
+                        && frame.body.len() <= MAX_REQUEST_BYTES
+                        && pi_repair::is_request(&frame.body)
+                    {
+                        let op = pi_repair::OPERATION;
+                        if let Err((code, message)) = admit_operator_management(op, binding.as_ref()) {
+                            send(tx, error(&frame, code, &message)?).await?;
+                            continue;
+                        }
+                        let request = match pi_repair::decode(&frame.body) {
+                            Ok(request) => request,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
+                        };
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let question = if request.apply {
+                            Some(confirmations.ask(tx, &frame, op, operator_confirm::summary(op, &frame.body))?)
+                        } else {
+                            None
+                        };
+                        let (runner, egress) = (serving.clone(), tx.clone());
+                        event_jobs.spawn(async move {
+                            let response = operator_confirm::then(&frame, question, async {
+                                match served_once_started(runner).await {
+                                    Ok((runner, _, _)) => match runner.repair_hidden_pi_replies(request.session_ref, request.ordinals, request.apply).await {
                                         Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
                                         Err(refusal) => refusal_frame(&frame, &refusal),
                                     },

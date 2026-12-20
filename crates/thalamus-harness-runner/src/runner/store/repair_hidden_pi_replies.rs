@@ -1,4 +1,4 @@
-//! Offline repair of Pi's historical failed replies. Pi already serves the hidden
+//! Repair of Pi's historical failed replies. Pi already serves the hidden
 //! body; only the old seal and derived parts in the runner's index need changing.
 
 use super::{entries::MAX_ENTRY_BYTES, entry_codec, harness_content, Tx};
@@ -11,17 +11,20 @@ use crate::{
     sqlite_integer::{read_u64, read_usize, sql_i64},
 };
 use harness_content::{ContentAdapters, ContentLocator, ContentSources, PiFound, PiJournalFile};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Row};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc};
+
+mod online;
+pub use online::{validate_ordinals, OnlineReport, MAX_ORDINALS};
 
 const PAGE: usize = 64;
 
 #[derive(Debug)]
 pub struct Report {
     pub ordinals: Vec<u64>,
-    pub already_hidden: usize,
+    pub already_hidden: Vec<u64>,
     pub blocked: Vec<(u64, &'static str)>,
     pub part_rows: usize,
     pub history_before: u64,
@@ -35,6 +38,7 @@ pub struct Repair {
     candidates: Vec<Candidate>,
 }
 
+#[derive(PartialEq)]
 struct Candidate {
     ordinal: u64,
     mid: String,
@@ -54,6 +58,24 @@ struct Indexed {
     tag_rendered: bool,
     digest: String,
     semantic: String,
+}
+
+const INDEX_COLUMNS: &str = "ordinal,mid,origin,role,raw IS NULL,run_id IS NULL,tag_rendered,entry_digest,host_semantic_digest";
+
+impl Indexed {
+    fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            ordinal: read_u64(r, 0)?,
+            mid: r.get(1)?,
+            origin: r.get(2)?,
+            role: r.get(3)?,
+            no_raw: r.get(4)?,
+            no_run: r.get(5)?,
+            tag_rendered: r.get(6)?,
+            digest: r.get(7)?,
+            semantic: r.get(8)?,
+        })
+    }
 }
 
 fn refused(reason: impl Into<String>) -> rusqlite::Error {
@@ -78,33 +100,33 @@ impl Repair {
     }
 
     fn inspect_tx(tx: &Tx<'_>, adapters: &dyn ContentAdapters) -> rusqlite::Result<Self> {
-        let record = tx
-            .session::<SessionRecord>()?
-            .ok_or_else(|| refused("session not found"))?;
-        if record.harness != "pi" || record.expired_at.is_some() {
-            return Err(refused("session must be an unexpired Pi session"));
-        }
-        let Some(ContentLocator::Pi { file, session }) = tx.content_locator()? else {
-            return Err(refused("session has no Pi journal locator"));
-        };
-        if record.session != session || !file.is_absolute() || !file.is_file() {
-            return Err(refused("session has no matching local Pi journal"));
-        }
-
+        let (record, file, session) = pi_session(tx)?;
         let mut journal = adapters.pi_journal_file(&file, &session);
-        let (mut repair, catalog) = Self::scan(tx, &record, &mut *journal)?;
-        if repair.candidates.is_empty() {
-            return Ok(repair);
-        }
+        let mut repair = Self::scan(tx, &record, &mut *journal)?;
+        repair.check_window(tx, &record, &mut *journal)?;
+        repair.sort_blocks();
+        Ok(repair)
+    }
 
+    fn check_window(
+        &mut self,
+        tx: &Tx<'_>,
+        record: &SessionRecord,
+        journal: &mut dyn PiJournalFile,
+    ) -> rusqlite::Result<()> {
+        if self.candidates.is_empty() {
+            return Ok(());
+        }
         let (views, outbox) = compaction_state(tx)?;
         let cut = if record.compaction.is_some() {
-            window_cut(tx, &record.lineage, &views, &mut *journal)?
+            window_cut(tx, &record.lineage, &views, journal)?
         } else {
             None
         };
-        repair.window_start = cut.map_or(catalog.first_ordinal, |at| at + 1);
-        for row in &repair.candidates {
+        if let Some(at) = cut {
+            self.window_start = at + 1;
+        }
+        for row in &self.candidates {
             let reason = if cut.is_none_or(|cut| row.ordinal >= cut) {
                 Some("reply is in the current window or is its cut")
             } else if outbox.tracks_entry(&row.mid) {
@@ -113,55 +135,66 @@ impl Repair {
                 None
             };
             if let Some(reason) = reason {
-                repair.report.blocked.push((row.ordinal, reason));
+                self.report.blocked.push((row.ordinal, reason));
             }
         }
-        repair
-            .report
+        Ok(())
+    }
+
+    fn sort_blocks(&mut self) {
+        self.report
             .blocked
             .sort_unstable_by_key(|(ordinal, _)| *ordinal);
-        Ok(repair)
+    }
+
+    fn empty(record: &SessionRecord, first_ordinal: u64) -> Self {
+        Self {
+            report: Report {
+                ordinals: Vec::new(),
+                already_hidden: Vec::new(),
+                blocked: Vec::new(),
+                part_rows: 0,
+                history_before: record.history_version,
+                history_after: record.history_version,
+            },
+            lineage: record.lineage.clone(),
+            window_start: first_ordinal,
+            candidates: Vec::new(),
+        }
+    }
+
+    fn select(&mut self, ordinal: u64, selection: Selection) {
+        match selection {
+            Selection::Unrelated => {}
+            Selection::AlreadyHidden => self.report.already_hidden.push(ordinal),
+            Selection::Blocked(reason) => self.report.blocked.push((ordinal, reason)),
+            Selection::Repair(candidate) => {
+                self.report.ordinals.push(ordinal);
+                self.report.part_rows += candidate.part_rows;
+                self.candidates.push(candidate);
+            }
+        }
     }
 
     fn scan(
         tx: &Tx<'_>,
         record: &SessionRecord,
         journal: &mut dyn PiJournalFile,
-    ) -> rusqlite::Result<(Self, super::entries::Catalog)> {
+    ) -> rusqlite::Result<Self> {
         let lineage = &record.lineage;
         let catalog = tx.entry_catalog(lineage)?;
-        let mut report = Report {
-            ordinals: Vec::new(),
-            already_hidden: 0,
-            blocked: Vec::new(),
-            part_rows: 0,
-            history_before: record.history_version,
-            history_after: record.history_version,
-        };
-        let mut candidates = Vec::new();
-        let mut query = tx.tx.prepare(
-            "SELECT ordinal,mid,origin,role,raw IS NULL,run_id IS NULL,tag_rendered,entry_digest,host_semantic_digest
+        let mut repair = Self::empty(record, catalog.first_ordinal);
+        let mut query = tx.tx.prepare(&format!(
+            "SELECT {INDEX_COLUMNS}
              FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3
              ORDER BY ordinal LIMIT ?4",
-        )?;
+        ))?;
         let mut start = catalog.first_ordinal;
         while start < catalog.end {
             let rows = query
                 .query_map(
                     params![tx.session_ref, lineage, sql_i64(start)?, PAGE as i64],
-                    |r| {
-                        Ok(Indexed {
-                            ordinal: read_u64(r, 0)?,
-                            mid: r.get(1)?,
-                            origin: r.get(2)?,
-                            role: r.get(3)?,
-                            no_raw: r.get(4)?,
-                            no_run: r.get(5)?,
-                            tag_rendered: r.get(6)?,
-                            digest: r.get(7)?,
-                            semantic: r.get(8)?,
-                        })
-                    },
+                    Indexed::read,
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             if rows.is_empty() {
@@ -177,27 +210,10 @@ impl Repair {
                 let Some(found) = found.remove(&row.mid) else {
                     continue;
                 };
-                match candidate(tx, lineage, &row, found)? {
-                    Selection::Unrelated => {}
-                    Selection::AlreadyHidden => report.already_hidden += 1,
-                    Selection::Blocked(reason) => report.blocked.push((row.ordinal, reason)),
-                    Selection::Repair(candidate) => {
-                        report.ordinals.push(row.ordinal);
-                        report.part_rows += candidate.part_rows;
-                        candidates.push(candidate);
-                    }
-                }
+                repair.select(row.ordinal, candidate(tx, lineage, &row, found)?);
             }
         }
-        Ok((
-            Self {
-                report,
-                lineage: lineage.clone(),
-                window_start: catalog.first_ordinal,
-                candidates,
-            },
-            catalog,
-        ))
+        Ok(repair)
     }
 
     /// Apply under the caller's store lease. Verification uses the normal body reader
@@ -236,7 +252,8 @@ impl Repair {
             {
                 return Err(refused("repair selection changed; run the check again"));
             }
-            current.rewrite(&tx)?;
+            current.rewrite(&tx, crate::now().0)?;
+            quick_check(&tx)?;
             Ok(current.report)
         });
         let closed = high_water.close();
@@ -245,7 +262,7 @@ impl Repair {
         Ok(report)
     }
 
-    fn rewrite(&mut self, tx: &Tx<'_>) -> rusqlite::Result<()> {
+    fn rewrite(&mut self, tx: &Tx<'_>, now: u64) -> rusqlite::Result<()> {
         let line = &self.lineage;
         let before_window = window_hash(tx, line, self.window_start)?;
         let codec = entry_codec::for_harness("pi")?;
@@ -292,18 +309,11 @@ impl Repair {
         }
         // The sealed body catches up to Pi's existing journal; this is not a new edit
         // for the compaction provider. Its summaries still refer to the same history.
-        if !tx.raise_history_version(crate::now().0)? {
+        if !tx.raise_history_version(now)? {
             return Err(refused("could not raise the session's history version"));
         }
         if window_hash(tx, line, self.window_start)? != before_window {
             return Err(refused("the current window's served bytes changed"));
-        }
-        let mut stmt = tx.tx.prepare("PRAGMA quick_check")?;
-        let check = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if check != ["ok"] {
-            return Err(refused(format!("quick_check failed: {}", check.join("; "))));
         }
         self.report.history_after = tx
             .session::<SessionRecord>()?
@@ -311,6 +321,33 @@ impl Repair {
             .history_version;
         Ok(())
     }
+}
+
+fn quick_check(tx: &Tx<'_>) -> rusqlite::Result<()> {
+    let mut stmt = tx.tx.prepare("PRAGMA quick_check")?;
+    let check = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if check != ["ok"] {
+        return Err(refused(format!("quick_check failed: {}", check.join("; "))));
+    }
+    Ok(())
+}
+
+fn pi_session(tx: &Tx<'_>) -> rusqlite::Result<(SessionRecord, std::path::PathBuf, String)> {
+    let record = tx
+        .session::<SessionRecord>()?
+        .ok_or_else(|| refused("session not found"))?;
+    if record.harness != "pi" || record.expired_at.is_some() {
+        return Err(refused("session must be an unexpired Pi session"));
+    }
+    let Some(ContentLocator::Pi { file, session }) = tx.content_locator()? else {
+        return Err(refused("session has no Pi journal locator"));
+    };
+    if record.session != session || !file.is_absolute() || !file.is_file() {
+        return Err(refused("session has no matching local Pi journal"));
+    }
+    Ok((record, file, session))
 }
 
 enum Selection {
