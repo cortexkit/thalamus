@@ -137,6 +137,36 @@ fn restart(f: &mut Fixture) {
     f.runner.set_harness_move_root(f._dir.path().to_path_buf());
 }
 
+/// A live call row left on a run that has ended doesn't hold the chat busy: an ended
+/// run has no call in flight, even when its reply was never taken in.
+#[tokio::test]
+async fn app_harness_move_freeze_ignores_a_live_call_left_on_an_ended_run() {
+    let (f, owner, request) = app_source(true).await;
+    let reference = &request.session_ref;
+    f.observe(reference).await;
+    let run: String = f
+        .store
+        .with_conn_fenced(|tx| {
+            tx.query_row(
+                "SELECT run_id FROM harness_runner_run WHERE session_ref=?1
+                 AND json_extract(summary,'$.state')='completed' LIMIT 1",
+                [reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO harness_runner_live_call(session_ref,run_id,native_mid,position,tool_call_id,record)
+                 VALUES (?1,?2,'msg_never_stored',0,'call_old','{}')",
+                rusqlite::params![reference, run],
+            )
+        })
+        .unwrap();
+    freeze(&f, &owner, false, "").await;
+}
+
 #[tokio::test]
 async fn app_harness_move_freeze_drains_already_accepted_sends() {
     let (mut f, owner, request) = app_source(true).await;

@@ -783,27 +783,35 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Earlier Pi event intake could recreate live rows after indexing their replies.
-    /// Remove only redundant rows on ended runs; an active run or an unstored reply
+    /// A host's intake could leave a live row behind once its reply was indexed: Pi's
+    /// event intake recreated them, and an OpenCode 2 reply taken in by a later pass kept
+    /// them. Remove only redundant rows on ended runs; an active run or an unstored reply
     /// may still need its live row.
-    pub(in crate::runner) fn prune_stored_pi_live_calls(&self) -> rusqlite::Result<()> {
+    pub(in crate::runner) fn prune_stored_live_calls(&self) -> rusqlite::Result<()> {
         self.tx.execute(
-            "DELETE FROM harness_runner_live_call WHERE session_ref=?1
-             AND EXISTS (SELECT 1 FROM harness_runner_run r WHERE r.session_ref=?1
-                         AND r.run_id=harness_runner_live_call.run_id
-                         AND json_extract(r.summary,'$.state') IN ('completed','interrupted',
-                             'cancelled','error','max_steps','context_ceiling','retracted'))
-             AND EXISTS (SELECT 1 FROM harness_runner_message_index m WHERE m.session_ref=?1
-                         AND m.mid=harness_runner_live_call.native_mid)",
+            &format!(
+                "DELETE FROM harness_runner_live_call WHERE session_ref=?1
+                 AND EXISTS (SELECT 1 FROM harness_runner_run r WHERE r.session_ref=?1
+                             AND r.run_id=harness_runner_live_call.run_id
+                             AND json_extract(r.summary,'$.state') IN ({ENDED_RUN_STATES}))
+                 AND EXISTS (SELECT 1 FROM harness_runner_message_index m WHERE m.session_ref=?1
+                             AND m.mid=harness_runner_live_call.native_mid)"
+            ),
             [self.session_ref],
         )?;
         Ok(())
     }
 
-    /// Whether any source is still in flight for a run boundary: a live tool call.
+    /// Whether any source is still in flight for a run boundary: a live tool call of a
+    /// run that hasn't ended. A row left on an ended run is no call in flight, whether
+    /// or not its reply was ever taken in.
     pub(crate) fn sources_in_flight(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM harness_runner_live_call WHERE session_ref=?1)",
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_live_call l WHERE l.session_ref=?1
+                 AND {})",
+                live_call_run_open()
+            ),
             [self.session_ref],
             |row| row.get(0),
         )
@@ -1999,4 +2007,17 @@ mod interrupt_delivery_tests {
             Some("the-stop".to_owned())
         );
     }
+}
+
+/// The run states in which no call of the run can still be running, as an SQL list.
+pub(crate) const ENDED_RUN_STATES: &str =
+    "'completed','interrupted','cancelled','error','max_steps','context_ceiling','retracted'";
+
+/// An SQL condition, on a `harness_runner_live_call` row aliased `l`, that holds unless
+/// the row's run has ended ([`ENDED_RUN_STATES`]).
+pub(crate) fn live_call_run_open() -> String {
+    format!(
+        "NOT EXISTS(SELECT 1 FROM harness_runner_run r WHERE r.session_ref=l.session_ref
+         AND r.run_id=l.run_id AND json_extract(r.summary,'$.state') IN ({ENDED_RUN_STATES}))"
+    )
 }

@@ -179,10 +179,8 @@ impl Runner {
         session = self
             .repair_restored(session_ref, session, &mut _guard)
             .await?;
-        if session.harness == crate::runner::host::PI {
-            self.store
-                .write(session_ref, |tx| tx.prune_stored_pi_live_calls())?;
-        }
+        self.store
+            .write(session_ref, |tx| tx.prune_stored_live_calls())?;
         if session.expired_at.is_some() || self.expiry(session_ref, &session).is_some() {
             // Send, sweep and recovery share the send gate so only one of them
             // withdraws calls while expiry releases the session lock.

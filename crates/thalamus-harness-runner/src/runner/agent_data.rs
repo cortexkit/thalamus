@@ -996,7 +996,7 @@ pub(super) fn durable_reason(
     session: &str,
 ) -> rusqlite::Result<(Option<BusyReason>, Option<String>)> {
     let (reason, run_id): (u8, Option<String>) = conn.query_row(
-        "WITH current_run AS (
+        &format!("WITH current_run AS (
             SELECT run_id FROM harness_runner_run WHERE session_ref=?1
               AND json_extract(summary,'$.state') IN ('active','pending')
             ORDER BY json_extract(summary,'$.state')='active' DESC, seq LIMIT 1
@@ -1008,7 +1008,7 @@ pub(super) fn durable_reason(
         )
          SELECT CASE
             WHEN EXISTS(SELECT 1 FROM harness_runner_tool_call WHERE session_ref=?1 AND state IN ('dispatched','held'))
-              OR EXISTS(SELECT 1 FROM harness_runner_live_call WHERE session_ref=?1)
+              OR EXISTS(SELECT 1 FROM harness_runner_live_call l WHERE l.session_ref=?1 AND {live_call_run_open})
               OR EXISTS(SELECT 1 FROM harness_runner_native_pending WHERE session_ref=?1)
               OR EXISTS(SELECT 1 FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending') THEN 1
             WHEN EXISTS(SELECT 1 FROM current_run) OR EXISTS(SELECT 1 FROM current_fork) THEN 2
@@ -1016,6 +1016,8 @@ pub(super) fn durable_reason(
                AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)) THEN 3
             WHEN EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL) THEN 4
             ELSE 0 END, COALESCE((SELECT run_id FROM current_run), (SELECT run_id FROM current_fork))",
+            live_call_run_open = super::store::records::live_call_run_open()
+        ),
         [session], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let reason = match reason {
