@@ -632,8 +632,21 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
         "the file grew {} times, {rewrites} of them rewriting",
         cuts.len()
     );
+    // Each cut extends the one before, so the file only grows by appended lines, as
+    // Claude Code writes it. Rewriting it whole would let the host's timed background
+    // pass read it truncated, which no session file ever is, and read back further
+    // into the index than this test allows.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&rig.file)
+        .unwrap();
+    let mut written = 0;
     for text in &cuts {
-        std::fs::write(&rig.file, text).unwrap();
+        use std::io::Write as _;
+        file.write_all(&text.as_bytes()[written..]).unwrap();
+        file.flush().unwrap();
+        written = text.len();
         rig.catch_up().await;
     }
     // Read before the check below, which reads the whole index itself.
