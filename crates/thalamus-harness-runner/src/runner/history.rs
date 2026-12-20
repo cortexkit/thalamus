@@ -1229,7 +1229,18 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::to_value(&beside.tool_times).unwrap(),
-            json!(facts)
+            // Plan calls also carry the plan's name, as live frames name them; the agent's
+            // own tool keeps its stored name, so it carries none.
+            json!(facts
+                .iter()
+                .map(|fact| {
+                    let mut fact = fact.clone();
+                    if fact["tool_call_id"] != "native" {
+                        fact["name"] = json!("echo");
+                    }
+                    fact
+                })
+                .collect::<Vec<_>>())
         );
 
         let entry = HistoryEntry::new(2, "step-1", 1, message);
