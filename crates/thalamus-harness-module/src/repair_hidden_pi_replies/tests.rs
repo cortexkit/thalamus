@@ -19,6 +19,8 @@ use thalamus_harness_runner::runner::{
     Runner,
 };
 
+mod online;
+
 const OLD: usize = 1;
 const SEALED: usize = 2;
 const CUT: usize = 3;
@@ -36,6 +38,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> (Self, Rig) {
+        Self::with_second_stale(false).await
+    }
+
+    async fn with_second_stale(second_stale: bool) -> (Self, Rig) {
         let original = vec![
             pi_row(0, 1000, json!({"role":"user","content":"first prompt"})),
             error_reply(OLD),
@@ -44,7 +50,9 @@ impl Fixture {
             pi_row(TAIL, 5000, json!({"role":"user","content":"after the cut"})),
         ];
         let mut host_rows = original.clone();
-        host_rows[SEALED] = hidden(&original[SEALED]);
+        if !second_stale {
+            host_rows[SEALED] = hidden(&original[SEALED]);
+        }
         crate::runner_assembly::use_for_stand_in();
         let rig = Rig::new(Shape::Pi, host_rows.clone()).await;
         let mut record = rig.runner.session(&rig.key).unwrap().unwrap();
@@ -180,6 +188,32 @@ impl Fixture {
             .execute_batch(sql)
             .unwrap();
     }
+
+    fn live_runner(&self, rig: &Rig) -> (Arc<Runner>, Arc<thalamus_high_water::HighWater>) {
+        let (db, ledger) = crate::tests::open(&self.path());
+        let high_water = ledger.lock().unwrap().high_water().unwrap();
+        let hosts = [("pi".to_owned(), rig.host.clone() as Arc<dyn Host>)].into();
+        let runner = Runner::with_hosts_and_clock(
+            db.clone(),
+            high_water.clone(),
+            ledger,
+            hosts,
+            None,
+            Arc::new(|| 10_000_000),
+        )
+        .unwrap();
+        attach_to_runner(&runner, &db, &rig.mc);
+        (runner, high_water)
+    }
+
+    fn count(&self, table: &str) -> u64 {
+        open_read_only(&self.path())
+            .unwrap()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+                read_u64(r, 0)
+            })
+            .unwrap()
+    }
 }
 
 fn error_reply(n: usize) -> Value {
@@ -218,7 +252,7 @@ async fn repair_hidden_pi_leaves_a_reply_already_indexed_hidden() {
     let (f, _) = Fixture::new().await;
     f.hide_old();
     f.sql("UPDATE harness_runner_entry SET tag_rendered=1 WHERE ordinal=3");
-    assert_eq!(f.inspect().report().already_hidden, 1);
+    assert_eq!(f.inspect().report().already_hidden, [SEALED as u64 + 1]);
     let read = |conn: &Connection| {
         conn.query_row(
         "SELECT entry_digest,host_semantic_digest,raw_bytes FROM harness_runner_entry WHERE ordinal=?1",
@@ -228,7 +262,10 @@ async fn repair_hidden_pi_leaves_a_reply_already_indexed_hidden() {
     let before = read(&open_read_only(&f.path()).unwrap());
     f.run(true);
     assert_eq!(read(&open_read_only(&f.path()).unwrap()), before);
-    assert_eq!(f.inspect().report().already_hidden, 2);
+    assert_eq!(
+        f.inspect().report().already_hidden,
+        [OLD_ORDINAL, SEALED as u64 + 1]
+    );
 }
 
 #[tokio::test]
@@ -243,7 +280,7 @@ async fn repair_hidden_pi_mismatching_pre_hide_digest_blocks_all_writes() {
         .contains("blocked ordinal 2: stored digests do not match the pre-hide reply"));
     let plan = f.inspect();
     assert_eq!(plan.report().history_before, VERSION);
-    assert_eq!(plan.report().already_hidden, 1);
+    assert_eq!(plan.report().already_hidden, [SEALED as u64 + 1]);
 }
 
 #[tokio::test]
@@ -259,13 +296,15 @@ async fn repair_hidden_pi_dry_run_changes_no_store_bytes() {
         .map(|path| std::fs::read(path).unwrap_or_default())
     };
     let before = snapshot();
-    let parsed = parse(vec![
+    let Command::Offline(parsed) = parse(vec![
         "--data".into(),
         f.dir.path().into(),
         "--session".into(),
         f.key.clone().into(),
     ])
-    .unwrap();
+    .unwrap() else {
+        panic!("expected offline mode")
+    };
     let mut out = Vec::new();
     repair(&parsed, &mut out).unwrap();
     assert!(
@@ -459,25 +498,18 @@ async fn repair_hidden_pi_blocks_a_cut_reply_and_a_tracked_provider_cursor() {
 
 #[tokio::test]
 async fn repair_hidden_pi_next_notice_leaves_the_provider_view_and_render_unchanged() {
+    next_notice_leaves_the_provider_view_and_render_unchanged(false).await;
+}
+
+#[tokio::test]
+async fn repair_hidden_pi_online_next_notice_leaves_the_provider_view_and_render_unchanged() {
+    next_notice_leaves_the_provider_view_and_render_unchanged(true).await;
+}
+
+async fn next_notice_leaves_the_provider_view_and_render_unchanged(online: bool) {
     let (f, mut rig) = Fixture::new().await;
     f.sql("DELETE FROM runner_compaction_session; DELETE FROM runner_part_number");
-    let reopen = |rig: &Rig| {
-        let (db, ledger) = crate::tests::open(&f.path());
-        let high_water = ledger.lock().unwrap().high_water().unwrap();
-        let hosts = [("pi".to_owned(), rig.host.clone() as Arc<dyn Host>)].into();
-        let runner = Runner::with_hosts_and_clock(
-            db.clone(),
-            high_water.clone(),
-            ledger,
-            hosts,
-            None,
-            Arc::new(|| 10_000_000),
-        )
-        .unwrap();
-        attach_to_runner(&runner, &db, &rig.mc);
-        (runner, high_water)
-    };
-    let (runner, high_water) = reopen(&rig);
+    let (runner, high_water) = f.live_runner(&rig);
     let original_runner = std::mem::replace(&mut rig.runner, runner);
     rig.mc.unrecorded.store(false, Ordering::Relaxed);
     rig.set_up("system", "[]").await;
@@ -487,29 +519,30 @@ async fn repair_hidden_pi_next_notice_leaves_the_provider_view_and_render_unchan
     rig.runner.compaction_notify(&f.key).await.unwrap();
     let views = |rig: &Rig| serde_json::to_value(rig.stored().views.as_ref()).unwrap();
     let before_views = views(&rig);
-    high_water.close().unwrap();
-    rig.runner = original_runner;
-    drop(high_water);
-
     f.hide_old();
     rig.host.rows.lock().unwrap()[OLD] = hidden(&f.original[OLD]);
-    f.run(true);
-    let rewrites: u64 = open_read_only(&f.path())
-        .unwrap()
-        .query_row(
-            "SELECT COUNT(*) FROM harness_runner_history_rewrite",
-            [],
-            |r| read_u64(r, 0),
-        )
-        .unwrap();
-    assert_eq!(rewrites, 0, "offline repair recorded a history rewrite");
-
     rig.mc.calls.lock().unwrap().clear();
-    rig.runner = reopen(&rig).0;
+    if online {
+        let report = online::apply(&f, &rig.runner, &[OLD_ORDINAL]).await;
+        assert_eq!(report["repaired"], json!([OLD_ORDINAL]));
+    } else {
+        high_water.close().unwrap();
+        rig.runner = original_runner;
+        drop(high_water);
+        f.run(true);
+        rig.runner = f.live_runner(&rig).0;
+    }
+    assert_eq!(
+        f.count("harness_runner_history_rewrite"),
+        0,
+        "repair recorded a history rewrite"
+    );
     assert_eq!(views(&rig), before_views);
-    // A restarted runner must set up its provider again before it can send a notice.
     let after = rig.step("system", "[]").await;
-    assert_eq!(rig.mc.calls_to("compaction.setup").len(), 1);
+    assert_eq!(
+        rig.mc.calls_to("compaction.setup").len(),
+        usize::from(!online)
+    );
     let listed = rig.host.listed.load(Ordering::Relaxed);
     rig.runner.compaction_notify(&f.key).await.unwrap();
     assert!(
@@ -517,10 +550,12 @@ async fn repair_hidden_pi_next_notice_leaves_the_provider_view_and_render_unchan
         "the notice pass did not read the active window"
     );
     let notices = rig.mc.calls_to("compaction.notice");
-    assert!(
-        !notices.is_empty(),
-        "the provider did not receive a notice after Setup"
-    );
+    if !online {
+        assert!(
+            !notices.is_empty(),
+            "the provider did not receive a notice after Setup"
+        );
+    }
     let changes = transcript_changes(&rig.mc);
     assert!(
         changes.is_empty(),

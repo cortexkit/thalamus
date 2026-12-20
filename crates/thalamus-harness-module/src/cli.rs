@@ -336,12 +336,17 @@ pub const COMMANDS: &[HelpCommand] = &[
     },
     HelpCommand {
         name: crate::repair_hidden_pi_replies::SUBCOMMAND,
-        summary: "Check or repair index rows for historical replies Pi hid after intake (offline).",
-        synopsis: &["repair-hidden-pi-replies --data <module data folder> --session <session_ref> [--apply]"],
+        summary: "Check or repair index rows for historical replies Pi hid after intake.",
+        synopsis: &[
+            "repair-hidden-pi-replies --data <module data folder> --session <session_ref> [--apply]",
+            "repair-hidden-pi-replies --connection <file> --session <session_ref> --ordinal <n> [--ordinal <n> …] [--apply]",
+        ],
         options: &[
             HelpOption { spec: "--data <module data folder>", description: "The stopped module's data folder, which holds store.db." },
+            HelpOption { spec: "--connection <file>", description: "The daemon connection file. Repair the listed ordinals while the module is running." },
             HelpOption { spec: "--session <session_ref>", description: "The runner session reference, not Pi's native id." },
-            HelpOption { spec: "--apply", description: "Write the repair. Without this flag, report what would change." },
+            HelpOption { spec: "--ordinal <n>", description: "One index ordinal to check or repair online. Repeat for up to 256 distinct ordinals." },
+            HelpOption { spec: "--apply", description: "Write the repair (requires operator confirmation online). Without this flag, report what would change." },
             HELP_FLAG,
         ],
         subcommands: &[],
