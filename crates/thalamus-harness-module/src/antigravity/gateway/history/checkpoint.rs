@@ -62,7 +62,7 @@ fn checkpoint_index(reference: &str, text: &str) -> Result<i64, String> {
 /// Read only the interval between this view's cut and the verified checkpoint.
 /// Reconstruct model-shaped items, not final results: the normal renderer still
 /// applies the current view's inserts, drops, replacements and numbering once.
-pub(crate) fn restore(
+pub(in crate::antigravity) fn restore(
     reference: &str,
     journal: &Journal,
     items: &mut Vec<Value>,
