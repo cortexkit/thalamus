@@ -432,6 +432,8 @@ impl Facts {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepPlan {
     pub plan: HostPlan,
+    /// The last excluded message of this exact view, not a later applied view.
+    pub cut: Option<String>,
     /// The version of the view the plan applies; `None` before the provider's first.
     pub view_version: Option<u64>,
     /// The render epoch the applied view was first served under: which version of the
@@ -2674,6 +2676,7 @@ impl Compaction {
         }
         Ok(StepPlan {
             plan,
+            cut: stored.views.applied.as_ref().and_then(cut_through).cloned(),
             view_version,
             render_epoch: stored.views.applied_render_epoch(),
             managed,

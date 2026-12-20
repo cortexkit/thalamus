@@ -93,6 +93,7 @@ fn antigravity_describe_declares_its_reader_groups() {
     assert!(describe.declares(groups::READ_DISPLAY_FACTS));
     assert!(describe.declares(groups::APP_READERS));
     assert!(describe.declares(groups::CALL_IDENTITY));
+    assert!(describe.declares(groups::ADOPT));
     assert!(!describe.declares(groups::SEND_IDS));
     // A head moved here is started with `harness.host_start` and adopted under its plan.
     let text = value.to_string();

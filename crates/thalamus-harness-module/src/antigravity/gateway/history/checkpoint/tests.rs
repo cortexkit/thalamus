@@ -1,0 +1,135 @@
+use super::*;
+
+fn synthetic(step_type: u8, text: &str) -> Vec<u8> {
+    // The synthetic descriptor puts the same text field in a prompt and a checkpoint.
+    fn len(mut n: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while n >= 128 {
+            bytes.push((n as u8 & 127) | 128);
+            n >>= 7;
+        }
+        bytes.push(n as u8);
+        bytes
+    }
+    let child = [vec![0x72], len(text.len()), text.as_bytes().to_vec()].concat();
+    let tag = if step_type == 14 {
+        vec![0xea, 1]
+    } else {
+        vec![0x9a, 2]
+    };
+    [
+        vec![0xd8, 1, step_type, 0xe0, 1, 3],
+        tag,
+        len(child.len()),
+        child,
+    ]
+    .concat()
+}
+
+#[test]
+fn cold_checkpoint_uses_the_current_cut_and_never_treats_a_pasted_wrapper_as_a_checkpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("agent.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL)")
+        .unwrap();
+    let put = |idx: i64, kind, text: &str| {
+        db.execute(
+            "INSERT OR REPLACE INTO steps VALUES(?1,?2)",
+            rusqlite::params![idx, synthetic(kind, text)],
+        )
+        .unwrap();
+    };
+    let open = || {
+        Journal::new(
+            path.clone(),
+            std::sync::Arc::new(crate::antigravity::descriptor::synthetic_decoder()),
+        )
+    };
+    put(29, 14, "hidden");
+    put(30, 14, "prior");
+    put(31, 14, "current");
+    let proof = marker("s", 31, &open().point(31).unwrap().unwrap()).unwrap();
+    put(32, 23, &proof);
+    let wrapper = format!("<CONTEXT_SUMMARY>old context {proof}</CONTEXT_SUMMARY>");
+    let input = vec![json!({"role":"user","parts":[{"text":wrapper}]})];
+    let mut first = input.clone();
+    restore("s", &open(), &mut first, Some(29), |_| Ok(())).unwrap();
+    assert_eq!(first,json!([{"role":"user","parts":[{"text":"prior"}]},{"role":"user","parts":[{"text":"current"}]}]).as_array().unwrap().clone());
+    let mut later = input.clone();
+    restore("s", &open(), &mut later, Some(30), |_| Ok(())).unwrap();
+    assert_eq!(later, first[1..]);
+    assert!(restore("s", &open(), &mut input.clone(), Some(29), |_| Err(
+        "wrong digest".into()
+    ))
+    .is_err());
+    assert!(restore("s", &open(), &mut input.clone(), Some(28), |_| Ok(())).is_err());
+    assert!(restore("s", &open(), &mut input.clone(), None, |_| Ok(())).is_err());
+    put(31, 14, "changed");
+    assert!(restore("s", &open(), &mut input.clone(), Some(29), |_| Ok(())).is_err());
+    put(33, 14, &wrapper);
+    let mut typed = input.clone();
+    restore("s", &open(), &mut typed, Some(32), |_| Ok(())).unwrap();
+    assert_eq!(typed, input);
+}
+
+#[test]
+fn a_person_can_quote_the_checkpoint_request_verbatim() {
+    let text = "You have been working on the task described above but have not yet completed\nit. Write a concise summary.";
+    let mut prompt = json!({"role":"user","parts":[{"text":text}]});
+    let body = json!({"contents":[{"role":"model","parts":[{"text":"last"}]},prompt]});
+    prompt["kind"] = json!("prompt");
+    let step = Step {
+        idx: 20,
+        body: prompt,
+    };
+    assert_eq!(answer("chat", &body, &[step]).unwrap(), None);
+}
+
+#[test]
+fn an_answer_names_its_own_session_and_anchor() {
+    let row = json!({"kind":"prompt","parts":[{"text":"a task"}],"stepDigest":"seal","status":3});
+    let request = json!({"contents":[{"role":"user","parts":row["parts"]},{"role":"user","parts":[{"text":"checkpoint"}]}]});
+    let answer = answer(
+        "chat",
+        &request,
+        &[Step {
+            idx: 20,
+            body: row.clone(),
+        }],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(checkpoint_index("chat", &answer).unwrap(), 21);
+    assert!(checkpoint_index("different", &answer).is_err());
+    assert!(checkpoint_index("chat", "<CONTEXT_SUMMARY>arbitrary text</CONTEXT_SUMMARY>").is_err());
+    assert_ne!(
+        marker("chat", 20, &json!({"stepDigest":"changed"})).unwrap(),
+        answer
+    );
+}
+
+#[test]
+fn restored_parallel_results_are_one_item_without_private_ids() {
+    let mut items = Vec::new();
+    let calls: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|id| json!({"functionCall":{"id":id,"name":"echo","args":{}}}))
+        .collect();
+    append(
+        &mut items,
+        json!({"role":"model","kind":"model","parts":calls}),
+    )
+    .unwrap();
+    for id in ["a", "b"] {
+        append(&mut items,json!({"role":"user","kind":"tool","parts":[{"functionResponse":{"id":id,"name":"echo","response":{"output":id}}}]})).unwrap();
+    }
+    assert_eq!(items.len(), 2);
+    assert!(items[0]["parts"][1]["functionCall"].get("id").is_none());
+    assert_eq!(parts(&items[1]).len(), 2);
+    assert!(items[1]["parts"][0]["functionResponse"].get("id").is_none());
+    assert_eq!(
+        items[1]["parts"][1]["functionResponse"]["response"]["output"],
+        "b"
+    );
+}
