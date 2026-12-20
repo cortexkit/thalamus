@@ -9,10 +9,18 @@ use std::sync::{Arc, Mutex};
 
 const MAX_IMAGE: u64 = 896 * 1024 * 1024;
 const MAX_DESCRIPTOR: usize = 1024 * 1024;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const PINNED_IMAGE_SHA256: &str =
-    "1cb441ddb6f4dd38e8c3a1e1bf1e11b9509da7a2deac5d1e9bba9de27111a608";
 pub(super) const STEP: &str = ".gemini_coder.Step";
+
+pub(super) fn pinned_linux_image(version: &str) -> Option<&'static str> {
+    match version {
+        super::PINNED_VERSION => {
+            Some("93a2c733b736b700109b4efe9455e553fd97727d69f3dd3974cda0229b899a57")
+        }
+        "1.5.32" => Some("810cd92324540c2299b72c291ff4fb10c2f688aa7cfbd4291be5ec030aec41a0"),
+        "1.5.29" => Some("1cb441ddb6f4dd38e8c3a1e1bf1e11b9509da7a2deac5d1e9bba9de27111a608"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Field<'a> {
@@ -121,9 +129,8 @@ pub(super) fn load(
     version: &str,
     expected: Option<&str>,
 ) -> Result<(String, Arc<Decoder>), String> {
-    if version != super::PINNED_VERSION {
-        return Err(format!("Antigravity version {version} is not supported"));
-    }
+    let pinned_linux_image = pinned_linux_image(version)
+        .ok_or_else(|| format!("Antigravity version {version} is not supported"))?;
     if let Some(expected) = expected {
         let key = (version.to_owned(), expected.to_owned());
         if let Some(decoder) = DECODERS
@@ -144,8 +151,7 @@ pub(super) fn load(
         return Err("Antigravity executable exceeds the size limit".into());
     }
     let hash = format!("{:x}", Sha256::digest(&binary));
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if hash != PINNED_IMAGE_SHA256 {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) && hash != pinned_linux_image {
         return Err("Antigravity executable does not match the pinned Linux x64 release".into());
     }
     if expected.is_some_and(|expected| expected != hash) {

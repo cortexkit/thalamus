@@ -160,16 +160,20 @@ fn installed_hosts_use_defaults_without_creating_a_user_file() {
 }
 
 #[test]
-fn antigravity_requires_both_configuration_switches_and_the_pinned_release() {
+fn antigravity_requires_both_configuration_switches_and_an_accepted_release() {
     let exe = std::env::current_exe().unwrap();
     let mut card = json!({"format":2,"antigravity":{
         "enabled":true,"version":"1.5.29","executable":exe,
     }});
     assert!(resolve(&card, Settings::default()).antigravity.is_none());
     let settings = crate::settings::parse(r#"{"antigravity":{"enabled":true}}"#).unwrap();
-    let launch = resolve(&card, settings.clone()).antigravity.unwrap();
-    assert_eq!(launch.executable, exe);
-    assert!(launch.gateway);
+    for version in ["1.5.29", "1.5.32", "1.6.1"] {
+        card["antigravity"]["version"] = json!(version);
+        let launch = resolve(&card, settings.clone()).antigravity.unwrap();
+        assert_eq!(launch.executable, exe);
+        assert_eq!(launch.version, version);
+        assert!(launch.gateway);
+    }
     card["antigravity"]["enabled"] = json!(false);
     assert!(resolve(&card, settings).antigravity.is_none());
     card["antigravity"]["version"] = json!("1.5.30");

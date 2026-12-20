@@ -894,8 +894,12 @@ impl super::Render for HistoryRender {
         self.compaction.hold_submit_request(session, body).await
     }
 
-    async fn forwarding(&self, session: &super::Session) {
-        self.compaction.forwarding(session).await;
+    async fn forwarding(&self, session: &super::Session) -> Option<u64> {
+        self.compaction.forwarding(session).await
+    }
+
+    async fn forwarded(&self, session: &super::Session, generation: u64, body: &Value) {
+        self.compaction.forwarded(session, generation, body).await;
     }
 
     async fn render(

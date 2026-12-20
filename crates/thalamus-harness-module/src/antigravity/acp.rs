@@ -61,10 +61,11 @@ impl Connection {
     pub async fn open(
         &self,
         cwd: &Path,
+        version: &str,
         auth: Auth<'_>,
         native: Option<uuid::Uuid>,
     ) -> Result<uuid::Uuid, String> {
-        tokio::time::timeout(STARTUP, self.open_inner(cwd, auth, native))
+        tokio::time::timeout(STARTUP, self.open_inner(cwd, version, auth, native))
             .await
             .map_err(|_| "Antigravity ACP startup timed out".to_owned())?
     }
@@ -72,6 +73,7 @@ impl Connection {
     async fn open_inner(
         &self,
         cwd: &Path,
+        version: &str,
         auth: Auth<'_>,
         native: Option<uuid::Uuid>,
     ) -> Result<uuid::Uuid, String> {
@@ -91,7 +93,7 @@ impl Connection {
                 |_| {},
             )
             .await?;
-        if hello["protocolVersion"] != 1 || hello["agentInfo"]["version"] != super::PINNED_VERSION {
+        if hello["protocolVersion"] != 1 || hello["agentInfo"]["version"] != version {
             return Err("Antigravity ACP version is not supported".into());
         }
         let credentials = match auth {
@@ -277,6 +279,33 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn antigravity_acp_rejects_a_release_other_than_the_configured_one() {
+        let mut fake = tokio::process::Command::new("python3");
+        fake.args(["-c", r#"
+import json, sys
+request = json.loads(sys.stdin.readline())
+assert request['method'] == 'initialize'
+print(json.dumps({'jsonrpc':'2.0', 'id':request['id'], 'result':{'protocolVersion':1, 'agentInfo':{'version':'1.5.29'}, 'authMethods':[{'id':'oauth-personal'}]}}), flush=True)
+assert not sys.stdin.readline(), 'must not authenticate a mismatched release'
+"#])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true);
+        let mut child = fake.spawn().unwrap();
+        let client = Connection::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let error = client
+            .open(
+                Path::new("/private/workspace"),
+                "1.6.1",
+                Auth::OauthPersonal,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Antigravity ACP version is not supported");
+        client.close().await;
+        assert!(child.wait().await.unwrap().success());
+    }
+
+    #[tokio::test]
     async fn antigravity_fallback_authenticates_to_a_native_stand_in_without_gateway_metadata() {
         // The stand-in asserts what reaches the native auth method. It has no network
         // or credential code and deliberately does not advertise gateway auth.
@@ -297,7 +326,12 @@ assert session == {'cwd':'/private/workspace', 'mcpServers':[]}
         let mut child = fake.spawn().unwrap();
         let client = Connection::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let opened = client
-            .open(Path::new("/private/workspace"), Auth::OauthPersonal, None)
+            .open(
+                Path::new("/private/workspace"),
+                "1.5.29",
+                Auth::OauthPersonal,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(opened.to_string(), "11111111-1111-4111-8111-111111111111");

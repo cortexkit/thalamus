@@ -17,7 +17,11 @@ mod tools;
 
 pub use crate::runner::host::ANTIGRAVITY as HARNESS;
 
-pub const PINNED_VERSION: &str = "1.5.29";
+pub const PINNED_VERSION: &str = "1.6.1";
+
+pub(crate) fn supports_version(version: &str) -> bool {
+    descriptor::pinned_linux_image(version).is_some()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {

@@ -122,7 +122,9 @@ impl Rig {
             .with_test_writer()
             .try_init();
         let path = std::env::var_os("THALAMUS_ANTIGRAVITY_BIN")
-            .expect("set THALAMUS_ANTIGRAVITY_BIN to Antigravity 1.5.29");
+            .expect("set THALAMUS_ANTIGRAVITY_BIN to a pinned Antigravity executable");
+        let version = std::env::var("THALAMUS_ANTIGRAVITY_VERSION")
+            .unwrap_or_else(|_| crate::antigravity::PINNED_VERSION.into());
         assert!(
             std::env::var_os("THALAMUS_TEST_HOLDER_IMAGE").is_some(),
             "set the module image for the PreToolUse hook"
@@ -176,7 +178,7 @@ impl Rig {
             payer,
             config: Config {
                 executable: PathBuf::from(path).canonicalize().unwrap(),
-                version: crate::antigravity::PINNED_VERSION.into(),
+                version,
                 gateway: true,
             },
         }
@@ -463,7 +465,7 @@ async fn real_antigravity_structured_final_text_uses_the_stored_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_reports_a_suspended_login_to_the_vault() {
     check_terminal_refusal(
         "ANTIGRAVITY_TOS_VIOLATION",
@@ -477,7 +479,7 @@ async fn real_antigravity_reports_a_suspended_login_to_the_vault() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_ends_a_quota_limited_run() {
     check_terminal_refusal(
         "ANTIGRAVITY_QUOTA_EXHAUSTED",
@@ -491,7 +493,7 @@ async fn real_antigravity_ends_a_quota_limited_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_keeps_the_landing_before_a_quota_refusal() {
     check_terminal_refusal(
         "ANTIGRAVITY_TOOL_THEN_QUOTA",
@@ -648,7 +650,7 @@ async fn check_terminal_refusal(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_offers_an_object_without_properties_as_a_no_argument_tool() {
     let rig = Rig::new();
     let mut plan = plan();
@@ -693,7 +695,7 @@ async fn real_antigravity_offers_an_object_without_properties_as_a_no_argument_t
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
     let rig = Rig::new();
     let module = rig.start().await;
@@ -791,7 +793,7 @@ async fn real_antigravity_seals_workspace_and_indexes_hook_and_tool_results() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_tool_result_sends_only_model_facing_content() {
     const MODEL_TEXT: &str = "MODEL_FACING_ECHO_TEXT";
     const CODE_ONLY: &str = "CODE_PROGRAM_ONLY_STRUCTURED_CONTENT";
@@ -913,7 +915,7 @@ async fn real_antigravity_delivers_a_300_second_mcp_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_records_chat_reader_pages() {
     const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
     let rig = Rig::new();
@@ -1080,7 +1082,7 @@ async fn real_antigravity_records_chat_reader_pages() {
 /// the owner sees, but may not send, and a module the plan doesn't name is refused
 /// `scope_owner_mismatch` on every read without learning who owns the session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_admits_plan_named_readers() {
     const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
     const READER: &str = "occipital";
@@ -1274,7 +1276,7 @@ fn assert_replayed_tool_parts(replay: &Value, journal: &[(i64, Value)]) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_resume_reseals_the_rewritten_newest_step() {
     let rig = Rig::new();
     let module = rig.start().await;
@@ -1417,7 +1419,7 @@ async fn real_antigravity_resume_reseals_the_rewritten_newest_step() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_holds_a_second_send_interrupts_and_resumes_after_restart() {
     let rig = Rig::new();
     let module = rig.start().await;
@@ -1549,7 +1551,7 @@ fn planners_from(rig: &Rig, from: usize) -> Vec<Value> {
 /// the view's output, and every other item keeps its bytes, the reply's signed calls
 /// included. The next request starts with the same items, so the prompt cache holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_renders_planner_requests_from_the_compaction_view() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
@@ -1691,7 +1693,7 @@ async fn real_antigravity_renders_planner_requests_from_the_compaction_view() {
 /// host stores the step only once the agent has finished writing it, so the session's
 /// history version holds and a live subscriber follows the whole turn without a gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_keeps_history_while_a_tool_turn_streams() {
     // The stand-in pauses in the middle of both replies of this prompt.
     const PROMPT: &str = "ANTIGRAVITY_STREAMED_TOOL: Please echo the streamed text.";
@@ -1789,7 +1791,7 @@ async fn real_antigravity_keeps_history_while_a_tool_turn_streams() {
 /// journal row, its stored digest is unchanged, and the history version holds. Antigravity
 /// declares `call_identity`, so its tool time carries that key and the call's schema pin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_reads_a_plan_call_with_its_attribution() {
     use cortexkit_role_llm_runner::display::{self, DisplayPart};
     const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
@@ -1957,7 +1959,7 @@ async fn real_antigravity_reads_a_plan_call_with_its_attribution() {
 /// (`cut_case_reply`). Antigravity has no measured limit of its own for failed results,
 /// so both take the shared limits. One stage only: the case ends with the first turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3; records the cut sample sets"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3; records the cut sample sets"]
 async fn real_antigravity_records_the_cut_sample_sets() {
     use crate::runner::test_fakes::{cut_case_reply, record_cut_pages};
     const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";

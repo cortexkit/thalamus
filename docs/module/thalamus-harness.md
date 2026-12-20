@@ -116,7 +116,9 @@ Claude Code sessions stop on every module restart and start again on their sessi
 
 ### Antigravity
 
-Antigravity 1.5.29 runs as a session-scoped agent over the Agent Client Protocol (ACP). The module's gateway builds model requests from the session's compacted context and forwards them to Google's Cloud Code backend. The module serves the tools approved for the session over the Model Context Protocol (MCP). Antigravity is disabled by default and starts only when both the deployment and its `enabled` setting enable it. Native sign-in is not available.
+Antigravity runs as a session-scoped agent over the Agent Client Protocol (ACP). The deployment pin is the publisher's Antigravity CLI 1.6.1. The module also accepts the ACP registry's 1.5.32 and the previous pin, 1.5.29, for rollback. The module's gateway builds model requests from the session's compacted context and forwards them to Google's Cloud Code backend. The module serves the tools approved for the session over the Model Context Protocol (MCP). For the plan in effect, `session.plan_view` lists those tools in the order they appeared in the latest forwarded planner request, when one is available. Antigravity is disabled by default and starts only when both the deployment and its `enabled` setting enable it. Native sign-in is not available.
+
+When running the offline agent tests with a build other than 1.6.1, set `THALAMUS_ANTIGRAVITY_VERSION` alongside `THALAMUS_ANTIGRAVITY_BIN` to select the matching pin.
 
 ### Linux, macOS and Windows
 

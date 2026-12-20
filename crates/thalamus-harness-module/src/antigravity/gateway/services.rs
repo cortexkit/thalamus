@@ -140,5 +140,10 @@ pub trait Compaction: Send + Sync {
     /// A planner request rendered under the plan in effect is about to be forwarded:
     /// the newest step the session's plan view names (`session.plan_view`'s
     /// `newest_step`).
-    async fn forwarding(&self, _session: &Session) {}
+    async fn forwarding(&self, _session: &Session) -> Option<u64> {
+        None
+    }
+
+    /// The upstream answered a planner request. Keep the order the model received.
+    async fn forwarded(&self, _session: &Session, _generation: u64, _body: &serde_json::Value) {}
 }

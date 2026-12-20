@@ -483,12 +483,17 @@ impl Compaction for HistoryPort {
         }
     }
 
-    async fn forwarding(&self, session: &Session) {
-        let Some(runner) = self.runner.upgrade() else {
-            return;
-        };
-        if let Ok(Some(record)) = runner.session(&session.session_ref) {
-            runner.request_handed(&session.session_ref, record.baseline.applied_generation);
+    async fn forwarding(&self, session: &Session) -> Option<u64> {
+        let runner = self.runner.upgrade()?;
+        let record = runner.session(&session.session_ref).ok()??;
+        let generation = record.baseline.applied_generation;
+        runner.request_handed(&session.session_ref, generation);
+        Some(generation)
+    }
+
+    async fn forwarded(&self, session: &Session, generation: u64, body: &serde_json::Value) {
+        if let Some(host) = self.host.upgrade() {
+            host.record_tool_order(&session.session_ref, generation, body);
         }
     }
 }

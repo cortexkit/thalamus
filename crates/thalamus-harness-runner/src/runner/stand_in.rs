@@ -444,6 +444,21 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    fn plan_view_tool_order(
+        &self,
+        runner: &super::Runner,
+        reference: &str,
+        session: &super::SessionRecord,
+    ) -> Result<Option<Vec<String>>, super::Refusal> {
+        if session.harness == host::PI {
+            runner
+                .installed_tool_order(reference, session.baseline.applied_generation)
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn retirement_reader_ready(
         &self,
         _runner: &Runner,

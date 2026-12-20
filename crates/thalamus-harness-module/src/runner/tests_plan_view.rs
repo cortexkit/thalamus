@@ -110,11 +110,10 @@ fn providers(view: &Value) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
-async fn pi_view_uses_the_reported_order_and_requires_the_exact_tool_set() {
+async fn the_view_uses_the_reported_order_and_requires_the_exact_tool_set() {
     let f = in_place();
     started(&f, worker_plan()).await;
-    let mut session = f.runner.session(&key()).unwrap().unwrap();
-    session.harness = crate::runner::host::PI.into();
+    let session = f.runner.session(&key()).unwrap().unwrap();
     let view = |order: Option<&[String]>| {
         crate::runner::plan_view::plan_view_of(&session, None, None, order)
     };
@@ -144,7 +143,11 @@ async fn pi_view_uses_the_reported_order_and_requires_the_exact_tool_set() {
             Some(json!({"cause": "awaiting_plan_applied"}))
         );
     };
-    assert_not_ready(view(None).unwrap_err());
+    assert_not_ready(
+        f.runner
+            .installed_tool_order(&key(), session.baseline.applied_generation)
+            .unwrap_err(),
+    );
     assert_not_ready(view(Some(&names[..7])).unwrap_err());
     names[7] = "not_in_the_plan".into();
     assert_not_ready(view(Some(&names)).unwrap_err());

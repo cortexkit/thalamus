@@ -359,7 +359,7 @@ impl ClaudeDeployment {
 
 impl AntigravityDeployment {
     fn accepted(&self) -> bool {
-        self.version == crate::antigravity::PINNED_VERSION
+        crate::antigravity::supports_version(&self.version)
     }
 }
 

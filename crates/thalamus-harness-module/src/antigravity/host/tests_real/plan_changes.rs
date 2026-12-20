@@ -195,7 +195,7 @@ fn rig_with_tools() -> Rig {
 /// run's request kept the tools it had, the agent's process and conversation stayed the
 /// same, and every earlier contents item went out again byte for byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_takes_added_changed_and_removed_tools_at_the_next_run() {
     let rig = rig_with_tools();
     let module = rig.start().await;
@@ -308,7 +308,7 @@ async fn real_antigravity_takes_added_changed_and_removed_tools_at_the_next_run(
 /// started with, and every other byte of the system text, the tools and the earlier
 /// contents items go out as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_renders_a_changed_system_text_from_the_next_run() {
     let rig = Rig::new();
     let module = rig.start().await;
@@ -369,7 +369,7 @@ async fn real_antigravity_renders_a_changed_system_text_from_the_next_run() {
 /// model request after the change keeps the system text and tools it started with, the
 /// agent isn't told its tools changed, and the change applies at the next run's start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_applies_a_change_made_during_a_run_only_after_it_ends() {
     let rig = rig_with_tools();
     let module = rig.start().await;
@@ -422,7 +422,7 @@ async fn real_antigravity_applies_a_change_made_during_a_run_only_after_it_ends(
 /// the next run's request as it was: the same system text and tool bytes, and the earlier
 /// contents items unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_internal_only_plan_change_keeps_the_request_bytes() {
     let rig = Rig::new();
     let module = rig.start().await;
@@ -454,7 +454,7 @@ async fn real_antigravity_internal_only_plan_change_keeps_the_request_bytes() {
 /// model request sent, and the change stays pending. Once the agent lists its tools again,
 /// the next run takes the change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_keeps_the_prompt_from_an_agent_that_never_lists_the_change() {
     let rig = rig_with_tools();
     let module = rig.start().await;
@@ -557,15 +557,15 @@ fn viewed(view: &Value) -> Vec<String> {
         .collect()
 }
 
-/// `session.plan_view` names the plan's tools in the order the agent declares them, which
-/// is the frozen plan's order even where that isn't the names' order (set here directly
-/// in the record, since a provider's catalog answers its tools by name). With each
-/// forwarded request reported, the view names the newest step. The session's baseline
-/// lists only the `immediately` rung, a deferred rung is refused, and a change under
+/// `session.plan_view` names the plan's tools in the order the agent declares them.
+/// Reverse the stored order before resuming so it differs from name order; compare
+/// the view with the new request rather than assuming how the agent orders its tools.
+/// With each forwarded request reported, the view names the newest step. The session's
+/// baseline lists only the `immediately` rung, a deferred rung is refused, and a change under
 /// `immediately` is viewed pending until the next run applies it. Recorded for the
 /// readers with `THALAMUS_RECORD_ANTIGRAVITY_PLAN_CHANGES`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_plan_view_follows_the_agents_tool_order() {
     let rig = rig_with_tools();
     let module = rig.start().await;
@@ -618,10 +618,13 @@ async fn real_antigravity_plan_view_follows_the_agents_tool_order() {
     let view = answer(&module, &binding, "session.plan_view", json!({}))
         .await
         .unwrap();
-    assert_eq!(declared, ["mcp_thalamus_gone", "mcp_thalamus_echo"]);
-    assert_eq!(viewed(&view), declared, "{view}");
-    assert!(view["newest_step"].is_object(), "{view}");
     sample("session-plan-view.json", &view);
+    let mut names = declared.clone();
+    names.sort_unstable();
+    assert_eq!(names, ["mcp_thalamus_echo", "mcp_thalamus_gone"]);
+    assert_eq!(viewed(&view), declared, "{view}");
+    assert_eq!(view["as_planned"], true, "{view}");
+    assert!(view["newest_step"].is_object(), "{view}");
 
     let describe = answer(&module, &binding, "role.describe", json!({}))
         .await
@@ -693,7 +696,7 @@ async fn real_antigravity_plan_view_follows_the_agents_tool_order() {
 /// system text rendered: the gateway finds no start text in the request and refuses the
 /// step unsent, and the run ends `step_refused` with `plan_render_failed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_refuses_a_step_whose_system_text_lacks_the_start_text() {
     let rig = Rig::new();
     let module = rig.start().await;

@@ -458,6 +458,17 @@ impl ToolPosition {
 
 #[async_trait]
 pub trait Host: std::any::Any + Send + Sync {
+    /// The order the host observed for the plan in force, if it observes tool order.
+    /// Reads only local state; the runner holds the session lock while calling it.
+    fn plan_view_tool_order(
+        &self,
+        _runner: &super::Runner,
+        _reference: &str,
+        _session: &super::SessionRecord,
+    ) -> Result<Option<Vec<String>>, super::Refusal> {
+        Ok(None)
+    }
+
     /// The name the model sees for a tool from the plan's catalog.
     fn model_tool_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
         name.into()

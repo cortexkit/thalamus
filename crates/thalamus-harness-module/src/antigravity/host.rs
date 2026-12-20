@@ -61,6 +61,7 @@ struct Session {
     live: AsyncMutex<Option<Arc<Live>>>,
     indexing: AsyncMutex<()>,
     turn: Mutex<Option<Arc<turns::Turn>>>,
+    tool_order: Mutex<Option<(u64, Vec<String>)>>,
 }
 
 struct Surface {
@@ -89,7 +90,7 @@ struct Live {
     model: RunModel,
 }
 
-/// The MCP connections the pinned agent (1.5.29) opens to the plan-tool server in each
+/// The MCP connections Antigravity 1.5.29 opens to the plan-tool server in each
 /// process. Its ACP front process starts one worker process at `authenticate` and another,
 /// the one that serves the session, at `session/new` or `session/resume`; each worker opens
 /// one connection. A prompt sent before both have listed the tools reaches the model
@@ -99,7 +100,7 @@ const MCP_CONNECTIONS: u64 = 2;
 /// prompt is refused unsent. It lists them within about a second of `session/new` or
 /// `session/resume`.
 const TOOLS_LISTED_WAIT: Duration = Duration::from_secs(15);
-/// How long after the last `tools/list` answer the first prompt waits. The pinned agent
+/// How long after the last `tools/list` answer the first prompt waits. Antigravity 1.5.29
 /// needs about 40 ms after the answer before a prompt's model request carries the tools:
 /// measured offline against 1.5.29, every prompt sent 50 ms or more after the answer
 /// carried them, and most prompts sent within 20 ms did not.
@@ -229,6 +230,25 @@ impl AntigravityHost {
             .cloned()
     }
 
+    pub(super) fn record_tool_order(&self, reference: &str, generation: u64, body: &Value) {
+        let Some(session) = self.open_session(reference) else {
+            return;
+        };
+        let names = body["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group["functionDeclarations"].as_array())
+            .flatten()
+            .filter_map(|tool| crate::neutral::antigravity::plan_tool_name(tool["name"].as_str()?))
+            .map(str::to_owned)
+            .collect();
+        let mut order = session.tool_order.lock().unwrap();
+        if order.as_ref().is_none_or(|(seen, _)| *seen <= generation) {
+            *order = Some((generation, names));
+        }
+    }
+
     /// The plan text the running agent of the session the runner names `reference` puts
     /// in its requests' system text: the text the session started with.
     pub(super) async fn start_text(&self, reference: &str) -> Option<String> {
@@ -338,7 +358,9 @@ impl AntigravityHost {
             },
             _ => acp::Auth::OauthPersonal,
         };
-        let opened = acp.open(&process::cwd(&folder), auth, native).await;
+        let opened = acp
+            .open(&process::cwd(&folder), &self.config.version, auth, native)
+            .await;
         let native = match opened {
             Ok(native) => native,
             Err(error) => {
@@ -706,6 +728,36 @@ fn selected_route(model: &RunModel) -> Result<&'static str, route::RouteError> {
 
 #[async_trait::async_trait]
 impl Host for AntigravityHost {
+    fn plan_view_tool_order(
+        &self,
+        _runner: &Runner,
+        reference: &str,
+        record: &crate::runner::SessionRecord,
+    ) -> Result<Option<Vec<String>>, crate::runner::Refusal> {
+        let Some(session) = self.open_session(reference) else {
+            return Ok(None);
+        };
+        let order = session.tool_order.lock().unwrap();
+        let Some((_, names)) = order
+            .as_ref()
+            .filter(|(generation, _)| *generation == record.baseline.applied_generation)
+        else {
+            return Ok(None);
+        };
+        // A temporary submit tool is not part of the session's applied plan.
+        let submit = cortexkit_role_llm_runner::structured_output::SUBMIT_RESULT_TOOL;
+        let planned_submit = record.frozen[crate::runner::HOST_TOOLS]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == submit));
+        Ok(Some(
+            names
+                .iter()
+                .filter(|name| planned_submit || name.as_str() != submit)
+                .cloned()
+                .collect(),
+        ))
+    }
+
     fn model_tool_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
         tools::model_tool_name(name).into()
     }
@@ -901,6 +953,7 @@ impl Host for AntigravityHost {
                 live: AsyncMutex::new(Some(live)),
                 indexing: AsyncMutex::new(()),
                 turn: Mutex::default(),
+                tool_order: Mutex::default(),
             });
             self.sessions
                 .lock()

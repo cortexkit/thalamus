@@ -83,7 +83,7 @@ async fn first_prompt_waits_for_the_tool_list(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_first_prompt_of_a_new_session_waits_for_the_tool_list() {
     let rig = Rig::new();
     let module = rig.start().await;
@@ -94,7 +94,7 @@ async fn real_antigravity_first_prompt_of_a_new_session_waits_for_the_tool_list(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_first_prompt_after_a_resume_waits_for_the_tool_list() {
     let rig = Rig::new();
     let module = rig.start().await;
@@ -125,7 +125,7 @@ async fn real_antigravity_first_prompt_after_a_resume_waits_for_the_tool_list() 
 /// time the delivery waited for the agent's lists, and then for the settle after the last
 /// one, which never exceeds [`TOOLS_SETTLE`]. Printed for the record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_first_prompt_tool_list_wait_cost() {
     for round in 0..4 {
         let rig = Rig::new();
@@ -166,7 +166,7 @@ async fn real_antigravity_first_prompt_tool_list_wait_cost() {
 /// model request went out. With the lists answered again, the next send starts a new
 /// process whose first request declares the plan's tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs offline Linux, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_refuses_a_first_prompt_whose_tools_were_never_listed() {
     let rig = Rig::new();
     let module = rig.start().await;

@@ -2612,6 +2612,17 @@ fn pi_model_route(models: &[Value], model: &OpenModel) -> Option<String> {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    fn plan_view_tool_order(
+        &self,
+        runner: &crate::runner::Runner,
+        reference: &str,
+        session: &crate::runner::SessionRecord,
+    ) -> Result<Option<Vec<String>>, crate::runner::Refusal> {
+        runner
+            .installed_tool_order(reference, session.baseline.applied_generation)
+            .map(Some)
+    }
+
     async fn tool_position(
         &self,
         reference: &str,

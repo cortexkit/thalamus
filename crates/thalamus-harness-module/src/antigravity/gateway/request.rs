@@ -48,8 +48,14 @@ pub trait Render: Send + Sync {
         false
     }
 
-    /// A planner request rendered for `session` is about to be forwarded upstream.
-    async fn forwarding(&self, _session: &Session) {}
+    /// A planner request is about to be forwarded upstream. Return its plan generation
+    /// so a late response cannot report tool order for a newer plan.
+    async fn forwarding(&self, _session: &Session) -> Option<u64> {
+        None
+    }
+
+    /// The rendered planner request reached the upstream and received response headers.
+    async fn forwarded(&self, _session: &Session, _generation: u64, _body: &Value) {}
 }
 
 /// Relay the parsed request without edits.

@@ -90,9 +90,11 @@ pub(super) async fn serve(
         ));
     }
     let prompt_cap = rendered.reported_prompt_cap;
-    if class == RequestClass::Planner {
-        deps.render.forwarding(session).await;
-    }
+    let generation = if class == RequestClass::Planner {
+        deps.render.forwarding(session).await
+    } else {
+        None
+    };
 
     // Keep selection and terminal account refusals in the same lane. Concurrent side
     // requests must not pick a second account or retry one just refused for this run.
@@ -162,6 +164,11 @@ pub(super) async fn serve(
             }
             response => response?,
         };
+        if let Some(generation) = generation.filter(|_| !sent) {
+            deps.render
+                .forwarded(session, generation, &rendered.body)
+                .await;
+        }
         sent = true;
         reread_receipt = false;
         let status = response.status();
