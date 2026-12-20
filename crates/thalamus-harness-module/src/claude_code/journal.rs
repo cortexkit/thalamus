@@ -474,7 +474,7 @@ pub struct Journal {
     priming: Priming,
     /// The line holding each delivered prompt: a `user` row by its uuid (the uuid the
     /// stdin line carried), or a `queued_command` attachment by the uuid it came from.
-    deliveries: HashMap<String, u64>,
+    deliveries: HashMap<String, (u64, Option<Span>)>,
     /// For each `user` row by its uuid, how many `queue-operation` `dequeue` rows came
     /// right before it (since the user row before). Claude Code 2.1.318 dequeues every
     /// prompt it takes into a turn just before writing that turn's user row, one row for
@@ -1154,7 +1154,9 @@ impl Journal {
                 let attachment = &entry["attachment"];
                 if attachment["type"] == "queued_command" {
                     if let Some(source) = attachment["source_uuid"].as_str() {
-                        self.deliveries.entry(source.to_owned()).or_insert(line);
+                        self.deliveries
+                            .entry(source.to_owned())
+                            .or_insert((line, Some(span)));
                     }
                 }
                 if attachment["type"] == PROMPT_SNAPSHOT {
@@ -1186,7 +1188,9 @@ impl Journal {
                 if kind == "user" {
                     let dequeues = std::mem::take(&mut self.dequeues);
                     if let Some(uuid) = entry["uuid"].as_str() {
-                        self.deliveries.entry(uuid.to_owned()).or_insert(line);
+                        self.deliveries
+                            .entry(uuid.to_owned())
+                            .or_insert((line, None));
                         self.dequeued.entry(uuid.to_owned()).or_insert(dequeues);
                     }
                     self.take_marker_row(&entry);
@@ -2946,12 +2950,15 @@ impl Journal {
         text: &str,
         media: &[&str],
     ) -> Result<Option<String>, JournalError> {
-        let Some(&line) = self.deliveries.get(uuid) else {
+        let Some(&(line, attachment)) = self.deliveries.get(uuid) else {
             return Ok(None);
         };
-        let Some(index) = self.requests.iter().position(|request| request.line > line) else {
+        let index = self
+            .requests
+            .partition_point(|request| request.line <= line);
+        if index == self.requests.len() {
             return Ok(None);
-        };
+        }
         let segment = self.requests[index].segment;
         let path = self.shown(&self.path_of(index)?, segment);
         let first_new = self.requests[index].keep.min(path.len());
@@ -2968,9 +2975,41 @@ impl Journal {
             }
             return Ok(None);
         }
+        // Claude Code can put its queued-command reminder inside a tool result.
+        // Tool output alone is never evidence: require this delivery's own
+        // attachment and the complete rendering Claude Code recorded for it.
+        let queued = attachment
+            .map(|span| self.read_line(&mut file, span))
+            .transpose()?;
+        let rendered = queued.as_ref().and_then(|row| {
+            let [block] = row["rendered"].as_array()?.as_slice() else {
+                return None;
+            };
+            let body = block["content"].as_str()?;
+            (row["renderedRole"] == "system"
+                && row["attachment"]["source_uuid"] == uuid
+                && row["attachment"]["prompt"] == text
+                && body != text
+                && body.contains(text))
+            .then_some(body)
+        });
         for at in (first_new..path.len()).rev() {
             let message = self.read_message(&mut file, &path[at])?;
-            if message_text(&message).contains(text) {
+            if message_text(&message).contains(text)
+                || rendered.is_some_and(|body| {
+                    message["role"] == "user"
+                        && message["content"].as_array().is_some_and(|blocks| {
+                            blocks.iter().any(|block| {
+                                block["type"] == "tool_result"
+                                    && block["content"].as_array().is_some_and(|items| {
+                                        items.iter().any(|item| {
+                                            item["type"] == "text" && item["text"] == body
+                                        })
+                                    })
+                            })
+                        })
+                })
+            {
                 return Ok(Some(self.history_mid(segment, &path, at)));
             }
         }

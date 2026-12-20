@@ -407,6 +407,50 @@ fn a_mid_turn_prompt_lands_on_the_entry_holding_the_tool_result_and_its_words() 
     assert_eq!(journal.landing("not-queued", "go on", &[]).unwrap(), None);
 }
 
+#[test]
+fn a_nested_steer_requires_the_queued_commands_exact_rendered_block() {
+    let wrapper = "<system-reminder>\nNotice: check both results\n</system-reminder>";
+    let mut file = SessionFile::default();
+    let first = user(json!("start work"));
+    file.user("original", None, first["content"].clone());
+    file.request("q1", None, 0, &[&first]);
+    let calls = ["a", "b"].map(|id| json!({"type":"tool_use","id":id,"name":"echo","input":{}}));
+    file.answer("msg_a", "q1", &calls);
+    let answer = json!({"role":"assistant","content":calls});
+    let merged = user(json!([
+        {"type":"tool_result","tool_use_id":"a","content":[text("check both results")]},
+        {"type":"tool_result","tool_use_id":"b","content":[text("answer"),text(wrapper)]}
+    ]));
+    file.user("result", None, merged["content"].clone());
+    for (uuid, rendered) in [
+        ("queued", wrapper),
+        ("other", "different: check both results"),
+    ] {
+        file.push(
+            json!({"type":"attachment","attachment":{"type":"queued_command",
+            "source_uuid":uuid,"prompt":"check both results"},"renderedRole":"system",
+            "rendered":[{"content":rendered}]}),
+        );
+    }
+    file.blob(&merged);
+    file.request("q2", Some("q1"), 1, &[&answer, &merged]);
+    let dir = tempfile::tempdir().unwrap();
+    let journal = file.journal(&dir);
+    for uuid in ["other", "result", "not-queued"] {
+        assert_eq!(
+            journal.landing(uuid, "check both results", &[]).unwrap(),
+            None
+        );
+    }
+    assert_eq!(journal.landing("queued", "check both", &[]).unwrap(), None);
+    assert_eq!(
+        journal
+            .landing("queued", "check both results", &[])
+            .unwrap(),
+        Some(hash(&merged))
+    );
+}
+
 /// The gateway's question: which entry each message of a request is. The request after
 /// the marker, with the messages before it put back, lines up with the history's end; its
 /// newest message, not journalled yet, is unknown.
