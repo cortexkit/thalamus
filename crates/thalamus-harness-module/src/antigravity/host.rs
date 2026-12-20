@@ -1,6 +1,8 @@
 //! One sealed ACP process and one agent-owned step journal per runner session.
 
 mod moved;
+#[cfg(test)]
+mod result_limits_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod tests_real;
 mod turns;
@@ -8,12 +10,14 @@ mod turns;
 use super::{acp, descriptor, gateway, history, process, route, tools, Config, HARNESS};
 use crate::claude_code::mcp;
 use crate::management::{OpenModel, SharedLedger};
+use crate::native_tools::HostFailedResults;
 use crate::runner::{
     host::{Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, TurnEnding},
     store::harness_content::ContentLocator,
     Runner,
 };
 use cortexkit_role_llm_runner::run::RunError;
+use cortexkit_role_llm_runner::tool_result_limit::{HostErrorLimit, HostUnit};
 use serde_json::{json, value::RawValue, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -765,6 +769,21 @@ impl Host for AntigravityHost {
 
     fn model_tool_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
         tools::model_tool_name(name).into()
+    }
+
+    fn failed_results(&self) -> Option<HostFailedResults> {
+        // The agent joins failed text parts with one newline before measuring bytes.
+        static LIMIT: OnceLock<HostErrorLimit> = OnceLock::new();
+        Some(HostFailedResults {
+            limit: LIMIT.get_or_init(|| HostErrorLimit::new(HostUnit::Utf8Bytes, 49_115, "\n")),
+            refusal_text: |outcome| {
+                let answer = json!({"accepted": true, "result": outcome});
+                mcp::reply::result(&answer, &Value::Null)["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            },
+        })
     }
 
     /// The module's tool server serves the agent exactly admission's tools.

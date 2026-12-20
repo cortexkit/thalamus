@@ -1956,8 +1956,7 @@ async fn real_antigravity_reads_a_plan_call_with_its_attribution() {
 /// Records Antigravity's cases of the reader sample sets `thalamus-read-cut-v2` and
 /// `thalamus-display-cut-v2` (`record_cut_pages`), with the runner's cut off and on:
 /// the agent calls `echo`, whose reply is the `bytes` or the failed `error` cut case
-/// (`cut_case_reply`). Antigravity has no measured limit of its own for failed results,
-/// so both take the shared limits. One stage only: the case ends with the first turn.
+/// (`cut_case_reply`). One stage only: the case ends with the first turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3; records the cut sample sets"]
 async fn real_antigravity_records_the_cut_sample_sets() {
