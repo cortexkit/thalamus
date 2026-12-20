@@ -1,7 +1,7 @@
 use super::{
-    durable_reason, invalid, source_ref, state, unavailable, Body, Files, Intent, Phase, Ready,
-    Refusal, Runner, SessionRecord, Value, ABORT, CLAUDE_CODE, FREEZE, INSTALL_VIEW, LIST_PAGE,
-    OPENCODE2, RESET_DESTINATION, TRANSLATE,
+    invalid, source_ref, state, unavailable, Body, Files, Intent, Phase, Ready, Refusal, Runner,
+    SessionRecord, Value, ABORT, CLAUDE_CODE, FREEZE, INSTALL_VIEW, LIST_PAGE, OPENCODE2,
+    RESET_DESTINATION, TRANSLATE,
 };
 use crate::{moved_view, runner::Binding};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -166,14 +166,13 @@ impl Runner {
         self.move_root()?;
         let _source = self.send_gate(reference).await;
         let cuts = &self.store.cuts;
-        let (busy, reservation) = cuts
+        let (blocker, reservation) = cuts
             .db
             .with_conn_fenced(|tx| {
-                let busy = durable_reason(tx, reference)?.0.is_some();
                 let existing = state::hold_at_source(tx, reference)?;
                 if existing.is_some() {
-                    let active = cuts.gate.blocked(reference, existing.as_deref()).is_some();
-                    return Ok(Ok((busy || active, None)));
+                    let blocker = self.freeze_blocker(tx, reference, existing.as_deref())?;
+                    return Ok(Ok((blocker, None)));
                 }
                 let session = self
                     .store
@@ -196,20 +195,25 @@ impl Runner {
                     Ok(reservation) => reservation,
                     Err(refusal) => return Ok(Err(refusal.into())),
                 };
-                let active = cuts.gate.blocked(reference, Some(&cut)).is_some();
+                let blocker = self.freeze_blocker(tx, reference, Some(&cut))?;
                 state::hold(
                     tx,
                     &cut,
                     &super::source_refs(reference, &session.harness)?,
                     reference,
                 )?;
-                Ok(Ok((busy || active, Some(reservation))))
+                Ok(Ok((blocker, Some(reservation))))
             })
             .map_err(unavailable)??;
         if let Some(reservation) = reservation {
             reservation.committed();
         }
-        Ok(json!({"frozen": true, "busy": busy}))
+        // A busy answer names what it waits on (`blocker`), for the coordinator to show.
+        let mut answer = json!({"frozen": true, "busy": blocker.is_some()});
+        if let Some(blocker) = blocker {
+            answer["blocker"] = blocker;
+        }
+        Ok(answer)
     }
 
     async fn harness_move_list_page(

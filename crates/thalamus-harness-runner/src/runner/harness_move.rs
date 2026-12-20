@@ -941,6 +941,35 @@ impl Runner {
         )
     }
 
+    /// What keeps a frozen session from being idle, for a busy freeze answer: the
+    /// reason's code and text, the run it concerns, and for a tool call in flight the
+    /// oldest such call's tool, id and, when known, since when. The coordinator shows it
+    /// while it waits, so a call left behind can be named instead of waited on.
+    pub(super) fn freeze_blocker(
+        &self,
+        tx: &Connection,
+        reference: &str,
+        hold: Option<&str>,
+    ) -> rusqlite::Result<Option<Value>> {
+        let (durable, run) = durable_reason(tx, reference)?;
+        let Some((code, text)) = reason(self.store.cuts.gate.blocked(reference, hold), durable)
+        else {
+            return Ok(None);
+        };
+        let mut blocker = json!({"code": code, "text": text});
+        if let Some(run) = run {
+            blocker["run_id"] = json!(run);
+        }
+        if code == crate::runner::agent_data::TOOL_BUSY.0 {
+            if let Some(call) = open_call(tx, reference)? {
+                for (key, value) in call {
+                    blocker[key] = value;
+                }
+            }
+        }
+        Ok(Some(blocker))
+    }
+
     async fn preview_translation(
         &self,
         root: &std::path::Path,
@@ -1665,4 +1694,66 @@ impl ParkedJournal {
         .await
         .map_err(unavailable)?
     }
+}
+
+/// The oldest tool call keeping `reference` busy, as the members of a freeze blocker:
+/// a provider call dispatched or held, else a call its host reports running on a run
+/// that hasn't ended, else a call its run still waits on.
+fn open_call(
+    tx: &Connection,
+    reference: &str,
+) -> rusqlite::Result<Option<Vec<(&'static str, Value)>>> {
+    use rusqlite::OptionalExtension;
+    let provider = tx
+        .query_row(
+            "SELECT tool, tool_call_id, changed_at FROM harness_runner_tool_call
+             WHERE session_ref=?1 AND state IN ('dispatched','held')
+             ORDER BY changed_at, tool_call_id LIMIT 1",
+            [reference],
+            |row| {
+                Ok(vec![
+                    ("tool", json!(row.get::<_, String>(0)?)),
+                    ("call_id", json!(row.get::<_, String>(1)?)),
+                    ("since_ms", json!(row.get::<_, i64>(2)?)),
+                ])
+            },
+        )
+        .optional()?;
+    if provider.is_some() {
+        return Ok(provider);
+    }
+    let live = tx
+        .query_row(
+            &format!(
+                "SELECT l.run_id, l.tool_call_id, json_extract(l.record,'$.name')
+                 FROM harness_runner_live_call l WHERE l.session_ref=?1 AND {}
+                 ORDER BY l.native_mid, l.position LIMIT 1",
+                crate::runner::store::records::live_call_run_open()
+            ),
+            [reference],
+            |row| {
+                Ok(vec![
+                    ("run_id", json!(row.get::<_, String>(0)?)),
+                    ("call_id", json!(row.get::<_, String>(1)?)),
+                    ("tool", json!(row.get::<_, Option<String>>(2)?)),
+                ])
+            },
+        )
+        .optional()?;
+    if live.is_some() {
+        return Ok(live);
+    }
+    tx.query_row(
+        "SELECT run_id, tool_call_id, json_extract(record,'$.name') FROM harness_runner_call
+         WHERE session_ref=?1 AND outcome='pending' ORDER BY run_id, slot LIMIT 1",
+        [reference],
+        |row| {
+            Ok(vec![
+                ("run_id", json!(row.get::<_, String>(0)?)),
+                ("call_id", json!(row.get::<_, String>(1)?)),
+                ("tool", json!(row.get::<_, Option<String>>(2)?)),
+            ])
+        },
+    )
+    .optional()
 }

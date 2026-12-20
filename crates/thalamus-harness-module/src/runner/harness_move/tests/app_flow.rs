@@ -125,11 +125,13 @@ fn allow_move_updates(f: &Fixture) {
     )).unwrap();
 }
 
-async fn freeze(f: &Fixture, owner: &Binding, busy: bool, sample: &str) {
-    assert_eq!(
-        call(f, owner, FREEZE, json!({}), sample).await.unwrap(),
-        json!({"frozen": true, "busy": busy})
-    );
+async fn freeze(f: &Fixture, owner: &Binding, busy: bool, sample: &str) -> Value {
+    let answer = call(f, owner, FREEZE, json!({}), sample).await.unwrap();
+    assert_eq!(answer["frozen"], true, "{answer}");
+    assert_eq!(answer["busy"], busy, "{answer}");
+    // A busy answer names what it waits on; an idle one carries nothing more.
+    assert_eq!(answer.get("blocker").is_some(), busy, "{answer}");
+    answer
 }
 
 fn restart(f: &mut Fixture) {
@@ -171,6 +173,42 @@ async fn app_harness_move_freeze_ignores_a_live_call_left_on_an_ended_run() {
         })
         .unwrap();
     freeze(&f, &owner, false, "").await;
+}
+
+/// A busy freeze names the call it waits on: a live call on a run still open.
+#[tokio::test]
+async fn app_harness_move_freeze_names_the_call_it_waits_on() {
+    let (f, owner, request) = app_source(true).await;
+    let reference = &request.session_ref;
+    f.observe(reference).await;
+    let run: String = f
+        .store
+        .with_conn_fenced(|tx| {
+            let run: String = tx.query_row(
+                "SELECT run_id FROM harness_runner_run WHERE session_ref=?1 ORDER BY seq DESC LIMIT 1",
+                [reference],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "UPDATE harness_runner_run SET summary=json_set(summary,'$.state','active')
+                 WHERE session_ref=?1 AND run_id=?2",
+                rusqlite::params![reference, run],
+            )?;
+            tx.execute(
+                "INSERT INTO harness_runner_live_call(session_ref,run_id,native_mid,position,tool_call_id,record)
+                 VALUES (?1,?2,'msg_running',0,'call_running','{\"name\":\"peer_send\"}')",
+                rusqlite::params![reference, run],
+            )?;
+            Ok(run)
+        })
+        .unwrap();
+    let answer = freeze(&f, &owner, true, "").await;
+    assert_eq!(
+        answer["blocker"],
+        json!({"code": "tool_call_in_flight", "text": "the session has a held or in-flight tool call",
+            "run_id": run, "call_id": "call_running", "tool": "peer_send"}),
+        "{answer}"
+    );
 }
 
 #[tokio::test]

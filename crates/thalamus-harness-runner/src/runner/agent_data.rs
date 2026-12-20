@@ -34,7 +34,7 @@ use std::time::Duration;
 pub mod tests;
 
 const COVER_LIMIT: Duration = Duration::from_secs(10 * 60);
-const TOOL_BUSY: (&str, &str) = (
+pub(super) const TOOL_BUSY: (&str, &str) = (
     "tool_call_in_flight",
     "the session has a held or in-flight tool call",
 );
