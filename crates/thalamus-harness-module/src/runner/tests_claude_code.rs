@@ -601,7 +601,9 @@ async fn every_media_mode_reads_each_entry_under_the_id_the_host_gave_it() {
 /// busy session.
 #[tokio::test]
 async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
-    let rig = Rig::new("").await;
+    // The read count is kept per session reference, so this test's session gets a name
+    // of its own: other rig tests running alongside would add their reads to it.
+    let rig = Rig::named("", Some("index-reads-on-growth")).await;
     let first = before_resume();
     let lines: Vec<&str> = first.lines().collect();
     // The file as it stood each time it named one more whole entry, and whether those
@@ -687,7 +689,7 @@ fn plain_turns(turns: usize) -> (String, Vec<Value>) {
 /// one short page of index rows however long the history is, and changes nothing.
 #[tokio::test]
 async fn a_module_start_reads_only_the_newest_index_rows_of_a_long_history() {
-    let mut rig = Rig::new(&plain_turns(30).0).await;
+    let mut rig = Rig::named(&plain_turns(30).0, Some("index-reads-on-start")).await;
     rig.catch_up().await;
     let reference = rig.reference();
     let expected: Vec<String> = rig.journal_entries().into_iter().map(|e| e.mid).collect();
@@ -717,7 +719,7 @@ async fn a_module_start_reads_only_the_newest_index_rows_of_a_long_history() {
 #[tokio::test]
 async fn a_rewritten_newest_reply_is_found_from_the_end_of_a_long_history() {
     let (text, messages) = plain_turns(30);
-    let rig = Rig::new(&text).await;
+    let rig = Rig::named(&text, Some("index-reads-on-rewrite")).await;
     rig.catch_up().await;
     let reference = rig.reference();
     let version = rig.history_version().await;
