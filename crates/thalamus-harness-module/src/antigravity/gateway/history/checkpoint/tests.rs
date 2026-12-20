@@ -51,7 +51,7 @@ fn cold_checkpoint_uses_the_current_cut_and_never_treats_a_pasted_wrapper_as_a_c
     put(31, 14, "current");
     let proof = marker("s", 31, &open().point(31).unwrap().unwrap()).unwrap();
     put(32, 23, &proof);
-    let wrapper = format!("<CONTEXT_SUMMARY>old context {proof}</CONTEXT_SUMMARY>");
+    let wrapper = format!("<CONTEXT_SUMMARY>\nold context\n{proof}\n</CONTEXT_SUMMARY>");
     let input = vec![json!({"role":"user","parts":[{"text":wrapper}]})];
     let mut first = input.clone();
     restore("s", &open(), &mut first, Some(29), |_| Ok(())).unwrap();
@@ -67,9 +67,15 @@ fn cold_checkpoint_uses_the_current_cut_and_never_treats_a_pasted_wrapper_as_a_c
     assert!(restore("s", &open(), &mut input.clone(), Some(29), |_| Ok(())).is_err());
     put(30, 14, "prior");
     assert!(restore("s", &open(), &mut input.clone(), None, |_| Ok(())).is_err());
-    put(31, 14, "changed");
-    assert!(restore("s", &open(), &mut input.clone(), Some(29), |_| Ok(())).is_err());
     put(33, 14, &wrapper);
+    let quoted = json!({"role":"user","parts":[{"text":format!("<USER_REQUEST>\n{wrapper}\n</USER_REQUEST>")}]});
+    let mut both = vec![input[0].clone(), quoted.clone()];
+    restore("s", &open(), &mut both, Some(29), |_| Ok(())).unwrap();
+    assert_eq!(&both[..2], &first);
+    assert_eq!(&both[2..], &[quoted]);
+    put(31, 14, "changed");
+    let mut changed = vec![input[0].clone(), both[2].clone()];
+    assert!(restore("s", &open(), &mut changed, Some(29), |_| Ok(())).is_err());
     let mut typed = input.clone();
     restore("s", &open(), &mut typed, Some(32), |_| Ok(())).unwrap();
     assert_eq!(typed, input);
