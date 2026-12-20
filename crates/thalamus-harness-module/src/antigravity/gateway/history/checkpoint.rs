@@ -1,7 +1,7 @@
 //! A native checkpoint replaces the beginning of every later planner request.
 //! The checkpoint's own step holds our answer. Only that step and the journal
 //! it names can authorize removing the wrapper. Its prose is never model input.
-use super::{parts, Step};
+use super::{parts, tail, Step};
 use crate::antigravity::history::{self, Journal};
 use serde_json::{json, Value};
 
@@ -81,13 +81,8 @@ pub(in crate::antigravity) fn restore(
     {
         return Err("invalid checkpoint wrapper".into());
     }
-    // A user can paste a literal wrapper. Never mistake a recorded prompt for
-    // checkpoint metadata, even if it quotes a marker from this very session.
-    if journal
-        .newest(history::PAGE)?
-        .iter()
-        .any(|(_, row)| row["kind"] == "prompt" && row["parts"] == first["parts"])
-    {
+    let suffix = tail::read(journal, tail::slots(items))?;
+    if tail::literal_first(items, &suffix, cut.unwrap_or(-1)) {
         return Ok(());
     }
     let cut = cut.ok_or("the checkpoint has no applied cut")?;

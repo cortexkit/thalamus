@@ -58,7 +58,7 @@ pub(in crate::antigravity) fn read(journal: &Journal, slots: usize) -> Result<Ve
 /// The agent may already be writing the reply to the current request.
 /// Its in-progress reply is not a request item. A resume notice is a request item
 /// but not a stored prompt. Verify its shape in both directions.
-pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<Pairing>, String> {
+fn bounds(items: &[Value], steps: &[Step], cut: i64) -> Option<(usize, bool, i64)> {
     let mut stored = steps
         .iter()
         .enumerate()
@@ -71,9 +71,7 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
     {
         stored.next();
     }
-    let Some((_, newest)) = stored.peek().copied() else {
-        return Ok(None);
-    };
+    let (_, newest) = stored.peek().copied()?;
     let mut start = steps.len();
     let mut padding = false;
     for (pos, item) in items.iter().enumerate().rev() {
@@ -103,22 +101,35 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
             1
         };
         for _ in 0..width {
-            let Some((at, _)) = stored.next() else {
-                return Ok(None);
-            };
+            let (at, _) = stored.next()?;
             start = at;
         }
     }
-    let Some(first) = steps.get(start) else {
+    (start < steps.len()).then_some((start, padding, newest.idx))
+}
+
+/// A later user prompt can quote the agent's entire `<CONTEXT_SUMMARY>` item.
+/// Compare the first item only with the stored step that `bounds` pairs it with.
+pub(super) fn literal_first(items: &[Value], steps: &[Step], cut: i64) -> bool {
+    bounds(items, steps, cut).is_some_and(|(start, padding, _)| {
+        !padding
+            && steps[start].body["kind"] == "prompt"
+            && steps[start].body["parts"] == items[0]["parts"]
+    })
+}
+
+pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<Pairing>, String> {
+    let Some((start, padding, newest)) = bounds(items, steps, cut) else {
         return Ok(None);
     };
+    let first = &steps[start];
     if first.idx > cut + 1 {
         return Err("the agent left out steps after the applied cut".into());
     }
     let Some(mut found) = pair(&items[usize::from(padding)..], &steps[start..])? else {
         return Ok(None);
     };
-    if found.known.iter().rev().find_map(Known::last_idx) != Some(newest.idx) {
+    if found.known.iter().rev().find_map(Known::last_idx) != Some(newest) {
         return Err("the request does not end at the newest stored step".into());
     }
     if padding {
