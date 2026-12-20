@@ -9,7 +9,7 @@ use super::pages::{calls_echo, received, says};
 use super::*;
 use crate::native_tools::Outcome;
 use crate::runner::test_fakes::{model_tool_result_bytes, model_tool_results, record_cut_pages};
-use cortexkit_role_llm_runner::tool_result_limit::{cut_note, ResultCut};
+use cortexkit_role_llm_runner::tool_result_limit::{cut_note, ResultCut, REFUSAL_TOO_LONG};
 
 /// Claude Code's limit for failed results made only of text, in UTF-16 code units.
 const LIMIT: usize = 11_024;
@@ -188,7 +188,6 @@ async fn real_claude_code_reads_a_refusal_cut_to_its_own_limit_whole() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.353 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_reads_a_refusal_no_cut_fits_as_the_fixed_text() {
-    use crate::native_tools::REFUSAL_TOO_LONG_FOR_HOST;
     real_claude_version();
     // A detail longer than the limit leaves no room for any cut of the message.
     let message = "\u{1}".repeat(3_000);
@@ -209,6 +208,6 @@ async fn real_claude_code_reads_a_refusal_no_cut_fits_as_the_fixed_text() {
     let all = ResultCut::new(1, message.len());
     assert_eq!(
         shown["message"],
-        format!("{REFUSAL_TOO_LONG_FOR_HOST}\n{}", cut_note(&all))
+        format!("{REFUSAL_TOO_LONG}\n{}", cut_note(&all))
     );
 }

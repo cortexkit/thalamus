@@ -1,4 +1,6 @@
 use super::*;
+use limit::REFUSAL_TOO_LONG;
+use std::cell::Cell;
 
 fn policy(cut: bool, format: Format) -> Policy {
     Policy {
@@ -538,6 +540,32 @@ fn claude_code_refusal_is_cut_to_its_limit_as_claude_code_receives_it() {
 }
 
 #[test]
+fn claude_code_refusal_keeps_the_last_fitting_line_before_a_heavily_escaped_tail() {
+    let kept = ESCAPED_LINE.repeat(700);
+    // The control characters in the next line inflate the rendered length far more
+    // than those in the prefix. Estimating from the whole message cuts too much.
+    let next = "\u{1}".repeat(4_000);
+    let refusal = |message| Outcome::ProviderError {
+        code: "own_code".into(),
+        message,
+        detail: json!({"raw":"tab\there"}),
+    };
+    let all = refusal(format!("{kept}{next}\nlast"));
+    let one_more = refusal(format!(
+        "{kept}{next}\n{}",
+        limit::cut_note(&ResultCut::new(1, 4))
+    ));
+    assert!(utf16(&claude_code_refusal_text(&one_more)) > 11_024);
+
+    let cut = ResultCut::new(2, 4_005);
+    let expected = refusal(format!("{kept}{}", limit::cut_note(&cut)));
+    assert!(utf16(&claude_code_refusal_text(&expected)) <= 11_024);
+    let intake = claude_code(Format::V1).failure(all, true, "call");
+    assert_eq!(intake.cut, Some(cut));
+    assert_eq!(intake.outcome, expected);
+}
+
+#[test]
 fn a_refusal_no_cut_fits_is_replaced_and_keeps_its_code() {
     let limit: &'static HostErrorLimit = Box::leak(Box::new(HostErrorLimit::new(
         limit::HostUnit::Utf16CodeUnits,
@@ -568,7 +596,7 @@ fn a_refusal_no_cut_fits_is_replaced_and_keeps_its_code() {
         intake.outcome,
         Outcome::ProviderError {
             code: "own_code".into(),
-            message: format!("{REFUSAL_TOO_LONG_FOR_HOST}\n{}", limit::cut_note(&all)),
+            message: format!("{REFUSAL_TOO_LONG}\n{}", limit::cut_note(&all)),
             detail: Value::Null,
         }
     );
@@ -586,27 +614,28 @@ fn a_refusal_no_cut_fits_is_replaced_and_keeps_its_code() {
     let Outcome::ProviderError { message: shown, .. } = &intake.outcome else {
         panic!("{:?}", intake.outcome);
     };
-    assert!(!shown.starts_with(REFUSAL_TOO_LONG_FOR_HOST), "{shown:?}");
+    assert!(!shown.starts_with(REFUSAL_TOO_LONG), "{shown:?}");
     assert!(utf16(&claude_code_refusal_text(&intake.outcome)) <= 300);
 }
 
 #[test]
-fn the_rendered_fit_gives_up_after_its_attempts() {
+fn the_rendered_fit_bounds_its_probes_when_the_envelope_cannot_fit() {
+    const MAX_RENDERS: usize = 9;
     let limit = HostErrorLimit::new(limit::HostUnit::Utf16CodeUnits, 200, "\n");
-    let mut renders = 0;
+    let renders = Cell::new(0);
     let mut message = "x".repeat(1_000);
     // A host whose text never fits, whatever the message holds.
-    let (cut, fitted) = cut_refusal_for_host_rendered(&mut message, &limit, |text| {
-        renders += 1;
-        format!("{}{text}", "e".repeat(500))
-    });
-    assert!(!fitted);
+    let (cut, final_rendering_fits) =
+        limit::cut_refusal_for_host_rendered_checked(&mut message, &limit, |text| {
+            renders.set(renders.get() + 1);
+            format!("{}{text}", "e".repeat(500))
+        });
+    assert!(!final_rendering_fits);
     let all = ResultCut::new(1, 1_000);
     assert_eq!(cut, Some(all));
     assert_eq!(
         message,
-        format!("{REFUSAL_TOO_LONG_FOR_HOST}\n{}", limit::cut_note(&all))
+        format!("{REFUSAL_TOO_LONG}\n{}", limit::cut_note(&all))
     );
-    // The envelope, then each attempt and the note it carried when it didn't fit.
-    assert!(renders <= 1 + 2 * REFUSAL_FIT_ATTEMPTS, "{renders}");
+    assert!(renders.get() <= MAX_RENDERS, "{}", renders.get());
 }

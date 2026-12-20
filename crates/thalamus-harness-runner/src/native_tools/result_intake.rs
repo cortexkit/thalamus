@@ -5,6 +5,7 @@ use super::{bounded, Outcome, Route};
 use cortexkit_role_llm_runner::tool_result_limit::{self as limit, HostErrorLimit, ResultCut};
 use cortexkit_role_tool_provider::result::{self, ResultFormat, ToolResult};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 
 pub(crate) const CUT_TOOL_RESULTS: bool = false;
 
@@ -213,41 +214,37 @@ impl HostFailedResults {
     /// Cut a refusal's message so the text the host receives for the whole outcome, its
     /// code and detail included, stays within the host's limit.
     fn cut_refusal(self, outcome: &mut Outcome, call: &str) -> Option<ResultCut> {
-        let Outcome::ProviderError { message, .. } = outcome else {
+        let Outcome::ProviderError {
+            code,
+            message,
+            detail,
+        } = outcome
+        else {
             return None;
         };
-        let mut cut_message = std::mem::take(message);
-        let mut envelope = outcome.clone();
+        // Reuse the envelope so measuring each candidate doesn't also clone the detail.
+        let envelope = RefCell::new(Outcome::ProviderError {
+            code: code.clone(),
+            message: String::new(),
+            detail: detail.clone(),
+        });
         let render = |text: &str| {
-            if let Outcome::ProviderError { message, .. } = &mut envelope {
+            let mut envelope = envelope.borrow_mut();
+            if let Outcome::ProviderError { message, .. } = &mut *envelope {
                 text.clone_into(message);
             }
             (self.refusal_text)(&envelope)
         };
-        let (cut, fitted) = cut_refusal_for_host_rendered(&mut cut_message, self.limit, render);
-        if !fitted {
+        let (cut, final_rendering_fits) =
+            limit::cut_refusal_for_host_rendered_checked(message, self.limit, render);
+        if !final_rendering_fits {
             tracing::warn!(target: "native_tools", call_key = call,
                 "a refusal's message could not be fitted to the host's limit for failed results; it was replaced");
-        }
-        if let Outcome::ProviderError { message, .. } = outcome {
-            *message = cut_message;
-        }
-        // A text over the host's limit must never reach it. Only an outsized detail can
-        // still push the fixed refusal over; the code stays.
-        if !fitted && self.limit.unit.measure(&(self.refusal_text)(outcome)) > self.limit.max {
-            if let Outcome::ProviderError { detail, .. } = outcome {
-                *detail = Value::Null;
-            }
+            *detail = Value::Null;
         }
         cut
     }
 }
-
-/// What replaces a refusal's message when no cut of it fits the host's limit once the
-/// host renders it, followed by the cut note on its own line. This is llm-runner
-/// §11.3.1's wording; it moves to the crate's constant when the crate publishes one
-/// (with `cut_refusal_for_host_rendered`, below).
-pub const REFUSAL_TOO_LONG_FOR_HOST: &str = "The tool's error message was too long to show.";
 
 /// Claude Code's limit for failed results made only of text, as the crate measured it,
 /// held in a static so a [`Policy`] can refer to it.
@@ -272,60 +269,6 @@ fn claude_code_refusal_text(outcome: &Outcome) -> String {
         .as_str()
         .unwrap_or_default()
         .to_owned()
-}
-
-/// How many cuts [`cut_refusal_for_host_rendered`] tries before it gives up on the
-/// message and sends [`REFUSAL_TOO_LONG_FOR_HOST`].
-pub const REFUSAL_FIT_ATTEMPTS: usize = 4;
-
-/// Cut a refusal's `message` so that `render(message)`, the text the host receives for
-/// the whole refusal, measures within `limit` (llm-runner §11.3.1). The host's text
-/// escapes or wraps the message, so a message within the limit can still render past
-/// it. Each attempt cuts the original message again with
-/// `tool_result_limit::cut_refusal_for_host`, so the note always counts what was left
-/// out of the original. After an attempt renders over the limit, the next one leaves
-/// the message as much room as the kept text's rendered-to-own length ratio allows.
-/// When [`REFUSAL_FIT_ATTEMPTS`] cuts all render over the limit, the message becomes
-/// [`REFUSAL_TOO_LONG_FOR_HOST`] and the note, counting every line and byte as left
-/// out. Answers the cut, if any, and whether a cut of the message itself fitted.
-///
-/// Local until llm-runner publishes the function under this name and shape; replace it
-/// with the crate's then.
-pub fn cut_refusal_for_host_rendered(
-    message: &mut String,
-    limit: &HostErrorLimit,
-    mut render: impl FnMut(&str) -> String,
-) -> (Option<ResultCut>, bool) {
-    let original = std::mem::take(message);
-    let mut measure = |text: &str| limit.unit.measure(&render(text));
-    // What the host adds around the message, whatever the message holds.
-    let envelope = measure("");
-    let room = limit.max.saturating_sub(envelope);
-    let mut max = room;
-    for _ in 0..REFUSAL_FIT_ATTEMPTS {
-        let mut attempt = original.clone();
-        let host = HostErrorLimit::new(limit.unit, max, limit.joiner.clone());
-        let cut = limit::cut_refusal_for_host(&mut attempt, &host);
-        let rendered = measure(&attempt);
-        if rendered <= limit.max {
-            *message = attempt;
-            return (cut, true);
-        }
-        // The kept text and the note that follows it (empty when nothing was cut).
-        let kept_bytes = original.len() - cut.map_or(0, |cut| cut.bytes_omitted);
-        let (kept, note) = attempt.split_at(kept_bytes);
-        let note_rendered = measure(note).saturating_sub(envelope);
-        let kept_rendered = rendered.saturating_sub(envelope + note_rendered).max(1);
-        let kept_units = limit.unit.measure(kept);
-        let fits =
-            room.saturating_sub(note_rendered) as u128 * kept_units as u128 / kept_rendered as u128;
-        let next = usize::try_from(fits).unwrap_or(usize::MAX) + limit.unit.measure(note);
-        // Always leave less room than the attempt that didn't fit.
-        max = next.min(max.saturating_sub(1));
-    }
-    let all = ResultCut::new(result::text_lines(&original), original.len());
-    *message = format!("{REFUSAL_TOO_LONG_FOR_HOST}\n{}", limit::cut_note(&all));
-    (Some(all), false)
 }
 
 pub struct Intake {

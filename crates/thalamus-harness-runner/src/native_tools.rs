@@ -593,10 +593,7 @@ impl SubcProvider {
 pub(crate) mod result_intake;
 pub mod subc_route;
 pub mod tool_routes;
-pub use result_intake::{
-    claude_code_failed_results, cut_refusal_for_host_rendered, HostFailedResults, Intake,
-    REFUSAL_FIT_ATTEMPTS, REFUSAL_TOO_LONG_FOR_HOST,
-};
+pub use result_intake::{claude_code_failed_results, HostFailedResults, Intake};
 use result_intake::{Format, Policy, TerminalReply};
 
 /// Module tests and the conformance adapter check the compiled policy independently
