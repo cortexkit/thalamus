@@ -35,6 +35,11 @@ pub struct Steps<W> {
     open: Vec<AntigravityCall>,
     /// Set for an OpenCode 2 source.
     mapping: Option<mapping::Mapping>,
+    /// The newest step written for a numbered source entry. A source entry can become
+    /// several steps (one per call result), and only the first names the entry; the
+    /// rest are `added` and belong to it. A source row merged into that entry points
+    /// here, since Magic Context takes a merge only into a numbered step.
+    carrier: Option<u64>,
 }
 
 struct Tail {
@@ -53,6 +58,7 @@ impl<W: Write> Steps<W> {
             tail: None,
             open: Vec::new(),
             mapping: opencode_source.then(|| mapping::Mapping::new(MERGE_LIMIT)),
+            carrier: None,
         }
     }
 
@@ -116,11 +122,8 @@ impl<W: Write> Steps<W> {
             Row::NoEntry { source, merged } => {
                 let merged_into = if merged {
                     Some(
-                        self.list
-                            .newest
-                            .as_ref()
-                            .ok_or("the merged source row has no carrying step")?
-                            .ordinal,
+                        self.carrier
+                            .ok_or("the merged source row has no carrying step")?,
                     )
                 } else {
                     None
@@ -271,10 +274,16 @@ impl<W: Write> Steps<W> {
         self.out
             .write_all(b"\n")
             .map_err(|error| error.to_string())?;
+        let numbered = source
+            .as_ref()
+            .is_some_and(|source| source.ordinal.is_some());
         self.cut = self
             .list
             .entry(source.as_ref(), mid)
             .map_err(|error| error.to_string())?;
+        if numbered {
+            self.carrier = Some(ordinal);
+        }
         self.tail = Some(Tail {
             source,
             role,
@@ -553,5 +562,58 @@ mod tests {
             AntigravityStep::Tool { error: Some(error), output: None, .. } if error == INTERRUPTED
         ));
         assert!(matches!(&written[2], AntigravityStep::Prompt { text, .. } if text == "stop that"));
+    }
+
+    /// A source entry holding two call results becomes two steps, and only the first
+    /// names the entry. A source row merged into that entry points at that first step,
+    /// never at the `added` second one, which Magic Context refuses as a merge target.
+    #[test]
+    fn a_merged_row_points_at_the_numbered_step_of_its_entry() {
+        let mut out = Vec::new();
+        let mut writer = Steps::new(&mut out, MoveList::new(0, Spool::memory()), false);
+        let entry = |source: Source, role, blocks: Value| {
+            Row::Entry(mapping::Entry {
+                source: Some(source),
+                role,
+                blocks: blocks.as_array().unwrap().clone(),
+                time_ms: 1,
+                model: None,
+                cuts: Vec::new(),
+            })
+        };
+        writer
+            .row(entry(
+                source("a1", 1),
+                Role::Assistant,
+                json!([
+                    {"type":"tool_use","id":"c1","name":"mcp__thalamus__read","input":{}},
+                    {"type":"tool_use","id":"c2","name":"mcp__thalamus__read","input":{}},
+                ]),
+            ))
+            .unwrap();
+        writer
+            .row(entry(
+                source("u1", 2),
+                Role::User,
+                json!([
+                    {"type":"tool_result","tool_use_id":"c1","content":"one"},
+                    {"type":"tool_result","tool_use_id":"c2","content":"two"},
+                ]),
+            ))
+            .unwrap();
+        writer
+            .row(Row::NoEntry {
+                source: source("u2", 3),
+                merged: true,
+            })
+            .unwrap();
+        let finished = writer.finish(None).unwrap();
+        let rows = serde_json::to_value(&finished.list).unwrap()["messages"].clone();
+        assert_eq!(rows[1]["source_entry"], 2, "{rows}");
+        assert_eq!(rows[1]["entry"], 2, "{rows}");
+        assert_eq!(rows[2]["added"], true, "{rows}");
+        assert_eq!(rows[2]["entry"], 3, "{rows}");
+        assert_eq!(rows[3]["source_mid"], "u2", "{rows}");
+        assert_eq!(rows[3]["merged_into"], 2, "{rows}");
     }
 }
