@@ -256,7 +256,13 @@ impl<'a, W: Write> Transcript<'a, W> {
         } else {
             part["state"]["status"] = json!("completed");
         }
-        part["state"]["content"] = json!(result_parts(content, !is_error));
+        // OpenCode refuses an empty list on errors and renders any text in
+        // it in addition to the error message. Keep only actual attachments.
+        // Model Runner consumes the original export shape, including [].
+        let parts = result_parts(content, !is_error);
+        if self.broca || !is_error || !parts.is_empty() {
+            part["state"]["content"] = json!(parts);
+        }
         Ok(())
     }
 

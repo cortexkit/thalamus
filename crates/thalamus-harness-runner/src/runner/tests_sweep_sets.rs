@@ -392,6 +392,51 @@ fn stored_send(rig: &stand_in::Fixture, session: &str, id: &str) -> SendRecord {
 }
 
 #[tokio::test(start_paused = true)]
+async fn permanent_relaunch_failure_does_not_poll_only_for_restore() {
+    for (reason, notice) in [
+        ("invalid_working_directory", false),
+        ("project_root_missing", true),
+    ] {
+        let rig = stand_in::fixture();
+        let reference = parked(&rig).await;
+        let mut session = rig.runner.session(&reference).unwrap().unwrap();
+        session.restore_recovery = true;
+        session.relaunch_failure = Some(reason.into());
+        rig.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&session, rig.runner.now()))
+            .unwrap();
+        if notice {
+            store_notice(&rig, &reference, None);
+        }
+        let before = visits(&rig, &[&reference])[0];
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            rig.clock.fetch_add(1_000, Ordering::SeqCst);
+            rig.runner.sweep().await;
+        }
+        assert_eq!(visits(&rig, &[&reference])[0] - before, 1, "{reason}");
+        let saved = rig.runner.session(&reference).unwrap().unwrap();
+        assert!(saved.parked && saved.restore_recovery);
+        assert_eq!(saved.relaunch_failure.as_deref(), Some(reason));
+        if notice {
+            assert!(stored_send(&rig, &reference, "clock-note")
+                .delivered
+                .is_none());
+        }
+        // A foreground repair that removes the permanent failure must make
+        // the unresolved restore actionable again without waiting a minute.
+        session.relaunch_failure = None;
+        rig.runner
+            .store
+            .write(&reference, |tx| tx.put_session(&session, rig.runner.now()))
+            .unwrap();
+        rig.runner.sweep().await;
+        assert!(!rig.runner.session(&reference).unwrap().unwrap().parked);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_parked_session_with_only_a_ride_is_not_revisited_each_tick() {
     let rig = stand_in::fixture();
     let reference = parked(&rig).await;

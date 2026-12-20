@@ -83,7 +83,7 @@ export type Replayed = {
   // before it returned (by route), how long the hook held the request, and how many
   // messages the request left the hook with. (Past a compaction marker OpenCode hands
   // over only the messages after it, and the request still carries the kept ones.)
-  renders: { host_reads: number; short: boolean; calls: Record<string, number>; hook_ms: number; messages: number }[];
+  renders: { host_reads: number; short: boolean; calls: Record<string, number>; hook_ms: number; cpu_ms?: number; messages: number }[];
 };
 
 // How the stand-in module answers a request that says what its plugin holds (`held`):
@@ -245,6 +245,9 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
     const event = fake<SessionContext>(offeredEvent({ sessionID: record.session, ...JSON.parse(record.input) }));
     const offered = { ...(event.tools ?? {}) };
     rendering = render;
+    // Sample outside the wall clock interval. Process CPU includes V8's helper
+    // threads, so it can exceed elapsed time and is never a substitute for it.
+    const cpu = unasked ? process.cpuUsage() : undefined;
     const began = performance.now();
     try {
       await hook.context(ctx, event);
@@ -254,6 +257,10 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
       continue;
     }
     render.hook_ms = performance.now() - began;
+    if (cpu) {
+      const { user, system } = process.cpuUsage(cpu);
+      render.cpu_ms = (user + system) / 1000;
+    }
     rendering = undefined;
     render.messages = Array.isArray(event.messages) ? event.messages.length : 0;
     // The hook sends its report after it has returned, and after comparing the request

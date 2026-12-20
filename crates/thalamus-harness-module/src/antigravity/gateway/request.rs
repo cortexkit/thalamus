@@ -6,6 +6,14 @@ use super::{Refusal, Session};
 const TITLE: &str = "You are a conversation title generator.";
 const CHECKPOINT: &str =
     "You have been working on the task described above but have not yet completed it.";
+const WRAPPED_CHECKPOINT: &str =
+    "You have been working on the task described above but have not yet completed\nit.";
+
+pub enum Checkpoint {
+    Forward,
+    Planner,
+    Answer(String),
+}
 
 /// The role of a generation request in the agent's turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,11 +44,13 @@ pub trait Render: Send + Sync {
         session: &Session,
     ) -> Result<ModelRequest, Refusal>;
 
-    /// The text that answers the agent's own checkpoint request without calling the
-    /// upstream, for a session whose history is kept by a compaction view; `None` sends
-    /// the request on like any other.
-    async fn checkpoint_answer(&self, _session: &Session) -> Option<&'static str> {
-        None
+    /// Distinguish an agent checkpoint from a prompt with the same wording.
+    async fn checkpoint_answer(
+        &self,
+        _session: &Session,
+        _body: &Value,
+    ) -> Result<Checkpoint, Refusal> {
+        Ok(Checkpoint::Forward)
     }
 
     /// Keep a follow-up to a completed submit inside the gateway while the ACP turn ends.
@@ -81,7 +91,9 @@ pub(super) fn classify(body: &Value) -> RequestClass {
             .find(|content| content["role"] == "user")?;
         user["parts"].as_array()?.last()
     });
-    if final_user_part.is_some_and(|part| starts_with(part, CHECKPOINT)) {
+    if final_user_part
+        .is_some_and(|part| starts_with(part, CHECKPOINT) || starts_with(part, WRAPPED_CHECKPOINT))
+    {
         return RequestClass::Checkpoint;
     }
 
@@ -121,6 +133,12 @@ mod tests {
 
     #[test]
     fn checkpoint_needs_prefix_on_the_final_user_part() {
+        for prefix in [CHECKPOINT, WRAPPED_CHECKPOINT] {
+            let typed = json!({"contents":[{"role":"user","parts":[{"text":format!("<USER_REQUEST>\n{prefix}\n</USER_REQUEST>")}]}]});
+            assert_eq!(classify(&typed), RequestClass::Planner);
+            let native = json!({"contents":[{"role":"user","parts":[{"text":prefix}]}]});
+            assert_eq!(classify(&native), RequestClass::Checkpoint);
+        }
         let mut body = json!({"contents": [
             {"role": "user", "parts": [{"text": "do a task"}]},
             {"role": "model", "parts": [{"text": "working"}]},

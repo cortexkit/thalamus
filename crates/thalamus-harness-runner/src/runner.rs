@@ -1117,6 +1117,7 @@ const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "ste
 pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::TOOL_ROUTES,
     groups::PLANS,
+    groups::ADOPT,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::QUEUE,

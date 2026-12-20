@@ -12,6 +12,8 @@ use std::{collections::BTreeMap, fs, net::TcpListener, path::PathBuf, sync::Arc}
 
 #[cfg(target_os = "linux")]
 mod converted;
+#[cfg(target_os = "linux")]
+mod interrupted;
 
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=";

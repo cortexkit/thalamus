@@ -1066,11 +1066,15 @@ fn claude_message(role: &str, content: Value) -> Value {
 }
 
 async fn map_reverse(rows: &[Option<Value>]) -> (Value, Value) {
+    map_reverse_for(rows, false).await
+}
+
+async fn map_reverse_for(rows: &[Option<Value>], broca: bool) -> (Value, Value) {
     let (f, _, request) = source(false).await;
     let mut source = f.runner.session(&request.session_ref).unwrap().unwrap();
     source.launch.model = Some(target_model().open());
     let mut bytes = Vec::new();
-    let mut transcript = reverse::Transcript::new(
+    let transcript = reverse::Transcript::new(
         &mut bytes,
         &request.session_ref,
         Uuid::nil(),
@@ -1080,6 +1084,11 @@ async fn map_reverse(rows: &[Option<Value>]) -> (Value, Value) {
         hosts(),
     )
     .unwrap();
+    let mut transcript = if broca {
+        transcript.for_broca()
+    } else {
+        transcript
+    };
     for (i, body) in rows.iter().enumerate() {
         transcript
             .push(
@@ -1563,6 +1572,42 @@ async fn harness_move_number_seed_refusal_names_direction_and_counts_only() {
             refusal.message,
             format!("{label} move tail has 1 numbered parts; source seed expects 2")
         );
+    }
+}
+
+#[tokio::test]
+async fn harness_move_reverse_sends_text_only_failures_once_without_an_empty_content_array() {
+    let mut rows = Vec::new();
+    for (id, content) in [
+        ("a", json!("missing")),
+        ("b", json!([{"type":"text","text":"missing"}])),
+    ] {
+        rows.push(claude_call(id));
+        rows.push(Some(claude_message(
+            "user",
+            json!([{"type":"tool_result","tool_use_id":id,"is_error":true,"content":content}]),
+        )));
+    }
+    rows.push(Some(claude_message(
+        "assistant",
+        json!([{"type":"text","text":"done"}]),
+    )));
+    for broca in [true, false] {
+        let (_, export) = map_reverse_for(&rows, broca).await;
+        let tools: Vec<_> = export["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["content"][0]["type"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 2);
+        let mut expected = json!({"status":"error","input":{"text":"hi"},"error":{"type":"tool.error","message":"missing"}});
+        if broca {
+            expected["content"] = json!([]);
+        }
+        for tool in tools {
+            assert_eq!(tool["content"][0]["state"], expected);
+        }
     }
 }
 

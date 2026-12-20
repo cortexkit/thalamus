@@ -4600,13 +4600,15 @@ impl Runner {
                     if cut {
                         Some(false)
                     } else {
-                        Self::quiescent_in(
-                            tx,
-                            session.restore_recovery.unwrap_or(false),
-                            commands,
-                            &boundary_sends,
-                        )
-                        .ok()
+                        // Only a foreground wake can retry a permanent launch failure.
+                        // A pending restore alone must not poll that parked host each
+                        // second. Keep the durable flag and check all other work.
+                        let can_retry_restore = session.restore_recovery.unwrap_or(false)
+                            && !session
+                                .relaunch_failure
+                                .as_deref()
+                                .is_some_and(super::recovery::Failure::is_permanent_reason);
+                        Self::quiescent_in(tx, can_retry_restore, commands, &boundary_sends).ok()
                     }
                 })
             } else {

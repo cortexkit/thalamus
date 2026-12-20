@@ -419,3 +419,45 @@ fn a_prompt_that_starts_like_the_notice_still_takes_its_prompt_step() {
     let known = pair(&items, &steps).unwrap().unwrap().known;
     assert_eq!(known[7], entry(8, &[Some("0")]));
 }
+
+#[test]
+fn clipped_request_preserves_absolute_steps_and_the_visible_reply() {
+    let rows = steps();
+    let mut clipped = items()[3..].to_vec();
+    clipped.insert(0, json!({"role":"user","parts":[{"text":"Continue"}]}));
+    clipped.push(notice());
+    assert!(pair(&clipped, &rows).is_err());
+    let matched = tail::align(&clipped, &rows, 5).unwrap().unwrap();
+    assert_eq!(matched.known[0], Known::Padding);
+    assert_eq!(matched.known[1], entry(3, &[Some("c2"), Some("c3")]));
+    assert_eq!(matched.known[2], results(&[(4, "c2"), (5, "c3")]));
+    assert_eq!(matched.known[3], entry(6, &[Some("0")]));
+    let view = plan(
+        json!([
+            {"item":"insert","id":"summary","role":"user","texts":["SUMMARY"]},
+            {"item":"entry","ordinal":7,"mid":"step-6","parts":[{"id":"0","prefix":false}]}
+        ]),
+        json!({}),
+        Some("step-6"),
+    );
+    let rendered = render(&clipped, &matched.known, &HashSet::new(), &view).unwrap();
+    assert_eq!(rendered.len(), 4);
+    assert_eq!(rendered[0]["parts"][0]["text"], "SUMMARY");
+    assert_eq!(rendered[1..], clipped[3..]);
+    assert!(tail::align(&clipped, &rows, 1).is_err());
+    assert!(tail::align(&clipped[4..], &rows, 5).is_err());
+    let original = tail::digest(&clipped);
+    clipped[0]["parts"][0]["text"] = json!("Continue please");
+    assert_ne!(original, tail::digest(&clipped));
+    assert!(tail::align(&clipped, &rows, 5).is_err());
+}
+
+#[test]
+fn a_real_continue_prompt_keeps_its_ordinal() {
+    let mut rows = steps();
+    rows[0].body["parts"][0]["text"] = json!("Continue");
+    let mut request = items();
+    request[0]["parts"][0]["text"] = json!("Continue");
+    let matched = tail::align(&request, &rows, 0).unwrap().unwrap();
+    assert_eq!(matched.known[0], entry(0, &[Some("0")]));
+}
