@@ -86,8 +86,14 @@ async fn turn(rig: &Rig, binding: &super::super::Binding, id: &str) {
     assert_eq!(status["state"], "completed", "{status}");
 }
 
-async fn rig(label: &str, plugin: PathBuf, report: &Path, versions: &Versions) -> Rig {
-    Rig::start_full_loader_version(
+async fn rig(
+    label: &str,
+    plugin: PathBuf,
+    report: &Path,
+    versions: &Versions,
+    with_model_facts: bool,
+) -> Rig {
+    Rig::start_configured_host(
         label,
         None,
         crate::opencode2::Hosts {
@@ -96,9 +102,13 @@ async fn rig(label: &str, plugin: PathBuf, report: &Path, versions: &Versions) -
             ..Default::default()
         },
         false,
-        None,
-        Some(versions.loader.clone()),
-        Some(versions.a.clone()),
+        with_model_facts.then_some(false),
+        (Some(versions.loader.clone()), Some(versions.a.clone())),
+        |root, _| {
+            if with_model_facts {
+                crate::model_facts::publish_test_version(root, 42, true);
+            }
+        },
     )
     .await
 }
@@ -131,14 +141,14 @@ async fn loaded(rig: &Rig, plugin: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN and THALAMUS_TEST_HOLDER_IMAGE; real loader and loopback model"]
 async fn real_opencode2_auth_plugins_update_and_rollback_keep_the_server() {
     let folder = crate::tests::scratch::scratch("auth-swap-plugins");
     let report = folder.join("report.jsonl");
     let a = auth(&folder, "a", false);
     let b = auth(&folder, "b", false);
     let versions = Versions::new("opencode2-plugin");
-    let mut rig = rig("auth-swap", a.clone(), &report, &versions).await;
+    let mut rig = rig("auth-swap", a.clone(), &report, &versions, true).await;
     // A shipped build's host has no vault until the module sets one. The throwaway test
     // server is built inside the update, so it must bring its own.
     crate::opencode2::start_without_a_vault(&rig.root);
@@ -148,6 +158,10 @@ async fn real_opencode2_auth_plugins_update_and_rollback_keep_the_server() {
     assert!(pid.as_u64().unwrap() > 0);
     let holder_path = rig.root.join("holders/opencode2.json");
     let original: Value = serde_json::from_slice(&std::fs::read(&holder_path).unwrap()).unwrap();
+    let holders = thalamus_holder::holders_dir(&rig.root);
+    let old = crate::model_facts::held::read(&holders, &held_record(&rig)).unwrap();
+    let newest = crate::model_facts::publish_test_version(&rig.root, 43, true);
+    assert_ne!(old, newest);
     rig.config.hosts.plugins = vec![b.clone()];
     rig.restart_keeping_hosts(None).await.unwrap();
     rig.running.host().wait_for_auth_plugin_trials().await;
@@ -163,6 +177,12 @@ async fn real_opencode2_auth_plugins_update_and_rollback_keep_the_server() {
     let after: Value = serde_json::from_slice(&std::fs::read(&holder_path).unwrap()).unwrap();
     assert_eq!(after["launch_digest"], original["launch_digest"]);
     assert_eq!(after["holder"], original["holder"]);
+    assert_eq!(
+        crate::model_facts::held::read(&holders, &held_record(&rig)),
+        Some(old.clone())
+    );
+    #[cfg(target_os = "linux")]
+    crate::model_facts::assert_process_paths(pid.as_u64().unwrap() as u32, &old);
     // A second start with B must use the accepted sidecar rather than test B again.
     let count = test_servers(&report, "b", &pid).len();
     rig.restart_keeping_hosts(None).await.unwrap();
@@ -198,7 +218,7 @@ async fn real_opencode2_auth_plugins_update_in_place_on_a_server_launched_before
     let a = auth(&folder, "a", false);
     let b = auth(&folder, "b", false);
     let versions = Versions::new("opencode2-plugin");
-    let mut rig = rig("auth-swap-no-sidecar", a.clone(), &report, &versions).await;
+    let mut rig = rig("auth-swap-no-sidecar", a.clone(), &report, &versions, false).await;
     let binding = rig.binding("ses_auth_swap_no_sidecar");
     turn(&rig, &binding, "one").await;
     let pid = server_api(&rig, "GET", "/api/info", None)["pid"].clone();
@@ -234,7 +254,7 @@ async fn real_opencode2_auth_plugins_failed_load_keeps_config_and_names_health()
     let a = auth(&folder, "a", false);
     let bad = auth(&folder, "bad", true);
     let versions = Versions::new("opencode2-plugin");
-    let mut rig = rig("auth-fail", a.clone(), &report, &versions).await;
+    let mut rig = rig("auth-fail", a.clone(), &report, &versions, false).await;
     let binding = rig.binding("ses_auth_fail");
     turn(&rig, &binding, "one").await;
     let pid = server_api(&rig, "GET", "/api/info", None)["pid"].clone();
@@ -273,7 +293,7 @@ async fn real_opencode2_auth_plugins_interrupted_commit_rewrites_the_earlier_con
     let a = auth(&folder, "a", false);
     let b = auth(&folder, "b", false);
     let versions = Versions::new("opencode2-plugin");
-    let mut rig = rig("auth-interrupted", a.clone(), &report, &versions).await;
+    let mut rig = rig("auth-interrupted", a.clone(), &report, &versions, false).await;
     let binding = rig.binding("ses_auth_interrupted");
     turn(&rig, &binding, "one").await;
     let pid = server_api(&rig, "GET", "/api/info", None)["pid"].clone();

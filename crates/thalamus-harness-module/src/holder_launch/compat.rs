@@ -536,7 +536,14 @@ impl Compat {
         match &expected.launch {
             Ok(launch) if launch == held_launch && sidecar.as_ref().is_none_or(|s| s.state == crate::opencode2::auth_plugins::State::Applied) => Verdict::Adopt,
             Ok(_) if sidecar.as_ref().zip(opencode2_launch).is_some_and(|(s, (_, facts))| {
-                s.needs_update(facts)
+                // A sign-in update does not change the running server's model paths.
+                match model_launch.as_ref().and_then(|latest| latest.held_source(record, holders)) {
+                    Some(source) => crate::opencode2::auth_plugins::expectation(
+                        &source.root,
+                        source.config.opencode2.as_ref(),
+                    ).is_some_and(|(_, held_path_facts)| s.needs_update(&held_path_facts)),
+                    None => s.needs_update(facts),
+                }
             }) => Verdict::Adopt,
             Ok(launch) if expected.replace_changed_launch => {
                 if launch != held_launch
@@ -630,12 +637,11 @@ impl Compat {
 }
 
 impl ModelLaunch {
-    fn flag_if_only_paths_changed(
+    fn held_source(
         &self,
         record: &HolderRecord,
         holders: Option<&std::path::Path>,
-        held_digest: &str,
-    ) -> Option<Verdict> {
+    ) -> Option<Source> {
         let default;
         let holders = match holders {
             Some(holders) => holders,
@@ -650,7 +656,16 @@ impl ModelLaunch {
         }
         // Start with the unmodified candidate config, so a held launch without a rendered
         // model list uses the configured env, not the newest catalog's rendered list.
-        let source = self.source.with_model_paths(&paths);
+        Some(self.source.with_model_paths(&paths))
+    }
+
+    fn flag_if_only_paths_changed(
+        &self,
+        record: &HolderRecord,
+        holders: Option<&std::path::Path>,
+        held_digest: &str,
+    ) -> Option<Verdict> {
+        let source = self.held_source(record, holders)?;
         let expected = super::digest::expectation_of(&source, &record.host_id)?;
         if expected.launch.ok()? != held_digest {
             return None;
@@ -872,15 +887,18 @@ pub(crate) mod tests {
             let root = tempfile::tempdir().unwrap();
             let exe = root.path().join("opencode");
             let plugin = root.path().join("plugin");
+            let auth = root.path().join("anthropic-auth-1.0.0.mjs");
             std::fs::write(&exe, "host image").unwrap();
             std::fs::create_dir(&plugin).unwrap();
             std::fs::write(plugin.join("index.ts"), "plugin content").unwrap();
+            std::fs::write(&auth, "old sign-in plugin").unwrap();
             let config = Arc::new(crate::config::LaunchConfig {
                 model_facts_enabled: true,
                 opencode2: Some(
                     serde_json::from_value(serde_json::json!({
                         "executable": exe,
                         "plugin": plugin,
+                        "hosts": {"plugins": [auth]},
                     }))
                     .unwrap(),
                 ),
@@ -910,11 +928,44 @@ pub(crate) mod tests {
             let dir = thalamus_holder::holders_dir(self.root.path());
             std::fs::create_dir(&dir).unwrap();
             crate::model_facts::held::write(&dir, &self.record, self.old.clone()).unwrap();
+            let config = self.config.with_model_paths(&self.old);
+            let facts =
+                crate::opencode2::launch_facts(config.opencode2.as_ref().unwrap(), true).unwrap();
+            thalamus_holder::record::write_private_atomically(
+                &dir.join("opencode2.launch-facts"),
+                &serde_json::to_vec(&serde_json::json!({
+                    "holder": self.record.holder.identity,
+                    "digest": self.record.launch_digest,
+                    "facts": facts,
+                    "state": "applied",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        fn change_sign_in_plugin(&mut self) {
+            let auth = self.root.path().join("anthropic-auth-1.0.1.mjs");
+            std::fs::write(&auth, "new sign-in plugin").unwrap();
+            Arc::make_mut(&mut self.config)
+                .opencode2
+                .as_mut()
+                .unwrap()
+                .hosts
+                .plugins = vec![auth];
         }
 
         fn verdict(&self) -> Verdict {
             crate::wire::start_compat(self.root.path(), self.config.clone()).verdict(&self.record)
         }
+    }
+
+    #[test]
+    fn carried_launch_with_newer_model_facts_adopts_an_in_place_sign_in_update() {
+        let mut change = FactsChange::new();
+        change.write_sidecar();
+        change.change_sign_in_plugin();
+        assert_eq!(change.verdict(), Verdict::Adopt);
     }
 
     #[test]
@@ -935,6 +986,7 @@ pub(crate) mod tests {
     fn carried_launch_with_newer_model_facts_and_other_changes_still_drains() {
         let mut change = FactsChange::new();
         change.write_sidecar();
+        change.change_sign_in_plugin();
         Arc::make_mut(&mut change.config)
             .opencode2
             .as_mut()

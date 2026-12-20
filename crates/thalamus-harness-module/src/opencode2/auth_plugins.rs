@@ -301,11 +301,20 @@ impl Opencode2Host {
     // Called with the server lock held, so only one trial starts for a holder even
     // if its attachment closes and the module adopts it again.
     pub(super) fn update_auth_plugins(&self, record: &HolderRecord) {
-        let config = self.config_with_model_paths(self.compat().model_paths().as_ref());
+        let latest = self.compat().model_paths();
+        let old = read(&self.data_root, record);
+        // The live server keeps its launch environment. Test and record the plugin
+        // update with those paths, even if a newer catalog is ready for its next launch.
+        let held_paths = if old.is_some() && latest.is_some() {
+            crate::model_facts::held::read(&self.holders_dir, record)
+        } else {
+            None
+        };
+        let config = self.config_with_model_paths(held_paths.as_ref().or(latest.as_ref()));
         let Ok(facts) = launch_facts(&config, self.module.vault_relay.get().is_some()) else {
             return;
         };
-        let Some(old) = read(&self.data_root, record) else {
+        let Some(old) = old else {
             // A server an earlier build launched has no sidecar. When it runs exactly the
             // launch this build would make, record that now, so a later sign-in plugin
             // update can be applied in place instead of replacing the server.
@@ -332,7 +341,7 @@ impl Opencode2Host {
         let identity = holder.clone();
         let task = tokio::spawn(async move {
             let result = match host
-                .check_auth_plugins_until_stopped(Some(&mut stopped))
+                .check_auth_plugins_until_stopped(config, Some(&mut stopped))
                 .await
             {
                 Ok(Some(config)) => Ok(config),
@@ -444,20 +453,21 @@ impl Opencode2Host {
 
     #[cfg(test)]
     async fn check_auth_plugins(&self) -> Result<Value, String> {
-        self.check_auth_plugins_until_stopped(None)
+        let config = self.config_with_model_paths(self.compat().model_paths().as_ref());
+        self.check_auth_plugins_until_stopped(config, None)
             .await
             .map(|config| config.expect("a check without a stop signal runs to completion"))
     }
 
     async fn check_auth_plugins_until_stopped(
         &self,
+        config: Config,
         mut stop: Option<&mut Stop>,
     ) -> Result<Option<Value>, String> {
         let root = self
             .data_root
             .join(format!("{}{}", abandoned::PREFIX, message_id()));
         thalamus_holder::record::private_dir(&root).map_err(|e| e.to_string())?;
-        let config = self.config_with_model_paths(self.compat().model_paths().as_ref());
         let test = Arc::new(Self::new_server(
             self.ledger.clone(),
             config,

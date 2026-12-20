@@ -15,6 +15,12 @@ struct Rig {
 
 impl Rig {
     async fn new(with_login: bool) -> Self {
+        Self::start(with_login, false).await
+    }
+
+    async fn start(with_login: bool, with_model_facts: bool) -> Self {
+        use crate::model_facts::publish_test_version;
+
         let root = tempfile::tempdir().unwrap();
         let path = root.path();
         let (_, ledger) = crate::tests::open(&path.join("store.db"));
@@ -24,6 +30,11 @@ impl Rig {
         for plugin in ["bridge", "auth-old", "auth-new"] {
             fs::create_dir(path.join(plugin)).unwrap();
             fs::write(path.join(plugin).join("index.ts"), "export default {};").unwrap();
+        }
+        if with_model_facts {
+            let accessor = path.join("bridge").join(VAULT_ACCESSOR_PLUGIN);
+            fs::create_dir(&accessor).unwrap();
+            fs::write(accessor.join("index.ts"), "export default {};").unwrap();
         }
         let mut config = Config {
             executable,
@@ -42,7 +53,22 @@ impl Rig {
         };
         config.hosts.plugins = vec![path.join("auth-old")];
         let secrets = crate::module_secrets::Secrets::in_memory();
+        let model_compat = |config: &Config| {
+            crate::wire::start_compat(
+                path,
+                Arc::new(crate::config::LaunchConfig {
+                    model_facts_enabled: true,
+                    opencode2: Some(config.clone()),
+                    ..Default::default()
+                }),
+            )
+        };
         let old = Opencode2Host::new(ledger.clone(), config.clone(), path);
+        if with_model_facts {
+            publish_test_version(path, 42, true);
+            old.set_compat(model_compat(&config));
+            old.set_vault_relay(crate::vault_relay::HostVault::Unavailable);
+        }
         let _ = old
             .seams
             .machine_config
@@ -71,11 +97,21 @@ impl Rig {
         old.release().await;
 
         config.hosts.plugins = vec![path.join("auth-new")];
-        let facts = launch_facts(&config, false).unwrap();
-        let mut compat = compat(path, &facts);
-        compat.digests.get_mut(held::HOST_ID).unwrap().plugin = Ok(original.plugin.digest.clone());
-        assert_eq!(compat.verdict(&original), Verdict::Adopt);
+        let compat = if with_model_facts {
+            publish_test_version(path, 43, true);
+            model_compat(&config)
+        } else {
+            let facts = launch_facts(&config, false).unwrap();
+            let mut compat = compat(path, &facts);
+            compat.digests.get_mut(held::HOST_ID).unwrap().plugin =
+                Ok(original.plugin.digest.clone());
+            assert_eq!(compat.verdict(&original), Verdict::Adopt);
+            compat
+        };
         let host = Arc::new(Opencode2Host::new(ledger, config, path));
+        if with_model_facts {
+            host.set_vault_relay(crate::vault_relay::HostVault::Unavailable);
+        }
         let _ = host
             .seams
             .machine_config
@@ -253,6 +289,36 @@ async fn auth_plugin_trial_applies_the_config_only_after_it_passes() {
     assert_eq!(facts.state, State::Applied);
     assert!(!facts.needs_update(&launch_facts(&rig.host.config, false).unwrap()));
     rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_plugin_trial_with_newer_model_facts_records_the_held_launch() {
+    let rig = Rig::start(false, true).await;
+    let root = rig.root.path();
+    let holders = thalamus_holder::holders_dir(root);
+    let old_paths = crate::model_facts::held::read(&holders, &rig.original).unwrap();
+    assert_ne!(rig.host.compat().model_paths(), Some(old_paths.clone()));
+    let before = read(root, &rig.original).unwrap();
+
+    rig.adopt().await;
+    rig.host.wait_for_auth_plugin_trials().await;
+    let config = fs::read_to_string(rig.config_path()).unwrap();
+    let after = read(root, &rig.original).unwrap();
+    let paths = crate::model_facts::held::read(&holders, &rig.original);
+    rig.shutdown().await;
+
+    assert!(
+        config.contains("auth-new") && !config.contains("auth-old"),
+        "{config}"
+    );
+    assert_eq!(after.state, State::Applied);
+    assert_eq!(
+        after.facts["auth_plugins"][0]["path"],
+        json!(root.join("auth-new"))
+    );
+    assert_eq!(after.facts["env"], before.facts["env"]);
+    assert_ne!(after.held_digest(), before.held_digest());
+    assert_eq!(paths, Some(old_paths));
 }
 
 #[tokio::test]
