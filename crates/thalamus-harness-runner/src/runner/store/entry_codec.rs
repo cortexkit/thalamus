@@ -9,6 +9,7 @@ pub mod pi;
 pub mod pi_delivery;
 mod server_fallback;
 
+pub(crate) use gemini::clean_answer as clean_gemini_answer;
 pub(crate) use gemini::display_row as gemini_display_row;
 pub(crate) use gemini::name_plan_tools as gemini_name_plan_tools;
 

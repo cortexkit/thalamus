@@ -693,13 +693,26 @@ impl Runner {
                             .as_ref()
                             .and_then(|id| policy.get(id))
                             .is_some_and(|(_, raw)| *raw)
-                            && message.tag_rendered.unwrap_or_else(|| {
-                                owner
-                                    .as_ref()
-                                    .and_then(|owner| policy.get(owner))
-                                    .map(|(tags, _)| *tags)
-                                    .unwrap_or(session.render_tags)
-                            }),
+                            && if entry.codec.profile()
+                                == crate::compaction::GEMINI_SERIALIZER_PROFILE
+                            {
+                                // The agent's journal does not say whether the request
+                                // showed numbers. Freeze the fallback at first intake;
+                                // a plan change must not reclassify a stored answer.
+                                entry.role == Some("assistant")
+                                    && restored(&message.mid)
+                                        .map(|prior| prior.tag_rendered)
+                                        .or(message.tag_rendered)
+                                        .unwrap_or_else(|| session.cleans_replies())
+                            } else {
+                                message.tag_rendered.unwrap_or_else(|| {
+                                    owner
+                                        .as_ref()
+                                        .and_then(|owner| policy.get(owner))
+                                        .map(|(tags, _)| *tags)
+                                        .unwrap_or(session.render_tags)
+                                })
+                            },
                     },
                     tags,
                 },

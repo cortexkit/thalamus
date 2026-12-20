@@ -1719,8 +1719,11 @@ impl Runner {
             if row.id.is_empty() {
                 return Err(unreadable(index, "message_id_missing"));
             }
-            let message: Value =
+            let mut message: Value =
                 serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
+            let cleaned = stored.tag_rendered
+                && gemini_body(&message)
+                && store::entry_codec::clean_gemini_answer(&mut message);
             // A Pi photo message shows its sender's words without the image notes Pi added
             // for the model, told apart by the text its delivery handed Pi. Blocks and
             // descriptors reads identify parts by the digests taken at intake, so they
@@ -1789,8 +1792,10 @@ impl Runner {
                 _ => None,
             };
             let exposed = rendered
+                .as_ref()
+                .or(cleaned.then_some(&message))
                 .map(|rendered| {
-                    RawValue::from_string(rendered.to_string())
+                    serde_json::value::to_raw_value(rendered)
                         .map_err(|_| unreadable(index, "not_json"))
                 })
                 .transpose()?;
@@ -2199,6 +2204,29 @@ impl Runner {
         let ordinal = stored.ordinal;
         let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
+        // The native seal also verifies checkpoint restoration. Do not change it
+        // to the reader's digest, or replay would mistake a cleaned answer for an edit.
+        if stored.tag_rendered
+            && codec.profile() == crate::compaction::GEMINI_SERIALIZER_PROFILE
+            && stored.role == "assistant"
+        {
+            let mut message: Value = serde_json::from_str(&stored.raw)
+                .map_err(|_| Refusal::transient("the stored reply is not JSON"))?;
+            if store::entry_codec::clean_gemini_answer(&mut message) {
+                let (described, parts, _) = codec
+                    .describe(&message, true)
+                    .map_err(|_| Refusal::transient("the cleaned reply cannot be described"))?;
+                return Ok(store::media::DescribedEntry {
+                    ordinal,
+                    written_at: stored.written_at,
+                    run_id: stored.run_id.clone(),
+                    delivered_as: stored.delivered_as.clone(),
+                    digest: described.digest.clone(),
+                    parts,
+                    described,
+                });
+            }
+        }
         match self.store.snapshot(session_ref, |tx| {
             tx.described_entry(codec, lineage, ordinal, rebuild, Some(stored))
         })? {
@@ -2637,6 +2665,7 @@ impl Runner {
                 crate::runner::store::entry_codec::opencode2::model_role(base)
             }
             crate::runner::host::CLAUDE_CODE => base["role"].as_str(),
+            _ if gemini_body(base) => Some(stored.role.as_str()),
             // Only these hosts' sessions have an entry codec, which this read needed.
             _ => None,
         }

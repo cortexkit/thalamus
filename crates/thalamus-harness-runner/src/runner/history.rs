@@ -1028,6 +1028,94 @@ mod tests {
             "files": [{"data": data, "mime": "image/png", "name": "photo.png", "source": {"type": "inline"}}]})
     }
 
+    #[tokio::test]
+    async fn gemini_reader_cleans_by_ingest_scope_before_computing_all_page_forms() {
+        use super::super::read::ReadOptions;
+        let rig = seeded(2).await;
+        let reference = owner().session_ref().unwrap();
+        let mut session = rig.runner.session(&reference).unwrap().unwrap();
+        session.harness = super::super::host::ANTIGRAVITY.into();
+        let sign = '\u{a7}';
+        let text = format!("{sign}7{sign} answer");
+        let profile = crate::compaction::GEMINI_SERIALIZER_PROFILE;
+        for (n, clean) in [(3, true), (4, false)] {
+            let mid = format!("step-{}", n - 1);
+            let original = json!({"id":mid,"kind":"model","role":"model","status":3,"stepDigest":"untouched","createdAt":1,"finishedAt":2,
+                "parts":[{"text":text,"thoughtSignature":"AQ=="},{"text":text,"thought":true}]});
+            let raw = original.to_string();
+            let seal = store::harness_content::entry_digest(&original);
+            rig.runner
+                .store
+                .write(&reference, |tx| {
+                    tx.put_session(&session, 1)?;
+                    tx.append_entries_as(
+                        profile,
+                        &session.lineage,
+                        &[EntryInput {
+                            mid: &mid,
+                            raw: &raw,
+                            written_at: n,
+                            role: "assistant",
+                            parent_mid: None,
+                            origin: "host",
+                            host_semantic_digest: &seal,
+                            entry_digest: &seal,
+                            run_id: None,
+                            delivered_as: None,
+                            anchor_mid: None,
+                            tag_rendered: clean,
+                        }],
+                        SourceCheckpoint::default(),
+                    )
+                })
+                .unwrap();
+            let mut shown = original.clone();
+            if clean {
+                shown["parts"][0]["text"] = json!("answer");
+            }
+            let codec = store::entry_codec::for_session(&session).unwrap();
+            let (expected, parts, _) = codec.describe(&shown, clean).unwrap();
+            for media in [
+                MediaMode::Inline,
+                MediaMode::MediaRefs,
+                MediaMode::Descriptors,
+                MediaMode::Blocks,
+            ] {
+                let raw_page = rig
+                    .runner
+                    .page(
+                        &reference,
+                        &session,
+                        ReadMode::Range { from_ordinal: n },
+                        1,
+                        1 << 20,
+                        media,
+                        ReadOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                let page: Value = serde_json::from_str(&raw_page).unwrap();
+                let item = &page["messages"][0];
+                assert_eq!(item["message"], shown, "{media:?}");
+                assert_eq!(item["role"], "assistant");
+                if matches!(media, MediaMode::Descriptors | MediaMode::Blocks) {
+                    assert_eq!(item["digest"], expected.digest);
+                    for (i, part) in parts.iter().enumerate() {
+                        assert_eq!(item["part_digests"][i]["digest"], part.digest);
+                    }
+                }
+            }
+            assert_eq!(
+                rig.runner
+                    .stored_entry_by_mid(&reference, &mid)
+                    .unwrap()
+                    .unwrap()
+                    .entry_digest,
+                seal
+            );
+        }
+    }
+
     fn antigravity_projection(body: &Value) -> Value {
         serde_json::to_value(
             super::super::block_order::project(

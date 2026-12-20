@@ -410,6 +410,8 @@ pub(super) struct SurvivorMove {
 /// when it is stored again after the kept prefix.
 #[derive(Clone)]
 pub(super) struct RemovedEntry {
+    /// Whether to clean echoed tags, as recorded when the entry was first stored.
+    pub(super) tag_rendered: bool,
     /// The run it belonged to, if any.
     pub(super) run_id: Option<String>,
     /// When the runner first stored it.
@@ -520,6 +522,7 @@ impl Runner {
                     removed.insert(
                         entry.mid,
                         RemovedEntry {
+                            tag_rendered: entry.tag_rendered,
                             run_id: entry.run_id,
                             written_at: entry.written_at,
                             delivered_as: entry.delivered_as,
@@ -777,6 +780,7 @@ impl Runner {
                 (
                     entry.mid.clone(),
                     RemovedEntry {
+                        tag_rendered: entry.tag_rendered,
                         run_id: entry.run_id.clone(),
                         written_at: entry.written_at,
                         delivered_as: entry.delivered_as.clone(),

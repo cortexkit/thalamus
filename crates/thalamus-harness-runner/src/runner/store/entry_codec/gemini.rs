@@ -16,6 +16,33 @@ fn calls(value: &Value) -> impl Iterator<Item = &Value> {
     parts(value).filter_map(|part| part.get("functionCall"))
 }
 
+/// A reader sees the visible answer without echoed message numbers. Run this
+/// only on a verified copy, never on the native step used to replay a checkpoint.
+pub(crate) fn clean_answer(value: &mut Value) -> bool {
+    if value["role"] != "model" {
+        return false;
+    }
+    let mut changed = false;
+    for part in value
+        .get_mut("parts")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if part["thought"] == true {
+            continue;
+        }
+        if let Some(Value::String(text)) = part.get_mut("text") {
+            let clean = cortexkit_compaction_view::clean::clean_reply(text).text;
+            if clean != *text {
+                *text = clean;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 use crate::neutral::antigravity::reader_tool_name;
 
 /// Rename each plan tool call in `row`, a projection of a `gemini-steps` body, by the
@@ -192,6 +219,25 @@ impl EntryCodec for Gemini {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn clean_only_visible_answers_and_keep_the_signature_and_empty_part() {
+        let tag = "\u{a7}42\u{a7}";
+        let mut row = json!({"role":"model","kind":"model","stepDigest":"original","parts":[
+            {"text":tag,"thoughtSignature":"AQ=="}, {"text":format!("{tag} ready")},
+            {"thought":true,"text":tag}, {"functionCall":{"id":"a","name":"echo","args":{"text":tag}}}
+        ]});
+        let mut expected = row.clone();
+        expected["parts"][0]["text"] = json!("");
+        expected["parts"][1]["text"] = json!("ready");
+        let mut prompt = row.clone();
+        prompt["role"] = json!("user");
+        assert!(!clean_answer(&mut prompt));
+        assert_eq!(prompt["parts"], row["parts"]);
+        assert!(clean_answer(&mut row));
+        assert_eq!(row, expected);
+        assert!(!clean_answer(&mut row));
+    }
 
     #[test]
     fn gemini_counts_numbered_parts_without_counting_a_separate_tool_result() {
