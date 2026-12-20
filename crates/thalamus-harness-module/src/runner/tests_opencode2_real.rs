@@ -6673,7 +6673,7 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
     match record.state {
         CallState::Done => assert_eq!(
             record.outcome.as_ref().unwrap()["outcome"],
-            "unknown",
+            "outcome_unknown",
             "{record:?}"
         ),
         CallState::Tombstone => {}
