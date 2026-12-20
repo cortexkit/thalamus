@@ -2368,8 +2368,11 @@ impl Runner {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter_map(|part| part["functionCall"]["id"].as_str())
-                    .map(|id| {
+                    .filter_map(|part| {
+                        let call = &part["functionCall"];
+                        Some((call["id"].as_str()?, call["name"].as_str()))
+                    })
+                    .map(|(id, name)| {
                         let keyed = keys.derived(
                             &super::call_identity::index_of(tx),
                             mid,
@@ -2379,6 +2382,13 @@ impl Runner {
                         let mut call = cortexkit_role_llm_runner::read::ToolTime::new(id);
                         call.started_at = times.dispatched_at;
                         call.finished_at = times.answered_at;
+                        // A plan tool is stored under the agent's prefixed name; live frames
+                        // name it by its plan name, so the page names it the same way.
+                        if let Some(plan) =
+                            name.and_then(crate::neutral::antigravity::plan_tool_name)
+                        {
+                            call = call.with_name(plan);
+                        }
                         if let Some((_, pin)) =
                             super::call_identity::dispatch_of(tx, &keyed, id, false)?
                         {

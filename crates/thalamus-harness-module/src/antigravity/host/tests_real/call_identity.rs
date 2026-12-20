@@ -202,6 +202,8 @@ async fn real_antigravity_serves_each_calls_identity_and_times() {
         };
         assert_eq!(time["tool_call_id"], json!(id), "{time}");
         assert_eq!(time["call_key"], json!(key), "{time}");
+        // The plan's name, as live frames and display rows name the call.
+        assert_eq!(time["name"], "echo", "{time}");
         assert!(time.get("call_carrier").is_none(), "{time}");
         let pin = time["schema_pin"]
             .as_str()
