@@ -184,6 +184,11 @@ fn native_sign_in() -> Result<(), String> {
 impl AntigravityHost {
     pub const STARTS_SESSIONS: bool = true;
 
+    /// The agent release this host runs.
+    pub(crate) fn version(&self) -> &str {
+        &self.config.version
+    }
+
     pub fn new(ledger: SharedLedger, config: Config, root: &Path) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             config,

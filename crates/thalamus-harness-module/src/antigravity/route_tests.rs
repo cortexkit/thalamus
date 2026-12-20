@@ -1,8 +1,24 @@
 use super::{agent_model, resolve_native_route_id, served, RouteError};
 
 #[test]
+fn helium_is_served_only_from_release_1_6_1() {
+    for (version, listed) in [
+        ("1.5.29", false),
+        ("1.5.32", false),
+        ("1.6.1", true),
+        ("1.10.0", true),
+    ] {
+        assert_eq!(
+            served(version)["google"].contains("antigravity-gemini-helium"),
+            listed,
+            "{version}"
+        );
+    }
+}
+
+#[test]
 fn served_lists_every_routed_model_under_its_provider() {
-    let served = served();
+    let served = served(crate::antigravity::PINNED_VERSION);
     assert_eq!(served.keys().collect::<Vec<_>>(), ["google"]);
     assert_eq!(
         served["google"]
@@ -15,6 +31,7 @@ fn served_lists_every_routed_model_under_its_provider() {
             "antigravity-gemini-4-carbon",
             "antigravity-gemini-4-hydrogen",
             "antigravity-gemini-4-neon",
+            "antigravity-gemini-helium",
         ]
     );
 }
@@ -78,6 +95,18 @@ fn route_ids_match_reference_table() {
                 "gemini-4-neon-high",
             ],
             Some("gemini-4-neon-xhigh"),
+        ),
+        // Helium: the Model Catalog's Antigravity row defaults to high and lists low to
+        // xhigh, the same wire names Google's Antigravity docs give.
+        (
+            "google/antigravity-gemini-helium",
+            "gemini-helium-high",
+            [
+                "gemini-helium-low",
+                "gemini-helium-medium",
+                "gemini-helium-high",
+            ],
+            Some("gemini-helium-xhigh"),
         ),
     ];
     for (model, default, routes, xhigh) in rows {

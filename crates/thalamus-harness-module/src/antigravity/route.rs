@@ -10,6 +10,9 @@ struct Routes {
     xhigh: Option<&'static str>,
     /// The model's context window and output limit, from the Model Catalog's row.
     limits: (u64, u64),
+    /// The oldest agent release Google serves the model to, when newer than every
+    /// release this host accepts. Google offers new Gemini models only to new releases.
+    since: Option<&'static str>,
 }
 
 // The route strings come from antigravity-auth's AGY_NATIVE_MODEL_DEFINITIONS;
@@ -24,6 +27,7 @@ const ROUTES: &[(&str, Routes)] = &[
             high: "claude-opus-5-5-high",
             xhigh: None,
             limits: (1_000_000, 128_000),
+            since: None,
         },
     ),
     (
@@ -35,6 +39,7 @@ const ROUTES: &[(&str, Routes)] = &[
             high: "claude-sonnet-5-5-high",
             xhigh: None,
             limits: (1_000_000, 128_000),
+            since: None,
         },
     ),
     (
@@ -46,6 +51,7 @@ const ROUTES: &[(&str, Routes)] = &[
             high: "gemini-4-carbon-high",
             xhigh: None,
             limits: (1_048_576, 65_536),
+            since: None,
         },
     ),
     (
@@ -57,6 +63,19 @@ const ROUTES: &[(&str, Routes)] = &[
             high: "gemini-4-hydrogen-high",
             xhigh: Some("gemini-4-hydrogen-xhigh"),
             limits: (1_048_576, 65_536),
+            since: None,
+        },
+    ),
+    (
+        "google/antigravity-gemini-helium",
+        Routes {
+            default: "gemini-helium-high",
+            low: "gemini-helium-low",
+            medium: "gemini-helium-medium",
+            high: "gemini-helium-high",
+            xhigh: Some("gemini-helium-xhigh"),
+            limits: (524_288, 65_536),
+            since: Some("1.6.1"),
         },
     ),
     (
@@ -68,6 +87,7 @@ const ROUTES: &[(&str, Routes)] = &[
             high: "gemini-4-neon-high",
             xhigh: Some("gemini-4-neon-xhigh"),
             limits: (524_288, 65_536),
+            since: None,
         },
     ),
 ];
@@ -82,11 +102,17 @@ pub(super) fn limits(provider: &str, model: &str) -> Option<(u64, u64)> {
         .map(|(_, routes)| routes.limits)
 }
 
-/// The models this host serves, by provider: what the runner lists for routing.
-pub(crate) fn served() -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+/// The models this host serves on agent release `version`, by provider: what the
+/// runner lists for routing.
+pub(crate) fn served(
+    version: &str,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
     let mut served =
         std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
-    for (row, _) in ROUTES {
+    for (row, _) in ROUTES
+        .iter()
+        .filter(|(_, routes)| routes.since.is_none_or(|since| at_least(version, since)))
+    {
         let (provider, model) = row.split_once('/').expect("route rows are provider/model");
         served
             .entry(provider.into())
@@ -94,6 +120,17 @@ pub(crate) fn served() -> std::collections::BTreeMap<String, std::collections::B
             .insert(model.into());
     }
     served
+}
+
+/// Whether release `version` is `since` or newer, comparing dotted numbers.
+fn at_least(version: &str, since: &str) -> bool {
+    let numbers = |release: &str| -> Vec<u64> {
+        release
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect()
+    };
+    numbers(version) >= numbers(since)
 }
 
 #[derive(Debug, PartialEq, Eq)]
