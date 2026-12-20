@@ -46,6 +46,9 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     const called: string[] = [];
     const held: number[] = [];
     let first: number | undefined;
+    let firstCpu: number | undefined;
+    let slowestCpu: number | undefined;
+    let slowest = -1;
     // The largest request that went out unasked, in messages, and the hook's time for
     // the largest ones: the budget is for a long session, not only for the short ones.
     let largest = 0;
@@ -63,8 +66,14 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
         if (typeof asked?.unasked_at_ms !== "number") return;
         unasked += 1;
         largest = Math.max(largest, render.messages);
-        if (first === undefined) first = render.hook_ms;
-        else {
+        if (first === undefined) {
+          first = render.hook_ms;
+          firstCpu = render.cpu_ms;
+        } else {
+          if (render.hook_ms > slowest) {
+            slowest = render.hook_ms;
+            slowestCpu = render.cpu_ms;
+          }
           held.push(render.hook_ms);
           if (render.messages >= LARGE) large.push(render.hook_ms);
         }
@@ -80,7 +89,8 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     const at = (share: number) => held.length ? held[Math.min(held.length - 1, Math.floor(held.length * share))] : 0;
     large.sort((a, b) => a - b);
     const line = `${unasked} of ${same} requests went out without asking; the first took ${first!.toFixed(2)} ms; the rest: hook time median ${at(0.5).toFixed(2)} ms, p99 ${at(0.99).toFixed(2)} ms, longest ${(held.at(-1) ?? 0).toFixed(2)} ms`
-      + `; largest request ${largest} messages, ${large.length} of ${LARGE} messages or more${large.length ? `, the slowest of those ${large.at(-1)!.toFixed(2)} ms` : ""}`;
+      + `; largest request ${largest} messages, ${large.length} of ${LARGE} messages or more${large.length ? `, the slowest of those ${large.at(-1)!.toFixed(2)} ms` : ""}`
+      + `; process CPU: first ${firstCpu?.toFixed(2) ?? "unknown"} ms, slowest later request ${slowestCpu?.toFixed(2) ?? "unknown"} ms`;
     assert.ok(first! <= FIRST_BUDGET_MS, line);
     assert.ok(at(0.99) <= BUDGET_MS, line);
     // The committed records hold a long session; a folder of local records need not.
