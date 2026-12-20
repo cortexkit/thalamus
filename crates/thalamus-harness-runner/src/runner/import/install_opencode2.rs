@@ -345,17 +345,24 @@ fn messages(
                 .map_err(|_| unreadable(Some(id.clone())))?;
             let hydrated = crate::agent_streams::records::portable_row(&hydrated)
                 .map_err(|_| unreadable(Some(id.clone())))?;
-            let hydrated = if kind == "assistant" {
-                finish_interrupted(&hydrated, last_part)
-                    .ok_or_else(|| unreadable(Some(id.clone())))?
-            } else {
-                Cow::Borrowed(hydrated.as_ref())
+            // Report an unsupported attachment even when the reply is also unfinished.
+            let parse = |raw: &str| {
+                serde_json::from_str::<Value>(raw).map_err(|_| unreadable(Some(id.clone())))
             };
-            let value: Value =
-                serde_json::from_str(&hydrated).map_err(|_| unreadable(Some(id.clone())))?;
+            let mut value = parse(&hydrated)?;
             if opencode2::references_blob(&value) {
                 return Err(unsupported(opencode2::blob_refusal(id)));
             }
+            let hydrated = if kind == "assistant" {
+                let finished = finish_interrupted(&hydrated, last_part)
+                    .ok_or_else(|| unreadable(Some(id.clone())))?;
+                if let Cow::Owned(updated) = &finished {
+                    value = parse(updated)?;
+                }
+                finished
+            } else {
+                Cow::Borrowed(hydrated.as_ref())
+            };
             if !rows.is_empty() {
                 out.write_all(b",").map_err(internal)?;
             }
