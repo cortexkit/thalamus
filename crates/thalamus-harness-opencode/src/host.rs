@@ -49,7 +49,7 @@ pub enum HostLane {
 /// Exact executable versions this module accepts.
 pub const ACCEPTED: &[&str] = &[
     "2.0.26", "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1",
-    "2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5",
+    "2.6.0", "2.6.1", "2.6.2", "2.6.3", "2.6.4", "2.6.5", "2.6.6",
 ];
 
 /// Whether `version` is exactly an accepted one. Any other version, including a newer patch,
@@ -1168,7 +1168,7 @@ fn windows_file_uri(path: &Path) -> Result<String, HostError> {
 fn pins_inline_media(version: &str) -> bool {
     matches!(
         version,
-        "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5"
+        "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.6.6"
     )
 }
 
