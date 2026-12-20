@@ -63,7 +63,9 @@ fn cold_checkpoint_uses_the_current_cut_and_never_treats_a_pasted_wrapper_as_a_c
         "wrong digest".into()
     ))
     .is_err());
-    assert!(restore("s", &open(), &mut input.clone(), Some(28), |_| Ok(())).is_err());
+    db.execute("DELETE FROM steps WHERE idx = 30", []).unwrap();
+    assert!(restore("s", &open(), &mut input.clone(), Some(29), |_| Ok(())).is_err());
+    put(30, 14, "prior");
     assert!(restore("s", &open(), &mut input.clone(), None, |_| Ok(())).is_err());
     put(31, 14, "changed");
     assert!(restore("s", &open(), &mut input.clone(), Some(29), |_| Ok(())).is_err());
