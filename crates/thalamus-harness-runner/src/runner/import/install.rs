@@ -294,6 +294,7 @@ pub async fn serve_from(
     {
         return give_up(runner, &request, &dest, &digest, gate, destination_exists()).await;
     }
+    let prepared = Arc::new(prepared);
     let (gate, outcome) = install_image(hosts, root, &dest, native, gate, &prepared, retry).await?;
     if let Err(refusal) = outcome {
         // A Pi collision can be decided even after preparation. Every uncertain host
@@ -960,7 +961,7 @@ async fn install_image(
     dest: &Destination,
     native: &str,
     gate: Gate,
-    prepared: &Prepared,
+    prepared: &Arc<Prepared>,
     retry: bool,
 ) -> Result<(Gate, Result<(), Refusal>), Refusal> {
     if dest.harness == "pi" {
@@ -971,43 +972,57 @@ async fn install_image(
     }
 
     let marker = prepared.manifest.opencode_marker.as_ref();
-    if retry {
-        if let Some(info) = hosts.opencode_session(native).await? {
-            // A session with the right native id might have arrived before our POST.
-            // Only the marker from the sealed manifest can prove the import landed.
-            if info["id"] != native || !marker.is_some_and(|marker| marker.matches(&info)) {
-                return Err(unavailable());
-            }
-            return publish(gate, dest, prepared, None, retry).await;
-        }
-    }
-
-    let (gate, body) = if retry {
-        let path = dest.image();
-        let hash = prepared.digests.image.clone();
-        blocking(gate, move || open_verified(&path, &hash)).await?
+    let existing = if retry {
+        hosts.opencode_session(native).await?
     } else {
-        (gate, File::open(dest.image()))
+        None
     };
-    let body = body.map_err(internal)?;
-    let len = body.metadata().map_err(internal)?.len();
-    // A disconnected caller must not release the gate while its POST can
-    // still commit. Leave the prepared claim for the next caller to finish.
-    let (gate, result) = tokio::spawn(async move {
-        let result = hosts.install_opencode(body, len).await;
-        (gate, result)
+    let gate = if let Some(info) = existing {
+        // A session with the right native id might have arrived before our POST.
+        // Only the marker from the sealed manifest can prove the import landed.
+        if info["id"] != native || !marker.is_some_and(|marker| marker.matches(&info)) {
+            return Err(unavailable());
+        }
+        gate
+    } else {
+        let (gate, body) = if retry {
+            let path = dest.image();
+            let hash = prepared.digests.image.clone();
+            blocking(gate, move || open_verified(&path, &hash)).await?
+        } else {
+            (gate, File::open(dest.image()))
+        };
+        let body = body.map_err(internal)?;
+        let len = body.metadata().map_err(internal)?.len();
+        // A disconnected caller must not release the gate while its POST can
+        // still commit. Leave the prepared claim for the next caller to finish.
+        let post = hosts.clone();
+        let (gate, result) = tokio::spawn(async move {
+            let result = post.install_opencode(body, len).await;
+            (gate, result)
+        })
+        .await
+        .map_err(internal)?;
+        let info = result?;
+        if info["id"] != native {
+            return Err(host_unavailable(
+                "OpenCode 2 did not publish the imported session",
+            ));
+        }
+        if marker.is_some_and(|marker| !marker.matches(&info)) {
+            return Err(unavailable());
+        }
+        gate
+    };
+
+    // The marker proves ownership, not that the host kept every model entry.
+    let sealed = Arc::clone(prepared);
+    let native = native.to_owned();
+    let (gate, verified) = blocking(gate, move || {
+        hosts.verify_opencode_messages(&native, &sealed.manifest.ranges)
     })
-    .await
-    .map_err(internal)?;
-    let info = result?;
-    if info["id"] != native {
-        return Err(host_unavailable(
-            "OpenCode 2 did not publish the imported session",
-        ));
-    }
-    if marker.is_some_and(|marker| !marker.matches(&info)) {
-        return Err(unavailable());
-    }
+    .await?;
+    verified?;
     publish(gate, dest, prepared, None, retry).await
 }
 

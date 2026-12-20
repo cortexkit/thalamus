@@ -10,18 +10,24 @@ use crate::{
 };
 use cortexkit_role_compaction::{part::Seal, read::Entry};
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::{de, Deserialize, Serialize};
+use serde_json::{json, value::RawValue, Value};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
+    fmt,
     fs::File,
     io::{BufWriter, ErrorKind, Write},
     num::NonZeroUsize,
+    ops::Range,
     path::{Path, PathBuf},
 };
 use uuid::{Uuid, Variant, Version};
 
 const IMPORT_MARKER_KEY: &str = "io.cortexkit.thalamus.import_id";
+const SYNTHETIC_COMPLETION_KEY: &str = "io.cortexkit.thalamus.import.synthetic_completion";
+const UNFINISHED_ERROR: &str =
+    r#"{"type":"aborted","message":"This reply was unfinished when imported."}"#;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct ImportMarker {
@@ -288,9 +294,12 @@ fn messages(
         .map_err(host_unavailable)?;
     let mut parts = conn
         .prepare(
-            "SELECT ordinal, data FROM session_part WHERE session_id=?1 AND message_id=?2 ORDER BY ordinal",
+            "SELECT * FROM session_part WHERE session_id=?1 AND message_id=?2 ORDER BY ordinal",
         )
         .map_err(host_unavailable)?;
+    let ordinal_column = parts.column_index("ordinal").map_err(host_unavailable)?;
+    let time_columns =
+        ["time_created", "time_updated"].map(|column| parts.column_index(column).ok());
     let mut rows = Vec::new();
     let mut after = i64::MIN;
     loop {
@@ -303,29 +312,45 @@ fn messages(
             let kind: String = row.get(1).map_err(host_unavailable)?;
             after = row.get(2).map_err(host_unavailable)?;
             let data: String = row.get(3).map_err(host_unavailable)?;
-            let parts = parts
-                .query_map(params![native, id], |row| {
-                    Ok((
-                        crate::sqlite_integer::read_u64(row, 0)?,
-                        row.get::<_, String>(1)?,
-                    ))
-                })
-                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-                .map_err(host_unavailable)?;
-            let (ordinals, parts): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+            let mut cursor = parts.query(params![native, id]).map_err(host_unavailable)?;
+            let mut last_part = Some(0);
+            let mut ordinals = Vec::new();
+            let mut parts = Vec::new();
+            while let Some(part) = cursor.next().map_err(host_unavailable)? {
+                ordinals.push(
+                    crate::sqlite_integer::read_u64(part, ordinal_column)
+                        .map_err(host_unavailable)?,
+                );
+                parts.push(part.get("data").map_err(host_unavailable)?);
+                if kind == "assistant" {
+                    last_part = last_part.and_then(|latest| {
+                        time_columns
+                            .iter()
+                            .flatten()
+                            .try_fold(latest, |latest, &column| {
+                                let at = part.get::<_, Option<i64>>(column).ok()?.unwrap_or(0);
+                                Some(latest.max(u64::try_from(at).ok()?))
+                            })
+                    });
+                }
+            }
             if !ordinals.is_empty() {
                 split_ordinals.insert(id.clone(), ordinals);
             }
-            // Build the message as OpenCode's public shape from the stored `data` text
-            // spliced in byte for byte (`agent_streams::records::record`), not from a parsed
-            // and re-encoded copy: re-encoding could change number or key formatting, and
-            // the destination must hold the exact bytes the source chat stored.
+            // Splice the stored `data` into OpenCode's public message shape. Re-encoding
+            // the row would change number formatting or key order in content.
             let message = String::from_utf8(record(&id, &kind, &data)).map_err(internal)?;
             let hydrated = hosts
                 .hydrate_opencode(&message, &parts)
                 .map_err(|_| unreadable(Some(id.clone())))?;
             let hydrated = crate::agent_streams::records::portable_row(&hydrated)
                 .map_err(|_| unreadable(Some(id.clone())))?;
+            let hydrated = if kind == "assistant" {
+                finish_interrupted(&hydrated, last_part)
+                    .ok_or_else(|| unreadable(Some(id.clone())))?
+            } else {
+                Cow::Borrowed(hydrated.as_ref())
+            };
             let value: Value =
                 serde_json::from_str(&hydrated).map_err(|_| unreadable(Some(id.clone())))?;
             if opencode2::references_blob(&value) {
@@ -342,6 +367,129 @@ fn messages(
             return Ok(rows);
         }
     }
+}
+
+// Borrow values to locate their original bytes; duplicate keys would make an edit ambiguous.
+struct Fields<'a>(HashMap<String, &'a RawValue>);
+
+impl<'de> Deserialize<'de> for Fields<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> de::Visitor<'de> for Object {
+            type Value = Fields<'de>;
+
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("an object without duplicate keys")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut fields = HashMap::new();
+                while let Some((key, raw)) = map.next_entry()? {
+                    if fields.insert(key, raw).is_some() {
+                        return Err(de::Error::custom("duplicate object key"));
+                    }
+                }
+                Ok(Fields(fields))
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
+}
+
+fn finish_interrupted(raw: &str, last_part: Option<u64>) -> Option<Cow<'_, str>> {
+    let Fields(message) = serde_json::from_str(raw).ok()?;
+    let time = message.get("time")?.get();
+    let Fields(times) = serde_json::from_str(time).ok()?;
+    let completed = times.get("completed").map(|v| v.get());
+    if let Some(recorded) = completed.filter(|&value| value != "null") {
+        serde_json::from_str::<serde_json::Number>(recorded).ok()?;
+        return Some(Cow::Borrowed(raw));
+    }
+
+    // The import route drops assistants without a completion time. Use only times
+    // already recorded in the reply, and mark the completion as synthetic.
+    let created: u64 = serde_json::from_str(times.get("created")?.get()).ok()?;
+    let mut latest = created.max(last_part?);
+    for field in ["firstToken", "streamed"] {
+        if let Some(at) = times
+            .get(field)
+            .and_then(|v| serde_json::from_str::<u64>(v.get()).ok())
+        {
+            // Count absolute epoch milliseconds, not a duration, flag or a finer unit.
+            if at == created || (at > created && at / 1000 < created) {
+                latest = latest.max(at);
+            }
+        }
+    }
+    let items: Vec<&RawValue> = serde_json::from_str(message.get("content")?.get()).ok()?;
+    for item in items {
+        let Fields(item) = serde_json::from_str(item.get()).ok()?;
+        let kind: String = serde_json::from_str(item.get("type")?.get()).ok()?;
+        if kind.is_empty() {
+            return None;
+        }
+        if let Some(time) = item.get("time").filter(|v| v.get() != "null") {
+            let Fields(times) = serde_json::from_str(time.get()).ok()?;
+            for value in times.values().filter(|v| v.get() != "null") {
+                latest = latest.max(serde_json::from_str(value.get()).ok()?);
+            }
+        }
+    }
+
+    let mut edits = Vec::new();
+    match completed {
+        Some(null) => edits.push((span(raw, null), latest.to_string())),
+        None => edits.push(member(raw, time, format!(r#", "completed":{latest}"#))),
+    }
+    let mut extra = String::new();
+    match message.get("error").map(|v| v.get()) {
+        Some("null") => edits.push((span(raw, message["error"].get()), UNFINISHED_ERROR.into())),
+        Some(error) => {
+            let Fields(error) = serde_json::from_str(error).ok()?;
+            let _: String = serde_json::from_str(error.get("type")?.get()).ok()?;
+        }
+        None => extra.push_str(&format!(r#", "error":{UNFINISHED_ERROR}"#)),
+    }
+    if let Some(metadata) = message.get("metadata") {
+        let metadata = metadata.get();
+        let Fields(fields) = serde_json::from_str(metadata).ok()?;
+        let mut key = SYNTHETIC_COMPLETION_KEY.to_owned();
+        for suffix in 1.. {
+            if !fields.contains_key(&key) {
+                break;
+            }
+            key = format!("{SYNTHETIC_COMPLETION_KEY}.{suffix}");
+        }
+        let comma = if fields.is_empty() { "" } else { "," };
+        edits.push(member(raw, metadata, format!(r#"{comma}"{key}":true"#)));
+    } else {
+        extra.push_str(&format!(
+            r#", "metadata":{{"{SYNTHETIC_COMPLETION_KEY}":true}}"#
+        ));
+    }
+    if !extra.is_empty() {
+        edits.push(member(raw, raw.trim_end(), extra));
+    }
+    edits.sort_unstable_by_key(|(span, _)| span.start);
+    let mut updated = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    for (span, value) in edits {
+        updated.push_str(&raw[cursor..span.start]);
+        updated.push_str(&value);
+        cursor = span.end;
+    }
+    updated.push_str(&raw[cursor..]);
+    Some(Cow::Owned(updated))
+}
+
+fn span(raw: &str, value: &str) -> Range<usize> {
+    let start = value.as_ptr() as usize - raw.as_ptr() as usize;
+    start..start + value.len()
+}
+
+fn member(raw: &str, object: &str, field: String) -> (Range<usize>, String) {
+    let close = span(raw, object).end - 1;
+    (close..close, field)
 }
 
 pub(super) struct Source {
@@ -656,4 +804,78 @@ fn info(row: &Row<'_>) -> rusqlite::Result<(String, Value)> {
         }
     }
     Ok((folder, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_install_opencode_splices_completion_without_reencoding_the_reply() {
+        let content = r#"[{"type":"reasoning", "time":{"created":22}},
+ {"type":"tool","id":"call","state":{"input":{"z":1.2300e+02,"a":-0.0}},"time":{"completed":21,"ran":25}}]"#;
+        let raw = format!(
+            "{{\"id\":\"m\", \"time\": {{\"completed\":null, \"created\":20}}, \"content\": {content}, \"finish\":\"tool-calls\", \"cost\":1.0e-8}}"
+        );
+        let expected = raw.replace("\"completed\":null", "\"completed\":25");
+        assert_eq!(
+            finish_interrupted(&raw, Some(0)).as_deref(),
+            Some(format!(
+                r#"{}, "error":{UNFINISHED_ERROR}, "metadata":{{"{SYNTHETIC_COMPLETION_KEY}":true}}}}"#,
+                &expected[..expected.len() - 1]
+            ).as_str())
+        );
+    }
+
+    #[test]
+    fn import_install_opencode_keeps_an_existing_error_and_metadata() {
+        let raw = format!(
+            r#"{{"time":{{"created":20}}, "content":[], "metadata":{{"{SYNTHETIC_COMPLETION_KEY}":false,"kept":3e1}}, "error":{{"type":"aborted","message":"kept"}}}}"#
+        );
+        let expected = raw
+            .replace(r#""created":20"#, r#""created":20, "completed":20"#)
+            .replace(
+                "3e1}",
+                &format!(r#"3e1,"{SYNTHETIC_COMPLETION_KEY}.1":true}}"#),
+            );
+        assert_eq!(
+            finish_interrupted(&raw, Some(0)).as_deref(),
+            Some(expected.as_str())
+        );
+        assert!(matches!(
+            finish_interrupted(&expected, None),
+            Some(Cow::Borrowed(_))
+        ));
+    }
+
+    #[test]
+    fn import_install_opencode_refuses_ambiguous_interrupted_shapes() {
+        for raw in [
+            r#"{"time":null,"content":[]}"#,
+            r#"{"time":{"created":-1},"content":[]}"#,
+            r#"{"time":{"created":1,"completed":"2"},"content":[]}"#,
+            r#"{"time":{"created":1,"completed":null,"completed":2},"content":[]}"#,
+            r#"{"time":{"created":1},"content":{}}"#,
+            r#"{"time":{"created":1},"content":[{}]}"#,
+            r#"{"time":{"created":1},"content":[{"type":"text","time":{"completed":"2"}}]}"#,
+            r#"{"time":{"created":1},"content":[],"error":{}}"#,
+            r#"{"time":{"created":1},"content":[],"metadata":[]}"#,
+        ] {
+            assert!(finish_interrupted(raw, Some(0)).is_none(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn import_install_opencode_uses_recorded_part_and_stream_times() {
+        for (stamps, part_time, expected) in [
+            (r#""firstToken":10001,"streamed":10009"#, 10007, 10009),
+            (r#""firstToken":23,"streamed":true"#, 10007, 10007),
+            (r#""firstToken":10001000,"streamed":10"#, 0, 10000),
+        ] {
+            let raw = format!(r#"{{"time":{{"created":10000,{stamps}}}, "content":[]}}"#);
+            let finished = finish_interrupted(&raw, Some(part_time)).unwrap();
+            let row: Value = serde_json::from_str(&finished).unwrap();
+            assert_eq!(row["time"]["completed"], expected, "{raw}");
+        }
+    }
 }

@@ -1,6 +1,7 @@
 use crate::{
     claude_code::{self, journal, process},
     management::OpenModel,
+    neutral::mapping::MessageRanges,
     opencode2::{self, Opencode2Host},
     runner::{
         host::{Host, ModelsUnknown, OPENCODE2},
@@ -174,6 +175,24 @@ impl MoveHosts for Adapters {
             .map_err(import_unavailable)
     }
 
+    fn verify_opencode_messages(
+        &self,
+        native: &str,
+        expected: &MessageRanges,
+    ) -> Result<(), Refusal> {
+        let host = self
+            .opencode2
+            .as_ref()
+            .ok_or_else(|| import_unavailable("OpenCode 2 is not configured"))?;
+        let database = opencode2::stored_media::database(&host.server_key());
+        if !matches_imported_messages(&database, native, expected).map_err(import_unavailable)? {
+            return Err(import_unavailable(
+                "installed OpenCode 2 messages do not match the prepared session",
+            ));
+        }
+        Ok(())
+    }
+
     fn import_pi_path(&self, data: &Path, reference: &str) -> std::io::Result<PathBuf> {
         #[cfg(any(unix, windows))]
         return crate::pi_hosted::sessions::plan_paths(data, reference)
@@ -313,6 +332,71 @@ fn import_unavailable(error: impl std::fmt::Display) -> Refusal {
     Refusal::new("host_unavailable", &error.to_string(), None)
 }
 
+fn matches_imported_messages(
+    database: &Path,
+    native: &str,
+    expected: &MessageRanges,
+) -> crate::host_db::Result<bool> {
+    const PAGE: i64 = 128;
+    crate::host_db::open_readonly(database)?.read(|conn| {
+        // All pages must agree with the same snapshot, including an empty session.
+        let tx = conn.unchecked_transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id=?1 AND parent_id IS NULL)",
+            [native],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        // Background shell rows are the only ones whose entry membership isn't in `type`.
+        // Read just that flag, and only for shell rows, not their payloads or parts.
+        let mut query = tx.prepare(
+            "SELECT seq, id, type, CASE WHEN type='shell'
+                THEN json_type(data, '$.metadata.background') IS 'true' ELSE 0 END
+             FROM session_message INDEXED BY session_message_session_seq_idx
+             WHERE session_id=?1 AND seq>=?2 ORDER BY seq LIMIT ?3",
+        )?;
+        let mut expected = expected.iter().map(|(mid, _)| mid.as_str());
+        let mut from = i64::MIN;
+        loop {
+            let mut rows = query.query(rusqlite::params![native, from, PAGE])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                let kind = row.get_ref(2)?.as_str()?;
+                let background: bool = row.get(3)?;
+                // Match the model roles in the runner's OpenCode entry codec.
+                if matches!(
+                    kind,
+                    "assistant"
+                        | "system"
+                        | "user"
+                        | "synthetic"
+                        | "skill"
+                        | "shell"
+                        | "location-switched"
+                        | "model-switched"
+                ) && !background
+                {
+                    let mid = row.get_ref(1)?.as_str()?;
+                    if expected.next() != Some(mid) {
+                        return Ok(false);
+                    }
+                }
+                count += 1;
+                let Some(next) = seq.checked_add(1) else {
+                    return Ok(expected.next().is_none());
+                };
+                from = next;
+            }
+            if count < PAGE {
+                return Ok(expected.next().is_none());
+            }
+        }
+    })
+}
+
 async fn check_tail(client: &Client, target: &OpenCodeMove<'_>) -> Result<(), Refusal> {
     if client
         .message(&target.native, target.tail)
@@ -344,4 +428,78 @@ async fn owns(client: &Client, target: &OpenCodeMove<'_>, info: &Value) -> Resul
         && checkpoint["session"] == native.as_str()
         && checkpoint["through"] == target.cut
         && checkpoint["checkpoint"] == target.checkpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_install_opencode_matches_only_ordered_model_ids_across_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT);
+             INSERT INTO session_v2(id) VALUES ('target'), ('other'), ('empty');",
+        )
+        .unwrap();
+        conn.execute_batch(opencode2::stored_media::TEST_SCHEMA)
+            .unwrap();
+        let insert = |session, id: &str, kind, seq, data| {
+            conn.execute(
+                "INSERT INTO session_message(session_id,id,type,seq,data,time_created,time_updated)
+                 VALUES (?1,?2,?3,?4,?5,0,0)",
+                rusqlite::params![session, id, kind, seq, data],
+            )
+            .unwrap();
+        };
+        // Non-shell data is never inspected, even for model-role rows.
+        for seq in 0..127 {
+            insert("target", &format!("idle-{seq}"), "idle", seq, "not decoded");
+        }
+        insert("other", "other-user", "user", 127, "not decoded");
+        insert("target", "u", "user", 127, "not decoded");
+        insert("target", "c", "compaction", 128, "not decoded");
+        insert(
+            "target",
+            "background",
+            "shell",
+            130,
+            r#"{"metadata":{"background":true}}"#,
+        );
+        insert(
+            "target",
+            "string",
+            "shell",
+            131,
+            r#"{"metadata":{"background":"true"}}"#,
+        );
+        insert("target", "missing", "shell", 132, "{}");
+        insert(
+            "target",
+            "null",
+            "shell",
+            133,
+            r#"{"metadata":{"background":null}}"#,
+        );
+        insert("target", "a", "assistant", 140, "not decoded");
+        insert("target", "switch", "agent-switched", 144, "not decoded");
+        drop(conn);
+
+        let expected = ["u", "string", "missing", "null", "a"];
+        let matches = |session, mids: &[&str]| {
+            let ranges = mids.iter().map(|mid| (mid.to_string(), None)).collect();
+            matches_imported_messages(&path, session, &ranges).unwrap()
+        };
+        assert!(matches("target", &expected));
+        assert!(!matches("target", &expected[..4]));
+        assert!(!matches(
+            "target",
+            &["u", "string", "missing", "null", "a", "absent"]
+        ));
+        assert!(!matches("target", &["u", "missing", "string", "null", "a"]));
+        assert!(matches("empty", &[]));
+        assert!(!matches("absent", &[]));
+    }
 }

@@ -69,6 +69,8 @@ type SessionLookupPause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 pub(crate) struct Hosts {
     posted: Mutex<Vec<String>>,
     destination: Mutex<Option<Value>>,
+    destination_mids: Mutex<Vec<String>>,
+    dropped_mid: Mutex<Option<String>>,
     post_reply: Mutex<Option<Value>>,
     lose_reply: AtomicBool,
     session_lookup_pause: Mutex<Option<SessionLookupPause>>,
@@ -104,11 +106,47 @@ impl MoveHosts for Hosts {
             return Err(host_unavailable("duplicate native id"));
         }
         *destination = Some(info.clone());
+        let dropped = self.dropped_mid.lock().unwrap();
+        *self.destination_mids.lock().unwrap() = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| match row["type"].as_str() {
+                Some("compaction" | "idle" | "agent-switched") => false,
+                Some("shell") => row["metadata"]["background"] != true,
+                _ => true,
+            })
+            .map(|row| row["id"].as_str().unwrap())
+            .filter(|mid| Some(*mid) != dropped.as_deref())
+            .map(str::to_owned)
+            .collect();
         if self.lose_reply.load(Ordering::SeqCst) {
             Err(host_unavailable("reply lost"))
         } else {
             Ok(self.post_reply.lock().unwrap().take().unwrap_or(info))
         }
+    }
+    fn verify_opencode_messages(
+        &self,
+        native: &str,
+        expected: &crate::neutral::mapping::MessageRanges,
+    ) -> Result<(), Refusal> {
+        assert_eq!(
+            self.destination.lock().unwrap().as_ref().unwrap()["id"],
+            native
+        );
+        if self
+            .destination_mids
+            .lock()
+            .unwrap()
+            .iter()
+            .ne(expected.iter().map(|(mid, _)| mid))
+        {
+            return Err(host_unavailable(
+                "installed OpenCode 2 messages do not match the prepared session",
+            ));
+        }
+        Ok(())
     }
     fn import_pi_path(&self, data: &Path, reference: &str) -> io::Result<PathBuf> {
         crate::runner_assembly::test_move_hosts().import_pi_path(data, reference)
@@ -1686,6 +1724,53 @@ async fn import_install_opencode_replays_the_prepared_body_after_a_lost_post_rep
         rows.iter().map(Vec::as_slice).collect::<Vec<_>>()
     );
     assert_eq!(reply["installed"]["list"]["messages"], 3);
+}
+
+async fn refuses_missing_landed_mid(lose_reply: bool) {
+    let mut rig = Rig::new();
+    let conn = opencode_db(&rig.location);
+    let missing: String = conn
+        .query_row(
+            "SELECT id FROM session_message WHERE type='assistant' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    *rig.hosts.dropped_mid.lock().unwrap() = Some(missing);
+    rig.hosts.lose_reply.store(lose_reply, Ordering::SeqCst);
+    let call = || oc_install(OC_ID, "missing-mid");
+    let dest = rig.dest(&call());
+    let first = rig.serve_prepared(OC_ID, "missing-mid").await.unwrap_err();
+    let expected =
+        host_unavailable("installed OpenCode 2 messages do not match the prepared session");
+    if lose_reply {
+        assert_eq!(first, host_unavailable("reply lost"));
+    } else {
+        assert_eq!(first, expected);
+    }
+    let info = rig.hosts.destination.lock().unwrap().clone().unwrap();
+    let sealed = import_rows(&rig);
+    assert!(matches!(rig.begin(&call()), Claim::Prepared(_)));
+    let staged = fs::read(dest.staging.join("list.json")).unwrap();
+    rig.restart();
+    assert_eq!(rig.serve(call()).await, Err(expected));
+    assert_eq!(import_rows(&rig), sealed);
+    assert_eq!(rig.hosts.posted.lock().unwrap().len(), 1);
+    assert_eq!(rig.hosts.destination.lock().unwrap().as_ref(), Some(&info));
+    assert_eq!(fs::read(dest.staging.join("list.json")).unwrap(), staged);
+    assert!(!dest.list().exists());
+    assert!(!dest.entries().exists());
+    assert_eq!(rig.install_receipts(), 0);
+}
+
+#[tokio::test]
+async fn import_install_opencode_refuses_missing_landed_mid_after_post() {
+    refuses_missing_landed_mid(false).await;
+}
+
+#[tokio::test]
+async fn import_install_opencode_refuses_missing_landed_mid_after_lost_reply() {
+    refuses_missing_landed_mid(true).await;
 }
 
 impl Rig {

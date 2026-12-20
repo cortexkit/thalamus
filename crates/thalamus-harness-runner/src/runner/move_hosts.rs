@@ -102,6 +102,13 @@ pub trait MoveHosts: Send + Sync {
     /// Fetch session info (not its messages), or `None` if the session does not exist.
     async fn opencode_session(&self, native: &str) -> Result<Option<Value>, Refusal>;
     async fn install_opencode(&self, body: File, bytes: u64) -> Result<Value, Refusal>;
+    /// Check the installed model entries against the sealed ranges in order. Runs on a
+    /// blocking worker; a refusal leaves the prepared claim available to its owner.
+    fn verify_opencode_messages(
+        &self,
+        native: &str,
+        expected: &crate::neutral::mapping::MessageRanges,
+    ) -> Result<(), Refusal>;
     fn import_pi_path(&self, data: &Path, reference: &str) -> std::io::Result<PathBuf>;
     fn import_pi_host_paths(
         &self,

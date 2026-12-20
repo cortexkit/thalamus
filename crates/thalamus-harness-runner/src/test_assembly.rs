@@ -200,6 +200,14 @@ impl MoveHosts for TestMoveHosts {
         unavailable("an OpenCode install")
     }
 
+    fn verify_opencode_messages(
+        &self,
+        _native: &str,
+        _expected: &crate::neutral::mapping::MessageRanges,
+    ) -> Result<(), Refusal> {
+        unavailable("OpenCode install verification")
+    }
+
     fn import_pi_path(&self, _data: &Path, _reference: &str) -> std::io::Result<PathBuf> {
         unavailable("a Pi import path")
     }
