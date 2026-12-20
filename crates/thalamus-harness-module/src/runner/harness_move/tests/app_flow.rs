@@ -202,7 +202,7 @@ async fn app_harness_move_freeze_names_the_call_it_waits_on() {
             Ok(run)
         })
         .unwrap();
-    let answer = freeze(&f, &owner, true, "").await;
+    let answer = freeze(&f, &owner, true, "freeze-busy-call").await;
     assert_eq!(
         answer["blocker"],
         json!({"code": "tool_call_in_flight", "text": "the session has a held or in-flight tool call",
