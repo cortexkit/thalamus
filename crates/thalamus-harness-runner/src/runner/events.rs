@@ -1477,6 +1477,10 @@ impl Runner {
                 }
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
                     && (!starter_turn(send)
+                        // Idle can precede the transaction below that ends the
+                        // previous run. A new gateway request would still see it.
+                        || (self.host_for(&session)?.needs_settled_predecessor()
+                            && runs.iter().any(|r| r.lineage == session.lineage && !r.terminal()))
                         || (holder_managed
                             && !self.starter_has_turn(session_ref, &session, send)?))
                 {

@@ -599,6 +599,11 @@ pub trait Host: std::any::Any + Send + Sync {
     fn runner_holds_queued_sends(&self) -> bool {
         false
     }
+    /// Starting a new turn replaces this host's only record of how its previous
+    /// turn ended. Commit that ending before handing it another queued prompt.
+    fn needs_settled_predecessor(&self) -> bool {
+        false
+    }
     /// Whether a send on this host may carry `structured_output`, served by the runner's
     /// structured lane at every send. A host that gates structured executes by its own
     /// journal says so per session instead ([`Self::journal_ordered_submits`]).

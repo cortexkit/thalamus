@@ -578,6 +578,81 @@ async fn the_sweep_starts_an_ordered_queue_on_an_idle_session() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_queued_refusal_cannot_end_the_previous_just_finished_turn() {
+    let rig = stand_in::fixture();
+    rig.host.settle_before_start.store(true, Ordering::SeqCst);
+    let reference = running(&rig, 1).await;
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session.compaction = Some(crate::neutral::session::Item {
+        provider: "magic-context".into(),
+        preset: "head".into(),
+        params: Default::default(),
+        composition: Default::default(),
+    });
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, rig.runner.now()))
+        .unwrap();
+    let first = rig.runner.admitted_run(&reference).unwrap().unwrap().run_id;
+    rig.host.answer(&rig.host.only(), "done");
+    // The host is idle but its stored answer has not been observed. Queue a wake
+    // inside that interval, not after a timer that might miss it.
+    rig.clock.fetch_add(1, Ordering::SeqCst);
+    let queued = waiting_send(&rig, &reference, &[Mode::IdleStart]);
+    store_send(&rig, &reference, &queued);
+    let state = |id: &str| {
+        rig.runner
+            .store
+            .read(&reference, |tx| tx.run_state::<RunRecord>(id))
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    assert_eq!(state(&first), "active");
+    let (entered, at_delivery) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    *rig.host.pause_next_delivery.lock().unwrap() = Some((entered, wait));
+    let observe = async {
+        rig.runner.observe(&reference).await;
+        rig.observe(&reference).await;
+        rig.observe(&reference).await;
+    };
+    let boundary = async {
+        tokio::time::timeout(Duration::from_secs(5), at_delivery)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state(&first), "completed");
+        assert!(rig
+            .runner
+            .receipts
+            .record(&DeliveryId(queued.delivery_id.clone()))
+            .unwrap()
+            .is_none());
+        release.send(()).unwrap();
+    };
+    tokio::join!(observe, boundary);
+    rig.observe(&reference).await;
+    assert_eq!(
+        rig.runner.admitted_run(&reference).unwrap().unwrap().run_id,
+        queued.run_id
+    );
+    rig.runner.refuse_step_because(
+        &reference,
+        super::steps::COMPACTION_UNAVAILABLE,
+        Some("second prompt only"),
+    );
+    assert_eq!(
+        rig.runner.step_refusal(&reference).unwrap().run_id,
+        queued.run_id
+    );
+    rig.host.stop_turn(&rig.host.only());
+    rig.observe(&reference).await;
+    assert_eq!(state(&queued.run_id), "error");
+    assert_eq!(state(&first), "completed");
+}
+
+#[tokio::test(start_paused = true)]
 async fn sweep_delivers_a_queue_after_host_idle_before_intake() {
     let rig = stand_in::fixture();
     let reference = running(&rig, 1).await;

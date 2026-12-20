@@ -892,6 +892,9 @@ impl Host for AntigravityHost {
     fn runner_holds_queued_sends(&self) -> bool {
         true
     }
+    fn needs_settled_predecessor(&self) -> bool {
+        true
+    }
     fn accepts_upload(&self, _mime: &str) -> bool {
         false
     }

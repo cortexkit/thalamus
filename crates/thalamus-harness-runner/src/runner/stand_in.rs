@@ -61,6 +61,7 @@ pub struct StandInHost {
     pub keys: Mutex<BTreeMap<String, String>>,
     pub launches: Mutex<Vec<Launch>>,
     pub cold_models: AtomicBool,
+    pub settle_before_start: AtomicBool,
     pub retirement_reader_ready: std::sync::atomic::AtomicBool,
     pub fail_retirement_delete: std::sync::atomic::AtomicBool,
     /// The reply the next launch refuses with, if any.
@@ -278,6 +279,7 @@ impl StandInHost {
             pause_next_message: Mutex::new(None),
             pause_next_refused_prompt: Mutex::new(None),
             failed_turn: Mutex::new(None),
+            settle_before_start: AtomicBool::new(false),
             failed_turn_prompt: Mutex::new(None),
             retries_failed: std::sync::atomic::AtomicBool::new(false),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -568,6 +570,9 @@ impl host::Host for StandInHost {
     }
     fn runner_holds_queued_sends(&self) -> bool {
         true
+    }
+    fn needs_settled_predecessor(&self) -> bool {
+        self.settle_before_start.load(Ordering::SeqCst)
     }
     fn reinstalls_in_place(&self) -> bool {
         self.in_place.load(Ordering::SeqCst)
