@@ -35,19 +35,22 @@ fn parts(value: &Value) -> impl Iterator<Item = &Value> {
     value["parts"].as_array().into_iter().flatten()
 }
 
-pub(super) fn entries<R: Borrow<Value>>(
-    rows: &[R],
-    first: u64,
-    known: &Known,
-) -> Result<Vec<Entry>, Unreadable> {
-    let results: HashMap<_, _> = rows
-        .iter()
+pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<&str, &Value> {
+    rows.iter()
         .flat_map(|row| parts(row.borrow()))
         .filter_map(|part| {
             let response = part.get("functionResponse")?;
             Some((response["id"].as_str()?, &response["response"]))
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn entries<R: Borrow<Value>>(
+    rows: &[R],
+    first: u64,
+    known: &Known,
+) -> Result<Vec<Entry>, Unreadable> {
+    let results = results(rows);
     rows.iter()
         .enumerate()
         .map(|(index, row)| {

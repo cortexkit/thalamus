@@ -497,6 +497,23 @@ pub fn render(
     Ok(out)
 }
 
+/// A resumed agent may prepend private thinking to a signed answer. Its journal
+/// indexes the answer, not the thinking. Preserve the signed answer unchanged.
+fn omit_thinking(items: &mut [Value]) {
+    for item in items {
+        if item["role"] == "model" {
+            if let Some(parts) = item["parts"].as_array_mut() {
+                parts.retain(|p| {
+                    !(p["thought"] == true
+                        && p["text"].is_string()
+                        && p.get("functionCall").is_none()
+                        && p.get("inlineData").is_none())
+                });
+            }
+        }
+    }
+}
+
 /// A prompt or reply item under its mode; `None` when the plan leaves no part of it.
 fn rendered_entry(
     item: &Value,
@@ -970,6 +987,7 @@ impl super::Render for HistoryRender {
                 return Err(self.refuse(session, why).await);
             }
         }
+        omit_thinking(items);
         let (known, unsent) = match self.known(session, items, cut).await {
             Ok(paired) => paired,
             Err(why) => return Err(self.refuse(session, why).await),

@@ -32,6 +32,10 @@ impl AntigravityHost {
         super::super::route::limits(&model.provider, &model.id)
     }
 
+    pub(super) fn moved_marker(id: Uuid) -> String {
+        format!("<thalamus-moved-chat id=\"{id}\"/>")
+    }
+
     /// Create conversation `id` holding `steps` (one [`AntigravityStep`] per line). A
     /// repeat starts over: nothing of the conversation has been read or run before the
     /// chat's first start.
@@ -64,7 +68,7 @@ impl AntigravityHost {
         // plan in effect in its place in every request. The plan isn't known until the
         // chat starts, so the conversation starts with a placeholder only this chat holds.
         let surface = Surface {
-            system: format!("<thalamus-moved-chat id=\"{id}\"/>"),
+            system: Self::moved_marker(id),
             tools: Vec::new(),
         };
         let reference = format!("antigravity-move:{id}");

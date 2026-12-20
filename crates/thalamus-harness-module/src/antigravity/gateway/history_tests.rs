@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn private_thought_is_not_the_answer_or_a_new_numbered_part() {
+    let mut request = items();
+    let private = json!({"text":"not an answer", "thought":true});
+    request[5]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, private);
+    assert!(pair(&request, &steps()).is_err());
+    omit_thinking(&mut request);
+    assert_eq!(request, items());
+    assert_eq!(
+        pair(&request, &steps()).unwrap().unwrap().known[5],
+        entry(6, &[Some("0")])
+    );
+    request[5]["parts"][0]["text"] = json!("changed answer");
+    assert!(pair(&request, &steps()).is_err());
+}
+
 fn step(idx: i64, kind: &str, role: &str, parts: Value) -> Step {
     Step {
         idx,

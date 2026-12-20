@@ -89,6 +89,8 @@ class StandIn(BaseHTTPRequestHandler):
         try:
             if is_title:
                 self.send_part({'text': 'Synthetic title'}, True)
+            elif 'ANTIGRAVITY-AFTER-MOVE' in prompt and 'NEWEST-SYNTHETIC-ANSWER' in str(content) and 'mcp_thalamus_knowhow' not in answers:
+                self.send_part({'functionCall': {'name': 'mcp_thalamus_knowhow', 'args': {'toolSummary': 'Read help'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
             elif 'ANTIGRAVITY_SUBMIT' in prompt and submit not in answers:
                 n = 'wrong' if 'ANTIGRAVITY_SUBMIT_INVALID' in prompt else 42
                 self.send_part({'functionCall': {'name': submit, 'args': {'n': n, 'toolSummary': 'Submit the answer'}}, 'thoughtSignature': 'YWd5U2lnU3VibWl0'}, True)

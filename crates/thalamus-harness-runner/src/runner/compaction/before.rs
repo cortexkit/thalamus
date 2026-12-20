@@ -1536,7 +1536,8 @@ fn unanswered(
     order: &BTreeMap<u64, String>,
     rows: &HashMap<String, Value>,
 ) -> Vec<RangeInclusive<u64>> {
-    if harness != "pi" && harness != crate::runner::host::CLAUDE_CODE {
+    use crate::runner::host::{ANTIGRAVITY, CLAUDE_CODE, PI};
+    if !matches!(harness, PI | CLAUDE_CODE | ANTIGRAVITY) {
         return Vec::new();
     }
     let read: Vec<Value> = order.values().map(|mid| rows[mid].clone()).collect();
@@ -1557,7 +1558,10 @@ fn unanswered(
                 });
             match (harness, missing) {
                 (_, 0) => None,
-                ("pi", _) => Some(ordinal + answered + 1..=ordinal + answered + missing),
+                // A named read can include the last result but omit the first.
+                // Look up only absent rows in the bounded set of result slots.
+                (ANTIGRAVITY, _) => Some(ordinal + 1..=ordinal + answered + missing),
+                (PI, _) => Some(ordinal + answered + 1..=ordinal + answered + missing),
                 _ => Some(ordinal + 1..=ordinal + 1),
             }
         })
@@ -1571,6 +1575,8 @@ enum Results<'a> {
     Pi(crate::neutral::pi::Results<'a>),
     /// Claude Code's, by the call's key ([`crate::neutral::claude_code::call_key`]).
     ClaudeCode(HashMap<String, &'a Value>),
+    /// The agent stores each function response as a separate step.
+    Antigravity(HashMap<&'a str, &'a Value>),
     /// None: the harness keeps a call's result in the call's own message.
     Within,
 }
@@ -1597,6 +1603,9 @@ impl<'a> Results<'a> {
             crate::runner::host::CLAUDE_CODE => {
                 Self::ClaudeCode(crate::neutral::claude_code::results(read))
             }
+            crate::runner::host::ANTIGRAVITY => {
+                Self::Antigravity(crate::neutral::antigravity::results(read))
+            }
             _ => Self::Within,
         }
     }
@@ -1609,6 +1618,7 @@ impl<'a> Results<'a> {
             Self::ClaudeCode(results) => {
                 results.contains_key(&crate::neutral::claude_code::call_key(mid, call))
             }
+            Self::Antigravity(results) => results.contains_key(call),
             Self::Within => true,
         }
     }
@@ -1632,6 +1642,18 @@ fn map_one(
         (crate::runner::host::CLAUDE_CODE, Results::ClaudeCode(results)) => {
             crate::neutral::claude_code::entry(0, row, ordinal, known, results)
         }
+        (crate::runner::host::ANTIGRAVITY, Results::Antigravity(results)) => {
+            let mid = row["id"].as_str().ok_or("the stored step has no id")?;
+            crate::neutral::antigravity::entry(
+                row,
+                mid,
+                row["createdAt"].as_u64().unwrap_or_default(),
+                ordinal,
+                known,
+                results,
+            )
+            .map(Some)
+        }
         _ => return Err("no entry mapping for the session's harness"),
     };
     mapped.map_err(|_| "a message before the window can't be read as an entry")
@@ -1640,6 +1662,40 @@ fn map_one(
 #[cfg(test)]
 mod line_tests {
     use super::{LeftBehind, Line};
+
+    #[test]
+    fn antigravity_before_window_joins_parallel_results_across_a_page_boundary() {
+        use super::{map_one, unanswered, Results};
+        use crate::runner::host::ANTIGRAVITY;
+        use serde_json::json;
+        let rows = [
+            json!({"role":"model","id":"step-4","createdAt":17,"parts":[
+                {"functionCall":{"id":"a","name":"echo","args":{}}},
+                {"functionCall":{"id":"b","name":"echo","args":{}}}]}),
+            json!({"role":"user","id":"step-5","parts":[{"functionResponse":{"id":"a","response":{"output":"one"}}}]}),
+            json!({"role":"user","id":"step-6","parts":[{"functionResponse":{"id":"b","response":{"error":"two"}}}]}),
+        ];
+        let at = [(5, "step-4".to_owned())];
+        let mut order = std::collections::BTreeMap::from(at.clone());
+        let by_mid = rows
+            .iter()
+            .map(|row| (row["id"].as_str().unwrap().to_owned(), row.clone()))
+            .collect();
+        assert_eq!(unanswered(ANTIGRAVITY, &at, &order, &by_mid), [6..=7]);
+        order.insert(7, "step-6".into());
+        assert_eq!(unanswered(ANTIGRAVITY, &at, &order, &by_mid), [6..=7]);
+        order.insert(6, "step-5".into());
+        assert!(unanswered(ANTIGRAVITY, &at, &order, &by_mid).is_empty());
+        let results = Results::of(ANTIGRAVITY, &order, &rows);
+        let entry = map_one(ANTIGRAVITY, &rows[0], 5, &Default::default(), &results)
+            .unwrap()
+            .unwrap();
+        let value = serde_json::to_value(entry).unwrap();
+        assert_eq!(value["mid"], "step-4");
+        assert_eq!(value["ordinal"], 5);
+        assert!(value["parts"][0].to_string().contains("\"one\""));
+        assert!(value["parts"][1].to_string().contains("\"two\""));
+    }
 
     fn left(before: u64, mid: &str) -> LeftBehind {
         LeftBehind {

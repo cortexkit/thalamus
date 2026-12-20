@@ -3212,6 +3212,7 @@ impl Runner {
             ops::SESSION_HEAD
             | ops::SESSION_READ
             | ops::SESSION_HISTORY
+            | ops::SESSION_PLAN_VIEW
             | ops::SESSION_SEND_STATUS
             | ops::SEND_STATUS
             | ops::RUN_STATUS => !self.reads_as_provider(binding, method),

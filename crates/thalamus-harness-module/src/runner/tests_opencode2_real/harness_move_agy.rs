@@ -68,6 +68,10 @@ async fn real_app_harness_move_opencode_to_antigravity() {
         .expect("set THALAMUS_ANTIGRAVITY_BIN to Antigravity 1.5.29");
     let mc = Arc::new(super::super::test_providers::Mc::default());
     let mut rig = Rig::start_with("opencode-agy-move", Some(mc.clone())).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "knowhow".into()),
+        json!({"content":[{"type":"text","text":"MOVED-TOOL-ANSWER"}]}),
+    );
     let (seed, template) = moved_rows::template(&rig).await;
     let mut rows = moved_rows::history(&template, &seed, ID, 2);
     rows.retain(|row| matches!(row["type"].as_str(), Some("user" | "assistant")));
@@ -285,6 +289,29 @@ pub(super) async fn move_and_continue(
         .map(|entry| (entry.ordinal, entry.mid.clone()))
         .collect();
     assert_eq!(indexed, numbered, "{index:?}");
+    // The compaction provider asks for the cut message and kept tail in one session.entries page.
+    let mut provider = destination.clone();
+    provider.role_versions = Some(BTreeMap::from([("compaction-runner".into(), "v1".into())]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let after = numbered.len().checked_sub(2).unwrap();
+    let page = call(
+        runner,
+        &provider,
+        "session.entries",
+        json!({
+            "select":{"by":"after","after_ordinal":after,"limit":512},"detail":"full"
+        }),
+    )
+    .await
+    .unwrap();
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for (row, (ordinal, mid)) in entries.iter().zip(&numbered[after..]) {
+        assert_eq!(row["ordinal"], *ordinal);
+        assert_eq!(row["mid"], mid.as_str());
+    }
     let read = call(
         runner,
         &destination,
@@ -339,6 +366,14 @@ pub(super) async fn move_and_continue(
         planner.to_string().contains(&carried),
         "the request after the move must carry the moved history"
     );
+    if newest_text.is_some() {
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.to_string().contains("MOVED-TOOL-ANSWER")),
+            "the moved conversation did not dispatch the plan tool: {requests:?}"
+        );
+    }
 }
 
 /// The first non-empty `text` member anywhere in `value`.

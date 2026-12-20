@@ -49,6 +49,8 @@ async fn an_antigravity_plan_admits_its_named_readers_and_no_one_else() {
     // stores OpenCode-shaped rows that an Antigravity session can't project, so this
     // checks admission alone; the real-agent test in the module reads the pages.
     let reader = on_antigravity("occipital");
+    // The plan is already frozen even when the moved history is still loading.
+    assert!(f.runner.answers_during_intake(&reader, "session.plan_view"));
     for (method, params) in reads(&accepted["run_id"]) {
         f.runner
             .admit_session(&reader, method)

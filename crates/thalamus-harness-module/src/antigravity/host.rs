@@ -390,8 +390,22 @@ impl AntigravityHost {
             &plan,
             Arc::new(tools::Keys(Arc::downgrade(&gate))),
         );
+        let root = if native == launch_id && start_text == Self::moved_marker(native) {
+            let source = journal.clone();
+            let Ok(Some(root)) =
+                tokio::task::spawn_blocking(move || source.moved_root(native)).await
+            else {
+                acp.close().await;
+                process.stop().await;
+                return Err("the moved Antigravity conversation has no verified root".into());
+            };
+            root
+        } else {
+            native
+        };
         let _ = gate.ready.set(tools::Ready {
             native: native.to_string(),
+            root: root.to_string(),
             journal: journal.clone(),
             lane,
         });

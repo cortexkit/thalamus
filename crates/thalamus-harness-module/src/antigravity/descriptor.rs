@@ -312,6 +312,20 @@ impl Decoder {
             .ok_or_else(|| "Antigravity Step protobuf is malformed".into())
     }
 
+    /// MCP calls from a transferred chat must name the original root, never a child conversation.
+    pub(super) fn conversation_root(&self, bytes: &[u8]) -> Option<uuid::Uuid> {
+        let kind = ".exa.cortex_pb.CortexTrajectoryMetadata";
+        let root = self.field(kind, "root_conversation_id")?.0;
+        let parent = self.field(kind, "parent_conversation_id")?.0;
+        let fields = Fields::parse(bytes)?;
+        if fields.last(parent).is_some() || fields.all(root).count() != 1 {
+            return None;
+        }
+        let value = fields.last(root)?.text()?;
+        let id = uuid::Uuid::parse_str(value).ok()?;
+        (!id.is_nil() && id.to_string() == value).then_some(id)
+    }
+
     /// The number of `kind`'s field `name`, and the message type it holds if any; `None`
     /// when the executable describes no such message or field.
     pub(super) fn field(&self, kind: &str, name: &str) -> Option<(u32, Option<&str>)> {

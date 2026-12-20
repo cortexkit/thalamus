@@ -66,6 +66,23 @@ impl Journal {
         Ok(Some(connection))
     }
 
+    /// The move renames the conversation, but the agent continues to send its
+    /// original root ID. Read that distinct ID only from the same top-level journal.
+    pub(super) fn moved_root(&self, native: uuid::Uuid) -> Option<uuid::Uuid> {
+        let db = self.open().ok()??;
+        let bytes: Vec<u8> = db
+            .query_row(
+                "SELECT data FROM trajectory_metadata_blob WHERE id='main' AND length(data)<=?1
+             AND (SELECT count(*) FROM trajectory_meta)=1
+             AND EXISTS (SELECT 1 FROM trajectory_meta WHERE cascade_id=?2)
+             AND NOT EXISTS (SELECT 1 FROM parent_references)",
+                rusqlite::params![MAX_STEP, native.to_string()],
+                |row| row.get(0),
+            )
+            .ok()?;
+        self.decoder.conversation_root(&bytes)
+    }
+
     fn select(
         &self,
         predicate: &str,

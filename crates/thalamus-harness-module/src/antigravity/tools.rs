@@ -43,6 +43,7 @@ struct Call {
 
 pub(super) struct Ready {
     pub native: String,
+    pub root: String,
     pub journal: Arc<Journal>,
     pub lane: Arc<dyn PlanTools>,
 }
@@ -97,7 +98,7 @@ impl Gate {
         let ready = self.ready.get()?;
         let meta = &params["_meta"];
         if meta["antigravity.google/conversation_id"] != ready.native.as_str()
-            || meta["antigravity.google/root_conversation_id"] != ready.native.as_str()
+            || meta["antigravity.google/root_conversation_id"] != ready.root.as_str()
         {
             return None;
         }
