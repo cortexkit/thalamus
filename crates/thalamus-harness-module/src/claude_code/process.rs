@@ -402,14 +402,18 @@ pub fn parse_version(output: &str) -> Option<&str> {
 
 /// Refuse `executable` unless it is one of [`SUPPORTED_VERSIONS`], asked under the same
 /// private environment the sessions run under (in `folder`).
-pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), String> {
+pub async fn check_version(executable: &Path, folder: &Path) -> Result<&'static str, String> {
     prepare_folder(folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
     let output = tokio::time::timeout(VERSION_GRACE, probe_version(executable, folder))
         .await
         .map_err(|_| "claude --version didn't answer".to_owned())??;
     let text = String::from_utf8_lossy(&output.1);
-    match parse_version(&text) {
-        Some(version) if output.0.success() && SUPPORTED_VERSIONS.contains(&version) => Ok(()),
+    match SUPPORTED_VERSIONS
+        .iter()
+        .copied()
+        .find(|&v| Some(v) == parse_version(&text))
+    {
+        Some(version) if output.0.success() => Ok(version),
         _ => Err(format!(
             "{} is not a supported Claude Code version ({}, it says {:?})",
             executable.display(),

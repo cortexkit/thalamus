@@ -1003,7 +1003,7 @@ pub struct ClaudeCodeHost {
     gateway: RwLock<Option<String>>,
     tools: RwLock<Option<Tools>>,
     runner: OnceLock<Weak<Runner>>,
-    version_checked: tokio::sync::Mutex<bool>,
+    version_checked: tokio::sync::OnceCell<&'static str>,
     sessions: Mutex<sessions::Sessions>,
     closing: AtomicBool,
     /// [`CLAUDE_CODE_BARRIER`], which tests shorten.
@@ -1017,6 +1017,27 @@ pub struct ClaudeCodeHost {
 }
 
 impl ClaudeCodeHost {
+    /// During rollback the executable can differ from the deployment label.
+    /// Before 2.1.354 both 5.6 models silently turn medium into high and
+    /// advertise only a quarter of the output budget.
+    pub(crate) async fn excluded_models(&self) -> Vec<String> {
+        let supported = self.checked_version().await.is_ok_and(|version| {
+            version
+                .strip_prefix("2.1.")
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|patch| patch >= 354)
+        });
+        if supported {
+            Vec::new()
+        } else {
+            super::EFFORT_56_MODELS.map(String::from).to_vec()
+        }
+    }
+
+    async fn supports_id(&self, id: &str) -> bool {
+        !super::EFFORT_56_MODELS.contains(&id) || self.excluded_models().await.is_empty()
+    }
+
     pub(crate) fn move_data(&self) -> &std::path::Path {
         self.folder
             .parent()
@@ -1048,7 +1069,7 @@ impl ClaudeCodeHost {
             gateway: RwLock::new(None),
             tools: RwLock::new(None),
             runner: OnceLock::new(),
-            version_checked: tokio::sync::Mutex::new(false),
+            version_checked: tokio::sync::OnceCell::new(),
             sessions: Mutex::default(),
             closing: AtomicBool::new(false),
             barrier_bound: Mutex::new(CLAUDE_CODE_BARRIER),
@@ -4174,6 +4195,9 @@ impl Host for ClaudeCodeHost {
         _session: &SessionId,
         model: &crate::management::OpenModel,
     ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        if !self.supports_id(&model.id).await {
+            return Ok(None);
+        }
         Ok(model_limits(model).map(|(window, output)| (window, Some(output))))
     }
 
@@ -4204,7 +4228,10 @@ impl Host for ClaudeCodeHost {
         model: &crate::management::OpenModel,
         _directory: &str,
     ) -> Result<Option<String>, crate::runner::host::ModelsUnknown> {
-        Ok((model.provider == PROVIDER && full_model_id(&model.id)).then(|| ROUTE.to_owned()))
+        Ok((model.provider == PROVIDER
+            && full_model_id(&model.id)
+            && self.supports_id(&model.id).await)
+            .then(|| ROUTE.to_owned()))
     }
 
     /// A selection's variant is the run's effort level, which must be one Claude Code

@@ -27,7 +27,7 @@ use crate::{
     pi_head::HARNESS,
     pi_hosted::rpc::{ModelRevision, ModelRoster, RpcError},
     private_fs,
-    runner::serves::{all_models, bounded_list, explicit_models, State},
+    runner::serves::{bounded_list, explicit_models, State},
 };
 
 const CHECK_INPUTS: Duration = Duration::from_secs(30);
@@ -120,7 +120,14 @@ pub(super) async fn watch(
                 .as_ref()
                 .is_some_and(|prior| prior.rpc.ptr_eq(&Arc::downgrade(rpc)))
         });
-        let mut refresh = previous.as_ref() != Some(&inputs) || new_head;
+        let changed = previous.as_ref() != Some(&inputs);
+        if changed {
+            // A failed refresh may keep a proven roster only while the same
+            // executable and sign-in packages are still serving it.
+            state.replace(HARNESS, Some(Vec::new()));
+            warned = false;
+        }
+        let mut refresh = changed || new_head || (warned && head.is_some());
         if new_head || head.is_none() {
             selected = head.as_ref().map(SelectedHead::new);
         }
@@ -396,19 +403,10 @@ fn entries(rows: &[Value]) -> Result<Vec<ServesEntry>, String> {
                 .insert(id.into());
         }
     }
-    if providers.is_empty() {
-        return Err("Pi reported no available models".into());
-    }
     bounded_list(
         providers
             .into_iter()
-            .map(|(provider, models)| {
-                if provider == "anthropic" {
-                    all_models(provider)
-                } else {
-                    explicit_models(provider, models, None)
-                }
-            })
+            .map(|(provider, models)| explicit_models(provider, models, None))
             .collect(),
     )
     .ok_or_else(|| "Pi's model catalog exceeds the serves limit".into())
@@ -419,14 +417,17 @@ fn publish(state: &State, result: Result<Vec<Value>, String>, warned: &mut bool)
 }
 
 fn publish_entries(state: &State, result: Result<Vec<ServesEntry>, String>, warned: &mut bool) {
-    let list = result.unwrap_or_else(|error| {
-        if !*warned {
-            tracing::warn!(target: "pi_hosted", %error, "could not read Pi's model catalog; serving only Anthropic");
+    match result {
+        Ok(list) => {
+            *warned = false;
+            state.replace(HARNESS, Some(list));
+        }
+        Err(error) if !*warned => {
+            tracing::warn!(target: "pi_hosted", %error, "could not read Pi's model catalog; keeping only previously confirmed models");
             *warned = true;
         }
-        vec![all_models("anthropic")]
-    });
-    state.replace(HARNESS, Some(list));
+        Err(_) => {}
+    }
 }
 
 #[cfg(test)]
@@ -508,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_catalog_publishes_fleet_inventory_and_keeps_anthropic_all() {
+    fn pi_catalog_publishes_exact_inventory_including_anthropic() {
         let state = State::new(|harness| harness == HARNESS);
         publish(
             &state,
@@ -531,7 +532,7 @@ mod tests {
         assert_eq!(
             pi_list(&state),
             json!([
-                {"provider": "anthropic", "models": "all"},
+                {"provider": "anthropic", "models": ["one-claude"]},
                 {"provider": "google", "models": ["antigravity-one", "gemini-paid"]},
                 {"provider": "openai", "models": ["api-key", "first", "second"]},
                 {"provider": "stand-in", "models": ["custom"]},
@@ -540,28 +541,29 @@ mod tests {
     }
 
     #[test]
-    fn pi_catalog_failure_or_empty_inventory_restores_anthropic() {
+    fn pi_catalog_never_promises_a_model_without_an_inventory_row() {
         let state = State::new(|harness| harness == HARNESS);
         let mut warned = false;
-        for failure in [Err("Pi RPC timed out".into()), Ok(vec![])] {
+        assert_eq!(pi_list(&state), json!([]));
+        publish(&state, Err("RPC timeout".into()), &mut warned);
+        assert!(warned);
+        assert_eq!(pi_list(&state), json!([]));
+        for id in ["claude-opus-5-5", "claude-opus-5-6"] {
             publish(
                 &state,
-                Ok(vec![
-                    json!({"provider": "google-platform", "id": "available"}),
-                ]),
+                Ok(vec![json!({"provider":"anthropic","id":id})]),
                 &mut warned,
             );
-            assert_eq!(
-                pi_list(&state),
-                json!([{"provider": "google", "models": ["available"]}])
-            );
-            publish(&state, failure, &mut warned);
-            assert_eq!(
-                pi_list(&state),
-                json!([{"provider": "anthropic", "models": "all"}])
-            );
+            assert!(!warned);
+            let expected = json!([{"provider":"anthropic","models":[id]}]);
+            assert_eq!(pi_list(&state), expected);
+            publish(&state, Err("RPC timeout".into()), &mut warned);
             assert!(warned);
+            assert_eq!(pi_list(&state), expected);
         }
+        publish(&state, Ok(vec![]), &mut warned);
+        assert!(!warned);
+        assert_eq!(pi_list(&state), json!([]));
     }
 
     #[cfg(unix)]
@@ -631,15 +633,20 @@ mod tests {
         assert!(!vault
             .sent(Service::Claustrum, "credential.list_scoped")
             .is_empty());
-        publish(
-            &state,
-            Ok(result.expect("fresh Pi inventory RPC")),
-            &mut warned,
-        );
+        let rows = result.expect("fresh Pi inventory RPC");
+        let mut ids = rows
+            .iter()
+            .filter(|r| r["provider"] == "anthropic")
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids.dedup();
+        assert!(!ids.is_empty());
+        publish(&state, Ok(rows), &mut warned);
         assert_eq!(
             pi_list(&state),
             json!([
-                {"provider": "anthropic", "models": "all"},
+                {"provider": "anthropic", "models": ids},
                 {"provider": "catalog-fixture", "models": ["before-timeout"]}
             ])
         );
@@ -664,7 +671,10 @@ mod tests {
         publish(&state, Err(error), &mut warned);
         assert_eq!(
             pi_list(&state),
-            json!([{"provider": "anthropic", "models": "all"}])
+            json!([
+                {"provider": "anthropic", "models": ids},
+                {"provider": "catalog-fixture", "models": ["before-timeout"]}
+            ])
         );
 
         settings.hosted.env.remove("CATALOG_TEST_STALL");
@@ -679,7 +689,7 @@ mod tests {
         assert_eq!(
             pi_list(&state),
             json!([
-                {"provider": "anthropic", "models": "all"},
+                {"provider": "anthropic", "models": ids},
                 {"provider": "catalog-fixture", "models": ["after-timeout"]}
             ])
         );
@@ -712,10 +722,7 @@ mod tests {
         assert!(head.needs_refresh());
         let started = *head.revision.borrow_and_update();
         head.publish(&state, pi.rpc.model_roster().await, started, &mut false);
-        assert_eq!(
-            pi_list(&state),
-            json!([{"provider": "anthropic", "models": "all"}])
-        );
+        assert_eq!(pi_list(&state), json!([]));
         assert!(!head.needs_refresh());
 
         // A newly selected pipe also sees a Ready that was read before subscription.
@@ -862,7 +869,7 @@ mod tests {
         assert_eq!(
             reply["serves"]["harnesses"][HARNESS],
             json!([
-                {"provider":"anthropic", "models":"all"},
+                {"provider":"anthropic", "models":["shared"]},
                 {"provider":"anthropic-platform", "models":["shared"]},
                 {"provider":"google", "models":["gemini"]},
                 {"provider":"openai", "models":["shared"]},

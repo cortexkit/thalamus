@@ -452,10 +452,7 @@ async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        initial["serves"]["harnesses"],
-        json!({"pi":[{"provider":"anthropic","models":"all"}]})
-    );
+    assert_eq!(initial["serves"]["harnesses"], json!({"pi":[]}));
     runner
         .serves
         .replace("claude-code", claude_code_list(vec![]));
@@ -501,7 +498,7 @@ async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
         json!({
             "claude-code":[{"provider":"anthropic","models":"all"}],
             "opencode2":[{"provider":"openai","models":["model"]}],
-            "pi":[{"provider":"anthropic","models":"all"}],
+            "pi":[],
         })
     );
 }
@@ -550,7 +547,8 @@ async fn serves_vault_refreshes_every_five_minutes_and_keeps_the_last_good_list(
 
     let state = Arc::new(State::new(|harness| harness == "claude-code"));
     let vault = Arc::new(Vault::default());
-    let _task = state.watch_vault(vault.clone());
+    let (version, installed) = watch::channel(Vec::<String>::new());
+    let _task = state.watch_vault(vault.clone(), move || ready(installed.borrow().clone()));
     tokio::task::yield_now().await;
     let snapshot = || to_value(&*state.0.lock().unwrap()).unwrap();
     let initial = snapshot();
@@ -598,10 +596,29 @@ async fn serves_vault_refreshes_every_five_minutes_and_keeps_the_last_good_list(
         ])
     );
 
-    *vault.answer.lock().unwrap() = Value::Null;
+    let excluded = vec!["claude-opus-5-6".to_owned(), "claude-sonnet-5-6".to_owned()];
+    version.send_replace(excluded.clone());
     tokio::time::advance(Duration::from_secs(300)).await;
     tokio::task::yield_now().await;
     assert_eq!(vault.reads.load(Ordering::Relaxed), 3);
+    let older = snapshot();
+    assert_ne!(older["generation"], successful["generation"]);
+    let mut expected = successful["harnesses"]["claude-code"].clone();
+    for row in expected.as_array_mut().unwrap() {
+        row["except"] = json!(excluded);
+    }
+    assert_eq!(older["harnesses"]["claude-code"], expected);
+
+    version.send_replace(Vec::new());
+    tokio::time::advance(Duration::from_secs(300)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(vault.reads.load(Ordering::Relaxed), 4);
+    assert_eq!(snapshot(), successful);
+
+    *vault.answer.lock().unwrap() = Value::Null;
+    tokio::time::advance(Duration::from_secs(300)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(vault.reads.load(Ordering::Relaxed), 5);
     assert_eq!(snapshot(), successful);
 }
 

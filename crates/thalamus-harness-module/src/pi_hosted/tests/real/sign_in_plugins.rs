@@ -445,7 +445,14 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
         ["anthropic", "deepseek", "google", "openai"],
         "{roster:?}"
     );
-    assert_eq!(roster[0]["models"], "all");
+    let claude = roster[0]["models"]
+        .as_array()
+        .expect("the Anthropic subscription must use Pi's inventory");
+    assert!(claude.contains(&json!("claude-sonnet-5-5")));
+    assert!(claude
+        .windows(2)
+        .all(|pair| pair[0].as_str().unwrap() < pair[1].as_str().unwrap()));
+    assert!(!claude.contains(&json!("deepseek-v4-pro")));
     // This test seeds no models.json, so DeepSeek's models are Pi's own catalog entries.
     assert!(roster[1]["models"]
         .as_array()
@@ -558,8 +565,7 @@ async fn real_hosted_pi_paid_platform_serves_lists_the_exact_catalog_models() {
 
     let runner = open_tests::runner(&rig.f);
     let mut settings = rig.settings(open_tests::host(&rig.f));
-    // An explicit plugin list selects hosted catalog discovery instead of the legacy
-    // Anthropic-only advertisement. No sign-in plugins are needed for models.json.
+    // No sign-in plugins are needed for models.json.
     settings.hosted.plugins = Some(vec![]);
     let hosted =
         crate::pi_hosted::supervise::start_with_catalog(settings, Some(runner.serves.clone()));
@@ -588,10 +594,18 @@ async fn real_hosted_pi_paid_platform_serves_lists_the_exact_catalog_models() {
             std::fs::read_to_string(&rig.stderr).unwrap_or_default()
         );
     });
+    let subscription = &answer["serves"]["harnesses"]["pi"][0]["models"];
+    let ids = subscription
+        .as_array()
+        .expect("Pi must list exact subscription models");
+    assert!(ids.contains(&json!("claude-sonnet-5-5")));
+    assert!(!ids.contains(&json!("anthropic-fixture")));
+    assert!(!ids.contains(&json!("claude-opus-5-6")));
+    assert!(!ids.contains(&json!("claude-sonnet-5-6")));
     assert_eq!(
         answer["serves"]["harnesses"]["pi"],
         json!([
-            {"provider":"anthropic", "models":"all"},
+            {"provider":"anthropic", "models":ids},
             {"provider":"anthropic-platform", "models":["anthropic-fixture", "shared-fixture"]},
             {"provider":"openai-platform", "models":["openai-fixture", "shared-fixture"]},
             {"provider":"probe", "models":["probe", "probe-alt", "probe-think"]},
