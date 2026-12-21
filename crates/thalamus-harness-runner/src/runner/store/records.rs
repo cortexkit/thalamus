@@ -438,6 +438,15 @@ pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.reco
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
       AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id";
 
+/// Start with unresolved receipts, not all the sends ever made in this session.
+/// The unary plus preserves the indexed JSON lookup as in [`DELIVERED_MESSAGE`].
+pub(crate) const IN_FLIGHT_SENDS: &str = "SELECT json_extract(s.record,'$.send_id'), d.id
+    FROM harness_delivery d INDEXED BY harness_delivery_in_flight
+    CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery
+    WHERE d.state IN ('handed_to_host','outcome_unknown')
+      AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id
+    ORDER BY s.seq";
+
 /// [`Tx::delivery_awaiting_binding`]'s query: from the deliveries handed to a host and
 /// not yet settled, which are few at any time, to their sends in this session.
 pub(crate) const DELIVERY_AWAITING_BINDING: &str = "SELECT EXISTS(SELECT 1 \
@@ -1170,15 +1179,9 @@ impl Tx<'_> {
     pub fn live_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
     }
-    /// Every send's id and delivery id, oldest first, without decoding the send records:
-    /// a session that has run for months holds thousands, and a caller after the few still
-    /// in flight looks their deliveries up first
-    /// ([`thalamus_harness::ledger::Receipts::in_flight_among`]).
-    pub(crate) fn send_deliveries(&self) -> rusqlite::Result<Vec<(String, String)>> {
-        let mut query = self.tx.prepare_cached(
-            "SELECT json_extract(record,'$.send_id'), json_extract(record,'$.delivery_id') \
-             FROM harness_runner_send WHERE session_ref=?1 ORDER BY seq",
-        )?;
+    /// Send and delivery IDs in flight across all lineages, oldest send first.
+    pub(crate) fn in_flight_sends(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut query = self.tx.prepare_cached(IN_FLIGHT_SENDS)?;
         let rows = query.query_map([self.session_ref], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect()
     }

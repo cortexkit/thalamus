@@ -38,6 +38,16 @@ impl Runner {
                 }
             }
             let mut _guard = Some(self.lock(&session_ref).await);
+            // A move freezes only idle sources. Leave their state untouched, and
+            // keep a new freeze from racing the seal while observation drops the lock.
+            let Ok(_activity) = self
+                .store
+                .cuts
+                .gate
+                .enter(&session_ref, crate::agent_data::freeze::Work::Write)
+            else {
+                continue;
+            };
             self.observe_locked(&session_ref, &mut _guard).await;
             let now = self.now();
             self.store.write(&session_ref, |tx| {

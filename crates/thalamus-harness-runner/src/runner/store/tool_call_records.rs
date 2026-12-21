@@ -285,7 +285,9 @@ impl Tx<'_> {
     pub(crate) fn open_tool_call_records(&self) -> rusqlite::Result<Vec<ToolCallRecord>> {
         self.tx
             .prepare(&format!(
-                "SELECT {COLUMNS} FROM harness_runner_tool_call WHERE session_ref=?1 AND state IN ('dispatched','held') ORDER BY call_key"
+                "SELECT {COLUMNS} FROM harness_runner_tool_call INDEXED BY harness_runner_tool_call_recovery
+                 WHERE session_ref=?1 AND state != 'tombstone' AND state IN ('dispatched','held')
+                 ORDER BY call_key"
             ))?
             .query_map(params![self.session_ref], ToolCallRecord::from_row)?
             .map(|found| found.map(|(_, record)| record))
@@ -299,10 +301,18 @@ impl Tx<'_> {
         started: u64,
     ) -> rusqlite::Result<Vec<(String, String)>> {
         self.tx
-            .prepare("SELECT c.call_key,c.tool_call_id FROM harness_runner_tool_call c
-                       JOIN harness_runner_call_dispatch d USING (session_ref,call_key)
-                       WHERE c.session_ref=?1 AND c.state IN ('done','unknown') AND c.changed_at>=?2")?
-            .query_map(params![self.session_ref, crate::sqlite_integer::sql_i64(started)?], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .prepare(
+                "SELECT c.call_key,c.tool_call_id FROM harness_runner_tool_call c
+                       INDEXED BY harness_runner_tool_call_recovery
+                       WHERE c.session_ref=?1 AND c.state != 'tombstone'
+                         AND c.state IN ('done','unknown') AND c.changed_at>=?2
+                         AND EXISTS (SELECT 1 FROM harness_runner_call_dispatch d
+                                     WHERE d.session_ref=c.session_ref AND d.call_key=c.call_key)",
+            )?
+            .query_map(
+                params![self.session_ref, crate::sqlite_integer::sql_i64(started)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
             .collect()
     }
 
@@ -579,7 +589,8 @@ impl Store {
     pub(crate) fn open_tool_calls(&self) -> Result<Vec<(String, ToolCallRecord)>, Error> {
         Ok(self.db.with_read(|connection| {
             let mut query = connection.prepare(&format!(
-                "SELECT {COLUMNS} FROM harness_runner_tool_call WHERE state IN ('dispatched','held') ORDER BY session_ref, call_key"
+                "SELECT {COLUMNS} FROM harness_runner_tool_call INDEXED BY harness_runner_tool_call_open
+                 WHERE state IN ('dispatched','held') ORDER BY session_ref, call_key"
             ))?;
             let rows = query
                 .query_map([], ToolCallRecord::from_row)?
@@ -696,6 +707,68 @@ impl TombstonePrune {
 mod tests {
     use super::*;
     use crate::StoreAssembly;
+
+    #[test]
+    fn restart_call_checks_skip_retired_and_earlier_calls() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::Cell;
+
+        thread_local! { static STEPS: Cell<i32> = const { Cell::new(0) }; }
+        fn count(event: TraceEvent<'_>) {
+            if let TraceEvent::Profile(stmt, _) = event {
+                if stmt.sql().contains("FROM harness_runner_tool_call") {
+                    STEPS.set(STEPS.get() + stmt.get_status(rusqlite::StatementStatus::VmStep));
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = Store::open(db.clone()).unwrap();
+        db.with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000),
+                 calls(k,state,at) AS (
+                    SELECT 'old-'||i, CASE i%2 WHEN 0 THEN 'tombstone' ELSE 'done' END, 1 FROM n
+                    UNION ALL VALUES ('a','held',2), ('b','dispatched',2), ('c','done',2),
+                                     ('d','unknown',3), ('e','done',3), ('f','tombstone',3))
+                 INSERT INTO harness_runner_tool_call
+                    (session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,
+                     scope,deadline_at,state,provider_key,dispatches,changed_at)
+                 SELECT 'test',k,k,'i','provider','tool','pin','digest','{}',1,state,k,1,at FROM calls;
+                 INSERT INTO harness_runner_call_dispatch
+                 SELECT session_ref,call_key,'provider','pin' FROM harness_runner_tool_call WHERE call_key!='e';",
+            )
+        }).unwrap();
+        db.with_conn_mut(|conn| conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(count)))
+            .unwrap();
+        store
+            .write("test", |tx| {
+                STEPS.set(0);
+                let open = tx.open_tool_call_records()?;
+                let open_steps = STEPS.replace(0);
+                let mut settled = tx.unjournaled_dispatches_since(2)?;
+                let settled_steps = STEPS.replace(0);
+                println!("Recovery query VM steps: open={open_steps}, settled={settled_steps}");
+                assert_eq!(
+                    open.iter().map(|r| r.call_key.as_str()).collect::<Vec<_>>(),
+                    ["a", "b"]
+                );
+                settled.sort();
+                assert_eq!(
+                    settled,
+                    [("c".into(), "c".into()), ("d".into(), "d".into())]
+                );
+                for steps in [open_steps, settled_steps] {
+                    assert!(
+                        (1..1000).contains(&steps),
+                        "open: {open_steps}, settled: {settled_steps}"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
 
     #[test]
     fn tombstone_prune_continues_past_a_full_batch_of_frozen_calls() {

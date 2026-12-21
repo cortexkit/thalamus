@@ -36,7 +36,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_import', 'thalamus_budget_release', 'thalamus_held_steps',
                                   'thalamus_payer_pending_run', 'thalamus_block_order',
                                   'thalamus_stopped_steps', 'thalamus_submit_call_index',
-                                  'thalamus_import_prepare', 'thalamus_tool_result')
+                                  'thalamus_import_prepare', 'thalamus_tool_result',
+                                  'thalamus_call_recovery')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -113,6 +114,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_submit_call_index".into(), 1),
         ("thalamus_import_prepare".into(), 1),
         ("thalamus_tool_result".into(), 1),
+        ("thalamus_call_recovery".into(), 1),
     ])
 }
 
@@ -138,6 +140,52 @@ async fn stopped_steps_chain_opens_on_a_fresh_store() {
             .any(|(kind, name, _)| kind == "index" && name == index));
     }
     assert_eq!(versions(&Connection::open(store).unwrap()), new_chains());
+}
+
+#[test]
+fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let descriptor = serde_json::from_value(tests::ack(&path).storage.unwrap()).unwrap();
+    let open_previous = || {
+        let store = crate::removals::open(&descriptor).unwrap();
+        for (name, chain) in crate::store_schema::CHAINS {
+            if name != "thalamus_call_recovery" {
+                thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
+            }
+        }
+        store
+    };
+    let store = open_previous();
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "INSERT INTO harness_runner_tool_call
+             (session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,
+              scope,deadline_at,state,provider_key,dispatches,changed_at)
+             VALUES ('s','key','id','i','p','read','pin','digest','{}',1,'held','key',1,1)",
+            )
+        })
+        .unwrap();
+    crate::store_schema::migrate(&store).unwrap();
+    let pending = |conn: &Connection| {
+        conn.query_row(
+            "SELECT count(*) FROM harness_runner_tool_call INDEXED BY harness_runner_tool_call_recovery
+             WHERE state != 'tombstone' AND session_ref='s'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    assert_eq!(store.with_read(pending).unwrap(), 1);
+    drop(store);
+    let old = open_previous();
+    old.with_conn_fenced(|tx| {
+        tx.execute_batch(
+            "UPDATE harness_runner_tool_call SET state='tombstone' WHERE call_key='key'",
+        )
+    })
+    .unwrap();
+    assert_eq!(old.with_read(pending).unwrap(), 0);
 }
 
 #[test]
@@ -567,6 +615,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_submit_call_index");
     previous.remove("thalamus_import_prepare");
     previous.remove("thalamus_tool_result");
+    previous.remove("thalamus_call_recovery");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -643,7 +692,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                 || name.starts_with("thalamus_import_")
                 || matches!(
                     name.as_str(),
-                    "harness_delivery_session"
+                    "harness_delivery_in_flight"
+                        | "harness_delivery_session"
                         | "harness_runner_budget_release"
                         | "harness_runner_budget_release_due"
                         | "harness_runner_call_message"
@@ -654,8 +704,10 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_move_stream_id"
                         | "harness_runner_payer_pending_run"
                         | "harness_runner_pending_import"
+                        | "harness_runner_run_by_id"
                         | "harness_runner_submit_run"
                         | "harness_runner_tool_call_prune"
+                        | "harness_runner_tool_call_recovery"
                         | "harness_runner_retirement_erase"
                         | "thalamus_block_order"
                         | "runner_retirement_erase_before_activation"
@@ -668,6 +720,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             .map(|(_, name, _)| name.as_str())
             .collect::<Vec<_>>(),
         [
+            "harness_delivery_in_flight",
             "harness_delivery_session",
             "harness_runner_budget_release_due",
             "harness_runner_call_message",
@@ -675,6 +728,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_held_step_ref",
             "harness_runner_legacy_discard_attempted",
             "harness_runner_routing_admissions_session",
+            "harness_runner_run_by_id",
             "harness_runner_stopped_step_ref",
             "harness_runner_stopped_step_request",
             "harness_runner_stopped_step_response",
@@ -684,6 +738,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_stream_discard_warning",
             "harness_runner_submit_run",
             "harness_runner_tool_call_prune",
+            "harness_runner_tool_call_recovery",
             "harness_runner_tool_result_by_part",
             "runner_move_freeze_cut",
             "runner_move_receive_cut",

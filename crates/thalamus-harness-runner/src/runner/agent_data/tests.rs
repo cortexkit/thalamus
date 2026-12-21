@@ -220,6 +220,48 @@ async fn a_restore_repair_at_the_open_passes_a_frozen_session_and_keeps_its_fenc
 }
 
 #[tokio::test]
+async fn shutdown_seals_runs_after_a_frozen_move_source() {
+    let (f, _, frozen) = idle().await;
+    f.runner.set_resume_after_restart(true);
+    freeze_opencode2_head(&f.runner, &frozen.r#ref);
+    // Shutdown visits session references in sorted order. The running chat
+    // must come after the frozen one to catch a premature return.
+    let (running, reference) = (0..1000)
+        .find_map(|i| {
+            let mut running = owner();
+            running.identity.session = format!("shutdown-{i}");
+            let reference = running.session_ref().unwrap();
+            (reference > frozen.r#ref).then_some((running, reference))
+        })
+        .unwrap();
+    let sent = f
+        .call(&running, ops::SESSION_SEND, send("Keep running", "running"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let waiting = || {
+        f.runner
+            .store
+            .snapshot(&reference, |tx| {
+                let run = tx
+                    .run::<crate::runner::RunRecord>(sent["run_id"].as_str().unwrap())?
+                    .unwrap();
+                assert_eq!(run.state, "active");
+                Ok(run.is_waiting_for_restart())
+            })
+            .unwrap()
+    };
+    assert!(!waiting());
+    f.runner.shutdown().await.unwrap();
+    assert!(waiting());
+    assert_eq!(
+        f.runner.check_move_write(&frozen.r#ref).unwrap_err().code,
+        "session_moving"
+    );
+}
+
+#[tokio::test]
 async fn an_idle_frozen_session_does_not_block_ending_the_shared_server() {
     use crate::runner::held_ends::{HeldHost, PLUGIN_REPLACED};
 

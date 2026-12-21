@@ -61,6 +61,10 @@ const SUBMIT_CALL_INDEX_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/submit_call_index.sql"),
 }];
+const CALL_RECOVERY_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/call_recovery.sql"),
+}];
 const TOOL_RESULT_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/tool_result.sql"),
@@ -83,7 +87,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 20] = [
+pub const CHAINS: [(&str, &[Migration]); 21] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -116,6 +120,7 @@ pub const CHAINS: [(&str, &[Migration]); 20] = [
         crate::runner::import::PREPARE_MIGRATIONS,
     ),
     ("thalamus_tool_result", TOOL_RESULT_MIGRATIONS),
+    ("thalamus_call_recovery", CALL_RECOVERY_MIGRATIONS),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

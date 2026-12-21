@@ -49,6 +49,9 @@ pub(super) struct Row {
     pub scope: Option<Arc<SessionScope>>,
 }
 
+const STORED_RUN_SCOPE: &str =
+    "SELECT json_extract(summary,'$.scope') FROM harness_runner_run WHERE run_id=?1 LIMIT 2";
+
 fn run_scope(
     conn: &rusqlite::Connection,
     observation: &Queued,
@@ -68,7 +71,7 @@ fn run_scope(
     } else {
         // The on-disk outbox predates scoped delivery and has no session key. Run
         // IDs include the session when generated; refuse to guess on a collision.
-        let mut stmt = conn.prepare_cached("SELECT json_extract(summary,'$.scope') FROM harness_runner_run WHERE run_id=?1 LIMIT 2")?;
+        let mut stmt = conn.prepare_cached(STORED_RUN_SCOPE)?;
         let mut rows = stmt.query([run])?;
         let scope = rows
             .next()?
@@ -638,6 +641,28 @@ fn text(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_report_seeks_by_run_and_rejects_duplicate_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = crate::tests::open(&dir.path().join("store.db"));
+        let observation = Queued {
+            session: None,
+            module: "router".into(),
+            event_id: "finish".into(),
+            kind: "run_finished".into(),
+            params: serde_json::json!({"run_id":"duplicate"}),
+        };
+        store.with_conn_fenced(|tx| {
+            let plan: String = tx.query_row(&format!("EXPLAIN QUERY PLAN {STORED_RUN_SCOPE}"), ["duplicate"], |row| row.get(3))?;
+            assert!(plan.contains("SEARCH harness_runner_run USING INDEX harness_runner_run_by_id (run_id=?)"), "{plan}");
+            for session in ["first", "second"] {
+                tx.execute("INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary) VALUES (?1,'duplicate',1,'{}','{}')", [session])?;
+            }
+            assert!(matches!(run_scope(tx, &observation), Err(rusqlite::Error::InvalidQuery)));
+            Ok(())
+        }).unwrap();
+    }
 
     #[test]
     fn routing_scope_outbox_never_publishes_a_scoped_twin_and_sends_orphan_unscoped() {

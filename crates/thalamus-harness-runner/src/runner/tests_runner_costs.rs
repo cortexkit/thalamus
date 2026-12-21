@@ -265,6 +265,44 @@ async fn the_shutdown_seal_decodes_no_finished_run() {
     assert_eq!(long, short, "sends, runs and calls decoded");
 }
 
+#[tokio::test]
+async fn ending_a_held_host_with_an_active_run_decodes_no_finished_turns() {
+    async fn end_cost(turns: usize) -> [u64; 3] {
+        let rig = stand_in::fixture();
+        rig.runner.set_resume_after_restart(true);
+        let owner = owner_named(&format!("costs-held-{turns}"));
+        let reference = with_turns(&rig, &owner, turns).await;
+        let sent = rig
+            .call(&owner, "session.send", tests::send("last", "last"))
+            .await
+            .unwrap();
+        rig.handover_finished(&reference).await;
+        rig.observe(&reference).await;
+        let _ = store::records::take_cost();
+        rig.runner
+            .end_held_runs(
+                &held_ends::HeldHost::Opencode2,
+                held_ends::HOST_GONE_AT_START,
+            )
+            .await
+            .unwrap();
+        let cost = store::records::take_cost().decoded;
+        let run = rig
+            .runner
+            .store
+            .snapshot(&reference, |tx| {
+                tx.run::<RunRecord>(sent["run_id"].as_str().unwrap())
+            })
+            .unwrap()
+            .unwrap();
+        assert!(run.is_waiting_for_restart());
+        cost
+    }
+    let short = end_cost(2).await;
+    let long = end_cost(20).await;
+    assert_eq!(long, short, "sends, runs and calls decoded");
+}
+
 /// Expire a session and finish its cleanup; answers the expired session.
 async fn expired_and_cleaned(rig: &stand_in::Fixture, owner: &Binding) -> String {
     let reference = with_turns(rig, owner, 1).await;

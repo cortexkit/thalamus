@@ -240,16 +240,13 @@ impl Runner {
             if !tx.live_runs::<RunRecord>()?.is_empty() {
                 return Ok(true);
             }
-            for send in tx.sends::<SendRecord>()? {
-                if tx
-                    .delivery_receipt(&send.delivery_id)?
-                    .is_some_and(|receipt| {
-                        receipt.state == ReceiptState::HandedToHost
-                            || (can_withdraw
-                                && receipt.state == ReceiptState::OutcomeUnknown
-                                && receipt.host_metadata.is_some())
-                    })
-                {
+            for (_, delivery_id) in tx.in_flight_sends()? {
+                if tx.delivery_receipt(&delivery_id)?.is_some_and(|receipt| {
+                    receipt.state == ReceiptState::HandedToHost
+                        || (can_withdraw
+                            && receipt.state == ReceiptState::OutcomeUnknown
+                            && receipt.host_metadata.is_some())
+                }) {
                     return Ok(true);
                 }
             }
@@ -348,18 +345,6 @@ impl Runner {
                 if shared.is_some_and(|host| !host.runs(session)) {
                     return Ok(ended);
                 }
-                // The loops below change only a run still pending or active and a send this
-                // stop withdrew or never handed over. A session that has run for months can
-                // hold thousands of finished runs and sends, and decoding them all here held
-                // the store writer for up to a second per session when a shared server was
-                // replaced. So a session with none of those is passed over after one indexed
-                // read.
-                if withdrawn.is_empty()
-                    && !stopping_for_update
-                    && tx.live_runs::<serde_json::Value>()?.is_empty()
-                {
-                    return Ok(ended);
-                }
                 let mut proven = BTreeSet::new();
                 if let Some(ledger) = &ledger {
                     for id in withdrawn {
@@ -369,18 +354,26 @@ impl Runner {
                         }
                     }
                 }
-                let mut sends: Vec<SendRecord> = tx.sends()?;
-                let mut runs: Vec<RunRecord> = tx.runs()?;
+                // A restart needs the calls and steer membership of each live run,
+                // but not those of any earlier turn on the same host.
+                let mut runs = tx
+                    .live_run_rows()?
+                    .into_iter()
+                    .map(|(id, _)| {
+                        tx.run::<RunRecord>(&id)?
+                            .ok_or(rusqlite::Error::InvalidQuery)
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 for run in runs.iter_mut() {
                     if run.lineage != session.lineage || run.terminal() || run.is_spend_paused() {
                         continue;
                     }
                     let mut restartable = run.state == "active";
                     if run.state == "pending" {
-                        let Some(send) = sends
-                            .iter_mut()
-                            .find(|send| send.run_id == run.run_id && send.send_id == run.send_id)
-                        else {
+                        // A pending run may already have a settled send.
+                        let Some(mut send) = tx.send::<SendRecord>(&run.send_id)?.filter(|send| {
+                            send.run_id == run.run_id && send.send_id == run.send_id
+                        }) else {
                             continue;
                         };
                         // A landed prompt belongs to the ended host even if observation
@@ -402,7 +395,7 @@ impl Runner {
                         restartable = !uncertain;
                         if uncertain && send.delivered.is_none() {
                             send.delivered = Some(Delivered::new("unknown"));
-                            tx.put_send(&send.send_id, send)?;
+                            tx.put_send(&send.send_id, &send)?;
                             tx.event(json!({"event": "delivered",
                                     "send_id": send.send_id, "as": "unknown"}));
                         }
@@ -427,9 +420,10 @@ impl Runner {
                             "state": run.state, "reason": run.reason}));
                     ended.push(run.run_id.clone());
                 }
-                for send in sends.iter_mut().filter(|send| {
-                    send.lineage == session.lineage && send.state == SendState::Accepted
-                }) {
+                if proven.is_empty() && !stopping_for_update {
+                    return Ok(ended);
+                }
+                for send in &mut tx.live_sends_on::<SendRecord>(&session.lineage)? {
                     // A steer accepted just before the stop fence could still be
                     // waiting for its first hand-over. The dead turn cannot take it.
                     let never_handed = stopping_for_update
@@ -437,6 +431,14 @@ impl Runner {
                         && send.prompt.is_some()
                         && tx.delivery_receipt(&send.delivery_id)?.is_none();
                     if proven.contains(&send.delivery_id) || never_handed {
+                        // A withdrawn steer may name a turn that ended before the
+                        // host did. Preserve the distinction between its own send
+                        // and a joined send without loading that turn's calls.
+                        if !runs.iter().any(|r| r.run_id == send.run_id) {
+                            if let Some(run) = tx.run_state::<RunRecord>(&send.run_id)? {
+                                runs.push(run);
+                            }
+                        }
                         hand_over_withdrawn(
                             tx,
                             session_ref,
@@ -482,14 +484,8 @@ impl Runner {
         };
         let sends = self
             .store
-            .snapshot(session_ref, |tx| tx.send_deliveries())?;
-        let in_flight = self
-            .receipts
-            .in_flight_among(sends.iter().map(|(_, delivery)| delivery.as_str()))?;
+            .snapshot(session_ref, |tx| tx.in_flight_sends())?;
         for (send_id, delivery_id) in sends {
-            if !in_flight.contains(&delivery_id) {
-                continue;
-            }
             let id = DeliveryId(delivery_id.clone());
             let Some(receipt) = self.receipts.record(&id)? else {
                 continue;
@@ -580,25 +576,17 @@ impl Runner {
             contract::DeliveryId,
             ledger::{ReceiptState, Timestamp},
         };
-        let sends = self
+        let mut sends = self
             .store
-            .snapshot(session_ref, |tx| tx.send_deliveries())?;
-        let in_flight = self.receipts.in_flight_among(
-            sends
-                .iter()
-                .map(|(_, delivery)| delivery.as_str())
-                .filter(|delivery| !withdrawn.contains(*delivery)),
-        )?;
-        if in_flight.is_empty() {
+            .snapshot(session_ref, |tx| tx.in_flight_sends())?;
+        sends.retain(|(_, delivery)| !withdrawn.contains(delivery));
+        if sends.is_empty() {
             return Ok(BTreeSet::new());
         }
         let mut ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
         let mut unknown = BTreeSet::new();
         // In the order the sends came.
-        for (_, delivery_id) in sends
-            .into_iter()
-            .filter(|(_, delivery)| in_flight.contains(delivery))
-        {
+        for (_, delivery_id) in sends {
             let id = DeliveryId(delivery_id.clone());
             let Some(receipt) = ledger.record(&id)? else {
                 continue;

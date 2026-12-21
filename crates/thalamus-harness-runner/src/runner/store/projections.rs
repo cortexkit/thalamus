@@ -713,6 +713,14 @@ mod tests {
                 ],
             ),
             (
+                "the sends still in flight at host exit",
+                super::super::records::IN_FLIGHT_SENDS.to_owned(),
+                vec![
+                    "harness_delivery_in_flight",
+                    "harness_runner_send_delivery (session_ref=? AND <expr>=?)",
+                ],
+            ),
+            (
                 "whether a handed delivery awaits its message",
                 super::super::records::DELIVERY_AWAITING_BINDING.to_owned(),
                 vec![
