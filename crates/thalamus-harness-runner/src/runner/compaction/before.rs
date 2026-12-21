@@ -276,7 +276,7 @@ pub(in crate::runner) struct Line {
 /// `excluded_message_ids`: the reply a restart cut off and the module's resume prompt),
 /// so the index numbers every message after one of them below the window's ordinal for
 /// it. Such a message is placed by its id, right after the newest entry whose id sorts
-/// below its own ([`crate::runner::store::Tx::placed_by_id`]): OpenCode lists a session's
+/// below its own ([`crate::runner::store::Tx::highest_below`]): OpenCode lists a session's
 /// messages in id order, and older entries (a moved session's history, messages swapped by
 /// milliseconds) don't move it.
 #[derive(Clone, Debug, PartialEq)]
@@ -636,18 +636,22 @@ impl Runner {
             .store
             .read(session_ref, |tx| {
                 let written = tx.runner_written_through(&lineage, cut)?;
-                let mut placed = Vec::new();
-                for mid in &candidates {
-                    if tx.entry_ordinal(&lineage, mid)?.is_some() {
-                        continue;
-                    }
-                    // One placed after the cut, or after every entry the index holds yet,
-                    // isn't on this line.
-                    let at = tx.placed_by_id(&lineage, mid)?;
-                    if at.before <= cut {
-                        placed.push((at, mid.clone()));
-                    }
+                if candidates.is_empty() {
+                    return Ok((written, Vec::new()));
                 }
+                let mut placed = self
+                    .left_places
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .place(
+                        tx,
+                        session_ref,
+                        (&lineage, session.history_version),
+                        &candidates,
+                    )?;
+                // One placed after the cut, or after every entry the index holds yet,
+                // isn't on this line.
+                placed.retain(|(at, _)| at.before <= cut);
                 Ok((written, placed))
             })
             .map_err(|_| INDEX_UNREADABLE)?;

@@ -189,7 +189,7 @@ const RUNNER_WRITTEN: &str = "SELECT ordinal FROM harness_runner_entry
     INDEXED BY harness_runner_entry_origin_order
     WHERE session_ref=?1 AND lineage=?2 AND origin='runner' AND ordinal<=?3 ORDER BY ordinal";
 
-/// Where [`Tx::placed_by_id`] places a message the index doesn't hold.
+/// Where [`Tx::placed_after`] places a message the index doesn't hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Placed {
     /// The ordinal of the entry the message sits just before.
@@ -1769,24 +1769,58 @@ impl Tx<'_> {
         ordinals
     }
 
-    /// Where message `mid`, which the index doesn't hold on `lineage`, sits among the
-    /// entries it does hold, placed by id: right after the entry with the greatest ordinal
-    /// whose id sorts below `mid`, so every entry after it sorts above `mid`. Nothing is
-    /// asked of the entries before that one: a session moved in from another host keeps
-    /// older ids that sort anywhere, and messages written within milliseconds of each
-    /// other can be indexed with their ids swapped. Answers the ordinal of the entry the
-    /// message sits just before (one past the line's newest when none sorts above it),
-    /// and the write times of its neighbours, so the caller can check them against the
-    /// message's own. One query reads the `mid` index alone; the neighbours are read by
-    /// ordinal.
-    pub(crate) fn placed_by_id(&self, lineage: &str, mid: &str) -> rusqlite::Result<Placed> {
-        let below: Option<i64> = self.tx.query_row(
-            "SELECT MAX(ordinal) FROM harness_runner_entry
-             WHERE session_ref=?1 AND lineage=?2 AND mid<?3",
-            params![self.session_ref, lineage, mid],
-            |row| row.get(0),
-        )?;
-        let below = below.map_or(0, |below| below as u64);
+    /// The first and the newest ordinal the index holds on `lineage`.
+    pub(crate) fn entry_bounds(&self, lineage: &str) -> rusqlite::Result<Option<(u64, u64)>> {
+        self.tx
+            .query_row(
+                "SELECT ordinal, (SELECT MAX(ordinal) FROM harness_runner_entry
+                     WHERE session_ref=?1 AND lineage=?2)
+                 FROM harness_runner_entry
+                 WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal LIMIT 1",
+                params![self.session_ref, lineage],
+                |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
+            )
+            .optional()
+    }
+
+    /// The greatest ordinal after `from` whose entry's id sorts below `mid`, a message the
+    /// index doesn't hold on `lineage`. The message sits right after that entry, so every
+    /// entry after it sorts above `mid`. Nothing is asked of the entries before that one: a
+    /// session moved in from another host keeps older ids that sort anywhere, and messages
+    /// written within milliseconds of each other can be indexed with their ids swapped.
+    ///
+    /// From 0 it reads every id below `mid` in the `mid` index; from a later ordinal only
+    /// the entries after it.
+    pub(crate) fn highest_below(
+        &self,
+        lineage: &str,
+        mid: &str,
+        from: u64,
+    ) -> rusqlite::Result<Option<u64>> {
+        let below: Option<i64> = if from == 0 {
+            self.tx.query_row(
+                "SELECT MAX(ordinal) FROM harness_runner_entry
+                 WHERE session_ref=?1 AND lineage=?2 AND mid<?3",
+                params![self.session_ref, lineage, mid],
+                |row| row.get(0),
+            )?
+        } else {
+            // `+mid` keeps SQLite from choosing the `mid` index here.
+            self.tx.query_row(
+                "SELECT MAX(ordinal) FROM harness_runner_entry
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal>?4 AND +mid<?3",
+                params![self.session_ref, lineage, mid, sql_i64(from)?],
+                |row| row.get(0),
+            )?
+        };
+        Ok(below.map(|below| below as u64))
+    }
+
+    /// The place right after the entry at `below` (0: before every entry): the ordinal of
+    /// the entry a message there sits just before (one past the line's newest when none
+    /// follows), and the write times of its neighbours, so the caller can check them
+    /// against the message's own.
+    pub(crate) fn placed_after(&self, lineage: &str, below: u64) -> rusqlite::Result<Placed> {
         let written_at = |ordinal: u64| -> rusqlite::Result<Option<u64>> {
             self.tx
                 .query_row(

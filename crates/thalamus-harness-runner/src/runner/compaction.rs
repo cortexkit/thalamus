@@ -3558,6 +3558,7 @@ mod cost_tests;
 mod gone;
 #[cfg(test)]
 mod gone_tests;
+pub(super) mod left_places;
 #[cfg(test)]
 mod marker_refusal_tests;
 mod notes;

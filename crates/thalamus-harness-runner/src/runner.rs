@@ -2274,6 +2274,9 @@ pub struct Runner {
     /// Each moved head whose first history intake is running, by session ([`Intake`]).
     intakes: Mutex<BTreeMap<String, Intake>>,
     host_drains: host_drain::Drains,
+    /// Where each session's messages a restart left behind sit in its index. Locked inside
+    /// a store read; nothing else is taken while it is held.
+    left_places: Mutex<compaction::left_places::LeftPlaces>,
     /// Each session's live display. Taken inside a store write only by writes that must
     /// keep a poll from passing what they commit (`Runner::write_sealed_window` and the
     /// display writes beside it, and live intake's control write); they release it
@@ -2698,6 +2701,7 @@ impl Runner {
             unserved_ops: Default::default(),
             intakes: Mutex::new(BTreeMap::new()),
             host_drains: host_drain::Drains::default(),
+            left_places: Default::default(),
             wake,
             stream_discard_wake: Arc::default(),
             stream_discard_watch_wake: Arc::default(),
