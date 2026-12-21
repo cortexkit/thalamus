@@ -11,8 +11,10 @@ use super::{
     DefaultRefusal, Harness, Label, ListError, ListState,
 };
 
-const BUNDLE: &[u8] = include_bytes!("../../tests/fixtures/harness-versions/bundled-envelope.json");
-const BUNDLE_DIGEST: &str = "6e8c11c9fed44e41ecde8cd99d978f2e21022bc3e0ce6f5b457a233a1613a476";
+pub(super) const BUNDLE: &[u8] =
+    include_bytes!("../../tests/fixtures/harness-versions/bundled-envelope.json");
+pub(super) const BUNDLE_DIGEST: &str =
+    "6e8c11c9fed44e41ecde8cd99d978f2e21022bc3e0ce6f5b457a233a1613a476";
 const SIGNER_ID: &str = "3d4017c3e843895a";
 const ROOT_ID: &str = "fixture-root";
 
@@ -40,11 +42,11 @@ fn sign(document: &str, key_id: &str, key: &SigningKey, prefix: &[u8]) -> Vec<u8
     .unwrap()
 }
 
-fn envelope(document: &str) -> Vec<u8> {
+pub(super) fn envelope(document: &str) -> Vec<u8> {
     sign(document, SIGNER_ID, &signer(), b"harness-versions/v1\0")
 }
 
-fn trust(purpose: &str, state: &str, cutoff: Option<(u64, &str)>) -> VerifiedKeyList {
+pub(super) fn trust(purpose: &str, state: &str, cutoff: Option<(u64, &str)>) -> VerifiedKeyList {
     let mut entry = json!({
         "purpose": purpose,
         "key_id": SIGNER_ID,
@@ -76,15 +78,15 @@ fn trust(purpose: &str, state: &str, cutoff: Option<(u64, &str)>) -> VerifiedKey
     .unwrap()
 }
 
-fn active() -> VerifiedKeyList {
+pub(super) fn active() -> VerifiedKeyList {
     trust("harness-versions", "active", None)
 }
 
-fn now() -> Timestamp {
+pub(super) fn now() -> Timestamp {
     "2040-01-01T00:00:00Z".parse().unwrap()
 }
 
-fn expired() -> Timestamp {
+pub(super) fn expired() -> Timestamp {
     "2040-01-02T00:00:00Z".parse().unwrap()
 }
 
@@ -96,7 +98,7 @@ fn document() -> String {
     bundle_wire()["document"].as_str().unwrap().into()
 }
 
-fn product_seq(seq: &str) -> String {
+pub(super) fn product_seq(seq: &str) -> String {
     document().replace("\"seq\": 1,", &format!("\"seq\": {seq},"))
 }
 
@@ -106,7 +108,7 @@ fn invalid_signature() -> Vec<u8> {
     serde_json::to_vec(&wire).unwrap()
 }
 
-fn boot(dir: &Path, trust: &VerifiedKeyList) -> ListState {
+pub(super) fn boot(dir: &Path, trust: &VerifiedKeyList) -> ListState {
     ListState::open(dir, Some(trust), now(), Some(BUNDLE))
 }
 
@@ -119,7 +121,7 @@ fn default(
         .map(|default| default.version.to_owned())
 }
 
-fn files(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn files(dir: &Path) -> (Vec<u8>, Vec<u8>) {
     (
         fs::read(dir.join(HIGH_WATER_FILE)).unwrap(),
         fs::read(dir.join(CACHE_FILE)).unwrap(),
