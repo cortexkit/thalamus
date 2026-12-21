@@ -1,17 +1,73 @@
 //! Reunite the kit's native message body with its read envelope before looking up
 //! cut counts in the test runner's SQLite store. The kit checks display rows separately.
 use super::host::Host;
+use cortexkit_role_llm_runner::tool_result_limit::{HostErrorLimit, CLAUDE_CODE_TEXT_ERROR_LIMIT};
 use cortexkit_role_llm_runner_conformance::ToolResultCutObservation;
+use harness_llm_runner_conformance::SCRIPTED_TOOL_ERROR;
 use rusqlite::{params, Connection, OpenFlags};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 /// The probe and the harness executable link the same runner crate.
 pub(super) fn enabled() -> bool {
     thalamus_harness_module::native_tools::EXPECT_RESULT_CUT
+}
+
+pub(super) fn host_error_limit(host: Host) -> Option<HostErrorLimit> {
+    (enabled() && host == Host::ClaudeCode).then_some(CLAUDE_CODE_TEXT_ERROR_LIMIT)
+}
+
+pub(super) fn render_claude_refusal(message: &str) -> String {
+    json!({"outcome":"provider_error","code":SCRIPTED_TOOL_ERROR,"message":message,"detail":null})
+        .to_string()
+}
+
+/// A read of the format the runner committed before sending a provider call.
+pub(super) struct DispatchFormatProbe {
+    store: PathBuf,
+    session_ref: String,
+    pub(super) observed: Vec<Result<String, String>>,
+}
+
+impl DispatchFormatProbe {
+    pub(super) fn new(root: &Path, session_ref: String) -> Self {
+        Self {
+            store: root.join("data/cortexkit/thalamus-harness/store.db"),
+            session_ref,
+            observed: Vec::new(),
+        }
+    }
+
+    pub(super) fn observe(&mut self, request: &Value) {
+        let result = self.read(request).map_err(|error| error.to_string());
+        self.observed.push(result);
+    }
+
+    fn read(&self, request: &Value) -> rusqlite::Result<String> {
+        let call = &request["native_call"];
+        let conn = Connection::open_with_flags(&self.store, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // The provider has not replied yet. Match the format to the dispatched
+        // attempt, not a row left over from an earlier dispatch of the same call.
+        conn.query_row(
+            "SELECT f.result_format FROM harness_runner_tool_result f
+             JOIN harness_runner_tool_call c USING (session_ref, call_key)
+             WHERE f.session_ref=?1 AND f.call_key=?2 AND c.tool_call_id=?3
+               AND c.provider=?4 AND c.schema_pin=?5 AND c.state='dispatched'
+               AND (f.incarnation,f.dispatches,f.provider_key)
+                 = (c.incarnation,c.dispatches,c.provider_key)",
+            params![
+                self.session_ref,
+                call["call_key"].as_str(),
+                call["tool_call_id"].as_str(),
+                request["provider"].as_str(),
+                call["schema_pin"].as_str(),
+            ],
+            |row| row.get(0),
+        )
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -146,6 +202,7 @@ struct NativeResult {
     join: Join,
     text: String,
     error: bool,
+    note_part: Option<String>,
 }
 
 impl NativeResult {
@@ -169,7 +226,11 @@ impl NativeResult {
                 }
             }
         }
-        ToolResultCutObservation::new(self.text, self.error, None, lines, bytes)
+        let observation = ToolResultCutObservation::new(self.text, self.error, None, lines, bytes);
+        match self.note_part {
+            Some(note) => observation.with_note_part(note),
+            None => observation,
+        }
     }
 }
 
@@ -221,6 +282,7 @@ impl Host {
                     join: Join::Embedded(format!("{mid}/{call}")),
                     text,
                     error,
+                    note_part: None,
                 })
             }
             Self::Pi if body["id"] == mid && body["message"]["toolCallId"] == call => {
@@ -229,6 +291,7 @@ impl Host {
                     join: Join::Separate("0".into()),
                     text: text_content(&result["content"])?,
                     error: result["isError"].as_bool()?,
+                    note_part: None,
                 })
             }
             Self::ClaudeCode => {
@@ -241,10 +304,19 @@ impl Host {
                             block["type"] == "tool_result" && block["tool_use_id"] == call
                         }),
                 )?;
+                let content = &result["content"];
+                // Report the note as its own part only when the transcript retained
+                // the part boundary; a joined string cannot show how the note began.
+                let note_part = content.as_array().and_then(|parts| {
+                    let mut texts = parts.iter().filter(|part| part["type"] == "text");
+                    texts.next()?;
+                    texts.next_back()?.get("text")?.as_str().map(str::to_owned)
+                });
                 Some(NativeResult {
                     join: Join::Separate(index.to_string()),
-                    text: text_content(&result["content"])?,
+                    text: text_content(content)?,
                     error: result["is_error"] == true,
+                    note_part,
                 })
             }
             _ => None,
@@ -255,7 +327,52 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn claude_host_error_limit_uses_the_compiled_cut_and_production_refusal_rendering() {
+        use thalamus_harness_module::native_tools::{claude_code_failed_results, Outcome};
+
+        assert_eq!(host_error_limit(Host::ClaudeCode).is_some(), enabled());
+        assert!(host_error_limit(Host::OpenCode2).is_none());
+        assert!(host_error_limit(Host::Pi).is_none());
+        let message = "quote\" slash\\ control\u{1} 😀\n";
+        let rendered = render_claude_refusal(message);
+        assert_eq!(
+            rendered,
+            (claude_code_failed_results().refusal_text)(&Outcome::ProviderError {
+                code: "scripted_tool_error".into(),
+                message: message.into(),
+                detail: Value::Null,
+            })
+        );
+    }
+
+    #[test]
+    fn claude_cut_observes_failed_text_and_only_a_separately_stored_note_part() {
+        let call = "failed-call";
+        let note = "\n[The runner cut this result: 5 more lines (123 bytes) were left out.]";
+        let text = format!("kept 😀{note}");
+        for (content, stored_note) in [
+            (
+                json!([{"type":"text","text":"kept 😀"},{"type":"text","text":note}]),
+                Some(note.to_owned()),
+            ),
+            (json!(&text), None),
+        ] {
+            let body = json!({"role":"user","content":[{
+                "type":"tool_result","tool_use_id":call,"is_error":true,"content":content
+            }]});
+            let observed = Host::ClaudeCode
+                .native_cut_result(&body, "result-mid", call)
+                .unwrap()
+                .observation(0, 7);
+            assert_eq!(observed.text, text);
+            assert!(observed.is_error);
+            assert_eq!(observed.error_code, None);
+            assert_eq!(observed.note_part, stored_note);
+            assert_eq!((observed.lines_omitted, observed.bytes_omitted), (0, 7));
+        }
+    }
 
     #[test]
     fn cut_observation_requires_the_exact_stored_join_on_each_host() {

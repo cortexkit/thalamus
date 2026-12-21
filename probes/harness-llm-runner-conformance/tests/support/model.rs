@@ -3,6 +3,7 @@ use cortexkit_role_llm_runner_conformance::{
     ModelRequestObservation, ModelToolResultObservation, Script, ScriptedPart, ScriptedToolCall,
     ScriptedToolOutcome, ScriptedTurn, ScriptedUsage,
 };
+use harness_llm_runner_conformance::{LEGACY_ERROR_RESULT, SCRIPTED_TOOL_ERROR};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -42,6 +43,8 @@ pub struct State {
     pub midstream_prefix_holds: std::collections::BTreeSet<String>,
     pub dispatch_keys: BTreeMap<String, Vec<String>>,
     pub dispatch_pins: BTreeMap<String, Option<String>>,
+    pub(super) dispatch_formats:
+        BTreeMap<(String, String), super::tool_result_cut::DispatchFormatProbe>,
     pub changed_tool_definition: bool,
     pub denied_call_sessions: std::collections::BTreeSet<String>,
     pub held: BTreeMap<String, held::HeldScript>,
@@ -1121,13 +1124,17 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         call_yield::received(&mut state, &key, &body);
         shared.1.notify_all();
         if let Some(session) = body["bind"]["identity"]["session"].as_str() {
-            if let Some(outcome) = state
-                .tool_outcomes
-                .remove(&(session.to_owned(), key.clone()))
-            {
+            let dispatch = (session.to_owned(), key.clone());
+            if let Some(probe) = state.dispatch_formats.get_mut(&dispatch) {
+                probe.observe(&body);
+            }
+            if let Some(outcome) = state.tool_outcomes.remove(&dispatch) {
                 let answer = match outcome {
                     ScriptedToolOutcome::ProviderError { message } => {
-                        json!({"code":"scripted_tool_error","message":message})
+                        json!({"code":SCRIPTED_TOOL_ERROR,"message":message})
+                    }
+                    ScriptedToolOutcome::LegacyErrorResult { body } => {
+                        json!({(LEGACY_ERROR_RESULT):body})
                     }
                     ScriptedToolOutcome::CutOff => json!({"cut_off":true}),
                     _ => unreachable!("unsupported scripted tool outcome"),
@@ -1732,9 +1739,11 @@ fn loopback_model_survives_idle_windows_and_executes_scripted_tool_results() {
         stream.read_to_string(&mut response).unwrap();
         response
     };
+    // The host selects the registered script name, even in this loopback HTTP test.
+    let id = model.shared.0.lock().unwrap().sessions["idle"].clone();
     assert!(post(
         "/v1/chat/completions",
-        json!({"model":"script-0","messages":[{"role":"user","content":"start"}],"stream":true})
+        json!({"model":id,"messages":[{"role":"user","content":"start"}],"stream":true})
     )
     .contains("conformance_echo"));
     use cortexkit_role_llm_runner_conformance::call_identity::{
@@ -1778,6 +1787,12 @@ fn loopback_model_survives_idle_windows_and_executes_scripted_tool_results() {
             },
             json!({"code":"scripted_tool_error","message":"scripted failure"}),
         ),
+        (
+            ScriptedToolOutcome::LegacyErrorResult {
+                body: json!("failed 😀\n"),
+            },
+            json!({"legacy_error_result":"failed 😀\n"}),
+        ),
         (ScriptedToolOutcome::CutOff, json!({"cut_off":true})),
     ] {
         model
@@ -1796,7 +1811,7 @@ fn loopback_model_survives_idle_windows_and_executes_scripted_tool_results() {
         );
         assert!(tool("idle").contains("exact-result"));
     }
-    assert_eq!(model.shared.0.lock().unwrap().counts[&args.to_string()], 7);
+    assert_eq!(model.shared.0.lock().unwrap().counts[&args.to_string()], 10);
 }
 
 #[test]

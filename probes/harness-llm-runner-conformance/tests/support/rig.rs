@@ -23,6 +23,7 @@ use cortexkit_role_llm_runner_conformance::{
     ToolResultObservation,
 };
 use cortexkit_test_support::ckdev_binary;
+use harness_llm_runner_conformance::LEGACY_ERROR_RESULT;
 use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeSet,
@@ -1639,6 +1640,9 @@ impl LlmRunnerSubject for Subject {
         if tool_result_cut::enabled() {
             declared.insert(Capability::ToolResultCut);
         }
+        if self.host_error_limit().is_some() {
+            declared.insert(Capability::ToolResultHostLimit);
+        }
         // The provider holds a call with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);
         declared.insert(Capability::RenderedModelInput);
@@ -2279,6 +2283,22 @@ impl LlmRunnerSubject for Subject {
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
         if first {
             let mut plan = self.plan();
+            let bound = native::bound_name(session);
+            if self
+                .model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .tool_outcomes
+                .iter()
+                .any(|((name, _), reply)| {
+                    name == &bound && matches!(reply, ScriptedToolOutcome::LegacyErrorResult { .. })
+                })
+            {
+                // The catalog freezes the reply format when the first send installs the plan.
+                plan["tool_items"][0]["params"][LEGACY_ERROR_RESULT] = json!(true);
+            }
             if self
                 .model
                 .shared
@@ -3079,6 +3099,15 @@ impl LlmRunnerSubject for Subject {
             .unwrap()
             .observe(self.host, message, tool_call_id)
     }
+    fn host_error_limit(
+        &self,
+    ) -> Option<cortexkit_role_llm_runner::tool_result_limit::HostErrorLimit> {
+        tool_result_cut::host_error_limit(self.host)
+    }
+    fn render_refusal_for_host(&self, message: &str) -> Option<String> {
+        self.host_error_limit()
+            .map(|_| tool_result_cut::render_claude_refusal(message))
+    }
     async fn tool_invocations(&self, arguments: &Value) -> usize {
         self.model
             .shared
@@ -3096,11 +3125,16 @@ impl LlmRunnerSubject for Subject {
         arguments: &Value,
         outcome: ScriptedToolOutcome,
     ) -> Result<(), HarnessError> {
-        if !matches!(
-            outcome,
-            ScriptedToolOutcome::ProviderError { .. } | ScriptedToolOutcome::CutOff
-        ) {
-            return Err(HarnessError::new("unsupported scripted tool outcome"));
+        match outcome {
+            ScriptedToolOutcome::ProviderError { .. }
+            | ScriptedToolOutcome::CutOff
+            | ScriptedToolOutcome::LegacyErrorResult { .. } => {}
+            ScriptedToolOutcome::ErrorResult { .. } => {
+                return Err(error(
+                    "the adapter cannot script a negotiated tool-result/v1 error reply",
+                ));
+            }
+            _ => return Err(error("unsupported scripted tool outcome")),
         }
         self.model.shared.0.lock().unwrap().tool_outcomes.insert(
             (native::bound_name(session), arguments.to_string()),
