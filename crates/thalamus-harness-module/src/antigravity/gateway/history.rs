@@ -1049,17 +1049,31 @@ impl super::Render for HistoryRender {
         body: &Value,
     ) -> Result<super::request::Checkpoint, super::Refusal> {
         use super::request::Checkpoint;
-        if !self.compaction.manages(session).await {
-            return Ok(Checkpoint::Forward);
-        }
+        let managed = match self.compaction.manages(session).await {
+            Ok(managed) => managed,
+            Err(why) => return Err(self.refuse(session, why).await),
+        };
         let steps = match self.compaction.tail_steps(session, 1).await {
             Ok(rows) => rows,
             Err(why) => return Err(self.refuse(session, why).await),
         };
-        match checkpoint::answer(&session.session_ref, body, &steps) {
-            Ok(Some(marker)) => Ok(Checkpoint::Answer(marker)),
-            Ok(None) => Ok(Checkpoint::Planner),
-            Err(why) => Err(self.refuse(session, why).await),
+        let marker = match checkpoint::answer(&session.session_ref, body, &steps) {
+            Ok(marker) => marker,
+            // Without a compaction provider the agent's model answers whatever this is.
+            Err(_) if !managed => return Ok(Checkpoint::Forward),
+            Err(why) => return Err(self.refuse(session, why).await),
+        };
+        if let (Some(_), Some(last)) = (&marker, steps.last()) {
+            // Once this request is answered, by us or by the model, the agent may empty
+            // every step up to the last one. No answer until they are saved.
+            if let Err(why) = self.compaction.keep_steps(session, last.idx).await {
+                return Err(self.refuse(session, why).await);
+            }
         }
+        Ok(match marker {
+            _ if !managed => Checkpoint::Forward,
+            Some(marker) => Checkpoint::Answer(marker),
+            None => Checkpoint::Planner,
+        })
     }
 }

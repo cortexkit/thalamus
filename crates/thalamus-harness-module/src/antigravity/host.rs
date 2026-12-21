@@ -239,6 +239,25 @@ impl AntigravityHost {
             .cloned()
     }
 
+    /// Save the session's stored steps up to and including step `through`
+    /// ([`history::Journal::keep`]).
+    pub(super) async fn keep_steps(&self, reference: &str, through: i64) -> Result<(), String> {
+        let session = self
+            .open_session(reference)
+            .ok_or("the session isn't open")?;
+        let journal = session.journal.clone();
+        let saved = tokio::task::spawn_blocking(move || journal.keep())
+            .await
+            .map_err(|error| error.to_string())??;
+        if saved < through {
+            return Err(format!(
+                "step {} is unfinished, so the chat can't be shortened yet",
+                saved + 1
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn record_tool_order(&self, reference: &str, generation: u64, body: &Value) {
         let Some(session) = self.open_session(reference) else {
             return;
@@ -356,6 +375,17 @@ impl AntigravityHost {
             module: &module,
             gateway: selected == Mode::Gateway,
         };
+        if let Some(native) = native {
+            // A checkpoint the agent wrote in an earlier start lets it empty older steps in
+            // this one, so save them before it runs.
+            let journal = history::Journal::new(
+                history::path(&process::home(&folder), native),
+                decoder.clone(),
+            );
+            tokio::task::spawn_blocking(move || journal.keep())
+                .await
+                .map_err(|error| error.to_string())??;
+        }
         let (process, start_text, stdin, stdout) = spec.start().await?;
         let acp = acp::Connection::new(stdin, stdout);
         let gateway_url = registration.as_ref().map(|session| session.handle.url());

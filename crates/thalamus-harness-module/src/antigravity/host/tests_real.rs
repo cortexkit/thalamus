@@ -16,6 +16,7 @@ use subc_protocol::BindIdentity;
 
 mod call_identity;
 mod compaction_resume;
+mod kept_steps;
 mod plain_feed;
 mod plan_changes;
 mod tool_lists;

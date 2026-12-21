@@ -98,7 +98,10 @@ pub trait Compaction: Send + Sync {
     }
 
     /// Whether the session's plan names a compaction provider.
-    async fn manages(&self, session: &Session) -> bool;
+    async fn manages(&self, session: &Session) -> Result<bool, String>;
+    /// Save the session's stored steps up to and including step `through`, which the agent
+    /// may empty once a checkpoint request is answered.
+    async fn keep_steps(&self, session: &Session, through: i64) -> Result<(), String>;
     /// The render plan of the session's next planner request. `None` when its plan names
     /// no compaction provider; `Err` with the refusal's code when the runner refused the
     /// step, which it has then recorded against the run.

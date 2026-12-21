@@ -348,14 +348,20 @@ impl Compaction for HistoryPort {
             .await
     }
 
-    async fn manages(&self, session: &Session) -> bool {
-        self.runner.upgrade().is_some_and(|runner| {
-            runner
-                .session(&session.session_ref)
-                .ok()
-                .flatten()
-                .is_some_and(|record| record.compaction.is_some())
-        })
+    async fn manages(&self, session: &Session) -> Result<bool, String> {
+        let record = self
+            .runner
+            .upgrade()
+            .ok_or("the runner isn't attached")?
+            .session(&session.session_ref)
+            .map_err(|refusal| refusal.message)?
+            .ok_or("the session isn't registered")?;
+        Ok(record.compaction.is_some())
+    }
+
+    async fn keep_steps(&self, session: &Session, through: i64) -> Result<(), String> {
+        let host = self.host.upgrade().ok_or("the Antigravity host stopped")?;
+        host.keep_steps(&session.session_ref, through).await
     }
 
     async fn step(

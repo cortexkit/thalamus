@@ -12,10 +12,12 @@ use std::sync::Arc;
 
 pub(super) const PAGE: usize = 32;
 const MAX_STEP: i64 = 16 * 1024 * 1024;
+const CONVERSATIONS: &str = ".gemini/antigravity-cli/conversations";
+
+mod kept;
 
 pub(super) fn path(home: &Path, id: uuid::Uuid) -> PathBuf {
-    home.join(".gemini/antigravity-cli/conversations")
-        .join(format!("{id}.db"))
+    home.join(CONVERSATIONS).join(format!("{id}.db"))
 }
 
 pub(super) fn mid(idx: i64) -> String {
@@ -30,40 +32,36 @@ pub(super) fn index(mid: &str) -> Option<i64> {
 
 pub(super) struct Journal {
     file: PathBuf,
+    /// The saved copy of steps the agent may since have emptied.
+    kept: PathBuf,
     decoder: Arc<Decoder>,
 }
 
 impl Journal {
     pub fn new(file: PathBuf, decoder: Arc<Decoder>) -> Self {
-        Self { file, decoder }
+        Self {
+            kept: kept::file(&file),
+            file,
+            decoder,
+        }
     }
 
     fn open(&self) -> Result<Option<Connection>, String> {
-        if !self.file.try_exists().map_err(|error| error.to_string())? {
-            return Ok(None);
+        open_steps(&self.file)
+    }
+
+    /// The body of one stored step, from its saved payload if the agent emptied it. A step
+    /// emptied before it was saved stays the placeholder, which no reader takes for the
+    /// original: its digest differs from the one recorded when the step was stored.
+    fn row(&self, saved: &kept::Saved<'_>, idx: i64, payload: &[u8]) -> Result<Value, String> {
+        let stored = body(idx, payload, &self.decoder)?;
+        if stored["status"] != STEP_CLEARED {
+            return Ok(stored);
         }
-        let connection = Connection::open_with_flags(
-            &self.file,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|error| error.to_string())?;
-        connection
-            .busy_timeout(std::time::Duration::from_secs(2))
-            .map_err(|error| error.to_string())?;
-        // A newly opened ACP session can have a database before its first step.
-        if connection
-            .query_row(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='steps'",
-                [],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?
-            .is_none()
-        {
-            return Ok(None);
+        match saved.payload(idx)? {
+            Some(original) => body(idx, &original, &self.decoder),
+            None => Ok(stored),
         }
-        Ok(Some(connection))
     }
 
     /// The move renames the conversation, but the agent continues to send its
@@ -96,6 +94,7 @@ impl Journal {
             .prepare(&query)
             .map_err(|error| error.to_string())?;
         let mut cursor = query.query(args).map_err(|error| error.to_string())?;
+        let saved = kept::Saved::new(&self.kept);
         let mut found = Vec::new();
         while let Some(row) = cursor.next().map_err(|error| error.to_string())? {
             let idx: i64 = row.get(0).map_err(|error| error.to_string())?;
@@ -104,7 +103,7 @@ impl Journal {
                 .ok()
                 .and_then(|value| value.as_blob().ok())
                 .ok_or_else(|| format!("Antigravity step {idx} payload is missing or oversized"))?;
-            found.push((idx, body(idx, payload, &self.decoder)?));
+            found.push((idx, self.row(&saved, idx, payload)?));
         }
         Ok(found)
     }
@@ -134,6 +133,31 @@ impl Journal {
     }
 }
 
+/// A step database for reading. `None` when it doesn't exist or has no steps table yet: a
+/// newly opened ACP session can have a database before its first step.
+fn open_steps(file: &Path) -> Result<Option<Connection>, String> {
+    if !file.try_exists().map_err(|error| error.to_string())? {
+        return Ok(None);
+    }
+    let connection = Connection::open_with_flags(
+        file,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| error.to_string())?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(|error| error.to_string())?;
+    let steps = connection
+        .query_row(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='steps'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(steps.map(|()| connection))
+}
+
 pub(crate) fn reader(
     file: &Path,
     executable: &Path,
@@ -156,6 +180,7 @@ impl HarnessContent for Journal {
             .map_err(|error| error.to_string())?;
         let mut query = tx.prepare(&format!("SELECT CASE WHEN length(step_payload) <= {MAX_STEP} THEN step_payload END FROM steps WHERE idx = ?1"))
             .map_err(|error| error.to_string())?;
+        let saved = kept::Saved::new(&self.kept);
         for &id in mids {
             let Some(idx) = index(id) else { continue };
             let mut rows = query.query([idx]).map_err(|error| error.to_string())?;
@@ -167,7 +192,7 @@ impl HarnessContent for Journal {
                     .ok_or_else(|| {
                         format!("Antigravity step {idx} payload is missing or oversized")
                     })?;
-                found.insert(id.to_owned(), body(idx, payload, &self.decoder)?);
+                found.insert(id.to_owned(), self.row(&saved, idx, payload)?);
             }
         }
         Ok(found)
@@ -352,16 +377,21 @@ const STEP_CLEARED: u64 = 5;
 const STEP_CANCELED: u64 = 6;
 pub(super) const STEP_ERROR: u64 = 7;
 const STEP_INTERRUPTED: u64 = 12;
+const FINAL: [u64; 6] = [
+    STEP_DONE,
+    STEP_INVALID,
+    STEP_CLEARED,
+    STEP_CANCELED,
+    STEP_ERROR,
+    STEP_INTERRUPTED,
+];
 
 /// Whether the agent has finished writing the step: its status is final, so the row's
 /// bytes no longer change unless the agent rewrites its history (a resume or an undo).
 pub(super) fn written(body: &Value) -> bool {
-    matches!(
-        body["status"].as_u64(),
-        Some(
-            STEP_DONE | STEP_INVALID | STEP_CLEARED | STEP_CANCELED | STEP_ERROR | STEP_INTERRUPTED
-        )
-    )
+    body["status"]
+        .as_u64()
+        .is_some_and(|status| FINAL.contains(&status))
 }
 
 pub(super) fn finished_turn(body: &Value) -> bool {
