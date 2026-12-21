@@ -17,7 +17,7 @@ use crate::{
     harness_versions::Artifact,
 };
 
-use disk::{DirectoryId, Layout, State};
+use disk::{DirectoryId, Layout, State, Verified};
 pub use job::{InstallJob, InstallTarget, OutgoingSelection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +120,7 @@ pub struct InstallStore(Arc<Inner>);
 struct Inner {
     root: PathBuf,
     activity: [Mutex<Activity>; 2],
+    verified: Verified,
 }
 
 impl InstallStore {
@@ -127,11 +128,12 @@ impl InstallStore {
         Self(Arc::new(Inner {
             root: data_root,
             activity: Default::default(),
+            verified: Verified::default(),
         }))
     }
 
     fn layout(&self, harness: Harness) -> Layout<'_> {
-        Layout::new(&self.0.root, harness)
+        Layout::new(&self.0.root, &self.0.verified, harness)
     }
 
     fn lock(&self, harness: Harness) -> Result<MutexGuard<'_, Activity>> {
@@ -291,7 +293,7 @@ fn prune(layout: &Layout<'_>, mut state: State, active: &Activity) -> Result<()>
         }
         let record = &state.versions[&version];
         // Keep all actually published placements for a later explicit install or remove.
-        if record.phase == Phase::Placed && layout.owns(&version, record)? {
+        if record.phase == Phase::Placed && layout.owned(&version, record)?.is_some() {
             continue;
         }
         layout.delete_version(&version, record, active)?;

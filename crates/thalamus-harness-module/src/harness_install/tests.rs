@@ -281,6 +281,7 @@ fn install_state_selected_folder_with_wrong_directory_or_inventory_never_falls_b
     fs::rename(&selected, rig.folder("external-move")).unwrap();
     refuse(rig.store.selected(CC, SelectionMode::Launch), "conflict");
     copy_files(&selected);
+    fs::write(selected.join("package/license"), b"another").unwrap();
     refuse(rig.store.selected(CC, SelectionMode::Launch), "conflict");
     let state = rig.read();
     assert_eq!(state.selected.as_deref(), Some("2"));
@@ -290,6 +291,80 @@ fn install_state_selected_folder_with_wrong_directory_or_inventory_never_falls_b
     assert!(selected.join(ENTRY).exists());
     rig.store.remove(CC).unwrap();
     assert!(selected.join(ENTRY).exists());
+}
+
+#[test]
+fn install_state_restored_folder_is_still_ours_only_with_its_exact_files() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    rig.install("2", OutgoingSelection::Usable("1"));
+    // A restore writes the same files into new directories.
+    for version in ["1", "2"] {
+        fs::rename(rig.folder(version), rig.root.join(version)).unwrap();
+        copy_files(&rig.folder(version));
+    }
+    let before = rig.read().versions["2"].directory;
+    let store = rig.restart();
+    store.recover(CC).unwrap();
+    drop(store.selected(CC, SelectionMode::Launch).unwrap().unwrap());
+
+    let mut job = store.begin(CC, target("2")).unwrap();
+    assert!(job.existing(&key).unwrap().is_some());
+    job.commit("2", OutgoingSelection::Usable("2"), &key, || {
+        Ok(target("2"))
+    })
+    .unwrap();
+    drop(job);
+    assert_ne!(rig.read().versions["2"].directory, before);
+
+    fs::write(rig.folder("1").join("package/license"), b"another").unwrap();
+    store.remove(CC).unwrap();
+    assert!(!rig.folder("2").exists());
+    assert!(rig.folder("1").join(ENTRY).exists());
+}
+
+#[test]
+fn install_state_records_no_device_number() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(rig.folder(".install-state.json")).unwrap()).unwrap();
+    let recorded = &state["versions"]["1"]["directory"];
+    assert!(recorded.is_u64(), "{recorded}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = fs::metadata(rig.folder("1")).unwrap().ino();
+        assert_eq!(recorded.as_u64(), Some(inode));
+    }
+}
+
+#[test]
+fn install_state_unchanged_files_are_hashed_once_and_rewritten_files_again() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    let store = rig.restart();
+    let hashed = || {
+        let before = disk::HASHED.get();
+        let result = store.selected(CC, SelectionMode::Status);
+        (disk::HASHED.get() - before, result)
+    };
+    assert_eq!(hashed().0, 2);
+    assert_eq!(hashed().0, 0);
+
+    // On Unix, the same size and the same modification time still count as a change.
+    #[cfg(unix)]
+    {
+        let license = rig.folder("1").join("package/license");
+        let written = fs::metadata(&license).unwrap().modified().unwrap();
+        fs::remove_file(&license).unwrap();
+        fs::write(&license, b"another").unwrap();
+        let file = fs::File::options().write(true).open(&license).unwrap();
+        file.set_modified(written).unwrap();
+        let (count, result) = hashed();
+        assert_eq!(count, 2);
+        refuse(result, "conflict");
+    }
 }
 
 #[test]
@@ -319,8 +394,11 @@ fn install_state_remove_rechecks_launch_pins_and_preserves_a_carried_extra() {
     rig.store.recover(CC).unwrap();
     refuse(rig.store.remove(CC), "busy");
 
-    // Reacquire the carried host's pin before the first cleanup in the new process.
+    // Reacquire the carried host's pin before the first cleanup in the new process. A
+    // version recorded for another directory is not the one that host runs from.
     rig.store = rig.restart();
+    let other = rig.read().versions["2"].directory;
+    refuse(rig.store.pin_carried(CC, "1", other), "conflict");
     let carried = rig
         .store
         .pin_carried(CC, first.version(), first.directory_id())
@@ -370,6 +448,12 @@ fn install_state_same_folder_keeps_rollback_and_unusable_outgoing_is_not_promote
     })
     .unwrap();
     drop(job);
+    let mut job = rig.store.begin(CC, target("3")).unwrap();
+    for stale in [OutgoingSelection::None, OutgoingSelection::Usable("1-RC")] {
+        refuse(job.commit("3", stale, &key, || Ok(target("3"))), "conflict");
+    }
+    drop(job);
+    rig.selected("2");
     assert_eq!(rig.read().versions["3"].phase, Phase::Placed);
     assert_eq!(rig.read().rollback.as_deref(), Some("1-RC"));
 

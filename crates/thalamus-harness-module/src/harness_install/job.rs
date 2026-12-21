@@ -102,7 +102,7 @@ impl InstallJob {
             }
             return Ok(None);
         }
-        let record = self.matching(&layout, &state)?;
+        let (record, _) = self.matching(&layout, &state)?;
         Ok(Some(
             layout
                 .child(&self.target.version)
@@ -277,7 +277,7 @@ impl InstallJob {
                 "job's candidate was not published",
             ));
         }
-        let identity = self.matching(&layout, &state)?.directory;
+        let (_, identity) = self.matching(&layout, &state)?;
         layout.check_owned(&state)?;
         if state.selected.as_ref() != Some(version) {
             let expected = match outgoing {
@@ -294,7 +294,7 @@ impl InstallJob {
             }
             if let OutgoingSelection::Usable(previous) = outgoing {
                 match layout.agree(previous, &state.versions[previous]) {
-                    Ok(()) => state.rollback = Some(previous.to_owned()),
+                    Ok(_) => state.rollback = Some(previous.to_owned()),
                     Err(error) if error.kind == ErrorCode::Conflict => (),
                     Err(error) => return Err(error),
                 }
@@ -322,6 +322,7 @@ impl InstallJob {
             .get_mut(version)
             .expect("matching record was checked");
         record.phase = Phase::Committed;
+        record.directory = identity;
         record.staging_name = None;
         layout.write(&state)?;
         self.pending = None;
@@ -426,7 +427,11 @@ impl InstallJob {
         Ok(())
     }
 
-    fn matching<'a>(&self, layout: &Layout<'_>, state: &'a State) -> Result<&'a Record> {
+    fn matching<'a>(
+        &self,
+        layout: &Layout<'_>,
+        state: &'a State,
+    ) -> Result<(&'a Record, DirectoryId)> {
         let version = &self.target.version;
         let record = state
             .versions
@@ -439,8 +444,8 @@ impl InstallJob {
                     "occupied version is foreign or its recorded artifact differs",
                 )
             })?;
-        layout.agree(version, record)?;
-        Ok(record)
+        let directory = layout.agree(version, record)?;
+        Ok((record, directory))
     }
 }
 

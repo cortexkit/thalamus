@@ -4,6 +4,7 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, BufReader, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use serde::{Deserialize, Serialize};
@@ -17,14 +18,16 @@ use super::{Activity, ArtifactId, ErrorCode, Harness, InstallError, Phase, Resul
 
 const STATE_FILE: &str = ".install-state.json";
 
+/// A directory's inode, or its file ID on Windows. The device number is deliberately
+/// absent: macOS and Linux can give the same disk another one at each boot. `child_id`
+/// checks instead that the directory is on its parent's volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DirectoryId {
-    volume: u64,
-    file: u64,
-}
+#[serde(transparent)]
+pub struct DirectoryId(u64);
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+type Inventory = BTreeMap<String, InventoryFile>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InventoryFile {
     size: u64,
@@ -35,7 +38,7 @@ struct InventoryFile {
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
     pub artifact: ArtifactId,
-    inventory: BTreeMap<String, InventoryFile>,
+    inventory: Inventory,
     pub directory: DirectoryId,
     pub phase: Phase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,7 +52,13 @@ impl Record {
         artifact: ArtifactId,
         name: String,
     ) -> Result<Self> {
-        let inventory = inventory(path, Scan::Seal)?;
+        let (files, directories) = walk(path)?;
+        let inventory = hash(path, &files, true)?;
+        for directory in directories.iter().rev() {
+            check_tree_directories(path, directory)?;
+            files::sync_dir(directory)
+                .map_err(|error| InstallError::at(ErrorCode::InstallFailed, directory, error))?;
+        }
         if !inventory.contains_key(&artifact.entry) {
             return Err(InstallError::at(
                 ErrorCode::UnsafePath,
@@ -140,30 +149,38 @@ impl State {
     }
 }
 
+/// Folders whose complete contents matched their record, with the state of every file at
+/// that moment. Kept in memory so that a status read or a launch doesn't hash several
+/// hundred megabytes again while nothing has changed.
+#[derive(Default)]
+pub(super) struct Verified(Mutex<BTreeMap<PathBuf, (Inventory, Files)>>);
+
 pub(super) struct Layout<'a> {
     data: &'a Path,
+    verified: &'a Verified,
     harnesses: PathBuf,
     harness: PathBuf,
 }
 
 impl<'a> Layout<'a> {
-    pub fn new(data: &'a Path, harness: Harness) -> Self {
+    pub fn new(data: &'a Path, verified: &'a Verified, harness: Harness) -> Self {
         let harnesses = data.join("harnesses");
         let harness = harnesses.join(ListedHarness::from(harness).as_str());
         Self {
             data,
+            verified,
             harnesses,
             harness,
         }
     }
 
-    fn chain(&self) -> Result<Option<DirectoryId>> {
+    fn chain(&self) -> Result<Option<(u64, u64)>> {
         for path in [self.data, &self.harnesses] {
             if directory_metadata(path)?.is_none() {
                 return Ok(None);
             }
         }
-        directory_id(&self.harness)
+        live_directory(&self.harness)
     }
 
     pub fn create_harness(&self) -> Result<()> {
@@ -284,7 +301,19 @@ impl<'a> Layout<'a> {
             // A case-insensitive lookup is not proof of the recorded spelling.
             return Ok(None);
         }
-        directory_id(&self.child(name))
+        let path = self.child(name);
+        let (Some((parent, _)), Some((volume, file))) = (self.chain()?, live_directory(&path)?)
+        else {
+            return Ok(None);
+        };
+        if volume != parent {
+            return Err(InstallError::at(
+                ErrorCode::UnsafePath,
+                &path,
+                "directory is on another volume",
+            ));
+        }
+        Ok(Some(DirectoryId(file)))
     }
 
     pub fn names(&self) -> Result<Vec<std::ffi::OsString>> {
@@ -300,49 +329,93 @@ impl<'a> Layout<'a> {
             .map_err(|error| InstallError::at(ErrorCode::UnsafePath, &self.harness, error))
     }
 
-    pub fn owns(&self, version: &str, record: &Record) -> Result<bool> {
-        Ok(self.child_id(version)? == Some(record.directory))
+    /// The version's folder, when it is ours: the directory this module renamed into place,
+    /// or a selected version's exact files in another directory. Restoring a backup or
+    /// moving to another computer gives every directory a new number.
+    pub fn owned(&self, version: &str, record: &Record) -> Result<Option<DirectoryId>> {
+        let current = self.child_id(version)?;
+        Ok(current.filter(|current| {
+            *current == record.directory
+                || record.phase == Phase::Committed
+                    && self.holds(&self.child(version), record).unwrap_or(false)
+        }))
     }
 
     pub fn check_owned(&self, state: &State) -> Result<()> {
         for (version, record) in &state.versions {
-            if self.owns(version, record)? {
-                inventory(&self.child(version), Scan::Containment)?;
+            if self.owned(version, record)?.is_some() {
+                walk(&self.child(version))?;
             }
             if let Some(name) = &record.staging_name {
                 if self.child_id(name)? == Some(record.directory) {
-                    inventory(&self.child(name), Scan::Containment)?;
+                    walk(&self.child(name))?;
                 }
             }
         }
         Ok(())
     }
 
-    pub fn agree(&self, version: &str, record: &Record) -> Result<()> {
+    /// Prove that the folder still holds exactly the recorded files, and return the
+    /// directory that was checked.
+    pub fn agree(&self, version: &str, record: &Record) -> Result<DirectoryId> {
         let path = self.child(version);
-        if !self.owns(version, record)? {
+        let Some(current) = self
+            .child_id(version)?
+            .filter(|id| *id == record.directory || record.phase == Phase::Committed)
+        else {
             return Err(InstallError::at(
                 ErrorCode::Conflict,
                 &path,
                 "recorded directory is missing or has a different identity",
             ));
-        }
-        let actual = inventory(&path, Scan::Hash)?;
-        if actual != record.inventory || !self.owns(version, record)? {
+        };
+        if !self.holds(&path, record)? || self.child_id(version)? != Some(current) {
             return Err(InstallError::at(
                 ErrorCode::Conflict,
                 &path,
                 "installed directory no longer matches its recorded inventory or identity",
             ));
         }
-        Ok(())
+        Ok(current)
+    }
+
+    fn holds(&self, path: &Path, record: &Record) -> Result<bool> {
+        let (files, _) = walk(path)?;
+        let recorded = &record.inventory;
+        if !files
+            .iter()
+            .map(|(name, stamp)| (name, stamp.size))
+            .eq(recorded.iter().map(|(name, file)| (name, file.size)))
+        {
+            return Ok(false);
+        }
+        let known = || {
+            self.verified
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        if known()
+            .get(path)
+            .is_some_and(|(inventory, then)| inventory == recorded && *then == files)
+        {
+            return Ok(true);
+        }
+        // Scan again after hashing: a file rewritten meanwhile must not be remembered.
+        if hash(path, &files, false)? != *recorded || walk(path)?.0 != files {
+            return Ok(false);
+        }
+        known().insert(path.to_owned(), (recorded.clone(), files));
+        Ok(true)
     }
 
     pub fn delete_version(&self, version: &str, record: &Record, active: &Activity) -> Result<()> {
         if active.pins.contains_key(version) {
             return Err(InstallError::busy());
         }
-        self.delete_owned_tree(version, record.directory)?;
+        if let Some(current) = self.owned(version, record)? {
+            self.delete_owned_tree(version, current)?;
+        }
         if let Some(name) = &record.staging_name {
             self.delete_owned_tree(name, record.directory)?;
         }
@@ -354,7 +427,7 @@ impl<'a> Layout<'a> {
             return Ok(());
         }
         let path = self.child(name);
-        inventory(&path, Scan::Containment)?;
+        walk(&path)?;
         if self.child_id(name)? == Some(identity) {
             fs::remove_dir_all(&path)
                 .and_then(|()| files::sync_dir(&self.harness))
@@ -389,7 +462,7 @@ fn directory_metadata(path: &Path) -> Result<Option<Metadata>> {
     }
 }
 
-fn directory_id(path: &Path) -> Result<Option<DirectoryId>> {
+fn live_directory(path: &Path) -> Result<Option<(u64, u64)>> {
     if directory_metadata(path)?.is_none() {
         return Ok(None);
     }
@@ -412,8 +485,7 @@ fn directory_id(path: &Path) -> Result<Option<DirectoryId>> {
         if !private_fs::directory(&handle.metadata()?) {
             return Err(io::Error::other("not a real directory"));
         }
-        let (volume, file) = files::volume_identity(&handle)?;
-        Ok(Some(DirectoryId { volume, file }))
+        files::volume_identity(&handle).map(Some)
     })();
     result.map_err(|error| InstallError::at(ErrorCode::UnsafePath, path, error))
 }
@@ -446,7 +518,7 @@ pub(super) fn is_digest(text: &str) -> bool {
 }
 
 pub(super) fn staged_entry(root: &Path, entry: &str) -> Result<PathBuf> {
-    inventory(root, Scan::Containment)?;
+    walk(root)?;
     let path = root.join(entry);
     check_tree_directories(root, path.parent().expect("relative entry has a parent"))?;
     match fs::symlink_metadata(&path) {
@@ -460,15 +532,52 @@ pub(super) fn staged_entry(root: &Path, entry: &str) -> Result<PathBuf> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Scan {
-    Containment,
-    Hash,
-    Seal,
+type Files = BTreeMap<String, Stamp>;
+
+/// What changes when a regular file is written, replaced or restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    #[cfg(unix)]
+    written: [i64; 6],
+    #[cfg(windows)]
+    written: [u64; 2],
+    #[cfg(not(any(unix, windows)))]
+    written: Option<std::time::SystemTime>,
 }
 
-fn inventory(root: &Path, scan: Scan) -> Result<BTreeMap<String, InventoryFile>> {
-    let mut files = BTreeMap::new();
+impl Stamp {
+    fn new(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        let written = {
+            use std::os::unix::fs::MetadataExt;
+            [
+                metadata.dev() as i64,
+                metadata.ino() as i64,
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ]
+        };
+        #[cfg(windows)]
+        let written = {
+            use std::os::windows::fs::MetadataExt;
+            [metadata.creation_time(), metadata.last_write_time()]
+        };
+        #[cfg(not(any(unix, windows)))]
+        let written = metadata.modified().ok();
+        Self {
+            size: metadata.len(),
+            written,
+        }
+    }
+}
+
+/// List every regular file and every directory without following a link. Anything else in
+/// the tree is refused.
+fn walk(root: &Path) -> Result<(Files, Vec<PathBuf>)> {
+    let mut files = Files::new();
     let mut directories = vec![(String::new(), root.to_owned())];
     let mut visited = Vec::new();
     while let Some((prefix, path)) = directories.pop() {
@@ -482,29 +591,12 @@ fn inventory(root: &Path, scan: Scan) -> Result<BTreeMap<String, InventoryFile>>
             })?;
             let relative = format!("{prefix}{name}");
             check_relative(&relative)?;
-            let unsafe_path = |error| InstallError::at(ErrorCode::UnsafePath, &path, error);
-            let metadata = fs::symlink_metadata(&path).map_err(unsafe_path)?;
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|error| InstallError::at(ErrorCode::UnsafePath, &path, error))?;
             if private_fs::directory(&metadata) {
                 directories.push((format!("{relative}/"), path));
             } else if private_fs::regular(&metadata) {
-                if scan != Scan::Containment {
-                    let mut file = private_fs::open_regular(&path).map_err(unsafe_path)?;
-                    let mut digest = Sha256::new();
-                    let size = io::copy(&mut file, &mut digest).map_err(unsafe_path)?;
-                    files.insert(
-                        relative,
-                        InventoryFile {
-                            size,
-                            sha256: format!("{:x}", digest.finalize()),
-                        },
-                    );
-                    #[cfg(unix)]
-                    if scan == Scan::Seal {
-                        file.sync_all().map_err(|error| {
-                            InstallError::at(ErrorCode::InstallFailed, &path, error)
-                        })?;
-                    }
-                }
+                files.insert(relative, Stamp::new(&metadata));
             } else {
                 return Err(InstallError::at(
                     ErrorCode::UnsafePath,
@@ -513,16 +605,41 @@ fn inventory(root: &Path, scan: Scan) -> Result<BTreeMap<String, InventoryFile>>
                 ));
             }
         }
-        if scan == Scan::Seal {
-            visited.push(path);
+        visited.push(path);
+    }
+    Ok((files, visited))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn hash(root: &Path, files: &Files, sync: bool) -> Result<Inventory> {
+    let mut inventory = Inventory::new();
+    for name in files.keys() {
+        #[cfg(test)]
+        HASHED.set(HASHED.get() + 1);
+        let path = root.join(name);
+        check_tree_directories(root, path.parent().expect("a listed file has a parent"))?;
+        let unsafe_path = |error| InstallError::at(ErrorCode::UnsafePath, &path, error);
+        let mut file = private_fs::open_regular(&path).map_err(unsafe_path)?;
+        let mut digest = Sha256::new();
+        let size = io::copy(&mut file, &mut digest).map_err(unsafe_path)?;
+        // Windows refuses to flush a handle that was opened for reading.
+        if sync && cfg!(unix) {
+            file.sync_all()
+                .map_err(|error| InstallError::at(ErrorCode::InstallFailed, &path, error))?;
         }
+        inventory.insert(
+            name.clone(),
+            InventoryFile {
+                size,
+                sha256: format!("{:x}", digest.finalize()),
+            },
+        );
     }
-    for path in visited.iter().rev() {
-        check_tree_directories(root, path)?;
-        files::sync_dir(path)
-            .map_err(|error| InstallError::at(ErrorCode::InstallFailed, path, error))?;
-    }
-    Ok(files)
+    Ok(inventory)
 }
 
 fn check_tree_directories(root: &Path, leaf: &Path) -> Result<()> {

@@ -275,6 +275,28 @@ async fn recovery_fetches_unconditionally_and_only_accepts_the_floor_digest() {
 }
 
 #[tokio::test]
+async fn oversized_response_is_refused_before_it_is_read_to_its_end() {
+    let peer = Peer::new().await;
+    let transport = Transport::new(peer.endpoint()).unwrap();
+    let limit = crate::harness_versions::envelope::MAX_ENVELOPE_BYTES;
+    let (answer, ()) = tokio::join!(transport.fetch(None), async {
+        let (_, mut socket) = peer.request().await;
+        let headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        // The body never ends, so only the limit can finish the read. The client closes
+        // the connection there, which can fail the last writes.
+        let chunk = vec![b' '; 64 * 1024];
+        for _ in 0..=limit / chunk.len() {
+            let _ = socket.write_all(b"10000\r\n").await;
+            let _ = socket.write_all(&chunk).await;
+            let _ = socket.write_all(b"\r\n").await;
+        }
+    });
+    let why = answer.unwrap_err();
+    assert!(why.contains("length limit exceeded"), "{why}");
+}
+
+#[tokio::test]
 async fn damaged_high_water_refuses_the_valid_response() {
     let dir = tempfile::tempdir().unwrap();
     let trust = active();
