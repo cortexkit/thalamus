@@ -512,7 +512,7 @@ fn harness_move_management_binds_modules_to_the_old_chat_and_keeps_the_operator_
     }
     for method in [FREEZE, TRANSLATE, INSTALL_VIEW, ABORT, RESET_DESTINATION] {
         assert!(
-            matches!(admit(method, Some(prefrontal), true, Some(&binding)), Ok(app::Route::Session(reference)) if reference == binding.session_ref().unwrap())
+            matches!(admit(method, Some(prefrontal), true, Some(&binding)), Ok(app::Route::Session(bound)) if bound.session_ref().unwrap() == binding.session_ref().unwrap())
         );
         assert_eq!(
             admit(method, Some(prefrontal), false, None)

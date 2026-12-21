@@ -3,7 +3,10 @@ use super::{
     SessionRecord, Value, ABORT, CLAUDE_CODE, FREEZE, INSTALL_VIEW, LIST_PAGE, OPENCODE2,
     RESET_DESTINATION, TRANSLATE,
 };
-use crate::{moved_view, runner::Binding};
+use crate::{
+    moved_view,
+    runner::{store::Tx, Binding, SendRecord, SendState},
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
@@ -18,7 +21,7 @@ const PAGE_BYTES: u64 = 1024 * 1024;
 #[derive(Debug)]
 pub enum Route {
     Operator,
-    Session(String),
+    Session(Box<Binding>),
     Import,
 }
 
@@ -35,7 +38,7 @@ pub fn admit(
     };
     if allowed_module {
         return match binding.filter(|binding| !binding.identity.session.is_empty()) {
-            Some(binding) => binding.session_ref().map(Route::Session),
+            Some(binding) => Ok(Route::Session(Box::new(binding.clone()))),
             None if method == LIST_PAGE => Ok(Route::Import),
             None => Err(open_move_route()),
         };
@@ -88,9 +91,9 @@ struct InstallView {
 }
 
 pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<Value, Refusal> {
-    let reference = match route {
+    let binding = match route {
         Route::Operator => return super::serve_operator(runner, bytes).await,
-        Route::Session(reference) => reference,
+        Route::Session(binding) => binding,
         Route::Import => {
             let Body { method, params } = serde_json::from_slice(bytes).map_err(invalid)?;
             if method != LIST_PAGE
@@ -108,12 +111,13 @@ pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<
             return runner.import_list_page(list_id, offset, limit).await;
         }
     };
+    let reference = binding.session_ref()?;
     let Body { method, mut params } = serde_json::from_slice(bytes).map_err(invalid)?;
     match method.as_str() {
         FREEZE | ABORT => {
             let _: Empty = serde_json::from_value(params).map_err(invalid)?;
             if method == FREEZE {
-                runner.freeze_harness_source(&reference).await
+                runner.freeze_harness_source(&reference, &binding).await
             } else {
                 runner
                     .abort_translation(super::Abort {
@@ -160,24 +164,157 @@ pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<
     }
 }
 
+fn freeze_reply(blocker: Option<Value>) -> Value {
+    let mut answer = json!({"frozen": true, "busy": blocker.is_some()});
+    if let Some(blocker) = blocker {
+        answer["blocker"] = blocker;
+    }
+    answer
+}
+
+/// A status notice can ride only a future tool result. Once intake closes on
+/// an idle head there is no such result, so the move would otherwise wait forever.
+fn unused_status(send: &SendRecord, agent: &str) -> bool {
+    use cortexkit_role_llm_runner::delivery_order::Mode;
+    let Some(order) = &send.ordered else {
+        return false;
+    };
+    let Ok([sender, id]) = serde_json::from_str::<[String; 2]>(&send.send_id) else {
+        return false;
+    };
+    let Some(ms) = id
+        .strip_prefix("runner_head_status:")
+        .and_then(|id| id.strip_prefix(agent))
+        .and_then(|id| id.strip_prefix(':'))
+    else {
+        return false;
+    };
+    ms.parse::<u64>().is_ok_and(|at| at.to_string() == ms)
+        && send.sender.as_ref() == Some(&sender)
+        && order.sender == sender
+        && send.agent_id.as_deref() == Some(agent)
+        && send.marks.notice
+        && !send.marks.keep
+        && send.marks.speaks_for.is_none()
+        && send.client_message_id.is_none()
+        && order.dedupe_key.as_deref() == Some("status")
+        && order.modes == [Mode::ToolResult]
+        && !order.offered
+        && !order.staged
+        && !order.tool_result_passed
+        && !order.withdraw_requested
+        && !order.promoted
+        && order.requeued == 0
+        && order.landed_as.is_none()
+        && order.tool_result.is_none()
+        && order.proof_error.is_none()
+        && send.state == SendState::Accepted
+        && !send.first
+        && send.delivery.is_empty()
+        && send.prompt.is_some()
+        && send.delivered.is_none()
+        && send.not_delivered.is_none()
+        && send.reconcile_deadline_ms.is_none()
+        && !send.redelivered
+        && !send.interrupt_started
+        && send.interrupt_target.is_none()
+}
+
+fn withdraw_unused_status(
+    tx: &mut Tx<'_>,
+    binding: &Binding,
+    session: &SessionRecord,
+) -> rusqlite::Result<()> {
+    let Some(agent) = session.launch.agent.as_deref() else {
+        return Ok(());
+    };
+    if !session.owner.admits(binding)
+        || !binding
+            .attested()
+            .is_some_and(crate::module_identity::is_prefrontal)
+        || !crate::agent_streams::is_agent_head(session)
+        || !session.head_scope
+        || session.harness != binding.identity.harness
+        || session.session != binding.identity.session
+        || binding
+            .stamp
+            .as_ref()
+            .is_some_and(|s| s.attributes.agent_id.as_deref() != Some(agent))
+    {
+        return Ok(());
+    }
+    let mut query = tx.tx.prepare_cached(
+        "SELECT send_id FROM harness_runner_send INDEXED BY harness_runner_live_send
+         WHERE session_ref=?1 AND json_extract(record,'$.lineage')=?2
+           AND json_extract(record,'$.state')='accepted'
+           AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending'
+                OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)
+           AND json_extract(record,'$.ordered.dedupe_key')='status'",
+    )?;
+    let ids = query
+        .query_map([tx.session_ref, &session.lineage], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        let Some(mut send) = tx.send::<SendRecord>(&id)? else {
+            continue;
+        };
+        // The owner check accepts a module rename. Withdrawing a notice also
+        // requires the exact principal that submitted this particular send.
+        if send.send_id != id
+            || !super::super::send::is_retract_sender(binding, &session.lineage, &send)
+            || !unused_status(&send, agent)
+        {
+            continue;
+        }
+        // A pending ordered send already has proposed ids. Only the absence of
+        // both durable records proves that the runner never began handing it off.
+        let Some(stem) = send.delivery_id.strip_suffix(":start") else {
+            continue;
+        };
+        if tx.run_summary::<Value>(&send.run_id)?.is_some()
+            || !tx.deliveries_under(stem)?.is_empty()
+        {
+            continue;
+        }
+        send.state = SendState::Retracted;
+        send.prompt = None;
+        tx.put_send(&send.send_id, &send)?;
+        tx.event(json!({"event": "retracted", "submission_id": send.send_id}));
+    }
+    Ok(())
+}
+
 impl Runner {
-    async fn freeze_harness_source(&self, reference: &str) -> Result<Value, Refusal> {
+    async fn freeze_harness_source(
+        &self,
+        reference: &str,
+        binding: &Binding,
+    ) -> Result<Value, Refusal> {
         source_ref(reference)?;
         self.move_root()?;
         let _source = self.send_gate(reference).await;
+        let _guard = self.lock(reference).await;
         let cuts = &self.store.cuts;
-        let (blocker, reservation) = cuts
-            .db
-            .with_conn_fenced(|tx| {
-                let existing = state::hold_at_source(tx, reference)?;
-                if existing.is_some() {
-                    let blocker = self.freeze_blocker(tx, reference, existing.as_deref())?;
-                    return Ok(Ok((blocker, None)));
-                }
-                let session = self
-                    .store
-                    .reading(tx, reference)
-                    .session::<SessionRecord>()?;
+        // Once translation took the write fence, a repeated freeze is a read.
+        if let Err(frozen) = cuts.gate.check(reference) {
+            let blocker = self
+                .store
+                .read(reference, |tx| {
+                    let Some(cut) = state::hold_at_source(tx.tx, reference)? else {
+                        return Ok(None);
+                    };
+                    self.freeze_blocker(tx.tx, reference, Some(&cut)).map(Some)
+                })?
+                .ok_or_else(|| Refusal::from(frozen))?;
+            return Ok(freeze_reply(blocker));
+        }
+        let (blocker, reservation) = self
+            .store
+            .write(reference, |tx| {
+                let existing = state::hold_at_source(tx.tx, reference)?;
+                let session = tx.session::<SessionRecord>()?;
                 let Some(session) = session.filter(crate::agent_streams::is_agent_head) else {
                     return Ok(Err(Refusal::new(
                         "session_not_found",
@@ -190,30 +327,33 @@ impl Runner {
                         "only OpenCode 2 and Claude Code heads can be moved",
                     )));
                 }
-                let cut = Uuid::new_v4().simple().to_string();
-                let reservation = match cuts.gate.hold(&cut, reference) {
-                    Ok(reservation) => reservation,
-                    Err(refusal) => return Ok(Err(refusal.into())),
+                let (cut, reservation) = if let Some(cut) = existing {
+                    (cut, None)
+                } else {
+                    let cut = Uuid::new_v4().simple().to_string();
+                    let reservation = match cuts.gate.hold(&cut, reference) {
+                        Ok(reservation) => reservation,
+                        Err(refusal) => return Ok(Err(refusal.into())),
+                    };
+                    state::hold(
+                        tx.tx,
+                        &cut,
+                        &super::source_refs(reference, &session.harness)?,
+                        reference,
+                    )?;
+                    (cut, Some(reservation))
                 };
-                let blocker = self.freeze_blocker(tx, reference, Some(&cut))?;
-                state::hold(
-                    tx,
-                    &cut,
-                    &super::source_refs(reference, &session.harness)?,
-                    reference,
-                )?;
-                Ok(Ok((blocker, Some(reservation))))
+                if cuts.gate.blocked(reference, Some(&cut)).is_none() {
+                    withdraw_unused_status(tx, binding, &session)?;
+                }
+                let blocker = self.freeze_blocker(tx.tx, reference, Some(&cut))?;
+                Ok(Ok((blocker, reservation)))
             })
             .map_err(unavailable)??;
         if let Some(reservation) = reservation {
             reservation.committed();
         }
-        // A busy answer names what it waits on (`blocker`), for the coordinator to show.
-        let mut answer = json!({"frozen": true, "busy": blocker.is_some()});
-        if let Some(blocker) = blocker {
-            answer["blocker"] = blocker;
-        }
-        Ok(answer)
+        Ok(freeze_reply(blocker))
     }
 
     async fn harness_move_list_page(

@@ -25,6 +25,8 @@ use uuid::Uuid;
 
 #[path = "app_flow/reply_method.rs"]
 mod reply_method;
+#[path = "app_flow/status.rs"]
+mod status;
 
 const MC: &str = "magic-context";
 
