@@ -338,10 +338,7 @@ pub(in crate::pi_hosted) fn start_with_catalog(
     ));
     settings.host.set_session_supervisor(&sessions);
     let task = tokio::spawn(async move {
-        // The legacy launch only names Anthropic. Keep its default without polling the
-        // person's Pi settings to discover a roster.
         let catalog = serves
-            .filter(|_| settings.hosted.plugins.is_some())
             .map(|serves| tokio::spawn(catalog::watch(settings.clone(), serves, stopped.clone())));
         supervise(settings, stopped, sessions).await;
         if let Some(catalog) = catalog {

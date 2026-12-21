@@ -61,14 +61,15 @@ impl ClaudeCodeHost {
         }
     }
 
-    pub(super) async fn checked_version(&self) -> Result<(), String> {
-        let mut checked = self.version_checked.lock().await;
-        if !*checked {
-            process::check_version(&self.config.executable, &self.folder.join("version-check"))
-                .await?;
-            *checked = true;
-        }
-        Ok(())
+    pub(super) async fn checked_version(&self) -> Result<&'static str, String> {
+        self.version_checked
+            .get_or_try_init(|| async {
+                self.check_managed_settings()?;
+                process::check_version(&self.config.executable, &self.folder.join("version-check"))
+                    .await
+            })
+            .await
+            .copied()
     }
 
     pub(super) fn check_managed_settings(&self) -> Result<(), String> {

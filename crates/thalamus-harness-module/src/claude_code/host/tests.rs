@@ -2704,6 +2704,22 @@ async fn model_limits_come_from_the_pinned_claude_codes_table_alone() {
     );
     assert_eq!(limits(model("anthropic", "claude-opus-4-5")).await, None);
     assert_eq!(limits(model("openai", "claude-haiku-5-5")).await, None);
+    host.version_checked.set("2.1.353").unwrap();
+    let (_dir, new) = self::host();
+    new.version_checked.set("2.1.354").unwrap();
+    for id in crate::claude_code::EFFORT_56_MODELS {
+        let m = model("anthropic", id);
+        assert_eq!(limits(m.clone()).await, None);
+        assert_eq!(host.model_route(&m, "/work").await.unwrap(), None);
+        assert_eq!(
+            new.model_route(&m, "/work").await.unwrap().as_deref(),
+            Some(ROUTE)
+        );
+        assert_eq!(
+            new.model_limits("key", &session, &m).await.unwrap(),
+            Some((1_000_000, Some(128_000)))
+        );
+    }
     for (id, window, output) in MODEL_LIMITS {
         assert!(full_model_id(id), "{id}");
         assert!(*output <= *window / 2, "{id}");

@@ -46,6 +46,7 @@ use thalamus_harness_opencode::http::ServerEndpoint;
 use thalamus_harness_opencode::{host as launcher, http::HolderEndpoint, v2::Client};
 
 mod attachments;
+mod catalog_compat;
 mod drain;
 pub mod driver;
 pub mod endpoint;
@@ -428,8 +429,12 @@ async fn read_catalog(
         .iter()
         .map(|id| id.as_str().ok_or("invalid launch provider id"))
         .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-    crate::runner::serves::wait_for_providers(&enabled, MODEL_POLL, || client.models(directory))
-        .await
+    let mut list = crate::runner::serves::wait_for_providers(&enabled, MODEL_POLL, || {
+        client.models(directory)
+    })
+    .await?;
+    catalog_compat::check(&mut list, client, directory, &settings).await;
+    Ok(list)
 }
 
 pub(crate) fn configure_fork_tools(runner: &crate::runner::Runner, config: &Config) {

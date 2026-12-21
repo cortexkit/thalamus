@@ -62,14 +62,9 @@ impl State {
                 harnesses.insert(harness.to_owned(), vec![]);
             }
         }
-        harnesses.insert(
-            crate::runner::host::PI.to_owned(),
-            if configured(crate::runner::host::PI) {
-                vec![all_models("anthropic")]
-            } else {
-                vec![]
-            },
-        );
+        // An omitted harness lets routing keep a previous process's list.
+        // A fresh Pi has not confirmed any selectable model yet.
+        harnesses.insert(crate::runner::host::PI.to_owned(), vec![]);
         Self(Mutex::new(
             Serves::new(generation(&harnesses)).with_harnesses(harnesses),
         ))
@@ -167,21 +162,36 @@ impl State {
         }))
     }
 
-    pub fn watch_vault(self: &Arc<Self>, resolver: Arc<dyn CredentialResolver>) -> RefreshTask {
+    pub fn watch_vault<F, Fut>(
+        self: &Arc<Self>,
+        resolver: Arc<dyn CredentialResolver>,
+        excluded: F,
+    ) -> RefreshTask
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = Vec<String>> + Send,
+    {
         let state = self.clone();
         RefreshTask(tokio::spawn(async move {
             let mut refresh = interval(Duration::from_secs(5 * 60));
             loop {
                 refresh.tick().await;
-                state.refresh_vault(resolver.as_ref()).await;
+                state
+                    .refresh_vault(resolver.as_ref(), excluded().await)
+                    .await;
             }
         }))
     }
 
-    async fn refresh_vault(&self, resolver: &dyn CredentialResolver) {
+    async fn refresh_vault(&self, resolver: &dyn CredentialResolver, excluded: Vec<String>) {
         match tokio::time::timeout(Duration::from_secs(5), resolver.list_scoped()).await {
             Ok(Ok(listing)) => {
-                if let Some(list) = claude_code_list(listing.credentials) {
+                if let Some(mut list) = claude_code_list(listing.credentials) {
+                    if !excluded.is_empty() {
+                        for entry in &mut list {
+                            entry.except = Some(excluded.clone());
+                        }
+                    }
                     self.replace(crate::runner::host::CLAUDE_CODE, Some(list));
                 } else {
                     tracing::warn!("Claude Code's provider roster exceeds the serves limit");

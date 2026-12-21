@@ -23,6 +23,9 @@ pub mod tool_names;
 /// The harness name Claude Code sessions carry on the wire and in the store.
 pub use crate::runner::host::CLAUDE_CODE as HARNESS;
 
+/// Models for which older hosts cannot honor every requested effort level.
+pub(crate) const EFFORT_56_MODELS: [&str; 2] = ["claude-opus-5-6", "claude-sonnet-5-6"];
+
 /// The `claude_code` section of the module's configuration file.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
