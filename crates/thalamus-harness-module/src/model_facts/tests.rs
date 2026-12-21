@@ -115,7 +115,7 @@ fn pinned_protocol_fact_keys_match_the_exported_fields() {
         .filter(|fact| !pinned.contains(fact.catalog))
         .map(|fact| fact.catalog)
         .collect();
-    assert_eq!(newer, ["limit.input", "capability.persistent_reasoning"]);
+    assert_eq!(newer, ["limit.input"]);
     let snapshot = fixture();
     let facts = serde_json::to_value(snapshot.facts).unwrap();
     assert_eq!(

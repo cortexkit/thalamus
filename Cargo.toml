@@ -81,7 +81,7 @@ cortexkit-role-agent-data = "0.4.2"
 # it assigns.
 cortexkit-role-llm-runner = "=0.10.49"
 cortexkit-role-budget = "=0.1.4"
-fusiform-protocol = "=0.81.0"
+fusiform-protocol = "=0.108.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"
 # The host step keys Astrocyte records (`pi_step_ref`, `claude_code_step_ref`). Step
