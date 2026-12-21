@@ -351,28 +351,65 @@ fn result_limit_counts_output_before_content() {
 }
 
 #[test]
-fn result_limit_counts_the_whole_fallback_reply() {
-    let reply = |extra: &str| Outcome::Completed {
-        result: json!({"result":"ok","extra":extra}),
-    };
-    let fits = "x".repeat(65_510);
-    let control = reply(&fits);
-    assert_eq!(bounded(control.clone()), control);
-    assert_completed_text(&control, &format!(r#"{{"extra":"{fits}","result":"ok"}}"#));
-
-    assert_size_error(bounded(reply(&format!("{fits}!"))), 65_537);
+fn an_unrecognized_object_is_not_a_text_channel() {
+    for len in [65_510, 65_511] {
+        let body = json!({"result":"ok","extra":"x".repeat(len)});
+        assert_absent_content(&body);
+        // The same JSON explicitly returned as text still obeys the byte limit.
+        let text = body.to_string();
+        let answer = bounded(Outcome::Completed {
+            result: json!(text),
+        });
+        if len == 65_510 {
+            assert_eq!(text.len(), 65_536);
+            assert_completed_text(&answer, &text);
+        } else {
+            assert_size_error(answer, 65_537);
+        }
+    }
 }
 
 #[test]
-fn result_limit_counts_the_larger_json_encoding() {
+fn the_spelling_of_numbers_in_an_unsupported_object_does_not_change_the_error() {
     for (number, longer) in [(1e-6, "0.000001"), (1.0, "1.0")] {
         let overhead = r#"{"extra":"","result":[0]}"#.len() - 1 + longer.len();
-        let reply = |len| Outcome::Completed {
-            result: json!({"extra":"x".repeat(len),"result":[number]}),
-        };
-        let control = reply(65_536 - overhead);
-        assert_eq!(bounded(control.clone()), control);
-        assert_size_error(bounded(reply(65_537 - overhead)), 65_537);
+        for bytes in [65_536, 65_537] {
+            assert_absent_content(&json!({"extra":"x".repeat(bytes-overhead),"result":[number]}));
+            let text = format!(
+                r#"{{"extra":"{}","result":[{longer}]}}"#,
+                "x".repeat(bytes - overhead)
+            );
+            assert_eq!(text.len(), bytes);
+            let answer = bounded(Outcome::Completed {
+                result: json!(text),
+            });
+            if bytes == 65_536 {
+                assert_completed_text(&answer, &text);
+            } else {
+                assert_size_error(answer, bytes);
+            }
+        }
+    }
+}
+
+fn assert_absent_content(body: &Value) {
+    use crate::runner::store::entry_codec::anthropic_formats::outcome_result;
+    use cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT;
+    for size in [None, Some(60_000), Some(128_000)] {
+        let mut result = body.clone();
+        if let Some(len) = size {
+            result["structuredContent"] = json!({"only_for_programs":"p".repeat(len)});
+        }
+        assert_eq!(crate::tool_result::provider_bytes(&result), 0);
+        let outcome = Outcome::Completed { result };
+        assert_eq!(bounded(outcome.clone()), outcome);
+        let error =
+            json!({"isError":true,"content":[{"type":"text","text":NO_MODEL_FACING_CONTENT}]});
+        assert_eq!(outcome_result(&json!(outcome), None), error);
+        assert_eq!(
+            crate::tool_result::for_host(json!({"result":outcome}))["result"]["result"],
+            error
+        );
     }
 }
 

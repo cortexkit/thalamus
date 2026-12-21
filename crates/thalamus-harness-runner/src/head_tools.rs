@@ -573,6 +573,20 @@ impl HeadTools {
     /// a call before the submit block must not be gated again by its arrival time.
     pub async fn call_after_structured_gate(
         self: &Arc<Self>,
+        host: NoticeTarget,
+        reference: &str,
+        session: &str,
+        op: ToolOp,
+        value: &Value,
+        slot: Option<crate::runner::ResultJoin>,
+    ) -> Result<Value, &'static str> {
+        self.provider_answer(host, reference, session, op, value, slot)
+            .await
+            .map(crate::tool_result::for_host)
+    }
+
+    async fn provider_answer(
+        self: &Arc<Self>,
         _host: NoticeTarget,
         reference: &str,
         session: &str,

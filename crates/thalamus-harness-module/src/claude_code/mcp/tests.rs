@@ -1516,6 +1516,27 @@ fn a_lane_reply_becomes_the_tool_result_the_model_reads() {
 }
 
 #[test]
+fn missing_model_text_never_echoes_program_data() {
+    let tool = echo_tool();
+    let mut broken = Vec::new();
+    for (name,shape) in [("missing",json!({})), ("malformed",json!({"content":2})), ("empty",json!({"content":[]})), ("explicit",json!({"content":[{"type":"text","text":"ok"}]}))] {
+        for error in [true,false] {
+            let mut first=None;
+            for n in [0,1,60000] {
+                let mut input=shape.clone();
+                input["isError"]=json!(error);
+                if n>0 {input["structuredContent"]=json!({"synthetic_code_only":"q".repeat(n)});}
+                let output=reply::result(&json!({"result":{"outcome":"completed","result":input}}),&tool);
+                let bytes=serde_json::to_vec(&output).unwrap();
+                if n==0 {first=Some(bytes.clone());}
+                if Some(&bytes)!=first.as_ref() || output.to_string().contains("synthetic_code_only") {broken.push((name,error,n,bytes.len()));}
+            }
+        }
+    }
+    assert!(broken.is_empty(),"unexpected program-dependent MCP blocks: {broken:?}");
+}
+
+#[test]
 fn a_lane_reply_sends_only_model_facing_tool_content() {
     let tool = echo_tool();
     let done = |result: Value| json!({"result": {"outcome": "completed", "result": result}});

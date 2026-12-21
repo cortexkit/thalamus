@@ -930,7 +930,12 @@ impl Runner {
             return Outcome::Cancelled;
         }
         tokio::spawn(call.dispatch(run.clone(), step, body));
-        run.wait(fork_id, run_id, &key).await
+        match run.wait(fork_id, run_id, &key).await {
+            Outcome::Completed { result } if result.is_object() => Outcome::Completed {
+                result: crate::tool_result::envelope(&result),
+            },
+            outcome => outcome,
+        }
     }
 
     /// Exercise run-bound close without a host in unit tests.

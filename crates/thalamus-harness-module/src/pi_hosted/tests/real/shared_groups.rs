@@ -1,4 +1,30 @@
 use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "private paired provider capture"]
+async fn program_only_probe_pi() {
+    let mut outputs = Vec::new();
+    for (case, payload) in crate::program_probe::samples() {
+        let rig = test_rig().await;
+        let provider = open_tests::provider(&rig.f);
+        let mut plan = open_tests::head_plan(false, false, false);
+        provider.no_argument_probes(&mut plan, "aft");
+        provider
+            .tool_replies
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), "probe_no_properties".into()), payload);
+        let (hosted, owner) = super::on_demand::start_sessions(&rig);
+        let runner = open_tests::runner(&rig.f);
+        completed(&runner,&owner,json!({"prompt":"NO_PROPERTIES_PROBE paired","send_id":"example","plan":plan,"model":{"provider":MODEL,"model":MODEL}})).await;
+        let requests = open_tests::captures(rig.mock.1);
+        let rows = model_tool_results(requests.last().unwrap(), false);
+        assert_eq!(rows.len(), 1, "{case}");
+        outputs.push((case, crate::program_probe::projection(rows[0].clone())));
+        hosted.shutdown().await;
+    }
+    crate::program_probe::check("Pi", outputs);
+}
 use crate::runner::test_fakes::{
     answer_plan_result_probe, model_tool_result_bytes, model_tool_results, plan_tool_size_cases,
     record_tool_result_sample, PROBE_RESULT_TEXT,

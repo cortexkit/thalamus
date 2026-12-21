@@ -1,7 +1,7 @@
 //! Intake of model-facing provider answers. Control replies and already recorded
 //! outcomes do not pass through this boundary.
 
-use super::{bounded, Outcome, Route};
+use super::{bounded, tool_result, Outcome, Route};
 use cortexkit_role_llm_runner::tool_result_limit::{self as limit, HostErrorLimit, ResultCut};
 use cortexkit_role_tool_provider::result::{self, ResultFormat, ToolResult};
 use serde_json::{json, Value};
@@ -133,6 +133,10 @@ impl Policy {
     }
 
     pub(crate) fn validated(self, mut result: Value, decoded: Option<ToolResult>) -> Intake {
+        // Only a legacy response can supply an output string instead of content.
+        if self.format == Format::V1 && result["output"].is_string() {
+            result.as_object_mut().unwrap().remove("output");
+        }
         if !self.cut {
             return bounded(Outcome::Completed { result }).into();
         }
@@ -144,14 +148,6 @@ impl Policy {
             );
             if cut.is_some() {
                 result["content"] = json!(typed.content);
-            }
-            // Host adapters give the legacy output string priority over content. A
-            // negotiated reply uses content, even if an unknown member was named output.
-            if result["output"].is_string() {
-                result
-                    .as_object_mut()
-                    .expect("decoded tool result")
-                    .remove("output");
             }
             cut
         } else {
@@ -166,14 +162,17 @@ impl Policy {
     fn cut_legacy(self, result: &mut Value) -> Option<ResultCut> {
         // The cutter returns text, not the original error state. Choose the limit
         // from the original body and keep that state in the stored envelope.
-        let host = if result["isError"] == true {
+        let host = if tool_result::failed(result) {
             self.failed.map(|host| host.limit)
         } else {
             self.succeeded
         };
-        let (shortened, cut) = match host {
-            Some(host) => limit::cut_legacy_for_host(result, host),
-            None => limit::cut_legacy(result),
+        let (shortened, cut) = match (tool_result::legacy_output(result), host) {
+            (Some(output), Some(host)) => limit::cut_legacy_for_host(output, host),
+            (Some(output), None) => limit::cut_legacy(output),
+            (None, host) if result.is_object() => limit::cut_legacy_envelope(result, host),
+            (None, Some(host)) => limit::cut_legacy_for_host(result, host),
+            (None, None) => limit::cut_legacy(result),
         }?;
         if let Some(envelope) = result.as_object_mut() {
             envelope.insert("content".into(), json!(shortened.content));

@@ -1,5 +1,80 @@
-use cortexkit_role_tool_provider::result::legacy_model_visible_bytes;
-use serde_json::Value;
+use cortexkit_role_llm_runner::tool_result_limit::{
+    project_legacy_envelope, LegacyModelProjection,
+};
+use cortexkit_role_tool_provider::result::{
+    legacy_envelope_model_content, legacy_model_visible_bytes, NO_MODEL_FACING_CONTENT,
+};
+use serde_json::{json, Value};
+
+/// The answer a host gets: only the parts of the reply that are meant for the model. The
+/// caller keeps the complete reply, which a program reads and which a callback after a
+/// restart is matched against.
+pub(crate) fn for_host(mut answer: Value) -> Value {
+    if answer["result"]["outcome"] == "completed" {
+        if let Some(payload) = answer.get_mut("result").and_then(|o| o.get_mut("result")) {
+            if payload.is_object() {
+                *payload = envelope(payload);
+            }
+        }
+    }
+    answer
+}
+
+/// The model's part of one reply envelope. A reply without usable `content` becomes a
+/// fixed error: its other members, such as `structuredContent`, are never shown instead.
+pub(crate) fn envelope(payload: &Value) -> Value {
+    let mut reply = if let Some(output) = legacy_output(payload) {
+        json!({"output":output})
+    } else {
+        match project_legacy_envelope(payload) {
+            LegacyModelProjection::Parts(parts) => json!({"content":parts}),
+            LegacyModelProjection::AdapterMediaRequired => {
+                let parts: Vec<Value> = visible_parts(
+                    payload["content"]
+                        .as_array()
+                        .expect("validated legacy media"),
+                )
+                .map(|part| match part {
+                    Part::Text(text) => json!({"type":"text","text":text}),
+                    Part::Image { mime, data } => {
+                        json!({"type":"image","mimeType":mime,"data":data})
+                    }
+                })
+                .collect();
+                json!({"content":parts})
+            }
+            _ => {
+                return json!({"isError":true,"content":[{"type":"text","text":NO_MODEL_FACING_CONTENT}]})
+            }
+        }
+    };
+    if failed(payload) {
+        reply["isError"] = json!(true);
+    }
+    reply
+}
+
+/// Whether a provider's envelope reports a failed call.
+pub(crate) fn failed(payload: &Value) -> bool {
+    payload["isError"] == true || payload["error"].is_object()
+}
+
+/// The text of an older provider that answers in an `output` string, which wins over
+/// `content`. It is never used to stand in for `content` that is missing or malformed.
+pub(crate) fn legacy_output(payload: &Value) -> Option<&Value> {
+    payload.get("output").filter(|output| output.is_string())
+}
+
+/// The size of the text a model gets from a provider's reply, whatever else it carries.
+pub(crate) fn provider_bytes(body: &Value) -> usize {
+    if !body.is_object() {
+        return Content::of(body).text_bytes();
+    }
+    if let Some(text) = body["output"].as_str() {
+        return text.len();
+    }
+    legacy_envelope_model_content(body).bytes()
+}
 
 /// What the adapters render for a completed provider reply. The format negotiation
 /// does not change this selection, and a `result` member is not an envelope.
@@ -75,6 +150,16 @@ pub(crate) fn render_notice_result(reply: &Value) -> (bool, String) {
 
 /// A bare provider result whose `result` member is data, not a relay envelope.
 pub(crate) fn render_notice_body(body: &Value) -> (bool, String) {
+    let filtered;
+    let body = if body.is_object() {
+        filtered = envelope(body);
+        if let Some(text) = filtered["output"].as_str() {
+            return (filtered["isError"] == true, text.to_owned());
+        }
+        &filtered
+    } else {
+        body
+    };
     let text = match body["content"].as_array() {
         Some(parts) => parts
             .iter()

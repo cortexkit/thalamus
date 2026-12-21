@@ -2,6 +2,146 @@ use super::*;
 use limit::REFUSAL_TOO_LONG;
 use std::cell::Cell;
 
+#[test]
+fn private_mixed_output_with_program_data_keeps_protocol_priority() {
+    for mode in [Format::Legacy, Format::V1] {
+        for cut in [false, true] {
+            for failed in [false, true] {
+                for n in [0, 11, 51_200, 51_201, 65_536, 65_537] {
+                    let mut previous = None;
+                    for size in [None, Some(12), Some(60_000), Some(128_000)] {
+                        let text = "l".repeat(n);
+                        let mut reply = json!({"output":text,"content":[{"type":"text","text":"negotiated"}],"isError":failed});
+                        if failed {
+                            if cut && mode == Format::V1 {
+                                assert!(matches!(
+                                    policy(cut, mode).payload(reply.clone()).outcome,
+                                    Outcome::OutcomeUnknown { .. }
+                                ));
+                            }
+                            reply["errorCode"] = json!("tool_failed");
+                        }
+                        if let Some(n) = size {
+                            reply["structuredContent"] = json!({"program_marker":"x".repeat(n)});
+                        }
+                        let intake = policy(cut, mode).payload(reply.clone());
+                        let served = crate::tool_result::for_host(json!({"result":intake.outcome}));
+                        assert!(!served.to_string().contains("program_marker"));
+                        let observed = json!([served, intake.cut]);
+                        if let Some(old) = previous.as_ref() {
+                            assert!(old == &observed);
+                        } else {
+                            previous = Some(observed);
+                        }
+                        if mode == Format::Legacy && !cut && n > 65_536 {
+                            assert_eq!(served["result"]["detail"]["bytes"], n);
+                            continue;
+                        }
+                        let stored = completed(intake.outcome);
+                        assert!(stored.get("structuredContent") == reply.get("structuredContent"));
+                        let shown = &served["result"]["result"];
+                        assert_eq!(shown["isError"] == true, failed);
+                        if mode == Format::V1 {
+                            assert_eq!(shown["content"], reply["content"]);
+                            assert!(shown.get("output").is_none() && intake.cut.is_none());
+                        } else if cut && n > 51_200 {
+                            assert_eq!(intake.cut, Some(ResultCut::new(0, n - 51_200)));
+                            assert_eq!(shown["content"][0]["text"], text[..51_200]);
+                            assert!(shown.get("output").is_none());
+                        } else {
+                            assert_eq!(shown["output"], text);
+                            assert!(shown.get("content").is_none() && intake.cut.is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn private_program_pairs_do_not_change_custody_or_late_notice_measurement() {
+    use crate::tool_result::{for_host, provider_bytes, render_notice_body};
+    use cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT;
+    for (n, kind) in [
+        (0, "empty"),
+        (0, "missing"),
+        (0, "wrong"),
+        (0, "bad_part"),
+        (0, "unsupported"),
+        (0, "image"),
+        (0, "legacy_image"),
+        (11, "text"),
+        (51_200, "text"),
+        (51_201, "text"),
+        (65_536, "text"),
+        (65_537, "text"),
+        (2000, "lines"),
+        (2001, "lines"),
+    ] {
+        for error in [None, Some(false), Some(true)] {
+            let mut first = None;
+            let mut result = match kind {
+                "text" => json!({"content":[{"type":"text","text":"x".repeat(n)}]}),
+                "lines" => json!({"content":[{"type":"text","text":"a\r\n".repeat(n)}]}),
+                "empty" => json!({"content":[]}),
+                "missing" => json!({}),
+                "wrong" => json!({"content":{}}),
+                "bad_part" => json!({"content":[{"type":"text","text":4}]}),
+                "unsupported" => {
+                    json!({"content":[{"type":"text","text":"prefix"},{"type":"unknown"}]})
+                }
+                "image" => {
+                    json!({"content":[{"type":"image","mimeType":"image/png","data":"AA==","height":1,"width":1}]})
+                }
+                "legacy_image" => {
+                    json!({"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]})
+                }
+                _ => unreachable!(),
+            };
+            if let Some(flag) = error {
+                result["isError"] = json!(flag);
+            }
+            for size in [None, Some(1), Some(60_000), Some(131_072)] {
+                if let Some(bytes) = size {
+                    result["structuredContent"] = json!({"synthetic_code_only":"q".repeat(bytes)});
+                }
+                let expected_bytes = if kind == "lines" { n * 3 } else { n };
+                assert_eq!(provider_bytes(&result), expected_bytes);
+                let original = serde_json::to_vec(&result).unwrap();
+                let intake = policy(false, Format::Legacy).payload(result.clone());
+                let stored = json!({"result":intake.outcome});
+                let render = for_host(stored.clone());
+                let late = render_notice_body(&result);
+                if n > 65_536 {
+                    assert_eq!(render["result"]["code"], "tool_result_too_large");
+                } else {
+                    assert_eq!(
+                        serde_json::to_vec(&stored["result"]["result"]).unwrap(),
+                        original
+                    );
+                    let host = &render["result"]["result"];
+                    if matches!(kind, "missing" | "bad_part" | "wrong" | "unsupported") {
+                        assert_eq!(host["isError"], true);
+                        assert_eq!(late, (true, NO_MODEL_FACING_CONTENT.into()));
+                    } else {
+                        assert_eq!(host["content"], result["content"]);
+                        assert_eq!(host["isError"] == true, error == Some(true));
+                    }
+                }
+                assert_eq!(serde_json::to_vec(&result).unwrap(), original);
+                let visible = json!([render, late]);
+                assert!(!visible.to_string().contains("synthetic_code_only"));
+                if let Some(ref old) = first {
+                    assert!(old == &visible, "{kind} {n} variant changed");
+                } else {
+                    first = Some(visible);
+                }
+            }
+        }
+    }
+}
+
 fn policy(cut: bool, format: Format) -> Policy {
     Policy {
         cut,

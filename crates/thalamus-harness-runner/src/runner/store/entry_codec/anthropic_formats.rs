@@ -168,6 +168,9 @@ fn completed_content(result: &Value) -> Value {
             }
             answer
         }
+        Content::Json(reply) if reply.is_object() => {
+            refusal(cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT)
+        }
         Content::Json(reply) => json!({"content": [{"type": "text", "text": reply.to_string()}]}),
     }
 }

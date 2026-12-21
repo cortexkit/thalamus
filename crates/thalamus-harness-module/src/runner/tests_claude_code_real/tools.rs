@@ -13,6 +13,35 @@ use cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
 use serde_json::{json, value::RawValue, Value};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "private paired provider capture"]
+async fn program_only_probe_cc() {
+    let mut outputs = Vec::new();
+    for (case, payload) in crate::program_probe::samples() {
+        let rig=Rig::start_with("cc-private-compare",None,&json!({"paired":[{"text":"Echo", "tools":[{"name":"mcp__thalamus__echo","input":{"text":"hi"}}]}, {"text":"Done."}]})).await;
+        let _gateway = rig.through_gateway().await;
+        rig.provider
+            .tool_replies
+            .lock()
+            .unwrap()
+            .insert(("prefrontal-core".into(), "echo".into()), payload);
+        let binding = rig.binding("cc-paired");
+        let run_id=rig.start_run(&binding,json!({"prompt":"[[script:paired]] compare both", "send_id":"paired","model":model(),"plan":plan()})).await;
+        let end = settle(&rig.runner, &binding, &run_id, 90).await;
+        assert_eq!(end["state"], "completed", "{case}");
+        let requests = carrying(&rig, "compare both");
+        let results: Vec<_> = requests
+            .iter()
+            .flat_map(|request| {
+                crate::runner::test_fakes::model_tool_results(&json!({"body":request}), true)
+            })
+            .collect();
+        assert_eq!(results.len(), 1, "{case}");
+        outputs.push((case, crate::program_probe::projection(results[0].clone())));
+    }
+    crate::program_probe::check("ClaudeCode", outputs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_tool_routes_reach_the_model() {
     let rig = Rig::start_with("real-claude-code-tool-routes", None, &json!({

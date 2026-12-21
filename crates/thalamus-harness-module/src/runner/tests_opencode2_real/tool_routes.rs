@@ -1,4 +1,34 @@
 use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "private paired provider capture"]
+async fn program_only_probe_oc() {
+    let rig = Rig::start("private-tool-probe").await;
+    let mut outputs = Vec::new();
+    for (i, (case, payload)) in crate::program_probe::samples().into_iter().enumerate() {
+        let binding = rig.binding(&format!("ses_legacy_test_{i}"));
+        let mut plan = plan(&["aft", "prefrontal-core"]);
+        rig.provider.no_argument_probes(&mut plan, "aft");
+        rig.provider
+            .tool_replies
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), "probe_no_properties".into()), payload);
+        let start = rig.captures().len();
+        let status=rig.turn(&binding,json!({"prompt":"NO_PROPERTIES_PROBE paired","send_id":"example","plan":plan,"model":model()})).await;
+        assert_eq!(status["state"], "completed", "{case}");
+        let rows: Vec<_> = rig
+            .captures()
+            .iter()
+            .skip(start)
+            .flat_map(|r| model_tool_results(r, false))
+            .collect();
+        assert_eq!(rows.len(), 1, "{case}");
+        outputs.push((case, crate::program_probe::projection(rows[0].clone())));
+    }
+    rig.running.shutdown().await;
+    crate::program_probe::check("OpenCode", outputs);
+}
 use crate::runner::test_fakes::{
     answer_plan_result_probe, assert_no_argument_chat_tools, model_tool_result_bytes,
     model_tool_results, plan_tool_size_cases, record_tool_result_sample, record_tool_routes_sample,

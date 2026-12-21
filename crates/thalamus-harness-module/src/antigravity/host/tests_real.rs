@@ -15,6 +15,39 @@ use std::time::Duration;
 use subc_protocol::BindIdentity;
 
 mod call_identity;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "private paired provider capture"]
+async fn program_only_probe_agy() {
+    let mut outputs = Vec::new();
+    for (case, payload) in crate::program_probe::samples() {
+        let rig = Rig::new();
+        rig.provider
+            .tool_replies
+            .lock()
+            .unwrap()
+            .insert(("prefrontal-core".into(), "echo".into()), payload);
+        let module = rig.start().await;
+        let binding = rig.binding();
+        let run = module
+            .start_run(&binding, "paired", "ANTIGRAVITY_TOOL_CASE")
+            .await;
+        let status = settle(&module.runner, &binding, &run, 45).await;
+        assert_eq!(status["state"], "completed", "{case}");
+        let replies: Vec<_> = rig
+            .requests()
+            .into_iter()
+            .flat_map(|req| req["contents"].as_array().cloned().unwrap_or_default())
+            .flat_map(|item| item["parts"].as_array().cloned().unwrap_or_default())
+            .filter(|part| part["functionResponse"]["name"] == "mcp_thalamus_echo")
+            .map(|mut part| part["functionResponse"].take())
+            .collect();
+        assert_eq!(replies.len(), 1, "{case}");
+        outputs.push((case, crate::program_probe::projection(replies[0].clone())));
+        module.stop().await;
+    }
+    crate::program_probe::check("Antigravity", outputs);
+}
 mod compaction_resume;
 mod plain_feed;
 mod plan_changes;
