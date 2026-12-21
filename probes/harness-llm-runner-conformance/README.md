@@ -281,13 +281,20 @@ so the rig never declares a group the runner does not serve. The rig adds the fi
 live `role.describe` before it sends a limit.
 
 `ToolResultCut` follows the activation constant in the source tree that builds the
-probe's harness executable; it is not an environment option. The cut cases read
-native text from `session.read` and counts from the private runner store. OpenCode
-2's embedded result joins by its assistant message and call id; the separate Pi
-and Claude Code results join by the stored result message and part. The kit
-checks the display `cut` member independently. `tool_result_cut_error_keeps_code`
-is inapplicable: the scripted provider can send a refusal but cannot set up a
-negotiated `tool-result/v1` error result. The runner test
+probe's harness executable; it is not an environment option. With the cut compiled
+in, only Claude Code also declares `ToolResultHostLimit`. It reports the published
+Claude Code text limit and measures refusals as their actual JSON envelope, with
+code `scripted_tool_error` and `detail: null`. The scripted legacy failure's session
+omits `tool-result/v1` from its tool catalog and receives a normal provider reply
+with `isError: true`, not a refusal.
+
+The cut cases read native text and error state from `session.read` and counts from
+the private runner store, never from the note. OpenCode 2's embedded result joins by
+its assistant message and call id; the separate Pi and Claude Code results join by
+the stored result message and part. The adapter only reports a separate Claude Code
+note part if the transcript preserves that part boundary. The kit checks the display
+`cut` member independently. `tool_result_cut_error_keeps_code` is inapplicable: the
+scripted provider cannot set up a negotiated `tool-result/v1` error result. The runner test
 `validated_tool_result_cuts_before_rendering_but_never_measures_its_own_note`
 checks that the cut preserves `isError` and `errorCode` on that intake path.
 
@@ -428,7 +435,7 @@ OpenCode or daemon:
 
 ## Status
 
-This probe uses conformance kit 0.19.45, pinned in `Cargo.toml`. Run the kit against
+This probe uses conformance kit 0.19.51, pinned in `Cargo.toml`. Run the kit against
 the specific host being reported before quoting a result.
 
 The probe leaves `ZeroDrainStop` undeclared on all three hosts. A zero-budget

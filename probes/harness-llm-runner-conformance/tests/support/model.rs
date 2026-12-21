@@ -3,6 +3,7 @@ use cortexkit_role_llm_runner_conformance::{
     ModelRequestObservation, ModelToolResultObservation, Script, ScriptedPart, ScriptedToolCall,
     ScriptedToolOutcome, ScriptedTurn, ScriptedUsage,
 };
+use harness_llm_runner_conformance::{LEGACY_ERROR_RESULT, SCRIPTED_TOOL_ERROR};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -1127,7 +1128,10 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             {
                 let answer = match outcome {
                     ScriptedToolOutcome::ProviderError { message } => {
-                        json!({"code":"scripted_tool_error","message":message})
+                        json!({"code":SCRIPTED_TOOL_ERROR,"message":message})
+                    }
+                    ScriptedToolOutcome::LegacyErrorResult { body } => {
+                        json!({(LEGACY_ERROR_RESULT):body})
                     }
                     ScriptedToolOutcome::CutOff => json!({"cut_off":true}),
                     _ => unreachable!("unsupported scripted tool outcome"),
@@ -1778,6 +1782,12 @@ fn loopback_model_survives_idle_windows_and_executes_scripted_tool_results() {
             },
             json!({"code":"scripted_tool_error","message":"scripted failure"}),
         ),
+        (
+            ScriptedToolOutcome::LegacyErrorResult {
+                body: json!("failed 😀\n"),
+            },
+            json!({"legacy_error_result":"failed 😀\n"}),
+        ),
         (ScriptedToolOutcome::CutOff, json!({"cut_off":true})),
     ] {
         model
@@ -1796,7 +1806,7 @@ fn loopback_model_survives_idle_windows_and_executes_scripted_tool_results() {
         );
         assert!(tool("idle").contains("exact-result"));
     }
-    assert_eq!(model.shared.0.lock().unwrap().counts[&args.to_string()], 7);
+    assert_eq!(model.shared.0.lock().unwrap().counts[&args.to_string()], 10);
 }
 
 #[test]
