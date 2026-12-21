@@ -1,11 +1,13 @@
-//! Probe syntax and signed version-list state, independent of host launch and transport.
+//! Probe syntax, signed version-list state, and optional loopback refresh, independent of host launch.
 
+mod client;
 mod document;
 mod envelope;
 mod high_water;
 mod list;
 mod version;
 
+pub use client::{ListClient, ListEndpoint};
 pub use document::{Artifact, DefaultRefusal, Document, EligibleDefault, HARNESS_LIST_LEVEL};
 pub use list::{ListError, ListState};
 pub use version::{
