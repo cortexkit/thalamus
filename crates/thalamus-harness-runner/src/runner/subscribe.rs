@@ -1951,7 +1951,14 @@ fn record_canonical(
                     keys.pi_named(&super::call_identity::index_of(tx), mid, call)?
                         .key,
                 )
-            } else if opencode2 || antigravity {
+            } else if antigravity {
+                let keys = super::call_identity::CallKeys::new(
+                    String::new(),
+                    Vec::new(),
+                    tx.content_locator()?.as_ref(),
+                );
+                Some(keys.step_call(tx, mid, call)?.key)
+            } else if opencode2 {
                 Some(format!("{mid}/{call}"))
             } else {
                 None

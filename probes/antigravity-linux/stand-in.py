@@ -106,7 +106,10 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'text': 'Stand-in final response.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
             elif 'ANTIGRAVITY_READER_SAMPLE' in prompt and echo not in answers:
                 self.send_part({'text': 'I will echo the sample text.'}, False)
-                self.send_part({'functionCall': {'name': echo, 'args': {'text': 'sample text', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
+                function = {'name': echo, 'args': {'text': 'sample text', 'toolSummary': 'Echo text'}}
+                if 'FIXED_ID' in prompt:
+                    function['id'] = 'call_1234567890123456789'
+                self.send_part({'functionCall': function, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
             elif 'ANTIGRAVITY_READER_SAMPLE' in prompt:
                 self.send_part({'text': 'The echo is complete.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
             elif 'ANTIGRAVITY_STREAMED_TOOL' in prompt and echo not in answers:

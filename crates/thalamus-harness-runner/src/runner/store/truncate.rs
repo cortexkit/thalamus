@@ -383,6 +383,14 @@ impl Tx<'_> {
             ] {
                 self.cut_execute(sql, of_mid)?;
             }
+            if let Some(stem) = call_keys.step_stem(mid) {
+                for sql in [
+                    "DELETE FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
+                    "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
+                ] {
+                    self.cut_execute(sql, params![self.session_ref,stem])?;
+                }
+            }
             // The counts of calls keyed under the session's own name (Pi's
             // `<session>/<mid>/<call id>`), by the same exact key range.
             for stem in call_keys.named_stems(mid) {

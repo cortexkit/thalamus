@@ -1911,7 +1911,7 @@ async fn real_antigravity_reads_a_plan_call_with_its_attribution() {
         })
         .unwrap();
     let mid = reply["mid"].as_str().unwrap();
-    let key = format!("{mid}/{call_id}");
+    let key = format!("g:{}/{mid}/{call_id}", session.native);
     let attributed = json!([{"tool_call_id": call_id, "call_key": key,
         "dispatched_to": "prefrontal-core", "indeterminate": false}]);
     for page in [&read, &facts, &history] {

@@ -164,6 +164,7 @@ pub fn index_of<'a>(
 pub struct CallKeys {
     session: String,
     pi_names: Option<PiNames>,
+    step_session: Option<String>,
     imports: Vec<ImportedCalls>,
 }
 
@@ -184,6 +185,12 @@ impl CallKeys {
     ) -> Self {
         Self {
             pi_names: PiNames::new(&session, content),
+            step_session: match content {
+                Some(store::harness_content::ContentLocator::Antigravity { session, .. }) => {
+                    Some(session.clone())
+                }
+                _ => None,
+            },
             session,
             imports,
         }
@@ -250,6 +257,32 @@ impl CallKeys {
             stems.push(format!("{}/{mid}", names.journal));
         }
         stems
+    }
+
+    pub(in crate::runner) fn step_stem(&self, mid: &str) -> Option<String> {
+        self.step_session
+            .as_ref()
+            .map(|session| format!("g:{session}/{mid}"))
+    }
+
+    /// Keep an imported key or an older key recorded without the session ID.
+    /// Look up the original in this session only, never by the model's call ID alone.
+    pub(super) fn step_call(
+        &self,
+        tx: &store::Tx<'_>,
+        mid: &str,
+        id: &str,
+    ) -> rusqlite::Result<Keyed> {
+        let prior = self.derived(&index_of(tx), mid, format!("{mid}/{id}"))?;
+        let Some(native) = &self.step_session else {
+            return Ok(prior);
+        };
+        if prior.carrier.is_some() || tx.recorded_call_key(&prior.key)? {
+            return Ok(prior);
+        }
+        Ok(Keyed::own(crate::neutral::antigravity::call_key(
+            native, mid, id,
+        )))
     }
 
     /// The served key of a call this module keys `own` in message `mid` on a harness whose
@@ -517,7 +550,7 @@ pub(super) fn attribution(
 }
 
 /// The calls of an Antigravity step (`gemini-steps`): one per `functionCall` part, in the
-/// order the model wrote them. Each is keyed `<step id>/<call id>`, the key its dispatch is
+/// order the model wrote them. Each keeps the same key its dispatch is
 /// recorded under and its display row's tool call carries. Its result arrives in a later
 /// `tool` step, so a dispatched call stays indeterminate while its record still waits for
 /// an answer.
@@ -534,7 +567,7 @@ fn gemini_attribution(
         .filter_map(|part| part["functionCall"]["id"].as_str())
         .filter(|id| !id.is_empty())
         .map(|id| {
-            let keyed = keys.derived(&index_of(tx), mid, format!("{mid}/{id}"))?;
+            let keyed = keys.step_call(tx, mid, id)?;
             let mut call = ToolCallAttribution::new(id);
             if let Some((module, _)) = dispatch_of(tx, &keyed, id, false)? {
                 call.dispatched_to = Some(module);

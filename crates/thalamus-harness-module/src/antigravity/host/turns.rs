@@ -517,7 +517,9 @@ impl AntigravityHost {
                     tool_steps.extend(stored_tools(&body));
                 }
                 if submit_active && body["kind"] == "tool" {
-                    if let Some(submit_step) = tools::stored_submit(&session.journal, idx, &body)? {
+                    if let Some(submit_step) =
+                        tools::stored_submit(&session.journal, session.native, idx, &body)?
+                    {
                         step_facts.push(StepFacts {
                             mid: history::mid(idx),
                             submit_step: Some(submit_step),

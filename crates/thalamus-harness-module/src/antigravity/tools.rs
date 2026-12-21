@@ -12,7 +12,9 @@ pub(super) use structured::{carries_submit_result, refused_submits, stored_submi
 
 // The runner owns the prefix and its reader mapping, so the names the module gives the
 // agent and the names readers see come from one definition.
-use crate::neutral::antigravity::{plan_tool_name, PLAN_TOOL_PREFIX as MCP_PREFIX};
+use crate::neutral::antigravity::{
+    call_key, call_segment, plan_tool_name, PLAN_TOOL_PREFIX as MCP_PREFIX,
+};
 
 pub(super) fn model_tool_name(name: &str) -> String {
     format!("{MCP_PREFIX}{name}")
@@ -36,7 +38,7 @@ pub(super) struct Gate {
 }
 
 struct Call {
-    model: i64,
+    key: String,
     result: i64,
     order: SubmitOrder,
 }
@@ -131,7 +133,8 @@ impl Gate {
                 if row["kind"] == "prompt" {
                     return None;
                 }
-                let matched = structured::calls(&row).any(|call| {
+                let mut candidates = structured::calls(&row).filter(|call| call["id"] == id);
+                let matched = candidates.next().is_some_and(|call| {
                     if call["id"] != id
                         || call["name"]
                             .as_str()
@@ -150,10 +153,15 @@ impl Gate {
                     }
                 });
                 if matched {
+                    // The client identifies a call by id, so two siblings with the
+                    // same id have no safe dispatch or result association.
+                    if candidates.next().is_some() {
+                        return None;
+                    }
                     self.calls.lock().unwrap().insert(
-                        id.to_owned(),
+                        call_segment(id).into_owned(),
                         Call {
-                            model: at,
+                            key: call_key(&ready.native, &history::mid(at), id),
                             result: idx,
                             order: structured::order(&row, id)?,
                         },
@@ -162,6 +170,13 @@ impl Gate {
                 }
             }
         }
+    }
+
+    fn with_call<T>(&self, key: &str, f: impl FnOnce(&Call) -> T) -> Option<T> {
+        let (_, segment) = key.rsplit_once('/')?;
+        let calls = self.calls.lock().unwrap();
+        let call = calls.get(segment)?;
+        (call.key == key).then(|| f(call))
     }
 }
 
@@ -174,14 +189,15 @@ impl CallKeys for Keys {
     async fn key(&self, id: &str) -> Result<String, Unkeyed> {
         let gate = self.0.upgrade().ok_or(Unkeyed::NotFound)?;
         let calls = gate.calls.lock().unwrap();
-        let call = calls.get(id).ok_or(Unkeyed::NotFound)?;
-        Ok(format!("{}/{}", history::mid(call.model), id))
+        let call = calls
+            .get(call_segment(id).as_ref())
+            .ok_or(Unkeyed::NotFound)?;
+        Ok(call.key.clone())
     }
 
     async fn result_stored(&self, key: &str) -> Result<bool, ()> {
         let gate = self.0.upgrade().ok_or(())?;
-        let (_, id) = key.split_once('/').ok_or(())?;
-        let result = gate.calls.lock().unwrap().get(id).ok_or(())?.result;
+        let result = gate.with_call(key, |call| call.result).ok_or(())?;
         let ready = gate.ready.get().ok_or(())?;
         Ok(ready
             .journal
@@ -195,13 +211,10 @@ impl CallKeys for Keys {
     }
 
     fn result_slot(&self, key: &str) -> Option<crate::runner::ResultJoin> {
-        let (mid, id) = key.split_once('/')?;
         let gate = self.0.upgrade()?;
-        let calls = gate.calls.lock().unwrap();
-        let call = calls.get(id)?;
         // A later model step may reuse the provider's id. Never bind its
         // result to an earlier step, even within the same turn.
-        (history::index(mid) == Some(call.model)).then(|| crate::runner::ResultJoin {
+        gate.with_call(key, |call| crate::runner::ResultJoin {
             call_key: key.to_owned(),
             mid: history::mid(call.result),
             part: "0".into(),
@@ -209,12 +222,11 @@ impl CallKeys for Keys {
     }
 
     fn submit_order(&self, key: &str) -> Option<SubmitOrder> {
-        let (mid, id) = key.split_once('/')?;
         let gate = self.0.upgrade()?;
-        let calls = gate.calls.lock().unwrap();
-        let call = calls.get(id)?;
-        (gate.offers_submit.load(Ordering::Acquire) && history::index(mid) == Some(call.model))
-            .then_some(call.order)
+        if !gate.offers_submit.load(Ordering::Acquire) {
+            return None;
+        }
+        gate.with_call(key, |call| call.order)
     }
 
     fn accepted_submit(&self, _key: &str) {
@@ -282,20 +294,27 @@ impl Drop for Registration {
 fn a_reserved_result_matches_both_parts_of_the_dispatch_key() {
     let gate = Arc::new(Gate::new(Vec::new()));
     let keys = Keys(Arc::downgrade(&gate));
+    let key = call_key("native", "step-4", "c/1");
     gate.calls.lock().unwrap().insert(
-        "c/1".into(),
+        call_segment("c/1").into_owned(),
         Call {
-            model: 4,
+            key: key.clone(),
             result: 7,
             order: SubmitOrder::Before,
         },
     );
     assert!(keys.result_slot("step-3/c/1").is_none());
     assert!(keys.result_slot("step-4/c").is_none());
-    let slot = keys.result_slot("step-4/c/1").unwrap();
-    assert_eq!(slot.call_key, "step-4/c/1");
+    assert!(keys
+        .result_slot(&call_key("foreign", "step-4", "c/1"))
+        .is_none());
+    assert!(keys
+        .result_slot(&call_key("native", "step-3", "c/1"))
+        .is_none());
+    let slot = keys.result_slot(&key).unwrap();
+    assert_eq!(slot.call_key, key);
     assert_eq!(slot.mid, "step-7");
     assert_eq!(slot.part, "0");
     gate.start(8);
-    assert!(keys.result_slot("step-4/c/1").is_none());
+    assert!(keys.result_slot(&key).is_none());
 }

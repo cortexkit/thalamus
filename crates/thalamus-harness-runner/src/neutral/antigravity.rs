@@ -18,6 +18,29 @@ use super::{Known, Unreadable};
 /// steps, and so the served `gemini-steps` bodies and the model's requests, keep this name.
 pub const PLAN_TOOL_PREFIX: &str = "mcp_thalamus_";
 
+/// A provider may supply a long id, slashes, or non-ASCII text. Keep a single
+/// bounded segment even then. The leading tilde is reserved for digests.
+pub fn call_segment(id: &str) -> std::borrow::Cow<'_, str> {
+    use sha2::{Digest, Sha256};
+    if !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        id.into()
+    } else {
+        format!("~{:x}", Sha256::digest(id.as_bytes())).into()
+    }
+}
+
+/// A step number starts again in every native conversation. Put the durable
+/// conversation UUID before it, leaving the message in the penultimate segment
+/// for the runner's restore check. The model's own call id is never changed.
+pub fn call_key(native: &str, mid: &str, id: &str) -> String {
+    format!("g:{native}/{mid}/{}", call_segment(id))
+}
+
 /// The plan's own name for the agent's tool `name` (`echo` for `mcp_thalamus_echo`), or
 /// `None` for one of the agent's own tools, which the module's MCP server never serves.
 pub fn plan_tool_name(name: &str) -> Option<&str> {

@@ -161,8 +161,17 @@ impl EntryCodec for Gemini {
     }
 
     fn confirms_result(&self, message: &Value, part: &str, key: &str) -> bool {
-        let Some((_, id)) = key.split_once('/') else {
+        let Some(id) = message["toolCallId"].as_str() else {
             return false;
+        };
+        let matches_key = match key.strip_prefix("g:") {
+            Some(scoped) => scoped
+                .split_once('/')
+                .and_then(|(_, tail)| tail.split_once('/'))
+                .is_some_and(|(_, segment)| {
+                    segment == crate::neutral::antigravity::call_segment(id)
+                }),
+            None => key.split_once('/').is_some_and(|(_, call)| call == id),
         };
         let Some([block]) = message["parts"].as_array().map(Vec::as_slice) else {
             return false;
@@ -171,7 +180,7 @@ impl EntryCodec for Gemini {
         if part != "0"
             || message["kind"] != "tool"
             || id.is_empty()
-            || message["toolCallId"] != id
+            || !matches_key
             || response["id"] != id
             || !message["toolName"].is_string()
             || response["name"] != message["toolName"]

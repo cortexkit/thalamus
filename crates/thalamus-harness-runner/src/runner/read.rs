@@ -2386,9 +2386,9 @@ impl Runner {
                 self.host_parts_of(session_ref, session, mid, role, message, sent)?;
         }
         if session.harness == super::host::ANTIGRAVITY {
-            // Each call is keyed `<step id>/<call id>`, as its attribution and display row
-            // are, and carries the schema pin and the times the lane recorded when it
-            // dispatched and settled the call. A call the lane never ran (one of the
+            // Each call has the same key as its attribution and display row,
+            // and carries the tool definition version and the times the lane recorded
+            // at dispatch and settlement. A call the lane never ran (one of the
             // agent's own tools) has its key and nothing else.
             let keys = super::call_identity::CallKeys::of(session);
             beside.tool_times = self.store.snapshot(session_ref, |tx| {
@@ -2401,11 +2401,7 @@ impl Runner {
                         Some((call["id"].as_str()?, call["name"].as_str()))
                     })
                     .map(|(id, name)| {
-                        let keyed = keys.derived(
-                            &super::call_identity::index_of(tx),
-                            mid,
-                            format!("{mid}/{id}"),
-                        )?;
+                        let keyed = keys.step_call(tx, mid, id)?;
                         let times = keyed.times(tx)?;
                         let mut call = cortexkit_role_llm_runner::read::ToolTime::new(id);
                         call.started_at = times.dispatched_at;

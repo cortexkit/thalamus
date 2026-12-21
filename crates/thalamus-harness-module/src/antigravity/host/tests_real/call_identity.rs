@@ -1,6 +1,6 @@
 //! Antigravity declares `call_identity` (llm-runner §9.16): each plan call is served with
-//! its key, `<step id>/<call id>`, and the schema pin the module's MCP lane dispatched it
-//! under, and with the times the lane recorded when it dispatched the call and when the
+//! its conversation-scoped key, the exact version of the tool definition used for the
+//! call, and the times the module's MCP lane recorded when it dispatched the call and when the
 //! provider answered it, on every surface a reader takes a call from: `session.read`'s
 //! opt-in tool times, the display rows of `session.history`, and the live `tool_started`
 //! and `tool_finished` events. None of these facts enters a stored step, a served body,
@@ -8,6 +8,71 @@
 use super::*;
 
 const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_two_conversations_with_the_same_model_call_id() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let mut keys = std::collections::BTreeSet::new();
+    let mut before = Vec::new();
+    for (n, fixed) in [false, false, true, true].into_iter().enumerate() {
+        let mut b = rig.binding();
+        b.identity = BindIdentity::new(HARNESS, format!("independent-{n}"));
+        let prompt = if fixed {
+            format!("{PROMPT} FIXED_ID")
+        } else {
+            PROMPT.to_string()
+        };
+        let run = module.start_run(&b, "first", &prompt).await;
+        let state = settle(&module.runner, &b, &run, 45).await;
+        assert_eq!(state["state"], "completed", "{state}");
+        let all = module
+            .call(&b, "session.read", json!({"include_display_facts":true}))
+            .await;
+        let calls: Vec<_> = all["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["tool_times"].as_array().into_iter().flatten())
+            .collect();
+        assert_eq!(calls.len(), 1);
+        let c = calls[0];
+        assert!(c["schema_pin"].is_string());
+        let raw = c["tool_call_id"].as_str().unwrap();
+        let key = c["call_key"].as_str().unwrap();
+        assert!(key.ends_with(&format!("/{raw}")));
+        if fixed {
+            assert_eq!(raw, "call_1234567890123456789");
+        }
+        assert!(
+            keys.insert(key.to_owned()),
+            "one producer minted a repeated identity"
+        );
+        before.push((b, c.clone()));
+    }
+    module.stop().await;
+    assert_eq!(keys.len(), 4, "one producer minted a repeated identity");
+    let restarted = rig.start().await;
+    restarted.runner.background_recovery().await;
+    for (binding, expected) in before {
+        let all = restarted
+            .call(
+                &binding,
+                "session.read",
+                json!({"include_display_facts":true}),
+            )
+            .await;
+        let times: Vec<_> = all["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["tool_times"].as_array().into_iter().flatten())
+            .collect();
+        assert_eq!(times, [&expected]);
+    }
+    restarted.stop().await;
+}
 
 fn now_ms() -> u64 {
     u64::try_from(
@@ -194,7 +259,7 @@ async fn real_antigravity_serves_each_calls_identity_and_times() {
     let mut pins = Vec::new();
     let mut keys = Vec::new();
     for ((mid, id), outcome) in [(completed, "ok"), (failed, "error")] {
-        let key = format!("{mid}/{id}");
+        let key = format!("g:{}/{mid}/{id}", after.host.as_ref().unwrap().id.0);
         // session.read with display facts: the call's key, pin and both times.
         let fact = fact_rows.iter().find(|row| row["mid"] == *mid).unwrap();
         let [time] = fact["tool_times"].as_array().unwrap().as_slice() else {

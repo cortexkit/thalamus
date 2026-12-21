@@ -3,6 +3,15 @@
 use super::*;
 
 impl Tx<'_> {
+    /// A dispatch survives expiry of the call's outcome. A prepared call can
+    /// have its durable intent before its dispatch has been recorded.
+    pub(crate) fn recorded_call_key(&self, key: &str) -> rusqlite::Result<bool> {
+        self.tx.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key=?2)
+                 OR EXISTS(SELECT 1 FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2)"
+        )?.query_row(params![self.session_ref, key], |row| row.get(0))
+    }
+
     pub fn record_timed_call_dispatch(
         &mut self,
         key: &str,

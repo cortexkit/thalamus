@@ -61,6 +61,7 @@ pub(in crate::antigravity) fn carries_submit_result(request: &Value) -> bool {
 /// complete group can end the run. The same evidence is available when a session resumes.
 pub(in crate::antigravity) fn stored_submit(
     journal: &Journal,
+    native: uuid::Uuid,
     idx: i64,
     body: &Value,
 ) -> Result<Option<SubmitStep>, String> {
@@ -78,7 +79,9 @@ pub(in crate::antigravity) fn stored_submit(
             before = at;
             match row["kind"].as_str() {
                 Some("prompt") => return Ok(None),
-                Some("model") => return Ok(finished_group(&row, id, &results)),
+                Some("model") => {
+                    return Ok(finished_group(&native.to_string(), &row, id, &results))
+                }
                 Some("tool") => {
                     let Some((call, answer)) = response(&row) else {
                         return Ok(None);
@@ -164,6 +167,7 @@ pub(in crate::antigravity) fn refused_submits(
 }
 
 fn finished_group(
+    native: &str,
     model: &Value,
     tip: &str,
     results: &HashMap<String, Value>,
@@ -212,7 +216,7 @@ fn finished_group(
                 input,
                 state,
                 result: Some(result),
-                call_key: Some(format!("{mid}/{id}")),
+                call_key: Some(super::call_key(native, mid, id)),
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -247,12 +251,12 @@ mod tests {
                 json!({"name":"mcp_thalamus_submit_result","response":{"output":"accepted"}}),
             ),
         ]);
-        assert!(finished_group(&model, "b", &results).is_none());
+        assert!(finished_group("native", &model, "b", &results).is_none());
         results.insert("c".into(), json!({"name":"mcp_thalamus_submit_result","response":{"error":"Encountered error in tool execution: skipped_after_submit"}}));
-        let step = finished_group(&model, "c", &results).unwrap();
+        let step = finished_group("native", &model, "c", &results).unwrap();
         assert_eq!(step.mid, "step-2");
         assert_eq!(step.calls[1].input, json!({"n":42}));
-        assert_eq!(step.calls[1].call_key.as_deref(), Some("step-2/b"));
+        assert_eq!(step.calls[1].call_key.as_deref(), Some("g:native/step-2/b"));
         assert_eq!(step.calls[2].state, CallState::NotExecuted);
         assert_eq!(
             step.calls[2].result,
@@ -260,6 +264,6 @@ mod tests {
         );
 
         results.get_mut("b").unwrap()["response"] = json!({"error":"tool could not run"});
-        assert!(finished_group(&model, "c", &results).is_none());
+        assert!(finished_group("native", &model, "c", &results).is_none());
     }
 }
