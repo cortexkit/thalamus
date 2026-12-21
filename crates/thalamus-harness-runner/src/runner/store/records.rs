@@ -8,6 +8,9 @@ use std::collections::BTreeSet;
 
 type LiveRunRows = Vec<(String, String)>;
 
+#[cfg(test)]
+mod idle_tests;
+
 const SESSION_HAS_SUBMIT_RUN: &str = "SELECT EXISTS(
     SELECT 1 FROM harness_runner_run WHERE session_ref=?1
     AND json_extract(summary,'$.structured_request.mode')='submit_tool')";
@@ -914,7 +917,9 @@ impl Tx<'_> {
     }
 
     pub(crate) fn pending_call_mids(&self) -> rusqlite::Result<Vec<String>> {
-        self.tx.prepare("SELECT native_mid FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending'")?
+        // SQLite needs the live index's full predicate even for this narrower subset.
+        self.tx.prepare("SELECT native_mid FROM harness_runner_call INDEXED BY harness_runner_call_live
+                         WHERE session_ref=?1 AND outcome IN ('pending','indeterminate') AND outcome='pending'")?
             .query_map([self.session_ref], |row| row.get(0))?.collect()
     }
 
@@ -1263,7 +1268,12 @@ impl Tx<'_> {
         &self,
         boundary_sends: &BTreeSet<&str>,
     ) -> rusqlite::Result<bool> {
-        let mut query = self.tx.prepare("SELECT json_extract(record,'$.state'),json_extract(record,'$.delivered'),json_extract(record,'$.reconcile_deadline_ms'),json_type(record,'$.delivered'),send_id FROM harness_runner_send WHERE session_ref=?1")?;
+        let mut query = self.tx.prepare_cached(concat!(
+            "SELECT json_extract(record,'$.state'),json_extract(record,'$.delivered'),
+                    json_extract(record,'$.reconcile_deadline_ms'),json_type(record,'$.delivered'),send_id
+             FROM harness_runner_send WHERE session_ref=?1 AND ",
+            include_str!("idle_send.sql")
+        ))?;
         let rows = query.query_map([self.session_ref], |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?,
@@ -1344,18 +1354,16 @@ impl Tx<'_> {
         self.tx.query_row("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.ordered.proof_id')=?2 AND json_extract(record,'$.ordered.proof_id') IS NOT NULL",params![self.session_ref,proof],|row|row.get::<_,String>(0)).optional()?.map(|raw|parse(&raw,Kind::Send)).transpose()
     }
     /// Whether every run of the session, of any lineage, ended in a state a quiescent
-    /// session allows and holds no call. Checked in SQL: the startup recovery and the
-    /// shutdown seal ask it of every session, and decoding each run (with its steers) made
-    /// them read the session's whole history; SQLite still reads each run's row.
+    /// session allows and holds no call. The live-run index alone misses paused
+    /// runs and terminal runs with held calls, so use the idle check's predicate.
     pub(crate) fn runs_settled(&self) -> rusqlite::Result<bool> {
-        self.tx.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1 AND (\
-             COALESCE(json_extract(summary,'$.state') IN ('completed','interrupted','cancelled',\
-             'error','max_steps','context_ceiling','retracted'),0)=0 \
-             OR COALESCE(json_array_length(summary,'$.held_calls'),0)>0))",
-            [self.session_ref],
-            |row| row.get(0),
-        )
+        self.tx
+            .prepare_cached(concat!(
+                "SELECT NOT EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1 AND ",
+                include_str!("idle_run.sql"),
+                ")"
+            ))?
+            .query_row([self.session_ref], |row| row.get(0))
     }
 
     /// What a recovered session's `resume` event lists: the ids of the sends still holding

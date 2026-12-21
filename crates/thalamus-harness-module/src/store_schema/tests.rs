@@ -37,7 +37,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_payer_pending_run', 'thalamus_block_order',
                                   'thalamus_stopped_steps', 'thalamus_submit_call_index',
                                   'thalamus_import_prepare', 'thalamus_tool_result',
-                                  'thalamus_call_recovery')
+                                  'thalamus_call_recovery', 'thalamus_idle_checks')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -115,6 +115,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_import_prepare".into(), 1),
         ("thalamus_tool_result".into(), 1),
         ("thalamus_call_recovery".into(), 1),
+        ("thalamus_idle_checks".into(), 1),
     ])
 }
 
@@ -150,7 +151,7 @@ fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
     let open_previous = || {
         let store = crate::removals::open(&descriptor).unwrap();
         for (name, chain) in crate::store_schema::CHAINS {
-            if name != "thalamus_call_recovery" {
+            if !matches!(name, "thalamus_call_recovery" | "thalamus_idle_checks") {
                 thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
             }
         }
@@ -616,6 +617,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_import_prepare");
     previous.remove("thalamus_tool_result");
     previous.remove("thalamus_call_recovery");
+    previous.remove("thalamus_idle_checks");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -708,6 +710,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_submit_run"
                         | "harness_runner_tool_call_prune"
                         | "harness_runner_tool_call_recovery"
+                        | "harness_runner_unsettled_run"
+                        | "harness_runner_unsettled_send"
                         | "harness_runner_retirement_erase"
                         | "thalamus_block_order"
                         | "runner_retirement_erase_before_activation"
@@ -740,6 +744,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_tool_call_prune",
             "harness_runner_tool_call_recovery",
             "harness_runner_tool_result_by_part",
+            "harness_runner_unsettled_run",
+            "harness_runner_unsettled_send",
             "runner_move_freeze_cut",
             "runner_move_receive_cut",
             "thalamus_import_pending_cleanup_due",

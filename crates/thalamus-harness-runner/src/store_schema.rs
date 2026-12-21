@@ -65,6 +65,16 @@ const CALL_RECOVERY_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/call_recovery.sql"),
 }];
+const IDLE_CHECK_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: concat!(
+        "CREATE INDEX IF NOT EXISTS harness_runner_unsettled_run ON harness_runner_run(session_ref) WHERE ",
+        include_str!("runner/store/idle_run.sql"),
+        "; CREATE INDEX IF NOT EXISTS harness_runner_unsettled_send ON harness_runner_send(session_ref) WHERE ",
+        include_str!("runner/store/idle_send.sql"),
+        ";"
+    ),
+}];
 const TOOL_RESULT_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/tool_result.sql"),
@@ -87,7 +97,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 21] = [
+pub const CHAINS: [(&str, &[Migration]); 22] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -121,6 +131,7 @@ pub const CHAINS: [(&str, &[Migration]); 21] = [
     ),
     ("thalamus_tool_result", TOOL_RESULT_MIGRATIONS),
     ("thalamus_call_recovery", CALL_RECOVERY_MIGRATIONS),
+    ("thalamus_idle_checks", IDLE_CHECK_MIGRATIONS),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {
