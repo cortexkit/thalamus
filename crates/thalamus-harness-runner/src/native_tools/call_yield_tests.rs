@@ -240,6 +240,7 @@ async fn yielded_result_and_late_notice_each_use_their_own_cut() {
             interim_len
         };
         assert_eq!(result["result"]["content"][0]["text"], "x".repeat(prefix));
+        assert!(result["result"].get("held").is_none());
         if expected_cut.is_some() {
             assert_eq!(
                 result["result"]["content"][1]["text"],
@@ -348,6 +349,15 @@ async fn rig(yielding: Arc<Yielding>) -> Rig {
 impl Rig {
     /// Start a recorded call of `work` keyed `key`, and wait until it reaches the provider.
     async fn start(&self, key: &'static str) -> tokio::task::JoinHandle<Outcome> {
+        self.start_with_policy(key, result_intake::CUT_TOOL_RESULTS)
+            .await
+    }
+
+    async fn start_with_policy(
+        &self,
+        key: &'static str,
+        cut: bool,
+    ) -> tokio::task::JoinHandle<Outcome> {
         let (lane, log, notices, session) = (
             self.lane.clone(),
             self.log.clone(),
@@ -369,7 +379,10 @@ impl Rig {
                     log: Some(log),
                     late_ready: None,
                     kept_restart: None,
-                    cut: crate::native_tools::result_intake::CutSettings::shared(),
+                    cut: result_intake::CutSettings {
+                        cut,
+                        ..result_intake::CutSettings::shared()
+                    },
                 },
                 json!({}),
             )
@@ -854,10 +867,10 @@ fn the_notice_text_is_pinned() {
     );
 }
 
-async fn late_notice_for(result: Value) -> String {
+async fn late_notice_for(result: Value, cut: bool) -> String {
     let rig = rig(Yielding::new(Answer::Accepted)).await;
     let key = "msg_1/call_1";
-    let call = rig.start(key).await;
+    let call = rig.start_with_policy(key, cut).await;
     rig.hand_back().await;
     assert!(matches!(call.await.unwrap(), Outcome::Completed { .. }));
     rig.yielding.finish_with_result(key, result);
@@ -873,8 +886,8 @@ async fn late_notice_for(result: Value) -> String {
     notices[0].1.text.clone()
 }
 
-async fn assert_late_notice_discards(result: Value) {
-    let notice = late_notice_for(result).await;
+async fn assert_late_notice_limits(result: Value, expected: Option<String>) {
+    let notice = late_notice_for(result.clone(), false).await;
     let (heading, body) = notice.split_once("\n\n").unwrap();
     let body = body.strip_suffix("\n</system-reminder>").unwrap();
     assert!(
@@ -887,41 +900,65 @@ async fn assert_late_notice_discards(result: Value) {
         body,
         cortexkit_role_llm_runner::tool_result_limit::OUTPUT_DISCARDED
     );
+    let notice = late_notice_for(result, true).await;
+    let (heading, body) = notice.split_once("\n\n").unwrap();
+    let body = body.strip_suffix("\n</system-reminder>").unwrap();
+    if let Some(expected) = expected {
+        assert!(heading.ends_with("has now finished; this is its result:"));
+        assert_eq!(body, expected);
+    } else {
+        assert!(heading.ends_with("has now ended with an error:"));
+        let error: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(error["outcome"], "outcome_unknown");
+        assert_eq!(error["code"], "invalid_provider_reply");
+        assert_eq!(error["detail"]["cause"], "undecodable_reply");
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn late_notice_limit_counts_the_newline_between_text_parts() {
-    assert_late_notice_discards(json!({"content": [
-        {"type": "text", "text": "a".repeat(32_768)},
-        {"type": "text", "text": "b".repeat(32_768)},
-    ]}))
+    assert_late_notice_limits(
+        json!({"content": [
+            {"type": "text", "text": "a".repeat(32_768)},
+            {"type": "text", "text": "b".repeat(32_768)},
+        ]}),
+        Some(format!(
+            "{}\n{}\n\n[The runner cut this result: 0 more lines (14336 bytes) were left out.]",
+            "a".repeat(32_768),
+            "b".repeat(18_432)
+        )),
+    )
     .await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn late_notice_limit_counts_the_image_omission_label() {
-    assert_late_notice_discards(json!({"content": [
+    assert_late_notice_limits(json!({"content": [
         {"type": "text", "text": "x".repeat(65_535)},
         {"type": "image", "data": "AA==", "mimeType": "image/png", "width": 1, "height": 1},
-    ]}))
+    ]}),Some(format!("{}\n[image content omitted]\n\n[The runner cut this result: 0 more lines (14335 bytes) were left out.]", "x".repeat(51_200))))
     .await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn late_notice_limit_counts_json_escaping_and_quotes() {
-    assert_late_notice_discards(json!("\n".repeat(32_768))).await;
+    // A JSON scalar is invalid on the negotiated tool-result/v1 route.
+    assert_late_notice_limits(json!("\n".repeat(32_768)), None).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn late_notice_limit_preserves_the_rendered_text_when_it_fits() {
-    let notice = late_notice_for(
-        json!({"output": "not the notice text", "result": {"content": [
-            {"type": "text", "text": "café"},
-            {"type": "image", "data": "AA==", "mimeType": "image/png", "width": 1, "height": 1},
-            {"type": "text", "text": "done"},
-        ]}}),
-    )
-    .await;
+    let body = json!({"content": [
+        {"type": "text", "text": "café"},
+        {"type": "image", "data": "AA==", "mimeType": "image/png", "width": 1, "height": 1},
+        {"type": "text", "text": "done"},
+    ]});
+    let wrapper = json!({"output":"not the notice text", "result":body});
+    let notice = late_notice_for(wrapper.clone(), false).await;
+    assert_eq!(late_notice_for(body, true).await, notice);
+    assert!(late_notice_for(wrapper, true)
+        .await
+        .contains("invalid_provider_reply"));
     assert_eq!(
         notice,
         "<system-reminder>\n[HANDED-BACK CALL FINISHED]\nThe `work` call msg_1/call_1 was handed \

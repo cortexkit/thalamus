@@ -468,7 +468,8 @@ async fn tool_result_dispatch_uses_the_frozen_catalog_and_the_bind_that_received
                     result["content"][1]["text"],
                     "\n[The runner cut this result: 0 more lines (8876 bytes) were left out.]"
                 );
-                assert!(result.get("structuredContent").is_none());
+                // The legacy model text is cut, not the data read by code programs.
+                assert_eq!(result["structuredContent"], payload["structuredContent"]);
             }
         };
         rig.provider.reply(Reply::Direct(payload.clone()));

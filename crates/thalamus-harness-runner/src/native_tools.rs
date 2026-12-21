@@ -3874,11 +3874,9 @@ impl OwnerLane {
                         held_reason(tool, value)
                     };
                     if asked && held.is_some() && call_yield::is_yielded_reply(value) {
-                        let interim = if policy.cut {
-                            result
-                        } else {
-                            call_yield::interim(&result)
-                        };
+                        // Yield closes the call on its interim content. Only a still
+                        // pending reply keeps its held marker through intake.
+                        let interim = call_yield::interim(result, policy.content_only());
                         let interim = policy.validated(interim, decoded);
                         self.handed_back(
                             target,

@@ -222,10 +222,9 @@ pub(super) fn is_yielded_reply(reply: &Value) -> bool {
 
 /// A yielded held reply as the call's result: its interim content, without the `held`
 /// marker, which says only that the work goes on at the provider. A relay may wrap the
-/// reply's body in `result`; the shape is kept as it came.
-pub(super) fn interim(reply: &Value) -> Value {
-    let mut result = reply.clone();
-    let wrapped = result.get("result").is_some_and(Value::is_object);
+/// legacy body in `result`. In a negotiated body that field is provider data.
+pub(super) fn interim(mut result: Value, bare: bool) -> Value {
+    let wrapped = !bare && result.get("result").is_some_and(Value::is_object);
     let body = if wrapped {
         &mut result["result"]
     } else {
