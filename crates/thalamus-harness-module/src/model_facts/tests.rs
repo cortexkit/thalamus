@@ -280,13 +280,12 @@ fn catalog_trust_wire_and_saved_facts() {
         let proof = status.trust.unwrap();
         assert_eq!(proof.trust, current);
         assert_eq!(proof.proof_pending, case == "proof-pending");
-        let blocked = case == "withdrawn";
         assert_eq!(
             current.permits(Some(&current.id)),
-            if blocked {
-                CatalogUse::Withdrawn
-            } else {
-                CatalogUse::Current
+            match case {
+                "withdrawn" => CatalogUse::Withdrawn,
+                "first-release-pending" => CatalogUse::Refresh,
+                _ => CatalogUse::Current,
             }
         );
         assert_eq!(
