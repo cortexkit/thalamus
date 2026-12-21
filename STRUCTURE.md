@@ -9,7 +9,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 |---|---|
 | `crates/` | The Rust workspace (below). |
 | `opencode2-plugin/thalamus/` | The plugin the module loads into each OpenCode 2 server. TypeScript that OpenCode 2 runs as it is, with no build step; `npm run typecheck` checks it against the published plugin types (`@opencode/plugin`, pinned in its lockfile). `vendor/compaction-view/` contains the compaction view library built to WebAssembly and its JavaScript loader. |
-| `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.10.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The npm and Bun lockfiles pin the same dependencies for tests that use Pi itself. |
+| `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.11.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The npm and Bun lockfiles pin the same dependencies for tests that use Pi itself. |
 | `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip Claude Code's injected text, handle compaction markers, and apply the run's selected model and effort. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
 | `scripts/` | Serial and parallel landing checks (`gate.sh`, `gate-parallel.sh`, `gate_parallel.py`), `check-cortexkit-layout.sh`, placement and pinned-tree helpers (`stage-compatibility.sh`, `extract-pinned-tree.sh`), `test-only-markers.txt` (strings only test code leaves in the binary; staging, the landing gate and the release build refuse them), and `release/` (release build, Linux glibc floor check, macOS signing/notarization, ZIP asset packaging). CI checks the release assets and the glibc gate with `tests/release_assets.py` in this directory. |
@@ -138,18 +138,18 @@ stand-in model. Each needs its pinned version:
   `THALAMUS_OPENCODE2_COMPARE_BIN` pointing to the other version's executable.
   OpenCode 2.5.0, 2.4.6, 2.4.5, 2.4.4, 2.4.3, 2.4.2 and 2.4.1 are still accepted, and probes that name 2.3.2
   need it explicitly.
-- **Pi 1.10.0:** `npm ci` in `pi-extension/thalamus`, then
+- **Pi 1.11.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. For the two-release
-  tests, set `PI_ROLLBACK_BIN` to a separate Pi 1.9.1 executable. Hosted heads
-  still accept Pi 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0 as well.
+  tests, set `PI_ROLLBACK_BIN` to a separate Pi 1.10.0 executable. Hosted heads
+  still accept Pi 1.9.1, 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0 as well.
   The all-sign-in test (`real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials`)
   also needs the four published sign-in packages, staged outside the checkout:
 
   ```sh
   auth_dir=$(mktemp -d)
   npm install --ignore-scripts --no-audit --no-fund --prefix "$auth_dir" \
-    @earendil-works/pi-coding-agent@1.10.0 @cortexkit/pi-anthropic-auth@2.26.0 \
-    @cortexkit/pi-openai-auth@1.28.4 @cortexkit/pi-claustrum-auth@0.6.3 \
+    @earendil-works/pi-coding-agent@1.11.0 @cortexkit/pi-anthropic-auth@2.27.0 \
+    @cortexkit/pi-openai-auth@1.29.3 @cortexkit/pi-claustrum-auth@0.6.3 \
     @cortexkit/pi-antigravity-auth@3.2.14
   export THALAMUS_TEST_PI_AUTH_PACKAGES="$auth_dir/node_modules/@cortexkit"
   ```

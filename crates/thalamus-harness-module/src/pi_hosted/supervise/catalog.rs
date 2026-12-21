@@ -568,7 +568,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "needs real Pi 1.10.0 (PI_BIN), Node and THALAMUS_TEST_HOLDER_IMAGE; synthetic scoped auth"]
+    #[ignore = "needs real Pi 1.11.0 (PI_BIN), Node and THALAMUS_TEST_HOLDER_IMAGE; synthetic scoped auth"]
     async fn real_pi_catalog_lists_scoped_sign_in_models_and_recovers_after_timeout() {
         use crate::pi_hosted::tests::{settings, Layout};
         use crate::vault_relay::{stand_in::StandIn, vault::Service, HostVault, Relay};
@@ -730,7 +730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "needs real Pi 1.10.0 (PI_BIN) and Node; no credentials or network"]
+    #[ignore = "needs real Pi 1.11.0 (PI_BIN) and Node; no credentials or network"]
     async fn real_pi_catalog_ready_notices_refresh_the_serves_list() {
         use std::{process::Stdio, sync::mpsc};
 

@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.10.0 in PI_BIN, Node and python3; loopback stand-in model"]
+#[ignore = "needs Pi 1.11.0 in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_turn_ended_run_references_match_session_read() {
     use crate::runner::turn_reference_samples as samples;
 

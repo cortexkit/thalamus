@@ -11,7 +11,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-// Pi 1.8.0, 1.9.0, 1.9.1 and 1.10.0 write these entry types under the version 3 header.
+// Pi 1.8.0 through 1.11.0 write these entry types under the version 3 header.
 // The header doesn't name the Pi release; don't infer a writer from its version.
 const ENTRY_TYPES: [&str; 11] = [
     "message",
