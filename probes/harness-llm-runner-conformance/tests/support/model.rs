@@ -43,6 +43,8 @@ pub struct State {
     pub midstream_prefix_holds: std::collections::BTreeSet<String>,
     pub dispatch_keys: BTreeMap<String, Vec<String>>,
     pub dispatch_pins: BTreeMap<String, Option<String>>,
+    pub(super) dispatch_formats:
+        BTreeMap<(String, String), super::tool_result_cut::DispatchFormatProbe>,
     pub changed_tool_definition: bool,
     pub denied_call_sessions: std::collections::BTreeSet<String>,
     pub held: BTreeMap<String, held::HeldScript>,
@@ -1122,10 +1124,11 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         call_yield::received(&mut state, &key, &body);
         shared.1.notify_all();
         if let Some(session) = body["bind"]["identity"]["session"].as_str() {
-            if let Some(outcome) = state
-                .tool_outcomes
-                .remove(&(session.to_owned(), key.clone()))
-            {
+            let dispatch = (session.to_owned(), key.clone());
+            if let Some(probe) = state.dispatch_formats.get_mut(&dispatch) {
+                probe.observe(&body);
+            }
+            if let Some(outcome) = state.tool_outcomes.remove(&dispatch) {
                 let answer = match outcome {
                     ScriptedToolOutcome::ProviderError { message } => {
                         json!({"code":SCRIPTED_TOOL_ERROR,"message":message})

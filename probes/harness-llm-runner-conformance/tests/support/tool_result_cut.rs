@@ -7,7 +7,7 @@ use harness_llm_runner_conformance::SCRIPTED_TOOL_ERROR;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -23,6 +23,51 @@ pub(super) fn host_error_limit(host: Host) -> Option<HostErrorLimit> {
 pub(super) fn render_claude_refusal(message: &str) -> String {
     json!({"outcome":"provider_error","code":SCRIPTED_TOOL_ERROR,"message":message,"detail":null})
         .to_string()
+}
+
+/// A read of the format the runner committed before sending a provider call.
+pub(super) struct DispatchFormatProbe {
+    store: PathBuf,
+    session_ref: String,
+    pub(super) observed: Vec<Result<String, String>>,
+}
+
+impl DispatchFormatProbe {
+    pub(super) fn new(root: &Path, session_ref: String) -> Self {
+        Self {
+            store: root.join("data/cortexkit/thalamus-harness/store.db"),
+            session_ref,
+            observed: Vec::new(),
+        }
+    }
+
+    pub(super) fn observe(&mut self, request: &Value) {
+        let result = self.read(request).map_err(|error| error.to_string());
+        self.observed.push(result);
+    }
+
+    fn read(&self, request: &Value) -> rusqlite::Result<String> {
+        let call = &request["native_call"];
+        let conn = Connection::open_with_flags(&self.store, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // The provider has not replied yet. Match the format to the dispatched
+        // attempt, not a row left over from an earlier dispatch of the same call.
+        conn.query_row(
+            "SELECT f.result_format FROM harness_runner_tool_result f
+             JOIN harness_runner_tool_call c USING (session_ref, call_key)
+             WHERE f.session_ref=?1 AND f.call_key=?2 AND c.tool_call_id=?3
+               AND c.provider=?4 AND c.schema_pin=?5 AND c.state='dispatched'
+               AND (f.incarnation,f.dispatches,f.provider_key)
+                 = (c.incarnation,c.dispatches,c.provider_key)",
+            params![
+                self.session_ref,
+                call["call_key"].as_str(),
+                call["tool_call_id"].as_str(),
+                request["provider"].as_str(),
+                call["schema_pin"].as_str(),
+            ],
+            |row| row.get(0),
+        )
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
