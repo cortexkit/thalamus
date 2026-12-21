@@ -15,11 +15,22 @@ The store holds the delivery ledger and the runner's records: sessions, sends, r
 their events, uploads, compaction state, published session events, and an index of
 every message in each session's history. The index keeps each message's id, number,
 parts and digests, not its body. Message bodies stay in the host's own store: the
-OpenCode 2 server's database, Pi's session journal or Claude Code's session file.
+OpenCode 2 server's database, Pi's session journal, Claude Code's session file or
+Antigravity's conversation database.
 Reads fetch them from there and check the digest taken when the message first
-arrived. A body that no longer matches is refused, never served under the same id. The
-one exception is a message Pi reports before its journal holds it: the runner keeps
-that body until Pi has written the same message, then drops it.
+arrived. A body that no longer matches is refused, never served under the same id.
+
+There are two exceptions:
+
+- A message Pi reports before its journal holds it: the runner keeps that body until Pi
+  has written the same message, then drops it.
+- Antigravity's older steps. Once the agent has written a checkpoint, its own summary of
+  the chat, it replaces the content of steps before it with placeholders. The module
+  saves every finished step before the agent starts and before a checkpoint request is
+  answered. The copy is `kept-steps-<conversation id>.db` in the session's folder,
+  outside the agent's home, and is erased with the session. A read of an emptied step
+  gets the saved bytes and checks them like any other body. If a step can't be saved,
+  the checkpoint request is refused, so the agent never empties a step without a copy.
 
 `cortexkit-store` makes the store's folder and files owner-only.
 
