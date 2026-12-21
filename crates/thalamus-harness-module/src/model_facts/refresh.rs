@@ -233,6 +233,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changing_trust_with_the_same_catalog_version_discards_earlier_pages() {
+        let mut first = args();
+        first["paged"] = json!(true);
+        let mut continuation = first.clone();
+        continuation["page_token"] = json!("stale");
+        let page = |period: &str, id: &str| {
+            json!({
+                "source":"models.dev", "catalog_version":42, "trust_id":period.repeat(32),
+                "resolved_at_ms":100, "models":{(id):{"model.name":id}}
+            })
+        };
+        let mut old = page("a", "openai/older");
+        old["next_page_token"] = json!("stale");
+        let replies = Arc::new(Replies(Mutex::new(VecDeque::from([
+            (first.clone(), Ok(old)),
+            (continuation, Ok(page("b", "openai/incomplete"))),
+            (first, Ok(page("b", "openai/current"))),
+        ]))));
+        let snapshot = read_snapshot(&Catalog::new(replies.clone())).await.unwrap();
+        assert_eq!(snapshot.facts.trust_id, Some("b".repeat(32)));
+        assert_eq!(
+            snapshot.facts.models.into_keys().collect::<Vec<_>>(),
+            ["openai/current"]
+        );
+        assert!(replies.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn uncovered_antigravity_plane_does_not_prevent_publishing_chatgpt_overrides() {
         let (ordinary, chatgpt, _) = super::super::tests::recorded_login_planes();
         let mut first = args();

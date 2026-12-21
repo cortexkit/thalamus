@@ -223,6 +223,115 @@ fn sign_in_planes_use_only_allowlisted_models_and_changed_facts() {
 }
 
 #[test]
+fn same_version_sign_in_reply_must_match_the_ordinary_catalog_trust_id() {
+    let mut ordinary = fixture().ordinary;
+    ordinary.trust_id = Some("a".repeat(32));
+    let mut snapshot = Snapshot::new(ordinary);
+    let mut reply: CatalogGetResponse = serde_json::from_value(json!({
+        "source":"models.dev", "catalog_version": 42, "resolved_at_ms": 1786532400000_i64,
+        "plane":{"provider_id":"openai", "auth_method":"chatgpt", "kind":"quota_proxy"},
+        "models":{"openai/gpt-example":{"limit.context":20}}
+    }))
+    .unwrap();
+    for trust_id in [None, Some("b".repeat(32))] {
+        reply.trust_id = trust_id;
+        assert_eq!(
+            snapshot.add_plane("openai", "chatgpt", reply.clone()),
+            Err("catalog trust changed between reads")
+        );
+    }
+    reply.trust_id = Some("a".repeat(32));
+    snapshot.add_plane("openai", "chatgpt", reply).unwrap();
+    assert_eq!(
+        snapshot.facts.sign_ins["chatgpt"]["openai/gpt-example"]["limit"]["context"],
+        20
+    );
+}
+
+#[test]
+fn catalog_trust_wire_and_saved_facts() {
+    use fusiform_protocol::{
+        read_catalog_trust, CatalogUse, CatalogWithdrawnDetail, StatusResponse,
+    };
+    let root = std::path::PathBuf::from(std::env::var_os("PRIVATE_CATALOG_SAMPLES").unwrap());
+    let data = |name: &str| std::fs::read(root.join(format!("{name}.json"))).unwrap();
+    let file = |name: &str| read_catalog_trust(&root.join(format!("{name}.json"))).unwrap();
+    let original = file("verified-file");
+    let recovered = file("recovered-file");
+    let restored = file("restored-file-after");
+    assert_eq!(file("restored-file-before"), original);
+    assert_ne!(original.id, recovered.id);
+    assert_ne!(recovered.id, restored.id);
+    for case in [
+        "verified",
+        "first-release-pending",
+        "upgraded",
+        "withdrawn",
+        "recovered",
+        "restored",
+        "proof-pending",
+    ] {
+        let current = match case {
+            "proof-pending" | "restored" => restored.clone(),
+            _ => file(&format!("{case}-file")),
+        };
+        let status: StatusResponse =
+            serde_json::from_slice(&data(&format!("{case}-status"))).unwrap();
+        let proof = status.trust.unwrap();
+        assert_eq!(proof.trust, current);
+        assert_eq!(proof.proof_pending, case == "proof-pending");
+        let blocked = case == "withdrawn";
+        assert_eq!(
+            current.permits(Some(&current.id)),
+            if blocked {
+                CatalogUse::Withdrawn
+            } else {
+                CatalogUse::Current
+            }
+        );
+        assert_eq!(
+            current.permits(Some(&original.id)),
+            match case {
+                "withdrawn" => CatalogUse::Withdrawn,
+                "verified" => CatalogUse::Current,
+                _ => CatalogUse::Refresh,
+            }
+        );
+        assert_eq!(
+            current.permits(None),
+            match case {
+                "withdrawn" => CatalogUse::Withdrawn,
+                "upgraded" => CatalogUse::Current,
+                _ => CatalogUse::Refresh,
+            }
+        );
+    }
+    let refusal: Value = serde_json::from_slice(&data("withdrawn-catalog-get")).unwrap();
+    assert_eq!(refusal["code"], fusiform_protocol::CODE_CATALOG_WITHDRAWN);
+    let detail: CatalogWithdrawnDetail = serde_json::from_value(refusal["detail"].clone()).unwrap();
+    assert_eq!(detail.trust, file("withdrawn-file"));
+    let snapshot = Snapshot::new(serde_json::from_slice(&data("catalog-get")).unwrap());
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = cache::prepare(&cache::folder(scratch.path())).unwrap();
+    let first = cache::publish(&dir, &snapshot, None, None).unwrap();
+    let read = |paths: &Paths| {
+        serde_json::from_slice::<FactsFile>(&std::fs::read(&paths.facts).unwrap()).unwrap()
+    };
+    let saved = read(&first);
+    assert_eq!(saved.trust_id.as_ref(), Some(&original.id));
+    assert_eq!(
+        recovered.permits(saved.trust_id.as_deref()),
+        CatalogUse::Refresh
+    );
+    let mut same = snapshot.ordinary;
+    same.trust_id = Some(recovered.id.clone());
+    let second = cache::publish(&dir, &Snapshot::new(same), None, Some(&first)).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(read(&first).trust_id, Some(original.id));
+    assert_eq!(read(&second).trust_id, Some(recovered.id));
+}
+
+#[test]
 fn render_keeps_base_model_fields_and_adds_models_only_under_known_providers() {
     let base = base();
     let snapshot = fixture();

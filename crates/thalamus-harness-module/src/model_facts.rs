@@ -145,6 +145,8 @@ type Planes = BTreeMap<(String, String), BTreeSet<String>>;
 #[derive(Debug, Serialize, Deserialize)]
 struct FactsFile {
     schema: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trust_id: Option<String>,
     catalog_version: i64,
     resolved_at_ms: i64,
     models: BTreeMap<String, Map<String, Value>>,
@@ -154,6 +156,7 @@ struct FactsFile {
 impl FactsFile {
     fn same_facts(&self, other: &Self) -> bool {
         self.schema == other.schema
+            && self.trust_id == other.trust_id
             && self.models == other.models
             && self.sign_ins == other.sign_ins
     }
@@ -250,6 +253,7 @@ impl Snapshot {
         }
         let facts = FactsFile {
             schema: 1,
+            trust_id: ordinary.trust_id.clone(),
             catalog_version: ordinary.catalog_version,
             resolved_at_ms: ordinary.resolved_at_ms,
             models: ordinary
@@ -277,6 +281,9 @@ impl Snapshot {
         };
         if plane.provider_id != provider || plane.auth_method != method {
             return Err("unexpected catalog plane");
+        }
+        if self.facts.trust_id != reply.trust_id {
+            return Err("catalog trust changed between reads");
         }
         if self.facts.catalog_version != reply.catalog_version {
             return Err("catalog version changed between reads");
@@ -422,6 +429,9 @@ fn append_page(
     first: &mut CatalogGetResponse,
     page: CatalogGetResponse,
 ) -> Result<(), &'static str> {
+    if first.trust_id != page.trust_id {
+        return Err("catalog trust changed between pages");
+    }
     if first.catalog_version != page.catalog_version || first.source != page.source {
         return Err("catalog version or source changed between pages");
     }
