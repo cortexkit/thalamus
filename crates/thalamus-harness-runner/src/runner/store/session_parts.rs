@@ -406,23 +406,49 @@ pub(crate) fn decode_record_row<T: DeserializeOwned>(
     decoded
 }
 
-fn drop_unnamed_parts(c: &rusqlite::Connection) -> rusqlite::Result<BTreeSet<String>> {
-    let mut named = BTreeSet::new();
-    let mut rows = c.prepare("SELECT record FROM harness_runner_session")?;
-    for row in rows.query_map([], |r| r.get::<_, String>(0))? {
-        named.extend(digests_in(&row?));
+/// Build the reverse index once on the writer connection. A temporary trigger
+/// sees raw SQL updates too, and its changes roll back with the record. It only
+/// marks the session: repeated writes cost one record read at the next cleanup.
+fn drop_unnamed_parts(c: &rusqlite::Transaction<'_>) -> rusqlite::Result<BTreeSet<String>> {
+    c.execute_batch(include_str!("session_part_refs.sql"))?;
+    // Another writer cannot run under the module lease. If an offline operation
+    // did commit on another connection, its writes bypassed our temporary triggers.
+    let version: i64 = c.query_row("PRAGMA main.data_version", [], |r| r.get(0))?;
+    if !c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM part_snapshot WHERE version=?1)",
+        [version],
+        |r| r.get::<_, bool>(0),
+    )? {
+        c.execute_batch("DELETE FROM part_snapshot;
+                         DELETE FROM part_refs;
+                         INSERT OR IGNORE INTO part_dirty SELECT session_ref FROM harness_runner_session;
+                         INSERT OR IGNORE INTO part_candidates SELECT digest FROM harness_runner_session_part;")?;
+        c.execute("INSERT INTO part_snapshot VALUES (?1)", [version])?;
     }
-    let stored: Vec<String> = c
-        .prepare("SELECT digest FROM harness_runner_session_part")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut delete = c.prepare("DELETE FROM harness_runner_session_part WHERE digest=?1")?;
-    let mut removed = BTreeSet::new();
-    for digest in stored.into_iter().filter(|d| !named.contains(d)) {
-        if delete.execute([&digest])? != 0 {
-            removed.insert(digest);
+    c.execute_batch("INSERT OR IGNORE INTO part_candidates
+                     SELECT digest FROM part_refs WHERE session_ref IN (SELECT session_ref FROM part_dirty);
+                     DELETE FROM part_refs WHERE session_ref IN (SELECT session_ref FROM part_dirty);")?;
+    let mut rows = c.prepare("SELECT d.session_ref,s.record FROM part_dirty d
+                              CROSS JOIN harness_runner_session s WHERE s.session_ref=d.session_ref")?;
+    let mut insert = c.prepare("INSERT INTO part_refs VALUES (?1,?2)")?;
+    let mut records = rows.query([])?;
+    while let Some(row) = records.next()? {
+        let session: String = row.get(0)?;
+        for digest in digests_in(&row.get::<_, String>(1)?) {
+            insert.execute(params![session, digest])?;
         }
     }
+    // Drive the deletion from changed digests only. A shared part survives as
+    // long as any session, including a frozen move source, still names it.
+    let removed = c
+        .prepare(
+            "DELETE FROM harness_runner_session_part WHERE digest IN (
+            SELECT d.digest FROM part_candidates d WHERE NOT EXISTS (
+                SELECT 1 FROM part_refs r WHERE r.digest=d.digest)) RETURNING digest",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    c.execute_batch("DELETE FROM part_dirty; DELETE FROM part_candidates;")?;
     Ok(removed)
 }
 
@@ -485,7 +511,7 @@ impl Store {
         let _timing = super::WriterTiming::at_open();
         Ok(self
             .db
-            .with_conn(|c| drop_unnamed_parts(c).map(|dropped| dropped.len()))?)
+            .with_conn_fenced(|c| drop_unnamed_parts(c).map(|dropped| dropped.len()))?)
     }
 }
 
@@ -521,6 +547,153 @@ mod tests {
                 )
             })
             .unwrap()
+    }
+
+    #[test]
+    fn retirement_work_skips_unchanged_session_rows() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::Cell;
+
+        thread_local! { static STEPS: Cell<i32> = const { Cell::new(0) }; }
+        fn count(event: TraceEvent<'_>) {
+            if let TraceEvent::Profile(stmt, _) = event {
+                STEPS.set(STEPS.get() + stmt.get_status(rusqlite::StatementStatus::VmStep));
+            }
+        }
+        fn cost(n: usize) -> i32 {
+            let (_dir, store) = store();
+            let shared = Shared::new(vec!["common".to_string()]);
+            let old = Shared::new(format!("only on the retiring session {n}"));
+            let unique = old.0.digest().unwrap();
+            let s = Record {
+                small: 1,
+                big: shared,
+                other: Some(old),
+            };
+            store.write("retire", |tx| tx.put_session(&s, 1)).unwrap();
+            store.db.with_conn_fenced(|tx| {
+                let mut insert = tx.prepare("INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,1)")?;
+                for i in 0..n {
+                    insert.execute(params![format!("other-{i}"),json!({"small":i,"nested":[{"$part":s.big.0.digest().unwrap()}],"padding":"x".repeat(2048)}).to_string()])?;
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(store.drop_unnamed_parts().unwrap(), 0);
+            store
+                .db
+                .with_conn_mut(|conn| {
+                    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(count))
+                })
+                .unwrap();
+            let start = std::time::Instant::now();
+            store
+                .write("retire", |tx| {
+                    tx.tx.execute(
+                        "DELETE FROM harness_runner_session WHERE session_ref='retire'",
+                        [],
+                    )?;
+                    STEPS.set(0);
+                    tx.reclaim_retired_parts()?;
+                    Ok(())
+                })
+                .unwrap();
+            let steps = STEPS.get();
+            println!(
+                "retirement with {n} unchanged peers: {steps} VM steps, {:?}",
+                start.elapsed()
+            );
+            let left = store
+                .db
+                .with_read(|conn| {
+                    conn.prepare("SELECT digest FROM harness_runner_session_part")?
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap();
+            assert!(!left.contains(&unique));
+            assert_eq!(left, [s.big.0.digest().unwrap()]);
+            assert_eq!(store.drop_unnamed_parts().unwrap(), 0);
+            steps
+        }
+        let short = cost(2);
+        let long = cost(10_000);
+        assert!(short > 0 && long <= short * 2, "short={short}, long={long}");
+    }
+
+    #[test]
+    fn rollback_and_external_writes_keep_part_ownership_exact() {
+        let (dir, store) = store();
+        let original = Record {
+            small: 1,
+            big: Shared::new(vec!["original".into()]),
+            other: None,
+        };
+        let replaced = Record {
+            small: 2,
+            big: Shared::new(vec!["replacement".into()]),
+            other: None,
+        };
+        store
+            .write("first", |tx| tx.put_session(&original, 1))
+            .unwrap();
+        assert_eq!(store.drop_unnamed_parts().unwrap(), 0);
+        // A failed retirement must roll back both the deletions and the index.
+        let result = store.write("first", |tx| {
+            tx.put_session(&replaced, 2)?;
+            assert_eq!(drop_unnamed_parts(tx.tx)?.len(), 1);
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+        assert!(result.is_err());
+        assert_eq!(store.drop_unnamed_parts().unwrap(), 0);
+        // A second connection doesn't have the original writer's temporary triggers.
+        let other = rusqlite::Connection::open(dir.path().join("store.db")).unwrap();
+        other.execute("INSERT INTO harness_runner_session SELECT 'second',record,updated_at FROM harness_runner_session WHERE session_ref='first'",[]).unwrap();
+        store
+            .write("first", |tx| tx.put_session(&replaced, 3))
+            .unwrap();
+        assert_eq!(store.drop_unnamed_parts().unwrap(), 0);
+        assert_eq!(
+            store
+                .read::<Option<Record>>("second", |tx| tx.session())
+                .unwrap()
+                .unwrap(),
+            original
+        );
+        other
+            .execute(
+                "DELETE FROM harness_runner_session WHERE session_ref='second'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.drop_unnamed_parts().unwrap(), 1);
+        assert_eq!(
+            store
+                .read::<Option<Record>>("first", |tx| tx.session())
+                .unwrap()
+                .unwrap(),
+            replaced
+        );
+    }
+
+    #[test]
+    fn superseded_and_reused_parts_between_cleanups() {
+        let (_dir, store) = store();
+        let mut record = Record {
+            small: 1,
+            big: Shared::new(vec!["original".into()]),
+            other: None,
+        };
+        store.write("a", |tx| tx.put_session(&record, 1)).unwrap();
+        let original = record.clone();
+        record.big.make_mut().push("new".into());
+        store.write("a", |tx| tx.put_session(&record, 2)).unwrap();
+        store.write("b", |tx| tx.put_session(&original, 2)).unwrap();
+        assert_eq!(store.drop_unnamed_parts().unwrap(), 0);
+        record.big.make_mut().push("unreferenced".into());
+        store.write("a", |tx| tx.put_session(&record, 3)).unwrap();
+        store.write("a", |tx| tx.put_session(&original, 4)).unwrap();
+        assert_eq!(store.drop_unnamed_parts().unwrap(), 2);
+        assert_eq!(store.drop_unnamed_parts().unwrap(), 0);
     }
 
     #[test]
