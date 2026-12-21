@@ -107,6 +107,68 @@ async fn paid_platform_model_route_matches_catalog_provider_and_id_without_switc
     assert_eq!(requests(&server), ["plugin", "model", "plugin", "model"]);
 }
 
+/// The server lists a model as soon as its catalog does, before its sign-in plugin can
+/// honor the model's effort levels. A plan naming it is refused, never sent differently.
+#[tokio::test]
+async fn a_model_the_loaded_sign_in_plugin_cannot_honor_is_refused_until_the_server_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let auth = root.path().canonicalize().unwrap().join("auth");
+    std::fs::create_dir(&auth).unwrap();
+    let install = |version: &str| {
+        std::fs::write(
+            auth.join("package.json"),
+            json!({"name":"@cortexkit/opencode-anthropic-auth","version":version}).to_string(),
+        )
+        .unwrap()
+    };
+    let plugins = json!({"data":[{"source":{"type":"local","path":auth},
+        "state":{"status":"active"}}]});
+    let limit = json!({"context":1000000,"output":128000});
+    let models = json!({"data":[
+        {"providerID":"anthropic","id":"claude-opus-5-5","limit":limit},
+        {"providerID":"anthropic","id":"claude-opus-5-6","limit":limit},
+        {"providerID":"anthropic-platform","id":"claude-opus-5-6","limit":limit},
+    ]});
+    // Settle, list, check the plugin: once for each of three reads.
+    let answers = std::iter::repeat_with(|| {
+        [
+            (200, plugins.clone()),
+            (200, models.clone()),
+            (200, plugins.clone()),
+        ]
+    });
+    let server = server(answers.take(3).flatten().collect()).await;
+    let host = host_for_catalog(root.path(), &server);
+    std::fs::write(
+        host.state_dir.join("opencode.json"),
+        json!({"plugin":[launcher::file_uri(&auth).unwrap()]}).to_string(),
+    )
+    .unwrap();
+    let route = async |provider: &str, id: &str| {
+        let model = OpenModel {
+            provider: provider.into(),
+            id: id.into(),
+        };
+        host.model_route(&model, FOLDER).await.unwrap()
+    };
+    install("2.26.1");
+    assert_eq!(route("anthropic", "claude-opus-5-6").await, None);
+    assert!(route("anthropic", "claude-opus-5-5").await.is_some());
+    assert!(route("anthropic-platform", "claude-opus-5-6")
+        .await
+        .is_some());
+
+    install("2.27.0");
+    host.publish_catalog(None);
+    assert!(route("anthropic", "claude-opus-5-6").await.is_some());
+
+    // The accepted answer belongs to that server, not to the one that replaces it.
+    install("2.26.1");
+    host.publish_catalog(None);
+    assert_eq!(route("anthropic", "claude-opus-5-6").await, None);
+    assert_eq!(requests(&server), ["plugin", "model", "plugin"].repeat(3));
+}
+
 /// A failed catalog read is tried once more, so a transient error does not hide a model.
 #[tokio::test]
 async fn a_model_list_that_fails_once_is_read_on_the_second_try() {

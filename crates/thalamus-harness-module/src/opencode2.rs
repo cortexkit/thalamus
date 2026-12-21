@@ -1607,14 +1607,17 @@ impl Opencode2Host {
             let plugins = settings["plugin"]
                 .as_array()
                 .ok_or("no launch plugin list")?;
-            read_models(
+            let mut models = read_models(
                 &client,
                 directory,
                 plugins,
                 providers,
                 thalamus_harness_opencode::v2::MODEL_READ_BUDGET,
             )
-            .await
+            .await?;
+            // A saved plan can name a model the published list leaves out.
+            catalog_compat::check_rows(&mut models, &client, directory, &settings).await;
+            Ok::<_, String>(models)
         };
         let models = read.await.map_err(|error| {
             tracing::warn!(target: "opencode2", %directory, ?providers, %error,
@@ -2808,7 +2811,16 @@ impl Opencode2Host {
         client
     }
 
+    /// Read the model list again before the next answer: another server, or another
+    /// sign-in plugin on this one, can offer other models or limits.
+    fn forget_models(&self) {
+        self.limits.lock().unwrap().clear();
+        self.inputs.lock().unwrap().clear();
+        self.listed.lock().unwrap().clear();
+    }
+
     fn publish_catalog(&self, client: Option<Arc<Client>>) {
+        self.forget_models();
         if self.role == ServerRole::Heads {
             self.catalog_client.send_replace(client);
         }

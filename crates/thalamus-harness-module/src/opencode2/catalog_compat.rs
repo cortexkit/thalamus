@@ -66,17 +66,37 @@ pub(super) async fn check(
     directory: &str,
     settings: &Value,
 ) {
-    if !list.iter().any(needs_check) {
-        return;
+    if list.iter().any(needs_check) && !supported(client, directory, settings).await {
+        omit_unsupported(list);
     }
-    // A configured replacement can still be in its trial. Use the actual
-    // server's plugin listing and launch file, not the next deployment.
-    if !client
+}
+
+/// A configured replacement can still be in its trial. Use the actual
+/// server's plugin listing and launch file, not the next deployment.
+async fn supported(client: &Client, directory: &str, settings: &Value) -> bool {
+    client
         .plugins(directory)
         .await
         .is_ok_and(|plugins| loaded(settings, &plugins))
-    {
-        omit_unsupported(list);
+}
+
+fn row_needs_check(row: &Value) -> bool {
+    row["providerID"] == "anthropic"
+        && [&row["id"], &row["modelID"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .any(|id| EFFORT_56_MODELS.contains(&id))
+}
+
+/// [`check`] for the server's own model rows, which decide whether a plan is accepted.
+pub(super) async fn check_rows(
+    rows: &mut Vec<Value>,
+    client: &Client,
+    directory: &str,
+    settings: &Value,
+) {
+    if rows.iter().any(row_needs_check) && !supported(client, directory, settings).await {
+        rows.retain(|row| !row_needs_check(row));
     }
 }
 
