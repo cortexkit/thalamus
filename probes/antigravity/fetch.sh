@@ -42,8 +42,11 @@ url="$base/$file"
 curl --fail --location --retry 3 --silent --show-error --output "$stage/$file" "$url"
 python3 - "$stage/$file" "$sha" <<'PY'
 import hashlib, sys
+digest = hashlib.sha256()
 with open(sys.argv[1], 'rb') as artifact:
-    sha = hashlib.file_digest(artifact, 'sha256').hexdigest()
+    for chunk in iter(lambda: artifact.read(1024 * 1024), b''):
+        digest.update(chunk)
+sha = digest.hexdigest()
 if sha != sys.argv[2]:
     sys.exit(f"SHA-256 mismatch: expected {sys.argv[2]}, got {sha}")
 print(f"SHA-256 {sha}")
