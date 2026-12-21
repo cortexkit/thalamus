@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer};
 use super::{compare_versions, safe_version_component, Harness, Label};
 
 const FORMAT: &str = "harness-versions/v1";
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+pub(super) const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub const HARNESS_LIST_LEVEL: u64 = 1;
 
 /// A structurally valid document. Parsing does not establish signature authorization or
@@ -25,6 +25,9 @@ pub struct Document {
 
 impl Document {
     pub fn parse(json: &str, now: Timestamp) -> Result<Self, String> {
+        if !json.trim_start().starts_with('{') {
+            return Err("list document must be a JSON object".into());
+        }
         let mut reader = serde_json::Deserializer::from_str(json);
         let wire: WireDocument = serde_path_to_error::deserialize(&mut reader)
             .map_err(|why| format!("invalid list document: {why}"))?;
@@ -274,6 +277,7 @@ pub struct EligibleDefault<'a> {
 pub enum DefaultRefusal {
     UnsupportedHarness,
     NoList,
+    ListDamaged,
     NotListed,
     UpdateRequired,
     UnsupportedPlatform,
@@ -284,6 +288,7 @@ impl DefaultRefusal {
         match self {
             Self::UnsupportedHarness => "unsupported_harness",
             Self::NoList => "no_list",
+            Self::ListDamaged => "list_damaged",
             Self::NotListed => "not_listed",
             Self::UpdateRequired => "update_required",
             Self::UnsupportedPlatform => "unsupported_platform",
@@ -296,6 +301,7 @@ impl fmt::Display for DefaultRefusal {
         f.write_str(match self {
             Self::UnsupportedHarness => "this harness does not support a private install",
             Self::NoList => "no current harness version list",
+            Self::ListDamaged => "the harness version list high-water record is damaged",
             Self::NotListed => "the current list does not name this harness",
             Self::UpdateRequired => "the default requires a newer harness list level",
             Self::UnsupportedPlatform => "the default has no supported artifact for this platform",

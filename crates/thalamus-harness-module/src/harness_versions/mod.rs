@@ -1,9 +1,13 @@
-//! Standalone probe syntax and list document validation, without launch or trust wiring.
+//! Probe syntax and signed version-list state, independent of host launch and transport.
 
 mod document;
+mod envelope;
+mod high_water;
+mod list;
 mod version;
 
 pub use document::{Artifact, DefaultRefusal, Document, EligibleDefault, HARNESS_LIST_LEVEL};
+pub use list::{ListError, ListState};
 pub use version::{
     compare_versions, parse_claude_code_version_output, parse_opencode_version_output,
     parse_pi_version_output, safe_version_component, valid_version_token, ProbeVersionError,
@@ -54,5 +58,7 @@ impl Label<'_> {
     }
 }
 
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod tests;
