@@ -357,7 +357,7 @@ async fn real_app_harness_move_claude_to_opencode() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2, a move-proven Claude Code release, Antigravity 1.5.29 in THALAMUS_ANTIGRAVITY_BIN, the module image and python3; loopback models"]
+#[ignore = "needs OpenCode 2, a move-proven Claude Code release, the pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, the module image and python3; loopback models"]
 async fn real_app_harness_move_claude_to_antigravity() {
     forward_move(
         "ses_1234567890abcdef1234567890abcdef",
@@ -513,8 +513,12 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     let agy = to_agy.then(|| {
         super::harness_move_agy::antigravity_host(
             &rig,
-            std::env::var_os("THALAMUS_ANTIGRAVITY_BIN")
-                .expect("set THALAMUS_ANTIGRAVITY_BIN to Antigravity 1.5.29"),
+            std::env::var_os("THALAMUS_ANTIGRAVITY_BIN").unwrap_or_else(|| {
+                panic!(
+                    "set THALAMUS_ANTIGRAVITY_BIN to Antigravity {}",
+                    crate::antigravity::PINNED_VERSION
+                )
+            }),
         )
     });
     let opencode = Arc::new(crate::opencode2::Opencode2Host::new(

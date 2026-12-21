@@ -1183,6 +1183,7 @@ LOCAL_HOST_BINARY = {
     # gateway, selections Claude Code can't run refused, and a plan's model taking effect
     # at the next run's start.
     "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_runs_each_run_on_the_model_and_effort_it_selected",
+    "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_preserves_medium_on_both_56_models",
     "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_holds_a_request_that_doesnt_carry_its_runs_selection",
     "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_refuses_a_selection_it_cant_run",
     "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_applies_a_plan_model_change_at_the_next_run_start",

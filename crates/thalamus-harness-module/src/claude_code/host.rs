@@ -802,8 +802,10 @@ pub const MODEL_LIMITS: &[(&str, u64, u64)] = &[
     ("claude-mythos-5-1", 1_000_000, 64_000),
     ("claude-opus-5", 1_000_000, 64_000),
     ("claude-opus-5-5", 1_000_000, 128_000),
+    ("claude-opus-5-6", 1_000_000, 128_000),
     ("claude-sonnet-5", 1_000_000, 64_000),
     ("claude-sonnet-5-5", 1_000_000, 128_000),
+    ("claude-sonnet-5-6", 1_000_000, 128_000),
 ];
 
 /// `model`'s window and output limit ([`MODEL_LIMITS`]), when the table lists it.
