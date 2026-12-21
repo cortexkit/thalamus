@@ -1,5 +1,7 @@
 //! Supervised scope owners, the scripted tool provider and the command-collision
 //! provider for the private daemon.
+use cortexkit_role_tool_provider::result::ResultFormat;
+use harness_llm_runner_conformance::{LEGACY_ERROR_RESULT, SCRIPTED_TOOL_ERROR};
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Duration};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
@@ -217,6 +219,27 @@ fn compaction_answer(body: &Value, ty: &mut FrameType) -> Value {
                 "message": format!("the conformance compaction provider serves no {other:?}")})
         }
     }
+}
+
+fn scripted_tool_reply(ok: bool, result: Value, ty: &mut FrameType) -> Value {
+    if !ok {
+        if result["code"] == SCRIPTED_TOOL_ERROR {
+            *ty = FrameType::Error;
+            return result;
+        }
+        if let Some(body) = result.get(LEGACY_ERROR_RESULT) {
+            // The model's HTTP 409 marks a scripted override. The provider sends a
+            // failed tool body in a Response frame, not an Error frame.
+            let mut reply = match body {
+                Value::Object(_) => body.clone(),
+                Value::String(text) => json!({"output": text}),
+                _ => json!({"output": body.to_string()}),
+            };
+            reply["isError"] = json!(true);
+            return reply;
+        }
+    }
+    scripted_tool_result(result)
 }
 
 fn scripted_tool_result(result: Value) -> Value {
@@ -590,9 +613,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         catalog["tools"][0]["reference_slots"] = json!([{"name":"data","kind":"token"},{"name":"program","kind":"source:rich-ui/1"}]);
                     }
                     catalog["capabilities"] = json!({"late_results":true});
-                    catalog["tools"][0]["result_format"] = json!(
-                        cortexkit_role_tool_provider::result::ResultFormat::ToolResultV1.as_str()
-                    );
+                    // A legacy failure must be dispatched without negotiating tool-result/v1.
+                    if body["arguments"]["params"][LEGACY_ERROR_RESULT] != true {
+                        catalog["tools"][0]["result_format"] =
+                            json!(ResultFormat::ToolResultV1.as_str());
+                    }
                     // A call-yield case's plan asks for tools that can hand back: each
                     // carries the `call.yield/v1` tag, as the plan's composition lists it.
                     if body["arguments"]["params"]["call_yield"] == true {
@@ -697,11 +722,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         let _ = write_frame(&mut *writer.lock().await, &goodbye).await;
                         return;
                     }
-                    Ok((false, result)) if result["code"] == "scripted_tool_error" => {
-                        ty = FrameType::Error;
-                        result
-                    }
-                    Ok((_, result)) => scripted_tool_result(result),
+                    Ok((ok, result)) => scripted_tool_reply(ok, result, &mut ty),
                     Err(error) => {
                         json!({"content":[{"type":"text","text":error.to_string()}],"isError":true})
                     }
@@ -731,7 +752,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compaction_answer, http_body, scripted_tool_result, MCP_RESULT};
+    use super::{
+        compaction_answer, http_body, scripted_tool_reply, scripted_tool_result, MCP_RESULT,
+    };
     use serde_json::json;
     use subc_protocol::FrameType;
 
@@ -779,6 +802,37 @@ mod tests {
         );
         let mcp = json!({"content":[{"type":"image","mimeType":"image/png","data":"aW1hZ2U="}],"structuredContent":{"sidecar":true}});
         assert_eq!(scripted_tool_result(json!({(MCP_RESULT):mcp})), mcp);
+    }
+
+    #[test]
+    fn scripted_legacy_failure_is_a_failed_body_not_a_provider_error() {
+        let body = json!({"legacy_error_result":"failed 😀\n"});
+        let mut ty = FrameType::Response;
+        assert_eq!(
+            scripted_tool_reply(false, body.clone(), &mut ty),
+            json!({"output":"failed 😀\n","isError":true})
+        );
+        assert_eq!(ty, FrameType::Response);
+        let legacy_envelope = json!({"output":"failed 😀\n","isError":true});
+        assert_eq!(
+            scripted_tool_reply(
+                false,
+                json!({"legacy_error_result":legacy_envelope}),
+                &mut ty,
+            ),
+            legacy_envelope
+        );
+        assert_eq!(ty, FrameType::Response);
+        assert_eq!(
+            scripted_tool_reply(true, body.clone(), &mut ty),
+            scripted_tool_result(body)
+        );
+        let refusal = json!({"code":"scripted_tool_error","message":"refused"});
+        assert_eq!(
+            scripted_tool_reply(false, refusal.clone(), &mut ty),
+            refusal
+        );
+        assert_eq!(ty, FrameType::Error);
     }
 
     #[test]
