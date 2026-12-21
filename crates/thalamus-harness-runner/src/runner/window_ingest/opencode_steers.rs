@@ -13,6 +13,48 @@ pub struct OpencodeOrder {
 }
 
 impl OpencodeOrder {
+    /// The native page can end inside a long turn. Join its leading edge
+    /// to the current lineage by a shared message, not by comparing a page
+    /// offset with a stored ordinal. The host can include a turn boundary
+    /// that has no message in the runner's index.
+    fn proves_across_page(
+        &self,
+        original: &str,
+        successor: &str,
+        preceding: &str,
+        steer: &str,
+        ordinal: impl Fn(&str) -> rusqlite::Result<Option<u64>>,
+    ) -> rusqlite::Result<bool> {
+        if self.proves_late(original, successor, preceding, steer) {
+            return Ok(true);
+        }
+        let position = |mid| self.mids.iter().position(|id| id == mid);
+        let (Some(before), Some(late)) = (position(preceding), position(steer)) else {
+            return Ok(false);
+        };
+        if before >= late || position(original).is_some() {
+            return Ok(false);
+        }
+        let Some(old) = ordinal(original)? else {
+            return Ok(false);
+        };
+        let next = position(successor);
+        let through = next.unwrap_or(before);
+        if through > before {
+            return Ok(false);
+        }
+        for mid in &self.mids[..=through] {
+            if let Some(anchor) = ordinal(mid)? {
+                return Ok(if next.is_some() {
+                    old < anchor
+                } else {
+                    ordinal(successor)?.is_some_and(|start| old < start && start < anchor)
+                });
+            }
+        }
+        Ok(false)
+    }
+
     fn proves_late(&self, original: &str, successor: &str, preceding: &str, steer: &str) -> bool {
         let position = |mid| self.mids.iter().position(|id| id == mid);
         matches!(
@@ -75,7 +117,13 @@ impl Runner {
             );
             Ok(match endpoints {
                 (Some(old), Some(next))
-                    if order.proves_late(&old, &next, preceding, &message.mid) =>
+                    if order.proves_across_page(
+                        &old,
+                        &next,
+                        preceding,
+                        &message.mid,
+                        |mid| tx.entry_ordinal(lineage, mid),
+                    )? =>
                 {
                     Some(successor)
                 }
@@ -127,6 +175,42 @@ mod tests {
             mids: mids.iter().map(|mid| (*mid).to_owned()).collect(),
             steer_after: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn late_steer_requires_a_shared_anchor_on_the_same_history_line() {
+        let lineage = |id: &str| {
+            Ok(match id {
+                "old" => Some(17),
+                "next" => Some(42),
+                "answer" => Some(43),
+                "older" => Some(16),
+                _ => None,
+            })
+        };
+        let long = order(&["idle", "next", "answer", "late"]);
+        assert!(long
+            .proves_across_page("old", "next", "answer", "late", lineage)
+            .unwrap());
+        assert!(!long
+            .proves_across_page("missing", "next", "answer", "late", lineage)
+            .unwrap());
+        assert!(!long
+            .proves_across_page("answer", "next", "answer", "late", lineage)
+            .unwrap());
+        let both = order(&["answer", "late"]);
+        assert!(both
+            .proves_across_page("old", "next", "answer", "late", lineage)
+            .unwrap());
+        assert!(!both
+            .proves_across_page("old", "older", "answer", "late", lineage)
+            .unwrap());
+        assert!(!both
+            .proves_across_page("next", "old", "answer", "late", lineage)
+            .unwrap());
+        assert!(!order(&["fresh", "late"])
+            .proves_across_page("old", "next", "fresh", "late", lineage)
+            .unwrap());
     }
 
     #[test]

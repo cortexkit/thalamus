@@ -23,7 +23,11 @@ async fn real_opencode2_a_late_steer_and_its_reply_belong_to_the_successor() {
     let rig = Arc::new(Rig::start("oc2-late-steer").await);
     let native = "ses_late_steer";
     let binding = rig.binding(native);
-    let named = plan(&["prefrontal-core"]);
+    let named = plan(&["aft", "prefrontal-core"]);
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"synthetic response"}]}),
+    );
     let opened = rig
         .call(
             &binding,
@@ -43,7 +47,7 @@ async fn real_opencode2_a_late_steer_and_its_reply_belong_to_the_successor() {
     let earlier = started(
         &rig,
         &binding,
-        json!({"send_id":"earlier", "prompt":"earlier held turn"}),
+        json!({"send_id":"earlier", "prompt":"earlier held turn LOAD_TURN"}),
     )
     .await;
     request_reached(&rig, "earlier held turn").await;
@@ -141,6 +145,8 @@ async fn real_opencode2_a_late_steer_and_its_reply_belong_to_the_successor() {
     let ids = server_message_ids(&rig, native);
     let position = |mid| ids.iter().position(|id| id == mid).unwrap();
     assert!(position(&successor_mid) < position(&mid), "{ids:?}");
+    // The original starter must be outside the eight-row intake page.
+    assert!(position(&mid) >= 8);
     assert_eq!(
         entries
             .iter()
