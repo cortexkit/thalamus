@@ -1,0 +1,341 @@
+//! Standalone private-install storage, not a downloader or a host launcher.
+
+mod disk;
+mod job;
+
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    harness_discovery::{DiscoverableHarness, PrivateCandidate, SelectionMode},
+    harness_versions::Artifact,
+};
+
+use disk::{DirectoryId, Layout, State};
+pub use job::{InstallJob, InstallTarget, OutgoingSelection};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCode {
+    UnsafePath,
+    InstallStateDamaged,
+    Busy,
+    Conflict,
+    InstallFailed,
+}
+
+#[derive(Debug)]
+pub struct InstallError {
+    pub kind: ErrorCode,
+    pub reason: String,
+}
+
+impl InstallError {
+    pub fn code(&self) -> &'static str {
+        match self.kind {
+            ErrorCode::UnsafePath => "unsafe_path",
+            ErrorCode::InstallStateDamaged => "install_state_damaged",
+            ErrorCode::Busy => "busy",
+            ErrorCode::Conflict => "conflict",
+            ErrorCode::InstallFailed => "install_failed",
+        }
+    }
+
+    fn new(kind: ErrorCode, reason: impl Into<String>) -> Self {
+        Self {
+            kind,
+            reason: reason.into(),
+        }
+    }
+
+    fn at(kind: ErrorCode, path: &Path, reason: impl fmt::Display) -> Self {
+        Self::new(kind, format!("{}: {reason}", path.display()))
+    }
+
+    fn busy() -> Self {
+        Self::new(ErrorCode::Busy, "private install state is in use")
+    }
+}
+
+impl fmt::Display for InstallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for InstallError {}
+
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactId {
+    sha256: String,
+    kind: String,
+    entry: String,
+}
+
+impl From<&Artifact> for ArtifactId {
+    fn from(artifact: &Artifact) -> Self {
+        Self {
+            sha256: artifact.sha256.clone(),
+            kind: artifact.kind.clone(),
+            entry: artifact.entry.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Placed,
+    Committed,
+    Retired,
+}
+
+type Result<T> = std::result::Result<T, InstallError>;
+type Harness = DiscoverableHarness;
+
+fn slot(harness: Harness) -> usize {
+    match harness {
+        Harness::ClaudeCode => 0,
+        Harness::Antigravity => 1,
+    }
+}
+
+#[derive(Default)]
+struct Activity {
+    job: bool,
+    pins: BTreeMap<String, usize>,
+}
+
+/// Share one store per data root between jobs, removals and launchers. No filesystem
+/// lock is held across a download or a probe.
+#[derive(Clone)]
+pub struct InstallStore(Arc<Inner>);
+
+struct Inner {
+    root: PathBuf,
+    activity: [Mutex<Activity>; 2],
+}
+
+impl InstallStore {
+    pub fn new(data_root: PathBuf) -> Self {
+        Self(Arc::new(Inner {
+            root: data_root,
+            activity: Default::default(),
+        }))
+    }
+
+    fn layout(&self, harness: Harness) -> Layout<'_> {
+        Layout::new(&self.0.root, harness)
+    }
+
+    fn lock(&self, harness: Harness) -> Result<MutexGuard<'_, Activity>> {
+        self.0.activity[slot(harness)]
+            .lock()
+            .map_err(|_| lock_damaged())
+    }
+
+    fn try_lock(&self, harness: Harness) -> Result<MutexGuard<'_, Activity>> {
+        self.0.activity[slot(harness)]
+            .try_lock()
+            .map_err(|error| match error {
+                TryLockError::WouldBlock => InstallError::busy(),
+                TryLockError::Poisoned(_) => lock_damaged(),
+            })
+    }
+
+    /// Validate install state for an install that has reached managed storage. This never
+    /// consults or modifies an explicit path or a personal copy.
+    pub fn check_paths(&self, harness: Harness) -> Result<()> {
+        let layout = self.layout(harness);
+        layout.check_owned(&layout.read()?)
+    }
+
+    /// Supply the selected version to discovery. Status never reconciles state. A launch
+    /// takes its pin before inspecting the folder and never falls back to the rollback.
+    pub fn selected(
+        &self,
+        harness: Harness,
+        mode: SelectionMode,
+    ) -> Result<Option<PrivateCandidate<VersionPin>>> {
+        let layout = self.layout(harness);
+        let (version, record, guard) = if mode == SelectionMode::Launch {
+            let mut active = self.lock(harness)?;
+            let Some((version, record)) = layout.read()?.into_selected() else {
+                return Ok(None);
+            };
+            *active.pins.entry(version.clone()).or_default() += 1;
+            let guard = VersionPin {
+                store: self.clone(),
+                harness,
+                version: version.clone(),
+                directory: record.directory,
+            };
+            (version, record, Some(guard))
+        } else {
+            let Some((version, record)) = layout.read()?.into_selected() else {
+                return Ok(None);
+            };
+            (version, record, None)
+        };
+        layout.agree(&version, &record)?;
+        Ok(Some(PrivateCandidate {
+            version,
+            entry: record.artifact.entry.into(),
+            guard,
+        }))
+    }
+
+    pub fn begin(&self, harness: Harness, target: InstallTarget) -> Result<InstallJob> {
+        job::begin(self, harness, target)
+    }
+
+    /// Fast check before operator confirmation. `remove` must check again after it.
+    pub fn check_remove_busy(&self, harness: Harness) -> Result<()> {
+        not_busy(&*self.try_lock(harness)?)
+    }
+
+    pub fn remove(&self, harness: Harness) -> Result<()> {
+        let active = self.try_lock(harness)?;
+        not_busy(&active)?;
+        let layout = self.layout(harness);
+        let mut state = layout.read()?;
+        // Check all siblings before deleting any: an unsafe path is a refusal, not
+        // permission to remove a safe subset.
+        layout.check_owned(&state)?;
+        if state.versions.is_empty() {
+            return Ok(());
+        }
+        for (version, record) in &state.versions {
+            layout.delete_version(version, record, &active)?;
+        }
+        state = State::default();
+        layout.write(&state)
+    }
+
+    /// Recover abandoned placements and prune unpinned extras. For carried hosts, recover
+    /// only after the owner has restored their pins.
+    pub fn recover(&self, harness: Harness) -> Result<()> {
+        let active = self.try_lock(harness)?;
+        if active.job {
+            return Err(InstallError::busy());
+        }
+        let layout = self.layout(harness);
+        let state = layout.read()?;
+        prune(&layout, state, &active)
+    }
+
+    /// Reacquire a carried host's pin by the exact version and directory identity from
+    /// its earlier launch. A retired or rollback version can still have a live host.
+    pub fn pin_carried(
+        &self,
+        harness: Harness,
+        version: &str,
+        expected: DirectoryId,
+    ) -> Result<VersionPin> {
+        let mut active = self.lock(harness)?;
+        let layout = self.layout(harness);
+        let state = layout.read()?;
+        state
+            .versions
+            .get(version)
+            .filter(|record| record.directory == expected)
+            .ok_or_else(|| {
+                InstallError::new(
+                    ErrorCode::Conflict,
+                    "carried version identity is not recorded",
+                )
+            })?;
+        *active.pins.entry(version.to_owned()).or_default() += 1;
+        Ok(VersionPin {
+            store: self.clone(),
+            harness,
+            version: version.to_owned(),
+            directory: expected,
+        })
+    }
+}
+
+pub use disk::DirectoryId as VersionDirectoryId;
+
+fn lock_damaged() -> InstallError {
+    InstallError::new(
+        ErrorCode::InstallStateDamaged,
+        "install-state lock was poisoned",
+    )
+}
+
+fn not_busy(active: &Activity) -> Result<()> {
+    if active.job || !active.pins.is_empty() {
+        Err(InstallError::busy())
+    } else {
+        Ok(())
+    }
+}
+
+fn prune(layout: &Layout<'_>, mut state: State, active: &Activity) -> Result<()> {
+    layout.check_owned(&state)?;
+    let mut changed = false;
+    let versions: Vec<_> = state.versions.keys().cloned().collect();
+    for version in versions {
+        if state.selected.as_ref() == Some(&version)
+            || state.rollback.as_ref() == Some(&version)
+            || active.pins.contains_key(&version)
+        {
+            continue;
+        }
+        let record = &state.versions[&version];
+        // Keep all actually published placements for a later explicit install or remove.
+        if record.phase == Phase::Placed && layout.owns(&version, record)? {
+            continue;
+        }
+        layout.delete_version(&version, record, active)?;
+        state.versions.remove(&version);
+        changed = true;
+    }
+    if changed {
+        layout.write(&state)?;
+    }
+    Ok(())
+}
+
+/// Keep in the launch/host owner, not in a waiter that can be cancelled after spawn.
+/// Drop only on pre-spawn refusal/failure or after the host's exit is proven.
+#[must_use]
+pub struct VersionPin {
+    store: InstallStore,
+    harness: Harness,
+    version: String,
+    directory: DirectoryId,
+}
+
+impl VersionPin {
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn directory_id(&self) -> VersionDirectoryId {
+        self.directory
+    }
+}
+
+impl Drop for VersionPin {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.store.lock(self.harness) {
+            if let Some(count) = active.pins.get_mut(&self.version) {
+                *count -= 1;
+                if *count == 0 {
+                    active.pins.remove(&self.version);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

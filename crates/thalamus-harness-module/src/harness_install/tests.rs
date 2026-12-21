@@ -1,0 +1,578 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::*;
+
+const CC: Harness = Harness::ClaudeCode;
+const ENTRY: &str = "package/claude";
+
+struct Rig {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    store: InstallStore,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("hosts")).unwrap();
+        fs::write(root.join("hosts/launch-record"), b"unrelated host identity").unwrap();
+        let store = InstallStore::new(root.clone());
+        Self {
+            _temp: temp,
+            root,
+            store,
+        }
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        self.root.join("harnesses/claude-code").join(name)
+    }
+    fn read(&self) -> State {
+        self.store.layout(CC).read().unwrap()
+    }
+
+    fn prepare(&self, version: &str) -> (InstallJob, PathBuf) {
+        let mut job = self.store.begin(CC, target(version)).unwrap();
+        assert!(job.existing(&key).unwrap().is_none());
+        let stage = job.create_stage(&key).unwrap().to_path_buf();
+        copy_files(&stage);
+        assert_eq!(job.staged_entry().unwrap(), stage.join(ENTRY));
+        (job, stage)
+    }
+
+    fn place(&self, version: &str) -> InstallJob {
+        let (mut job, _) = self.prepare(version);
+        job.record_placement(&key, || Ok(target(version))).unwrap();
+        job.publish_placement(&key, || Ok(target(version))).unwrap();
+        job
+    }
+
+    fn install(&self, version: &str, outgoing: OutgoingSelection<'_>) {
+        self.place(version)
+            .commit(version, outgoing, &key, || Ok(target(version)))
+            .unwrap();
+    }
+
+    fn restart(&self) -> InstallStore {
+        InstallStore::new(self.root.clone())
+    }
+
+    fn selected(&self, expect: &str) {
+        let copy = self
+            .store
+            .selected(CC, SelectionMode::Status)
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy.version, expect);
+        assert_eq!(copy.entry, Path::new(ENTRY));
+        assert!(copy.guard.is_none());
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_eq!(
+                fs::read(self.root.join("hosts/launch-record")).unwrap(),
+                b"unrelated host identity"
+            );
+        }
+    }
+}
+
+fn copy_files(folder: &Path) {
+    fs::create_dir_all(folder.join("package")).unwrap();
+    fs::write(folder.join(ENTRY), b"synthetic executable bytes").unwrap();
+    fs::write(folder.join("package/license"), b"license").unwrap();
+}
+
+// Test keys cover the spellings used here. Production supplies the full Unicode key.
+fn key(name: &str) -> String {
+    name.trim_end_matches(['.', ' ']).to_ascii_lowercase()
+}
+
+fn target(version: &str) -> InstallTarget {
+    target_with_digest(version, "de")
+}
+
+fn target_with_digest(version: &str, digest_pair: &str) -> InstallTarget {
+    InstallTarget::from(&crate::harness_versions::EligibleDefault {
+        version,
+        artifact: &Artifact {
+            url: "http://127.0.0.1/synthetic".into(),
+            kind: "tgz".into(),
+            entry: ENTRY.into(),
+            sha256: digest_pair.repeat(32),
+        },
+    })
+}
+
+fn refuse<T>(result: Result<T>, code: &str) {
+    let Err(error) = result else {
+        panic!("expected {code}, operation succeeded")
+    };
+    assert_eq!(error.code(), code, "{error}");
+}
+
+#[test]
+fn install_state_status_does_not_discard_an_active_prerename_record() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    let (mut job, stage) = rig.prepare("2");
+    job.record_placement(&key, || Ok(target("2"))).unwrap();
+
+    let reader = rig.store.clone();
+    let path = rig.folder(".install-state.json");
+    let old = fs::read(&path).unwrap();
+    std::thread::spawn(move || {
+        assert_eq!(
+            reader
+                .selected(CC, SelectionMode::Status)
+                .unwrap()
+                .unwrap()
+                .version,
+            "1"
+        );
+        refuse(reader.recover(CC), "busy");
+        refuse(reader.remove(CC), "busy");
+    })
+    .join()
+    .unwrap();
+    assert_eq!(fs::read(path).unwrap(), old);
+    assert!(stage.exists());
+    assert!(!rig.folder("2").exists());
+
+    job.simulate_stop();
+    let restarted = rig.restart();
+    restarted.recover(CC).unwrap();
+    assert!(!stage.exists());
+    assert!(!rig.read().versions.contains_key("2"));
+    assert!(restarted
+        .begin(CC, target("2"))
+        .unwrap()
+        .existing(&key)
+        .unwrap()
+        .is_none());
+    rig.selected("1");
+}
+
+#[test]
+fn install_state_placed_version_survives_restart_until_superseded_or_reselected() {
+    let mut rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    rig.install("2", OutgoingSelection::Usable("1"));
+    rig.place("3").simulate_stop();
+    rig.place("4").simulate_stop();
+    rig.store = rig.restart();
+    rig.store.recover(CC).unwrap();
+    assert!(rig.folder("3").exists() && rig.folder("4").exists());
+    assert_eq!(rig.read().versions["3"].phase, Phase::Placed);
+    rig.selected("2");
+
+    let mut job = rig.store.begin(CC, target("4")).unwrap();
+    assert_eq!(
+        job.existing(&key).unwrap(),
+        Some(rig.folder("4").join(ENTRY))
+    );
+    job.commit("4", OutgoingSelection::Usable("2"), &key, || {
+        Ok(target("4"))
+    })
+    .unwrap();
+    drop(job);
+    rig.restart().recover(CC).unwrap();
+    rig.selected("4");
+    assert_eq!(rig.read().rollback.as_deref(), Some("2"));
+    assert!(!rig.folder("3").exists() && !rig.folder("1").exists());
+    assert!(rig.folder("2").exists());
+}
+
+#[test]
+fn install_state_prerename_foreign_directory_is_never_replaced_or_adopted() {
+    for (with_files, interrupted) in [(true, false), (false, false), (true, true), (false, true)] {
+        let rig = Rig::new();
+        rig.install("1", OutgoingSelection::None);
+        let (mut job, stage) = rig.prepare("2");
+        job.record_placement(&key, || Ok(target("2"))).unwrap();
+        let foreign = rig.folder("2");
+        if with_files {
+            copy_files(&foreign);
+        } else {
+            fs::create_dir(&foreign).unwrap();
+        }
+        if interrupted {
+            job.simulate_stop();
+            rig.restart().recover(CC).unwrap();
+        } else {
+            refuse(job.publish_placement(&key, || Ok(target("2"))), "conflict");
+            job.abort().unwrap();
+        }
+        assert!(!stage.exists());
+        assert!(!rig.read().versions.contains_key("2"));
+        rig.selected("1");
+        refuse(
+            rig.store.begin(CC, target("2")).unwrap().existing(&key),
+            "conflict",
+        );
+        rig.store.remove(CC).unwrap();
+        assert!(foreign.is_dir());
+        assert_eq!(foreign.join(ENTRY).exists(), with_files);
+    }
+}
+
+#[test]
+fn install_state_final_check_failure_leaves_foreign_replacement_even_with_matching_files() {
+    for replaced in [false, true] {
+        let rig = Rig::new();
+        rig.install("1", OutgoingSelection::None);
+        let mut job = rig.place("2");
+        let path = rig.folder("2");
+        refuse(
+            job.commit("2", OutgoingSelection::Usable("1"), &key, || {
+                if replaced {
+                    fs::rename(&path, rig.folder("external-move")).unwrap();
+                    copy_files(&path);
+                }
+                Err(InstallError::new(ErrorCode::InstallFailed, "list expired"))
+            }),
+            "install_failed",
+        );
+        job.abort().unwrap();
+        rig.selected("1");
+        assert!(!rig.read().versions.contains_key("2"));
+        assert_eq!(path.join(ENTRY).exists(), replaced);
+        if replaced {
+            assert_eq!(
+                fs::read(path.join(ENTRY)).unwrap(),
+                b"synthetic executable bytes"
+            );
+        }
+    }
+}
+
+#[test]
+fn install_state_selected_folder_with_wrong_directory_or_inventory_never_falls_back() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    rig.install("2", OutgoingSelection::Usable("1"));
+    let selected = rig.folder("2");
+    fs::write(selected.join("package/license"), b"modded!").unwrap();
+    refuse(
+        rig.restart().selected(CC, SelectionMode::Launch),
+        "conflict",
+    );
+    refuse(
+        rig.store.begin(CC, target("2")).unwrap().existing(&key),
+        "conflict",
+    );
+    fs::write(selected.join("package/license"), b"license").unwrap();
+    fs::write(
+        selected.join("package/unrecorded"),
+        b"unexpected regular file",
+    )
+    .unwrap();
+    refuse(rig.store.selected(CC, SelectionMode::Status), "conflict");
+    fs::remove_file(selected.join("package/unrecorded")).unwrap();
+    rig.selected("2");
+
+    fs::rename(&selected, rig.folder("external-move")).unwrap();
+    refuse(rig.store.selected(CC, SelectionMode::Launch), "conflict");
+    copy_files(&selected);
+    refuse(rig.store.selected(CC, SelectionMode::Launch), "conflict");
+    let state = rig.read();
+    assert_eq!(state.selected.as_deref(), Some("2"));
+    assert_eq!(state.rollback.as_deref(), Some("1"));
+    rig.store.remove(CC).unwrap();
+    assert!(!rig.folder("1").exists());
+    assert!(selected.join(ENTRY).exists());
+    rig.store.remove(CC).unwrap();
+    assert!(selected.join(ENTRY).exists());
+}
+
+#[test]
+fn install_state_remove_rechecks_launch_pins_and_preserves_a_carried_extra() {
+    let mut rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    rig.store.check_remove_busy(CC).unwrap();
+    let launch = rig
+        .store
+        .clone()
+        .selected(CC, SelectionMode::Launch)
+        .unwrap()
+        .unwrap();
+    let first = launch.guard.unwrap();
+    let second = rig
+        .store
+        .selected(CC, SelectionMode::Launch)
+        .unwrap()
+        .unwrap()
+        .guard
+        .unwrap();
+    refuse(rig.store.remove(CC), "busy");
+    rig.install("2", OutgoingSelection::Usable("1"));
+    rig.install("3", OutgoingSelection::Usable("2"));
+    assert!(rig.folder("1").exists());
+    drop(second);
+    rig.store.recover(CC).unwrap();
+    refuse(rig.store.remove(CC), "busy");
+
+    // Reacquire the carried host's pin before the first cleanup in the new process.
+    rig.store = rig.restart();
+    let carried = rig
+        .store
+        .pin_carried(CC, first.version(), first.directory_id())
+        .unwrap();
+    drop(first);
+    rig.store.recover(CC).unwrap();
+    assert!(rig.folder("1").exists());
+    refuse(rig.store.remove(CC), "busy");
+    drop(carried);
+    rig.store.recover(CC).unwrap();
+    assert!(!rig.folder("1").exists());
+    assert_eq!(rig.read().rollback.as_deref(), Some("2"));
+    rig.selected("3");
+    rig.store.remove(CC).unwrap();
+    assert!(!rig.folder("2").exists() && !rig.folder("3").exists());
+}
+
+#[test]
+fn install_state_remove_is_not_queued_while_a_job_or_lock_is_active() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    let job = rig.store.begin(CC, target("2")).unwrap();
+    refuse(rig.store.remove(CC), "busy");
+    drop(job);
+    let lock = rig.store.lock(CC).unwrap();
+    refuse(rig.store.check_remove_busy(CC), "busy");
+    refuse(rig.store.remove(CC), "busy");
+    drop(lock);
+    rig.selected("1");
+}
+
+#[test]
+fn install_state_same_folder_keeps_rollback_and_unusable_outgoing_is_not_promoted() {
+    let rig = Rig::new();
+    rig.install("1-RC", OutgoingSelection::None);
+    rig.install("2", OutgoingSelection::Usable("1-RC"));
+    rig.place("3").simulate_stop();
+    let mut job = rig.store.begin(CC, target("2")).unwrap();
+    refuse(
+        job.commit("wrong", OutgoingSelection::Unusable("2"), &key, || {
+            Ok(target("2"))
+        }),
+        "conflict",
+    );
+    job.commit("2", OutgoingSelection::Unusable("2"), &key, || {
+        Ok(target("2"))
+    })
+    .unwrap();
+    drop(job);
+    assert_eq!(rig.read().versions["3"].phase, Phase::Placed);
+    assert_eq!(rig.read().rollback.as_deref(), Some("1-RC"));
+
+    let mut job = rig.store.begin(CC, target("1-RC")).unwrap();
+    assert_eq!(
+        job.existing(&key).unwrap(),
+        Some(rig.folder("1-RC").join(ENTRY))
+    );
+    job.commit("1-RC", OutgoingSelection::Unusable("2"), &key, || {
+        Ok(target("1-RC"))
+    })
+    .unwrap();
+    drop(job);
+    rig.selected("1-RC");
+    assert_eq!(rig.read().rollback, None);
+    assert!(!rig.folder("2").exists() && !rig.folder("3").exists());
+}
+
+#[test]
+fn install_state_artifact_change_or_name_collision_keeps_existing_bytes() {
+    let rig = Rig::new();
+    rig.install("1-RC", OutgoingSelection::None);
+    let pin = rig
+        .store
+        .selected(CC, SelectionMode::Launch)
+        .unwrap()
+        .unwrap()
+        .guard;
+    rig.install("2", OutgoingSelection::Usable("1-RC"));
+    let different = target_with_digest("1-RC", "cd");
+    refuse(
+        rig.store
+            .begin(CC, different.clone())
+            .unwrap()
+            .existing(&key),
+        "conflict",
+    );
+    refuse(
+        rig.store.begin(CC, target("1-rc")).unwrap().existing(&key),
+        "conflict",
+    );
+    drop(pin);
+    refuse(
+        rig.store.begin(CC, target("1-rc")).unwrap().existing(&key),
+        "conflict",
+    );
+
+    let mut job = rig.store.begin(CC, target("1-RC")).unwrap();
+    assert!(job.existing(&key).unwrap().is_some());
+    refuse(
+        job.commit("1-RC", OutgoingSelection::Usable("2"), &key, || {
+            Ok(different)
+        }),
+        "conflict",
+    );
+    drop(job);
+    rig.selected("2");
+    assert_eq!(
+        fs::read(rig.folder("1-RC").join(ENTRY)).unwrap(),
+        b"synthetic executable bytes"
+    );
+
+    // The disk layer delegates normalization of foreign spellings to the supplied key.
+    let normalized_key = |name: &str| {
+        if name == "４.０" {
+            "4.0".into()
+        } else {
+            key(name)
+        }
+    };
+    let (mut job, stage) = rig.prepare("4.0");
+    job.record_placement(&normalized_key, || Ok(target("4.0")))
+        .unwrap();
+    fs::create_dir(rig.folder("４.０")).unwrap();
+    refuse(
+        job.publish_placement(&normalized_key, || Ok(target("4.0"))),
+        "conflict",
+    );
+    job.abort().unwrap();
+    assert!(!stage.exists());
+    assert!(rig.folder("４.０").is_dir());
+}
+
+#[test]
+fn install_state_damaged_record_refuses_all_removal() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    rig.install("2", OutgoingSelection::Usable("1"));
+    let path = rig.folder(".install-state.json");
+    let valid = fs::read(&path).unwrap();
+    for field in ["directory", "inventory"] {
+        let mut damaged: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        damaged["versions"]["2"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        fs::write(&path, serde_json::to_vec(&damaged).unwrap()).unwrap();
+        refuse(
+            rig.store.selected(CC, SelectionMode::Status),
+            "install_state_damaged",
+        );
+        refuse(rig.store.remove(CC), "install_state_damaged");
+        assert!(rig.folder("1").join(ENTRY).exists());
+        assert!(rig.folder("2").join(ENTRY).exists());
+    }
+    fs::write(path, valid).unwrap();
+    rig.selected("2");
+}
+
+#[cfg(unix)]
+#[test]
+fn install_state_refuses_symlinked_parents_and_nested_entries_before_mutation() {
+    use std::os::unix::fs::symlink;
+
+    for parent in [
+        "harnesses",
+        "harnesses/claude-code",
+        "harnesses/claude-code/2",
+        "harnesses/claude-code/2/package",
+        "harnesses/claude-code/2/package/claude",
+    ] {
+        let rig = Rig::new();
+        rig.install("1", OutgoingSelection::None);
+        rig.install("2", OutgoingSelection::Usable("1"));
+        let path = rig.root.join(parent);
+        let moved = rig.root.join("outside");
+        fs::rename(&path, &moved).unwrap();
+        symlink(&moved, &path).unwrap();
+        refuse(rig.store.selected(CC, SelectionMode::Launch), "unsafe_path");
+        refuse(rig.store.begin(CC, target("3")), "unsafe_path");
+        refuse(rig.store.remove(CC), "unsafe_path");
+        assert!(!rig.folder("3").exists());
+        assert!(rig.folder("1").join(ENTRY).exists());
+        assert!(moved.exists());
+        fs::remove_file(&path).unwrap();
+        fs::rename(moved, path).unwrap();
+        rig.selected("2");
+    }
+}
+
+#[test]
+fn install_state_exclusive_publication_keeps_an_empty_destination() {
+    let rig = Rig::new();
+    let from = rig.root.join("stage");
+    let to = rig.root.join("foreign");
+    fs::create_dir(&from).unwrap();
+    fs::write(from.join("entry"), b"new image").unwrap();
+    fs::create_dir(&to).unwrap();
+    assert!(disk::publish_new(&from, &to).is_err());
+    assert_eq!(fs::read_dir(to).unwrap().count(), 0);
+    assert!(from.join("entry").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_state_staged_symlink_is_never_probed_or_cleaned_through() {
+    let rig = Rig::new();
+    let (mut job, stage) = rig.prepare("1");
+    let outside = rig.root.join("outside");
+    fs::rename(stage.join("package"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, stage.join("package")).unwrap();
+    refuse(job.staged_entry(), "unsafe_path");
+    refuse(
+        job.record_placement(&key, || Ok(target("1"))),
+        "unsafe_path",
+    );
+    refuse(job.abort(), "unsafe_path");
+    assert!(outside.join("claude").is_file());
+    assert!(!rig.folder("1").exists());
+    assert!(rig.read().versions.is_empty());
+}
+
+#[test]
+fn install_state_startup_prunes_a_retired_placement_but_keeps_both_slots_and_a_placement() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    rig.install("2", OutgoingSelection::Usable("1"));
+    rig.place("3").simulate_stop();
+    rig.place("4").simulate_stop();
+
+    // Model a stop after a commit has marked an interrupted placement retired but
+    // before the now-extra folder can be deleted.
+    let mut state = rig.read();
+    state.versions.get_mut("3").unwrap().phase = Phase::Retired;
+    rig.store.layout(CC).write(&state).unwrap();
+    rig.restart().recover(CC).unwrap();
+    assert!(!rig.folder("3").exists());
+    assert_eq!(rig.read().versions["4"].phase, Phase::Placed);
+    assert!(rig.folder("1").exists() && rig.folder("4").exists());
+    rig.selected("2");
+}
+
+#[test]
+fn install_state_changed_default_is_refused_before_recording_or_publication() {
+    let rig = Rig::new();
+    rig.install("1", OutgoingSelection::None);
+    let (mut job, stage) = rig.prepare("2");
+    refuse(job.record_placement(&key, || Ok(target("3"))), "conflict");
+    assert!(!rig.read().versions.contains_key("2"));
+    job.record_placement(&key, || Ok(target("2"))).unwrap();
+    refuse(job.publish_placement(&key, || Ok(target("3"))), "conflict");
+    job.abort().unwrap();
+    assert!(!stage.exists() && !rig.folder("2").exists());
+    assert!(!rig.read().versions.contains_key("2"));
+    rig.selected("1");
+}
