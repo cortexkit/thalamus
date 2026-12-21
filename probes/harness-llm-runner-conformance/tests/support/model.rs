@@ -1732,9 +1732,11 @@ fn loopback_model_survives_idle_windows_and_executes_scripted_tool_results() {
         stream.read_to_string(&mut response).unwrap();
         response
     };
+    // The host selects the registered script name, even in this loopback HTTP test.
+    let id = model.shared.0.lock().unwrap().sessions["idle"].clone();
     assert!(post(
         "/v1/chat/completions",
-        json!({"model":"script-0","messages":[{"role":"user","content":"start"}],"stream":true})
+        json!({"model":id,"messages":[{"role":"user","content":"start"}],"stream":true})
     )
     .contains("conformance_echo"));
     use cortexkit_role_llm_runner_conformance::call_identity::{
