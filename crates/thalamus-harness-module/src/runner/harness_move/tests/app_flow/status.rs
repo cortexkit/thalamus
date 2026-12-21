@@ -3,6 +3,10 @@ use super::*;
 const STATUS: &str = "runner_head_status:synthetic-agent:1797860000000";
 
 async fn waiting() -> (Fixture, Binding, String, String) {
+    waiting_from("prefrontal").await
+}
+
+async fn waiting_from(sender: &str) -> (Fixture, Binding, String, String) {
     let (f, mut owner, request) = app_source(false).await;
     let reference = request.session_ref;
     let mut head = f.runner.session(&reference).unwrap().unwrap();
@@ -14,7 +18,7 @@ async fn waiting() -> (Fixture, Binding, String, String) {
         .store
         .write(&reference, |tx| tx.put_session(&head, f.runner.now()))
         .unwrap();
-    owner = caller(&owner, "prefrontal");
+    owner = caller(&owner, sender);
     let stamp = owner.stamp.as_mut().unwrap();
     stamp.kind = subc_protocol::scope::ScopeKind::Head;
     stamp.attributes.agent_id = Some("synthetic-agent".into());
@@ -39,7 +43,7 @@ async fn waiting() -> (Fixture, Binding, String, String) {
         .unwrap();
     let send = saved(&f, &reference, &key);
     assert_eq!(send["agent_id"], "synthetic-agent");
-    assert_eq!(send["sender"], "prefrontal");
+    assert_eq!(send["sender"], sender);
     assert_eq!(send["ordered"]["modes"], json!(["tool_result"]));
     assert_eq!(send["marks"]["notice"], true);
     assert!(head.head_scope);
@@ -76,6 +80,27 @@ async fn app_harness_move_freeze_retracts_only_unused_status() {
         [&reference, &key], |r| r.get(0)
     )).unwrap();
     assert_eq!(events, 1);
+}
+
+#[tokio::test]
+async fn freeze_status_rejects_the_former_owner_alias() {
+    require_exact_sender("prefrontal", "prefrontal-core").await;
+}
+
+#[tokio::test]
+async fn freeze_status_rejects_the_current_owner_alias_for_an_old_notice() {
+    require_exact_sender("prefrontal-core", "prefrontal").await;
+}
+
+async fn require_exact_sender(sender: &str, alias: &str) {
+    let (f, owner, reference, key) = waiting_from(sender).await;
+    let other = caller(&owner, alias);
+    let before = saved(&f, &reference, &key);
+    let reply = freeze(&f, &other, true, "").await;
+    assert_eq!(reply["blocker"]["code"], "send_queued");
+    assert_eq!(saved(&f, &reference, &key), before);
+    freeze(&f, &owner, false, "").await;
+    assert_eq!(saved(&f, &reference, &key)["state"], "retracted");
 }
 
 #[tokio::test]

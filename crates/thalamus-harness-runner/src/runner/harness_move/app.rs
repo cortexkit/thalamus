@@ -190,7 +190,6 @@ fn unused_status(send: &SendRecord, agent: &str) -> bool {
         return false;
     };
     ms.parse::<u64>().is_ok_and(|at| at.to_string() == ms)
-        && crate::module_identity::PREFRONTAL_IDS.contains(&sender.as_str())
         && send.sender.as_ref() == Some(&sender)
         && order.sender == sender
         && send.agent_id.as_deref() == Some(agent)
@@ -261,7 +260,12 @@ fn withdraw_unused_status(
         let Some(mut send) = tx.send::<SendRecord>(&id)? else {
             continue;
         };
-        if send.send_id != id || send.lineage != session.lineage || !unused_status(&send, agent) {
+        // The owner check accepts a module rename. Withdrawing a notice also
+        // requires the exact principal that submitted this particular send.
+        if send.send_id != id
+            || !super::super::send::is_retract_sender(binding, &session.lineage, &send)
+            || !unused_status(&send, agent)
+        {
             continue;
         }
         // A pending ordered send already has proposed ids. Only the absence of
