@@ -1,0 +1,1015 @@
+//! Find Claude Code and Antigravity copies without reading config or launching hosts.
+
+use std::{
+    collections::HashSet,
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+use crate::{
+    harness_versions::{safe_version_component, Harness, Label},
+    private_fs,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoverableHarness {
+    ClaudeCode,
+    Antigravity,
+}
+
+impl From<DiscoverableHarness> for Harness {
+    fn from(harness: DiscoverableHarness) -> Self {
+        match harness {
+            DiscoverableHarness::ClaudeCode => Self::ClaudeCode,
+            DiscoverableHarness::Antigravity => Self::Antigravity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchPlatform {
+    Unix,
+    Windows,
+}
+
+/// Native paths supplied by the caller. Split PATH with the platform's path-list rules.
+pub struct SearchPaths<'a> {
+    pub platform: SearchPlatform,
+    pub path_dirs: &'a [PathBuf],
+    /// HOME on Unix, USERPROFILE on Windows.
+    pub home: Option<&'a Path>,
+    pub local_app_data: Option<&'a Path>,
+}
+
+impl SearchPaths<'_> {
+    /// Enumerate path spellings, not files: selection checks each one in order.
+    pub fn candidates(&self, harness: DiscoverableHarness) -> impl Iterator<Item = PathBuf> + '_ {
+        let windows = self.platform == SearchPlatform::Windows;
+        let names: &[&str] = match (harness, windows) {
+            (DiscoverableHarness::ClaudeCode, false) => &["claude"],
+            (DiscoverableHarness::ClaudeCode, true) => &["claude.exe"],
+            (DiscoverableHarness::Antigravity, false) => &["agy", "antigravity"],
+            (DiscoverableHarness::Antigravity, true) => &["agy.exe", "antigravity.exe"],
+        };
+        let home_bin = self
+            .home
+            .filter(|home| home.is_absolute())
+            .map(|home| home.join(".local").join("bin"));
+        let mut fallback = [None, None];
+        if windows {
+            fallback[0] = self
+                .local_app_data
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("Programs").join(Harness::from(harness).as_str()));
+        } else {
+            fallback = [
+                Some("/opt/homebrew/bin".into()),
+                Some("/usr/local/bin".into()),
+            ];
+        }
+
+        self.path_dirs
+            .iter()
+            .filter(|dir| dir.is_absolute())
+            .cloned()
+            .chain(home_bin)
+            .chain(fallback.into_iter().flatten())
+            .flat_map(move |dir| names.iter().map(move |name| dir.join(name)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Config,
+    Person,
+    Thalamus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionMode {
+    Status,
+    Launch,
+}
+
+pub struct SelectionRequest<'a> {
+    pub harness: DiscoverableHarness,
+    pub paths: SearchPaths<'a>,
+    pub data_root: &'a Path,
+    pub explicit: Option<&'a Path>,
+    pub mode: SelectionMode,
+}
+
+/// The caller supplies only the selected install record, not rollback or extra copies.
+/// For launch, the supplier must acquire a guard that prevents removal of the version
+/// before inspecting the managed path, then return it in `guard`.
+pub struct PrivateCandidate<G> {
+    pub version: String,
+    /// Path relative to the selected version directory.
+    pub entry: PathBuf,
+    pub guard: Option<G>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Selected<'list, G> {
+    pub source: Source,
+    pub path: PathBuf,
+    pub version: String,
+    pub label: Label<'list>,
+    /// A caller launching a private copy keeps this until the host is proven gone.
+    pub guard: Option<G>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FailureKind<'list> {
+    Failed(String),
+    KnownBroken { version: String, reason: &'list str },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure<'list> {
+    pub source: Source,
+    pub path: Option<PathBuf>,
+    pub kind: FailureKind<'list>,
+}
+
+impl Failure<'_> {
+    pub fn reason(&self) -> &str {
+        match &self.kind {
+            FailureKind::Failed(reason) => reason,
+            FailureKind::KnownBroken { reason, .. } => reason,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Selection<'list, G> {
+    Ready(Selected<'list, G>),
+    Broken(Failure<'list>),
+    NotInstalled,
+}
+
+impl<G> Selection<'_, G> {
+    pub fn error_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Broken(_) => Some("harness_broken"),
+            Self::NotInstalled => Some("harness_not_installed"),
+        }
+    }
+}
+
+/// Probe candidate files in selection order with the caller's bounded probe and pass its
+/// version to the supplied label function. Read install state only after personal copies
+/// are exhausted and only if there is no explicit path. A supplier error describes an
+/// unusable Thalamus copy.
+pub async fn select<'list, G>(
+    request: SelectionRequest<'_>,
+    selected_private: impl FnOnce() -> Result<Option<PrivateCandidate<G>>, String>,
+    mut probe: impl AsyncFnMut(&Path) -> Result<String, String>,
+    label: impl FnMut(Harness, &str) -> Label<'list>,
+) -> Selection<'list, G> {
+    let harness = Harness::from(request.harness);
+    let mut label = label;
+    let mut probe_path = async |source, path: PathBuf, guard| {
+        let version = probe(&path).await.map_err(|reason| Failure {
+            source,
+            path: Some(path.clone()),
+            kind: FailureKind::Failed(reason),
+        })?;
+        let label = label(harness, &version);
+        if let Label::KnownBroken { reason } = label {
+            return Err(Failure {
+                source,
+                path: Some(path),
+                kind: FailureKind::KnownBroken { version, reason },
+            });
+        }
+        Ok(Selected {
+            source,
+            path,
+            version,
+            label,
+            guard,
+        })
+    };
+
+    let managed = ManagedPaths::new(request.data_root);
+    if let Some(path) = request.explicit {
+        let source = Source::Config;
+        let result = match external_file(&managed, source, path) {
+            Ok(true) => probe_path(source, path.into(), None).await,
+            Ok(false) => unreachable!("an explicit path is never skipped"),
+            Err(reason) => Err(failed(source, Some(path.into()), reason)),
+        };
+        return match result {
+            Ok(copy) => Selection::Ready(copy),
+            Err(failure) => Selection::Broken(failure),
+        };
+    }
+
+    let mut first_failure = None;
+    for path in request.paths.candidates(request.harness) {
+        let source = Source::Person;
+        let result = match external_file(&managed, source, &path) {
+            Ok(true) => probe_path(source, path, None).await,
+            Ok(false) => continue,
+            Err(reason) => Err(failed(source, Some(path), reason)),
+        };
+        match result {
+            Ok(copy) => return Selection::Ready(copy),
+            Err(failure) => {
+                first_failure.get_or_insert(failure);
+            }
+        }
+    }
+
+    let source = Source::Thalamus;
+    let result = match selected_private() {
+        Ok(None) => return first_failure.map_or(Selection::NotInstalled, Selection::Broken),
+        Err(reason) => Err(failed(source, None, reason)),
+        Ok(Some(PrivateCandidate {
+            version,
+            entry,
+            guard,
+        })) => {
+            let folder = request
+                .data_root
+                .join("harnesses")
+                .join(harness.as_str())
+                .join(&version);
+            let path = folder.join(&entry);
+            if request.mode == SelectionMode::Launch && guard.is_none() {
+                Err(failed(
+                    source,
+                    Some(path),
+                    "private launch requires a version pin".into(),
+                ))
+            } else {
+                match private_entry(request.data_root, harness, &version, &entry) {
+                    Ok(()) => probe_path(source, path, guard).await,
+                    Err(reason) => Err(failed(source, Some(path), reason)),
+                }
+            }
+        }
+    };
+    match result {
+        Ok(copy) => Selection::Ready(copy),
+        Err(failure) => Selection::Broken(first_failure.unwrap_or(failure)),
+    }
+}
+
+fn failed(source: Source, path: Option<PathBuf>, reason: String) -> Failure<'static> {
+    Failure {
+        source,
+        path,
+        kind: FailureKind::Failed(reason),
+    }
+}
+
+fn external_file(managed: &ManagedPaths, source: Source, path: &Path) -> Result<bool, String> {
+    let config = source == Source::Config;
+    if !path.is_absolute() {
+        return Err(format!("{} is not an absolute path", path.display()));
+    }
+    let entry = fs::symlink_metadata(path);
+    if !config
+        && entry.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
+        })
+    {
+        return Ok(false);
+    }
+    if managed.includes(path) {
+        return if config {
+            Err(format!("{} is in Thalamus managed storage", path.display()))
+        } else {
+            Ok(false)
+        };
+    }
+    // A dangling link is an unusable candidate, not an absent directory entry.
+    let file = entry
+        .and_then(|entry| {
+            if entry.is_file() || entry.is_dir() {
+                Ok(entry)
+            } else {
+                fs::metadata(path)
+            }
+        })
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if file.is_file() {
+        Ok(true)
+    } else if !config && file.is_dir() {
+        Ok(false)
+    } else {
+        Err(format!("{} is not a regular file", path.display()))
+    }
+}
+
+struct ManagedPaths(Vec<PathBuf>);
+
+impl ManagedPaths {
+    fn new(data_root: &Path) -> Self {
+        let found = data_root.join("harnesses");
+        let mut roots = vec![found.clone()];
+        if let Ok(resolved) = data_root.canonicalize() {
+            roots.push(resolved.join("harnesses"));
+        }
+        // A symlinked harnesses directory is unsafe, but must not claim as managed
+        // every independent installation under the outside directory it points to.
+        if fs::symlink_metadata(&found).is_ok_and(|entry| private_fs::directory(&entry)) {
+            if let Ok(resolved) = found.canonicalize() {
+                roots.push(resolved);
+            }
+        }
+        Self(roots)
+    }
+
+    fn includes(&self, path: &Path) -> bool {
+        let under_root = |path: &Path| self.0.iter().any(|root| path.starts_with(root));
+        let mut seen = HashSet::new();
+        let mut pending = vec![path.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if under_root(&path) {
+                return true;
+            }
+            for prefix in path.ancestors() {
+                if prefix
+                    .canonicalize()
+                    .is_ok_and(|resolved| under_root(&resolved))
+                {
+                    return true;
+                }
+                // A symlink can point into storage and then immediately back out.
+                // A fully resolved prefix alone cannot reveal that intermediate path.
+                if let Ok(target) = fs::read_link(prefix) {
+                    if target.is_absolute() {
+                        pending.push(target);
+                    } else if let Some(parent) = prefix.parent().and_then(|p| p.canonicalize().ok())
+                    {
+                        pending.push(parent.join(target));
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn private_entry(root: &Path, harness: Harness, version: &str, entry: &Path) -> Result<(), String> {
+    if !safe_version_component(version) {
+        return Err(format!("unsafe private version directory name {version:?}"));
+    }
+    if entry.as_os_str().is_empty() || !entry.components().all(private_entry_component) {
+        return Err(format!(
+            "unsafe private executable entry {}",
+            entry.display()
+        ));
+    }
+    check_private_type(root, private_fs::directory, "directory")?;
+    let mut path = root.to_path_buf();
+    for part in ["harnesses", harness.as_str(), version] {
+        path.push(part);
+        check_private_type(&path, private_fs::directory, "directory")?;
+    }
+    let mut parts = entry.components().peekable();
+    while let Some(part) = parts.next() {
+        path.push(part.as_os_str());
+        if parts.peek().is_some() {
+            check_private_type(&path, private_fs::directory, "directory")?;
+        } else {
+            check_private_type(&path, private_fs::regular, "regular file")?;
+        }
+    }
+    Ok(())
+}
+
+fn private_entry_component(part: Component<'_>) -> bool {
+    let Component::Normal(name) = part else {
+        return false;
+    };
+    let bytes = name.as_encoded_bytes();
+    // Windows can interpret a drive prefix or stream name inside a relative path,
+    // and Win32 may trim trailing spaces and dots during a lookup.
+    !bytes.contains(&b':') && !matches!(bytes.last(), Some(b' ' | b'.'))
+}
+
+fn check_private_type(
+    path: &Path,
+    allowed: fn(&fs::Metadata) -> bool,
+    expected: &str,
+) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(entry) if allowed(&entry) => Ok(()),
+        Ok(_) => Err(format!(
+            "unsafe private path {}: expected a {expected} without symlinks",
+            path.display()
+        )),
+        Err(error) => Err(format!("unsafe private path {}: {error}", path.display())),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::{
+        cell::{Cell, RefCell},
+        future::{pending, poll_fn, Future},
+        os::unix::fs::symlink,
+        task::Poll,
+    };
+
+    use super::*;
+
+    const CLAUDE: &str = "claude.exe";
+    const GOOD: &str = "3.4.5";
+
+    fn file(dir: &Path, name: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, "path fixture, never executed").unwrap();
+        path
+    }
+
+    fn request<'a>(root: &'a Path, path_dirs: &'a [PathBuf]) -> SelectionRequest<'a> {
+        SelectionRequest {
+            harness: DiscoverableHarness::ClaudeCode,
+            paths: SearchPaths {
+                platform: SearchPlatform::Windows,
+                path_dirs,
+                home: None,
+                local_app_data: None,
+            },
+            data_root: root,
+            explicit: None,
+            mode: SelectionMode::Status,
+        }
+    }
+
+    fn absent() -> Result<Option<PrivateCandidate<()>>, String> {
+        Ok(None)
+    }
+
+    fn label(_: Harness, version: &str) -> Label<'static> {
+        match version {
+            GOOD => Label::Verified,
+            "1" => Label::KnownBroken {
+                reason: "version 1 cannot resume",
+            },
+            _ => Label::NotVerifiedYet,
+        }
+    }
+
+    #[test]
+    fn discovery_paths_follow_the_platform_search_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let path_dirs = [
+            temp.path().join("z"),
+            "relative".into(),
+            temp.path().join("a"),
+        ];
+        let home = temp.path().join("home");
+        let local = temp.path().join("appdata");
+        // Model the Windows directories on the Linux fixture filesystem. The
+        // executable architecture doesn't change its search name or location.
+        for (target, platform) in [
+            ("darwin-arm64", SearchPlatform::Unix),
+            ("win32-x64", SearchPlatform::Windows),
+            ("win32-arm64", SearchPlatform::Windows),
+            ("linux-x64", SearchPlatform::Unix),
+            ("linux-arm64", SearchPlatform::Unix),
+        ] {
+            let paths = SearchPaths {
+                platform,
+                path_dirs: &path_dirs,
+                home: Some(&home),
+                local_app_data: Some(&local),
+            };
+            for (harness, key, unix_names, win_names) in [
+                (
+                    DiscoverableHarness::ClaudeCode,
+                    "claude-code",
+                    &["claude"][..],
+                    &["claude.exe"][..],
+                ),
+                (
+                    DiscoverableHarness::Antigravity,
+                    "antigravity",
+                    &["agy", "antigravity"][..],
+                    &["agy.exe", "antigravity.exe"][..],
+                ),
+            ] {
+                let mut dirs = vec![
+                    path_dirs[0].clone(),
+                    path_dirs[2].clone(),
+                    home.join(".local/bin"),
+                ];
+                let names = match platform {
+                    SearchPlatform::Unix => {
+                        dirs.extend([
+                            PathBuf::from("/opt/homebrew/bin"),
+                            PathBuf::from("/usr/local/bin"),
+                        ]);
+                        unix_names
+                    }
+                    SearchPlatform::Windows => {
+                        dirs.push(local.join("Programs").join(key));
+                        win_names
+                    }
+                };
+                let expected: Vec<_> = dirs
+                    .iter()
+                    .flat_map(|dir| names.iter().map(|name| dir.join(name)))
+                    .collect();
+                assert_eq!(
+                    paths.candidates(harness).collect::<Vec<_>>(),
+                    expected,
+                    "{target}: {key}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_tries_both_names_before_advancing_to_the_next_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().join("first"), temp.path().join("second")];
+        let first = file(&dirs[0], "agy.exe");
+        let same_dir = file(&dirs[0], "antigravity.exe");
+        file(&dirs[1], "agy.exe");
+        let calls = RefCell::new(Vec::new());
+        let found = select(
+            SelectionRequest {
+                harness: DiscoverableHarness::Antigravity,
+                ..request(temp.path(), &dirs)
+            },
+            || -> Result<Option<PrivateCandidate<()>>, String> {
+                panic!("a usable PATH copy never reads private install state")
+            },
+            async |path| {
+                calls.borrow_mut().push(path.to_owned());
+                if path == first {
+                    Err("agy failed to start".into())
+                } else {
+                    Ok("3.preview".into())
+                }
+            },
+            |harness, version| {
+                assert_eq!(harness, Harness::Antigravity);
+                assert_eq!(version, "3.preview");
+                label(harness, version)
+            },
+        )
+        .await;
+        assert_eq!(
+            found,
+            Selection::Ready(Selected {
+                source: Source::Person,
+                path: same_dir.clone(),
+                version: "3.preview".into(),
+                label: Label::NotVerifiedYet,
+                guard: None,
+            })
+        );
+        assert_eq!(calls.into_inner(), [first, same_dir]);
+    }
+
+    #[tokio::test]
+    async fn discovery_refuses_an_unusable_explicit_path_without_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().join("person")];
+        file(&dirs[0], CLAUDE);
+        let missing = temp.path().join("missing");
+        let broken = file(temp.path(), "broken");
+        let known_broken = file(temp.path(), "known-broken");
+        let calls = RefCell::new(Vec::new());
+        for (explicit, reason, version) in [
+            (&missing, "missing", None),
+            (&dirs[0], "not a regular file", None),
+            (&broken, "explicit probe deadline", None),
+            (&known_broken, "version 1 cannot resume", Some("1")),
+        ] {
+            let found = select(
+                SelectionRequest {
+                    explicit: Some(explicit),
+                    ..request(temp.path(), &dirs)
+                },
+                || -> Result<Option<PrivateCandidate<()>>, String> {
+                    panic!("an explicit path never reads install state")
+                },
+                async |path| {
+                    calls.borrow_mut().push(path.to_owned());
+                    if path == broken {
+                        Err("explicit probe deadline".into())
+                    } else {
+                        Ok("1".into())
+                    }
+                },
+                label,
+            )
+            .await;
+            assert_eq!(found.error_code(), Some("harness_broken"));
+            let Selection::Broken(failure) = found else {
+                unreachable!()
+            };
+            assert_eq!(failure.source, Source::Config);
+            assert_eq!(failure.path.as_deref(), Some(explicit.as_path()));
+            assert!(failure.reason().contains(reason), "{}", failure.reason());
+            match failure.kind {
+                FailureKind::KnownBroken {
+                    version: actual, ..
+                } => assert_eq!(Some(actual.as_str()), version),
+                FailureKind::Failed(_) => assert!(version.is_none()),
+            }
+        }
+        assert_eq!(calls.into_inner(), [broken, known_broken]);
+    }
+
+    #[tokio::test]
+    async fn discovery_an_explicit_winner_never_checks_personal_or_private_copies() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().join("person")];
+        file(&dirs[0], CLAUDE);
+        let explicit = file(temp.path(), "explicit");
+        let found = select(
+            SelectionRequest {
+                explicit: Some(&explicit),
+                ..request(temp.path(), &dirs)
+            },
+            || -> Result<Option<PrivateCandidate<()>>, String> {
+                panic!("an explicit path never reads install state")
+            },
+            async |path| {
+                assert_eq!(path, explicit);
+                Ok(GOOD.into())
+            },
+            label,
+        )
+        .await;
+        assert_eq!(
+            found,
+            Selection::Ready(Selected {
+                source: Source::Config,
+                path: explicit,
+                version: GOOD.into(),
+                label: Label::Verified,
+                guard: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_the_first_personal_failure_if_nothing_is_usable() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().join("first"), temp.path().join("second")];
+        let first = file(&dirs[0], CLAUDE);
+        let second = file(&dirs[1], CLAUDE);
+        let calls = RefCell::new(Vec::new());
+        let private_read = Cell::new(false);
+        let found = select(
+            request(temp.path(), &dirs),
+            || -> Result<Option<PrivateCandidate<()>>, String> {
+                assert_eq!(*calls.borrow(), [first.clone(), second.clone()]);
+                private_read.set(true);
+                Err("install_state_damaged: record is unreadable".into())
+            },
+            async |path| {
+                calls.borrow_mut().push(path.to_owned());
+                if path == first {
+                    Ok("1".into())
+                } else {
+                    Err("second probe failed".into())
+                }
+            },
+            label,
+        )
+        .await;
+        assert!(private_read.get());
+        assert_eq!(found.error_code(), Some("harness_broken"));
+        assert_eq!(
+            found,
+            Selection::Broken(Failure {
+                source: Source::Person,
+                path: Some(first),
+                kind: FailureKind::KnownBroken {
+                    version: "1".into(),
+                    reason: "version 1 cannot resume"
+                },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_distinguishes_absence_from_damage_and_a_dangling_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().join("empty"), temp.path().join("missing")];
+        let entry = dirs[0].join(CLAUDE);
+        fs::create_dir_all(&entry).unwrap();
+        let never = async |_: &Path| panic!("no candidate should be probed");
+        let found = select(request(temp.path(), &dirs), absent, never, label).await;
+        assert_eq!(found.error_code(), Some("harness_not_installed"));
+
+        let damage = "install_state_damaged: invalid selected record";
+        let found = select(
+            request(temp.path(), &dirs),
+            || -> Result<Option<PrivateCandidate<()>>, String> { Err(damage.into()) },
+            never,
+            label,
+        )
+        .await;
+        assert_eq!(
+            found,
+            Selection::Broken(failed(Source::Thalamus, None, damage.into()))
+        );
+
+        fs::remove_dir(&entry).unwrap();
+        symlink(temp.path().join("gone"), &entry).unwrap();
+        let found = select(request(temp.path(), &dirs), absent, never, label).await;
+        let Selection::Broken(failure) = found else {
+            panic!("a dangling copy is broken: {found:?}")
+        };
+        assert!(failure.reason().contains(CLAUDE));
+        assert_eq!(failure.path, Some(entry));
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_managed_spellings_and_symlink_routes_out_of_the_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let version_dir = root.join("harnesses/claude-code/3.4.5/package");
+        let person = file(&temp.path().join("person"), CLAUDE);
+        fs::create_dir_all(&version_dir).unwrap();
+        let managed_entry = version_dir.join(CLAUDE);
+        symlink(&person, &managed_entry).unwrap();
+        let path_alias = temp.path().join("path-alias");
+        symlink(&version_dir, &path_alias).unwrap();
+        let entry_alias = temp.path().join("entry-alias");
+        fs::create_dir(&entry_alias).unwrap();
+        symlink(&managed_entry, entry_alias.join(CLAUDE)).unwrap();
+        let dirs = [version_dir, path_alias, entry_alias];
+        let private_record = || -> Result<Option<PrivateCandidate<()>>, String> {
+            Ok(Some(PrivateCandidate {
+                version: GOOD.into(),
+                entry: format!("package/{CLAUDE}").into(),
+                guard: None,
+            }))
+        };
+        let never = async |path: &Path| panic!("must never probe {}", path.display());
+        let found = select(request(&root, &dirs), absent, never, label).await;
+        assert_eq!(found, Selection::NotInstalled);
+        let found = select(request(&root, &dirs), private_record, never, label).await;
+        let Selection::Broken(failure) = found else {
+            panic!("unsafe private copy: {found:?}")
+        };
+        assert_eq!(failure.source, Source::Thalamus);
+        assert_eq!(failure.path.as_deref(), Some(managed_entry.as_path()));
+        assert!(failure.reason().contains("without symlinks"));
+
+        for dir in &dirs {
+            let explicit = dir.join(CLAUDE);
+            let found = select(
+                SelectionRequest {
+                    explicit: Some(&explicit),
+                    ..request(&root, &dirs)
+                },
+                absent,
+                never,
+                label,
+            )
+            .await;
+            let Selection::Broken(failure) = found else {
+                panic!("explicit path entered storage: {found:?}")
+            };
+            assert_eq!(failure.source, Source::Config);
+            assert!(failure.reason().contains("managed storage"));
+        }
+
+        // When the final file is itself in storage, an outside link is not personal either.
+        fs::remove_file(&managed_entry).unwrap();
+        fs::write(&managed_entry, "private fixture").unwrap();
+        let found = select(request(&root, &dirs[2..]), absent, never, label).await;
+        assert_eq!(found, Selection::NotInstalled);
+    }
+
+    #[tokio::test]
+    async fn discovery_checks_each_private_directory_component_and_relative_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let outside = temp.path().join("outside");
+        let outside_bin = file(&outside, CLAUDE);
+        fs::create_dir(&root).unwrap();
+        let full = root.join("harnesses/claude-code/3.4.5/package");
+        let never = async |path: &Path| panic!("unsafe path probed: {}", path.display());
+
+        for dir in [
+            root.join("harnesses"),
+            root.join("harnesses/claude-code"),
+            root.join("harnesses/claude-code/3.4.5"),
+            full.clone(),
+        ] {
+            symlink(&outside, &dir).unwrap();
+            let found = select(
+                request(&root, &[]),
+                || Ok(Some(private(None::<()>))),
+                never,
+                label,
+            )
+            .await;
+            let Selection::Broken(failure) = found else {
+                panic!("unsafe parent {dir:?}: {found:?}")
+            };
+            assert!(
+                failure.reason().contains("without symlinks"),
+                "{}",
+                failure.reason()
+            );
+            fs::remove_file(&dir).unwrap();
+            fs::create_dir(&dir).unwrap();
+        }
+        for (version, entry) in [
+            ("extra/3.4.5", PathBuf::from(CLAUDE)),
+            (GOOD, outside_bin.clone()),
+            (GOOD, PathBuf::from("../claude.exe")),
+            (GOOD, PathBuf::from("package/C:claude.exe")),
+            (GOOD, PathBuf::from("package/.. /claude.exe")),
+        ] {
+            let found = select(
+                request(&root, &[]),
+                || {
+                    Ok(Some(PrivateCandidate {
+                        version: version.into(),
+                        entry,
+                        guard: None::<()>,
+                    }))
+                },
+                never,
+                label,
+            )
+            .await;
+            let Selection::Broken(failure) = found else {
+                panic!("invalid record: {found:?}")
+            };
+            assert!(failure.reason().starts_with("unsafe private"));
+        }
+
+        fs::remove_dir_all(root.join("harnesses")).unwrap();
+        symlink(&outside, root.join("harnesses")).unwrap();
+        let dirs = [outside];
+        let found = select(
+            request(&root, &dirs),
+            || -> Result<Option<PrivateCandidate<()>>, String> {
+                panic!("the independent PATH winner must bypass private state")
+            },
+            async |path| {
+                assert_eq!(path, outside_bin);
+                Ok(GOOD.into())
+            },
+            label,
+        )
+        .await;
+        assert!(matches!(
+            found,
+            Selection::Ready(Selected {
+                source: Source::Person,
+                ..
+            })
+        ));
+    }
+
+    fn private<G>(guard: Option<G>) -> PrivateCandidate<G> {
+        PrivateCandidate {
+            version: GOOD.into(),
+            entry: format!("package/{CLAUDE}").into(),
+            guard,
+        }
+    }
+
+    #[derive(Debug)]
+    struct Pin<'a>(&'a Cell<bool>);
+
+    impl Drop for Pin<'_> {
+        fn drop(&mut self) {
+            assert!(self.0.replace(false), "pin should have been held");
+        }
+    }
+
+    fn pin(active: &Cell<bool>) -> Pin<'_> {
+        assert!(!active.replace(true), "pin is already held");
+        Pin(active)
+    }
+
+    #[tokio::test]
+    async fn discovery_skips_known_broken_personal_copy_and_retains_the_private_winners_pin() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dirs = [root.join("person")];
+        let person = file(&dirs[0], CLAUDE);
+        let installed = file(&root.join("harnesses/claude-code/3.4.5/package"), CLAUDE);
+        let pinned = Cell::new(false);
+        let found = select(
+            SelectionRequest {
+                mode: SelectionMode::Launch,
+                ..request(root, &dirs)
+            },
+            || Ok(Some(private(Some(pin(&pinned))))),
+            async |path| {
+                if path == person {
+                    assert!(
+                        !pinned.get(),
+                        "private pin should be taken only when reached"
+                    );
+                    Ok("1".into())
+                } else {
+                    assert_eq!(path, installed);
+                    assert!(pinned.get(), "private probe requires the pin");
+                    Ok(GOOD.into())
+                }
+            },
+            label,
+        )
+        .await;
+        let Selection::Ready(winner) = found else {
+            panic!("expected a private winner: {found:?}")
+        };
+        assert_eq!(winner.source, Source::Thalamus);
+        assert_eq!(winner.path, installed);
+        assert_eq!(winner.label, Label::Verified);
+        assert!(winner.guard.is_some() && pinned.get());
+        drop(winner);
+        assert!(!pinned.get());
+    }
+
+    #[tokio::test]
+    async fn discovery_status_may_probe_without_a_pin_but_launch_may_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let installed = file(&root.join("harnesses/claude-code/3.4.5/package"), CLAUDE);
+        let record = || Ok(Some(private(None::<()>)));
+        let found = select(
+            request(root, &[]),
+            record,
+            async |path| {
+                assert_eq!(path, installed);
+                Ok(GOOD.into())
+            },
+            label,
+        )
+        .await;
+        assert!(matches!(
+            found,
+            Selection::Ready(Selected {
+                source: Source::Thalamus,
+                guard: None,
+                ..
+            })
+        ));
+
+        let found = select(
+            SelectionRequest {
+                mode: SelectionMode::Launch,
+                ..request(root, &[])
+            },
+            record,
+            async |_| panic!("private launch probed without a pin"),
+            label,
+        )
+        .await;
+        let Selection::Broken(failure) = found else {
+            panic!("pinless private launch: {found:?}")
+        };
+        assert!(failure.reason().contains("requires a version pin"));
+    }
+
+    #[tokio::test]
+    async fn discovery_drops_the_private_pin_on_rejection_or_probe_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        file(&root.join("harnesses/claude-code/3.4.5/package"), CLAUDE);
+        let pinned = Cell::new(false);
+        let launch = || SelectionRequest {
+            mode: SelectionMode::Launch,
+            ..request(root, &[])
+        };
+        let record = || Ok(Some(private(Some(pin(&pinned)))));
+        let found = select(launch(), record, async |_| Ok("1".into()), label).await;
+        let Selection::Broken(failure) = found else {
+            panic!("known broken private copy: {found:?}")
+        };
+        assert_eq!(failure.reason(), "version 1 cannot resume");
+        assert!(!pinned.get());
+
+        let mut selection = Box::pin(select(launch(), record, async |_| pending().await, label));
+        poll_fn(|cx| {
+            assert!(selection.as_mut().poll(cx).is_pending());
+            assert!(pinned.get(), "the pin must be held during a pending probe");
+            Poll::Ready(())
+        })
+        .await;
+        drop(selection);
+        assert!(!pinned.get());
+    }
+}

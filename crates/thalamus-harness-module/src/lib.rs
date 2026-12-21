@@ -56,6 +56,7 @@ pub use settings::user_path;
 pub(crate) mod drain;
 pub use thalamus_harness_runner::engram_catalog;
 pub(crate) mod fact_events;
+pub mod harness_discovery;
 pub mod harness_move_command;
 pub mod harness_versions;
 pub(crate) use thalamus_harness_runner::head_tools;
