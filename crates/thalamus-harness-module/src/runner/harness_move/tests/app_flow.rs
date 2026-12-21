@@ -1000,7 +1000,94 @@ async fn app_harness_move_broca_source_map_matches_fold_and_drop_sample() {
 }
 
 #[tokio::test]
-async fn app_harness_move_broca_refuses_a_user_tail_without_releasing_the_hold() {
+async fn app_harness_move_broca_preserves_a_user_turn_that_failed_before_the_reply() {
+    thalamus_harness_runner::test_seams::switch_on();
+    // The stand-in cannot serve the compaction hook on a second real send.
+    // Attach the move provider only once both turns have drained.
+    let direction = Direction::ToClaude;
+    let f = crate::runner::stand_in::fixture_for_harness_move(
+        direction.source().unwrap(),
+        direction.target(),
+    );
+    let (f, owner, mut request) = source_with_fixture(direction, false, f, false).await;
+    f.runner.set_harness_move_root(f._dir.path().to_path_buf());
+    let reference = &request.session_ref;
+    let sent = f
+        .call(&owner, "session.send", send("Unanswered", "second"))
+        .await
+        .unwrap();
+    f.handover_finished(reference).await;
+    f.observe(reference).await;
+    let session = f.runner.session(reference).unwrap().unwrap();
+    let mid = f
+        .runner
+        .store
+        .read(reference, |tx| tx.entry_catalog(&session.lineage))
+        .unwrap()
+        .last_mid
+        .unwrap();
+    assert_ne!(Some(&mid), request.through_mid.as_ref());
+    request.through_mid = Some(mid.clone());
+    request.to = broca::HARNESS.into();
+    request.session_name = None;
+    freeze(&f, &owner, true, "").await;
+    assert_eq!(
+        call(&f, &owner, TRANSLATE, params(&request), "")
+            .await
+            .unwrap_err()
+            .code,
+        "session_busy"
+    );
+
+    // The host stored the prompt, then failed before writing any reply.
+    crate::opencode2::driver::hold_up_run(&f.runner, reference);
+    f.host.stop_turn(&f.host.only());
+    let status = f
+        .call(&owner, "run.status", json!({"run_id":sent["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error", "{status}");
+    let mut source = f.runner.session(reference).unwrap().unwrap();
+    source.compaction = Some(fake_compaction());
+    f.runner
+        .store
+        .write(reference, |tx| tx.put_session(&source, f.runner.now()))
+        .unwrap();
+    freeze(&f, &owner, false, "").await;
+    let answer = call(&f, &owner, TRANSLATE, params(&request), "")
+        .await
+        .unwrap();
+    let read = |key: &str| std::fs::read(answer[key]["path"].as_str().unwrap()).unwrap();
+    let raw = read("source");
+    let map = read("source_map");
+    let native: Value = serde_json::from_slice(&raw).unwrap();
+    let mapped: Value = serde_json::from_slice(&map).unwrap();
+    let rows = native["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2]["id"], mid);
+    assert_eq!(rows[2]["type"], "user");
+    assert_eq!(rows[2]["text"], "Unanswered");
+    assert_eq!(mapped["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        mapped["rows"][2],
+        json!({"source_entry":3,"id":mid,"source_mid":mid})
+    );
+    assert_eq!(
+        call(&f, &owner, TRANSLATE, params(&request), "")
+            .await
+            .unwrap(),
+        answer
+    );
+    record_broca_file("settled-user-opencode2-export.json", &raw);
+    record_broca_file("settled-user-source-map.json", &map);
+    assert_eq!(
+        call(&f, &owner, ABORT, json!({}), "").await.unwrap(),
+        json!({"aborted":true})
+    );
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_refuses_an_unattributed_user_tail_without_releasing_the_hold() {
     let (f, owner, mut request) = app_source(false).await;
     f.host.push(
         json!({"id":"m_next_user","type":"user","time":{"created":1000},"text":"Unanswered"}),

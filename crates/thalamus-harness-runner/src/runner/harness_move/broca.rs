@@ -1,7 +1,10 @@
 //! Export the held source; Model Runner owns import and the sealed move list.
 
 use super::{mapping::Source, *};
-use crate::runner::export::{self, ExportFile};
+use crate::runner::{
+    export::{self, ExportFile},
+    RunRecord, SendRecord, SendState,
+};
 use rusqlite::{params, OptionalExtension};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -358,6 +361,7 @@ impl Runner {
                 &raw,
                 &index,
                 source,
+                self.settled_prompt(reference, &head)?,
                 &methods,
                 &mut BufWriter::new(Writer(&mut export_file)),
                 &mut BufWriter::new(Writer(&mut map_file)),
@@ -448,6 +452,55 @@ impl Runner {
             // Model Runner assigns the first imported part this number plus one.
             "tag_floor": tag_floor,
         }))
+    }
+
+    /// A failed model request can leave the prompt as the last stored message.
+    /// Idleness alone does not prove that the runner delivered that particular
+    /// prompt. Bind it to the ended turn and its original delivery receipt.
+    fn settled_prompt<'a>(
+        &self,
+        reference: &str,
+        head: &'a Head,
+    ) -> Result<Option<&'a str>, Refusal> {
+        let Some(mid) = head.newest.as_deref() else {
+            return Ok(None);
+        };
+        let lineage = &head.session.lineage;
+        self.store
+            .snapshot(reference, |tx| {
+                let Some(entry) = tx.entry_index_by_mid(lineage, mid)? else {
+                    return Ok(None);
+                };
+                if entry.role != "user" || entry.origin != "host" {
+                    return Ok(None);
+                }
+                let Some(id) = entry.run_id else {
+                    return Ok(None);
+                };
+                let Some(run) = tx.run_summary::<RunRecord>(&id)? else {
+                    return Ok(None);
+                };
+                if run.lineage != *lineage
+                    || run.run_id != id
+                    || !run.terminal()
+                    || run.ended_at.is_none()
+                    || run.start_message.as_deref() != Some(mid)
+                {
+                    return Ok(None);
+                }
+                let Some(send) = tx.send::<SendRecord>(&run.send_id)? else {
+                    return Ok(None);
+                };
+                let landed = send.state == SendState::Accepted
+                    && send.lineage == *lineage
+                    && send.run_id == id
+                    && send.send_id == run.send_id
+                    && send.delivered.is_some_and(|receipt| {
+                        receipt.r#as == "turn" && receipt.r#ref.as_deref() == Some(id.as_str())
+                    });
+                Ok(landed.then_some(mid))
+            })
+            .map_err(Into::into)
     }
 
     fn extend_broca_numbers(
@@ -600,6 +653,7 @@ fn native_projection(
     raw: &[u8],
     index: &[Source],
     source: Value,
+    settled_prompt: Option<&str>,
     methods: &BTreeMap<String, crate::runner::reply_method::ReplyMethod>,
     export: &mut impl Write,
     map: &mut impl Write,
@@ -673,7 +727,12 @@ fn native_projection(
                 None,
             ));
         }
-        if kept.len() >= 2 && tail["type"] == "assistant" && has_text(content) {
+        let prompt = tail["type"] == "user"
+            && settled_prompt.is_some_and(|mid| tail["id"] == mid)
+            && tail["text"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty());
+        if kept.len() >= 2 && (prompt || (tail["type"] == "assistant" && has_text(content))) {
             let rows = index
                 .iter()
                 .filter(|row| matched.contains(row.mid.as_str()))
@@ -696,7 +755,7 @@ fn native_projection(
     }
     Err(Refusal::new(
         "harness_move_newest_not_standalone",
-        "the newest message must map to a standalone assistant entry after a nonempty cut",
+        "the newest message must be a standalone answer or a delivered prompt from a finished turn after a nonempty cut",
         None,
     ))
 }
@@ -750,6 +809,7 @@ mod tests {
                 raw.as_bytes(),
                 &index,
                 json!({"harness":"opencode2","session":"s"}),
+                None,
                 &BTreeMap::new(),
                 &mut export,
                 &mut map,
@@ -820,6 +880,7 @@ mod tests {
             raw.as_bytes(),
             &index,
             json!({"harness":"opencode2","session":"s"}),
+            None,
             &BTreeMap::new(),
             &mut export,
             &mut map,
@@ -858,6 +919,7 @@ mod tests {
             raw.as_bytes(),
             &index,
             json!({"harness":"opencode2","session":"s"}),
+            None,
             &BTreeMap::new(),
             &mut Vec::new(),
             &mut Vec::new(),
