@@ -23,30 +23,47 @@ require_clean_source
 say "building at $revision"
 platform=$(uname -s)
 build_dir=target/release
+suffix=
 # The crate's build script reads the revision and tree state from Git itself.
-if [[ "$platform" == Linux ]]; then
-  arch=$(uname -m)
-  case "$arch" in
-    x86_64|aarch64) ;;
-    *) die "unsupported Linux architecture: $arch" ;;
-  esac
-  target="$arch-unknown-linux-gnu"
-  CARGO_TARGET_DIR=target cargo zigbuild --release --locked --target "$target.2.28" --no-default-features \
-    -p thalamus-harness-module --bin ck-thalamus-harness
-  build_dir="target/$target/release"
-else
-  CARGO_TARGET_DIR=target cargo build --locked --release --no-default-features \
-    -p thalamus-harness-module --bin ck-thalamus-harness
-fi
+case "$platform" in
+  Linux)
+    arch=$(uname -m)
+    case "$arch" in
+      x86_64|aarch64) ;;
+      *) die "unsupported Linux architecture: $arch" ;;
+    esac
+    target="$arch-unknown-linux-gnu"
+    CARGO_TARGET_DIR=target cargo zigbuild --release --locked --target "$target.2.28" --no-default-features \
+      -p thalamus-harness-module --bin ck-thalamus-harness
+    build_dir="target/$target/release"
+    ;;
+  MINGW*|MSYS*|CYGWIN*)
+    case "${RELEASE_TARGET:-}" in
+      windows-x64) target=x86_64-pc-windows-msvc ;;
+      windows-arm64) target=aarch64-pc-windows-msvc ;;
+      *) die 'set RELEASE_TARGET to windows-x64 or windows-arm64' ;;
+    esac
+    # Apply the static CRT to target crates, not host build scripts or proc macros.
+    # Encoded flags take precedence over a runner's RUSTFLAGS or Cargo config.
+    CARGO_TARGET_DIR=target CARGO_ENCODED_RUSTFLAGS=-Ctarget-feature=+crt-static \
+      cargo build --release --locked --target "$target" --no-default-features \
+      -p thalamus-harness-module --bin ck-thalamus-harness
+    build_dir="target/$target/release"
+    suffix=.exe
+    ;;
+  *)
+    CARGO_TARGET_DIR=target cargo build --locked --release --no-default-features \
+      -p thalamus-harness-module --bin ck-thalamus-harness
+    ;;
+esac
 require_clean_source
 
+built="$build_dir/ck-thalamus-harness$suffix"
+if [[ "$suffix" == .exe ]]; then
+  python scripts/release/check_windows_pe.py "$RELEASE_TARGET" "$built"
+fi
 check_release_binaries "$build_dir"
 
-suffix=
-case "$platform" in
-  MINGW*|MSYS*|CYGWIN*) suffix=.exe ;;
-esac
-built="$build_dir/ck-thalamus-harness$suffix"
 # Keep production process names for installed binaries. The probe runs the
 # built bytes under a development name and exits without launching the module.
 probe_dir=$(mktemp -d)

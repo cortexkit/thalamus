@@ -14,6 +14,11 @@ import tarfile
 import tempfile
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 
+if __package__:
+    from . import check_windows_pe
+else:
+    import check_windows_pe
+
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = "ck-thalamus-harness"
@@ -30,9 +35,9 @@ VENDOR = "vendor/compaction-view"
 HOST_ENTRY_POINTS = (f"{OPENCODE}/index.ts", f"{OPENCODE}/loader/index.ts",
                      f"{PI}/index.ts", f"{PI}/loader/index.ts", f"{CLAUDE}/hooks/thalamus.mjs")
 WASM_LOADERS = (f"{OPENCODE}/{VENDOR}/index.mjs", f"{PI}/{VENDOR}/index.mjs")
+WASM_BINARIES = {f"{root}/{VENDOR}/compaction_view.wasm" for root in (OPENCODE, PI)}
 REQUIRED_HOST_FILES = {
-    *HOST_ENTRY_POINTS, *WASM_LOADERS,
-    f"{OPENCODE}/{VENDOR}/compaction_view.wasm", f"{PI}/{VENDOR}/compaction_view.wasm",
+    *HOST_ENTRY_POINTS, *WASM_LOADERS, *WASM_BINARIES,
     f"{CLAUDE}/.claude-plugin/plugin.json", f"{CLAUDE}/hooks/hooks.json",
 }
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -127,7 +132,40 @@ def archive_members(archive, target, files):
             raise ValueError(f"{archive.filename}: {binary} must be a nonempty executable")
         if entry.filename in REQUIRED_HOST_FILES and not entry.file_size:
             raise ValueError(f"{archive.filename}: {entry.filename} must be nonempty")
+    if target.startswith("windows-"):
+        for entry in entries:
+            check_windows_member(archive, target, entry)
     return entries
+
+
+def check_windows_member(archive, target, entry):
+    label = f"{archive.filename}: {entry.filename}"
+    suffix = PurePosixPath(entry.filename).suffix.lower()
+    if suffix in check_windows_pe.PE_SUFFIXES:
+        if suffix == ".dll":
+            try:
+                check_windows_pe.check_runtime_name(entry.filename)
+            except ValueError as error:
+                raise ValueError(f"{label}: {error}") from error
+        check_windows_pe.inspect_image(archive.read(entry), target, label)
+        return
+
+    # Native files may live anywhere in the ZIP. The other shipped members are
+    # UTF-8 host files and two known Wasm modules, not arbitrary containers.
+    data = archive.read(entry)
+    try:
+        check_windows_pe.reject_embedded_pe(data)
+        if entry.filename in WASM_BINARIES:
+            if not data.startswith(b"\0asm\x01\0\0\0"):
+                raise ValueError("expected a WebAssembly module")
+        elif suffix in {".ts", ".mts", ".mjs", ".md", ".json", ".lock"}:
+            data.decode("utf-8")
+            if re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", data):
+                raise ValueError("expected text, not a binary container")
+        else:
+            raise ValueError("unsupported Windows release member type")
+    except ValueError as error:
+        raise ValueError(f"{label}: {error}") from error
 
 
 def probe_host_files(scratch):
