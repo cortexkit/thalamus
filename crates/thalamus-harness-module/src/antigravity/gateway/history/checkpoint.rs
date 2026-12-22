@@ -136,6 +136,9 @@ mod tests;
 const STOPPED_CALL: &str = "Tool execution was canceled";
 
 fn append(items: &mut Vec<Value>, mut body: Value) -> Result<(), String> {
+    if history::thrown_away(&body) {
+        return Ok(());
+    }
     let mut content = body["parts"].take();
     let parts = content.as_array_mut().ok_or("stored step has no parts")?;
     match body["kind"].as_str() {

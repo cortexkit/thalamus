@@ -420,6 +420,15 @@ pub(super) fn written(body: &Value) -> bool {
         .is_some_and(|status| FINAL.contains(&status))
 }
 
+/// Whether the step is a reply the agent threw away: it ran past the output limit, failed or
+/// was stopped before it ended. The agent stores such a reply and never sends it again.
+pub(super) fn thrown_away(body: &Value) -> bool {
+    body["kind"] == "model"
+        && body["status"].as_u64().is_some_and(|status| {
+            [STEP_INVALID, STEP_CANCELED, STEP_ERROR, STEP_INTERRUPTED].contains(&status)
+        })
+}
+
 pub(super) fn finished_turn(body: &Value) -> bool {
     body["kind"] == "model"
         && body["status"] == STEP_DONE
