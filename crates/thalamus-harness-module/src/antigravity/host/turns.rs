@@ -563,6 +563,8 @@ impl AntigravityHost {
             runner
                 .batch_read_at(&session.reference, batch, mark)
                 .await?;
+            // The compaction provider hears of a chat's new messages only from here.
+            runner.compaction_wrote(&session.reference);
             if let Some(turn) = turn.as_ref().filter(|_| !tool_steps.is_empty()) {
                 // Once the assistant message is indexed, the subscription can read
                 // the call's name and arguments from it even if ACP was early.

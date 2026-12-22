@@ -96,8 +96,10 @@ async fn real_antigravity_reports_each_step_and_the_prompt_size_of_the_newest() 
         }
 
         // The notice that tells the provider of the newest reply carries the size.
+        let reference = binding.session_ref().unwrap();
         let conditions = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
+                module.runner.drain_compaction_notices(&reference).await;
                 let newest = mc
                     .calls_to("compaction.notice")
                     .last()

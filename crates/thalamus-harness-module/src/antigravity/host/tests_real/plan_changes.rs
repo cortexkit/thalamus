@@ -39,20 +39,21 @@ struct Forwarded {
     descriptions: std::collections::BTreeMap<String, String>,
 }
 
-/// `item` without what the agent writes anew for another model: the model's name in the
-/// note about it in an earlier prompt, and the signatures of the replies the other model
-/// gave.
+/// `item` without what the agent writes anew for another model: the note in an earlier
+/// prompt that names the model it was sent under, and the signatures of the replies
+/// another model gave.
 fn without_model(item: &str) -> String {
-    const NOTE: &str = "`Model Selection` from ";
     let mut item: Value = serde_json::from_str(item).unwrap();
     for part in item["parts"].as_array_mut().unwrap() {
         part.as_object_mut().unwrap().remove("thoughtSignature");
-        let Some((before, note)) = part["text"].as_str().and_then(|text| text.split_once(NOTE))
+        let Some((before, note)) = part["text"]
+            .as_str()
+            .and_then(|text| text.split_once("\n<USER_SETTINGS_CHANGE>"))
         else {
             continue;
         };
-        let (_, after) = note.split_once(". No need to comment").unwrap();
-        part["text"] = json!(format!("{before}{NOTE}{after}"));
+        let (_, after) = note.split_once("</USER_SETTINGS_CHANGE>").unwrap();
+        part["text"] = json!(format!("{before}{after}"));
     }
     item.to_string()
 }
