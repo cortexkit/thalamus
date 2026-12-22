@@ -10,7 +10,8 @@ use super::*;
 use crate::harness_versions::{
     high_water::{CACHE_FILE, HIGH_WATER_FILE},
     list_tests::{
-        active, boot, envelope, expired, files, now, product_seq, trust, BUNDLE, BUNDLE_DIGEST,
+        active, boot, data_dir, envelope, expired, files, now, product_seq, trust, BUNDLE,
+        BUNDLE_DIGEST,
     },
     Harness,
 };
@@ -160,7 +161,7 @@ fn endpoints_require_literal_loopback_with_http_or_https() {
 
 #[tokio::test]
 async fn not_modified_rechecks_latest_freshness_and_key_state_without_writes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let key = Arc::new(active());
     let context = Arc::new(Mutex::new((key.clone(), now())));
     let snapshot = context.clone();
@@ -216,7 +217,7 @@ async fn not_modified_rechecks_latest_freshness_and_key_state_without_writes() {
 
 #[tokio::test]
 async fn recovery_fetches_unconditionally_and_only_accepts_the_floor_digest() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let trust = active();
     let mut list = boot(dir.path(), &trust);
     let seq_two = product_seq("2");
@@ -298,7 +299,7 @@ async fn oversized_response_is_refused_before_it_is_read_to_its_end() {
 
 #[tokio::test]
 async fn damaged_high_water_refuses_the_valid_response() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let trust = active();
     let client = local_client(boot(dir.path(), &trust), trust);
     fs::write(dir.path().join(HIGH_WATER_FILE), b"damaged").unwrap();
@@ -317,7 +318,7 @@ async fn damaged_high_water_refuses_the_valid_response() {
 
 #[tokio::test(start_paused = true)]
 async fn refresh_is_opt_in_deadline_bounded_and_does_not_block_local_reads() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let trust = active();
     let state = ListState::open(dir.path(), Some(&trust), now(), None);
     let mut client = local_client(state, trust);
@@ -452,7 +453,7 @@ async fn https_starts_with_tls_and_does_not_fall_back_to_http() {
 }
 
 async fn check_redirect_refusals() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let trust = active();
     let client = local_client(boot(dir.path(), &trust), trust);
     let before = files(dir.path());
@@ -483,7 +484,7 @@ async fn check_redirect_refusals() {
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_cancels_the_active_request_and_joins_the_worker() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let trust = active();
     let mut client = local_client(boot(dir.path(), &trust), trust);
     let before = files(dir.path());

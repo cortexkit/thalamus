@@ -175,6 +175,10 @@ impl SearchEnvironment {
 impl StatusReader {
     /// Management starts without a trust source, bundled list, or refresh endpoint.
     pub(crate) fn unconfigured(root: PathBuf) -> Self {
+        // The way to the data folder may lead through links, such as `/home` on some Linux
+        // systems. They are resolved here, once; below it the installer refuses any link.
+        #[cfg(unix)]
+        let root = root.canonicalize().unwrap_or(root);
         let list = ListState::open(&root, None, Timestamp::now(), None);
         let list = Arc::new(ListClient::new(list, || (None, Timestamp::now())));
         Self::new(root.clone(), InstallStore::new(root), list)

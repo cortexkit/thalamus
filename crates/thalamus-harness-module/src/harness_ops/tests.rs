@@ -587,3 +587,23 @@ async fn status_rows_overlay_antigravity_install_jobs() {
     assert_eq!(failed["received_bytes"], 0);
     assert!(!failed["reason"].as_str().unwrap().is_empty());
 }
+
+/// `/home` is a link on some Linux systems, and a data folder may have been moved to
+/// another disk: the way to it may lead through links.
+#[tokio::test]
+async fn a_data_folder_behind_a_link_is_read_like_any_other() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().canonicalize().unwrap().join("moved");
+    let folder = real.join("thalamus-harness");
+    fs::create_dir_all(&folder).unwrap();
+    symlink(&real, temp.path().join("home")).unwrap();
+    // What an earlier start of the module left there.
+    fixture::boot(&folder, &fixture::active());
+
+    let reader = StatusReader::unconfigured(temp.path().join("home/thalamus-harness"));
+    assert_eq!(reader.root, folder);
+    assert!(reader
+        .list
+        .read(|state, trust, now| state.revalidate(trust, now).is_ok()));
+    assert_eq!(reader.store.job_state(Harness::ClaudeCode).unwrap(), None);
+}

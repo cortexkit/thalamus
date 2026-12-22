@@ -108,6 +108,12 @@ fn invalid_signature() -> Vec<u8> {
     serde_json::to_vec(&wire).unwrap()
 }
 
+/// A module data folder. macOS's temporary folder lies behind a link, which the list's files
+/// are never read through.
+pub(super) fn data_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 pub(super) fn boot(dir: &Path, trust: &VerifiedKeyList) -> ListState {
     ListState::open(dir, Some(trust), now(), Some(BUNDLE))
 }
@@ -138,7 +144,7 @@ fn reject(list: &mut ListState, bytes: &[u8], trust: Option<&VerifiedKeyList>, w
 
 #[test]
 fn bundled_list_starts_offline_and_persists_exact_document_digest() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let trust = active();
     let list = boot(dir.path(), &trust);
     assert_eq!(list.held_seq(), Some(1));
@@ -164,7 +170,7 @@ fn bundled_list_starts_offline_and_persists_exact_document_digest() {
 
 #[test]
 fn malformed_outer_envelopes_never_replace_the_cache_or_high_water() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let trust = active();
     let mut list = boot(dir.path(), &trust);
     let before = files(dir.path());
@@ -189,7 +195,7 @@ fn malformed_outer_envelopes_never_replace_the_cache_or_high_water() {
 
 #[test]
 fn signature_and_purpose_are_checked_before_the_product_is_parsed() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let active = active();
     let wrong_purpose = trust("bot-policy", "active", None);
     let mut list = boot(dir.path(), &active);
@@ -232,7 +238,7 @@ fn signature_and_purpose_are_checked_before_the_product_is_parsed() {
 
 #[test]
 fn signed_invalid_documents_never_advance_or_replace_the_list() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let trust = active();
     let mut list = boot(dir.path(), &trust);
     let before = files(dir.path());
@@ -277,7 +283,7 @@ fn signed_invalid_documents_never_advance_or_replace_the_list() {
 #[test]
 fn restart_never_uses_older_or_conflicting_cache_or_bundle_and_can_recover() {
     let trust = active();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let mut list = boot(dir.path(), &trust);
     let newer = envelope(&product_seq("3"));
     let conflict = envelope(&format!("{} ", product_seq("3")));
@@ -329,7 +335,7 @@ fn list_use_rechecks_freshness_and_key_state_even_with_a_held_body() {
     let active = active();
     let closed = trust("harness-versions", "retired", None);
     let with_history = trust("harness-versions", "compromised", Some((1, BUNDLE_DIGEST)));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let list = boot(dir.path(), &active);
     assert_eq!(default(&list, &active, now()).as_deref(), Ok("2.1.10"));
     for (trust, time) in [
@@ -378,7 +384,7 @@ fn list_use_rechecks_freshness_and_key_state_even_with_a_held_body() {
 #[test]
 fn closed_key_requires_the_exact_granted_sequence_and_raw_signed_digest() {
     let with_history = trust("harness-versions", "retired", Some((1, BUNDLE_DIGEST)));
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let mut list = ListState::open(dir.path(), Some(&with_history), now(), None);
     let reserialized = serde_json::from_str::<Value>(&document())
         .unwrap()
@@ -435,7 +441,7 @@ fn damaged_high_water_is_never_repaired_and_install_gets_list_damaged() {
         br#"{"seq":1,"sha256":"invalid"}"#,
         br#"{"seq":0,"sha256":"6e8c11c9fed44e41ecde8cd99d978f2e21022bc3e0ce6f5b457a233a1613a476"}"#,
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = data_dir();
         let held = boot(dir.path(), &active);
         fs::write(dir.path().join(HIGH_WATER_FILE), damaged).unwrap();
         assert_eq!(
@@ -460,7 +466,7 @@ fn damaged_high_water_is_never_repaired_and_install_gets_list_damaged() {
         assert_eq!(files(dir.path()), (damaged.to_vec(), BUNDLE.to_vec()));
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     fs::create_dir(dir.path().join(HIGH_WATER_FILE)).unwrap();
     let unreadable = boot(dir.path(), &active);
     assert_eq!(
@@ -474,7 +480,7 @@ fn damaged_high_water_is_never_repaired_and_install_gets_list_damaged() {
 #[test]
 fn a_cache_write_failure_cannot_make_the_old_envelope_eligible() {
     let active = active();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let mut list = boot(dir.path(), &active);
     let new = envelope(&product_seq("2"));
     let cache = dir.path().join(CACHE_FILE);
@@ -524,7 +530,7 @@ fn rejected_lists_warn_with_the_reason() {
 
     let warnings = Warnings::default();
     let _capture = crate::test_tracing::enter(warnings.clone());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = data_dir();
     let trust = active();
     let mut list = boot(dir.path(), &trust);
     reject(
