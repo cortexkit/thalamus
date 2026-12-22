@@ -32,14 +32,11 @@ use crate::{
 const CC: Harness = Harness::ClaudeCode;
 const AG: Harness = Harness::Antigravity;
 const ENTRY: &str = "package/claude";
+const OLD_EXECUTABLE: &[u8] = b"#!/bin/sh\nif [ \"$1\" = --version ]; then echo '1 (Claude Code)'; else printf 'working version one'; fi\n";
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/harness-install"
 );
-
-fn name_key(name: &str) -> String {
-    name.to_ascii_lowercase()
-}
 
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -77,17 +74,20 @@ impl Rig {
     }
 
     fn old_selection(&self) {
+        self.select_old(OLD_EXECUTABLE);
+    }
+
+    fn select_old(&self, executable: &[u8]) {
         let old = target("1", String::new(), "tgz", ENTRY, b"old");
         let mut job = self.begin(CC, old.clone()).unwrap();
-        let package = job.create_stage(&name_key).unwrap().join("package");
+        let package = job.create_stage().unwrap().join("package");
         fs::create_dir(&package).unwrap();
         let binary = package.join("claude");
-        fs::write(&binary, b"#!/bin/sh\nprintf 'working version one'\n").unwrap();
+        fs::write(&binary, executable).unwrap();
         fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
-        job.record_placement(&name_key, || Ok(old.clone())).unwrap();
-        job.publish_placement(&name_key, || Ok(old.clone()))
-            .unwrap();
-        job.commit("1", OutgoingSelection::None, &name_key, || Ok(old))
+        job.record_placement(|| Ok(old.clone())).unwrap();
+        job.publish_placement().unwrap();
+        job.commit("1", OutgoingSelection::None, || Ok(old))
             .unwrap();
     }
 
@@ -143,12 +143,17 @@ async fn listener() -> TcpListener {
 
 async fn request(server: TcpListener) -> (TcpStream, String) {
     let (mut client, _) = server.accept().await.unwrap();
+    let head = request_head(&mut client).await;
+    (client, head)
+}
+
+async fn request_head(client: &mut TcpStream) -> String {
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {
         assert!(bytes.len() < 8192);
         bytes.push(client.read_u8().await.unwrap());
     }
-    (client, String::from_utf8(bytes).unwrap())
+    String::from_utf8(bytes).unwrap()
 }
 
 async fn serve(body: Vec<u8>) -> (String, tokio::task::JoinHandle<String>) {
@@ -256,49 +261,70 @@ impl Case {
 
 // Reuse the public RFC 8032 examples already used by the list-reader tests; these only
 // sign the synthetic loopback fixtures, so the real reader verifies the exact test list.
-fn sealed_list(
-    bodies: &BTreeMap<String, BTreeMap<String, Value>>,
-) -> (Timestamp, VerifiedKeyList, Vec<u8>) {
+fn fixture_signer() -> SigningKey {
+    SigningKey::from_bytes(b"\x4c\xcd\x08\x9b\x28\xff\x96\xda\x9d\xb6\xc3\x46\xec\x11\x4e\x0f\x5b\x8a\x31\x9f\x35\xab\xa6\x24\xda\x8c\xf6\xed\x4f\xb8\xa6\xfb")
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn signed(document: Value, domain: &[u8], key_id: &str, key: &SigningKey) -> Vec<u8> {
+    let document = document.to_string();
+    let bytes = [domain, &Sha256::digest(&document)].concat();
+    serde_json::to_vec(&json!({"document":document, "key_id":key_id, "signature":hex(&key.sign(&bytes).to_bytes())})).unwrap()
+}
+
+const ISSUED: &str = "2040-01-01T00:00:00Z";
+const EXPIRES: &str = "2040-01-02T00:00:00Z";
+
+fn fixture_trust(state: &str) -> VerifiedKeyList {
     let root = SigningKey::from_bytes(b"\x9d\x61\xb1\x9d\xef\xfd\x5a\x60\xba\x84\x4a\xf4\x92\xec\x2c\xc4\x44\x49\xc5\x69\x7b\x32\x69\x19\x70\x3b\xac\x03\x1c\xae\x7f\x60");
-    let signer = SigningKey::from_bytes(b"\x4c\xcd\x08\x9b\x28\xff\x96\xda\x9d\xb6\xc3\x46\xec\x11\x4e\x0f\x5b\x8a\x31\x9f\x35\xab\xa6\x24\xda\x8c\xf6\xed\x4f\xb8\xa6\xfb");
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let signed = |document: Value, domain: &[u8], key_id, key: &SigningKey| {
-        let document = document.to_string();
-        let bytes = [domain, &Sha256::digest(&document)].concat();
-        serde_json::to_vec(&json!({"document":document, "key_id":key_id, "signature":hex(&key.sign(&bytes).to_bytes())})).unwrap()
-    };
-    let now = "2040-01-01T00:00:00Z";
     let keys = signed(
         json!({
-            "format":"cortexkit-keys/v1", "seq":1, "issued_at":now,
-            "keys":[{"purpose":"harness-versions", "key_id":"3d4017c3e843895a", "state":"active",
-                "public_key":hex(signer.verifying_key().as_bytes())}]
+            "format":"cortexkit-keys/v1", "seq":1, "issued_at":ISSUED,
+            "keys":[{"purpose":"harness-versions", "key_id":"3d4017c3e843895a", "state":state,
+                "public_key":hex(fixture_signer().verifying_key().as_bytes())}]
         }),
         b"cortexkit-keys/v1\0",
         "fixture-root",
         &root,
     );
-    let trust = cortexkit_trust::verify(
+    cortexkit_trust::verify(
         &keys,
         &TrustRoot {
             key_id: "fixture-root".into(),
             public_key: root.verifying_key(),
         },
     )
-    .unwrap();
-    let harnesses: serde_json::Map<String, Value> = bodies.iter().map(|(harness, artifacts)| {
-        (harness.clone(), json!({"default":"2", "versions":[{"version":"2", "label":"verified", "artifacts":artifacts}]}))
-    }).collect();
-    let list = signed(
-        json!({"format":"harness-versions/v1", "seq":1, "issued_at":now,
-            "valid_until":"2040-01-02T00:00:00Z", "harnesses":harnesses
-        }),
+    .unwrap()
+}
+
+fn signed_list(seq: u64, harnesses: Value) -> Vec<u8> {
+    signed(
+        json!({"format":"harness-versions/v1", "seq":seq, "issued_at":ISSUED,
+            "valid_until":EXPIRES, "harnesses":harnesses}),
         b"harness-versions/v1\0",
         "3d4017c3e843895a",
-        &signer,
-    );
-    (now.parse().unwrap(), trust, list)
+        &fixture_signer(),
+    )
 }
+
+fn sealed_list(
+    bodies: &BTreeMap<String, BTreeMap<String, Value>>,
+) -> (Timestamp, VerifiedKeyList, Vec<u8>) {
+    let harnesses = bodies.iter().map(|(harness, artifacts)| {
+        (harness.clone(), json!({"default":"2", "versions":[{"version":"2", "label":"verified", "artifacts":artifacts}]}))
+    }).collect();
+    (
+        ISSUED.parse().unwrap(),
+        fixture_trust("active"),
+        signed_list(1, Value::Object(harnesses)),
+    )
+}
+
+#[path = "commit_tests.rs"]
+mod commit_tests;
 
 #[tokio::test]
 async fn artifact_staging_signed_archives_and_bare_files_cover_each_platform() {
@@ -343,7 +369,7 @@ async fn artifact_staging_signed_archives_and_bare_files_cover_each_platform() {
         let mut job = rig
             .begin(harness, target.clone())
             .unwrap()
-            .download_for(case.platform(), name_key, |p| progress.push(p))
+            .download_for(case.platform(), |p| progress.push(p))
             .await
             .unwrap();
         assert!(worker
@@ -361,13 +387,12 @@ async fn artifact_staging_signed_archives_and_bare_files_cover_each_platform() {
         assert_eq!(progress.last().unwrap().received_bytes, length);
         assert_eq!(fs::read(job.staged_entry().unwrap()).unwrap(), raw);
         job.clear_scratch().unwrap();
-        job.record_placement(&name_key, || Ok(target.clone()))
-            .unwrap();
+        job.record_placement(|| Ok(target.clone())).unwrap();
         let state = serde_json::to_value(rig.store.layout(harness).read().unwrap()).unwrap();
         let inventory = state["versions"]["2"]["inventory"].as_object().unwrap();
         assert_eq!(inventory.len(), 1);
         assert_eq!(inventory[&case.entry]["sha256"], sha256(&raw));
-        job.publish_placement(&name_key, || Ok(target)).unwrap();
+        job.publish_placement().unwrap();
         assert_eq!(
             fs::read(rig.store.layout(harness).child("2").join(&case.entry)).unwrap(),
             raw
@@ -390,10 +415,7 @@ async fn artifact_staging_refuses_tampering_before_unpacking() {
     let job = rig
         .begin(CC, target("2", url, "tgz", ENTRY, &original))
         .unwrap();
-    fail(
-        job.download_for(platform, name_key, |p| last = p).await,
-        "SHA-256",
-    );
+    fail(job.download_for(platform, |p| last = p).await, "SHA-256");
     worker.await.unwrap();
     assert_eq!(last.received_bytes, length);
     rig.assert_unchanged();
@@ -425,7 +447,7 @@ async fn artifact_staging_refuses_zip_and_wrong_elf_or_pe_headers() {
             .begin(harness, target("2", url, kind, entry, &bytes))
             .unwrap();
         fail(
-            job.download_for(platform, name_key, |_| ()).await,
+            job.download_for(platform, |_| ()).await,
             "header does not match",
         );
         worker.await.unwrap();
@@ -437,10 +459,7 @@ async fn artifact_staging_refuses_zip_and_wrong_elf_or_pe_headers() {
             target("2", "http://127.0.0.1/unused".into(), "zip", ENTRY, b"zip"),
         )
         .unwrap();
-    fail(
-        zip.download_for(platform, name_key, |_| ()).await,
-        "kind or entry",
-    );
+    fail(zip.download_for(platform, |_| ()).await, "kind or entry");
     rig.assert_unchanged();
 }
 
@@ -471,7 +490,7 @@ async fn artifact_staging_accepts_one_entry_pax_and_implicit_then_explicit_direc
     let job = rig
         .begin(CC, target("2", url, "tgz", ENTRY, &bytes))
         .unwrap()
-        .download_for(ArtifactPlatform::LinuxX64, name_key, |_| ())
+        .download_for(ArtifactPlatform::LinuxX64, |_| ())
         .await
         .unwrap();
     assert_eq!(fs::read(job.staged_entry().unwrap()).unwrap(), entry);
@@ -541,7 +560,7 @@ async fn artifact_staging_rejects_archive_entries_that_are_unsafe_or_incomplete(
         let job = rig
             .begin(CC, target("2", url, "tgz", ENTRY, &bytes))
             .unwrap();
-        fail(job.download_for(platform, name_key, |_| ()).await, reason);
+        fail(job.download_for(platform, |_| ()).await, reason);
         worker.await.unwrap();
         rig.assert_unchanged();
         assert!(!rig.temp.path().join("escape").exists());
@@ -554,7 +573,7 @@ fn artifact_staging_interrupted_extraction_cleans_a_partially_written_tree() {
     rig.old_selection();
     let target = target("2", String::new(), "tgz", ENTRY, b"unused");
     let mut job = rig.begin(CC, target.clone()).unwrap();
-    let root = job.create_stage(&name_key).unwrap().to_path_buf();
+    let root = job.create_stage().unwrap().to_path_buf();
     let mut tar = Vec::new();
     tar_member(
         &mut tar,
@@ -569,7 +588,7 @@ fn artifact_staging_interrupted_extraction_cleans_a_partially_written_tree() {
         b"second file",
     );
     let tar = tar_end(tar);
-    let result = archive::extract(tar.as_slice(), &root, &target.artifact, &name_key, || {
+    let result = archive::extract(tar.as_slice(), &root, &target.artifact, || {
         if root.join(ENTRY).exists() {
             Err(InstallError::new(
                 ErrorCode::InstallFailed,
@@ -584,6 +603,63 @@ fn artifact_staging_interrupted_extraction_cleans_a_partially_written_tree() {
     job.abort().unwrap();
     assert!(!root.exists());
     rig.assert_unchanged();
+}
+
+/// Supplies an archive in two chunks and runs `between` before handing over the second one.
+struct Interrupted<F> {
+    chunks: [io::Cursor<Vec<u8>>; 2],
+    between: Option<F>,
+}
+
+impl<F: FnOnce()> io::Read for Interrupted<F> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let count = io::Read::read(&mut self.chunks[0], output)?;
+        if count > 0 {
+            return Ok(count);
+        }
+        if let Some(between) = self.between.take() {
+            between();
+        }
+        io::Read::read(&mut self.chunks[1], output)
+    }
+}
+
+#[test]
+fn artifact_staging_never_extracts_into_a_replaced_staging_folder() {
+    let rig = Rig::new();
+    rig.old_selection();
+    let mut job = rig
+        .begin(CC, target("2", String::new(), "tgz", ENTRY, b"unused"))
+        .unwrap();
+    let stage = job.create_stage().unwrap().to_path_buf();
+    let moved = rig.temp.path().join("moved");
+
+    let platform = ArtifactPlatform::LinuxX64;
+    let mut first = Vec::new();
+    tar_member(&mut first, ENTRY, EntryType::Regular, &header(platform));
+    let mut second = Vec::new();
+    tar_member(&mut second, "package/license", EntryType::Regular, b"text");
+    // Each entry is a gzip stream of its own, so the reader asks for the second one only
+    // after the first file is on disk.
+    let source = Interrupted {
+        chunks: [gzip(&first), tar_end(second)].map(io::Cursor::new),
+        between: Some(|| {
+            assert!(stage.join(ENTRY).is_file());
+            fs::rename(&stage, &moved).unwrap();
+            // The parent of the second entry exists here too, so only the check of the
+            // folder's identity can prevent the write.
+            fs::create_dir_all(stage.join("package")).unwrap();
+        }),
+    };
+    fail(job.unpack(source, platform), "different identity");
+    drop(job);
+
+    assert!(moved.join(ENTRY).is_file());
+    let mut left = fs::read_dir(&stage).unwrap();
+    assert_eq!(left.next().unwrap().unwrap().file_name(), "package");
+    assert!(left.next().is_none());
+    let mut package = fs::read_dir(stage.join("package")).unwrap();
+    assert!(package.next().is_none(), "wrote into the replacement");
 }
 
 #[tokio::test]
@@ -622,7 +698,7 @@ async fn artifact_staging_refuses_symlinked_parents_and_a_swap_during_download()
     let job = rig
         .begin(CC, target("2", url, "tgz", ENTRY, &bytes))
         .unwrap();
-    let pending = tokio::spawn(job.download_for(platform, name_key, |_| ()));
+    let pending = tokio::spawn(job.download_for(platform, |_| ()));
     let (mut client, _) = request(server).await;
     let harness = rig.temp.path().join("harnesses/claude-code");
     let saved = rig.temp.path().join("saved");
@@ -637,7 +713,7 @@ async fn artifact_staging_refuses_symlinked_parents_and_a_swap_during_download()
     assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
     assert_eq!(
         fs::read(saved.join("1/package/claude")).unwrap(),
-        b"#!/bin/sh\nprintf 'working version one'\n"
+        OLD_EXECUTABLE
     );
     assert_eq!(
         fs::read(rig.temp.path().join("hosts/launch-record")).unwrap(),
@@ -666,11 +742,9 @@ async fn stalled(
     );
     let job = rig.begin(CC, artifact).unwrap();
     let (writer, progress) = watch::channel(DownloadProgress::default());
-    let pending = tokio::spawn(
-        job.download_for(ArtifactPlatform::LinuxX64, name_key, move |p| {
-            writer.send_replace(p);
-        }),
-    );
+    let pending = tokio::spawn(job.download_for(ArtifactPlatform::LinuxX64, move |p| {
+        writer.send_replace(p);
+    }));
     let (socket, _) = request(server).await;
     (socket, progress, pending)
 }
@@ -818,8 +892,7 @@ async fn artifact_staging_refuses_nonliteral_hosts_before_any_transfer() {
             .unwrap();
         let mut progress = Vec::new();
         fail(
-            job.download_for(platform, name_key, |p| progress.push(p))
-                .await,
+            job.download_for(platform, |p| progress.push(p)).await,
             "literal 127.0.0.1 or [::1]",
         );
         assert_eq!(progress, [DownloadProgress::default()]);
@@ -905,7 +978,7 @@ async fn check_redirects() {
         });
         let mut progress = Vec::new();
         fail(
-            job.download_for(ArtifactPlatform::LinuxX64, name_key, |p| progress.push(p))
+            job.download_for(ArtifactPlatform::LinuxX64, |p| progress.push(p))
                 .await,
             "redirected: 307",
         );
@@ -946,7 +1019,7 @@ async fn artifact_staging_native_probes_both_harnesses_and_refuses_a_version_mis
         .begin(CC, target("2", url, "tgz", ENTRY, &bytes))
         .unwrap();
     fail(
-        job.download_and_stage(name_key, |_| ()).await,
+        job.download_and_stage(|_| ()).await,
         "reported \"2.0\", expected \"2\"",
     );
     worker.await.unwrap();
@@ -962,21 +1035,18 @@ async fn artifact_staging_native_probes_both_harnesses_and_refuses_a_version_mis
         let mut job = rig
             .begin(harness, target.clone())
             .unwrap()
-            .download_and_stage(name_key, |_| ())
+            .download_and_stage(|_| ())
             .await
             .unwrap();
         assert!(job.scratch.is_none());
-        job.record_placement(&name_key, || Ok(target.clone()))
-            .unwrap();
-        job.publish_placement(&name_key, || Ok(target.clone()))
-            .unwrap();
+        job.record_placement(|| Ok(target.clone())).unwrap();
+        job.publish_placement().unwrap();
         let outgoing = if harness == CC {
             OutgoingSelection::Usable("1")
         } else {
             OutgoingSelection::None
         };
-        job.commit(version, outgoing, &name_key, || Ok(target))
-            .unwrap();
+        job.commit(version, outgoing, || Ok(target)).unwrap();
         assert_eq!(
             rig.store
                 .selected(harness, SelectionMode::Status)

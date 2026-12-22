@@ -15,15 +15,18 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     harness_discovery::{DiscoverableHarness, PrivateCandidate, SelectionMode},
-    harness_versions::Artifact,
+    harness_versions::{Artifact, ListClient},
 };
 
 use disk::{DirectoryId, Layout, State, Verified};
 pub use download::DownloadProgress;
-pub use job::{InstallJob, InstallTarget, OutgoingSelection};
+pub use job::InstallTarget;
+#[cfg(test)]
+use job::{InstallJob, OutgoingSelection};
 pub use platform::ArtifactPlatform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +108,14 @@ enum Phase {
 type Result<T> = std::result::Result<T, InstallError>;
 type Harness = DiscoverableHarness;
 
+// Use one stricter key than any single filesystem so installs cannot collide after a move.
+fn name_key(name: &str) -> String {
+    let normalized: String = name.nfkc().collect();
+    let folded = caseless::default_case_fold_str(&normalized);
+    let folded: String = folded.nfkc().collect();
+    folded.trim_end_matches(['.', ' ']).to_owned()
+}
+
 fn slot(harness: Harness) -> usize {
     match harness {
         Harness::ClaudeCode => 0,
@@ -114,8 +125,16 @@ fn slot(harness: Harness) -> usize {
 
 #[derive(Default)]
 struct Activity {
-    job: bool,
     pins: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobState {
+    Running(DownloadProgress),
+    Failed {
+        reason: String,
+        progress: DownloadProgress,
+    },
 }
 
 /// Share one store per data root between jobs, removals and launchers. No filesystem
@@ -126,6 +145,7 @@ pub struct InstallStore(Arc<Inner>);
 struct Inner {
     root: PathBuf,
     activity: [Mutex<Activity>; 2],
+    jobs: [Mutex<Option<JobState>>; 2],
     verified: Verified,
 }
 
@@ -134,6 +154,7 @@ impl InstallStore {
         Self(Arc::new(Inner {
             root: data_root,
             activity: Default::default(),
+            jobs: Default::default(),
             verified: Verified::default(),
         }))
     }
@@ -155,6 +176,12 @@ impl InstallStore {
                 TryLockError::WouldBlock => InstallError::busy(),
                 TryLockError::Poisoned(_) => lock_damaged(),
             })
+    }
+
+    fn jobs(&self, harness: Harness) -> Result<MutexGuard<'_, Option<JobState>>> {
+        self.0.jobs[slot(harness)]
+            .lock()
+            .map_err(|_| lock_damaged())
     }
 
     /// Validate install state for an install that has reached managed storage. This never
@@ -199,16 +226,49 @@ impl InstallStore {
         }))
     }
 
-    pub fn begin(&self, harness: Harness, target: InstallTarget) -> Result<InstallJob> {
+    pub fn job_state(&self, harness: Harness) -> Result<Option<JobState>> {
+        Ok(self.jobs(harness)?.clone())
+    }
+
+    pub fn clear_failure(&self, harness: Harness) -> Result<()> {
+        let mut state = self.jobs(harness)?;
+        if matches!(*state, Some(JobState::Failed { .. })) {
+            *state = None;
+        }
+        Ok(())
+    }
+
+    /// Return the current counts for an active job, or reserve the slot and start a task.
+    /// The caller has already checked the install decision and obtained confirmation.
+    pub fn start_or_join(
+        &self,
+        harness: Harness,
+        target: InstallTarget,
+        list: Arc<ListClient>,
+    ) -> Result<DownloadProgress> {
+        job::start_or_join(
+            self,
+            harness,
+            target,
+            list,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn begin(&self, harness: Harness, target: InstallTarget) -> Result<InstallJob> {
         job::begin(self, harness, target)
     }
 
     /// Fast check before operator confirmation. `remove` must check again after it.
     pub fn check_remove_busy(&self, harness: Harness) -> Result<()> {
+        let _jobs = self.idle(harness)?;
         not_busy(&*self.try_lock(harness)?)
     }
 
     pub fn remove(&self, harness: Harness) -> Result<()> {
+        let mut jobs = self.idle(harness)?;
         let active = self.try_lock(harness)?;
         not_busy(&active)?;
         let layout = self.layout(harness);
@@ -217,25 +277,39 @@ impl InstallStore {
         // permission to remove a safe subset.
         layout.check_owned(&state)?;
         if state.versions.is_empty() {
+            *jobs = None;
             return Ok(());
         }
         for (version, record) in &state.versions {
             layout.delete_version(version, record, &active)?;
         }
         state = State::default();
-        layout.write(&state)
+        layout.write(&state)?;
+        *jobs = None;
+        Ok(())
     }
 
     /// Recover abandoned placements and prune unpinned extras. For carried hosts, recover
     /// only after the owner has restored their pins.
     pub fn recover(&self, harness: Harness) -> Result<()> {
+        let _jobs = self.idle(harness)?;
         let active = self.try_lock(harness)?;
-        if active.job {
-            return Err(InstallError::busy());
-        }
         let layout = self.layout(harness);
         let state = layout.read()?;
         prune(&layout, state, &active)
+    }
+
+    fn idle(&self, harness: Harness) -> Result<MutexGuard<'_, Option<JobState>>> {
+        let jobs = self.0.jobs[slot(harness)]
+            .try_lock()
+            .map_err(|error| match error {
+                TryLockError::WouldBlock => InstallError::busy(),
+                TryLockError::Poisoned(_) => lock_damaged(),
+            })?;
+        if matches!(*jobs, Some(JobState::Running(_))) {
+            return Err(InstallError::busy());
+        }
+        Ok(jobs)
     }
 
     /// Reacquire a carried host's pin by the exact version and directory identity from
@@ -279,7 +353,7 @@ fn lock_damaged() -> InstallError {
 }
 
 fn not_busy(active: &Activity) -> Result<()> {
-    if active.job || !active.pins.is_empty() {
+    if !active.pins.is_empty() {
         Err(InstallError::busy())
     } else {
         Ok(())

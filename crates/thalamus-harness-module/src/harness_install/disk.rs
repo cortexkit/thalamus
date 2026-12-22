@@ -27,6 +27,8 @@ pub struct DirectoryId(u64);
 
 type Inventory = BTreeMap<String, InventoryFile>;
 
+// Record file contents, not permission bits. The native probe and launch exercise the
+// entry's executable permission; other inventory files are not invoked by the installer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InventoryFile {

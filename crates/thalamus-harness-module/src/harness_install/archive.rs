@@ -9,13 +9,12 @@ use flate2::read::MultiGzDecoder;
 use tar::{Archive, Entry, EntryType};
 use thalamus_harness_support::private_fs;
 
-use super::{disk, ArtifactId, ErrorCode, InstallError, Result};
+use super::{disk, name_key, ArtifactId, ErrorCode, InstallError, Result};
 
 pub(super) fn extract(
     mut verified: impl Read,
     stage: &Path,
     artifact: &ArtifactId,
-    name_key: &impl Fn(&str) -> String,
     check_stage: impl Fn() -> Result<()>,
 ) -> Result<()> {
     if artifact.kind == "file" {
@@ -60,7 +59,7 @@ pub(super) fn extract(
             ));
         }
         check_stage()?;
-        add_path(stage, name, is_dir, name_key, &mut tree)?;
+        add_path(stage, name, is_dir, &mut tree)?;
         if !is_dir {
             let mode = member.header().mode().map_err(invalid)?;
             let executable = is_entry || mode & 0o111 != 0;
@@ -187,14 +186,13 @@ fn add_path(
     stage: &Path,
     full_name: &str,
     is_dir: bool,
-    name_key: &impl Fn(&str) -> String,
-    tree: &mut BTreeMap<String, Node>,
+    tree: &mut BTreeMap<Vec<String>, Node>,
 ) -> Result<()> {
-    let mut key = String::new();
+    let mut key = Vec::new();
     let mut prefix_len = 0;
     for part in full_name.split('/') {
         prefix_len += part.len();
-        key.push_str(&name_key(part));
+        key.push(name_key(part));
         let name = &full_name[..prefix_len];
         let explicit = prefix_len == full_name.len();
         let directory = !explicit || is_dir;
@@ -223,7 +221,6 @@ fn add_path(
                 },
             );
         }
-        key.push('/');
         prefix_len += 1;
     }
     Ok(())

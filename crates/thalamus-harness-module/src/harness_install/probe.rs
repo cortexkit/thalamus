@@ -18,6 +18,16 @@ pub(super) async fn verify(
     folder: &Path,
     expected: &str,
 ) -> Result<()> {
+    let reported = reported(harness, executable, folder).await?;
+    if reported != expected {
+        return Err(failed(format!(
+            "--version reported {reported:?}, expected {expected:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) async fn reported(harness: Harness, executable: &Path, folder: &Path) -> Result<String> {
     if cfg!(windows) && harness == Harness::Antigravity {
         return Err(failed(
             "Antigravity --version has not been measured on Windows",
@@ -31,18 +41,13 @@ pub(super) async fn verify(
     }
     let line =
         std::str::from_utf8(&stdout).map_err(|why| failed(format!("--version stdout: {why}")))?;
-    let reported = match harness {
+    let version = match harness {
         Harness::ClaudeCode => {
             parse_claude_code_version_output(line).map_err(|why| failed(why.to_string()))?
         }
         Harness::Antigravity => parse_antigravity(line)?,
     };
-    if reported != expected {
-        return Err(failed(format!(
-            "--version reported {reported:?}, expected {expected:?}"
-        )));
-    }
-    Ok(())
+    Ok(version.to_owned())
 }
 
 fn parse_antigravity(stdout: &str) -> Result<&str> {

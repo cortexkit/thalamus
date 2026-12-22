@@ -395,6 +395,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "caseless"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
+dependencies = [
+ "unicode-normalization",
+]
+
+[[package]]
 name = "cc"
 version = "1.2.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3006,6 +3015,7 @@ dependencies = [
  "base64",
  "broca-owner-only",
  "bytes",
+ "caseless",
  "cortexkit-anthropic-policy",
  "cortexkit-bus-client",
  "cortexkit-bus-naming",
@@ -3069,6 +3079,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "uuid",
  "windows-sys 0.61.2",
  "zeroize",
