@@ -68,7 +68,7 @@ impl Gate {
         }
     }
 
-    /// The tools the server lists to the agent now.
+    /// The tools the server lists to the agent now, with their descriptions.
     pub fn listing(&self) -> Vec<Value> {
         self.listing.lock().unwrap().clone()
     }
@@ -238,8 +238,11 @@ impl CallKeys for Keys {
 
 #[async_trait::async_trait]
 impl PlanTools for Gate {
+    /// Without descriptions, which the gateway puts into each request
+    /// ([`super::gateway::tools`]).
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
-        Ok(self.listing())
+        let listing = self.listing.lock().unwrap();
+        Ok(listing.iter().map(super::gateway::tools::brief).collect())
     }
 
     async fn native_call_id(&self, params: &Value) -> Option<String> {

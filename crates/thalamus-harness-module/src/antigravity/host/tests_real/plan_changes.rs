@@ -751,3 +751,57 @@ async fn real_antigravity_refuses_a_step_whose_system_text_lacks_the_start_text(
     );
     module.stop().await;
 }
+
+/// The agent loads about 20,000 tokens of tool descriptions and drops the largest tools
+/// past that, without a word. A plan of twice that size still reaches the model whole,
+/// each tool with its description and its parameter's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_offers_every_tool_of_a_long_list() {
+    let rig = Rig::new();
+    let names: Vec<String> = (10..50).map(|n| format!("tool_{n}")).collect();
+    let about = |name: &str| format!("About {name}. {}", "What it does, at length. ".repeat(160));
+    let parameter = |name: &str| format!("The text {name} takes.");
+    for name in &names {
+        let key = ("prefrontal-core".to_owned(), name.clone());
+        let schema = json!({"type":"object","properties":{"text":{"type":"string","description":parameter(name)}},"required":["text"]});
+        rig.provider
+            .tool_schemas
+            .lock()
+            .unwrap()
+            .insert(key.clone(), schema);
+        rig.provider
+            .tool_descriptions
+            .lock()
+            .unwrap()
+            .insert(key, about(name));
+    }
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let plan = plan_with(
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        "first",
+    );
+    let first = module
+        .start_run_planned(&binding, "first", "ANTIGRAVITY_PLAN_FIRST", plan)
+        .await;
+    let status = settle(&module.runner, &binding, &first, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let sent = forwarded_from(&rig, 0);
+    let request = sent.last().expect("the run's request");
+    let mut declared = request.declared.clone();
+    declared.sort();
+    assert_eq!(
+        declared,
+        names
+            .iter()
+            .map(|name| format!("mcp_thalamus_{name}"))
+            .collect::<Vec<_>>()
+    );
+    for name in &names {
+        let description = &request.descriptions[&format!("mcp_thalamus_{name}")];
+        assert!(description.ends_with(&about(name)), "{name}: {description}");
+        assert!(request.tools.contains(&parameter(name)), "{name}");
+    }
+    module.stop().await;
+}

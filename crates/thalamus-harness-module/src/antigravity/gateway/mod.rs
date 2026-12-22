@@ -31,6 +31,7 @@ mod request;
 pub mod services;
 mod stream;
 pub mod system;
+pub mod tools;
 
 #[cfg(test)]
 pub(super) mod tests;
