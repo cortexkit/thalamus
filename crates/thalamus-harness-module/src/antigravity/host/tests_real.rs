@@ -872,6 +872,7 @@ async fn real_antigravity_saves_the_cut_result_it_sends_and_keeps_it_after_a_res
         ] {
             let start = rig.requests().len();
             let module = rig.start().await;
+            module.runner.background_recovery().await;
             let run = module.start_run(&binding, stage, prompt).await;
             let status = settle(&module.runner, &binding, &run, 45).await;
             assert_eq!(status["state"], "completed", "{name} {stage}: {status}");

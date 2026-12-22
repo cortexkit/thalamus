@@ -443,15 +443,18 @@ impl LongAnswer {
     /// same kept text and the same single note, with the counts the runner recorded.
     pub fn check(&self, saved: &Value, sent: &Value) {
         let name = self.name;
-        let part = saved["messages"]
+        // A session can hold results of the host's own tools too; only one was cut.
+        let cut: Vec<_> = saved["messages"]
             .as_array()
             .into_iter()
             .flatten()
             .flat_map(|message| message["row"]["parts"].as_array().into_iter().flatten())
-            .find(|part| part["type"] == "tool_result")
-            .unwrap_or_else(|| panic!("{name}: no saved result"));
-        let bytes = part["cut"]["bytes_omitted"].as_u64().unwrap_or_default() as usize;
-        assert!(bytes > 0, "{name}: no recorded cut: {}", part["cut"]);
+            .filter(|part| part["type"] == "tool_result" && part["cut"].is_object())
+            .collect();
+        let [part] = cut.as_slice() else {
+            panic!("{name}: {} saved results record a cut", cut.len());
+        };
+        let bytes = part["cut"]["bytes_omitted"].as_u64().unwrap() as usize;
         let lines = match part["cut"]["lines_omitted"].as_u64() {
             Some(1) => format!("1 more line ({bytes} bytes) was"),
             lines => format!("{} more lines ({bytes} bytes) were", lines.unwrap()),
@@ -968,6 +971,10 @@ impl Route for FakeRoute {
                 .catalog_waits
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _permit = gate.acquire().await.unwrap();
+        }
+        if body["tool_call_id"].is_string() {
+            // A tool call no test scripted a reply for.
+            return Ok(json!({"content": [{"type": "text", "text": "FAKE_TOOL_RAN"}]}));
         }
         let composition = arguments.get("composition").cloned();
         if let Some(composition) = &composition {
