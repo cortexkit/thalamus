@@ -351,6 +351,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "caseless"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
+dependencies = [
+ "unicode-normalization",
+]
+
+[[package]]
 name = "cc"
 version = "1.2.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -808,6 +817,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-trust"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74da4eda00bddfdc2a1e418bd0dc4a59503c81a2fae51227576730552ff625cf"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cortexkit-usage-steps"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -874,6 +896,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -978,6 +1001,7 @@ version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
+ "pkcs8",
  "signature",
 ]
 
@@ -989,9 +1013,11 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "serde",
  "sha2",
  "signature",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1108,6 +1134,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1fc6a637b6dc58414714eddd9170ff187ecb0933d4c7024d1abbd23a3cc26e9"
 dependencies = [
  "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
 ]
 
 [[package]]
@@ -2887,6 +2923,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2925,6 +2971,7 @@ dependencies = [
  "base64",
  "broca-owner-only",
  "bytes",
+ "caseless",
  "cortexkit-anthropic-policy",
  "cortexkit-bus-client",
  "cortexkit-bus-naming",
@@ -2945,7 +2992,9 @@ dependencies = [
  "cortexkit-store",
  "cortexkit-store-types",
  "cortexkit-tokens",
+ "cortexkit-trust",
  "cortexkit-usage-steps",
+ "ed25519-dalek",
  "flate2",
  "fusiform-protocol",
  "futures-util",
@@ -2970,6 +3019,7 @@ dependencies = [
  "subc-os",
  "subc-protocol",
  "subc-transport",
+ "tar",
  "tempfile",
  "thalamus-harness",
  "thalamus-harness-opencode",
@@ -2981,6 +3031,7 @@ dependencies = [
  "thalamus-host-supervisor",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "uuid",
  "windows-sys 0.61.2",
  "zeroize",

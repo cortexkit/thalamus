@@ -253,7 +253,7 @@ async fn a_restored_admission_matches_an_unknown_id_but_does_not_clear_a_limit()
 }
 
 #[tokio::test]
-async fn continuation_takes_its_proof_before_asking_and_deduplicates_the_report() {
+async fn continuation_carries_its_proof_and_deduplicates_the_report() {
     for observed in [Some(300), None] {
         let fake = router();
         let relay = Relay::new(fake.clone());
@@ -265,21 +265,20 @@ async fn continuation_takes_its_proof_before_asking_and_deduplicates_the_report(
         relay.report("s", 1, &limit(Some("blocked"), observed));
         holding(&relay, 0).await;
         let calls = fake.calls.lock().unwrap();
-        let limits: Vec<_> = calls
+        let limits = calls
             .iter()
-            .enumerate()
-            .filter(|(_, (_, _, v))| v["kind"] == "account_limit_exhausted")
-            .collect();
+            .filter(|(_, _, v)| v["kind"] == "account_limit_exhausted")
+            .count();
         assert_eq!(
-            limits.len(),
-            1,
+            limits, 1,
             "the proof and separate report describe the same limit"
         );
         let continued = calls
             .iter()
             .position(|(_, method, v)| method == "route.account_for" && v["mode"] == "continue")
             .unwrap();
-        assert!(limits[0].0 < continued);
+        // The question holds the proof itself. The report goes out on a queue of its own and
+        // can reach routing before or after the question.
         assert_eq!(calls[continued].2["exhausted"]["credential_id"], "c");
         assert_eq!(calls[continued].2["exhausted"]["resets_at_ms"], 7_000);
         assert_eq!(calls[continued].2["exhausted"]["pool"], "opus");

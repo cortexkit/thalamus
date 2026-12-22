@@ -59,7 +59,7 @@ fn every_summary_fits_the_wire_limit() {
         );
         finding(&mut findings, id, vec![]);
     }
-    assert_eq!(findings.len(), 13);
+    assert_eq!(findings.len(), 14);
     CheckOutput::new(findings).unwrap();
 }
 

@@ -3165,7 +3165,9 @@ impl Runner {
                 let mine: Vec<&super::read::Row> = rows
                     .iter()
                     .zip(attribution)
-                    .filter(|(_, a)| a.as_deref() == Some(run.run_id.as_str()))
+                    .filter(|(row, a)| {
+                        a.as_deref() == Some(run.run_id.as_str()) && !run.kept_cut_reply(&row.id)
+                    })
                     .map(|(r, _)| r)
                     .collect();
                 if max_steps.is_some_and(|max| {

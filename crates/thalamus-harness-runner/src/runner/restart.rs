@@ -54,6 +54,10 @@ pub struct Restart {
     awaiting_step: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) indeterminate_tool_calls: Vec<String>,
+    /// The reply the restart cut, when it stays in the chat because it had sent a tool
+    /// call. The host ended it as aborted, which says nothing about how this run ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept_reply: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -93,6 +97,7 @@ impl Restart {
             trigger: None,
             awaiting_step: false,
             indeterminate_tool_calls: Vec::new(),
+            kept_reply: previous.and_then(|previous| previous.kept_reply.clone()),
         }
     }
 
@@ -124,6 +129,10 @@ impl Restart {
             trigger: None,
             awaiting_step: false,
             indeterminate_tool_calls: Vec::new(),
+            kept_reply: run
+                .restart
+                .as_ref()
+                .and_then(|previous| previous.kept_reply.clone()),
         })
     }
 
@@ -209,6 +218,14 @@ impl RunRecord {
     pub(super) fn resumed_turn(&self) -> Option<(&str, Option<&str>)> {
         let restart = self.restart.as_ref().filter(|r| r.since_ms.is_none())?;
         Some((restart.trigger.as_deref()?, restart.through.as_deref()))
+    }
+
+    /// Whether `mid` is a reply that a restart cut and that stayed in the chat.
+    pub(super) fn kept_cut_reply(&self, mid: &str) -> bool {
+        self.restart
+            .as_ref()
+            .and_then(|restart| restart.kept_reply.as_deref())
+            == Some(mid)
     }
 
     pub fn is_spend_paused(&self) -> bool {
@@ -939,6 +956,22 @@ impl Runner {
     pub fn reply_sent_calls(&self, reference: &str, mid: &str) -> Result<bool, Error> {
         self.store
             .snapshot(reference, |tx| tx.has_calls_of_reply(mid))
+    }
+
+    /// Keep reply `mid`, which the restart cut, in the chat, so that its end isn't taken for
+    /// the end of the run that waits to be resumed.
+    pub async fn keep_cut_reply(&self, reference: &str, mid: &str) -> Result<(), Error> {
+        let _guard = self.lock(reference).await;
+        self.store.write(reference, |tx| {
+            for mut run in tx.live_runs::<RunRecord>()? {
+                let Some(restart) = run.restart.as_mut().filter(|r| r.awaits_restart()) else {
+                    continue;
+                };
+                restart.kept_reply = Some(mid.to_owned());
+                tx.put_run_state(&run.run_id, &run)?;
+            }
+            Ok(())
+        })
     }
 
     pub async fn exclude_host_message(&self, reference: &str, mid: &str) -> Result<(), Error> {

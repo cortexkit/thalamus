@@ -1700,11 +1700,12 @@ async fn store_rows_inner(
             // it sent a tool call: the call may have run, so the model must see it.
             if previous_server && (unfinished || row["error"]["type"] == "aborted") {
                 if let Some(id) = id {
-                    if runner.waits_for_restart(reference)?
-                        && !runner.reply_sent_calls(reference, id)?
-                    {
-                        runner.exclude_host_message(reference, id).await?;
-                        continue;
+                    if runner.waits_for_restart(reference)? {
+                        if !runner.reply_sent_calls(reference, id)? {
+                            runner.exclude_host_message(reference, id).await?;
+                            continue;
+                        }
+                        runner.keep_cut_reply(reference, id).await?;
                     }
                     if unfinished {
                         abandoned.insert(id.to_owned());
