@@ -5,6 +5,11 @@ on:
     tags: ['v*']
   # Rehearse the build, signing and verification without writing a release.
   workflow_dispatch:
+    inputs:
+      windows:
+        description: Build and test the Windows packages too
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,8 +19,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Enable only when both Windows targets can run the native suite.
-  THALAMUS_PUBLISH_WINDOWS: 'false'
+  # A tag publishes no Windows packages until both targets have passed the native suite in
+  # a rehearsal.
+  THALAMUS_PUBLISH_WINDOWS: ${{ inputs.windows == true }}
+  # The oldest CortexKit core whose settings and update steps this module works with.
+  THALAMUS_REQUIRES_CORE: '0.25.12'
 
 jobs:
   verify:
