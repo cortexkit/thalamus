@@ -7,7 +7,9 @@ use rusqlite::{
     StatementStatus,
 };
 use serde_json::json;
-use std::{cell::RefCell, sync::atomic::Ordering, time::Duration};
+use std::{cell::RefCell, collections::BTreeMap, sync::atomic::Ordering, time::Duration};
+
+mod journal_hosts;
 
 #[derive(Default)]
 struct Cost {
@@ -15,6 +17,15 @@ struct Cost {
     elapsed: Duration,
     vm_steps: i32,
     prune: Vec<(String, i32)>,
+    /// How often each statement ran, and the instructions all its runs took.
+    statements: BTreeMap<String, (u32, i64)>,
+    /// Send, run and call records decoded.
+    decoded: [u64; 3],
+    /// The journal to count body reads of, how many it had served when the callback began,
+    /// and the bodies read inside the callback.
+    journal: Option<std::sync::Arc<journal_hosts::Journal>>,
+    bodies_before: usize,
+    bodies: usize,
 }
 
 thread_local! {
@@ -26,6 +37,10 @@ pub(super) fn start_callback(caller: &str) {
         MEASURE.with_borrow_mut(|probe| {
             if let Some(cost) = probe {
                 cost.in_callback = true;
+                if let Some(journal) = &cost.journal {
+                    super::store::records::take_cost();
+                    cost.bodies_before = journal.read.load(Ordering::SeqCst);
+                }
             }
         });
     }
@@ -36,6 +51,13 @@ pub(super) fn finish_callback(elapsed: Duration) {
         if let Some(cost) = probe.as_mut().filter(|cost| cost.in_callback) {
             cost.in_callback = false;
             cost.elapsed += elapsed;
+            if let Some(journal) = &cost.journal {
+                let decoded = super::store::records::take_cost().decoded;
+                for (total, more) in cost.decoded.iter_mut().zip(decoded) {
+                    *total += more;
+                }
+                cost.bodies += journal.read.load(Ordering::SeqCst) - cost.bodies_before;
+            }
         }
     });
 }
@@ -47,6 +69,9 @@ fn trace(event: TraceEvent<'_>) {
                 let steps = stmt.get_status(StatementStatus::VmStep);
                 cost.vm_steps += steps;
                 let sql = stmt.sql();
+                let (runs, total) = cost.statements.entry(sql.to_string()).or_default();
+                *runs += 1;
+                *total += i64::from(steps);
                 if sql.starts_with("DELETE FROM harness_runner_tool_call") {
                     cost.prune.push((sql.into_owned(), steps));
                 }

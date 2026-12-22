@@ -648,6 +648,8 @@ pub struct ContentSources {
     cleans: Mutex<HashMap<String, bool>>,
     /// Bodies read lately that reads ask for again and again ([`BodyCache`]).
     pub(crate) bodies: Arc<BodyCache>,
+    /// The part of a running turn's summary each session's last rewrite folded.
+    pub(super) folds: super::run_folds::FoldMemos,
 }
 
 impl ContentSources {
@@ -659,6 +661,7 @@ impl ContentSources {
             earlier: Default::default(),
             cleans: Default::default(),
             bodies: Default::default(),
+            folds: Default::default(),
         }
     }
 
@@ -723,6 +726,7 @@ impl ContentSources {
             .unwrap_or_else(|p| p.into_inner())
             .remove(session_ref);
         self.bodies.forget(session_ref);
+        self.folds.forget(session_ref);
         self.earlier.take(session_ref);
     }
 

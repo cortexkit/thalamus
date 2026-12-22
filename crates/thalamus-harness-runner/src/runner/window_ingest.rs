@@ -158,26 +158,25 @@ impl Runner {
         rewrite: Option<super::lineage::PrefixRewrite>,
         read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
-        let mut force_copy = false;
-        // Only PREFIX_UNFIT reaches this retry; retirement's PREFIX_MOVED is returned
-        // as SESSION_BUSY. Live window-boundary writers use the session lock held from
-        // planning to write, so no current writer produces PREFIX_UNFIT here: it guards
-        // against a future writer outside that lock. Its failed transaction leaves no
-        // cut or batch intake, so retry once with copying forced. A copy cannot report
-        // PREFIX_UNFIT, which bounds the loop to two attempts; any other refusal ends it
-        // immediately.
+        let mut retry = super::lineage::Retry::default();
+        // Only PREFIX_UNFIT and PREFIX_FOLD_STALE reach this retry; retirement's
+        // PREFIX_MOVED is returned as SESSION_BUSY. Live writers of a line's window
+        // boundary and of its runs use the session lock held from planning to write, so no
+        // current writer produces either here: they guard against a future writer outside
+        // that lock. The failed transaction leaves no cut or batch intake, so each is
+        // retried once: PREFIX_UNFIT with copying forced, and PREFIX_FOLD_STALE with a new
+        // plan whose write folds the runs itself if they changed again. Neither can then
+        // come back, which bounds the loop; any other refusal ends it immediately.
         //
-        // A retry reuses `batch.messages`; it does not read the journal again. So before
-        // a writer makes this retry reachable, every step an attempt takes before its
-        // write must be safe to run twice on the same messages. Most are today: settling
-        // a turn that had no owner commits on its own and then finds nothing left to
-        // settle, and the place an attempt reserves for these messages in the session's
-        // live event stream (`next_order`) publishes nothing when no write follows. Pi's
-        // own edit of an entry is taken off the message the first time. One step is not
-        // safe: a Pi message is stored without the mark the module puts in front of text
-        // Pi would otherwise run as a command (`pi_head::unmark_entry`), and a second
-        // pass would also remove a mark the author typed. That step would have to run
-        // once, outside the retry, or be made repeatable.
+        // A retry reuses `batch.messages`; it does not read the journal again. Every step
+        // an attempt takes before its write is safe to run twice on the same messages:
+        // settling a turn that had no owner commits on its own and then finds nothing left
+        // to settle, and the place an attempt reserves for these messages in the session's
+        // live event stream (`next_order`) publishes nothing when no write follows. The
+        // one that isn't runs only the first time (`Retry::prepared`): a Pi message is
+        // stored without the mark the module puts in front of text Pi would otherwise run
+        // as a command (`pi_head::unmark_entry`), and a second pass would also remove a
+        // mark the author typed.
         loop {
             let result = self
                 .batch_locked_attempt(
@@ -185,28 +184,31 @@ impl Runner {
                     &mut batch,
                     observe,
                     guard,
-                    rewrite.as_ref().map(|rewrite| (rewrite, force_copy)),
+                    rewrite.as_ref().map(|rewrite| (rewrite, retry)),
                     read_at,
                 )
                 .await;
-            if matches!(result, Err(super::lineage::PREFIX_UNFIT)) && !force_copy {
-                force_copy = true;
-                continue;
+            retry.prepared = true;
+            match result {
+                Err(super::lineage::PREFIX_UNFIT) if !retry.force_copy => retry.force_copy = true,
+                Err(super::lineage::PREFIX_FOLD_STALE) if !retry.fold_in_write => {
+                    retry.fold_in_write = true;
+                }
+                result => return result,
             }
-            return result;
         }
     }
 
     /// Validate, plan and write one batch. `rewrite` pairs the host's prefix rewrite
-    /// with whether to skip an in-place cut and force a copy of the kept entries.
-    /// `PREFIX_UNFIT` asks the wrapper to retry; other errors are batch refusals.
+    /// with what an earlier attempt at this batch settled. `PREFIX_UNFIT` and
+    /// `PREFIX_FOLD_STALE` ask the wrapper to retry; other errors are batch refusals.
     pub async fn batch_locked_attempt(
         &self,
         session_ref: &str,
         batch: &mut Batch,
         observe: Option<Observe<'_>>,
         guard: &mut Option<super::session_lock::SessionGuard>,
-        rewrite: Option<(&super::lineage::PrefixRewrite, bool)>,
+        rewrite: Option<(&super::lineage::PrefixRewrite, super::lineage::Retry)>,
         read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
         let mut session = self
@@ -249,20 +251,14 @@ impl Runner {
         // A cut needs only the entry index, with no kept body read from the host. A copy
         // reads the kept bodies and replaces `session` with its planned new-line record.
         let moving = match rewrite {
-            Some((rewrite, force_copy)) => {
+            Some((rewrite, retry)) => {
                 // Settle a previously unowned turn on the line where it was stored,
                 // before the cut removes entries or the copy moves to another line.
                 self.settle_deferred_turns(session_ref, &session)
                     .await
                     .map_err(unreadable!())?;
                 let moving = self
-                    .plan_prefix_rewrite(
-                        session_ref,
-                        &mut session,
-                        rewrite.count,
-                        force_copy,
-                        guard,
-                    )
+                    .plan_prefix_rewrite(session_ref, &mut session, rewrite.count, retry, guard)
                     .await?;
                 Some((moving, &rewrite.earlier_ids))
             }
@@ -294,7 +290,8 @@ impl Runner {
                 None => replayed.get(mid),
             }
         };
-        if session.harness == "pi" {
+        let prepared = rewrite.is_some_and(|(_, retry)| retry.prepared);
+        if session.harness == "pi" && !prepared {
             for message in &mut batch.messages {
                 pi_served(message)?;
             }
@@ -1112,6 +1109,11 @@ impl Runner {
                     // rolled back; SESSION_BUSY asks the host to read and submit again.
                     return crate::bridge::shim_v4::SESSION_BUSY;
                 }
+                if detail.contains(super::lineage::PREFIX_FOLD_STALE) {
+                    // As with an unfit cut: the wrapper plans again instead of handing
+                    // the signal to the host.
+                    return super::lineage::PREFIX_FOLD_STALE;
+                }
                 if detail.contains(super::lineage::PREFIX_UNFIT) {
                     // Defensive against a future retained-window writer outside the
                     // session lock. Leave it unrecorded: batch_locked_inner retries once
@@ -1135,6 +1137,9 @@ impl Runner {
                 self.store.window_changed(session_ref);
                 "window_ingest_failed"
             })?;
+        if let Some((moving, _)) = &moving {
+            moving.remember_folds(&self.store, session_ref);
+        }
         if let Some(Observe::Publish(PiHostFacts {
             publish, replay, ..
         })) = observe

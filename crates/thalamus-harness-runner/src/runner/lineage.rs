@@ -240,6 +240,12 @@ pub(super) enum PrefixPlan {
         removed: std::collections::BTreeMap<String, RemovedEntry>,
         /// The run of the newest entry before the cut, if that entry has a run.
         newest_kept_run: Option<String>,
+        /// The summaries of the runs that lose entries, folded before the write. `None`
+        /// when they couldn't be: the write then folds them itself.
+        folded: Option<store::run_folds::FoldedRuns>,
+        /// Whether the write folds the runs itself when `folded` is out of date, instead
+        /// of asking for a new plan.
+        fold_in_write: bool,
     },
     /// Copy the kept entries to a new line with their planned bodies ([`SurvivorMove`]).
     Copy(Box<SurvivorMove>),
@@ -262,6 +268,24 @@ pub(super) const PREFIX_MOVED: &str = "prefix_line_moved";
 /// planning to write. Retirement invalidates the session as [`PREFIX_MOVED`] instead,
 /// so this signal is defensive against a future window writer outside that lock.
 pub(super) const PREFIX_UNFIT: &str = "prefix_cut_unfit";
+/// A control signal carried the same way as [`PREFIX_MOVED`]: a run's stored summary
+/// changed after the plan folded what the cut leaves of it. Intake rolls back the write
+/// and plans once more; a second change makes the write fold the run itself. Runs of a
+/// live line change only under the session lock held from planning to write, so this too
+/// is defensive.
+pub(super) const PREFIX_FOLD_STALE: &str = "prefix_fold_stale";
+
+/// What earlier attempts at storing the same batch settled.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Retry {
+    /// The batch's messages already went through the steps that must run only once.
+    pub prepared: bool,
+    /// A cut no longer fit: copy the kept entries to a new line.
+    pub force_copy: bool,
+    /// The summaries folded before the write were out of date: the next write folds them
+    /// itself if they are again.
+    pub fold_in_write: bool,
+}
 
 impl PrefixPlan {
     pub(super) fn into_removed(self) -> std::collections::BTreeMap<String, RemovedEntry> {
@@ -289,6 +313,22 @@ impl PrefixPlan {
         }
     }
 
+    /// Remember what the committed cut folded, so the session's next rewrite reads only
+    /// the messages after it.
+    pub(super) fn remember_folds(&self, store: &store::Store, session_ref: &str) {
+        let Self::Cut {
+            folded: Some(folded),
+            ..
+        } = self
+        else {
+            return;
+        };
+        if let Err(error) = store.snapshot(session_ref, |tx| tx.remember_folds(folded)) {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "a rewritten run's fold was not kept; the next rewrite reads the run again");
+        }
+    }
+
     /// Whether this write forgets `mid`'s lifetime number, resetting its numbering and
     /// fresh-turn classification, not the removed-entry facts that intake may restore.
     /// A cut forgets every number from its new end on. A copy also sweeps numbers for
@@ -301,20 +341,39 @@ impl PrefixPlan {
     }
 
     /// Keep the prefix in this transaction, before intake appends its replacement.
-    /// An invalidated cut plan aborts the transaction with [`PREFIX_MOVED`] or
-    /// [`PREFIX_UNFIT`]; intake maps those signals to a fresh host read or a copy retry.
+    /// An invalidated cut plan aborts the transaction with [`PREFIX_MOVED`],
+    /// [`PREFIX_UNFIT`] or [`PREFIX_FOLD_STALE`]; intake maps those signals to a fresh host
+    /// read, a copy retry or a new plan.
     pub(super) fn write(&self, tx: &mut store::Tx<'_>, now: u64) -> rusqlite::Result<()> {
         match self {
             Self::Copy(moving) => moving.write(tx),
-            Self::Cut { cut, .. } => match tx.cut_current_line(cut, now)? {
-                store::truncate::CutOutcome::Cut(_) => Ok(()),
-                store::truncate::CutOutcome::Moved => {
-                    Err(rusqlite::Error::InvalidParameterName(PREFIX_MOVED.into()))
+            Self::Cut {
+                cut,
+                folded,
+                fold_in_write,
+                ..
+            } => {
+                let refuse =
+                    |signal: &str| Err(rusqlite::Error::InvalidParameterName(signal.into()));
+                let mut current = folded.as_ref();
+                if let Some(folded) = folded {
+                    if !tx.folds_still_apply(&cut.lineage, folded)? {
+                        if !fold_in_write {
+                            return refuse(PREFIX_FOLD_STALE);
+                        }
+                        current = None;
+                    }
                 }
-                store::truncate::CutOutcome::Unfit(_) => {
-                    Err(rusqlite::Error::InvalidParameterName(PREFIX_UNFIT.into()))
+                if current.is_none() {
+                    tracing::warn!(target: "runner", session = %tx.session_ref, keep_end = cut.keep_end,
+                        "a history rewrite reads its runs' kept messages inside the write");
                 }
-            },
+                match tx.cut_current_line_folded(cut, now, current)? {
+                    store::truncate::CutOutcome::Cut(_) => Ok(()),
+                    store::truncate::CutOutcome::Moved => refuse(PREFIX_MOVED),
+                    store::truncate::CutOutcome::Unfit(_) => refuse(PREFIX_UNFIT),
+                }
+            }
         }
     }
 }
@@ -478,8 +537,11 @@ impl SurvivorMove {
 impl Runner {
     /// Plan how intake keeps `session`'s first `count` entries, without writing them.
     /// A cut uses only the entry index and leaves `session` and `guard` unchanged.
-    /// `force_copy` skips the cut even if it would fit; intake uses it for the defensive
-    /// retry described by [`PREFIX_UNFIT`].
+    /// `retry.force_copy` skips the cut even if it would fit; intake uses it for the
+    /// defensive retry described by [`PREFIX_UNFIT`].
+    ///
+    /// The runs a cut takes entries from are read back and folded again here, before the
+    /// write ([`store::run_folds`]): that can mean every message of a long running turn.
     ///
     /// A copy reads the kept bodies, releasing `guard` only for bodies the host must
     /// serve and taking it again before checking whether the session changed. On success
@@ -491,7 +553,7 @@ impl Runner {
         session_ref: &str,
         session: &mut SessionRecord,
         count: usize,
-        force_copy: bool,
+        retry: Retry,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<PrefixPlan, &'static str> {
         let plan = self
@@ -510,7 +572,7 @@ impl Runner {
                 } else {
                     tx.line_cut_unfit(&session.lineage, keep_end)?
                 }
-                .or(force_copy.then_some("cut_became_unfit"));
+                .or(retry.force_copy.then_some("cut_became_unfit"));
                 if let Some(reason) = reason {
                     return Ok(Err(reason));
                 }
@@ -535,19 +597,39 @@ impl Runner {
                 } else {
                     None
                 };
-                Ok(Ok(PrefixPlan::Cut {
-                    cut: store::truncate::LineCut {
-                        lineage: session.lineage.clone(),
-                        end: catalog.end,
-                        keep_end,
-                    },
-                    removed,
-                    newest_kept_run,
-                }))
+                let cut = store::truncate::LineCut {
+                    lineage: session.lineage.clone(),
+                    end: catalog.end,
+                    keep_end,
+                };
+                let runs: std::collections::BTreeSet<&str> = removed
+                    .values()
+                    .filter_map(|entry| entry.run_id.as_deref())
+                    .collect();
+                // A read that fails leaves the runs to the write, which reports why.
+                let kept = tx.read_kept_runs(&cut, runs);
+                Ok(Ok((cut, removed, newest_kept_run, kept)))
             })
             .map_err(unreadable!())?;
         match plan {
-            Ok(plan) => Ok(plan),
+            Ok((cut, removed, newest_kept_run, kept)) => {
+                let folded = match kept {
+                    Ok(kept) => kept.fold().await,
+                    Err(error) => Err(error),
+                };
+                Ok(PrefixPlan::Cut {
+                    cut,
+                    removed,
+                    newest_kept_run,
+                    folded: folded
+                        .inspect_err(|error| {
+                            tracing::warn!(target: "runner", session = %session_ref, %error,
+                                "the kept messages of a rewritten run could not be read before the write");
+                        })
+                        .ok(),
+                    fold_in_write: retry.fold_in_write,
+                })
+            }
             Err(reason) => {
                 let moving = self
                     .plan_surviving_prefix(session_ref, session.clone(), count, guard)

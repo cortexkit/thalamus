@@ -291,6 +291,7 @@ pub mod deferred_interrupts;
 pub(crate) mod report_acks;
 pub(crate) mod request_answers;
 pub(crate) mod restore_calls;
+pub(crate) mod run_folds;
 pub(crate) mod run_request_facts;
 pub mod session_facts;
 pub(crate) mod session_parts;

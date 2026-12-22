@@ -921,7 +921,13 @@ fn copy_after_the_first(
                 &mut batch,
                 Some(crate::runner::window_ingest::Observe::Default),
                 &mut guard,
-                Some((&rewrite, true)),
+                Some((
+                    &rewrite,
+                    crate::runner::lineage::Retry {
+                        force_copy: true,
+                        ..Default::default()
+                    },
+                )),
                 read_at,
             )
             .await

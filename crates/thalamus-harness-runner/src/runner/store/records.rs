@@ -624,6 +624,9 @@ impl Tx<'_> {
                     self.notice_sends.borrow_mut().insert(send_id.to_owned());
                 }
             }
+            if let Some(content) = self.content {
+                content.folds.forget_run(self.session_ref, id);
+            }
             self.finished_runs.borrow_mut().insert(
                 id.to_owned(),
                 crate::routing::RunEnd {
