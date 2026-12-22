@@ -63,7 +63,7 @@ fn assert_no_tool_dispatch(rig: &Rig) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs --features test-support, Pi 1.10.0 in PI_BIN, Node and python3"]
+#[ignore = "needs --features test-support, Pi 1.11.0 in PI_BIN, Node and python3"]
 async fn real_pi_tool_repetition_guidance_reaches_the_model() {
     let (rig, hosted, owner) = limits_rig().await;
     open_tests::provider(&rig.f)

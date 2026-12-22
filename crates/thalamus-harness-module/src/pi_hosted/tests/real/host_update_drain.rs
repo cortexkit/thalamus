@@ -155,7 +155,7 @@ async fn real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.10.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+#[ignore = "needs Pi 1.11.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
 async fn real_hosted_pi_adopts_carried_head_with_older_model_facts() {
     use crate::{
         model_facts::{held, publish_test_version},

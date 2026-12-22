@@ -351,8 +351,8 @@ attests `thalamus-harness`.
 
 Every head attaches to the module through the holder process that runs Pi; there is no
 discovery file or direct attach listener. A Pi without a connection to its holder stays
-unattached. Hosted heads use Pi 1.10.0, with 1.9.1 for rollback, and still accept
-1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0.
+unattached. Hosted heads use Pi 1.11.0, with 1.10.0 for rollback, and still accept
+1.9.1, 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0.
 Pi's compaction and cache warming must be switched off in every admitted version.
 
 A Pi tool call the module keys is keyed `<Pi session id>/<assistant entry id>/<call id>`,
@@ -482,7 +482,7 @@ Example deployment `config.json` for installed Pi heads:
 ```
 
 On Windows, `pi` names the installed npm package's `dist\bundle\cli.js`, and `node`
-names the folder containing `node.exe` (Node 22.19 or newer for Pi 1.10.0). The keeper
+names the folder containing `node.exe` (Node 22.19 or newer for Pi 1.11.0). The keeper
 runs the JavaScript entry directly with `node.exe`; `.cmd` and `.bat` shims are refused
 at configuration validation. For example:
 
@@ -615,8 +615,8 @@ changing the source. It reads OpenCode's `opencode/opencode.db` under `$XDG_DATA
 (default `~/.local/share`) or Pi's `sessions/` under `$PI_CODING_AGENT_DIR`
 (default `~/.pi/agent`). The caller names the chat by harness and native session id,
 not by file path. Import supports main chats written by OpenCode 2.4.x, 2.5.x and 2.6.x releases,
-and version 3 Pi journals with entry types known to Pi 1.10.0 (unchanged from 1.8.0,
-1.9.0 and 1.9.1).
+and version 3 Pi journals with entry types known to Pi 1.11.0 (unchanged from 1.8.0
+through 1.10.0).
 
 OpenCode 2.6 can store attachment bytes outside a chat, even in a chat started on
 an older release. Thalamus cannot copy those attachments. Listing checks the first
