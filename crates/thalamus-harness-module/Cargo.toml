@@ -3,6 +3,7 @@ name = "thalamus-harness-module"
 version = "0.1.0"
 edition = "2021"
 license.workspace = true
+repository.workspace = true
 publish = false
 description = "Independent supervised harness control and durable callback process"
 

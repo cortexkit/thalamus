@@ -39,6 +39,7 @@ opt-level = 3
 
 [workspace.package]
 license = "MIT"
+repository = "https://github.com/cortexkit/thalamus"
 
 [workspace.dependencies]
 # Sibling contract crates are git-rev dependencies pinned to a specific pushed
