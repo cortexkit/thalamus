@@ -937,9 +937,8 @@ impl Runner {
     /// that may have run, with its result. For hosts whose call keys start with the
     /// message's id (OpenCode 2).
     pub fn reply_sent_calls(&self, reference: &str, mid: &str) -> Result<bool, Error> {
-        Ok(self
-            .store
-            .snapshot(reference, |tx| tx.has_calls_of_reply(mid))?)
+        self.store
+            .snapshot(reference, |tx| tx.has_calls_of_reply(mid))
     }
 
     pub async fn exclude_host_message(&self, reference: &str, mid: &str) -> Result<(), Error> {
