@@ -3,10 +3,11 @@
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
-source_dir="${1:?usage: $0 <source-dir> <asset-dir> <darwin-target> <revision>}"
+source_dir="${1:?usage: $0 <source-dir> <asset-dir> <darwin-target> <revision> <notices>}"
 asset_dir="${2:?asset directory is required}"
 target="${3:?darwin target is required}"
 revision="${4:?revision is required}"
+notices="${5:?third-party notices file is required}"
 [[ "$target" == darwin-arm64 ]] || { echo "not a supported darwin target: $target" >&2; exit 1; }
 
 : "${APP_STORE_CONNECT_API_KEY_PATH:?App Store Connect API key path is required}"
@@ -35,7 +36,7 @@ if ! grep -Fxq "Identifier=$binary" <<< "$details" ||
     exit 1
 fi
 
-python3 "$script_dir/assets.py" pack "$source_dir" "$asset_dir" "$target" "$revision"
+python3 "$script_dir/assets.py" pack "$source_dir" "$asset_dir" "$target" "$revision" "$notices"
 archive="$asset_dir/$binary-$target.zip"
 result=$(xcrun notarytool submit "$archive" \
     --key "$APP_STORE_CONNECT_API_KEY_PATH" \

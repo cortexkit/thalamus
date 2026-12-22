@@ -136,7 +136,7 @@ class ReleaseAssets(unittest.TestCase):
         self.built = self.root / "built"
         self.output = self.root / "output"
 
-    def pack(self, target="linux-x64", *, reported=None, mode=0o755, image=None):
+    def pack(self, target="linux-x64", *, reported=None, mode=0o755, image=None, notices="License texts\n"):
         binary = self.source / assets.member_name(target)
         if target in WINDOWS_TARGETS:
             binary.write_bytes(pe_image(target, normal=("ucrtbase.dll",)) if image is None else image)
@@ -152,7 +152,10 @@ assert Path(sys.argv[0]).with_name("opencode2-plugin").is_dir()
 print({reported!r})
 ''')
         binary.chmod(mode)
-        assets.pack(argparse.Namespace(source=self.source, directory=self.built, target=target, revision=self.revision))
+        listed = self.root / "notices.md"
+        listed.write_text(notices)
+        assets.pack(argparse.Namespace(source=self.source, directory=self.built, target=target, revision=self.revision,
+                                       notices=listed))
         return self.built / f"{BINARY}-{target}.zip"
 
     def verify(self, target="linux-x64"):
@@ -217,6 +220,15 @@ print({reported!r})
     def test_rejects_nonexecutable_binary(self):
         with self.assertRaisesRegex(ValueError, "must be a nonempty executable"):
             self.pack(mode=0o644)
+
+    def test_archive_carries_the_third_party_notices_and_refuses_empty_ones(self):
+        with ZipFile(self.pack(notices="MIT, for example\n")) as archive:
+            self.assertEqual(archive.read("THIRD-PARTY-NOTICES.md"), b"MIT, for example\n")
+        with self.assertRaisesRegex(ValueError, "THIRD-PARTY-NOTICES.md must be nonempty"):
+            self.pack("linux-arm64", notices="")
+
+    def test_matrix_names_the_rust_target_of_every_archive(self):
+        self.assertEqual(assets.TRIPLES.keys(), assets.RUNNERS.keys())
 
     def test_windows_is_withheld_and_manifest_retains_installer_format(self):
         self.assertEqual(assets.targets(False), UNIX_TARGETS)
