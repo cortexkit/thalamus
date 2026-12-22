@@ -238,11 +238,15 @@ async fn pause(rig: &Rig, routed: &Routed, name: &str, hold_id: &str) -> Paused 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Linux, the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Linux, the default or rollback Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_spend_limit_pauses_then_resumes_or_cancels() {
-    assert_eq!(
-        real_claude_version(),
-        crate::claude_code::process::PINNED_VERSION
+    let version = real_claude_version();
+    assert!(
+        matches!(
+            version,
+            crate::claude_code::process::PINNED_VERSION | "2.1.354"
+        ),
+        "needs the default or rollback Claude Code, got {version}"
     );
     let rig = Rig::start("cc-spend-limit").await;
     let routed = rig.route_through_gateway().await;
