@@ -1,0 +1,276 @@
+{
+  "result": {
+    "head": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 8
+    },
+    "history_version": 0,
+    "incarnation": "inc_3eedb4cfe5e2426ba2f6009d9fbeb786",
+    "messages": [
+      {
+        "created_at": 1797976346201,
+        "delivered_as": {
+          "mode": "idle_start"
+        },
+        "message": {
+          "createdAt": 1797976346201,
+          "finishedAt": null,
+          "id": "step-0",
+          "kind": "prompt",
+          "parts": [
+            {
+              "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text."
+            }
+          ],
+          "role": "user",
+          "status": 3,
+          "stepDigest": "8c2279400b2c33946e225f12a16425db7bca4d5c879f66f498afbb8af98e02c1",
+          "stopReason": null,
+          "toolCallId": "",
+          "toolName": "",
+          "trajectoryId": ""
+        },
+        "mid": "step-0",
+        "ordinal": 1,
+        "role": "user",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_80e161a349d904eb841eae0e"
+        },
+        "send_id": "start",
+        "sender": "prefrontal-core",
+        "time": {
+          "completed": null,
+          "created": 1797976346201
+        },
+        "tool_calls": [],
+        "written_at": 1797976346201
+      },
+      {
+        "completed_at": 1797976346535,
+        "created_at": 1797976346270,
+        "message": {
+          "createdAt": 1797976346270,
+          "finishedAt": 1797976346535,
+          "id": "step-1",
+          "kind": "model",
+          "parts": [
+            {
+              "text": "I will echo the sample text."
+            },
+            {
+              "functionCall": {
+                "args": {
+                  "text": "sample text",
+                  "toolSummary": "Echo text"
+                },
+                "id": "3e328795-d5b1-4af7-bfa0-a339ee63aa33",
+                "name": "mcp_thalamus_echo"
+              },
+              "thoughtSignature": "YWd5U2lnRWNobw=="
+            }
+          ],
+          "role": "model",
+          "status": 3,
+          "stepDigest": "10050614fd730fb5cd37a0cfa7c07e5e9a10fc88106103ede122308f9023891b",
+          "stopReason": 2,
+          "toolCallId": "",
+          "toolName": "",
+          "trajectoryId": ""
+        },
+        "mid": "step-1",
+        "ordinal": 2,
+        "role": "assistant",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_80e161a349d904eb841eae0e"
+        },
+        "time": {
+          "completed": 1797976346535,
+          "created": 1797976346270
+        },
+        "tool_calls": [
+          {
+            "call_key": "g:2ad6715d-2a98-4340-aca7-a5b25688ed21/step-1/3e328795-d5b1-4af7-bfa0-a339ee63aa33",
+            "dispatched_to": "prefrontal-core",
+            "indeterminate": false,
+            "tool_call_id": "3e328795-d5b1-4af7-bfa0-a339ee63aa33"
+          }
+        ],
+        "tool_times": [
+          {
+            "call_key": "g:2ad6715d-2a98-4340-aca7-a5b25688ed21/step-1/3e328795-d5b1-4af7-bfa0-a339ee63aa33",
+            "finished_at": 1797976347216,
+            "name": "echo",
+            "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+            "started_at": 1797976346598,
+            "tool_call_id": "3e328795-d5b1-4af7-bfa0-a339ee63aa33"
+          }
+        ],
+        "written_at": 1797976346270
+      },
+      {
+        "created_at": 1797976346535,
+        "message": {
+          "createdAt": 1797976346535,
+          "finishedAt": 1797976347224,
+          "id": "step-2",
+          "kind": "tool",
+          "parts": [
+            {
+              "functionResponse": {
+                "id": "3e328795-d5b1-4af7-bfa0-a339ee63aa33",
+                "name": "mcp_thalamus_echo",
+                "response": {
+                  "output": "ECHO_RECOVERED"
+                }
+              }
+            }
+          ],
+          "role": "user",
+          "status": 3,
+          "stepDigest": "bf111cb1583bc3ab15cfb91aa940f4c7ed518acc164f71f69d8f8b49434ac9f7",
+          "stopReason": null,
+          "toolCallId": "3e328795-d5b1-4af7-bfa0-a339ee63aa33",
+          "toolName": "mcp_thalamus_echo",
+          "trajectoryId": "eddcf278-9b7d-4509-bd36-e5e2fc16f744"
+        },
+        "mid": "step-2",
+        "ordinal": 3,
+        "role": "user",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_80e161a349d904eb841eae0e"
+        },
+        "time": {
+          "completed": 1797976347224,
+          "created": 1797976346535
+        },
+        "tool_calls": [],
+        "written_at": 1797976346535
+      },
+      {
+        "client_message_id": "app-message-1",
+        "created_at": 1797976347235,
+        "delivered_as": {
+          "mode": "steer"
+        },
+        "message": {
+          "createdAt": 1797976347235,
+          "finishedAt": null,
+          "id": "step-3",
+          "kind": "prompt",
+          "parts": [
+            {
+              "text": "Please also count the words."
+            }
+          ],
+          "role": "user",
+          "status": 3,
+          "stepDigest": "2b0b028a084ae82a46571610cb575fa2caf97878c0832e46b6e6fcc18e1584cc",
+          "stopReason": null,
+          "toolCallId": "",
+          "toolName": "",
+          "trajectoryId": ""
+        },
+        "mid": "step-3",
+        "ordinal": 4,
+        "role": "user",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_80e161a349d904eb841eae0e"
+        },
+        "send_id": "steer",
+        "sender": "occipital",
+        "time": {
+          "completed": null,
+          "created": 1797976347235
+        },
+        "tool_calls": [],
+        "written_at": 1797976347235
+      },
+      {
+        "created_at": 1797976347279,
+        "delivered_as": {
+          "mode": "steer"
+        },
+        "message": {
+          "createdAt": 1797976347279,
+          "finishedAt": null,
+          "id": "step-4",
+          "kind": "prompt",
+          "parts": [
+            {
+              "text": "Reminder 3: the list is still open."
+            }
+          ],
+          "role": "user",
+          "status": 3,
+          "stepDigest": "57e99f9d33baa602d62316e7edad4eac1413336cf07838b06358e885805871a2",
+          "stopReason": null,
+          "toolCallId": "",
+          "toolName": "",
+          "trajectoryId": ""
+        },
+        "mid": "step-4",
+        "notice": true,
+        "ordinal": 5,
+        "role": "user",
+        "run": {
+          "episode": "1",
+          "final": false,
+          "run_id": "run_80e161a349d904eb841eae0e"
+        },
+        "send_id": "reminder",
+        "sender": "magic-context",
+        "time": {
+          "completed": null,
+          "created": 1797976347279
+        },
+        "tool_calls": [],
+        "written_at": 1797976347279
+      },
+      {
+        "completed_at": 1797976347348,
+        "created_at": 1797976347304,
+        "message": {
+          "createdAt": 1797976347304,
+          "finishedAt": 1797976347348,
+          "id": "step-5",
+          "kind": "model",
+          "parts": [
+            {
+              "text": "Stand-in final response."
+            }
+          ],
+          "role": "model",
+          "status": 3,
+          "stepDigest": "e4160ba17e63f9009b6981b817618194f7bbc6b68dd4e9a5c2eafdefa54173c2",
+          "stopReason": 2,
+          "toolCallId": "",
+          "toolName": "",
+          "trajectoryId": ""
+        },
+        "mid": "step-5",
+        "ordinal": 6,
+        "role": "assistant",
+        "run": {
+          "episode": "1",
+          "final": true,
+          "run_id": "run_80e161a349d904eb841eae0e"
+        },
+        "time": {
+          "completed": 1797976347348,
+          "created": 1797976347304
+        },
+        "tool_calls": [],
+        "written_at": 1797976347304
+      }
+    ]
+  }
+}

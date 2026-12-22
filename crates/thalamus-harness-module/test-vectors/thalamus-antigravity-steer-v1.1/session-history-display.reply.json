@@ -1,0 +1,123 @@
+{
+  "result": {
+    "history_version": 0,
+    "incarnation": "inc_3eedb4cfe5e2426ba2f6009d9fbeb786",
+    "messages": [
+      {
+        "mid": "step-0",
+        "ordinal": 1,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text."
+        },
+        "written_at": 1797976346201
+      },
+      {
+        "mid": "step-1",
+        "ordinal": 2,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "parts": [
+            {
+              "part": "0",
+              "text": "I will echo the sample text.",
+              "type": "text"
+            },
+            {
+              "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}",
+              "call_key": "g:2ad6715d-2a98-4340-aca7-a5b25688ed21/step-1/3e328795-d5b1-4af7-bfa0-a339ee63aa33",
+              "finished_at": 1797976347216,
+              "name": "echo",
+              "part": "1",
+              "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+              "started_at": 1797976346598,
+              "tool_call_id": "3e328795-d5b1-4af7-bfa0-a339ee63aa33",
+              "type": "tool_call"
+            }
+          ],
+          "role": "assistant",
+          "text": "I will echo the sample text."
+        },
+        "written_at": 1797976346270
+      },
+      {
+        "mid": "step-2",
+        "ordinal": 3,
+        "row": {
+          "parts": [
+            {
+              "content": "ECHO_RECOVERED",
+              "part": "0",
+              "tool_call_id": "3e328795-d5b1-4af7-bfa0-a339ee63aa33",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "written_at": 1797976346535
+      },
+      {
+        "mid": "step-3",
+        "ordinal": 4,
+        "row": {
+          "client_message_id": "app-message-1",
+          "parts": [
+            {
+              "part": "0",
+              "text": "Please also count the words.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "occipital",
+          "text": "Please also count the words."
+        },
+        "written_at": 1797976347235
+      },
+      {
+        "mid": "step-4",
+        "ordinal": 5,
+        "row": {
+          "notice": true,
+          "parts": [
+            {
+              "part": "0",
+              "text": "Reminder 3: the list is still open.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "magic-context",
+          "text": "Reminder 3: the list is still open."
+        },
+        "written_at": 1797976347279
+      },
+      {
+        "mid": "step-5",
+        "ordinal": 6,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "parts": [
+            {
+              "part": "0",
+              "text": "Stand-in final response.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "Stand-in final response."
+        },
+        "written_at": 1797976347304
+      }
+    ]
+  }
+}
