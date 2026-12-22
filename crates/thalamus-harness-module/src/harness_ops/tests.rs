@@ -1,6 +1,6 @@
 use std::{
     fs,
-    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    os::unix::fs::{symlink, MetadataExt},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
