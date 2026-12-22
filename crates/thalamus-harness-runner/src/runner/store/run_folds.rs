@@ -76,7 +76,7 @@ impl FoldMemos {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 impl Store {
     pub(crate) fn fold_memo_for_test(&self, session_ref: &str) -> Option<(u64, FoldMemo)> {
         self.content.folds.get(session_ref)
