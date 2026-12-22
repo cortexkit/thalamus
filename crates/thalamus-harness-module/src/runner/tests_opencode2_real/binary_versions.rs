@@ -9,7 +9,7 @@ fn binaries() -> (PathBuf, PathBuf) {
     let path = |name| {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| {
             panic!(
-                "set {name} to a verified OpenCode 2.4.4, 2.4.5, 2.4.6, 2.5.0, 2.5.1, 2.6.0, 2.6.1, 2.6.2, 2.6.3, 2.6.4, 2.6.5 or 2.6.6 executable"
+                "set {name} to a verified OpenCode 2.4.4, 2.4.5, 2.4.6, 2.5.0, 2.5.1, 2.6.0, 2.6.1, 2.6.2, 2.6.3, 2.6.4, 2.6.5, 2.6.6 or 2.6.7 executable"
             )
         }))
     };
@@ -54,11 +54,11 @@ fn is_rollback_pair(first: &str, second: &str) -> bool {
     matches!(
         (first, second),
         (
-            "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.6.6",
+            "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.6.6" | "2.6.7",
             "2.5.1"
         ) | (
             "2.5.1",
-            "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.6.6"
+            "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.6.6" | "2.6.7"
         )
     )
 }
@@ -78,6 +78,8 @@ fn is_exact_responses_pair(first: &str, second: &str) -> bool {
             | ("2.6.5", "2.6.4")
             | ("2.6.5", "2.6.6")
             | ("2.6.6", "2.6.5")
+            | ("2.6.6", "2.6.7")
+            | ("2.6.7", "2.6.6")
     ) || is_rollback_pair(first, second)
 }
 
@@ -87,7 +89,7 @@ fn assert_version_pair(first: &str, second: &str) {
             (first, second),
             ("2.4.4" | "2.4.6", "2.4.5") | ("2.4.5", "2.4.4" | "2.4.6")
         ) || is_exact_responses_pair(first, second),
-        "expected OpenCode 2.4.4/2.4.5, 2.4.5/2.4.6, 2.4.6/2.5.0, 2.5.0/2.5.1, 2.5.1/2.6.x, 2.6.1/2.6.2, 2.6.2/2.6.3, 2.6.3/2.6.4, 2.6.4/2.6.5 or 2.6.5/2.6.6, got {first} and {second}"
+        "expected OpenCode 2.4.4/2.4.5, 2.4.5/2.4.6, 2.4.6/2.5.0, 2.5.0/2.5.1, 2.5.1/2.6.x, 2.6.1/2.6.2, 2.6.2/2.6.3, 2.6.3/2.6.4, 2.6.4/2.6.5, 2.6.5/2.6.6 or 2.6.6/2.6.7, got {first} and {second}"
     );
 }
 
@@ -442,7 +444,7 @@ async fn real_opencode2_responses_adds_only_status_to_a_replayed_tool_call() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.6/2.5.0, 2.5.0/2.5.1, 2.5.1/2.6.x, 2.6.1/2.6.2, 2.6.2/2.6.3, 2.6.3/2.6.4, 2.6.4/2.6.5 or 2.6.5/2.6.6 in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
+#[ignore = "needs OpenCode 2.4.6/2.5.0, 2.5.0/2.5.1, 2.5.1/2.6.x, 2.6.1/2.6.2, 2.6.2/2.6.3, 2.6.3/2.6.4, 2.6.4/2.6.5, 2.6.5/2.6.6 or 2.6.6/2.6.7 in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
 async fn real_opencode2_responses_replays_tool_calls_without_changing_request_bytes() {
     let (primary, other) = binaries();
     let a = executable_version(&primary);
