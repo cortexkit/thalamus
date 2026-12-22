@@ -555,7 +555,10 @@ impl Tx<'_> {
         }
         for call in call_ids {
             self.tx.execute(
-                "UPDATE harness_runner_tool_call SET state='tombstone', outcome=NULL, args=NULL, changed_at=?3 \
+                // The model's id finds the call. By state, SQLite would read every settled
+                // call the session still keeps.
+                "UPDATE harness_runner_tool_call INDEXED BY harness_runner_tool_call_model \
+                 SET state='tombstone', outcome=NULL, args=NULL, changed_at=?3 \
                  WHERE session_ref=?1 AND tool_call_id=?2 AND state IN ('done','unknown')",
                 params![self.session_ref, call, now as i64],
             )?;

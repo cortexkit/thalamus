@@ -31,11 +31,14 @@
 //! The work is proportional to what is removed: each statement reads or deletes rows by
 //! a key that starts at the removed entries (their ordinals, or their message ids), never
 //! by walking the rows that remain. A few things scale with something else, all small:
-//! the media index rows of the line (that table has no index by message id), the
-//! session's pending landing intents, the surviving entries of a run that the undo cut
-//! through the middle of, which are read again to recount that run's summary, and, only
-//! when none of the entries just before the cut belongs to a run, the line's run
-//! summaries, to find the run of the newest entry that does.
+//! - the session's pending landing intents;
+//! - the media index rows of the line, only when a removed entry has no descriptor record:
+//!   that table has no index by message id, and the record names the rows to delete;
+//! - the surviving entries of a run that the cut goes through the middle of, which are
+//!   read again to recount that run's summary, unless the caller did so before its write
+//!   ([`run_folds`]);
+//! - only when none of the entries just before the cut belongs to a run, the line's run
+//!   summaries, to find the run of the newest entry that does.
 //!
 //! What stays, and why:
 //! - send records, run records and a run's recorded tool calls: they say what a caller
@@ -55,6 +58,7 @@
 //!   numbers keep every part they were given by design, since a revert can give a removed
 //!   part's number to a new part.
 use super::*;
+use crate::runner::descriptor::{Payload, Reference};
 use crate::runner::SessionRecord;
 use crate::sqlite_integer::{optional_sql_i64, read_u64, sql_i64};
 
@@ -134,7 +138,19 @@ impl Tx<'_> {
     /// plan) and `Unfit` (the suffix cannot be cut in place) write nothing. The caller may store
     /// replacement entries after the cut before committing.
     pub fn cut_current_line(&mut self, cut: &LineCut, now: u64) -> rusqlite::Result<CutOutcome> {
-        let outcome = self.truncate_line(cut, now)?;
+        self.cut_current_line_folded(cut, now, None)
+    }
+
+    /// [`Self::cut_current_line`], with the summaries of the runs that lose entries when
+    /// they were folded before this write ([`run_folds`]). The caller checked that they
+    /// still apply ([`Self::folds_still_apply`]).
+    pub(crate) fn cut_current_line_folded(
+        &mut self,
+        cut: &LineCut,
+        now: u64,
+        folded: Option<&run_folds::FoldedRuns>,
+    ) -> rusqlite::Result<CutOutcome> {
+        let outcome = self.truncate_line_folded(cut, now, folded)?;
         if matches!(outcome, CutOutcome::Cut(_)) {
             self.note_history_rewrite(Some(cut.keep_end))?;
         }
@@ -301,7 +317,17 @@ impl Tx<'_> {
     /// Cut the session's current line back to `cut.keep_end`, if the line is still as
     /// `cut` planned it. See the module notes for what goes with the removed entries and
     /// what stays.
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn truncate_line(&mut self, cut: &LineCut, now: u64) -> rusqlite::Result<CutOutcome> {
+        self.truncate_line_folded(cut, now, None)
+    }
+
+    fn truncate_line_folded(
+        &mut self,
+        cut: &LineCut,
+        now: u64,
+        folded: Option<&run_folds::FoldedRuns>,
+    ) -> rusqlite::Result<CutOutcome> {
         let Some(mut session) = self.session::<SessionRecord>()? else {
             return Ok(CutOutcome::Moved);
         };
@@ -326,6 +352,7 @@ impl Tx<'_> {
         }
         let keep_end = cut.keep_end;
         let base = params![self.session_ref, lineage, sql_i64(keep_end)?];
+        self.cut_media_rows(lineage, &removed)?;
         // The rows numbered from the cut on, by their ordinal keys.
         for table in [
             "harness_runner_entry",
@@ -375,9 +402,11 @@ impl Tx<'_> {
                 // A removed result's counts go, so a result stored later under the same
                 // id never shows them. A call still waiting for a late reply keeps the
                 // format that reply needs.
-                "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND result_mid=?2
-                   AND result_format IS NULL",
-                "UPDATE harness_runner_tool_result
+                // Both name their index: by the session alone SQLite reads the counts of
+                // every call the session ever made.
+                "DELETE FROM harness_runner_tool_result INDEXED BY harness_runner_tool_result_by_part
+                   WHERE session_ref=?1 AND result_mid=?2 AND result_format IS NULL",
+                "UPDATE harness_runner_tool_result INDEXED BY harness_runner_tool_result_by_part
                    SET lines_omitted=NULL,bytes_omitted=NULL,result_mid=NULL,result_part=NULL
                    WHERE session_ref=?1 AND result_mid=?2",
             ] {
@@ -395,12 +424,6 @@ impl Tx<'_> {
         let mids: Vec<&str> = removed.iter().map(|entry| entry.mid.as_str()).collect();
         let listed = serde_json::to_string(&mids)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        // The media index has no index by message id: this reads the line's media rows.
-        self.cut_execute(
-            "DELETE FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2
-             AND mid IN (SELECT value FROM json_each(?3))",
-            params![self.session_ref, lineage, listed],
-        )?;
         // A tool-result landing recorded but not yet applied, on a removed carrier: the
         // send is still waiting, and its retry lands it on a message that remains.
         self.cut_execute(
@@ -424,7 +447,10 @@ impl Tx<'_> {
             .iter()
             .filter_map(|entry| entry.run_id.as_deref())
             .collect();
-        self.reproject_runs(lineage, runs.iter().copied())?;
+        match folded {
+            Some(folded) => self.put_folded_runs(lineage, runs.iter().copied(), folded)?,
+            None => self.reproject_runs(lineage, runs.iter().copied())?,
+        }
         self.move_catalog_back(&catalog, keep_end, &removed, !runs.is_empty())?;
         // A tool result's carrier that is gone carries nothing more: new results can
         // carry the sends still waiting.
@@ -446,6 +472,51 @@ impl Tx<'_> {
         Ok(CutOutcome::Cut(
             mids.into_iter().map(str::to_owned).collect(),
         ))
+    }
+
+    /// Delete the media index rows of `removed`, before their descriptor records go. The
+    /// index is keyed by payload digest, and an entry's record names the digest of every
+    /// payload indexed for it: both are written together from the same description. An
+    /// entry without a readable record is looked for among the line's media rows.
+    fn cut_media_rows(&self, lineage: &str, removed: &[LineEntry]) -> rusqlite::Result<()> {
+        let mut unrecorded = Vec::new();
+        for entry in removed {
+            let recorded = self
+                .cut_query(
+                    "SELECT payloads FROM harness_runner_entry_media
+                     WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                    params![self.session_ref, lineage, sql_i64(entry.ordinal)?],
+                    |row| row.get::<_, String>(0),
+                )?
+                .pop()
+                .and_then(|raw| serde_json::from_str::<Vec<Payload>>(&raw).ok());
+            let Some(payloads) = recorded else {
+                unrecorded.push(entry.mid.as_str());
+                continue;
+            };
+            let digests: std::collections::BTreeSet<&str> = payloads
+                .iter()
+                .filter_map(|payload| match &payload.reference {
+                    Reference::MediaRef { sha256, .. } => Some(sha256.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for sha256 in digests {
+                self.cut_execute(
+                    "DELETE FROM harness_runner_media
+                     WHERE session_ref=?1 AND lineage=?2 AND sha256=?3 AND mid=?4",
+                    params![self.session_ref, lineage, sha256, entry.mid],
+                )?;
+            }
+        }
+        if !unrecorded.is_empty() {
+            self.cut_execute(
+                "DELETE FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2
+                 AND mid IN (SELECT value FROM json_each(?3))",
+                params![self.session_ref, lineage, encode(&unrecorded)?],
+            )?;
+        }
+        Ok(())
     }
 
     /// Point `catalog`'s line at its entries before `keep_end`, after `removed` (the

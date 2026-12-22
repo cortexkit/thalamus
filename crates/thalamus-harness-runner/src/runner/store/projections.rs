@@ -33,7 +33,7 @@ pub struct RunFacts {
 }
 
 impl RunFacts {
-    fn fold(&mut self, ordinal: u64, facts: EntryFacts) {
+    pub(super) fn fold(&mut self, ordinal: u64, facts: EntryFacts) {
         if self.through.is_some_and(|through| ordinal <= through) {
             return;
         }
@@ -86,6 +86,64 @@ fn parse(raw: &str) -> rusqlite::Result<serde_json::Value> {
     serde_json::from_str(raw).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
 }
 
+/// Where the run facts of a session's entries are read from.
+pub(super) enum FactSource {
+    /// The body, and what the host's journal reports beside it: a Claude Code message
+    /// names neither its model nor its usage.
+    Journal(
+        &'static dyn super::entry_codec::EntryCodec,
+        std::sync::Arc<dyn super::harness_content::HarnessContent>,
+    ),
+    /// Every other host's body holds its own run facts, read by the session's codec as
+    /// intake read them.
+    Body(&'static dyn super::entry_codec::EntryCodec),
+    /// With no session record there is no host to read the bodies by: the line's entries
+    /// count as no step, which a later write of the record corrects.
+    Unknown,
+}
+
+type Reported = std::collections::HashMap<String, crate::bridge::shim_v4::StepFacts>;
+
+impl FactSource {
+    /// What the host's journal reports beside the bodies of `mids`.
+    pub(super) fn reported(&self, mids: &[&str]) -> rusqlite::Result<Reported> {
+        match self {
+            Self::Journal(_, reader) if !mids.is_empty() => reader
+                .entry_facts(mids)
+                .map_err(rusqlite::Error::InvalidParameterName),
+            _ => Ok(Default::default()),
+        }
+    }
+
+    /// The facts of message `mid` with body `value`, before any stopped-step record of it
+    /// is applied; `None` when there is no host to read the body by.
+    fn decoded(
+        &self,
+        mid: &str,
+        value: &serde_json::Value,
+        reported: &Reported,
+    ) -> Option<EntryFacts> {
+        let (Self::Journal(codec, _) | Self::Body(codec)) = self else {
+            return None;
+        };
+        let mut facts = super::entry_codec::decode_with_id(*codec, value, mid).run_facts;
+        if let Some(reported) = reported.get(mid) {
+            crate::runner::window_ingest::fill_step_facts(&mut facts, reported);
+        }
+        Some(facts)
+    }
+
+    /// [`Self::decoded`], from a stored body.
+    pub(super) fn facts(
+        &self,
+        mid: &str,
+        raw: &str,
+        reported: &Reported,
+    ) -> rusqlite::Result<Option<EntryFacts>> {
+        Ok(self.decoded(mid, &parse(raw)?, reported))
+    }
+}
+
 impl Tx<'_> {
     /// Reprojections read host facts from the same source as the message body.
     pub(super) fn facts_from_body(
@@ -93,6 +151,15 @@ impl Tx<'_> {
         mid: &str,
         value: &serde_json::Value,
     ) -> rusqlite::Result<EntryFacts> {
+        let source = self.fact_source()?;
+        match source.decoded(mid, value, &source.reported(&[mid])?) {
+            Some(facts) => self.with_stopped_facts(mid, facts),
+            None => Ok(EntryFacts::none()),
+        }
+    }
+
+    /// Where this session's entries' run facts are read from.
+    pub(super) fn fact_source(&self) -> rusqlite::Result<FactSource> {
         if matches!(
             self.content_locator()?,
             Some(super::harness_content::ContentLocator::ClaudeCode { .. })
@@ -100,28 +167,12 @@ impl Tx<'_> {
             let codec =
                 super::entry_codec::for_profile(crate::compaction::ANTHROPIC_SERIALIZER_PROFILE)
                     .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            let mut decoded = super::entry_codec::decode_with_id(codec, value, mid);
-            let reported = self
-                .content_reader()?
-                .entry_facts(&[mid])
-                .map_err(rusqlite::Error::InvalidParameterName)?;
-            if let Some(facts) = reported.get(mid) {
-                crate::runner::window_ingest::fill_step_facts(&mut decoded.run_facts, facts);
-            }
-            return self.with_stopped_facts(mid, decoded.run_facts);
+            return Ok(FactSource::Journal(codec, self.content_reader()?));
         }
-        // Every other host's body holds its own run facts, read by the session's codec as
-        // intake read them.
-        let Some(harness) = self.entry_harness()? else {
-            // With no session record there is no host to read the bodies by: the line's
-            // entries count as no step, which a later write of the record corrects.
-            return Ok(EntryFacts::none());
-        };
-        let codec = super::entry_codec::for_harness(&harness)?;
-        self.with_stopped_facts(
-            mid,
-            super::entry_codec::decode_with_id(codec, value, mid).run_facts,
-        )
+        Ok(match self.entry_harness()? {
+            Some(harness) => FactSource::Body(super::entry_codec::for_harness(&harness)?),
+            None => FactSource::Unknown,
+        })
     }
     /// The run's newest real host user message, not a synthetic tool-result receipt.
     /// A later run's input must not veto this run's final answer. "Newest" is by when the
@@ -407,10 +458,10 @@ impl Tx<'_> {
         run_ids: impl IntoIterator<Item = &'r str>,
     ) -> rusqlite::Result<()> {
         for run_id in run_ids {
-            self.tx.execute(
-                "DELETE FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2 AND run_id=?3",
-                params![self.session_ref, lineage, run_id],
-            )?;
+            // The run may have gained or lost an entry that a remembered fold covers.
+            if let Some(content) = self.content {
+                content.folds.forget(self.session_ref);
+            }
             let mut statement = self.tx.prepare(&format!(
                 "SELECT {COLUMNS} FROM harness_runner_entry
                  WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal"
@@ -426,11 +477,30 @@ impl Tx<'_> {
                     self.facts_from_body(&entry.mid, &parse(&entry.raw)?)?,
                 );
             }
-            if !entries.is_empty() {
-                self.put_run_facts(lineage, run_id, &facts_of_run)?;
-            }
+            self.replace_run_facts(
+                lineage,
+                run_id,
+                (!entries.is_empty()).then_some(&facts_of_run),
+            )?;
         }
         Ok(())
+    }
+
+    /// Replace `run_id`'s summary with `facts`, or remove it when the run has no entry.
+    pub(super) fn replace_run_facts(
+        &self,
+        lineage: &str,
+        run_id: &str,
+        facts: Option<&RunFacts>,
+    ) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_run_summary WHERE session_ref=?1 AND lineage=?2 AND run_id=?3",
+            params![self.session_ref, lineage, run_id],
+        )?;
+        match facts {
+            Some(facts) => self.put_run_facts(lineage, run_id, facts),
+            None => Ok(()),
+        }
     }
 
     /// Rebuild every run summary of `lineage` from its first `count` entries. This is the

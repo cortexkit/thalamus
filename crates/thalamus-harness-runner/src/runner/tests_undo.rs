@@ -619,7 +619,7 @@ async fn a_cut_removes_what_only_the_removed_entries_own_and_moves_the_catalog_b
         ("INSERT OR REPLACE INTO harness_runner_output_ref_request(session_ref,mid,request) VALUES (?1,?2,'{}')", "harness_runner_output_ref_request", "mid"),
         ("INSERT INTO harness_runner_call_dispatch(session_ref,call_key,module_id,schema_pin) VALUES (?1,?2||'/call','aft','pin')", "harness_runner_call_dispatch", "substr(call_key,1,length(call_key)-5)"),
         ("INSERT INTO harness_runner_landing_intent(session_ref,send_id,record) VALUES (?1,'land-'||?2,json_object('landing',json_object('mid',?2)))", "harness_runner_landing_intent", "json_extract(record,'$.landing.mid')"),
-        ("INSERT INTO harness_runner_media(session_ref,lineage,sha256,mid,path,mime,size) VALUES (?1,?3,'sha',?2,'$.parts[0]','image/png',1)", "harness_runner_media", "mid"),
+        ("INSERT INTO harness_runner_media(session_ref,lineage,sha256,mid,path,mime,size) VALUES (?1,?3,printf('%064d',7),?2,'$.parts[0]','image/png',1)", "harness_runner_media", "mid"),
         ("INSERT OR IGNORE INTO harness_runner_window_tag(session_ref,lineage,mid,part_id,n) VALUES (?1,?3,?2,'part',7)", "harness_runner_window_tag", "mid"),
     ];
     h.f.store
@@ -631,6 +631,32 @@ async fn a_cut_removes_what_only_the_removed_entries_own_and_moves_the_catalog_b
                     conn.execute(sql, rusqlite::params_from_iter(&params[..needed]))?;
                 }
             }
+            // An indexed image is named by its entry's descriptor record, except in an
+            // entry stored before those records existed.
+            let image = json!([{"pointer": "/parts/0", "required": true, "reference": {
+                "type": "media_ref", "kind": "image", "mime": "image/png", "byte_size": 1,
+                "sha256": format!("{:064}", 7)}}]);
+            for mid in [&gone, &kept] {
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE harness_runner_entry_media SET payloads=?4 WHERE session_ref=?1 AND lineage=?2
+                         AND ordinal=(SELECT ordinal FROM harness_runner_entry
+                                      WHERE session_ref=?1 AND lineage=?2 AND mid=?3)",
+                        rusqlite::params![key(), lineage, mid, image.to_string()],
+                    )?,
+                    1
+                );
+            }
+            conn.execute(
+                "DELETE FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2
+                 AND ordinal=(SELECT ordinal FROM harness_runner_entry
+                              WHERE session_ref=?1 AND lineage=?2 AND mid=?3)",
+                rusqlite::params![key(), lineage, third_prompt],
+            )?;
+            conn.execute(
+                "INSERT INTO harness_runner_media VALUES (?1,?2,'unrecorded',?3,'$','image/png',1)",
+                rusqlite::params![key(), lineage, third_prompt],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -654,6 +680,7 @@ async fn a_cut_removes_what_only_the_removed_entries_own_and_moves_the_catalog_b
             "{table} of a kept entry"
         );
     }
+    assert_eq!(count(&h.f, "harness_runner_media", "mid", &third_prompt), 0);
     // An OpenCode 2 prompt keeps its text in the message itself, so it has no part rows:
     // the kept entry whose parts must stay is the first turn's reply.
     let kept_reply = all[1].clone();

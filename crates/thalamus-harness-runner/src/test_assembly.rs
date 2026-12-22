@@ -122,8 +122,12 @@ impl ContentAdapters for TestAdapters {
         unavailable("the Claude Code journal reader")
     }
 
-    fn read_endpoint_unpublished(&self, _locator: &ContentLocator) -> bool {
-        unavailable("the OpenCode read-endpoint check")
+    fn read_endpoint_unpublished(&self, locator: &ContentLocator) -> bool {
+        match locator {
+            // A journal is a file: reading it waits for no server.
+            ContentLocator::Pi { .. } | ContentLocator::ClaudeCode { .. } => false,
+            _ => unavailable("the OpenCode read-endpoint check"),
+        }
     }
 
     async fn scan_media(

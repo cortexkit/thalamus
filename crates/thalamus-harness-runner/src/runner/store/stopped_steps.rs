@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 mod tests;
 
-#[derive(Serialize, Deserialize)]
+const STOPPED_RECORD: &str =
+    "SELECT facts FROM harness_runner_stopped_step WHERE session_ref=?1 AND mid=?2";
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Finalized {
     usage: stopped::Usage,
     provider: String,
@@ -18,7 +21,46 @@ struct Finalized {
     timing: Option<crate::bridge::shim_v4::StepTiming>,
 }
 
+/// The stopped-step records of some messages, read ahead of folding them.
+#[derive(Default)]
+pub(super) struct StoppedRecords(std::collections::HashMap<String, Finalized>);
+
+impl StoppedRecords {
+    /// [`Tx::with_stopped_facts`], from the records read.
+    pub(super) fn apply(&self, mid: &str, facts: EntryFacts) -> EntryFacts {
+        match self.0.get(mid).filter(|_| can_have_stopped(&facts)) {
+            Some(record) => Tx::apply_stopped_facts(facts, record.clone()),
+            None => facts,
+        }
+    }
+}
+
+/// Only host assistant steps (including their error rows) can have a stopped record.
+fn can_have_stopped(facts: &EntryFacts) -> bool {
+    facts.assistant || facts.errored || facts.step
+}
+
 impl Tx<'_> {
+    /// Add the stopped-step records of `mids` to `records`.
+    pub(super) fn stopped_records<'m>(
+        &self,
+        mids: impl IntoIterator<Item = &'m str>,
+        records: &mut StoppedRecords,
+    ) -> rusqlite::Result<()> {
+        let mut query = self.tx.prepare_cached(STOPPED_RECORD)?;
+        for mid in mids {
+            let record = query
+                .query_row(params![self.session_ref, mid], |row| {
+                    super::decode(&row.get::<_, String>(0)?)
+                })
+                .optional()?;
+            if let Some(record) = record {
+                records.0.insert(mid.to_owned(), record);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn finalize_stopped_step(
         &self,
         step: &RecordedStep<'_>,
@@ -94,11 +136,9 @@ impl Tx<'_> {
 
     fn stopped_record(&self, mid: &str) -> rusqlite::Result<Option<Finalized>> {
         self.tx
-            .query_row(
-                "SELECT facts FROM harness_runner_stopped_step WHERE session_ref=?1 AND mid=?2",
-                params![self.session_ref, mid],
-                |row| super::decode(&row.get::<_, String>(0)?),
-            )
+            .query_row(STOPPED_RECORD, params![self.session_ref, mid], |row| {
+                super::decode(&row.get::<_, String>(0)?)
+            })
             .optional()
     }
 
@@ -117,8 +157,7 @@ impl Tx<'_> {
         mid: &str,
         facts: EntryFacts,
     ) -> rusqlite::Result<EntryFacts> {
-        // Only host assistant steps (including their error rows) can have a stopped record.
-        if !facts.assistant && !facts.errored && !facts.step {
+        if !can_have_stopped(&facts) {
             return Ok(facts);
         }
         match self.stopped_record(mid)? {
