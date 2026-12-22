@@ -1457,8 +1457,9 @@ fn prompts_that_ended_long_ago_are_forgotten() {
 /// uncached input, cache reads and writes, and output with its thinking, from Anthropic.
 /// A response that reported no count at all (Claude Code records the text of an API error
 /// it met as a response of its own, every count zero) leaves its counts unknown. Its
-/// reasoning count is the one the gateway saw the response report, never the one Claude
-/// Code wrote beside the answer, which it writes whether or not one was reported.
+/// reasoning count is the one the gateway saw the response report. For a response the
+/// gateway no longer remembers, it is the one Claude Code recorded, unless that is the 0
+/// it also writes when none was reported.
 #[test]
 fn an_answers_step_facts_are_its_responses_counts() {
     let response = super::super::journal::Response {
@@ -1495,10 +1496,17 @@ fn an_answers_step_facts_are_its_responses_counts() {
             ..Default::default()
         }
     );
-    for unseen in [seen(&[("m", None)]), seen(&[("other", Some(4))])] {
+    let mut unreported = response.clone();
+    unreported.usage["output_tokens_details"]["thinking_tokens"] = json!(0);
+    for (response, gateway, expected) in [
+        (&response, seen(&[("m", None)]), None),
+        (&response, seen(&[("other", Some(1))]), Some(4)),
+        (&unreported, seen(&[("other", Some(1))]), None),
+        (&unreported, seen(&[("m", Some(0))]), Some(0)),
+    ] {
         assert_eq!(
-            step_facts("m", &response, &unseen, &Mutex::default()).reasoning_tokens,
-            None
+            step_facts("m", response, &gateway, &Mutex::default()).reasoning_tokens,
+            expected
         );
     }
     let made_up = super::super::journal::Response {

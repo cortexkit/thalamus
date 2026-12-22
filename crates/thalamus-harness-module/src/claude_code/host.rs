@@ -122,8 +122,9 @@ struct ObservedStep {
 }
 
 /// The accounting facts beside an answer: Claude Code's counts and request timing,
-/// enriched with gateway observations. Claude Code always writes thinking_tokens (even when
-/// unreported), so only the gateway can distinguish reported reasoning from unknown.
+/// enriched with gateway observations. Claude Code always writes thinking_tokens (0 when
+/// unreported), so the count the gateway saw is used first; the recorded one stands for a
+/// response the gateway no longer remembers.
 fn step_facts(
     mid: &str,
     response: &super::journal::Response,
@@ -137,9 +138,11 @@ fn step_facts(
         .iter()
         .rev()
         .find(|(message, _)| message == mid)
-        .and_then(|(_, count)| *count);
+        .map(|(_, count)| *count);
     let counted = facts.input_tokens.is_some() || facts.output_tokens.is_some();
-    facts.reasoning_tokens = reported.filter(|_| counted);
+    if let Some(reported) = reported {
+        facts.reasoning_tokens = reported.filter(|_| counted);
+    }
     let mut observed = observed.lock().unwrap_or_else(|p| p.into_inner());
     let index = observed
         .iter()

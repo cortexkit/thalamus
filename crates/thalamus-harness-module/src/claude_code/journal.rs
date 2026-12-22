@@ -406,10 +406,15 @@ impl Response {
                     .as_deref()
                     .is_some_and(|id| !id.is_empty()),
             // Claude Code writes `output_tokens_details.thinking_tokens` beside every
-            // answer, 0 when the response reported none, so its member says nothing of
-            // what was reported; the host takes the count from the response the gateway
-            // saw (`claude_code::host`'s `step_facts`).
-            reasoning_tokens: None,
+            // answer, 0 when the response reported none. So a 0 here is unknown, and any
+            // other count is the one the response reported. A new answer's count comes
+            // from the response itself (`claude_code::host`'s `step_facts`), where a
+            // reported 0 can be told apart.
+            reasoning_tokens: reading(
+                self.usage["output_tokens_details"]["thinking_tokens"]
+                    .as_u64()
+                    .filter(|&count| count > 0),
+            ),
             ..self.facts.clone()
         }
     }
