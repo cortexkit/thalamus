@@ -147,14 +147,37 @@ async fn withdraw(module: &Module, binding: &Binding, id: &str) -> Value {
         .await
 }
 
-/// Wait until the send `id` was delivered and is finished; answers its receipt. A steer its run
-/// ended without reads `finished` too, until it starts a run of its own.
+/// Wait until the run a message was sent into has ended without it; answers the first receipt
+/// after that. The message still goes out in a run of its own, so until then it is `pending`
+/// and names no run.
+async fn left_by_its_run(module: &Module, binding: &Binding, id: &str) -> Value {
+    let mut last = Value::Null;
+    let waited = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            last = receipt(module, binding, id).await;
+            if last["state"] != "active" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "the run of {id} never ended: {last}");
+    assert_eq!(last["state"], "pending", "{last}");
+    for absent in ["run_id", "delivered"] {
+        assert!(last.get(absent).is_none(), "{last}");
+    }
+    last
+}
+
+/// Wait until the send `id` is finished; answers its receipt, which says how it was delivered.
 async fn finished(module: &Module, binding: &Binding, id: &str) -> Value {
     let mut last = Value::Null;
     let waited = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             last = receipt(module, binding, id).await;
-            if last["state"] == "finished" && last.get("delivered").is_some() {
+            if last["state"] == "finished" {
+                assert!(last.get("delivered").is_some(), "{last}");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -389,9 +412,36 @@ async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
         assert_eq!(entry["notice"], notice, "{entry}");
     }
     route.close().await;
+
+    // The next message comes while the model writes its last answer, so its run ends without
+    // it, and it starts one of its own.
+    let answering = module
+        .start_run_with(
+            &owner,
+            json!({"send_id": "next", "prompt": "ANTIGRAVITY_HOLD: Please sum up.",
+                "model": {"provider": "google", "model": AGENT_MODEL}}),
+        )
+        .await;
+    rig.held().await;
+    wait_active(&module, &owner, &answering).await;
+    let late = json!({"send_id": "late", "client_message_id": "app-message-2",
+        "prompt": SECOND, "delivery": "steer"});
+    let late_sent = send_steer(&module, &reader, late.clone(), SECOND).await;
+    assert_eq!(late_sent["run_id"], answering, "{late_sent}");
+    std::fs::write(rig.out.join("release"), "go").unwrap();
+    let left = left_by_its_run(&module, &reader, "late").await;
+    let status = settle(&module.runner, &owner, &answering, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let own = finished(&module, &reader, "late").await;
+    assert_ne!(own["run_id"], answering, "{own}");
+    assert_eq!(
+        own["delivered"],
+        json!({"as": "turn", "ref": own["run_id"]})
+    );
     module.stop().await;
 
     if let Some(dir) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_STEER") {
+        let late_status = request("session.send_status", json!({"send_id":"late"}));
         plain_feed::write_samples(
             Path::new(&dir),
             README,
@@ -419,6 +469,21 @@ async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
                     "session-entries",
                     &entries_request,
                     json!({ "result": entries }),
+                ),
+                (
+                    "late-session-send-steer",
+                    &request("session.send", late),
+                    json!({ "result": late_sent }),
+                ),
+                (
+                    "late-session-send-status-run-ended",
+                    &late_status,
+                    json!({ "result": left }),
+                ),
+                (
+                    "late-session-send-status-own-run",
+                    &late_status,
+                    json!({ "result": own }),
                 ),
             ],
         );
@@ -698,6 +763,7 @@ async fn real_antigravity_steers_during_the_last_answer_start_the_next_run() {
     assert_eq!(sent["run_id"], run, "{sent}");
     steer(&module, &binding, "second", SECOND).await;
     std::fs::write(rig.out.join("release"), "go").unwrap();
+    left_by_its_run(&module, &binding, "first").await;
     let status = settle(&module.runner, &binding, &run, 45).await;
     assert_eq!(status["state"], "completed", "{status}");
 

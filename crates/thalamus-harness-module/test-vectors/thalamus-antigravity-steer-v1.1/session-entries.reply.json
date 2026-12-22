@@ -18,10 +18,10 @@
           }
         ],
         "role": "user",
-        "written_at": 1797976346201
+        "written_at": 1797981988484
       },
       {
-        "digest": "3e9323dcff14636624c2126e5fac11901a4b1fb486e9dec9123957bc883ad0b4",
+        "digest": "a4d68b77fec2a425a5ca244429e446e62b65775d891b0af56b778edac4e49bcf",
         "mid": "step-1",
         "ordinal": 2,
         "parts": [
@@ -36,9 +36,9 @@
             }
           },
           {
-            "call_id": "3e328795-d5b1-4af7-bfa0-a339ee63aa33",
-            "digest": "8acaae370772748e1f2150c65286b6ab82c8a5b2b180d962cbe2092a733c3dff",
-            "id": "3e328795-d5b1-4af7-bfa0-a339ee63aa33",
+            "call_id": "1486fd25-e696-4b06-98ed-9503d227e845",
+            "digest": "e4a94130e503f4a1517ac13e296b226ecddacebab3dd77955035bc6da6281a85",
+            "id": "1486fd25-e696-4b06-98ed-9503d227e845",
             "input": {
               "text": "sample text",
               "toolSummary": "Echo text"
@@ -56,7 +56,7 @@
           }
         ],
         "role": "assistant",
-        "written_at": 1797976346270
+        "written_at": 1797981988500
       },
       {
         "digest": "4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363",
@@ -64,7 +64,7 @@
         "ordinal": 3,
         "parts": [],
         "role": "user",
-        "written_at": 1797976346535
+        "written_at": 1797981988787
       },
       {
         "digest": "63a2d2f3464ea09361c2a59d1c58887f15e631da799c5f44470ee7aa00055eee",
@@ -86,7 +86,7 @@
           }
         ],
         "role": "user",
-        "written_at": 1797976347235
+        "written_at": 1797981989454
       },
       {
         "digest": "533d9512f8dad5b6deeb5b6abec6e16e83180bd48e8553b435c7387b4f3321c9",
@@ -109,7 +109,7 @@
           }
         ],
         "role": "user",
-        "written_at": 1797976347279
+        "written_at": 1797981989480
       },
       {
         "digest": "6cc093920e1c248ceab112832285aef86ee644b58cb58e8fb367e2b7fd91849e",
@@ -128,7 +128,7 @@
           }
         ],
         "role": "assistant",
-        "written_at": 1797976347304
+        "written_at": 1797981989510
       }
     ],
     "head": {

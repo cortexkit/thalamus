@@ -31,7 +31,7 @@ What the apps and Agent Coordination can read from it:
   `{"sender": "magic-context", "template": "reminder"}`. The person's message sent by the app
   has `{"sender": "occipital"}`. The owner's own prompt has no `notice`.
 
-Each pair holds the request and response JSON bodies. They are `occipital`'s, except
+Each pair holds the request and response JSON bodies. The pairs in the first table are `occipital`'s, except
 `session-entries`, which is `magic-context`'s; the session's owner started the run. `role-describe`, `session-subscribe`,
 `session-history-display`, `session-read` and `session-head` were read over the module's wire
 loop. The subscription has no acknowledgement, so its reply file is an array of all
@@ -49,9 +49,22 @@ quiet after the run.
 | `session-head` | The chat's head after the run. |
 | `session-entries` | The same steps as the compaction provider reads them. |
 
+## A message that comes too late for its run
+
 A message that comes while the model writes its last answer finds no later step to go in
-with. Its run ends with that answer, and the message starts a run of its own: its
-`session.send_status` then names that run and answers `{"as": "turn", "ref": <run id>}`.
+with. Its run ends with that answer, and the message then starts a run of its own. The three
+`late-` pairs are `occipital`'s calls for such a message, sent in the next turn of the same
+chat, after the pages above were read:
+
+| File stem | What it shows |
+| --- | --- |
+| `late-session-send-steer` | The message, sent during the last answer. Its answer names the run that is still going. |
+| `late-session-send-status-run-ended` | Right after that run's end: `pending`, with no run and no `delivered`. |
+| `late-session-send-status-own-run` | After its own run: `delivered: {"as": "turn", "ref": <its own run id>}`. |
+
+The end of the run a message was sent into never means that the message was delivered. Only
+`delivered` says so. Without it, the message's own `state` says what became of it: `pending`
+while it is still on its way, whatever `run_finished` or `run.status` say about that run.
 
 ## Re-record on Linux
 
