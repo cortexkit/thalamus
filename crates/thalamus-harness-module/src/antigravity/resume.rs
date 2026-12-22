@@ -55,7 +55,7 @@ pub(super) fn strip(body: &mut Value, recorded: &BTreeSet<String>) {
         .iter()
         .map(|item| {
             let trigger = item_id(item).is_some_and(|id| recorded.contains(id));
-            let notice = after_trigger && super::gateway::history::is_notice(item);
+            let notice = after_trigger && super::gateway::history::is_resume_notice(item);
             after_trigger = trigger;
             !trigger && !notice
         })
@@ -130,6 +130,9 @@ mod tests {
         ] {
             assert_eq!(stripped(&kept), kept);
         }
+        let discarded = json!({"role":"user","parts":[{"text":"Error: A response attempt was discarded because it was too long"}]});
+        let request = [wrapped("thalamus-resume:msg_a"), discarded.clone()];
+        assert_eq!(stripped(&request), [discarded]);
         // Only the one item right after a trigger goes.
         assert_eq!(
             stripped(&[wrapped("thalamus-resume:msg_a"), notice(), notice()]),

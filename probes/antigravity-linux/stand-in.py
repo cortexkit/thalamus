@@ -145,6 +145,9 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'functionCall': {'name': 'mcp_thalamus_extra', 'args': {'text': 'added tool', 'toolSummary': 'Call the added tool'}}, 'thoughtSignature': 'YWd5U2lnRXh0cmE='}, True)
             elif 'ANTIGRAVITY_CALL_EXTRA' in prompt:
                 self.send_part({'text': 'The added tool answered.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
+            elif 'ANTIGRAVITY_TOO_LONG' in prompt and self.first_time('too-long'):
+                # The agent throws this reply away and asks again.
+                self.send_part({'text': 'An endless answer, said again and again.'}, True, 'MAX_TOKENS')
             elif 'ANTIGRAVITY_HOLD' in prompt:
                 self.send_part({'text': 'Held partial response.'}, False)
                 self.hold()
@@ -173,11 +176,18 @@ class StandIn(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def send_part(self, part, finished):
+    def first_time(self, name):
+        marker = self.out / name
+        with self.lock:
+            new = not marker.exists()
+            marker.touch()
+        return new
+
+    def send_part(self, part, finished, reason='STOP'):
         candidate = {'content': {'role': 'model', 'parts': [part]}, 'index': 0}
         response = {'candidates': [candidate], 'responseId': self.response_id}
         if finished:
-            candidate['finishReason'] = 'STOP'
+            candidate['finishReason'] = reason
             response['usageMetadata'] = {'promptTokenCount': self.prompt_tokens, 'candidatesTokenCount': 5,
                                          'totalTokenCount': self.prompt_tokens + 5, 'cachedContentTokenCount': 3}
         self.wfile.write(('data: ' + json.dumps({'response': response}) + '\n\n').encode())

@@ -271,7 +271,7 @@ fn a_moved_reply_s_unsigned_first_call_takes_the_placeholder() {
 }
 
 #[test]
-fn a_replaced_text_loses_its_signature_and_two_adjacent_replies_are_refused() {
+fn a_replaced_text_loses_its_signature_and_a_reply_without_parts_is_left_out() {
     let items = items();
     let known = pair(&items, &steps()).unwrap().unwrap().known;
     let replaced = plan(
@@ -557,7 +557,7 @@ fn a_reply_stopped_half_way_takes_no_item() {
             .collect()
     };
     let request = texts(&["FIRST", "SECOND"]);
-    for status in [6, 8, 12] {
+    for status in [6, 7, 12] {
         let rows = [
             step(0, "prompt", "user", json!([{"text": "FIRST"}])),
             half(1, status),
@@ -608,4 +608,99 @@ fn a_cut_followed_by_what_a_restart_left_behind_still_lines_up() {
     assert!(tail::align(&request, &rows, 2).is_err());
     // Without a step from before the cut, nothing says what the gap holds.
     assert!(tail::align(&request, &rows[4..], 3).is_err());
+}
+
+/// The agent's word that it threw a reply away, as 1.6.1 sends it.
+fn discard_note() -> Value {
+    json!({"role": "user", "parts": [{"text": "Error: A response attempt was discarded because its combined reasoning and output exceeded the output token limit\nPlease keep your reasoning and response shorter\nRetries remaining: 3"}]})
+}
+
+/// `steps()` with a reply the agent threw away, and its error step, before the final text.
+fn steps_with_a_thrown_away_reply() -> Vec<Step> {
+    let mut steps = steps();
+    for (at, kind, status) in [(6, "model", 7), (7, "other", 3)] {
+        let mut thrown = step(at, kind, "model", json!([{"text": "endless"}]));
+        thrown.body["status"] = json!(status);
+        steps.insert(at as usize, thrown);
+    }
+    for (at, step) in steps.iter_mut().enumerate() {
+        step.idx = at as i64;
+        step.body["id"] = json!(format!("step-{at}"));
+    }
+    steps
+}
+
+/// The request that asks again ends with the agent's note, and later ones carry the note and
+/// the new reply. Neither names the reply that was thrown away, and a view that keeps it
+/// leaves it out.
+#[test]
+fn a_reply_the_agent_threw_away_is_passed_over() {
+    let steps = steps_with_a_thrown_away_reply();
+    let mut again = items()[..5].to_vec();
+    again.push(discard_note());
+    for stored in [&steps[..8], &steps[..7]] {
+        let known = tail::align(&again, stored, 0).unwrap().unwrap().known;
+        assert_eq!(known[4], results(&[(4, "c2"), (5, "c3")]));
+        assert_eq!(known[5], Known::Notice);
+        assert_eq!(pair(&again, stored).unwrap().unwrap().known, known);
+    }
+
+    let mut later = items();
+    later.insert(5, discard_note());
+    let paired = tail::align(&later, &steps, 0).unwrap().unwrap();
+    assert_eq!(paired.known[6], entry(8, &[Some("0")]));
+    assert_eq!(paired.unsent, ["step-6", "step-7"]);
+    let kept = plan(
+        json!([
+            {"item": "insert", "id": "summary", "role": "user", "texts": ["SUMMARY"]},
+            {"item": "entry", "ordinal": 7, "mid": "step-6", "parts": [{"id": "0", "tag": 9, "prefix": true}]},
+            {"item": "entry", "ordinal": 9, "mid": "step-8", "parts": [{"id": "0", "tag": 10, "prefix": true}]}
+        ]),
+        json!({}),
+        Some("step-8"),
+    );
+    let unsent = paired.unsent.into_iter().collect();
+    let out = render(&later, &paired.known, &unsent, &kept).unwrap();
+    assert_eq!(out.len(), 3, "{out:#?}");
+    assert_eq!(out[1]["parts"][0]["text"], "§10§ done");
+
+    // A cut right before the thrown away reply leaves nothing of the chat out.
+    assert!(tail::align(&later[6..], &steps, 5).unwrap().is_some());
+    assert!(tail::align(&later[6..], &steps, 4).is_err());
+}
+
+/// Google wants a reply to follow words of the user. A view that drops every call of a reply
+/// and keeps its text leaves it next to the following reply, so both go as one.
+#[test]
+fn two_replies_a_view_leaves_next_to_each_other_go_as_one() {
+    let mut steps = steps();
+    steps[3].body["parts"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"text": "I look"}));
+    let mut items = items();
+    items[3]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"text": "I look"}));
+    let known = pair(&items, &steps).unwrap().unwrap().known;
+    let view = plan(
+        json!([
+            {"item": "insert", "id": "summary", "role": "user", "texts": ["SUMMARY"]},
+            {"item": "entry", "ordinal": 4, "mid": "step-3", "parts": [{"id": "0", "tag": 7, "prefix": true}]},
+            {"item": "entry", "ordinal": 7, "mid": "step-6", "parts": [{"id": "0", "tag": 10, "prefix": true}]}
+        ]),
+        json!({"step-3": ["c2", "c3"]}),
+        Some("step-6"),
+    );
+    let out = render(&items, &known, &HashSet::new(), &view).unwrap();
+    assert_eq!(
+        out,
+        vec![
+            json!({"role": "user", "parts": [{"text": "SUMMARY"}]}),
+            json!({"role": "model", "parts": [
+                {"text": "§7§ I look"}, {"text": "§10§ done", "thoughtSignature": "sig6"}]}),
+            items[6].clone(),
+        ]
+    );
 }

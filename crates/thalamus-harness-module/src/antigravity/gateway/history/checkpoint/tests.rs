@@ -248,3 +248,19 @@ fn what_a_restart_left_behind_is_not_restored() {
         assert!(restore("s", &open(known), &mut sent.clone(), None, |_| Ok(())).is_err());
     }
 }
+
+#[test]
+fn a_reply_the_agent_threw_away_does_not_come_back() {
+    let mut items = Vec::new();
+    for (status, text) in [(7, "endless"), (6, "stopped"), (3, "the answer")] {
+        append(
+            &mut items,
+            json!({"kind":"model", "role":"model", "status":status, "parts":[{"text":text}]}),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        items,
+        [json!({"role":"model","parts":[{"text":"the answer"}]})]
+    );
+}

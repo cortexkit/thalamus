@@ -1,6 +1,6 @@
 //! A long conversation reaches the planner as a suffix. Work back from the journal
 //! tip, then let the ordinary forward matcher verify every item against its step.
-use super::{is_notice, is_results, pair, parts, sent, Known, Pairing, Step};
+use super::{is_notice, is_results, pair, parts, passes_over, Known, Pairing, Step};
 use crate::antigravity::history::{self, Journal};
 use serde_json::Value;
 
@@ -9,6 +9,13 @@ pub(super) fn digest(items: &[Value]) -> [u8; 32] {
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, items).expect("JSON values serialize");
     hash.finalize().into()
+}
+
+fn sent(step: &Step) -> bool {
+    matches!(
+        step.body["kind"].as_str(),
+        Some("prompt" | "model" | "tool")
+    )
 }
 
 /// A single request item may contain several separate tool steps.
@@ -37,9 +44,7 @@ pub(in crate::antigravity) fn read(journal: &Journal, slots: usize) -> Result<Ve
         for (idx, body) in rows {
             before = idx;
             let step = Step { idx, body };
-            // Read newest first, so the step after this one isn't its neighbour here. A
-            // reply that was stopped half way isn't counted: reading one step more is free.
-            count += usize::from(sent(std::slice::from_ref(&step), 0));
+            count += usize::from(sent(&step) && !history::thrown_away(&step.body));
             steps.push(step);
         }
         if !full {
@@ -51,14 +56,15 @@ pub(in crate::antigravity) fn read(journal: &Journal, slots: usize) -> Result<Ve
 }
 
 /// The agent may already be writing the reply to the current request.
-/// Its in-progress reply is not a request item. A resume notice is a request item
-/// but not a stored prompt. Verify its shape in both directions.
+/// Its in-progress reply is not a request item, and neither is a reply it threw away. A
+/// resume notice is a request item but not a stored prompt. Verify its shape in both
+/// directions.
 fn bounds(items: &[Value], steps: &[Step], cut: i64) -> Option<(usize, bool, i64)> {
     let mut stored = steps
         .iter()
         .enumerate()
         .rev()
-        .filter(|(at, _)| sent(steps, *at))
+        .filter(|(_, s)| sent(s))
         .peekable();
     if stored
         .peek()
@@ -66,10 +72,13 @@ fn bounds(items: &[Value], steps: &[Step], cut: i64) -> Option<(usize, bool, i64
     {
         stored.next();
     }
+    let last = items.last()?;
+    while stored.next_if(|(_, s)| passes_over(last, s)).is_some() {}
     let (_, newest) = stored.peek().copied()?;
     let mut start = steps.len();
     let mut padding = false;
     for (pos, item) in items.iter().enumerate().rev() {
+        while stored.next_if(|(_, s)| passes_over(item, s)).is_some() {}
         if is_notice(item)
             && !stored.peek().is_some_and(|(_, s)| {
                 s.body["kind"] == "prompt" && super::paired_parts(item, "prompt", &s.body).is_ok()
@@ -117,13 +126,17 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
     let Some((start, padding, newest)) = bounds(items, steps, cut) else {
         return Ok(None);
     };
-    // Steps a restart left behind are missing from `steps`. When it reaches back to the cut,
-    // a gap right after the cut can only be such steps.
-    let first = &steps[start];
-    let only_left_out = start
-        .checked_sub(1)
-        .is_some_and(|before| steps[before].idx <= cut);
-    if first.idx > cut + 1 && !only_left_out {
+    // Between the cut and the first item only steps may stand that the agent never sends.
+    // Those a restart left behind aren't in `steps`: once it reaches back to the cut, a gap
+    // can only be such steps.
+    let between = steps[..start].iter().filter(|s| s.idx > cut);
+    let reaches_cut = steps[0].idx <= cut;
+    let gap = usize::try_from(steps[start].idx - cut - 1).unwrap_or(0);
+    if between
+        .clone()
+        .any(|s| sent(s) && !history::thrown_away(&s.body))
+        || (!reaches_cut && gap > between.count())
+    {
         return Err("the agent left out steps after the applied cut".into());
     }
     let Some(mut found) = pair(&items[usize::from(padding)..], &steps[start..])? else {

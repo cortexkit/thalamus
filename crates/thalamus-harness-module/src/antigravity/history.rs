@@ -2,6 +2,7 @@
 //!
 //! Every read leaves out what a restart left behind: the prompt that made the agent go on
 //! ([`super::resume`]) with the agent's notice after it, and a model step the restart cut.
+//! It leaves out a reply that the agent threw away, too, unless readers had it before.
 //! They stay in the agent's journal, but no reader learns that they are there.
 
 use super::descriptor::{self, Decoder, Message};
@@ -39,9 +40,9 @@ pub(super) fn index(mid: &str) -> Option<i64> {
 /// [`left_out_key`]s of its cut model steps, as the session's record holds them.
 pub(super) type LeftOut = Arc<dyn Fn() -> Result<BTreeSet<String>, String> + Send + Sync>;
 
-/// The name a step of a cut attempt is left out under. Its place in the journal alone
-/// doesn't name it: had the agent never stored it, another step would take that place.
-fn left_out_key(body: &Value) -> Option<String> {
+/// The name a reply, or a step of a cut attempt, is left out under. Its place in the journal
+/// alone doesn't name it: had the agent never stored it, another step would take that place.
+pub(super) fn left_out_key(body: &Value) -> Option<String> {
     Some(format!("{}@{}", body["id"].as_str()?, body["createdAt"]))
 }
 
@@ -422,22 +423,13 @@ fn may_be_left_out(step: &Stored) -> bool {
     step.kind == NOTICE_STEP || trigger(&step.body).is_some() || of_a_cut_attempt(step)
 }
 
-/// Whether a model request that broke off can have left the step: a reply that wasn't
-/// finished or failed, or the agent's report of the error. Many such steps are ordinary
-/// history; only those at the end of a cut turn are left out ([`Journal::cut_attempt`]).
+/// Whether a model request that broke off can have left the step: a reply still arriving or
+/// thrown away, or the agent's report of the error. The agent's report is ordinary history
+/// anywhere but at the end of a cut turn ([`Journal::cut_attempt`]).
 fn of_a_cut_attempt(step: &Stored) -> bool {
     step.kind == ERROR_STEP
-        || unfinished_reply(&step.body)
-        || (step.body["kind"] == "model" && step.body["status"] == STEP_ERROR)
-}
-
-/// Whether the step is a reply the agent never finished: still arriving, or ended by a stop.
-/// The agent sends no such reply to the model, and calls no tool before a reply is finished.
-pub(super) fn unfinished_reply(body: &Value) -> bool {
-    body["kind"] == "model"
-        && body["status"].as_u64().is_some_and(|status| {
-            !FINAL.contains(&status) || matches!(status, STEP_CANCELED | STEP_INTERRUPTED)
-        })
+        || thrown_away(&step.body)
+        || (step.body["kind"] == "model" && !written(&step.body))
 }
 
 /// A step database for reading. `None` when it doesn't exist or has no steps table yet: a
@@ -739,6 +731,31 @@ pub(super) fn written(body: &Value) -> bool {
     body["status"]
         .as_u64()
         .is_some_and(|status| FINAL.contains(&status))
+}
+
+/// Whether the step is a reply the agent threw away: it ran past the output limit, failed or
+/// was stopped before it ended. The agent stores such a reply and never sends it again.
+pub(super) fn thrown_away(body: &Value) -> bool {
+    body["kind"] == "model"
+        && body["status"].as_u64().is_some_and(|status| {
+            [STEP_INVALID, STEP_CANCELED, STEP_ERROR, STEP_INTERRUPTED].contains(&status)
+        })
+}
+
+/// Whether a stop ended the reply half way: a person's, or a restart that cut the turn.
+pub(super) fn stopped_reply(body: &Value) -> bool {
+    body["kind"] == "model" && body["status"] == STEP_CANCELED
+}
+
+/// Whether the agent threw the reply away by itself, in the middle of its turn: readers
+/// never see it. One a stop ended (canceled) may be a person's, who has read its words. A
+/// reply with calls stays in either case, because a tool step can name one of them.
+pub(super) fn discarded(body: &Value) -> bool {
+    thrown_away(body)
+        && body["status"] != STEP_CANCELED
+        && body["parts"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().all(|part| part.get("functionCall").is_none()))
 }
 
 pub(super) fn finished_turn(body: &Value) -> bool {

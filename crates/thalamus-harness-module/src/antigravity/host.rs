@@ -27,7 +27,7 @@ use cortexkit_role_llm_runner::tool_result_limit::{HostErrorLimit, HostUnit};
 use serde_json::{json, value::RawValue, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use thalamus_harness::{
@@ -83,6 +83,10 @@ struct Session {
     /// What the gateway saw of the newest answered requests, by the response's id, until
     /// the agent's step of each reply is stored ([`AntigravityHost::record_answer`]).
     answers: Mutex<VecDeque<(String, StepFacts)>>,
+    /// The step whose words the agent streamed last.
+    streaming: AtomicI64,
+    /// The newest reply left out because the agent threw it away.
+    discarded: AtomicI64,
 }
 
 /// How many answered requests a session keeps waiting for their steps. The agent stores a
@@ -1252,6 +1256,8 @@ impl Host for AntigravityHost {
                 turn: Mutex::default(),
                 tool_order: Mutex::default(),
                 answers: Mutex::default(),
+                streaming: AtomicI64::new(-1),
+                discarded: AtomicI64::new(-1),
             });
             self.sessions
                 .lock()

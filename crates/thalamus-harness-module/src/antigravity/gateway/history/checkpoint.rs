@@ -113,7 +113,6 @@ pub(in crate::antigravity) fn restore(
     // The agent can write a checkpoint before the session has any cut. Its request then
     // carries every message, so all of them go back.
     let mut after = cut.unwrap_or(-1);
-    let mut stopped = None;
     while after < anchored {
         let mut rows = journal.page(after)?;
         rows.retain(|(idx, _)| *idx < checkpoint);
@@ -126,15 +125,6 @@ pub(in crate::antigravity) fn restore(
                 return Err("checkpoint history has a gap or unfinished step".into());
             }
             after = idx;
-            // The agent never sends a reply that was stopped half way, unless a tool step
-            // answers a call of it.
-            if history::unfinished_reply(&body) {
-                stopped = Some(body);
-                continue;
-            }
-            if let Some(reply) = stopped.take().filter(|_| body["kind"] == "tool") {
-                append(&mut before, reply)?;
-            }
             append(&mut before, body)?;
         }
     }
@@ -153,6 +143,9 @@ mod tests;
 const STOPPED_CALL: &str = "Tool execution was canceled";
 
 fn append(items: &mut Vec<Value>, mut body: Value) -> Result<(), String> {
+    if history::thrown_away(&body) {
+        return Ok(());
+    }
     let mut content = body["parts"].take();
     let parts = content.as_array_mut().ok_or("stored step has no parts")?;
     match body["kind"].as_str() {

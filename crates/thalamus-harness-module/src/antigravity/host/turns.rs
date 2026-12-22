@@ -675,6 +675,11 @@ impl AntigravityHost {
             if page.is_empty() {
                 break;
             }
+            // Every step here is one the runner doesn't have yet, so leaving a reply out
+            // moves no message that readers have.
+            if self.leave_out_discarded(session, &runner, &page).await? {
+                continue;
+            }
             let count = page.len();
             let mut finished = Vec::new();
             let mut step_facts = Vec::new();
@@ -700,7 +705,7 @@ impl AntigravityHost {
                     }
                     // A reply that was stopped half way is shown when a person stopped it,
                     // and left out when a restart cut it.
-                    if history::unfinished_reply(&body)
+                    if history::stopped_reply(&body)
                         && !turn.shows_half_reply.load(Ordering::Acquire)
                     {
                         break;
@@ -853,11 +858,59 @@ impl AntigravityHost {
         Ok(())
     }
 
+    /// Leave out for good the replies of `page` that the agent threw away, and take their
+    /// words back from live readers. Answers whether there were any.
+    async fn leave_out_discarded(
+        &self,
+        session: &Session,
+        runner: &Runner,
+        page: &[(i64, Value)],
+    ) -> Result<bool, crate::Error> {
+        let discarded: Vec<_> = page
+            .iter()
+            .filter(|(_, body)| history::discarded(body))
+            .collect();
+        let Some((newest, _)) = discarded.last() else {
+            return Ok(false);
+        };
+        let keys = discarded
+            .iter()
+            .map(|(_, body)| history::left_out_key(body).ok_or("a stored step has no id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        runner
+            .exclude_host_messages(&session.reference, &keys)
+            .await?;
+        session.discarded.fetch_max(*newest, Ordering::AcqRel);
+        tracing::info!(target: "antigravity", session = %session.reference, step = *newest,
+            "a reply the agent threw away is left out of the chat");
+        let _ = runner
+            .ingest_events(
+                &session.reference,
+                EventBatch {
+                    batch: vec![json!({"kind":"display","event":{"type":"display_reset"}})],
+                    gap: false,
+                },
+            )
+            .await;
+        Ok(true)
+    }
+
     async fn publish_update(&self, session: &Session, update: Value) {
         let Some(runner) = self.runner() else { return };
         let Some(event) = live_event(&update) else {
             return;
         };
+        let idx = event["mid"].as_str().and_then(history::index).unwrap_or(-1);
+        // The agent may start over after a reply it threw away. That reply's words are taken
+        // back before the first words of the next one.
+        if session.streaming.swap(idx, Ordering::AcqRel) != idx {
+            if let Err(error) = self.sync(session).await {
+                tracing::debug!(target:"antigravity", %error, "Antigravity step journal is not ready");
+            }
+        }
+        if idx <= session.discarded.load(Ordering::Acquire) {
+            return;
+        }
         let _ = runner
             .ingest_events(
                 &session.reference,

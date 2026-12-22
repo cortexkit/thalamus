@@ -336,6 +336,40 @@ fn a_cut_turn_is_read_from_its_newest_steps() {
     assert!(!journal.all_left_out_between(3, 6).unwrap());
 }
 
+/// Of the replies the agent never sends again, the ones it threw away by itself are never
+/// shown. One a stop ended is shown, unless a restart was what ended it.
+#[test]
+fn only_a_reply_the_agent_threw_away_by_itself_is_never_shown() {
+    let chat = Chat::new();
+    chat.put(0, DONE, "go");
+    for (idx, status) in [(1, DONE), (2, 4), (3, CANCELED), (4, FAILED), (5, 12)] {
+        chat.put_typed(idx, MODEL, status, "");
+    }
+    chat.put_typed(6, ERROR, DONE, "");
+    let rows = chat.journal().page(-1).unwrap();
+    let discarded: Vec<_> = rows
+        .iter()
+        .filter(|(_, body)| history::discarded(body))
+        .collect();
+    assert_eq!(
+        discarded.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+        [2, 4, 5]
+    );
+    let keys: Vec<_> = discarded
+        .iter()
+        .map(|(_, body)| history::left_out_key(body).unwrap())
+        .collect();
+    let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+    let journal = chat.leaving_out(&keys);
+    assert_eq!(places(&journal.page(-1).unwrap()), [0, 1, 3, 6]);
+    // A reply with a call stays: a tool step can name the call.
+    let with_call = |part: serde_json::Value| {
+        history::discarded(&serde_json::json!({"kind":"model","status":FAILED,"parts":[part]}))
+    };
+    assert!(with_call(serde_json::json!({"text":"x"})));
+    assert!(!with_call(serde_json::json!({"functionCall":{"id":"c"}})));
+}
+
 /// The runner's reader is told anew what to leave out before each use.
 #[test]
 fn the_runners_reader_leaves_out_what_it_was_last_told() {
