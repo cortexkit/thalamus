@@ -58,24 +58,33 @@ impl Rig {
     }
 
     pub(crate) fn for_wire(download: Option<&str>) -> Self {
-        let mut rig = match download {
+        match download {
             Some(url) => {
                 let artifact = json!({"linux-x64":{"url": url, "entry":"package/claude",
                     "kind":"tgz", "sha256":"1".repeat(64)}});
-                Self::with_bundle(&decisions::signed_bundle(decisions::listed(
-                    "2.1.10", 1, artifact,
-                )))
+                Self::for_wire_with_list(decisions::listed("2.1.10", 1, artifact))
             }
-            None => Self::new(),
-        };
-        Arc::get_mut(&mut rig.reader).unwrap().search = Some(SearchEnvironment {
+            None => Self::new().isolate_wire(),
+        }
+    }
+
+    pub(crate) fn for_wire_with_list(harnesses: Value) -> Self {
+        Self::with_bundle(&decisions::signed_bundle(harnesses)).isolate_wire()
+    }
+
+    fn isolate_wire(mut self) -> Self {
+        Arc::get_mut(&mut self.reader).unwrap().search = Some(SearchEnvironment {
             platform: SearchPlatform::Windows, // Restrict discovery to the fixture PATH.
-            path_dirs: vec![rig.temp.path().join("bin")],
+            path_dirs: vec![self.path("bin")],
             home: None,
             local_app_data: None,
         });
-        rig.config(json!({"format": 2}));
-        rig
+        self.config(json!({"format": 2}));
+        self
+    }
+
+    pub(crate) fn expire_list(&self) {
+        self.expired.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn store(&self) -> &InstallStore {
@@ -86,11 +95,11 @@ impl Rig {
         decisions::seed(self, "2.1.8", Some("2.1.7"))
     }
 
-    fn path(&self, path: &str) -> PathBuf {
+    pub(crate) fn path(&self, path: &str) -> PathBuf {
         self.temp.path().join(path)
     }
 
-    fn config(&self, value: Value) -> HarnessPaths {
+    pub(crate) fn config(&self, value: Value) -> HarnessPaths {
         let path = self.path("config.json");
         fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         HarnessPaths::read(&path).unwrap()
@@ -109,7 +118,7 @@ impl Rig {
             .map(|row| serde_json::to_value(row).unwrap())
     }
 
-    fn script(&self, name: &str, body: &str) -> PathBuf {
+    pub(crate) fn script(&self, name: &str, body: &str) -> PathBuf {
         let path = self.path(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -324,7 +333,7 @@ async fn status_rows_probe_opencode_and_hosted_pi_in_private_homes() {
     assert_eq!(hosted["label"], "not_verified_yet");
 }
 
-async fn until(mut condition: impl FnMut() -> bool) {
+pub(crate) async fn until(mut condition: impl FnMut() -> bool) {
     timeout(Duration::from_secs(5), async {
         while !condition() {
             sleep(Duration::from_millis(5)).await;

@@ -9,6 +9,9 @@ use subc_protocol::{
 };
 use tokio::net::TcpListener;
 
+#[path = "sample_tests.rs"]
+mod samples;
+
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 9;
 const CALL: u64 = 20;

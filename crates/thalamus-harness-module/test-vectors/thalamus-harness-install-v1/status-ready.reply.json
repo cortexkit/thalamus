@@ -1,0 +1,33 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "harness": "claude-code",
+        "label": "not_verified_yet",
+        "path": "/fixture/harnesses/claude-code/2.1.8/package/claude",
+        "source": "thalamus",
+        "state": "ready",
+        "update_available": true,
+        "version": "2.1.8"
+      },
+      {
+        "harness": "antigravity",
+        "label": "verified",
+        "path": "/fixture/bin/agy.exe",
+        "source": "person",
+        "state": "ready",
+        "update_available": false,
+        "version": "1.5.29"
+      },
+      {
+        "harness": "opencode",
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "source": "config",
+        "state": "ready"
+      }
+    ]
+  }
+}
