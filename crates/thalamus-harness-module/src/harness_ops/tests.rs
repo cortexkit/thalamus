@@ -605,5 +605,11 @@ async fn a_data_folder_behind_a_link_is_read_like_any_other() {
     assert!(reader
         .list
         .read(|state, trust, now| state.revalidate(trust, now).is_ok()));
-    assert_eq!(reader.store.job_state(Harness::ClaudeCode).unwrap(), None);
+    assert_eq!(
+        reader
+            .store
+            .job_state(DiscoverableHarness::ClaudeCode)
+            .unwrap(),
+        None
+    );
 }

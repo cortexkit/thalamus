@@ -60,6 +60,9 @@ LOCAL_ROLLBACK_PROBES = {
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_records_plain_feed",
+    "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_takes_an_automatic_message_as_a_notice",
+    "thalamus-harness-module antigravity::host::tests_real::cancelled_call::real_antigravity_goes_on_after_a_turn_stopped_during_a_call",
+    "thalamus-harness-module antigravity::host::tests_real::step_events::real_antigravity_reports_each_step_and_the_prompt_size_of_the_newest",
     "thalamus-harness-module antigravity::host::tests_real::compaction_resume::real_antigravity_completes_a_compaction_managed_turn_after_a_restart",
     "thalamus-harness-module antigravity::host::tests_real::early_checkpoint::real_antigravity_checkpoint_before_the_first_cut_keeps_every_message",
     "thalamus-harness-module antigravity::host::tests_real::kept_steps::real_antigravity_keeps_the_steps_it_empties_readable",
@@ -87,6 +90,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_takes_added_changed_and_removed_tools_at_the_next_run",
     # Twice the agent's own budget of tool descriptions: every tool still reaches the model.
     "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_offers_every_tool_of_a_long_list",
+    "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_changes_the_model_and_effort_from_the_next_run",
     "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_renders_a_changed_system_text_from_the_next_run",
     "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_applies_a_change_made_during_a_run_only_after_it_ends",
     "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_internal_only_plan_change_keeps_the_request_bytes",
@@ -1275,6 +1279,8 @@ LOCAL_HOST_BINARY = {
     # daemon, selected host and loopback model as real_runner_conformance.
     "harness-llm-runner-conformance::live real_runner_around_message_capture",
     "harness-llm-runner-conformance::live real_runner_preflight_spawn",
+    # Two Claude Code sessions with different tool-result formats on one runner.
+    "harness-llm-runner-conformance::live real_claude_dispatch_result_formats_do_not_leak_between_sessions",
     # The daemon-loss survivor control: the same pinned daemon and OpenCode 2 with
     # KIT_RESTART_SURVIVAL=1 (README, "Capabilities and crash cuts").
     "harness-llm-runner-conformance::live daemon_loss_survivor_control",

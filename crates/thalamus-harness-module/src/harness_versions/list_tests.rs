@@ -114,7 +114,7 @@ pub(super) fn data_dir() -> tempfile::TempDir {
     tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
 }
 
-pub(super) fn boot(dir: &Path, trust: &VerifiedKeyList) -> ListState {
+pub(crate) fn boot(dir: &Path, trust: &VerifiedKeyList) -> ListState {
     ListState::open(dir, Some(trust), now(), Some(BUNDLE))
 }
 
