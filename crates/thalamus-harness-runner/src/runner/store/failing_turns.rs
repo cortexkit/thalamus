@@ -17,6 +17,10 @@ use std::collections::VecDeque;
 /// How many of a row's newest turns are kept with their codes.
 pub const KEPT: usize = 5;
 
+/// How far before its newest completed run a chat's runs are still looked at. Runs mostly
+/// end in the order they were made; one made earlier can end later when both were open.
+const OVERLAP: i64 = 64;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedTurn {
     pub run_id: String,
@@ -80,15 +84,28 @@ impl Row {
         }
     }
 
-    /// Read the row from the session's stored runs.
+    /// Read the row from the session's stored runs: those since [`OVERLAP`] before its newest
+    /// completed one. This runs for every agent's chat at each start, and a chat can have
+    /// ten thousand runs.
     pub(super) fn load(conn: &rusqlite::Connection, session_ref: &str) -> rusqlite::Result<Self> {
+        let from = conn
+            .prepare_cached(
+                "SELECT seq FROM harness_runner_run
+                 WHERE session_ref=?1 AND json_extract(summary,'$.state')='completed'
+                 ORDER BY seq DESC LIMIT 1",
+            )?
+            .query_row([session_ref], |row| row.get::<_, i64>(0))
+            .optional()?
+            .map_or(i64::MIN, |seq| seq.saturating_sub(OVERLAP));
         let completed: Option<(i64, i64)> = conn
             .prepare_cached(
                 "SELECT COALESCE(CAST(json_extract(summary,'$.ended_at') AS INTEGER),0), seq FROM harness_runner_run
-                 WHERE session_ref=?1 AND json_extract(summary,'$.state')='completed'
+                 WHERE session_ref=?1 AND seq>=?2 AND json_extract(summary,'$.state')='completed'
                  ORDER BY 1 DESC, seq DESC LIMIT 1",
             )?
-            .query_row([session_ref], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row(params![session_ref, from], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
         let mut row = Self {
             last: completed.map(|(at, seq)| (at.max(0) as u64, seq)),
@@ -99,11 +116,11 @@ impl Row {
             "SELECT run_id, seq, 'error', COALESCE(CAST(json_extract(summary,'$.ended_at') AS INTEGER),0),
                     CAST(json_extract(summary,'$.error') AS TEXT)
              FROM harness_runner_run
-             WHERE session_ref=?1 AND json_extract(summary,'$.state')='error'
+             WHERE session_ref=?1 AND seq>=?4 AND json_extract(summary,'$.state')='error'
                AND (COALESCE(CAST(json_extract(summary,'$.ended_at') AS INTEGER),0), seq) > (?2, ?3)
              ORDER BY 4, seq",
         )?;
-        for ending in query.query_map(params![session_ref, at, seq], ending)? {
+        for ending in query.query_map(params![session_ref, at, seq, from], ending)? {
             let (place, ending) = ending?;
             row.end(place, ending);
         }
