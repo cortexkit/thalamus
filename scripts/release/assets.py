@@ -29,6 +29,17 @@ RUNNERS = {
     "windows-x64": "windows-latest",
     "windows-arm64": "windows-11-arm",
 }
+# The Rust target each archive is built for, as the third-party notices name it.
+TRIPLES = {
+    "darwin-arm64": "aarch64-apple-darwin",
+    "linux-x64": "x86_64-unknown-linux-gnu",
+    "linux-arm64": "aarch64-unknown-linux-gnu",
+    "windows-x64": "x86_64-pc-windows-msvc",
+    "windows-arm64": "aarch64-pc-windows-msvc",
+}
+# The license texts of everything in the archive, written by the shared
+# `third-party-notices` action before packaging and checked by it afterwards.
+NOTICES = "THIRD-PARTY-NOTICES.md"
 HOST_TREES = ("opencode2-plugin/thalamus", "pi-extension/thalamus", "claude-code-plugin/thalamus")
 OPENCODE, PI, CLAUDE = HOST_TREES
 VENDOR = "vendor/compaction-view"
@@ -90,6 +101,7 @@ def pack(args):
     args.directory.mkdir(parents=True, exist_ok=True)
     with ZipFile(archive_path(args.directory, args.target), "x", ZIP_DEFLATED) as archive:
         archive.write(args.source / name, arcname=name)
+        archive.write(args.notices, arcname=NOTICES)
         with tarfile.open(fileobj=BytesIO(snapshot)) as source:
             for member in source:
                 if member.isdir():
@@ -117,7 +129,7 @@ def checksum(archive):
 
 def archive_members(archive, target, files):
     binary = member_name(target)
-    expected = {binary, *files}
+    expected = {binary, NOTICES, *files}
     entries = archive.infolist()
     actual = {entry.filename for entry in entries}
     if actual != expected or len(entries) != len(expected):
@@ -130,7 +142,7 @@ def archive_members(archive, target, files):
         if entry.filename == binary and (not entry.file_size or (
                 not target.startswith("windows-") and not mode & stat.S_IXUSR)):
             raise ValueError(f"{archive.filename}: {binary} must be a nonempty executable")
-        if entry.filename in REQUIRED_HOST_FILES and not entry.file_size:
+        if entry.filename in {NOTICES, *REQUIRED_HOST_FILES} and not entry.file_size:
             raise ValueError(f"{archive.filename}: {entry.filename} must be nonempty")
     if target.startswith("windows-"):
         for entry in entries:
@@ -253,6 +265,7 @@ def main():
     packaging.add_argument("directory", type=Path)
     packaging.add_argument("target", choices=RUNNERS)
     packaging.add_argument("revision")
+    packaging.add_argument("notices", type=Path)
     verification = commands.add_parser("verify-target")
     verification.add_argument("directory", type=Path)
     verification.add_argument("target", choices=RUNNERS)
@@ -274,7 +287,7 @@ def main():
         elif args.command == "verify-target":
             verify_target(args)
         elif args.command == "matrix":
-            print(json.dumps({"include": [{"target": target, "runner": RUNNERS[target]}
+            print(json.dumps({"include": [{"target": target, "runner": RUNNERS[target], "triple": TRIPLES[target]}
                                           for target in targets(args.publish_windows == "true")]}))
         elif args.command == "assemble":
             args.targets = [args.dry_run_target] if args.dry_run_target else targets(args.publish_windows)
