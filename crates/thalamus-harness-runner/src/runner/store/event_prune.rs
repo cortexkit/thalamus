@@ -198,7 +198,9 @@ impl Runner {
             return;
         }
         if let Some(runner) = self.self_ref.upgrade() {
-            tokio::spawn(async move { runner.prune_queued_events().await });
+            let _task = tokio::spawn(async move { runner.prune_queued_events().await });
+            #[cfg(test)]
+            self.sweep_cleanups.lock().unwrap().push(_task);
         }
     }
 

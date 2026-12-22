@@ -3042,9 +3042,10 @@ impl Runner {
     }
 
     /// Refuse a send whose turn could not start because the model catalog is withdrawn,
-    /// can't be checked or can't be read again, before anything is recorded for it. A send that may join the turn
-    /// in progress is taken: it starts none. So is one whose program only has to be
-    /// replaced: it waits for the replacement, as it does while a host update drains.
+    /// can't be checked or can't be read again, before anything is recorded for it. A send
+    /// that may join the turn in progress is taken: it starts none. So is one whose program
+    /// only has to be replaced: it waits for the replacement, as it does while a host
+    /// update drains.
     async fn check_catalog_trust(
         &self,
         session_ref: &str,

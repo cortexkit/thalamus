@@ -18,7 +18,9 @@ impl Runner {
         let Some(runner) = self.self_ref.upgrade() else {
             return;
         };
-        tokio::spawn(async move { runner.delete_changed_lines().await });
+        let _task = tokio::spawn(async move { runner.delete_changed_lines().await });
+        #[cfg(test)]
+        self.sweep_cleanups.lock().unwrap().push(_task);
     }
 
     /// Delete the dead lines of each session whose line changed, one session at a time.
