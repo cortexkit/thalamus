@@ -267,11 +267,15 @@ impl Rig {
             .ok()
             .and_then(|level| level.parse().ok())
             .unwrap_or(tracing::Level::WARN);
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(level)
-            .with_ansi(false)
-            .with_test_writer()
-            .try_init();
+        // Two tests start a script instead of Claude Code and so run with the unit tests,
+        // whose own observer can't be installed once this one is.
+        if std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").is_some() {
+            let _ = tracing_subscriber::fmt()
+                .with_max_level(level)
+                .with_ansi(false)
+                .with_test_writer()
+                .try_init();
+        }
         std::fs::create_dir_all(&root).unwrap();
         let out = root.join("standin");
         let (server, port) = standin(&out, plans);

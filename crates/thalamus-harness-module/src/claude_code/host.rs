@@ -59,10 +59,14 @@ use live_forward::forward_live;
 mod session_keys;
 use session_keys::SessionKeys;
 mod mid_run;
+mod prompt;
+use prompt::Prompt;
 mod result_cuts;
 mod resume_merges;
 mod run_start;
 use resume_merges::ResumeMerges;
+mod start_error;
+use start_error::{LaunchPrerequisite, StartError};
 mod structured;
 mod tail_agree;
 #[cfg(test)]
@@ -219,79 +223,6 @@ pub fn session_uuid(native: &str) -> uuid::Uuid {
     })
 }
 
-/// One prompt handed to a session's process, as far as its stdout told.
-struct Prompt {
-    progress: Progress,
-    /// The stdin attempt has not returned yet. A process exit cannot settle the
-    /// prompt before that return records any checked no-write proof in the ledger.
-    writing: bool,
-    /// The process the prompt was written to, by start count.
-    generation: u64,
-    /// How the turn that took the prompt ended, and that turn's number.
-    ending: Option<(u64, TurnEnding)>,
-    /// When it got its ending: an ended prompt is kept a while for the runner to ask
-    /// about, then forgotten ([`ENDED_PROMPT_KEPT`]).
-    ended_at: Option<Instant>,
-    /// Written as a steer into the session's open run ([`State::steer_open`]).
-    steer: bool,
-    /// A steer that Claude Code still held queued when the run's turn was stopped: it no
-    /// longer belongs to that run, and Claude Code starts a turn of its own for it, which
-    /// the runner records as a run of its own ([`State::release_untaken_steers`]).
-    released: bool,
-    /// The turn whose stop found this prompt still queued, steer or not.
-    queued_at_stop: Option<u64>,
-    /// Its place among the prompts written to the session, oldest first.
-    seq: u64,
-    /// Every prompt Claude Code took into one turn together with this one, this one
-    /// included, when it took more than one ([`State::opening`]). Claude Code 2.1.318
-    /// writes such prompts as one user row, under the uuid of one of them.
-    taken_with: Option<Arc<[String]>>,
-}
-
-impl Prompt {
-    fn queued(generation: u64) -> Self {
-        Self {
-            progress: Progress::Queued,
-            writing: false,
-            generation,
-            ending: None,
-            ended_at: None,
-            steer: false,
-            released: false,
-            queued_at_stop: None,
-            seq: 0,
-            taken_with: None,
-        }
-    }
-
-    fn end(&mut self, turn: u64, ending: TurnEnding) {
-        self.ending = Some((turn, ending));
-        self.ended_at = Some(Instant::now());
-    }
-
-    fn unreadable_ending(&self, state: &State) -> Option<TurnEnding> {
-        let (turn, _) = self.ending.as_ref()?;
-        // A failed pass cannot advance `stored_through`. Once Claude Code has stopped
-        // writing this turn and its rows had time to arrive, report the failure rather
-        // than wait for a successful pass the damaged journal may never allow.
-        (state.stuck
-            && !state.busy
-            && !self.writing
-            && *turn > state.stored_through
-            && self.ended_at.is_some_and(|at| at.elapsed() >= SETTLE))
-        .then(|| {
-            TurnEnding::Failed(Box::new(
-                cortexkit_role_llm_runner::run::RunError::new(
-                    "runner",
-                    "the session's request journal could not be read",
-                    "step_refused",
-                )
-                .with_reason(UNREADABLE),
-            ))
-        })
-    }
-}
-
 /// Where prompts Claude Code took into one turn together landed
 /// ([`ClaudeCodeHost::group_landing`]).
 enum GroupLanding {
@@ -331,63 +262,6 @@ const BARRIER_POLL: Duration = Duration::from_millis(50);
 /// How long one delivery waits for the earlier process before it is held and offered again
 /// at the runner's next pass, so a held session never holds up the pass for the others.
 const BARRIER_INLINE_WAIT: Duration = Duration::from_secs(1);
-
-/// Why a session's process didn't start for a delivery.
-#[derive(Debug)]
-enum StartError {
-    /// The Claude Code launched before for the session isn't proven gone yet; nothing was
-    /// started, and the delivery is held until it is.
-    Held,
-    Failed(String),
-    Permanent(LaunchPrerequisite, String),
-}
-
-/// Admission and a later process start check the same prerequisites. Keep their
-/// refusal codes together so a relaunch cannot turn a permanent failure into an outage.
-#[derive(Debug, Clone, Copy)]
-enum LaunchPrerequisite {
-    Configuration,
-    Version,
-}
-
-impl LaunchPrerequisite {
-    fn code(self) -> &'static str {
-        match self {
-            Self::Configuration => "host_configuration_invalid",
-            Self::Version => "host_version_unsupported",
-        }
-    }
-
-    fn start_error(self, why: String) -> StartError {
-        StartError::Permanent(self, why)
-    }
-
-    fn refusal(self, why: impl std::fmt::Display) -> Value {
-        refusal(self.code(), why)
-    }
-}
-
-impl From<String> for StartError {
-    fn from(error: String) -> Self {
-        Self::Failed(error)
-    }
-}
-
-impl From<&str> for StartError {
-    fn from(error: &str) -> Self {
-        Self::Failed(error.to_owned())
-    }
-}
-
-impl std::fmt::Display for StartError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Held => f.write_str("the session's earlier Claude Code isn't proven gone yet"),
-            Self::Failed(error) => f.write_str(error),
-            Self::Permanent(_, error) => f.write_str(error),
-        }
-    }
-}
 
 #[path = "host/managed_settings.rs"]
 pub(crate) mod managed_settings;

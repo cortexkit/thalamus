@@ -177,7 +177,12 @@ async fn a_hint_times_the_models_reply_without_the_tools_that_ran_after() {
             &format!("m_step_{at}"),
             2_000,
             90_000,
-            "tool-calls",
+            // Only the last reply ends the turn.
+            if at + 1 < cases.len() {
+                "tool-calls"
+            } else {
+                "stop"
+            },
             json!({"input": 12, "output": 30}),
         );
         for (name, value) in time.as_object().unwrap() {

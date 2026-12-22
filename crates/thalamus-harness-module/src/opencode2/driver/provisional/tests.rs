@@ -153,12 +153,17 @@ async fn serve(
             }
             let path = request.split_whitespace().nth(1).unwrap();
             let row = if let Some(query) = path.split_once("/message?").map(|(_, query)| query) {
-                assert!(
-                    query.contains("order=desc"),
-                    "unexpected message read: {path}"
-                );
                 listed = true;
-                Some(json!([next_reply, next_prompt, settled, prompt]))
+                if query.contains("order=desc") {
+                    Some(json!([next_reply, next_prompt, settled, prompt]))
+                } else {
+                    // A transcript page reads its messages in runs, oldest first.
+                    assert!(
+                        query.contains("order=asc"),
+                        "unexpected message read: {path}"
+                    );
+                    Some(json!([prompt, settled, next_prompt, next_reply]))
+                }
             } else if path == "/api/session/active" {
                 Some(json!({}))
             } else if path.ends_with("/msg_cut") {
