@@ -253,7 +253,8 @@ fn catalog_trust_wire_and_saved_facts() {
     use fusiform_protocol::{
         read_catalog_trust, CatalogUse, CatalogWithdrawnDetail, StatusResponse,
     };
-    let root = std::path::PathBuf::from(std::env::var_os("PRIVATE_CATALOG_SAMPLES").unwrap());
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/catalog_trust/test-vectors");
     let data = |name: &str| std::fs::read(root.join(format!("{name}.json"))).unwrap();
     let file = |name: &str| read_catalog_trust(&root.join(format!("{name}.json"))).unwrap();
     let original = file("verified-file");
