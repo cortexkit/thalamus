@@ -2,6 +2,7 @@
 name = "thalamus-high-water"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 publish = false
 description = "Detect and repair a store restored from an older copy, so never-reused numbers stay unused."
 

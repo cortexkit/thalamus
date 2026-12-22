@@ -2,6 +2,7 @@
 name = "thalamus-host-supervisor"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 publish = false
 description = "Fresh-process owner-socket supervisor shared by the harness module and its test fixture"
 

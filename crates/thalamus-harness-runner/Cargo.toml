@@ -2,6 +2,7 @@
 name = "thalamus-harness-runner"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 publish = false
 description = "The Thalamus harness runner: sessions, the runner store and the areas it shares a transaction with, behind host traits the harness module implements"
 

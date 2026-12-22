@@ -60,3 +60,7 @@ THALAMUS_SUBCONSCIOUS_ROOT=/path/to/subconscious \
 - [docs/deploy-and-rollback.md](docs/deploy-and-rollback.md): placing a new build and putting the previous one back.
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to propose and commit a change.
 - [SECURITY.md](SECURITY.md): private reporting and the local threat model.
+
+## License
+
+Thalamus is available under the [MIT License](LICENSE).
