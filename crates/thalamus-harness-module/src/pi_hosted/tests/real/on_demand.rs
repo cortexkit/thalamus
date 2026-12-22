@@ -573,10 +573,13 @@ async fn structured_send(
     open_tests::went_out(runner, owner, &send).await["run_id"].clone()
 }
 
+/// Pi creates its session file with the first reply, so a chat without one has no rows yet.
 fn journal_rows(session: &SessionRecord) -> Vec<Value> {
-    std::fs::read_to_string(journal(session))
-        .unwrap()
-        .lines()
+    let text = match std::fs::read_to_string(journal(session)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        text => text.unwrap(),
+    };
+    text.lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect()
 }
