@@ -20,10 +20,11 @@ const REUSE_MS = 1_000;
 const RETRY_MS = 100;
 
 type Trust = { state: string; id: string };
-export type TrustRefusal = Error & { code: "catalog_withdrawn" | "catalog_unchecked" };
+export type TrustRefusal = Error & { code: keyof typeof MESSAGES };
 
 const MESSAGES = {
   catalog_withdrawn: "The model list this agent was started with is no longer trusted, so nothing was sent.",
+  catalog_replaced: "The model list has changed since this agent was started, so nothing was sent.",
   catalog_unchecked: "The model list for this agent can't be checked, so nothing was sent.",
 };
 
@@ -78,7 +79,7 @@ export function createTrustCheck({
     // Without an id the program runs on its own model tables, not on the list.
     if (!launch) return undefined;
     if (!trust) return "catalog_unchecked";
-    return trust.state === "verified" && trust.id === launch ? undefined : "catalog_withdrawn";
+    return trust.state === "verified" && trust.id === launch ? undefined : "catalog_replaced";
   }
   return async () => {
     const trust = last && now() - last.at < REUSE_MS

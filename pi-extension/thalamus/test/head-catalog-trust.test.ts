@@ -35,9 +35,9 @@ test("without a trust file path there is nothing to check", () => {
 test("only a verified file of the launch's own period lets its requests out", async () => {
   for (const [id, text, expected] of [
     [A, file("verified"), undefined],
-    [A, file("verified", B), "catalog_withdrawn"],
+    [A, file("verified", B), "catalog_replaced"],
     [A, file("withdrawn"), "catalog_withdrawn"],
-    [A, file("first_release_pending"), "catalog_withdrawn"],
+    [A, file("first_release_pending"), "catalog_replaced"],
     [A, undefined, "catalog_unchecked"],
     [A, "{", "catalog_unchecked"],
     [A, file("paused"), "catalog_unchecked"],
