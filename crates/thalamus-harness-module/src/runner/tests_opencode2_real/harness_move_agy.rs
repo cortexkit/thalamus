@@ -159,7 +159,8 @@ async fn real_app_harness_move_opencode_to_antigravity() {
     .await;
 }
 
-/// The module's Antigravity host for `rig`, run from the agent at `agy_bin`.
+/// The module's Antigravity host for `rig`, run from the agent at `agy_bin`, whose release
+/// is `THALAMUS_ANTIGRAVITY_VERSION` or else the pinned one.
 pub(super) fn antigravity_host(
     rig: &Rig,
     agy_bin: std::ffi::OsString,
@@ -168,7 +169,8 @@ pub(super) fn antigravity_host(
         rig.ledger.clone(),
         crate::antigravity::Config {
             executable: std::path::PathBuf::from(agy_bin).canonicalize().unwrap(),
-            version: crate::antigravity::PINNED_VERSION.into(),
+            version: std::env::var("THALAMUS_ANTIGRAVITY_VERSION")
+                .unwrap_or_else(|_| crate::antigravity::PINNED_VERSION.into()),
             gateway: true,
         },
         &rig.root,
