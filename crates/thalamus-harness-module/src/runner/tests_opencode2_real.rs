@@ -37,6 +37,7 @@ mod moved_rows;
 mod moved_script_marker;
 mod not_delivered;
 mod number_fill;
+pub(crate) mod ordered_pace;
 mod oversized_event;
 mod parked_at_stop;
 mod payer_refusal_fallback;

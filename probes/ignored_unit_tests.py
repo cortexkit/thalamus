@@ -385,6 +385,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::tool_input_delta::real_pi_records_tool_input_delta",
     "thalamus-harness-module pi_hosted::tests::real::stopped_usage::real_pi_stopped_usage_keeps_anthropic_message_start_counts",
     "thalamus-harness-module pi_hosted::tests::real::say_live::real_pi_say_live_and_read",
+    # Real Pi and a slow loopback model: an ordered subscriber gets each piece of a reply
+    # as soon as a plain one does.
+    "thalamus-harness-module pi_hosted::tests::real::ordered_pace::real_pi_the_ordered_feed_keeps_the_plain_feeds_pace",
     "thalamus-harness-module pi_hosted::tests::real::read_tool::real_pi_read_tool_session_read",
     # real_pi_read_png_tool_media_refs: test-support only (the test-only sample helper);
     # the real Pi suite, run with that feature, runs it.
@@ -654,6 +657,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_steered_turn_whose_extra_request_fails_ends_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_subscription_carries_typed_run_message_and_tool_events",
     "thalamus-harness-module runner::tests_opencode2_real::say_live::real_opencode2_say_live_and_read",
+    # The same server and a slow loopback model: an ordered subscriber gets each piece of a
+    # reply as soon as a plain one does, also when a block's words overtake its start.
+    "thalamus-harness-module runner::tests_opencode2_real::ordered_pace::real_opencode2_the_ordered_feed_keeps_the_plain_feeds_pace",
+    "thalamus-harness-module runner::tests_opencode2_real::ordered_pace::real_opencode2_the_ordered_feed_keeps_pace_when_starts_come_late",
     "thalamus-harness-module runner::tests_opencode2_real::read_tool::real_opencode2_read_tool_session_read",
     # real_opencode2_read_png_tool_media_refs compiles only with --features test-support
     # (its sample helper is test-only), so this listing doesn't see it; the real
@@ -1076,6 +1083,9 @@ LOCAL_HOST_BINARY = {
     # Real Claude Code and its gateway: record tool input while it streams and on mid-call attach.
     "thalamus-harness-module runner::tests_claude_code_real::tool_input_delta::real_claude_code_records_tool_input_delta",
     "thalamus-harness-module runner::tests_claude_code_real::say_live::real_claude_code_say_live_and_read",
+    # Real Claude Code and a slow loopback model: an ordered subscriber gets each piece of a
+    # reply as soon as a plain one does.
+    "thalamus-harness-module runner::tests_claude_code_real::ordered_pace::real_claude_code_the_ordered_feed_keeps_the_plain_feeds_pace",
     "thalamus-harness-module runner::tests_claude_code_real::read_tool::real_claude_code_read_tool_session_read",
     # real_claude_code_read_png_tool_media_refs: test-support only, like the OpenCode 2
     # one; the real Claude Code suite runs it.
