@@ -91,6 +91,24 @@ async fn a_full_start_records_exactly_the_reported_chains() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The release manifest names each database with a number that grows with every migration:
+/// its chains' versions added up. An installer compares the numbers of two releases to
+/// decide whether an older program can open what a newer one has written.
+#[test]
+fn the_release_names_the_databases_with_their_schema_numbers() {
+    let named: serde_json::Value =
+        serde_json::from_str(include_str!("../../../scripts/release/stores.json")).unwrap();
+    let store: u32 = crate::cli::chain_versions().iter().map(|(_, n)| n).sum();
+    assert_eq!(
+        named,
+        serde_json::json!({
+            "store.db": store,
+            "payer/payer.db": crate::payer::store::schema_number(),
+        }),
+        "raise the numbers in scripts/release/stores.json"
+    );
+}
+
 /// The schema a full start gives a store, as `(type, name, sql)` of every object the
 /// module's migrations create, sorted.
 pub(crate) fn started_schema(path: &Path) -> Vec<(String, String, String)> {

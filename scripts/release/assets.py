@@ -54,6 +54,7 @@ REQUIRED_HOST_FILES = {
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 # The documentation site takes each module's page from its newest release, under this
 # asset name, with a SHA-256 sidecar like the archives.
+STORES = "scripts/release/stores.json"
 MODULE_PAGE = "docs/module/thalamus-harness.md"
 MODULE_PAGE_ASSET = "module-thalamus-harness.md"
 
@@ -250,7 +251,12 @@ def assemble(args):
     page = args.output / MODULE_PAGE_ASSET
     page.write_bytes(git_bytes("show", f"{args.revision}:{MODULE_PAGE}"))
     page.with_name(f"{MODULE_PAGE_ASSET}.sha256").write_bytes(checksum(page))
-    manifest: dict[str, object] = {"binaries": {BINARY: {"reports": args.revision}}}
+    manifest: dict[str, object] = {
+        "binaries": {BINARY: {"reports": args.revision}},
+        # `ck upgrade` copies the databases named here before it replaces the program, so
+        # that an undo can put back what the older program can open.
+        "stores": json.loads(git_bytes("show", f"{args.revision}:{STORES}")),
+    }
     if floor:
         manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

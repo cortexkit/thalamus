@@ -76,6 +76,15 @@ const PAYER_CHAINS: [(&str, &[Migration], &str); 2] = [
     (RUNS_NAMESPACE, RUNS_MIGRATIONS, "payer runs schema ahead"),
 ];
 
+/// One number for the payer store's schema that grows with every migration: its chains'
+/// versions added up.
+pub fn schema_number() -> u32 {
+    PAYER_CHAINS
+        .iter()
+        .filter_map(|(_, chain, _)| Some(chain.last()?.version))
+        .sum()
+}
+
 /// Highest supported versions for the chains applied when the payer store opens.
 pub fn chain_versions() -> impl Iterator<Item = (&'static str, u32)> {
     PAYER_CHAINS
