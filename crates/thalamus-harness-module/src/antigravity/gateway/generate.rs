@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use super::payer::Attempt;
 use super::provider_error::{self, Outcome};
-use super::services::CREDENTIAL_ROTATED;
+use super::services::{AttemptTimes, CREDENTIAL_ROTATED};
 use super::{
     request, stream, Account, AccountReport, Body, ForwardCall, ModelRequest, Receipt, ReceiptRead,
     Refusal, Registration, RequestClass, State, VaultReport,
@@ -145,6 +145,7 @@ pub(super) async fn serve(
         };
         check_live(registration)?;
         let mut attempt = Attempt::new(deps.payer.clone(), session, &account, class, admission_id);
+        let started_at_ms = crate::now().0;
         let response = deps
             .forward
             .send(ForwardCall {
@@ -163,6 +164,10 @@ pub(super) async fn serve(
                 },
             })
             .await;
+        let times = AttemptTimes {
+            started_at_ms,
+            observed_at_ms: crate::now().0,
+        };
         let response = match response {
             Err(refusal) if refusal.code == CREDENTIAL_ROTATED => {
                 // The token changed before any upstream call. Pair it with a new
@@ -214,7 +219,7 @@ pub(super) async fn serve(
             }
             attempt.accept(response.headers());
             deps.routing
-                .report(session, &account, AccountReport::Served)
+                .report(session, &account, AccountReport::Served, times)
                 .await;
             let body = stream::relay(response.into_body(), prompt_cap, move |value, finish| {
                 attempt.observe(value, finish)
@@ -239,7 +244,12 @@ pub(super) async fn serve(
                 );
                 run.terminal = Some(refusal.clone());
                 deps.routing
-                    .report(session, &account, AccountReport::Exhausted { resets_at_ms })
+                    .report(
+                        session,
+                        &account,
+                        AccountReport::Exhausted { resets_at_ms },
+                        times,
+                    )
                     .await;
                 registration
                     .terminal
@@ -255,6 +265,7 @@ pub(super) async fn serve(
                         session,
                         &account,
                         AccountReport::TransientBackoff { retry_at_ms },
+                        times,
                     )
                     .await;
                 if backed_off >= MAX_TRANSIENT_RETRIES || retry > MAX_RETRY_WAIT {
@@ -275,7 +286,7 @@ pub(super) async fn serve(
                 );
                 run.terminal = Some(refusal.clone());
                 deps.routing
-                    .report(session, &account, AccountReport::SignedOut)
+                    .report(session, &account, AccountReport::SignedOut, times)
                     .await;
                 registration
                     .terminal

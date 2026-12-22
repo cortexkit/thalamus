@@ -36,6 +36,8 @@ async fn a_finished_run_releases_its_no_choice_log_key() {
 use std::collections::VecDeque;
 
 mod fork_of;
+#[cfg(test)]
+mod request_order;
 
 pub type AccountAnswer = Box<dyn FnOnce() -> Result<Value, Value> + Send>;
 
@@ -1058,7 +1060,7 @@ async fn antigravity_gateway_suspension_reports_signed_out_to_routing() {
             || 100,
         )
         .await;
-    relay.report_gateway_signed_out("demo-session", 7, "a", "c");
+    relay.report_gateway_signed_out("demo-session", 7, "a", "c", None);
     let observations = fake.observations(2).await;
     assert_start(&observations[0], &json!("demo-admission"), "demo-run");
     let params = &observations[1];

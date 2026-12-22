@@ -435,6 +435,25 @@ pub trait GatewaySessions: Send + Sync {
         hold_wait_max_s: u64,
     ) -> Admission;
 
+    /// Ask under the request ID that the gateway will include in its provider report.
+    async fn account_for_request(
+        &self,
+        session_ref: &str,
+        _request_id: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+        main: Option<(&str, &str)>,
+    ) -> Admission {
+        if let Some((run, digest)) = main {
+            self.main_account_for(session_ref, run, digest, provider, model, hold_wait_max_s)
+                .await
+        } else {
+            self.account_for(session_ref, provider, model, hold_wait_max_s)
+                .await
+        }
+    }
+
     /// The spending limits' answer for a main-thread step of run `run_id`, checked just
     /// before it is forwarded on `credential_id`, or with no credential when no account
     /// could be used. Only `Forward` lets a request with a credential go out.
@@ -464,6 +483,17 @@ pub trait GatewaySessions: Send + Sync {
 
     /// The provider's 429 proved exhaustion of the routed account or a usage window.
     async fn rate_limited(&self, _session_ref: &str, _sequence: u64, _limit: RateLimited) {}
+
+    async fn rate_limited_for(
+        &self,
+        session_ref: &str,
+        sequence: u64,
+        limit: RateLimited,
+        _request_id: &str,
+        _observed_at_ms: u64,
+    ) {
+        self.rate_limited(session_ref, sequence, limit).await;
+    }
 
     /// A main-thread model request is being sent upstream, after all admission checks.
     fn provider_request_started(&self, _session_ref: &str) {}
@@ -1226,6 +1256,7 @@ async fn serve(
         run_id,
         messages_digest: &messages_digest,
     });
+    let request_id = uuid::Uuid::new_v4().to_string();
     // Kept only for the tests' record of what each request would have been sent as.
     #[cfg(test)]
     let written = request.body.clone();
@@ -1294,6 +1325,7 @@ async fn serve(
                             &hosted.session_ref,
                             model,
                             main_step,
+                            &request_id,
                         )
                         .await
                         {
@@ -1621,6 +1653,7 @@ async fn serve(
             &hosted.session_ref,
             model,
             main_step,
+            &request_id,
         )
         .await
         {
@@ -1684,7 +1717,7 @@ async fn serve(
     let mut sending = None;
     let mut renewed = false;
     let held = state.sessions.run_catalog(&hosted.session_ref);
-    let (response, now) = loop {
+    let (response, now, model_started_at_ms) = loop {
         // Rendering, admission and leasing may have waited while the run ended.
         let current = require_run(&*state.sessions, &hosted.session_ref)?;
         if let Some(response) = run.same_as(&current).then(|| run.replay()).flatten() {
@@ -1704,6 +1737,7 @@ async fn serve(
                     .sending(&*state.sessions, &hosted.session_ref, sent_at_ms),
             );
         }
+        let model_started_at_ms = step_now_ms();
         let mut response = state
             .sender
             .send(
@@ -1747,7 +1781,7 @@ async fn serve(
                 }
             }
         }
-        break (response, received_at);
+        break (response, received_at, model_started_at_ms);
     };
     // Kept once the provider has answered it, as sent: a fork of the session may be based
     // on it, with the reply that comes back for it.
@@ -1831,11 +1865,21 @@ async fn serve(
             if let Some(limit) =
                 credential::rate_limited(&chosen.lease.account, response.headers(), now)
             {
-                sessions.rate_limited(&session_ref, sequence, limit).await;
+                sessions
+                    .rate_limited_for(
+                        &session_ref,
+                        sequence,
+                        limit,
+                        &request_id,
+                        credential::millis(now),
+                    )
+                    .await;
             }
-        } else if let Some(report) =
+        } else if let Some(mut report) =
             credential::report(&chosen.lease.account, status.as_u16(), response.headers())
         {
+            report["request_id"] = json!(request_id);
+            report["started_at_ms"] = json!(model_started_at_ms);
             tokio::spawn(async move {
                 sessions
                     .route_account(

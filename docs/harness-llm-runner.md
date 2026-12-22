@@ -975,10 +975,10 @@ with that failure instead.
 ## Auth-plugin account questions
 
 OpenCode 2 and Pi auth plugins ask their session's routing accessor with
-`accountFor({provider, modelId, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?, step?})`.
+`accountFor({provider, modelId, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?, request_id?, after?, exhausted?, step?})`.
 The accessor relays these to the module's
 `/oc2/routing` or `/pi/routing` endpoint as
-`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?, step?}`
+`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?, account_request_id?, after?, exhausted?, step?}`
 (OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
 The accessor forwards `waits_for_selection: true` and `step: "main"` only with
 `refusals: true`.
@@ -1109,13 +1109,32 @@ used to report the run's eventual end, not to answer a new account request. A no
 routing chooses an account again. If the plugin supplies candidates, the held
 credential must still be among them.
 
-Only `mode: "continue"` is passed to the runner. It bypasses per-run reuse. If a matching
+`mode: "continue"` bypasses per-run reuse. If a matching
 exhausted-account report and routing's `account_continue` capability are available, the
 runner sends a typed `route.account_for` continuation under the original admission and a
 fresh selection ID. Otherwise the request is plain; a typed answer is not followed by a
 plain ask. An `exhausted` report of a spent usage window also ends reuse when the report
 matches the held credential, even if an older host accessor strips the `continue` marker.
 A new chosen answer becomes the held choice.
+
+A plugin can send a `request_id` (1–256 UTF-8 bytes) with its account question and
+repeat it on reports about that choice. The bridges carry the question's ID as
+`account_request_id`, separate from the transport and routing admission IDs. A report
+can include `started_at_ms` (when the model request went out) and, for an `exhausted`
+report, `observed_at_ms` (when the limit was seen). These are positive integer Unix
+milliseconds; a time over five seconds ahead of the relay is ignored. A success does
+not lift a standing limit for its login and model unless the request started after
+the limit was seen. For older plugins, the relay uses the admission's original choice
+time and the limit report's arrival time. Neither time is persisted.
+
+A continuation can name the earlier question in `after` and include an `exhausted`
+proof. The proof uses `account`, `credential_id`, and `limit_window` (`five_hour` or
+`seven_day`), with optional `observed_at_ms`, `started_at_ms`, `pool`, `resets_at_ms`,
+and `retry_after_s`. It does not use a standalone report's `account_id`, `window`, or
+`resets_at` names. An auth plugin's `signed_out` proof is ignored rather than treated
+as a quota limit. The relay takes the proof first if `after` belongs to this run; a
+typed continuation uses only that question's evidence and only while its admission
+is still the latest choice. A later report of the same proof is not sent twice.
 
 A non-empty string `warm_credential` is relayed as it is; other values
 are silently omitted by the accessor. The module accepts only a non-empty string

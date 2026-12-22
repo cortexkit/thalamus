@@ -113,13 +113,28 @@ test("only_a_nonempty_warm_credential_hint_is_forwarded_without_changing_the_acc
   }
 });
 
-test("a_continuation_sends_the_reuse_bypass_and_candidates_not_selection_evidence", async () => {
+test("continuation_and_reports_forward_request_evidence_and_omit_malformed_fields", async () => {
   const refused = { code: "account_selection_final", routing_code: "account_unservable", reason: "candidates_disjoint" };
   const r = rig(() => ({ choice: null, refused }));
   const candidates = { view_digest: "digest", accounts: [{ account_id: "a", credential_id: "c" }] };
-  const followUp = { mode: "continue", request_id: "selection", exhausted: { limit_window: "signed_out" } };
-  assert.deepEqual(await routing("attached")!.accountFor({ ...followUp, provider: "anthropic", modelId: "m", candidates, refusals: true }), { refused });
-  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", mode: "continue", candidates, refusals: true, deadline_ms: MAX_DEADLINE_MS });
+  const handle = routing("attached")!;
+  const exhausted = { account: "a", credential_id: "c", limit_window: "seven_day", observed_at_ms: 1234, resets_at_ms: 5678, started_at_ms: 1200 };
+  const followUp = { mode: "continue", request_id: "é".repeat(128), after: "previous", exhausted };
+  const base = { provider: "anthropic", modelId: "m", candidates, refusals: true };
+  assert.deepEqual(await handle.accountFor({ ...followUp, ...base }), { refused });
+  const question = { op: "account_for", provider: "anthropic", model: "m", mode: "continue", candidates, refusals: true, deadline_ms: MAX_DEADLINE_MS };
+  assert.deepEqual(r.requests[0].payload, { ...question, account_request_id: followUp.request_id, after: "previous", exhausted });
+  const { observed_at_ms: _, ...untimed } = exhausted;
+  await handle.accountFor({ ...base, ...followUp, request_id: "é".repeat(129), after: "", exhausted: { ...untimed, observed_at_ms: "1234" } });
+  assert.deepEqual(r.requests[1].payload, { ...question, exhausted: untimed });
+  await handle.accountFor({ ...base, mode: "continue", exhausted: [] });
+  assert.deepEqual(r.requests[2].payload, question);
+  const served = { outcome: "served", account_id: "a", credential_id: "c" };
+  const timed = { ...served, request_id: "previous", started_at_ms: 1200, observed_at_ms: 1234 };
+  handle.report(timed);
+  handle.report({ ...served, request_id: 17, started_at_ms: 1.5, observed_at_ms: 0 });
+  assert.deepEqual(r.requests[3].payload, { op: "report", sequence: 1, report: timed });
+  assert.deepEqual(r.requests[4].payload, { op: "report", sequence: 2, report: served });
 });
 
 test("an_attached_head_relays_a_backoff_report_verbatim", () => {
@@ -165,9 +180,8 @@ test("a_plugin_that_waits_out_a_capacity_cap_says_so_and_is_told_when_to_ask_aga
   const handle = routing("attached")!;
   const request = { provider: "anthropic", modelId: "m", refusals: true };
   assert.deepEqual(await handle.accountFor({ ...request, waits_for_capacity: true, request_id: "req_1" } as typeof request), { refused });
-  // The flag goes to the module; the plugin's own request id does not, so each ask is a
-  // new question for routing.
-  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_capacity: true, deadline_ms: MAX_DEADLINE_MS });
+  // The request ID supplied by the plugin is for matching reports, not transport or routing.
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_capacity: true, account_request_id: "req_1", deadline_ms: MAX_DEADLINE_MS });
   // Only exactly `true` says the plugin waits.
   await handle.accountFor({ ...request, waits_for_capacity: "yes" as unknown as boolean } as typeof request);
   assert.deepEqual(r.requests[1].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, deadline_ms: MAX_DEADLINE_MS });

@@ -20,6 +20,12 @@ pub enum AccountReport {
     SignedOut,
 }
 
+#[derive(Clone, Copy)]
+pub struct AttemptTimes {
+    pub started_at_ms: u64,
+    pub observed_at_ms: u64,
+}
+
 #[async_trait]
 pub trait Routing: Send + Sync {
     async fn account_for(
@@ -29,7 +35,13 @@ pub trait Routing: Send + Sync {
         plane: &str,
     ) -> Result<Account, Refusal>;
 
-    async fn report(&self, session: &Session, account: &Account, observation: AccountReport);
+    async fn report(
+        &self,
+        session: &Session,
+        account: &Account,
+        observation: AccountReport,
+        times: AttemptTimes,
+    );
 }
 
 /// The selected account's project and vault version, without its token.

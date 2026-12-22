@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection};
 
-use super::{continuation::ExhaustedAccount, Admitted, Choice};
+use super::{continuation::ExhaustedAccount, request_reports::Route, Admitted, Choice};
 
 pub(super) type ByRun = BTreeMap<(String, String), RunAdmissions>;
 
@@ -15,6 +15,7 @@ pub(super) struct RunAdmissions {
     pub reusable: BTreeMap<(String, String), String>,
     /// Evidence from a quota report matched to the account routing admitted.
     pub exhausted: Option<(String, ExhaustedAccount)>,
+    pub limit_event: Option<Route>,
 }
 
 impl RunAdmissions {
@@ -79,6 +80,7 @@ impl OpenAdmissions {
                     )
                 })?;
                 let admitted = Admitted {
+                    chosen_at: 0,
                     gateway_attempt: None,
                     run: row.get(1)?,
                     session: Some(session.clone()),

@@ -3000,6 +3000,47 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
+    async fn account_for_request(
+        &self,
+        session_ref: &str,
+        request_id: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+        main: Option<(&str, &str)>,
+    ) -> crate::routing::Admission {
+        let Some(runner) = self.runner() else {
+            return crate::routing::Admission::NoRouter;
+        };
+        if let Some((run, digest)) = main {
+            runner
+                .admit_claude_request(
+                    session_ref,
+                    run,
+                    digest,
+                    provider,
+                    model,
+                    Some(hold_wait_max_s),
+                    false,
+                    std::future::pending::<()>(),
+                    Some(request_id),
+                )
+                .await
+        } else {
+            runner
+                .admit_gateway_request(
+                    session_ref,
+                    provider,
+                    model,
+                    Some(hold_wait_max_s),
+                    None,
+                    Some(request_id),
+                    std::future::pending::<()>(),
+                )
+                .await
+        }
+    }
+
     fn spend_paused(&self, session_ref: &str) {
         let Some(session) = self.by_reference(session_ref) else {
             return;
@@ -3036,14 +3077,22 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    async fn rate_limited(
+    async fn rate_limited_for(
         &self,
         session_ref: &str,
         sequence: u64,
         limit: crate::routing::RateLimited,
+        request_id: &str,
+        observed_at_ms: u64,
     ) {
         if let Some(runner) = self.runner() {
-            runner.rate_limited(session_ref, sequence, &limit);
+            runner.rate_limited_for(
+                session_ref,
+                sequence,
+                &limit,
+                Some(request_id),
+                Some(observed_at_ms),
+            );
         }
     }
 

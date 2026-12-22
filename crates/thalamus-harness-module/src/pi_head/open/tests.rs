@@ -2796,6 +2796,59 @@ async fn routing_unused_releases_the_choice_on_the_pi_route() {
 }
 
 #[tokio::test]
+#[ignore = "needs Node with TypeScript support to run the Pi bridge"]
+async fn routing_bridge_proof_reaches_the_pi_continuation() {
+    use crate::opencode2::endpoint::continuation_bridge_test;
+
+    let f = fixture();
+    let core = adopted_head(&f, "pi-one").await;
+    let (fake, [first, next], expected) =
+        continuation_bridge_test::proof_calls("pi", "pi-one", "test", "pi-model", "seven_day");
+    f.endpoint
+        .runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({
+            "send_id":"routing-proof", "prompt":"synthetic prompt",
+        }),
+    )
+    .await
+    .unwrap();
+    given_to_pi(&f, 1).await;
+    let token = f
+        .endpoint
+        .sessions
+        .lock()
+        .unwrap()
+        .get("pi-one")
+        .unwrap()
+        .clone();
+    let envelope = |body: Value| {
+        let mut request = payload("pi-one");
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        request
+    };
+    let (status, first) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_ROUTING, envelope(first))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["choice"]["credential_id"], "c");
+    let (status, result) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_ROUTING, envelope(next))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    continuation_bridge_test::check_proof(&fake, &first, expected).await;
+}
+
+#[tokio::test]
 async fn head_turn_pi_send_marks_an_unmarked_record_before_its_account_question() {
     let f = fixture();
     let core = adopted_head(&f, "pi-one").await;
