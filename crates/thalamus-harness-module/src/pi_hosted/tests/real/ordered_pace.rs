@@ -34,6 +34,7 @@ async fn real_pi_the_ordered_feed_keeps_the_plain_feeds_pace() {
         reader: &core,
         model: &model,
         live_ids: true,
+        calls_last: false,
     };
     let mut problems = Vec::new();
     for case in &feed::CASES {

@@ -292,7 +292,7 @@ fn shown(
     for (at, frame) in frames {
         let event = &frame["event"];
         let kind = event["type"].as_str().unwrap_or_default();
-        if kind == "display_gap" || !event.is_object() {
+        if kind == "display_gap" || frame.get("feed_ended").is_some() {
             problems.push(format!("the subscription lost its place: {frame}"));
         }
         if kind == "display_reset" {
@@ -382,6 +382,9 @@ pub(crate) struct Chat<'a> {
     pub(crate) model: &'a Provider,
     /// Whether the host's words stream under a `live_id` until the reply is stored.
     pub(crate) live_ids: bool,
+    /// Whether the host moves a reply's tool calls behind all of its text when it keeps
+    /// the reply, as Claude Code does: its next model request already has them there.
+    pub(crate) calls_last: bool,
 }
 
 impl Chat<'_> {
@@ -396,6 +399,7 @@ impl Chat<'_> {
     ) -> Vec<String> {
         let mut problems = Vec::new();
         let asked = self.model.received.lock().unwrap().len();
+        let mismatches = self.runner.block_order_mismatches();
         self.model.replies.lock().unwrap().extend(replies);
         *self.model.pace.lock().unwrap() = Some(PACE);
         let plain = Feed::open(self, false).await;
@@ -441,7 +445,12 @@ impl Chat<'_> {
         let mut mids: Vec<&String> = plain_shown.keys().collect();
         mids.sort_by_key(|mid| plain_shown[*mid].values().next().unwrap().pieces[0].0);
         assert_eq!(mids.len(), case.replies.len(), "{}: {frames:#?}", case.name);
-        let history = self.history().await;
+        let history = self
+            .call("session.history", json!({"form": "display", "limit": 100}))
+            .await;
+        let facts = json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true});
+        let read = self.call("session.read", facts).await;
+        let mut moved = 0;
 
         let mut delays_ordered = Vec::new();
         for (reply, &mid) in mids.iter().enumerate() {
@@ -454,7 +463,16 @@ impl Chat<'_> {
             ));
             let empty = BTreeMap::new();
             let got = ordered_shown.get(mid).unwrap_or(&empty);
-            self.check_stored(case, reply, stored(&history, mid), got, &mut problems);
+            let entries = read["messages"].as_array().unwrap();
+            let entry = entries.iter().find(|entry| entry["mid"] == *mid).unwrap();
+            moved += u64::from(self.check_stored(
+                case,
+                reply,
+                stored(&history, mid),
+                &entry["part_orders"],
+                got,
+                &mut problems,
+            ));
             // The stream has to be slow for the delays to mean anything, and the first
             // piece has to come while most of it is still to come.
             let words = case.replies[reply].iter().filter(|block| **block != Call);
@@ -506,8 +524,8 @@ impl Chat<'_> {
                 ));
             }
         }
-        if self.runner.block_order_mismatches() != 0 {
-            problems.push("the stored reply didn't match its announced blocks".into());
+        if self.runner.block_order_mismatches() - mismatches != moved {
+            problems.push("a stored reply didn't match its announced blocks".into());
         }
         problems
             .into_iter()
@@ -515,41 +533,57 @@ impl Chat<'_> {
             .collect()
     }
 
+    /// Check that `reply` was shown as the model wrote it, and stored with the same blocks
+    /// and the positions they were shown at. A reply whose call the host moved can't be
+    /// stored with those positions, which must rise, so it has to be stored with none.
+    /// Answers whether this is such a reply.
     fn check_stored(
         &self,
         case: &Case,
         reply: usize,
         stored: Vec<(String, String)>,
+        orders: &Value,
         shown: &BTreeMap<u64, ShownBlock>,
         problems: &mut Vec<String>,
-    ) {
+    ) -> bool {
         let written = case.written(reply);
-        if stored != written {
-            problems.push(format!("reply {reply} is stored as {stored:?}"));
-        }
         // A tool call's arguments stream as the model wrote them, and are stored parsed.
-        let shown: Vec<(String, String)> = shown
+        let blocks: Vec<(String, String)> = shown
             .values()
             .map(|block| match block.kind.as_str() {
                 "tool_call" => (block.kind.clone(), String::new()),
                 _ => (block.kind.clone(), block.text.clone()),
             })
             .collect();
-        if shown != stored {
-            problems.push(format!(
-                "reply {reply} was shown as {shown:?} and stored as {stored:?}"
-            ));
+        if blocks != written {
+            problems.push(format!("reply {reply} was shown as {blocks:?}"));
         }
+        let mut kept = written.clone();
+        if self.calls_last {
+            kept.sort_by_key(|(kind, _)| kind == "tool_call");
+        }
+        let moved = kept != written;
+        if stored != kept {
+            problems.push(format!("reply {reply} is stored as {stored:?}"));
+        }
+        let orders = orders.as_array().map_or(Vec::new(), |orders| {
+            let orders = orders.iter().map(|part| part["order"].as_u64().unwrap());
+            orders.collect::<Vec<_>>()
+        });
+        let positions = shown.keys().copied().filter(|_| !moved);
+        if orders != positions.collect::<Vec<_>>() {
+            problems.push(format!("reply {reply} is stored at positions {orders:?}"));
+        }
+        moved
     }
 
-    async fn history(&self) -> Value {
-        let body = json!({"method": "session.history",
-            "params": {"form": "display", "limit": 100}});
+    async fn call(&self, method: &str, params: Value) -> Value {
+        let body = json!({"method": method, "params": params}).to_string();
         let page = self
             .runner
-            .dispatch(self.reader, body.to_string().as_bytes())
+            .dispatch(self.reader, body.as_bytes())
             .await
-            .unwrap_or_else(|refusal| panic!("session.history refused: {refusal:?}"));
+            .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
         serde_json::from_str(&page).unwrap()
     }
 }

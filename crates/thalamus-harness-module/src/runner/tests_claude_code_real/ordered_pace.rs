@@ -20,6 +20,7 @@ async fn real_claude_code_the_ordered_feed_keeps_the_plain_feeds_pace() {
             reader: &binding,
             model: &routed.upstream,
             live_ids: false,
+            calls_last: true,
         };
         let send = json!({"prompt": format!("Answer slowly: {}.", case.name),
             "send_id": format!("pace-{}", case.name), "model": model(), "plan": plan});

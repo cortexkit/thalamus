@@ -50,6 +50,7 @@ async fn follow(
         reader: &binding,
         model,
         live_ids: false,
+        calls_last: false,
     };
     let send = json!({"prompt": format!("Answer slowly: {}.", case.name),
         "send_id": format!("pace-{}", case.name), "model": provider, "plan": plan});
