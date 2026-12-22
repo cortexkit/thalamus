@@ -139,6 +139,16 @@ const FACTS: &[Fact] = &[
     },
 ];
 
+/// What OpenCode also needs to know of a model that models.dev doesn't list yet. A listed
+/// model keeps models.dev's own values for these.
+const NEW_MODEL_FACTS: &[(&str, &str)] = &[
+    ("model.release_date", "release_date"),
+    ("capability.attachment", "attachment"),
+    ("capability.temperature", "temperature"),
+    ("capability.tool_call", "tool_call"),
+    ("capability.output_modalities", "modalities.output"),
+];
+
 type Row = BTreeMap<String, Value>;
 type Planes = BTreeMap<(String, String), BTreeSet<String>>;
 
@@ -326,6 +336,7 @@ impl Snapshot {
                 .or_insert_with(|| Value::Object(Map::new()))
                 .as_object_mut()
                 .ok_or("models.dev provider's models must be an object")?;
+            let listed = models.contains_key(model_id);
             let model = models
                 .entry(model_id)
                 .or_insert_with(|| {
@@ -349,6 +360,13 @@ impl Snapshot {
                     }
                 } else {
                     model.insert(key, value);
+                }
+            }
+            if !listed {
+                for (fact, key) in NEW_MODEL_FACTS {
+                    if let Some(value) = row.get(*fact).filter(|value| !value.is_null()) {
+                        put(model, key, value.clone());
+                    }
                 }
             }
         }

@@ -457,6 +457,38 @@ fn the_same_modalities_in_another_order_keep_the_bases_list() {
 }
 
 #[test]
+fn a_model_missing_from_the_base_gets_a_complete_row_and_a_listed_one_keeps_its_own() {
+    let mut snapshot = fixture();
+    let facts = json!({
+        "model.release_date":"2026-12-21", "capability.attachment":true,
+        "capability.temperature":false, "capability.tool_call":true,
+        "capability.output_modalities":["text"], "model.status":null,
+    });
+    for id in ["openai/gpt-example", "openai/gpt-example-mini"] {
+        let row = snapshot.ordinary.models.get_mut(id).unwrap();
+        for (key, value) in facts.as_object().unwrap() {
+            row.insert(key.clone(), value.clone());
+        }
+    }
+    let base = base();
+    let rendered = snapshot.render_models(base.clone()).unwrap();
+    let new = &rendered["openai"]["models"]["gpt-example-mini"];
+    assert_eq!(new["release_date"], "2026-12-21");
+    assert_eq!(new["attachment"], true);
+    assert_eq!(new["temperature"], false);
+    assert_eq!(new["tool_call"], true);
+    assert_eq!(new["modalities"]["output"], json!(["text"]));
+    let listed = &rendered["openai"]["models"]["gpt-example"];
+    for key in ["release_date", "attachment", "temperature", "tool_call"] {
+        assert_eq!(
+            listed.get(key),
+            base["openai"]["models"]["gpt-example"].get(key),
+            "{key}"
+        );
+    }
+}
+
+#[test]
 fn an_alias_routes_own_default_wins_over_the_vendor_default() {
     let mut ordinary = fixture().ordinary;
     let options = json!([{"type": "effort", "values": ["low", "medium", "high"]}]);

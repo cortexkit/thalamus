@@ -127,7 +127,7 @@ pub const STREAM_REFUSALS: &[Row] = &[
     Row {
         code: "cut_not_published",
         methods: &[READ],
-        next: Next::Stop,
+        next: Next::Retry,
     },
     Row {
         code: "cut_import_pending",
@@ -318,7 +318,7 @@ mod tests {
                 "cut_pending_handoff Stop session.admit",
                 "offset_out_of_range Stop session.read",
                 "below_floor Stop session.read",
-                "cut_not_published Stop session.read",
+                "cut_not_published Retry session.read",
                 "cut_import_pending Retry session.read",
                 "cut_takeover_closed Stop session.read",
                 "cut_range_not_local Stop session.read",
