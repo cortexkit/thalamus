@@ -143,10 +143,16 @@ fn a_tool_part_is_its_call_and_its_result_kept_or_dropped_together() {
     );
 }
 
-/// A message left with no blocks is not sent; when leaving it out puts two answers next to
-/// each other, the step is refused rather than the answers merged.
+/// The rendered messages as a request the gateway's last check passes.
+fn sendable(out: &[String]) {
+    let body = format!(r#"{{"messages":[{}]}}"#, out.join(","));
+    super::super::outbound::check(body.as_bytes()).unwrap();
+}
+
+/// A message left with no blocks is not sent. When that puts two answers next to each
+/// other, because every call of one was dropped and its text kept, both go out as they are.
 #[test]
-fn a_message_left_empty_is_not_sent_and_two_answers_together_refuse_the_step() {
+fn a_message_left_empty_is_not_sent_and_the_answers_around_it_both_go_out() {
     let out = rendered(
         &TOOL_TURN,
         &tool_turn_known(),
@@ -154,16 +160,129 @@ fn a_message_left_empty_is_not_sent_and_two_answers_together_refuse_the_step() {
     )
     .unwrap();
     assert_eq!(out, [TOOL_TURN[0], TOOL_TURN[3], TOOL_TURN[4]]);
-    let refused = rendered(
+    let out = rendered(
         &TOOL_TURN,
         &tool_turn_known(),
         &tool_turn_plan(json!({"a0": ["t1", "t2"]})),
     )
-    .unwrap_err();
-    assert!(
-        refused.contains("two answers next to each other (a0 and a1)"),
-        "{refused}"
+    .unwrap();
+    assert_eq!(
+        out,
+        [
+            TOOL_TURN[0],
+            r#"{"role":"assistant","content":[{"type":"text","text":"§2§ calling"}]}"#,
+            TOOL_TURN[3],
+            TOOL_TURN[4],
+        ]
     );
+    sendable(&out);
+}
+
+/// Answers next to each other are one turn to the provider, which may hold the reasoning of
+/// one of them only: with more, all of it is left out. An answer that was nothing but
+/// reasoning is then not sent, and an answer standing alone keeps its own.
+#[test]
+fn answers_next_to_each_other_keep_the_reasoning_of_at_most_one() {
+    let thinking = |of: &str| format!(r#"{{"type":"thinking","thinking":"","signature":"{of}"}},"#);
+    let turn = |first: &str, second: &str| {
+        [
+            TOOL_TURN[0].to_owned(),
+            TOOL_TURN[1].replacen(
+                r#"{"type":"text""#,
+                &format!(r#"{first}{{"type":"text""#),
+                1,
+            ),
+            TOOL_TURN[2].to_owned(),
+            TOOL_TURN[3].replacen(
+                r#"{"type":"text""#,
+                &format!(r#"{second}{{"type":"text""#),
+                1,
+            ),
+            TOOL_TURN[4].to_owned(),
+        ]
+    };
+    let render = |raw: &[String; 5], drop: Value| {
+        let mut known = tool_turn_known();
+        for at in [1, 3] {
+            if raw[at].contains("thinking") {
+                known[at].parts.insert(0, None);
+            }
+        }
+        let raw: Vec<&str> = raw.iter().map(String::as_str).collect();
+        let out = rendered(&raw, &known, &tool_turn_plan(drop)).unwrap();
+        sendable(&out);
+        out
+    };
+    let calls = || json!({"a0": ["t1", "t2"]});
+
+    let both = turn(&thinking("s0"), &thinking("s1"));
+    let out = render(&both, calls());
+    assert_eq!(
+        out[1..3],
+        [
+            r#"{"role":"assistant","content":[{"type":"text","text":"§2§ calling"}]}"#,
+            TOOL_TURN[3],
+        ]
+    );
+    let out = render(&both, json!({"a0": ["0", "t1", "t2"]}));
+    assert_eq!(out, [TOOL_TURN[0], TOOL_TURN[3], TOOL_TURN[4]]);
+
+    let out = render(&turn("", &thinking("s1")), calls());
+    assert_eq!(out[2], turn("", &thinking("s1"))[3]);
+
+    let out = render(&both, json!({"a0": ["t2"]}));
+    assert!(out[1].contains(r#""signature":"s0""#), "{}", out[1]);
+    assert_eq!(out[3], both[3]);
+}
+
+/// Several calls dropped in one view: a run of three answers, one of them keeping a call of
+/// its own, and a second run further on.
+#[test]
+fn every_run_of_answers_in_a_request_goes_out() {
+    let call =
+        |id: &str| format!(r#"{{"type":"tool_use","id":"{id}","name":"echo","input":{{}}}}"#);
+    let result = |id: &str| {
+        format!(r#"{{"tool_use_id":"{id}","type":"tool_result","content":"{id} result"}}"#)
+    };
+    let mut raw = vec![r#"{"role":"user","content":"go"}"#.to_owned()];
+    let mut held = vec![known("u0", 1, &[Some("0")])];
+    for at in 0..5 {
+        let (first, second) = (format!("t{at}a"), format!("t{at}b"));
+        raw.push(format!(
+            r#"{{"role":"assistant","content":[{{"type":"text","text":"step {at}"}},{},{}]}}"#,
+            call(&first),
+            call(&second)
+        ));
+        raw.push(format!(
+            r#"{{"role":"user","content":[{},{}]}}"#,
+            result(&first),
+            result(&second)
+        ));
+        let ordinal = 2 + 2 * at;
+        held.push(known(
+            &format!("a{at}"),
+            ordinal,
+            &[Some("0"), Some(first.as_str()), Some(second.as_str())],
+        ));
+        held.push(known(&format!("r{at}"), ordinal + 1, &[None, None]));
+    }
+    let items: Vec<Value> = std::iter::once(("u0".to_owned(), 1))
+        .chain((0..5).map(|at| (format!("a{at}"), 2 + 2 * at)))
+        .map(|(mid, ordinal)| json!({"item":"entry","mid":mid,"ordinal":ordinal,"parts":[]}))
+        .collect();
+    let plan = plan(
+        json!(items),
+        json!({"a0": ["t0a", "t0b"], "a1": ["t1a", "t1b"], "a2": ["t2a"], "a3": ["t3a", "t3b"]}),
+        Some("a4"),
+        20,
+    );
+    let raw: Vec<&str> = raw.iter().map(String::as_str).collect();
+    let out = rendered(&raw, &held, &plan).unwrap();
+    sendable(&out);
+    let roles: Vec<bool> = out.iter().map(|m| m.contains(r#""assistant""#)).collect();
+    assert_eq!(roles, [false, true, true, true, false, true, true, false]);
+    assert!(out[3].contains("step 2") && out[3].contains("t2b") && !out[3].contains("t2a"));
+    assert!(out[4].contains("t2b result") && !out[4].contains("t2a result"));
 }
 
 /// The fields a view replaces change only their own bytes: a text part's text, one member

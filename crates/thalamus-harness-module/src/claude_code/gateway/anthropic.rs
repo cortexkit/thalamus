@@ -18,8 +18,9 @@
 //!   of the numbers the model echoed; a tool part's number goes on its result;
 //! - the sends that rode a tool part's result follow the result's text, as the gateway
 //!   already writes them (`render.rs`);
-//! - a message left with no blocks is not sent. Two answers left next to each other refuse
-//!   the step rather than being merged.
+//! - a message left with no blocks is not sent. That can leave two answers next to each
+//!   other, which go out as they are: the provider reads them as one turn
+//!   ([`settle_adjacent_answers`]).
 //!
 //! Every byte the plan doesn't change is Claude Code's, normalised as the session's history
 //! reads a message: Claude Code's cache markers are taken off, and a user or system message
@@ -726,17 +727,54 @@ pub(super) fn render_anthropic(
             }
         }
     }
-    for pair in out.windows(2) {
-        if pair.iter().all(|message| message.role == "assistant") {
-            return Err(format!(
-                "the plan leaves two answers next to each other ({} and {})",
-                pair[0].mid.as_deref().unwrap_or("an inserted message"),
-                pair[1].mid.as_deref().unwrap_or("an inserted message"),
-            )
-            .into());
-        }
-    }
+    settle_adjacent_answers(&mut out)?;
     Ok(out)
+}
+
+/// Answers come to stand next to each other when a view drops every call of an answer and
+/// keeps its text: the message with the calls' results is then left out too. The provider
+/// accepts that and joins them into one turn, but refuses a turn holding the reasoning of
+/// more than one of its own answers. Reasoning can only go out unchanged or not at all, so
+/// such a run of answers goes out without any.
+fn settle_adjacent_answers(out: &mut Vec<Out>) -> Result<(), String> {
+    let mut start = 0;
+    while start < out.len() {
+        let end = out[start..]
+            .iter()
+            .position(|message| message.role != "assistant")
+            .map_or(out.len(), |length| start + length);
+        if end - start > 1 {
+            let answers = out[start..end]
+                .iter()
+                .map(|answer| Message::parse(answer.bytes.clone()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let reasoning = |block: &Vec<u8>| {
+                matches!(
+                    kind(block).as_deref(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            };
+            let count = answers
+                .iter()
+                .flat_map(|answer| &answer.blocks)
+                .filter(|block| reasoning(block))
+                .count();
+            if count > 1 {
+                for (message, answer) in out[start..end].iter_mut().zip(&answers) {
+                    let mut kept = answer.blocks.clone();
+                    kept.retain(|block| !reasoning(block));
+                    message.bytes = if kept.is_empty() {
+                        Vec::new()
+                    } else {
+                        answer.with_blocks(&kept)?
+                    };
+                }
+            }
+        }
+        start = end + 1;
+    }
+    out.retain(|message| !message.bytes.is_empty());
+    Ok(())
 }
 
 /// The ordinal of the newest entry the plan covers: the messages after it that no item
