@@ -1,7 +1,11 @@
 use super::*;
 use crate::runner::run_params::ModelLimits;
+use crate::runner::spend_check::Question;
+#[cfg(test)]
+use cortexkit_role_budget::VerdictRequest;
 use cortexkit_role_budget::{
-    self as wire, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict, VerdictRequest,
+    self as wire, ReleaseReply, ReleaseRequest, ReplyDecodeError, Verdict,
+    BUDGET_UNPRICED_EXTEND_CAPABILITY,
 };
 use tokio::time::Instant;
 
@@ -55,10 +59,12 @@ impl Relay {
         }
     }
 
+    /// `None` when there is no usable answer, which includes a question without an
+    /// estimate that this budget owner doesn't read and so isn't sent.
     pub(crate) async fn budget_verdict(
         &self,
         scope: Option<&SessionScope>,
-        question: &VerdictRequest,
+        question: &Question,
         deadline: Instant,
     ) -> Option<Verdict> {
         let deadline = deadline.min(Instant::now() + VERDICT_WAIT);
@@ -67,6 +73,14 @@ impl Relay {
         }
         let reply = tokio::time::timeout_at(deadline, async {
             let module = self.provider.discover_budget().await?;
+            if matches!(question, Question::Unpriced(_))
+                && !self
+                    .provider
+                    .lists_capability(&module, BUDGET_UNPRICED_EXTEND_CAPABILITY)
+                    .await?
+            {
+                return Ok(None);
+            }
             call(
                 self.provider.as_ref(),
                 scope,
@@ -75,11 +89,17 @@ impl Relay {
                 serde_json::to_value(question).expect("a verdict question serializes"),
             )
             .await
+            .map(Some)
         })
         .await;
-        let answer = reply
-            .ok()
-            .map(|reply| decode_budget_reply(reply, wire::decode_verdict_reply));
+        let answer = match reply {
+            // Nothing was asked, so this says nothing about whether the owner answers.
+            Ok(Ok(None)) => return None,
+            Ok(Ok(Some(body))) => Some(Ok(body)),
+            Ok(Err(failure)) => Some(Err(failure)),
+            Err(_) => None,
+        }
+        .map(|reply| decode_budget_reply(reply, wire::decode_verdict_reply));
         self.budget_outage.observe(
             "budget owner",
             matches!(answer, Some(Ok(_) | Err(ReplyDecodeError::Refused { .. }))),

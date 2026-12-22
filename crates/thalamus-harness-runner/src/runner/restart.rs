@@ -40,10 +40,17 @@ pub struct Restart {
     // request and its denial separately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     routing_spend: Option<Box<RoutingPause>>,
+    // Older builds require an estimate in the question of `spend` and `spend_grant`, so a
+    // pause or a grant whose question has none is stored in a member of its own. Those
+    // builds keep such a run paused, and resume a granted one like any restarted run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unpriced_spend: Option<Box<VerdictPause>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unpriced_spend_grant: Option<Box<ResumeGrant>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) reask: Option<Box<ReaskSchedule>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) spend_grant: Option<Box<ResumeGrant>>,
+    spend_grant: Option<Box<ResumeGrant>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,20 +86,26 @@ impl Restart {
         let cuts = previous
             .filter(|previous| previous.through == through)
             .map_or(1, |previous| previous.cuts.saturating_add(1));
+        let unclaimed = |grant: &Option<Box<ResumeGrant>>| {
+            grant
+                .clone()
+                .filter(|grant| grant.request.is_none())
+                .map(|mut grant| {
+                    grant.armed = false;
+                    grant
+                })
+        };
         Self {
             through,
             cuts,
             kind: RestartKind::Restart,
             spend: None,
             routing_spend: None,
+            unpriced_spend: None,
+            unpriced_spend_grant: previous
+                .and_then(|previous| unclaimed(&previous.unpriced_spend_grant)),
             reask: None,
-            spend_grant: previous
-                .and_then(|previous| previous.spend_grant.clone())
-                .filter(|grant| grant.request.is_none())
-                .map(|mut grant| {
-                    grant.armed = false;
-                    grant
-                }),
+            spend_grant: previous.and_then(|previous| unclaimed(&previous.spend_grant)),
             since_ms: Some(now),
             trigger: None,
             awaiting_step: false,
@@ -113,16 +126,14 @@ impl Restart {
             .as_ref()
             .filter(|previous| previous.through == through)
             .map_or(0, |previous| previous.cuts);
-        let (spend, routing_spend) = match pause {
-            SpendPause::Verdict(pause) => (Some(Box::new(pause)), None),
-            SpendPause::Routing(pause) => (None, Some(Box::new(pause))),
-        };
-        Ok(Self {
+        let mut restart = Self {
             through,
             cuts,
             kind: RestartKind::Spend,
-            spend,
-            routing_spend,
+            spend: None,
+            routing_spend: None,
+            unpriced_spend: None,
+            unpriced_spend_grant: None,
             reask: None,
             spend_grant: None,
             since_ms: Some(now),
@@ -133,7 +144,9 @@ impl Restart {
                 .restart
                 .as_ref()
                 .and_then(|previous| previous.kept_reply.clone()),
-        })
+        };
+        restart.update_spend_pause(pause);
+        Ok(restart)
     }
 
     pub fn spend_pause(&self) -> Option<SpendPauseRef<'_>> {
@@ -142,12 +155,16 @@ impl Restart {
         }
         self.spend
             .as_deref()
+            .or(self.unpriced_spend.as_deref())
             .map(SpendPause::Verdict)
             .or_else(|| self.routing_spend.as_deref().map(SpendPause::Routing))
     }
 
     pub(super) fn update_spend_pause(&mut self, pause: SpendPause) {
         match pause {
+            SpendPause::Verdict(pause) if pause.question.is_unpriced() => {
+                self.unpriced_spend = Some(Box::new(pause));
+            }
             SpendPause::Verdict(pause) => self.spend = Some(Box::new(pause)),
             SpendPause::Routing(pause) => self.routing_spend = Some(Box::new(pause)),
         }
@@ -160,12 +177,31 @@ impl Restart {
         self.awaiting_step = false;
         self.spend = None;
         self.routing_spend = None;
+        self.unpriced_spend = None;
         self.reask = None;
-        self.spend_grant = Some(Box::new(grant));
+        let grant = Some(Box::new(grant));
+        (self.spend_grant, self.unpriced_spend_grant) =
+            if grant.as_ref().is_some_and(|grant| grant.is_unpriced()) {
+                (None, grant)
+            } else {
+                (grant, None)
+            };
+    }
+
+    pub(super) fn spend_grant(&self) -> Option<&ResumeGrant> {
+        self.spend_grant
+            .as_deref()
+            .or(self.unpriced_spend_grant.as_deref())
+    }
+
+    pub(super) fn spend_grant_mut(&mut self) -> Option<&mut ResumeGrant> {
+        self.spend_grant
+            .as_deref_mut()
+            .or(self.unpriced_spend_grant.as_deref_mut())
     }
 
     fn arm_spend_grant(&mut self) {
-        if let Some(grant) = &mut self.spend_grant {
+        if let Some(grant) = self.spend_grant_mut() {
             grant.armed = true;
         }
     }
@@ -1072,7 +1108,7 @@ fn end(
 /// nothing about the turn; and a host that holds a trigger may already run the resumed turn.
 fn unoffered(restart: &Restart, offered: Option<&str>) -> bool {
     restart.awaits_restart()
-        && restart.spend_grant.is_none()
+        && restart.spend_grant().is_none()
         && (restart.trigger.is_none() || restart.trigger.as_deref() == offered)
 }
 

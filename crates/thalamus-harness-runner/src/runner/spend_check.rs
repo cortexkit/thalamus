@@ -1,6 +1,10 @@
 use super::*;
 use crate::routing::{Relay, RoutingSpendDenial, VERDICT_WAIT};
-use cortexkit_role_budget::{Kind, SpendLimitReached, Verdict, VerdictRequest, MAX_NANOS};
+use cortexkit_role_budget::{
+    decode_verdict_ask, Kind, SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictAsk,
+    VerdictRequest, MAX_NANOS,
+};
+use serde::Deserializer;
 use std::num::NonZeroU64;
 use tokio::time::Instant;
 
@@ -21,6 +25,84 @@ pub struct Checks {
     pub steps: BTreeMap<String, StepCheck>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     claude_placements: BTreeMap<String, ClaudePlacement>,
+    /// Absent on a run last checked by a build that didn't record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold_start: Option<HoldStart>,
+}
+
+/// The first step checked under a hold. Routing placed the hold for that step, after
+/// comparing it with the limits, so only later steps are asked about without an estimate.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct HoldStart {
+    hold_id: String,
+    ordinal: u64,
+}
+
+impl Checks {
+    fn is_later_on(&self, hold_id: &str, ordinal: u64) -> bool {
+        match &self.hold_start {
+            Some(start) => start.hold_id == hold_id && ordinal > start.ordinal,
+            None => ordinal > 1,
+        }
+    }
+
+    fn enter_hold(&mut self, hold_id: &str, ordinal: u64) {
+        if self
+            .hold_start
+            .as_ref()
+            .is_some_and(|start| start.hold_id == hold_id)
+        {
+            return;
+        }
+        // Without a record, the hold is taken to be the run's first.
+        let ordinal = self.hold_start.as_ref().map_or(1, |_| ordinal);
+        self.hold_start = Some(HoldStart {
+            hold_id: hold_id.to_owned(),
+            ordinal,
+        });
+    }
+}
+
+/// What the budget owner is asked about one step. It is saved before it is sent, and a
+/// repeat sends the saved question: the owner refuses one whose estimate came or went.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Question {
+    Priced(VerdictRequest),
+    /// The step's price is unknown, which is not the same as zero.
+    Unpriced(UnpricedVerdictRequest),
+}
+
+impl Question {
+    pub fn request_id(&self) -> &str {
+        match self {
+            Self::Priced(question) => &question.request_id,
+            Self::Unpriced(question) => &question.request_id,
+        }
+    }
+
+    pub fn credential_id(&self) -> Option<&str> {
+        match self {
+            Self::Priced(question) => question.credential_id.as_deref(),
+            Self::Unpriced(question) => question.credential_id.as_deref(),
+        }
+    }
+
+    pub fn is_unpriced(&self) -> bool {
+        matches!(self, Self::Unpriced(_))
+    }
+}
+
+impl<'de> Deserialize<'de> for Question {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match decode_verdict_ask(&Value::deserialize(deserializer)?) {
+            Ok(VerdictAsk::Priced(question)) => Ok(Self::Priced(question)),
+            Ok(VerdictAsk::Unpriced(question)) => Ok(Self::Unpriced(question)),
+            Ok(_) => Err(D::Error::custom("an unknown kind of budget question")),
+            Err(error) => Err(D::Error::custom(error)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -39,6 +121,37 @@ pub struct StepCheck {
     ordinal: u64,
     pub estimate: Option<NonZeroU64>,
     pub questions: BTreeMap<String, VerdictRequest>,
+    /// The step's price was unknown when the step was first checked, so the budget owner is
+    /// asked without an estimate. Decided once, so that a retry repeats it. Not set on a
+    /// hold's first step, on one known to cost nothing, or by builds that never asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpriced: bool,
+    /// Older builds require an estimate in `questions` and ignore this member, so a
+    /// question without one is kept here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unpriced_questions: BTreeMap<String, Question>,
+}
+
+impl StepCheck {
+    fn question(&self, request_id: &str) -> Option<Question> {
+        self.questions
+            .get(request_id)
+            .cloned()
+            .map(Question::Priced)
+            .or_else(|| self.unpriced_questions.get(request_id).cloned())
+    }
+
+    fn save(&mut self, question: Question) {
+        let request_id = question.request_id().to_owned();
+        match question {
+            Question::Priced(question) => {
+                self.questions.insert(request_id, question);
+            }
+            question @ Question::Unpriced(_) => {
+                self.unpriced_questions.insert(request_id, question);
+            }
+        }
+    }
 }
 
 impl RunRecord {
@@ -59,7 +172,7 @@ impl RunRecord {
     pub(super) fn alias_spend_step(
         &mut self,
         ordinal: u64,
-        question: &VerdictRequest,
+        question: &Question,
         request: &str,
     ) -> rusqlite::Result<()> {
         let checks = self
@@ -70,9 +183,7 @@ impl RunRecord {
         let step = checks
             .steps
             .values()
-            .find(|step| {
-                step.ordinal == ordinal && step.questions.contains_key(&question.request_id)
-            })
+            .find(|step| step.ordinal == ordinal && step.question(question.request_id()).is_some())
             .cloned()
             .ok_or(rusqlite::Error::InvalidQuery)?;
         checks.steps.insert(request.into(), step);
@@ -84,7 +195,7 @@ impl RunRecord {
 pub struct VerdictPause {
     pub ordinal: u64,
     pub plugin_request_id: Option<String>,
-    pub question: VerdictRequest,
+    pub question: Question,
     pub spend_limit: SpendLimitReached,
     pub budget_verdict: BudgetDenial,
 }
@@ -369,7 +480,7 @@ impl Runner {
                     && !run
                         .restart
                         .as_ref()
-                        .and_then(|restart| restart.spend_grant.as_ref())
+                        .and_then(|restart| restart.spend_grant())
                         .is_some_and(|grant| grant.bound_to(&key))
                 {
                     return Ok(Err(Stop::RunEnded));
@@ -416,31 +527,46 @@ impl Runner {
             .spend_checks
             .as_ref()
             .and_then(|state| state.steps.get(&key));
+        let later_on_hold = run
+            .spend_checks
+            .as_ref()
+            .is_some_and(|checks| checks.is_later_on(&hold.hold_id, ordinal));
         let (revision, question) = if let Some(question) = stored
-            .and_then(|step| step.questions.get(&request_id))
+            .and_then(|step| step.question(&request_id))
             .filter(|_| !record_placement)
         {
-            (revision, Some(question.clone()))
+            (revision, Some(question))
         } else if !record_placement
-            && stored.is_some_and(|step| step.estimate.is_none())
-            && run
-                .spend_checks
-                .as_ref()
-                .and_then(|checks| checks.credential_id.as_deref())
-                == Some(credential_id)
+            && stored
+                .is_some_and(|step| step.estimate.is_none() && !(step.unpriced && later_on_hold))
+            && run.spend_checks.as_ref().is_some_and(|checks| {
+                checks.credential_id.as_deref() == Some(credential_id)
+                    && checks
+                        .hold_start
+                        .as_ref()
+                        .is_none_or(|start| start.hold_id == hold.hold_id)
+            })
         {
             return Ok(Checked { step_token });
         } else {
-            let estimate = match (stored, previous) {
-                (Some(step), _) => step.estimate,
-                (None, Some(previous)) => {
-                    self.price_held_step(
-                        &previous,
-                        deadline.saturating_duration_since(Instant::now()),
-                    )
-                    .await
-                }
-                (None, None) => None,
+            let (estimate, unpriced) = if let Some(step) = stored {
+                (step.estimate, step.unpriced)
+            } else {
+                let price = match previous {
+                    Some(previous) => {
+                        self.price_held_step(
+                            &previous,
+                            deadline.saturating_duration_since(Instant::now()),
+                        )
+                        .await
+                    }
+                    // The preceding step may not have been stored yet.
+                    None => None,
+                };
+                (
+                    price.and_then(NonZeroU64::new),
+                    price.is_none() && later_on_hold,
+                )
             };
             self.store
                 .write(session, |tx| {
@@ -452,21 +578,31 @@ impl Runner {
                         .budget_hold
                         .as_ref()
                         .ok_or(rusqlite::Error::InvalidQuery)?;
-                    let question = estimate.map(|estimate| {
-                        if let Some(saved) = stored.and_then(|step| step.questions.get(&request_id))
-                        {
-                            return saved.clone();
+                    let hold_id = hold.hold_id.clone();
+                    let agent_id = run.scope.as_ref().and(run.agent_id.clone());
+                    let saved = stored.and_then(|step| step.question(&request_id));
+                    let question = match estimate {
+                        _ if saved.is_some() => saved,
+                        Some(estimate) => {
+                            let mut question = VerdictRequest::new(
+                                request_id,
+                                Kind::Model,
+                                estimate.get().min(MAX_NANOS),
+                            )
+                            .with_hold_id(&hold_id)
+                            .with_credential_id(credential_id);
+                            question.agent_id = agent_id;
+                            Some(Question::Priced(question))
                         }
-                        let mut question = VerdictRequest::new(
-                            request_id.clone(),
-                            Kind::Model,
-                            estimate.get().min(MAX_NANOS),
-                        )
-                        .with_hold_id(&hold.hold_id)
-                        .with_credential_id(credential_id);
-                        question.agent_id = run.scope.as_ref().and(run.agent_id.clone());
-                        question
-                    });
+                        None if unpriced && later_on_hold => {
+                            let mut question = UnpricedVerdictRequest::new(request_id, Kind::Model)
+                                .with_hold_id(&hold_id)
+                                .with_credential_id(credential_id);
+                            question.agent_id = agent_id;
+                            Some(Question::Unpriced(question))
+                        }
+                        None => None,
+                    };
                     let state = run.spend_checks.get_or_insert_with(Checks::default);
                     if let Some(token) = step_token.as_ref().filter(|_| record_placement) {
                         state.claude_placements.insert(
@@ -483,13 +619,16 @@ impl Runner {
                         .ok_or(rusqlite::Error::InvalidQuery)?;
                     state.credential_id = Some(credential_id.to_owned());
                     state.ordinal = ordinal;
+                    state.enter_hold(&hold_id, ordinal);
                     let step = state.steps.entry(key.clone()).or_insert_with(|| StepCheck {
                         ordinal,
                         estimate,
                         questions: BTreeMap::new(),
+                        unpriced,
+                        unpriced_questions: BTreeMap::new(),
                     });
                     if let Some(question) = &question {
-                        step.questions.insert(request_id, question.clone());
+                        step.save(question.clone());
                     }
                     let revision = state.revision;
                     tx.put_run_state(run_id, &run)?;
@@ -512,7 +651,7 @@ impl Runner {
         if run
             .restart
             .as_ref()
-            .and_then(|restart| restart.spend_grant.as_ref())
+            .and_then(|restart| restart.spend_grant())
             .is_some_and(|grant| grant.permits_verdict(&key, ordinal, &question))
         {
             return checked();

@@ -24,6 +24,10 @@ mod resume;
 mod routing_pause;
 #[path = "tests/samples.rs"]
 mod samples;
+#[path = "tests/unpriced.rs"]
+mod unpriced;
+#[path = "tests/unpriced_rollback.rs"]
+mod unpriced_rollback;
 
 #[tokio::test]
 async fn budget_check_pi_main_uses_its_own_stored_usage_and_paused_side_answers() {
@@ -192,14 +196,18 @@ impl Rig {
     }
 
     fn counted(&self, mid: &str) {
+        self.counted_on(mid, "opus");
+    }
+
+    fn counted_on(&self, mid: &str, model: &str) {
         let row = if self.owner.identity.harness == host::PI {
             json!({"id":mid, "type":"message", "parentId":null, "timestamp":"2026-10-31T10:00:00.000Z",
-                "message":{"role":"assistant", "provider":"anthropic", "model":"opus", "stopReason":"stop",
+                "message":{"role":"assistant", "provider":"anthropic", "model":model, "stopReason":"stop",
                     "usage":{"input":11,"output":10,"cacheRead":2,"cacheWrite":4},
                     "content":[{"type":"text","text":"reply"}]}})
         } else {
             json!({"id":mid, "type":"assistant", "time":{"created":10,"completed":20}, "finish":"stop",
-            "model":{"providerID":"anthropic","id":"opus"},
+            "model":{"providerID":"anthropic","id":model},
             "tokens":{"input":11,"output":7,"reasoning":3,"cache":{"read":2,"write":4}},
             "content":[{"type":"text","text":"reply"}]})
         }.to_string();
@@ -466,7 +474,7 @@ async fn budget_check_reselection_fences_the_old_reply_and_a_denial_on_b_wins() 
             else {
                 panic!("expected a stored verdict pause");
             };
-            assert_eq!(pause.question.credential_id.as_deref(), Some("key-b"));
+            assert_eq!(pause.question.credential_id(), Some("key-b"));
         } else {
             assert_eq!(on_b["choice"]["credential_id"], "key-b");
             assert_eq!(old, ended());

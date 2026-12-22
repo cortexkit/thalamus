@@ -870,16 +870,31 @@ Routing returns the hold with its chosen account. Thalamus stores the hold on th
 with the `admission_id` of the routing answer that carried it.
 
 Routing can refuse a main step with `spend_limit_reached`. On OpenCode 2 and Pi,
-Thalamus translates that to the plugin's `routing_code: "spend_limit"`. For a new main
-step on a held account with an estimate, Thalamus asks the budget owner before the step
-goes out. A replay covered by an existing verdict grant does not ask again. The budget
-owner is the Spending Tracker, discovered as a `budget/v1` provider. Thalamus calls
-`budget.verdict` with a model estimate, the hold id and the credential id. The estimate
-is a proxy: Thalamus prices the preceding held step's recorded usage. `allow` lets the
-step proceed. `refuse` and `pending` pause the run. A `pending` answer can put an approval
-card in the paused run's `spend_limit.card_id`. Without an estimate or a usable answer
-from the budget owner, a step that is still current goes out unchecked. In every case, a
-stopped step is neither sent nor billed.
+Thalamus translates that to the plugin's `routing_code: "spend_limit"`. The first step on
+a hold with an unknown price isn't asked about again: routing placed the hold for that
+step, so it is already checked. For a later main step on a held account, Thalamus asks
+the budget owner before the step goes out. A replay covered by an existing verdict grant
+does not ask again. The budget owner is the Spending Tracker, discovered as a `budget/v1`
+provider. Thalamus calls `budget.verdict` with the hold id, the credential id and, when
+it knows one, an estimate of the step's cost. The estimate is a proxy: Thalamus prices
+the preceding held step's recorded usage.
+
+- **The price is unknown** when the catalog has no rates for the model, a rate that the
+  recorded usage needs is missing, or the preceding step has no recorded usage. Thalamus
+  then asks without `est_cost_nanos`, if the running budget owner lists
+  `budget-unpriced-extend/v1`. Thalamus reads that from the daemon's catalog before every
+  such question, so it follows a budget owner that is replaced during a run. An owner that
+  doesn't list it isn't asked, and the step goes out unchecked.
+- **The price is known to be zero** when the catalog states rates and they come to zero
+  for the recorded usage. The step costs nothing, so it goes out without a question.
+
+A question is saved before it is sent. A retry, a re-ask and a restarted module repeat
+it unchanged, so a question never gains or loses its estimate.
+
+`allow` lets the step proceed. `refuse` and `pending` pause the run. A `pending` answer
+can put an approval card in the paused run's `spend_limit.card_id`. Without a usable
+answer from the budget owner, a step that is still current goes out unchecked. A stopped
+step is neither sent nor billed.
 
 The pause is durable. The run stays open with the same `run_id`. Its readers show the
 pause as follows:
@@ -1083,11 +1098,11 @@ is read as before.
 A run on a pay-per-use account can carry a spending hold, when the person set a limit
 for it. A plugin marks each ask for one of the run's own model steps with
 `step: "main"` (and `refusals: true`). It never marks a side request such as a title, a
-summary, a compaction call or a cache warm. For a new main step on a held account with an
-estimate, Thalamus asks the budget owner before the step goes out. A replay covered by an
-existing verdict grant does not ask again (see
-[Runs paused at a spending limit](#runs-paused-at-a-spending-limit) for what goes out
-unchecked).
+summary, a compaction call or a cache warm. For a new main step on a held account after
+the hold's first, Thalamus asks the budget owner before the step goes out, also when it
+can't estimate the step's cost. A replay covered by an existing verdict grant does not
+ask again (see [Runs paused at a spending limit](#runs-paused-at-a-spending-limit) for
+what goes out unchecked).
 
 A request stopped by a spending limit receives
 `{refused: {code: "account_selection_final", routing_code: "spend_limit", spend_limit}}`.

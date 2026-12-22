@@ -293,21 +293,18 @@ impl Live {
 #[async_trait]
 impl Provider for Live {
     async fn discover_budget(&self) -> Result<String, CallFailure> {
-        if !self.attested {
-            return Err(CallFailure::Unreachable);
-        }
-        let connection = self
-            .connection()
+        self.resolve(cortexkit_role_budget::CONTRACT)
             .await
-            .map_err(|_| CallFailure::Unreachable)?;
-        let mut flight = InFlight {
-            live: self,
-            connection: connection.clone(),
-            armed: true,
-        };
-        let result = connection.resolve_provider("budget/v1").await;
-        flight.armed = matches!(&result, Err(Failure::Transport));
-        result.map_err(|_| CallFailure::Unreachable)
+            .map_err(|_| CallFailure::Unreachable)
+    }
+
+    async fn lists_capability(&self, module: &str, capability: &str) -> Result<bool, CallFailure> {
+        match self.resolve(capability).await {
+            Ok(provider) => Ok(provider == module),
+            // No running module lists it, or several do: not `module` alone either way.
+            Err(Failure::Unprovided | Failure::Refusal(_)) => Ok(false),
+            Err(Failure::Transport | Failure::Daemon(_)) => Err(CallFailure::Unreachable),
+        }
     }
 
     fn capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
@@ -381,6 +378,22 @@ impl Provider for Live {
 }
 
 impl Live {
+    /// The one running module that lists `capability`, from the daemon's current catalog.
+    async fn resolve(&self, capability: &str) -> Result<String, Failure> {
+        if !self.attested {
+            return Err(Failure::Transport);
+        }
+        let connection = self.connection().await?;
+        let mut flight = InFlight {
+            live: self,
+            connection: connection.clone(),
+            armed: true,
+        };
+        let result = connection.resolve_provider(capability).await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        result
+    }
+
     async fn request(
         &self,
         connection: &dyn Connection,

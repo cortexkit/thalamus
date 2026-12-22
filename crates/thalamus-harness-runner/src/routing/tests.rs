@@ -100,6 +100,9 @@ pub struct Fake {
     pub budget_discovery_stalled: std::sync::atomic::AtomicBool,
     pub budget_route_stalled: std::sync::atomic::AtomicBool,
     pub budget_missing: std::sync::atomic::AtomicBool,
+    /// What the budget owner lists beside `budget/v1`; an owner from before the optional
+    /// capabilities lists nothing.
+    pub budget_lists: Mutex<BTreeSet<String>>,
     pub verdict_reply: Mutex<Result<Value, CallFailure>>,
     pub verdict_gate: Mutex<Option<VerdictGate>>,
     pub budget_release_reply: Mutex<Result<Value, CallFailure>>,
@@ -133,6 +136,7 @@ impl Fake {
             budget_discovery_stalled: Default::default(),
             budget_route_stalled: Default::default(),
             budget_missing: Default::default(),
+            budget_lists: Default::default(),
             verdict_reply: Mutex::new(Ok(json!({"decision": "allow"}))),
             verdict_gate: Mutex::new(None),
             budget_release_reply: Mutex::new(Ok(json!({"released": false}))),
@@ -240,6 +244,9 @@ impl Provider for Fake {
             return Err(CallFailure::Unreachable);
         }
         Ok("spending-tracker".into())
+    }
+    async fn lists_capability(&self, module: &str, capability: &str) -> Result<bool, CallFailure> {
+        Ok(module == "spending-tracker" && self.budget_lists.lock().unwrap().contains(capability))
     }
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
         self.calls

@@ -2765,8 +2765,7 @@ async fn budget_pricing_reads_a_claude_code_step_from_the_journal_without_payer(
     assert_eq!(
         rig.runner
             .price_held_step(&step, std::time::Duration::from_millis(300))
-            .await
-            .map(std::num::NonZeroU64::get),
+            .await,
         Some(57_000)
     );
 }

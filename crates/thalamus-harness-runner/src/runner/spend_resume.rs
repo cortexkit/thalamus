@@ -1,7 +1,7 @@
-use super::spend_check::{BudgetDenial, SpendPause, SpendPauseRef, Stop};
+use super::spend_check::{BudgetDenial, Question, SpendPause, SpendPauseRef, Stop};
 use super::*;
 use crate::routing::{Choice, Reasked, ReaskedChoice, Relay, VERDICT_WAIT};
-use cortexkit_role_budget::{SpendLimitReached, Verdict, VerdictRequest};
+use cortexkit_role_budget::{SpendLimitReached, Verdict};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
@@ -106,7 +106,7 @@ pub enum Grant {
     },
     Verdict {
         ordinal: u64,
-        question: VerdictRequest,
+        question: Question,
     },
 }
 
@@ -142,16 +142,15 @@ impl ResumeGrant {
         self.armed && self.request.as_deref() == Some(request)
     }
 
-    pub(super) fn permits_verdict(
-        &self,
-        request: &str,
-        ordinal: u64,
-        question: &VerdictRequest,
-    ) -> bool {
+    pub(super) fn permits_verdict(&self, request: &str, ordinal: u64, question: &Question) -> bool {
         self.bound_to(request)
             && matches!(&self.kind, Grant::Verdict { ordinal: allowed, question: grant }
-                if *allowed == ordinal && grant.request_id == question.request_id
-                    && grant.credential_id == question.credential_id)
+                if *allowed == ordinal && grant.request_id() == question.request_id()
+                    && grant.credential_id() == question.credential_id())
+    }
+
+    pub(super) fn is_unpriced(&self) -> bool {
+        matches!(&self.kind, Grant::Verdict { question, .. } if question.is_unpriced())
     }
 }
 
@@ -385,7 +384,7 @@ impl Runner {
         let Some(grant) = run
             .restart
             .as_ref()
-            .and_then(|restart| restart.spend_grant.as_ref())
+            .and_then(|restart| restart.spend_grant())
         else {
             return Ok(None);
         };
@@ -414,7 +413,7 @@ impl Runner {
                 let Some(grant) = current
                     .restart
                     .as_mut()
-                    .and_then(|restart| restart.spend_grant.as_mut())
+                    .and_then(|restart| restart.spend_grant_mut())
                 else {
                     return Ok(Err(Stop::RunEnded));
                 };
@@ -431,7 +430,7 @@ impl Runner {
                     current
                         .restart
                         .as_mut()
-                        .and_then(|restart| restart.spend_grant.as_mut())
+                        .and_then(|restart| restart.spend_grant_mut())
                         .expect("claimed grant")
                         .request = Some(request.into());
                     tx.put_run_state(&current.run_id, &current)?;
@@ -491,7 +490,7 @@ fn allow(run: &mut RunRecord, now: u64, kind: Grant) -> rusqlite::Result<()> {
 enum Answer {
     None,
     Denied(SpendPause),
-    Verdict(VerdictRequest, u64),
+    Verdict(Question, u64),
     Routing(Box<ReaskedChoice>),
 }
 
