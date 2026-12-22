@@ -47,10 +47,10 @@ pub enum Known {
     /// The tool steps answering the model item just before it: for each `functionResponse`,
     /// the step's id and the call it answers.
     Results { results: Vec<(String, String)> },
-    /// The notice a resumed agent adds to its next request ([`NOTICE_PREFIX`]). The
-    /// reader serves the step the agent stores for it as a step it doesn't model, with no
-    /// text, so the item takes no step: it goes to the model as the agent sent it, right
-    /// after the item it follows.
+    /// The notice a resumed agent adds to its next request ([`NOTICE_PREFIX`]), or its word
+    /// that it threw a reply away ([`ERROR_PREFIX`]). The reader serves the step the agent
+    /// stores for it as a step it doesn't model, with no text, so the item takes no step: it
+    /// goes to the model as the agent sent it, right after the item it follows.
     Notice,
     /// The agent's leading filler before a clipped model step, already below the cut.
     Padding,
@@ -62,13 +62,24 @@ pub enum Known {
 /// when its server restarted. The agent sends the item again in every later request.
 pub const NOTICE_PREFIX: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user";
 
-/// Whether `item` is the agent's own notice ([`NOTICE_PREFIX`]).
+/// How the item starts by which the agent tells the model that it threw its reply away: "Error:
+/// A response attempt was discarded because …". A person's words can't be mistaken for it,
+/// because the agent wraps every prompt.
+const ERROR_PREFIX: &str = "Error: ";
+
+/// Whether `item` is the agent's own notice ([`NOTICE_PREFIX`], [`ERROR_PREFIX`]).
 fn is_notice(item: &Value) -> bool {
     item["role"] == "user"
         && parts(item)
             .first()
             .and_then(|part| part["text"].as_str())
-            .is_some_and(|text| text.starts_with(NOTICE_PREFIX))
+            .is_some_and(|text| text.starts_with(NOTICE_PREFIX) || text.starts_with(ERROR_PREFIX))
+}
+
+/// Whether `item` can't be the stored step because the agent threw that reply away.
+fn passes_over(item: &Value, step: &Step) -> bool {
+    super::super::history::thrown_away(&step.body)
+        && !(item["role"] == "model" && paired_parts(item, "model", &step.body).is_ok())
 }
 
 impl Known {
@@ -134,8 +145,8 @@ fn is_results(item: &Value) -> bool {
 }
 
 /// What [`pair`] found: each item's steps, and the steps it passed over that the agent
-/// never sends (a kind other than a prompt, a model reply or a tool result), which a view's
-/// plan may still name.
+/// never sends (a kind other than a prompt, a model reply or a tool result, or a reply it
+/// threw away), which a view's plan may still name.
 #[derive(Debug, Default)]
 pub struct Pairing {
     pub known: Vec<Known>,
@@ -174,7 +185,11 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
     };
     let mut steps = all.iter().filter(sent).peekable();
     let mut known = Vec::with_capacity(items.len());
+    let mut thrown_away = HashSet::new();
     for (at, item) in items.iter().enumerate() {
+        while let Some(step) = steps.next_if(|step| passes_over(item, step)) {
+            thrown_away.insert(step.idx);
+        }
         if is_results(item) {
             let mut results = Vec::new();
             for response in parts(item) {
@@ -242,7 +257,8 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
     let through = known.iter().rev().find_map(Known::last_idx);
     let unsent = all
         .iter()
-        .filter(|step| !sent(step) && through.is_some_and(|through| step.idx < through))
+        .filter(|step| !sent(step) || thrown_away.contains(&step.idx))
+        .filter(|step| through.is_some_and(|through| step.idx < through))
         .map(|step| super::super::history::mid(step.idx))
         .collect();
     Ok(Some(Pairing { known, unsent }))
@@ -487,13 +503,19 @@ pub fn render(
             out.push(item);
         }
     }
-    for pair in out.windows(2) {
-        if pair.iter().all(|item| item["role"] == "model") {
-            return Err("the plan leaves two replies next to each other"
-                .to_owned()
-                .into());
+    // A view may drop every call of a reply and keep its text. Its results go too, and the
+    // reply stands next to the one after it. Google wants the roles to alternate, so the two
+    // go as one reply.
+    out.dedup_by(|next, reply| {
+        let both = [&*next, &*reply].iter().all(|item| item["role"] == "model");
+        if both {
+            let more = next["parts"].as_array_mut().map(std::mem::take);
+            if let Some(parts) = reply["parts"].as_array_mut() {
+                parts.extend(more.into_iter().flatten());
+            }
         }
-    }
+        both
+    });
     // A chat moved here from another harness holds calls Google never signed. A step's
     // first call must carry a signature, so such a call carries Google's documented
     // placeholder for calls it didn't generate. The agent's own steps are signed already.

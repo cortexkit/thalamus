@@ -1,6 +1,6 @@
 //! A long conversation reaches the planner as a suffix. Work back from the journal
 //! tip, then let the ordinary forward matcher verify every item against its step.
-use super::{is_notice, is_results, pair, parts, Known, Pairing, Step};
+use super::{is_notice, is_results, pair, parts, passes_over, Known, Pairing, Step};
 use crate::antigravity::history::{self, Journal};
 use serde_json::Value;
 
@@ -44,7 +44,7 @@ pub(in crate::antigravity) fn read(journal: &Journal, slots: usize) -> Result<Ve
         for (idx, body) in rows {
             before = idx;
             let step = Step { idx, body };
-            count += usize::from(sent(&step));
+            count += usize::from(sent(&step) && !history::thrown_away(&step.body));
             steps.push(step);
         }
         if !full {
@@ -56,8 +56,9 @@ pub(in crate::antigravity) fn read(journal: &Journal, slots: usize) -> Result<Ve
 }
 
 /// The agent may already be writing the reply to the current request.
-/// Its in-progress reply is not a request item. A resume notice is a request item
-/// but not a stored prompt. Verify its shape in both directions.
+/// Its in-progress reply is not a request item, and neither is a reply it threw away. A
+/// resume notice is a request item but not a stored prompt. Verify its shape in both
+/// directions.
 fn bounds(items: &[Value], steps: &[Step], cut: i64) -> Option<(usize, bool, i64)> {
     let mut stored = steps
         .iter()
@@ -71,10 +72,13 @@ fn bounds(items: &[Value], steps: &[Step], cut: i64) -> Option<(usize, bool, i64
     {
         stored.next();
     }
+    let last = items.last()?;
+    while stored.next_if(|(_, s)| passes_over(last, s)).is_some() {}
     let (_, newest) = stored.peek().copied()?;
     let mut start = steps.len();
     let mut padding = false;
     for (pos, item) in items.iter().enumerate().rev() {
+        while stored.next_if(|(_, s)| passes_over(item, s)).is_some() {}
         if is_notice(item)
             && !stored.peek().is_some_and(|(_, s)| {
                 s.body["kind"] == "prompt" && super::paired_parts(item, "prompt", &s.body).is_ok()
@@ -122,8 +126,12 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
     let Some((start, padding, newest)) = bounds(items, steps, cut) else {
         return Ok(None);
     };
-    let first = &steps[start];
-    if first.idx > cut + 1 {
+    // Between the cut and the first item only steps may stand that the agent never sends.
+    let unsent = steps[..start]
+        .iter()
+        .filter(|s| s.idx > cut && (!sent(s) || history::thrown_away(&s.body)))
+        .count();
+    if usize::try_from(steps[start].idx - cut - 1).is_ok_and(|between| between > unsent) {
         return Err("the agent left out steps after the applied cut".into());
     }
     let Some(mut found) = pair(&items[usize::from(padding)..], &steps[start..])? else {
