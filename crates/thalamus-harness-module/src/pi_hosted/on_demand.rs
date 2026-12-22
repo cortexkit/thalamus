@@ -1087,8 +1087,11 @@ impl Supervisor {
         let host = &request.paths.host_id;
         runner.stopping_for_host_update(host, bound);
         if bound {
-            let _ =
-                tokio::time::timeout(super::STOP_BOUND, runner.interrupt_host_drain(host)).await;
+            let _ = tokio::time::timeout(
+                crate::runner::CALLS_SETTLE_WITHIN + super::STOP_BOUND,
+                runner.interrupt_host_drain(host),
+            )
+            .await;
         }
         let parked = runner
             .park_host_generation(&request.launch.session_ref, &request.key, generation.id())

@@ -1696,10 +1696,13 @@ async fn store_rows_inner(
                 continue;
             }
             // A polite stop can finish writing the cut reply as aborted. Like an
-            // unfinished reply from the previous server, it is not the resumed step.
+            // unfinished reply from the previous server, it is not the resumed step, unless
+            // it sent a tool call: the call may have run, so the model must see it.
             if previous_server && (unfinished || row["error"]["type"] == "aborted") {
                 if let Some(id) = id {
-                    if runner.waits_for_restart(reference)? {
+                    if runner.waits_for_restart(reference)?
+                        && !runner.reply_sent_calls(reference, id)?
+                    {
                         runner.exclude_host_message(reference, id).await?;
                         continue;
                     }

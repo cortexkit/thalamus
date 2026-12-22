@@ -26,6 +26,7 @@ mod harness_move_agy;
 mod head_effort;
 #[cfg(unix)]
 mod host_unavailable;
+mod host_update_calls;
 mod host_update_drain;
 mod length_refusal;
 mod load;

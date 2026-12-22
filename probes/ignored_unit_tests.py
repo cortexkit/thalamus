@@ -175,7 +175,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::sealed_launch::real_opencode2_plugin_environment_cannot_enable_automations",
     "thalamus-harness-module runner::tests_opencode2_real::sealed_launch::real_opencode2_260_preserves_the_catalog_claude_window_and_output_limit",
     # A prompt or steer parked in a real OpenCode 2 server's inbox when the server stops
-    # is withdrawn through the next server and runs once, in order; a module dying in
     # between leaves the old runs to the next instance; a kept server drains its inbox.
     "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_lands_a_prompt_listed_behind_an_indexed_row",
     "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_replaces_a_server_while_an_idle_head_is_frozen",
@@ -360,7 +359,6 @@ LOCAL_HOST_BINARY = {
     # Two real hosted heads restart independently after a change to their auth package.
     "thalamus-harness-module pi_hosted::tests::real::host_update_drain::real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently",
     "thalamus-harness-module pi_hosted::tests::real::host_update_drain::real_hosted_pi_adopts_carried_head_with_older_model_facts",
-    "thalamus-harness-module pi_hosted::tests::real::host_update_drain::real_hosted_pi_stays_stopped_while_its_model_catalog_is_withdrawn",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refused_at_attach_and_sent_nothing_is_started_again",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_applies_a_report_queued_while_the_module_was_away_once",
@@ -849,10 +847,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_restart",
     # On the real OpenCode server, a changed launch holds new turns through replacement.
     # A busy turn completes on the old server unless it reaches the planned update bound.
+    "thalamus-harness-module runner::tests_opencode2_real::host_update_calls::real_opencode2_a_host_update_hands_back_a_running_call",
+    "thalamus-harness-module runner::tests_opencode2_real::host_update_calls::real_opencode2_a_host_update_tells_the_model_that_a_running_call_may_have_run",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_launch_update_drains_before_replacing_the_server",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_model_facts_path_change_waits_for_the_next_launch",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_adopts_carried_server_with_older_model_facts",
-    "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_a_withdrawn_catalog_stops_the_server_until_it_is_trusted_again",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_missing_relay_grant_drains_then_launches_with_a_fresh_grant",
     "thalamus-harness-module runner::tests_opencode2_real::host_update_drain::real_opencode2_launch_update_interrupts_only_at_the_drain_bound",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_runs_end_by_their_holders_evidence_with_its_reason",

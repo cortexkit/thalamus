@@ -422,7 +422,7 @@ impl Runner {
     ) -> Result<NewCall, Error> {
         let resume = self.resume_after_restart();
         self.store.write(session_ref, |tx| {
-            let Some(dispatch) = self.shutdown_tools.admit() else {
+            let Some(dispatch) = self.shutdown_tools.admit(Some(session_ref)) else {
                 return Ok(NewCall::CutByRestart);
             };
             if resume && super::restart::fences_new_call(tx, step)? {
@@ -689,7 +689,7 @@ impl Runner {
         deadline_at: u64,
     ) -> Result<Option<(String, shutdown_tools::Dispatch)>, Error> {
         self.store.write(session_ref, |tx| {
-            let Some(dispatch) = self.shutdown_tools.admit() else {
+            let Some(dispatch) = self.shutdown_tools.admit(Some(session_ref)) else {
                 return Ok(None);
             };
             Ok(tx

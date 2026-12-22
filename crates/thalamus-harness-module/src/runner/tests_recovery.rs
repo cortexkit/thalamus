@@ -442,16 +442,25 @@ async fn a_held_hosts_end_pauses_only_its_taken_runs() {
 #[tokio::test]
 async fn a_missed_stop_seal_resumes_whether_the_cut_reply_was_already_aborted_or_not() {
     for aborted_before_read in [true, false] {
-        missed_seal_with_reply(aborted_before_read, "aborted").await;
+        missed_seal_with_reply(aborted_before_read, "aborted", false).await;
+    }
+}
+
+/// A command the cut reply sent may have changed files. Left out of the resumed step, it
+/// would have run without the model ever knowing.
+#[tokio::test]
+async fn a_missed_stop_seal_keeps_a_cut_reply_that_sent_a_tool_call() {
+    for aborted_before_read in [true, false] {
+        missed_seal_with_reply(aborted_before_read, "aborted", true).await;
     }
 }
 
 #[tokio::test]
 async fn a_missed_stop_seal_does_not_discard_a_provider_error_reply() {
-    missed_seal_with_reply(true, "api").await;
+    missed_seal_with_reply(true, "api", false).await;
 }
 
-async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
+async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str, sent_call: bool) {
     use crate::held_exit::reason_of;
     use crate::opencode2::driver::store_rows;
     use crate::runner::held_ends::HeldHost;
@@ -486,6 +495,12 @@ async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
     failed["time"]["completed"] = json!(11);
     failed["finish"] = json!("error");
     failed["error"] = json!({"type":error_type, "message":"request ended"});
+    if sent_call {
+        failed["content"] = json!([{"type":"tool", "id":"toolu_1", "name":"bash",
+            "state":{"status":"error", "input":{"command":"make"},
+                "error":{"type":"unknown", "message":"cancelled"}}}]);
+        answered_call(&f, &reference, "msg_cut/toolu_1", "toolu_1");
+    }
     let native = f.host.only();
     f.host.stop_turn(&native);
     if aborted_before_read {
@@ -548,11 +563,16 @@ async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
         return;
     }
     assert_eq!(status["state"], "active", "{status}");
-    assert!(!f.runner.message_stored(&reference, "msg_cut").unwrap());
-    assert!(f
-        .runner
-        .excluded_host_message(&reference, "msg_cut")
-        .unwrap());
+    assert_eq!(
+        f.runner.message_stored(&reference, "msg_cut").unwrap(),
+        sent_call
+    );
+    assert_eq!(
+        f.runner
+            .excluded_host_message(&reference, "msg_cut")
+            .unwrap(),
+        !sent_call
+    );
     f.host.answer(&native, "answer after the cut");
     read(f.host.session(|s| s.rows.last().unwrap().clone()))
         .await
@@ -564,6 +584,38 @@ async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
         .unwrap();
     assert_eq!(result["state"], "completed", "{result}");
     assert_eq!(result["final_message"]["text"], "answer after the cut");
+}
+
+/// Record a call that was sent, answered, and whose answer the host has stored.
+fn answered_call(f: &Fixture, reference: &str, key: &str, call: &str) {
+    use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
+    let record = ToolCallRecord {
+        tool_route: None,
+        call_key: key.into(),
+        tool_call_id: call.into(),
+        incarnation: "earlier".into(),
+        provider: "aft".into(),
+        tool: "bash".into(),
+        schema_pin: "pin".into(),
+        args_digest: "digest".into(),
+        args: None,
+        execution_mode: None,
+        scope: "{}".into(),
+        deadline_at: 1,
+        state: CallState::Dispatched,
+        outcome: None,
+        provider_key: key.into(),
+        dispatches: 1,
+        withdrawal: None,
+    };
+    assert!(f.runner.record_tool_call(reference, &record).unwrap());
+    f.runner
+        .store
+        .write(reference, |tx| {
+            assert!(tx.settle_tool_call(key, "earlier", 1, &json!({"outcome":"cancelled"}), 1)?);
+            tx.tombstone_tool_calls(&[key.to_owned()], &[], 1)
+        })
+        .unwrap();
 }
 
 /// Each end a holder records maps to the one run reason it means.

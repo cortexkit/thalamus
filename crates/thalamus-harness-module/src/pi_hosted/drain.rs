@@ -145,7 +145,8 @@ pub(super) async fn replace(
 ) -> bool {
     stopping(settings, &listed.name, bound);
     if bound {
-        let _ = tokio::time::timeout(STOP_BOUND, async {
+        let within = crate::runner::CALLS_SETTLE_WITHIN + STOP_BOUND;
+        let _ = tokio::time::timeout(within, async {
             if let Some(runner) = settings.update.runner.upgrade() {
                 let _ = runner.interrupt_host_drain(&attached.record.host_id).await;
             }

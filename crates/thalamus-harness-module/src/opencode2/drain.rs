@@ -96,9 +96,11 @@ impl Opencode2Host {
         if bound {
             // The ordinary interrupt reaches the attached server and must therefore run
             // outside the server lock, before asking its holder to stop the process.
-            let _ =
-                tokio::time::timeout(self.stop_within(), runner.interrupt_host_drain(holder_id))
-                    .await;
+            let _ = tokio::time::timeout(
+                crate::runner::CALLS_SETTLE_WITHIN + self.stop_within(),
+                runner.interrupt_host_drain(holder_id),
+            )
+            .await;
         }
         let mut server = self.server.lock().await;
         if !server.as_ref().is_some_and(|current| {

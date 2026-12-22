@@ -287,12 +287,16 @@ async fn real_hosted_pi_stays_stopped_while_its_model_catalog_is_withdrawn() {
 }
 
 fn model_facts_settings(rig: &Rig) -> Settings {
+    with_model_facts(rig, rig.settings(open_tests::host(&rig.f)))
+}
+
+/// `settings`, launching each Pi with the model facts saved in its data folder.
+pub(super) fn with_model_facts(rig: &Rig, mut settings: Settings) -> Settings {
     use crate::{
         config::{LaunchConfig, PiConfig},
         holder_launch::compat::{Compat, Source},
     };
 
-    let mut settings = rig.settings(open_tests::host(&rig.f));
     let source = Source {
         root: settings.data.clone(),
         home: Some(settings.home.clone()),
@@ -322,7 +326,7 @@ fn model_facts_settings(rig: &Rig) -> Settings {
     settings
 }
 
-fn identity(rig: &Rig, name: &str) -> Option<ProcessIdentity> {
+pub(super) fn identity(rig: &Rig, name: &str) -> Option<ProcessIdentity> {
     use thalamus_holder::{holders_dir, record};
     let path = record::record_path(&holders_dir(&rig.data), &format!("pi-{name}"));
     Some(record::read_record(&path).unwrap()?.host?.identity)

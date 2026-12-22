@@ -52,6 +52,7 @@ mod history;
 mod hook_times;
 pub mod host;
 pub(crate) mod host_drain;
+pub use host_drain::CALLS_SETTLE_WITHIN;
 pub mod host_journal;
 pub mod host_parts;
 pub mod host_retry;
