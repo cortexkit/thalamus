@@ -273,6 +273,29 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether `send`, an ordered steer its host keeps until the agent can take it
+    /// ([`host::Host::keeps_steers_until_stored`]), expired before the agent was given it.
+    /// The host compares the expiry with the same clock, and says so under the same ledger
+    /// lock, when it claims a steer for its agent.
+    pub(crate) fn kept_steer_expired(
+        &self,
+        session: &SessionRecord,
+        send: &SendRecord,
+        now: u64,
+    ) -> Result<bool, Error> {
+        let due = send
+            .ordered
+            .as_ref()
+            .and_then(|order| order.expires_at_ms)
+            .is_some_and(|at| now >= at);
+        let host = self.host_for(session)?;
+        if !due || !host.keeps_steers_until_stored() {
+            return Ok(false);
+        }
+        let _ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+        Ok(!host.steer_with_agent(&DeliveryId(send.delivery_id.clone())))
+    }
+
     /// Return `send`, an ordered steer chosen for a run whose model loop stopped before
     /// the steer's row reached the host, to the queue, or expire it when it carries an
     /// expiry. It leaves the run it was chosen for, and `receipt`, the reservation of

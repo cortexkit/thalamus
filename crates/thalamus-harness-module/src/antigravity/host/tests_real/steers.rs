@@ -14,8 +14,10 @@ const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
 const FIRST: &str = "Please also count the words.";
 const SECOND: &str = "And say when you are done.";
 const READER: &str = "occipital";
+const CLIENT_MESSAGE: &str = "app-message-1";
+const REMINDER: &str = "Reminder 3: the list is still open.";
 const README: &str =
-    include_str!("../../../../test-vectors/thalamus-antigravity-steer-v1/README.md");
+    include_str!("../../../../test-vectors/thalamus-antigravity-steer-v1.1/README.md");
 
 /// Hold the plan's `echo` calls until permits are added.
 fn hold_tools(rig: &Rig) -> Arc<Semaphore> {
@@ -59,13 +61,13 @@ async fn steer_as(
     text: &str,
     delivery: Value,
 ) -> Value {
-    let sent = module
-        .call(
-            binding,
-            "session.send",
-            json!({"send_id": id, "prompt": text, "delivery": delivery}),
-        )
-        .await;
+    let send = json!({"send_id": id, "prompt": text, "delivery": delivery});
+    send_steer(module, binding, send, text).await
+}
+
+/// [`steer_as`] with every member of the send, which says `text`.
+async fn send_steer(module: &Module, binding: &Binding, send: Value, text: &str) -> Value {
+    let sent = module.call(binding, "session.send", send).await;
     let session = session_of(module, binding);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !session
@@ -81,6 +83,52 @@ async fn steer_as(
     .await
     .expect("the host never got the steer");
     sent
+}
+
+/// The binding of the plan sender `module_id` on the owner's session.
+fn as_module(owner: &Binding, module_id: &str) -> Binding {
+    let mut sender = owner.clone();
+    sender.principal = Some(Principal::Reserved {
+        module_id: module_id.into(),
+    });
+    sender
+}
+
+/// `plan` under the compaction provider `magic-context`, which may also send its reminder,
+/// and that reminder as a steer. It says [`REMINDER`].
+fn with_reminder(plan: &mut Value) -> Value {
+    use cortexkit_role_llm_runner::delivery_order::{template_digest, Template};
+    let template: Template = serde_json::from_value(json!({
+        "id": "reminder", "text": "Reminder {n}: the list is still open.",
+        "slots": {"n": {"type": "integer", "min": 1, "max": 9}},
+    }))
+    .unwrap();
+    let digest = template_digest(&template);
+    plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    plan["senders"] = json!([
+        {"module": READER, "idle_start": true},
+        {"module": "magic-context", "templates": [template]},
+    ]);
+    json!({"send_id": "reminder", "delivery": ["steer"], "notice": true,
+        "template": {"id": "reminder", "digest": digest, "slots": {"n": 3}}})
+}
+
+/// The row of message `mid` in the list `list` of `page`.
+fn row_of(page: &Value, list: &str, mid: &str) -> Value {
+    let rows = page[list].as_array().unwrap_or_else(|| panic!("{page}"));
+    let row = rows.iter().find(|row| row["mid"] == mid);
+    row.unwrap_or_else(|| panic!("no row {mid}: {page}"))
+        .clone()
+}
+
+/// The message id of the stored prompt that says `text`.
+fn stored_prompt(module: &Module, binding: &Binding, text: &str) -> String {
+    let steps = session_of(module, binding).journal.page(-1).unwrap();
+    steps
+        .iter()
+        .find(|(_, row)| row["parts"][0]["text"] == text)
+        .map(|(idx, _)| history::mid(*idx))
+        .unwrap_or_else(|| panic!("no stored step says {text}"))
 }
 
 async fn receipt(module: &Module, binding: &Binding, id: &str) -> Value {
@@ -181,18 +229,19 @@ fn billed(module: &Module, run: &Value) -> i64 {
 
 /// One message during a tool call: the call finishes, the next model request carries its
 /// whole result and then the message, and the request the agent would have sent without it
-/// never leaves the gateway. Readers see one run. Records the published sample.
+/// never leaves the gateway. The message comes from a person's app, a sender the plan names,
+/// and the app's pages show it as that person's message in the one run. A reminder of the
+/// compaction provider's goes in right after it. Records the published sample.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
     let rig = Rig::new();
     let tools = hold_tools(&rig);
     let module = rig.start().await;
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&module.runner, &rig.store, &mc);
     let owner = rig.binding();
-    let mut reader = owner.clone();
-    reader.principal = Some(Principal::Reserved {
-        module_id: READER.into(),
-    });
+    let reader = as_module(&owner, READER);
     let mut route = Route::bind(module.runner.clone(), &reader).await;
     let describe_request = request("role.describe", json!({}));
     let describe = route
@@ -210,18 +259,23 @@ async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
 
     let mut planned = plan();
     planned["readers"] = json!([READER]);
+    let reminder = with_reminder(&mut planned);
     let run = module
         .start_run_planned(&owner, "start", PROMPT, planned)
         .await;
     called(&rig, 1).await;
-    let sent = steer(&module, &owner, "steer", FIRST).await;
+    let send = json!({"send_id": "steer", "client_message_id": CLIENT_MESSAGE,
+        "prompt": FIRST, "delivery": "steer"});
+    let sent = send_steer(&module, &reader, send.clone(), FIRST).await;
     assert_eq!(sent["run_id"], run, "{sent}");
     assert_eq!(sent["state"], "active", "{sent}");
     assert!(sent.get("delivered").is_none(), "{sent}");
+    let provider_send = as_module(&owner, "magic-context");
+    send_steer(&module, &provider_send, reminder, REMINDER).await;
     // Nothing happens before the tool answers.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(planners_from(&rig, 0).len(), 1);
-    assert!(receipt(&module, &owner, "steer")
+    assert!(receipt(&module, &reader, "steer")
         .await
         .get("delivered")
         .is_none());
@@ -242,6 +296,7 @@ async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
                 "call".into(),
                 "results: ECHO_RECOVERED".into(),
                 format!("user: {FIRST}"),
+                format!("user: {REMINDER}"),
             ],
         ]
     );
@@ -270,14 +325,10 @@ async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
         (usage.input, usage.output, usage.cache_read),
         (40, 10, Some(6))
     );
-    let steps = session.journal.page(-1).unwrap();
-    let steered = steps
-        .iter()
-        .find(|(_, row)| row["parts"][0]["text"] == FIRST)
-        .map(|(idx, _)| history::mid(*idx))
-        .expect("the message has no stored step");
     drop((turn, session));
-    let landed = finished(&module, &owner, "steer").await;
+    let steered = stored_prompt(&module, &owner, FIRST);
+    let reminded = stored_prompt(&module, &owner, REMINDER);
+    let landed = finished(&module, &reader, "steer").await;
     assert_eq!(landed["run_id"], run, "{landed}");
     assert_eq!(landed["delivered"], json!({"as":"step","ref":steered}));
 
@@ -306,6 +357,37 @@ async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
     let message = rows.iter().find(|row| row["mid"] == steered).unwrap();
     assert_eq!(message["row"]["role"], "user", "{message}");
     assert_eq!(message["row"]["text"], FIRST, "{message}");
+    assert_eq!(message["row"]["sender"], READER, "{message}");
+    let read_request = request(
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true}),
+    );
+    let read = route.answer(5, &read_request, FrameType::Response).await;
+    check_steered_page(&read["result"], &steered, &run);
+    let head_request = request("session.head", json!({}));
+    let head = route.answer(6, &head_request, FrameType::Response).await;
+    let entries_request = request(
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    );
+    let entries = module
+        .call(
+            &provider(&owner),
+            "session.entries",
+            entries_request["params"].clone(),
+        )
+        .await;
+    for (mid, notice) in [
+        ("step-0", Value::Null),
+        (&steered, json!({"sender": READER})),
+        (
+            &reminded,
+            json!({"sender": "magic-context", "template": "reminder"}),
+        ),
+    ] {
+        let entry = row_of(&entries, "entries", mid);
+        assert_eq!(entry["notice"], notice, "{entry}");
+    }
     route.close().await;
     module.stop().await;
 
@@ -317,10 +399,7 @@ async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
                 ("role-describe", &describe_request, describe),
                 (
                     "session-send-steer",
-                    &request(
-                        "session.send",
-                        json!({"send_id":"steer","prompt":FIRST,"delivery":"steer"}),
-                    ),
+                    &request("session.send", send),
                     json!({ "result": sent }),
                 ),
                 (
@@ -334,9 +413,53 @@ async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
                     json!({ "result": landed }),
                 ),
                 ("session-history-display", &history_request, shown),
+                ("session-read", &read_request, read),
+                ("session-head", &head_request, head),
+                (
+                    "session-entries",
+                    &entries_request,
+                    json!({ "result": entries }),
+                ),
             ],
         );
     }
+}
+
+/// A `session.read` page of the steered chat: the message `steered` carries what the app needs
+/// to match it to its own copy, under the same names as on the other hosts, and only the last
+/// reply ends the run.
+fn check_steered_page(page: &Value, steered: &str, run: &Value) {
+    let rows = page["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    let kinds: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            assert_eq!(row["run"]["run_id"], *run, "{row}");
+            (row["role"].as_str().unwrap(), row["run"]["final"] == true)
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("user", false),
+            ("assistant", false),
+            ("user", false),
+            ("user", false),
+            ("user", false),
+            ("assistant", true),
+        ]
+    );
+    let message = row_of(page, "messages", steered);
+    assert_eq!(message["message"]["parts"], json!([{"text": FIRST}]));
+    assert_eq!(message["send_id"], "steer", "{message}");
+    assert_eq!(message["sender"], READER, "{message}");
+    assert_eq!(message["client_message_id"], CLIENT_MESSAGE, "{message}");
+    assert_eq!(
+        message["delivered_as"],
+        json!({"mode": "steer"}),
+        "{message}"
+    );
 }
 
 /// Two messages, one of them sent with a delivery list, and a third withdrawn while the tool
@@ -384,6 +507,136 @@ async fn real_antigravity_two_steers_go_in_order_before_one_model_request() {
         let landed = finished(&module, &binding, id).await;
         assert_eq!(landed["run_id"], run, "{landed}");
         assert_eq!(landed["delivered"]["as"], "step", "{landed}");
+    }
+    module.stop().await;
+}
+
+/// A module's reminder, sent as a steer from a plan template, never reads as the person's own
+/// words: its row says who sent it, that it is a notice, and which template it came from, on
+/// the display page and on the compaction provider's page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_a_steered_reminder_reads_as_its_modules_notice() {
+    let rig = Rig::new();
+    let tools = hold_tools(&rig);
+    let module = rig.start().await;
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&module.runner, &rig.store, &mc);
+    let binding = rig.binding();
+    let mut managed = plan();
+    let reminder = with_reminder(&mut managed);
+    let run = module
+        .start_run_planned(&binding, "start", PROMPT, managed)
+        .await;
+    called(&rig, 1).await;
+    let sender = as_module(&binding, "magic-context");
+    send_steer(&module, &sender, reminder, REMINDER).await;
+    tools.add_permits(1);
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let landed = finished(&module, &sender, "reminder").await;
+    assert_eq!(landed["run_id"], run, "{landed}");
+    assert_eq!(landed["delivered"]["as"], "step", "{landed}");
+    let mid = stored_prompt(&module, &binding, REMINDER);
+
+    let entries = module
+        .call(
+            &provider(&binding),
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let entry = row_of(&entries, "entries", &mid);
+    assert_eq!(entry["role"], "user", "{entry}");
+    assert!(entry["parts"].to_string().contains(REMINDER), "{entry}");
+    assert_eq!(
+        entry["notice"],
+        json!({"sender": "magic-context", "template": "reminder"}),
+        "{entry}"
+    );
+    assert_eq!(landed["delivered"]["ref"], mid, "{landed}");
+    let own = row_of(&entries, "entries", "step-0");
+    assert!(own.get("notice").is_none(), "{own}");
+    let display = module
+        .call(&binding, "session.history", json!({"form": "display"}))
+        .await;
+    let read = module
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true}),
+        )
+        .await;
+    let shown = row_of(&display, "messages", &mid)["row"].clone();
+    assert_eq!(shown["text"], REMINDER, "{shown}");
+    let stored = row_of(&read, "messages", &mid);
+    assert_eq!(stored["send_id"], "reminder", "{stored}");
+    assert_eq!(stored["delivered_as"], json!({"mode": "steer"}), "{stored}");
+    for row in [&shown, &stored] {
+        assert_eq!(row["sender"], "magic-context", "{row}");
+        assert_eq!(row["notice"], true, "{row}");
+    }
+    module.stop().await;
+}
+
+/// A steer whose time runs out during the tool call never reaches the agent and reads
+/// `expired`: at once when the runner looks at it, and also when the tool ends before the
+/// runner has looked, where the host refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_a_steer_that_expired_during_the_tool_call_never_goes_in() {
+    let rig = Rig::new();
+    let tools = hold_tools(&rig);
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module.start_run(&binding, "start", PROMPT).await;
+    called(&rig, 1).await;
+    let expiring = |id: &str, text: &str, at: u64| json!({"send_id": id, "prompt": text, "delivery": ["steer"], "expires_at_ms": at});
+    let send = expiring("seen", FIRST, crate::now().0 + 1500);
+    send_steer(&module, &binding, send, FIRST).await;
+    let mut last = Value::Null;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while last != json!({"state": "expired"}) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            last = receipt(&module, &binding, "seen").await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the steer didn't expire during the tool call: {last}"));
+
+    let at = crate::now().0 + 1500;
+    let send = expiring("unseen", SECOND, at);
+    send_steer(&module, &binding, send, SECOND).await;
+    // From here on nothing makes the runner look before the tool ends.
+    module.watcher.abort();
+    while crate::now().0 <= at {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tools.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while planners_from(&rig, 0).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the agent never asked for its next step");
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let planners = planners_from(&rig, 0);
+    assert_eq!(planners.len(), 2, "{planners:?}");
+    assert_eq!(
+        items(&planners[1]),
+        [
+            &format!("user: {PROMPT}"),
+            "call",
+            "results: ECHO_RECOVERED"
+        ]
+    );
+    for id in ["seen", "unseen"] {
+        assert_eq!(
+            receipt(&module, &binding, id).await,
+            json!({"state": "expired"})
+        );
     }
     module.stop().await;
 }
@@ -566,6 +819,100 @@ async fn real_antigravity_a_left_steer_no_agent_takes_reads_not_delivered() {
     .unwrap_or_else(|_| panic!("the steer was offered on and on: {last}"));
     let status = settle(&module.runner, &binding, &last["run_id"], 45).await;
     assert_eq!(status["state"], "error", "{status}");
+    module.stop().await;
+}
+
+/// While the model reads a steer, the steer's receipt already says that the agent has it: a
+/// module that stops now never sends it again. It has landed on its stored step, or, when
+/// that step doesn't show, it reads as handed over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_a_steers_receipt_is_settled_before_the_model_reads_it() {
+    const HELD: &str = "ANTIGRAVITY_HOLD Please also count the words.";
+    for step_shows in [true, false] {
+        let rig = Rig::new();
+        let tools = hold_tools(&rig);
+        let module = rig.start().await;
+        let gate = Arc::new(Gate::default());
+        gate.polls_nothing.store(true, Ordering::SeqCst);
+        gate.hides_steps.store(!step_shows, Ordering::SeqCst);
+        gate.go.notify_one();
+        *module.host.steer_gate.lock().unwrap() = Some(gate.clone());
+        let binding = rig.binding();
+        let run = module.start_run(&binding, "start", PROMPT).await;
+        called(&rig, 1).await;
+        steer(&module, &binding, "steer", HELD).await;
+        tools.add_permits(1);
+        // The stand-in answers the request that carries the steer only once it is released.
+        rig.held().await;
+        assert!(items(planners_from(&rig, 0).last().unwrap()).contains(&format!("user: {HELD}")));
+        let native = SessionId(session_of(&module, &binding).native.to_string());
+        let receipts = rig
+            .ledger
+            .lock()
+            .unwrap()
+            .session_receipts(&native)
+            .unwrap();
+        let state = &receipts
+            .iter()
+            .find(|receipt| receipt.request.class == DeliveryClass::Steer)
+            .expect("the steer has no receipt")
+            .state;
+        if step_shows {
+            assert!(matches!(state, ReceiptState::Landed { .. }), "{state:?}");
+        } else {
+            assert_eq!(*state, ReceiptState::HandedToHost);
+        }
+        gate.hides_steps.store(false, Ordering::SeqCst);
+        gate.polls_nothing.store(false, Ordering::SeqCst);
+        std::fs::write(rig.out.join("release"), "go").unwrap();
+        let status = settle(&module.runner, &binding, &run, 45).await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let landed = finished(&module, &binding, "steer").await;
+        assert_eq!(landed["run_id"], run, "{landed}");
+        assert_eq!(landed["delivered"]["as"], "step", "{landed}");
+        module.stop().await;
+    }
+}
+
+/// The agent asks again with the same request after the model was unavailable. A steer that
+/// came in between doesn't hold that retry; without a later tool call it starts a run of its
+/// own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_a_steer_does_not_hold_the_agents_retry() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let prompt = "ANTIGRAVITY_READER_SAMPLE ANTIGRAVITY_UNAVAILABLE_ONCE";
+    let run = module.start_run(&binding, "start", prompt).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !rig.out.join("refused").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the stand-in never refused the request after the tool call");
+    steer(&module, &binding, "steer", FIRST).await;
+    assert_eq!(planners_from(&rig, 0).len(), 2, "the retry came too early");
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let own = finished(&module, &binding, "steer").await;
+    assert_ne!(own["run_id"], run, "{own}");
+    assert_eq!(own["delivered"]["as"], "turn", "{own}");
+    let status = settle(&module.runner, &binding, &own["run_id"], 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let planners = planners_from(&rig, 0);
+    assert_eq!(planners.len(), 4, "{planners:?}");
+    assert_eq!(planners[1]["contents"], planners[2]["contents"]);
+    assert_eq!(
+        items(&planners[3])[2..],
+        [
+            "results: ECHO_RECOVERED".to_owned(),
+            "reply: The echo is complete.".into(),
+            format!("user: {FIRST}"),
+        ]
+    );
     module.stop().await;
 }
 

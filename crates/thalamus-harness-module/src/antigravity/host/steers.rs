@@ -44,6 +44,8 @@ const STORED_POLL: Duration = Duration::from_millis(20);
 pub(super) struct Kept {
     pub id: DeliveryId,
     pub text: String,
+    /// When the send expires, if it does: from then on it must not reach the agent.
+    pub expires_at_ms: Option<u64>,
 }
 
 /// A steer written to the agent as a prompt of the running turn.
@@ -58,6 +60,8 @@ struct Written {
 #[derive(Default)]
 struct State {
     waiting: VecDeque<Kept>,
+    /// The steer the held request is held for: the next prompt, unless the turn is stopped.
+    claimed: Option<Kept>,
     written: Vec<Written>,
     /// The digest of the newest planner request let through. The agent asks again with the
     /// same request after a transient refusal; such a retry is no point for a steer.
@@ -101,11 +105,12 @@ impl Steers {
         if state.closed {
             return false;
         }
-        let known = state.waiting.iter().any(|kept| kept.id == steer.id)
-            || state
-                .written
-                .iter()
-                .any(|written| written.steer.id == steer.id);
+        let known = state
+            .waiting
+            .iter()
+            .chain(&state.claimed)
+            .chain(state.written.iter().map(|written| &written.steer))
+            .any(|kept| kept.id == steer.id);
         if !known {
             state.waiting.push_back(steer);
         }
@@ -121,14 +126,28 @@ impl Steers {
     }
 
     /// Decide whether the planner request whose contents have `digest` is held, in the
-    /// native prompt `part`. `results` says whether it follows finished tool results.
-    fn hold(&self, part: u64, digest: [u8; 32], results: bool) -> bool {
+    /// native prompt `part`. `results` says whether it follows finished tool results. It is
+    /// held for the first waiting steer that `claim` takes; the ones it refuses are dropped.
+    /// The steer is claimed here and not once the agent's turn has ended, since the turn can
+    /// only go on with another prompt.
+    fn hold(
+        &self,
+        part: u64,
+        digest: [u8; 32],
+        results: bool,
+        claim: impl Fn(&Kept) -> bool,
+    ) -> bool {
         let mut state = self.state();
         let first = std::mem::take(&mut state.asks_first);
         let point = first || (results && state.passed != Some(digest));
-        if point && !state.waiting.is_empty() && !state.closed {
-            state.held = Some(part);
-            return true;
+        if point && !state.closed {
+            while let Some(steer) = state.waiting.pop_front() {
+                if claim(&steer) {
+                    state.claimed = Some(steer);
+                    state.held = Some(part);
+                    return true;
+                }
+            }
         }
         state.passed = Some(digest);
         false
@@ -159,15 +178,21 @@ impl Steers {
         self.state().waiting.iter().any(|kept| kept.text == text)
     }
 
-    /// The next steer to write, once the prompt before it is over.
+    /// The steer to write, once the prompt before it is over.
     fn next(&self) -> Option<Kept> {
-        self.state().waiting.front().cloned()
+        self.state().claimed.clone()
+    }
+
+    /// Whether `delivery` was claimed for this turn's agent, written or not.
+    fn claimed(&self, delivery: &DeliveryId) -> bool {
+        let waits = |kept: &Kept| kept.id == *delivery;
+        self.state().claimed.as_ref().is_some_and(waits) || self.carries(delivery)
     }
 
     /// `steer` is about to be written to the agent, whose newest stored step is `floor`.
     fn writing(&self, steer: &Kept, floor: i64) {
         let mut state = self.state();
-        state.waiting.retain(|kept| kept.id != steer.id);
+        state.claimed = None;
         state.written.push(Written {
             steer: steer.clone(),
             floor,
@@ -270,10 +295,12 @@ impl AntigravityHost {
                 false
             })
         });
-        self.forget_withdrawn(&turn);
         let mut parts = turn.steers.parts.subscribe();
         let part = *parts.borrow_and_update();
-        if !turn.steers.hold(part, digest, results) {
+        if !turn
+            .steers
+            .hold(part, digest, results, |steer| self.claim(steer))
+        {
             self.settle_before_request(&session, &turn).await;
             return false;
         }
@@ -311,6 +338,26 @@ impl AntigravityHost {
         }
     }
 
+    /// [`Self::prove_steers`] for the running turn's regular look at the stored steps.
+    pub(super) fn poll_steers(
+        &self,
+        journal: &history::Journal,
+        turn: &Turn,
+    ) -> Result<(), crate::Error> {
+        #[cfg(test)]
+        if self.gated(|gate| &gate.polls_nothing) {
+            return Ok(());
+        }
+        self.prove_steers(journal, turn)
+    }
+
+    #[cfg(test)]
+    fn gated(&self, flag: impl Fn(&Gate) -> &AtomicBool) -> bool {
+        let gate = self.steer_gate.lock().unwrap();
+        gate.as_ref()
+            .is_some_and(|gate| flag(gate).load(Ordering::SeqCst))
+    }
+
     /// Land the turn's steers whose steps the agent has stored, in the order they were given.
     pub(super) fn prove_steers(
         &self,
@@ -318,13 +365,7 @@ impl AntigravityHost {
         turn: &Turn,
     ) -> Result<(), crate::Error> {
         #[cfg(test)]
-        if self
-            .steer_gate
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|gate| gate.hides_steps.load(Ordering::SeqCst))
-        {
+        if self.gated(|gate| &gate.hides_steps) {
             return Ok(());
         }
         for (steer, floor) in turn.steers.unlanded() {
@@ -349,7 +390,7 @@ impl AntigravityHost {
         self.steers_with_agent
             .lock()
             .unwrap()
-            .retain(|id| !turn.steers.carries(id));
+            .retain(|id| !turn.steers.claimed(id));
         for (steer, _) in turn.steers.unlanded() {
             let Ok(mut ledger) = self.ledger.lock() else {
                 return;
@@ -395,22 +436,29 @@ impl AntigravityHost {
         Ok(())
     }
 
-    /// Claim a kept steer for the agent, from where on the runner can't withdraw it; `false`
-    /// when it has been withdrawn.
-    fn claim(&self, id: &DeliveryId) -> Result<bool, String> {
-        // One ledger lock over both, as in the runner's withdrawal.
-        let ledger = self
-            .ledger
-            .lock()
-            .map_err(|_| "receipt ledger unavailable")?;
+    /// Claim a kept steer for the agent, from where on the runner neither withdraws nor
+    /// expires it; `false` when it has been withdrawn or its time is over. The runner records
+    /// an expired one as such. A steer refused because the ledger can't be read is offered
+    /// again.
+    fn claim(&self, steer: &Kept) -> bool {
+        let Some(runner) = self.runner() else {
+            return false;
+        };
+        // One ledger lock over all of it, as in the runner's withdrawal and its expiry.
+        let Ok(ledger) = self.ledger.lock() else {
+            return false;
+        };
         let kept = ledger
-            .record(id)
-            .map_err(|error| error.to_string())?
-            .is_some_and(|receipt| receipt.state == ReceiptState::Accepted);
+            .record(&steer.id)
+            .is_ok_and(|found| found.is_some_and(|r| r.state == ReceiptState::Accepted))
+            && steer.expires_at_ms.is_none_or(|at| runner.now() < at);
         if kept {
-            self.steers_with_agent.lock().unwrap().insert(id.clone());
+            self.steers_with_agent
+                .lock()
+                .unwrap()
+                .insert(steer.id.clone());
         }
-        Ok(kept)
+        kept
     }
 
     /// Whether the steer's receipt still says no agent has it.
@@ -453,35 +501,15 @@ impl AntigravityHost {
         }
     }
 
-    /// Drop the turn's kept steers that the runner took back in the meantime.
-    fn forget_withdrawn(&self, turn: &Turn) {
-        let waiting: Vec<DeliveryId> = turn
-            .steers
-            .state()
-            .waiting
-            .iter()
-            .map(|kept| kept.id.clone())
-            .collect();
-        for id in waiting.iter().filter(|id| !self.still_kept(id)) {
-            turn.steers.state().waiting.retain(|kept| kept.id != *id);
-        }
-    }
-
     /// The steer that goes in now that the prompt before it is over, `None` when the turn
-    /// was stopped meanwhile or the runner took every steer back.
+    /// was stopped meanwhile.
     pub(super) fn next_steer(
         &self,
         session: &Session,
         turn: &Turn,
     ) -> Result<Option<Kept>, String> {
-        let steer = loop {
-            self.forget_withdrawn(turn);
-            let Some(steer) = turn.steers.next().filter(|_| !turn.stopping()) else {
-                return Ok(None);
-            };
-            if self.claim(&steer.id)? {
-                break steer;
-            }
+        let Some(steer) = turn.steers.next().filter(|_| !turn.stopping()) else {
+            return Ok(None);
         };
         let floor = session
             .journal
@@ -521,9 +549,15 @@ impl AntigravityHost {
             .map_err(|_| DeliverError::DeliveryIdReuse)?
             .receipt;
         if let Some(turn) = running.filter(|_| receipt.state == ReceiptState::Accepted) {
+            let expires_at_ms = self
+                .runner()
+                .ok_or(DeliverError::TransportUnavailable)?
+                .delivery_expiry(&session.reference, &request.delivery_id)
+                .map_err(|_| DeliverError::TransportUnavailable)?;
             turn.steers.keep(Kept {
                 id: request.delivery_id.clone(),
                 text: request.text.clone(),
+                expires_at_ms,
             });
         }
         Ok(Some(receipt))
@@ -646,6 +680,8 @@ pub(super) struct Gate {
     pub go: Notify,
     /// Leave the steers' stored steps unread, as in a module that stops before it reads them.
     pub hides_steps: AtomicBool,
+    /// Leave the steers' stored steps to the check before a model request.
+    pub polls_nothing: AtomicBool,
 }
 
 #[cfg(test)]
@@ -656,6 +692,7 @@ mod tests {
         Kept {
             id: DeliveryId(id.into()),
             text: format!("words of {id}"),
+            expires_at_ms: None,
         }
     }
 
@@ -685,14 +722,31 @@ mod tests {
         assert!(steers.keep(kept("a")));
         assert!(steers.keep(kept("b")));
         assert!(steers.keep(kept("a")));
+        assert!(steers.hold(0, [1; 32], true, |_| true));
+        assert!(steers.keep(kept("a")), "a claimed steer is known");
         assert_eq!(steers.next().unwrap().id.0, "a");
+        assert!(steers.claimed(&kept("a").id) && !steers.carries(&kept("a").id));
         steers.writing(&kept("a"), 4);
         assert!(steers.keep(kept("a")), "a written steer is known");
-        assert_eq!(steers.next().unwrap().id.0, "b");
-        assert!(steers.carries(&kept("a").id) && !steers.carries(&kept("b").id));
+        assert!(steers.next().is_none());
+        assert!(steers.carries(&kept("a").id) && !steers.claimed(&kept("b").id));
         steers.close();
         assert!(!steers.keep(kept("c")));
         assert_eq!(steers.state().waiting.len(), 1);
+    }
+
+    #[test]
+    fn a_request_is_not_held_for_steers_that_can_no_longer_be_claimed() {
+        let steers = Steers::default();
+        for id in ["gone", "ready", "late"] {
+            steers.keep(kept(id));
+        }
+        assert!(steers.hold(0, [1; 32], true, |steer| steer.id.0 != "gone"));
+        assert_eq!(steers.next().unwrap().id.0, "ready");
+        steers.part_ended(None);
+        steers.writing(&kept("ready"), 2);
+        assert!(!steers.hold(1, [2; 32], false, |_| false));
+        assert!(steers.state().waiting.is_empty() && steers.next().is_none());
     }
 
     #[test]
@@ -716,24 +770,36 @@ mod tests {
         let (prompt, results, later) = ([1; 32], [2; 32], [3; 32]);
         steers.keep(kept("a"));
         steers.keep(kept("b"));
-        assert!(!steers.hold(0, prompt, false), "a turn's first request");
-        assert!(steers.hold(0, results, true));
+        assert!(
+            !steers.hold(0, prompt, false, |_| true),
+            "a turn's first request"
+        );
+        assert!(steers.hold(0, results, true, |_| true));
         steers.part_ended(None);
         steers.writing(&kept("a"), 3);
-        assert!(steers.hold(1, later, false), "the second steer waits");
+        assert!(
+            steers.hold(1, later, false, |_| true),
+            "the second steer waits"
+        );
         steers.part_ended(None);
         steers.writing(&kept("b"), 4);
-        assert!(!steers.hold(2, later, false), "no steer waits any more");
+        assert!(
+            !steers.hold(2, later, false, |_| true),
+            "no steer waits any more"
+        );
         steers.keep(kept("c"));
         assert!(
-            !steers.hold(2, later, false),
+            !steers.hold(2, later, false, |_| true),
             "the steer's first request went out"
         );
-        assert!(!steers.hold(2, results, false));
-        assert!(!steers.hold(2, results, true), "the agent asks again");
-        assert!(steers.hold(2, later, true));
+        assert!(!steers.hold(2, results, false, |_| true));
+        assert!(
+            !steers.hold(2, results, true, |_| true),
+            "the agent asks again"
+        );
+        assert!(steers.hold(2, later, true, |_| true));
         steers.close();
-        assert!(!steers.hold(3, [4; 32], true));
+        assert!(!steers.hold(3, [4; 32], true, |_| true));
     }
 
     #[tokio::test]

@@ -60,7 +60,7 @@ pub(crate) struct AntigravityHost {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     launching: AsyncMutex<()>,
     closing: AtomicBool,
-    /// The steers written to an agent whose receipts still say `accepted`. A leaf lock: it is
+    /// The steers claimed for an agent whose receipts still say `accepted`. A leaf lock: it is
     /// taken with the ledger held, and nothing is taken while it is held.
     steers_with_agent: Mutex<HashSet<DeliveryId>>,
     /// For tests: a gate each steer waits at between the agent's cancelled turn and its own

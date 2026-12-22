@@ -607,7 +607,7 @@ pub trait Host: std::any::Any + Send + Sync {
         false
     }
     /// Whether a steer this host keeps is already with the agent though its receipt still
-    /// says `accepted`, so that it can't be withdrawn any more
+    /// says `accepted`, so that it can neither be withdrawn nor expire any more
     /// ([`Self::keeps_steers_until_stored`]). Asked with the receipt ledger locked: an answer
     /// must not wait on a lock that is held while the ledger is taken.
     fn steer_with_agent(&self, _delivery: &DeliveryId) -> bool {
