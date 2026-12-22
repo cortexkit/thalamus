@@ -190,3 +190,19 @@ fn a_stopped_call_comes_back_with_the_agents_answer_to_it() {
             "name": "mcp_thalamus_echo", "response": {"error": "Tool execution was canceled"}}}]})]
     );
 }
+
+#[test]
+fn a_reply_the_agent_threw_away_does_not_come_back() {
+    let mut items = Vec::new();
+    for (status, text) in [(7, "endless"), (6, "stopped"), (3, "the answer")] {
+        append(
+            &mut items,
+            json!({"kind":"model", "role":"model", "status":status, "parts":[{"text":text}]}),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        items,
+        [json!({"role":"model","parts":[{"text":"the answer"}]})]
+    );
+}
