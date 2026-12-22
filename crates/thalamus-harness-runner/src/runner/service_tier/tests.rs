@@ -376,7 +376,7 @@ async fn service_tiers_a_host_applies_are_admitted_and_exact_only_ones_refused()
             // No host applies the exact-only levels, so none is declared.
             if tier.is_exact_only() {
                 assert_eq!(
-                    reply.unwrap_err().data.unwrap()["reason"],
+                    reply.unwrap_err().detail.unwrap()["reason"],
                     "unsupported_tier"
                 );
                 assert!(f.runner.session(&reference).unwrap().is_none());
