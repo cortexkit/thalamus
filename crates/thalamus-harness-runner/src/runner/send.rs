@@ -4847,6 +4847,22 @@ pub(super) fn reply_for(
                 reply
             }
         }
+        // A steer whose run ended before the host had it still goes out: it starts a run of
+        // its own. Until then `finished` would read as delivered into the run that ended.
+        Some(run)
+            if run.terminal()
+                && send.delivery == "steer"
+                && run.send_id != send.send_id
+                && send.delivered.is_none()
+                && !handed =>
+        {
+            let reply = SendReply::new(cortexkit_role_llm_runner::send::states::PENDING);
+            if names_submission(harness) {
+                reply.with_submission_id(Runner::submission_id(send))
+            } else {
+                reply
+            }
+        }
         Some(run) if run.terminal() => {
             SendReply::new(cortexkit_role_llm_runner::send::states::FINISHED)
                 .with_run_id(&run.run_id)

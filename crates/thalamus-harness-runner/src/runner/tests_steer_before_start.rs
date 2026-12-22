@@ -207,3 +207,30 @@ async fn a_reserved_steer_is_not_handed_over_without_the_owners_prompt() {
         .unwrap();
     assert_eq!(reply["state"], "pending", "{reply}");
 }
+
+/// A plain steer that its run ended without still goes out, as a run of its own. A reader that
+/// took `finished` for delivered would lose the message, so until then it answers `pending`.
+#[tokio::test]
+async fn a_steer_its_run_ended_without_is_pending() {
+    let f = fixture();
+    let reference = idle_session(&f).await;
+    let first = stored_send(&f, &reference, "prefrontal-core", "first");
+    let run = stored_run(&f, &reference, &first.run_id);
+    assert!(run.terminal(), "{run:?}");
+    let steer = SendRecord {
+        send_id: "steer".into(),
+        delivery: "steer".into(),
+        delivered: None,
+        first: false,
+        ..first.clone()
+    };
+    let state = |send: &SendRecord, handed| {
+        super::send::reply_for("opencode2", &Default::default(), send, Some(&run), handed)
+    };
+    let waiting = state(&steer, false);
+    assert_eq!(waiting["state"], "pending", "{waiting}");
+    assert!(waiting.get("run_id").is_none(), "{waiting}");
+    // Once the host has it, the run it was given to says how it went.
+    assert_eq!(state(&steer, true)["state"], "finished");
+    assert_eq!(state(&first, true)["state"], "finished");
+}
