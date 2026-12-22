@@ -556,6 +556,7 @@ mod tests {
         async fn poll(&mut self) {
             let status = Status {
                 version: 42,
+                incomplete: false,
                 trust: None,
             };
             self.compat.trust.expire();

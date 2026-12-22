@@ -25,6 +25,7 @@ pub struct Fusiform {
     pub preserved_reasoning: Mutex<Option<bool>>,
     pub media: Mutex<serde_json::Map<String, Value>>,
     pub down: AtomicBool,
+    loading: AtomicBool,
     version: AtomicI64,
     pub calls: Mutex<Vec<Value>>,
     pause_next_get: Mutex<Option<Pause>>,
@@ -70,8 +71,14 @@ impl Transport for Fusiform {
                 json!({"source":"models.dev", "resolved_at_ms":1, "catalog_version":version,
                     "models": {(key):facts}})
             }
-            Some("catalog.status") => json!({"source":"models.dev", "catalog_version":version,
-                "model_count":1, "era_count":1, "recent_polls":[]}),
+            Some("catalog.status") => {
+                let mut status = json!({"source":"models.dev", "catalog_version":version,
+                    "model_count":1, "era_count":1, "recent_polls":[]});
+                if self.loading.load(Ordering::SeqCst) {
+                    status["history_loading"] = json!(true);
+                }
+                status
+            }
             name => panic!("unexpected Fusiform call: {name:?}"),
         };
         Ok(serde_json::to_vec(&response).unwrap())
@@ -250,6 +257,41 @@ async fn effort_change_cache_drops_answers_when_status_moves() {
         "all model rows were invalidated"
     );
     assert_eq!(fusiform.calls.lock().unwrap().len(), 6);
+}
+
+/// On a new computer the first question can come before the catalog runs, and its first
+/// answers can lack models it adds a minute later. Waiting the ordinary time would leave
+/// those out for a quarter of an hour.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_or_incomplete_catalog_is_asked_again_within_seconds() {
+    let fusiform = Arc::new(Fusiform::default());
+    let asked = || fusiform.calls.lock().unwrap().len();
+    let pass = async |time| {
+        tokio::time::advance(time).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    };
+    fusiform.down.store(true, Ordering::SeqCst);
+    let catalog = Catalog::new(fusiform.clone());
+    catalog.start(None);
+    pass(Duration::ZERO).await;
+    assert_eq!(asked(), 1);
+    fusiform.down.store(false, Ordering::SeqCst);
+    fusiform.loading.store(true, Ordering::SeqCst);
+    pass(POLL_INCOMPLETE).await;
+    assert_eq!(asked(), 2, "asked again after no answer");
+    fusiform.loading.store(false, Ordering::SeqCst);
+    pass(POLL_INCOMPLETE).await;
+    assert_eq!(asked(), 3, "asked again after an incomplete answer");
+    pass(POLL_INCOMPLETE).await;
+    assert_eq!(
+        asked(),
+        3,
+        "a complete answer lasts until the ordinary time"
+    );
+    pass(POLL).await;
+    assert_eq!(asked(), 4);
 }
 
 #[tokio::test]

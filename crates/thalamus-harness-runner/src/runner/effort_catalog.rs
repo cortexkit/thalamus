@@ -8,7 +8,7 @@ use crate::compaction::client::{Error, Transport};
 use cortexkit_role_compaction::media::{MediaCount, MediaKind, MediaLimits, MediaLongEdge};
 use cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN;
 use fusiform_protocol::{CatalogGetResponse, CatalogTrust, StatusResponse};
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -32,6 +32,8 @@ const IMAGE_FORMATS: &str = "capability.image_formats";
 pub const MODULE: &str = "fusiform";
 /// How often the catalog's version and trust state are asked for.
 pub const POLL: Duration = Duration::from_secs(15 * 60);
+/// How soon it is asked again while it doesn't answer, or serves only its first part.
+const POLL_INCOMPLETE: Duration = Duration::from_secs(15);
 const READ_BUDGET: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
 const NO_COVERAGE: &str = "no_coverage";
@@ -46,8 +48,20 @@ pub struct Catalog {
 /// What a status answer said that readers of the catalog act on.
 pub struct Status {
     pub version: i64,
+    /// A new computer's catalog serves the current models first and adds the rest about a
+    /// minute later, with a higher version.
+    pub incomplete: bool,
     /// Absent from a Model Catalog that can't withdraw a catalog.
     pub trust: Option<CatalogTrust>,
+}
+
+/// A status answer with the member that `StatusResponse` doesn't have yet.
+#[derive(Deserialize)]
+struct StatusAnswer {
+    #[serde(flatten)]
+    status: StatusResponse,
+    #[serde(default)]
+    history_loading: bool,
 }
 
 pub enum PlaneRead {
@@ -482,11 +496,12 @@ impl Catalog {
     pub async fn status(&self) -> Option<Status> {
         let asked = Instant::now();
         let body = tool_call_body("catalog.status", json!({"polls":1}));
-        let status: Option<StatusResponse> =
+        let status: Option<StatusAnswer> =
             self.catalog_answer(self.transport.request(body, READ_BUDGET).await.ok());
-        let status = status.map(|status| Status {
-            version: status.catalog_version,
-            trust: status.trust.map(|status| status.trust),
+        let status = status.map(|answer| Status {
+            version: answer.status.catalog_version,
+            incomplete: answer.history_loading,
+            trust: answer.status.trust.map(|status| status.trust),
         });
         if let Some(trust) = self.trust.get() {
             match &status {
@@ -624,24 +639,34 @@ impl Catalog {
         // Until then, status is the only way to learn that a cached answer changed.
         let catalog = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut wait = POLL;
             if let Some(catalog) = catalog.upgrade() {
                 // A withdrawal can have happened while this module was stopped.
                 let status = catalog.status().await;
+                wait = next_poll(status.as_ref());
                 if let Some(observer) = &mut observer {
                     observer.check(&catalog, status).await;
                 }
             }
             loop {
-                tokio::time::sleep(POLL).await;
+                tokio::time::sleep(wait).await;
                 let Some(catalog) = catalog.upgrade() else {
                     break;
                 };
                 let status = catalog.poll().await;
+                wait = next_poll(status.as_ref());
                 if let (Some(observer), true) = (&mut observer, status.is_some()) {
                     observer.check(&catalog, status).await;
                 }
             }
         });
+    }
+}
+
+fn next_poll(status: Option<&Status>) -> Duration {
+    match status {
+        Some(status) if !status.incomplete => POLL,
+        _ => POLL_INCOMPLETE,
     }
 }
 
