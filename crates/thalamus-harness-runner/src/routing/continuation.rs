@@ -31,18 +31,12 @@ impl Relay {
         now: impl Fn() -> u64,
     ) -> Option<Selection> {
         if let (Some(after), Some(proof)) = (continuation.after, continuation.exhausted) {
-            if let Some(mut fields) = proof.as_object().cloned() {
-                fields.remove("kind");
-                let mut report = Value::Object(fields);
-                report["outcome"] = json!("exhausted");
-                report["request_id"] = json!(after);
-                if self
-                    .take_continuation_proof(session, run, report, deadline)
-                    .await
-                    .is_err()
-                {
-                    return Some(Selection::of(Admission::Unavailable("timeout")));
-                }
+            if self
+                .take_continuation_proof(session, run, after, proof, deadline)
+                .await
+                .is_err()
+            {
+                return Some(Selection::of(Admission::Unavailable("timeout")));
             }
         }
         if fence.is_some_and(|fence| fence.side && fence.held) {
@@ -193,19 +187,22 @@ impl Relay {
         self: &Arc<Self>,
         session: &str,
         run: &str,
-        report: Value,
+        after: &str,
+        proof: &Value,
         deadline: Instant,
     ) -> Result<(), ()> {
-        let known = request_reports::request_id(&report["request_id"]).is_some_and(|id| {
-            self.request_reports
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .question(session, id)
-                .is_some_and(|question| question.admission.run == run)
-        });
+        let known = self
+            .request_reports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .question(session, after)
+            .is_some_and(|question| question.admission.run == run);
         if !known {
             return Ok(());
         }
+        let Some(report) = proof_report(after, proof) else {
+            return Ok(());
+        };
         let relay = self.clone();
         let (session, run) = (session.to_owned(), run.to_owned());
         // The proof uses the same ordered outbox as a separate report. Do not
@@ -425,6 +422,37 @@ impl Relay {
         selection.spend_revision = committed_revision;
         selection
     }
+}
+
+fn proof_report(after: &str, proof: &Value) -> Option<Value> {
+    // The question carries routing's proof shape, not the plugin's report shape.
+    let window = match proof["limit_window"].as_str() {
+        Some("five_hour") => "5h",
+        Some("seven_day") => "7d",
+        Some("signed_out") => {
+            // Routing takes suspension reports from the runner's gateway, not from plugins.
+            tracing::warn!(target: "routing", "ignored a plugin's signed-out continuation proof");
+            return None;
+        }
+        _ => {
+            tracing::warn!(target: "routing", "ignored a continuation proof naming no known limit window");
+            return None;
+        }
+    };
+    if ["account", "credential_id"]
+        .iter()
+        .any(|key| proof[*key].as_str().is_none_or(str::is_empty))
+    {
+        tracing::warn!(target: "routing", "ignored a continuation proof without an account and credential ID");
+        return None;
+    }
+    Some(json!({
+        "outcome": "exhausted", "request_id": after,
+        "account_id": proof["account"], "credential_id": proof["credential_id"],
+        "window": window, "resets_at": proof["resets_at_ms"], "pool": proof["pool"],
+        "retry_after_s": proof["retry_after_s"], "observed_at_ms": proof["observed_at_ms"],
+        "started_at_ms": proof["started_at_ms"],
+    }))
 }
 
 fn hold_placement_id(question: &ContinueRequest) -> &str {

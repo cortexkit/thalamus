@@ -126,6 +126,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_no_surface_refresh_changes_no_request_bytes",
     "thalamus-harness-module pi_head::open::tests::real_pi_no_surface_refresh_changes_no_request_bytes",
     "thalamus-harness-module pi_head::open::tests::release_compat::real_pi_reopens_each_release_journal_without_changing_request_bytes",
+    "thalamus-harness-module pi_head::open::tests::routing_bridge_proof_reaches_the_pi_continuation",
+    "thalamus-harness-module opencode2::endpoint::tests::routing_bridge_proof_reaches_the_opencode_continuation",
     "thalamus-harness-module runner::tests_opencode2_real::senders_refresh::real_opencode2_senders_refresh_keeps_request_bytes",
     "thalamus-harness-module runner::tests_opencode2_real::senders_refresh::real_opencode2_senders_refresh_notes_only",
     "thalamus-harness-module runner::tests_opencode2_real::senders_refresh::real_opencode2_senders_refresh_immediate_catalog_change",

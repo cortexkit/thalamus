@@ -1247,7 +1247,7 @@ mod tests {
         assert_eq!(first["choice"]["credential_id"], "c");
         let mut next = json!({"op":"account_for", "provider":"anthropic", "model":"opus",
             "request_id":"envelope-2", "account_request_id":"next", "mode":"continue", "after":"other-run-question",
-            "exhausted":{"outcome":"exhausted", "account_id":"a", "credential_id":"c", "window":"7d", "observed_at_ms":100}});
+            "exhausted":{"account":"a", "credential_id":"c", "limit_window":"seven_day", "observed_at_ms":100}});
         let plain = f.runner.route_account_reply(&session, &next).await;
         assert_eq!(plain["choice"]["credential_id"], "c");
         assert!(fake

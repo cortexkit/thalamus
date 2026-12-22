@@ -33,6 +33,11 @@ fn success(id: Option<&str>, started: Option<u64>) -> Value {
         "request_id":id,"started_at_ms":started})
 }
 
+fn continuation_proof(observed: Option<u64>) -> Value {
+    json!({"account":"a", "credential_id":"c", "limit_window":"seven_day",
+        "observed_at_ms":observed, "resets_at_ms":7_000, "retry_after_s":60, "pool":"opus"})
+}
+
 fn evidence(relay: &Relay, run: &str) -> bool {
     relay.admissions.lock().unwrap()[&("s".into(), run.into())]
         .exhausted
@@ -238,11 +243,11 @@ async fn continuation_takes_its_proof_before_asking_and_deduplicates_the_report(
         let fake = router();
         let relay = Relay::new(fake.clone());
         ask(&relay, "r", "opus", Some("blocked"), 100).await;
-        let proof = limit(Some("blocked"), observed);
+        let proof = continuation_proof(observed);
         assert!(follow(&relay, "r", Some("blocked"), Some(&proof))
             .await
             .is_some());
-        relay.report("s", 1, &proof);
+        relay.report("s", 1, &limit(Some("blocked"), observed));
         holding(&relay, 0).await;
         let calls = fake.calls.lock().unwrap();
         let limits: Vec<_> = calls
@@ -261,6 +266,9 @@ async fn continuation_takes_its_proof_before_asking_and_deduplicates_the_report(
             .unwrap();
         assert!(limits[0].0 < continued);
         assert_eq!(calls[continued].2["exhausted"]["credential_id"], "c");
+        assert_eq!(calls[continued].2["exhausted"]["resets_at_ms"], 7_000);
+        assert_eq!(calls[continued].2["exhausted"]["pool"], "opus");
+        assert_eq!(calls[continued].2["exhausted"]["retry_after_s"], 60);
     }
 }
 
@@ -270,7 +278,7 @@ async fn continuation_uses_no_other_runs_proof_and_only_switches_the_latest_admi
     let relay = Relay::new(fake.clone());
     let old = ask(&relay, "r", "opus", Some("old"), 100).await;
     ask(&relay, "r", "opus", Some("new"), 200).await;
-    let proof = limit(None, Some(300));
+    let proof = continuation_proof(Some(300));
     assert!(follow(&relay, "other-run", Some("old"), Some(&proof))
         .await
         .is_none());
@@ -290,6 +298,31 @@ async fn continuation_uses_no_other_runs_proof_and_only_switches_the_latest_admi
         fake.account_requests().len(),
         2,
         "no typed continuation was sent"
+    );
+}
+
+#[tokio::test]
+async fn unsupported_and_malformed_continuation_proof_does_not_create_evidence() {
+    let fake = router();
+    let relay = Relay::new(fake.clone());
+    ask(&relay, "r", "opus", Some("question"), 100).await;
+    fake.observations(1).await;
+    for proof in [
+        json!({"account":"a", "credential_id":"c", "limit_window":"signed_out", "observed_at_ms":300}),
+        json!({"account":"a", "credential_id":"c", "limit_window":"bad", "observed_at_ms":301}),
+        json!({"credential_id":"c", "limit_window":"five_hour", "observed_at_ms":302}),
+    ] {
+        assert!(follow(&relay, "r", Some("question"), Some(&proof))
+            .await
+            .is_none());
+        assert!(!evidence(&relay, "r"));
+    }
+    holding(&relay, 0).await;
+    assert_eq!(fake.account_requests().len(), 1);
+    assert_eq!(
+        sent_event_ids(&fake).len(),
+        1,
+        "only the original start was observed"
     );
 }
 

@@ -118,7 +118,7 @@ test("continuation_and_reports_forward_request_evidence_and_omit_malformed_field
   const r = rig(() => ({ choice: null, refused }));
   const candidates = { view_digest: "digest", accounts: [{ account_id: "a", credential_id: "c" }] };
   const handle = routing("attached")!;
-  const exhausted = { outcome: "exhausted", window: "7d", account_id: "a", credential_id: "c", observed_at_ms: 1234 };
+  const exhausted = { account: "a", credential_id: "c", limit_window: "seven_day", observed_at_ms: 1234, resets_at_ms: 5678, started_at_ms: 1200 };
   const followUp = { mode: "continue", request_id: "é".repeat(128), after: "previous", exhausted };
   const base = { provider: "anthropic", modelId: "m", candidates, refusals: true };
   assert.deepEqual(await handle.accountFor({ ...followUp, ...base }), { refused });

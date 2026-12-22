@@ -1127,8 +1127,12 @@ not lift a standing limit for its login and model unless the request started aft
 the limit was seen. For older plugins, the relay uses the admission's original choice
 time and the limit report's arrival time. Neither time is persisted.
 
-A continuation can name the earlier question in `after` and include the `exhausted`
-report as proof. The relay takes the proof first if `after` belongs to this run; a
+A continuation can name the earlier question in `after` and include an `exhausted`
+proof. The proof uses `account`, `credential_id`, and `limit_window` (`five_hour` or
+`seven_day`), with optional `observed_at_ms`, `started_at_ms`, `pool`, `resets_at_ms`,
+and `retry_after_s`. It does not use a standalone report's `account_id`, `window`, or
+`resets_at` names. An auth plugin's `signed_out` proof is ignored rather than treated
+as a quota limit. The relay takes the proof first if `after` belongs to this run; a
 typed continuation uses only that question's evidence and only while its admission
 is still the latest choice. A later report of the same proof is not sent twice.
 
