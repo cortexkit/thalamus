@@ -3,15 +3,15 @@
 ## What Thalamus is
 
 Thalamus runs agent sessions inside coding harnesses that CortexKit does not own
-(OpenCode 2, Pi and Claude Code), and serves them to the rest of CortexKit as an
+(OpenCode 2, Pi, Claude Code and Antigravity), and serves them to the rest of CortexKit as an
 llm-runner: the `llm-runner/v1` role defined by `cortexkit-role-llm-runner`. Core sends
 a session its plan (system text, tools, model, compaction provider) and its turns; the
 harness runs the model loop; Thalamus makes every model request follow the plan, runs
 the plan's tools, and serves the session's history back. It applies Magic Context to
 those sessions through the compaction contract defined by `cortexkit-role-compaction`.
 
-Each host's own store supplies message bodies: OpenCode 2's database, Pi's journal
-or Claude Code's session file. Thalamus indexes the messages and keeps the runner's own
+Each host's own store supplies message bodies: OpenCode 2's database, Pi's journal,
+Claude Code's session file or Antigravity's step journal. Thalamus indexes the messages and keeps the runner's own
 state, including sends, runs, tool calls and compaction state. When Pi reports a message
 before writing it to its journal, Thalamus holds that body until the journal has it.
 
@@ -28,6 +28,7 @@ the user settings and installed by the corresponding section of the deployment
 | `opencode2` | OpenCode 2 sessions on the shared heads server by default, with a separate workers server when enabled. Each session stays on its recorded server. | `opencode2` |
 | `pi` | One headless Pi process per session, on Unix and Windows. With `pi.hosted_heads` configured, the module starts listed heads at startup and can start other sessions on demand when `session.send` admits them. | `pi` |
 | `claude-code` | Claude Code sessions on Linux, macOS and Windows (below). | `claude_code` |
+| `antigravity` | One Antigravity agent process per session, driven over the Agent Client Protocol (ACP). Off by default. | `antigravity` |
 
 The module has one daemon identity and data folder
 (`<data home>/cortexkit/thalamus-harness/`), with stores and logs shared by every host. What
@@ -36,19 +37,24 @@ session's harness.
 
 ## Parts
 
-Paths are under `crates/thalamus-harness-module/` unless they name another folder.
+The host-neutral code is in the `thalamus-harness-runner` crate; hosts and process
+wiring are in `crates/thalamus-harness-module/`. `src/` paths below are in one of the two.
 
 - **Wire** (`src/wire.rs`, `src/wire/`): the daemon handshake and manifest, the frame loop,
   `health.check`, `events_get`, the runner's routes, and the control connection's
   reconnect across an in-place daemon upgrade (`live-upgrade/v1`).
 - **Runner** (`src/runner/`): the llm-runner role, shared by every host. It admits
   plans, records sessions, sends and runs, hands prompts to the host, indexes and reads
-  history, serves subscriptions and expires sessions.
-- **Hosts**, each behind the `runner::host::Host` trait. OpenCode 2 is `src/opencode2.rs`
+  history, serves subscriptions and expires sessions. It reaches hosts only through traits
+  such as `runner::host::Host`.
+- **Hosts**, each behind that trait. OpenCode 2 is `src/opencode2.rs`
   and `src/opencode2/`, over the `v2` client in `thalamus-harness-opencode`. Pi heads
   are `src/pi_head.rs`, `src/pi_head/` and `src/pi_hosted.rs`, over
   `thalamus-harness-pi`. Claude Code's process host, session-file reader, and the MCP
   (Model Context Protocol) server that serves the plan's tools are in `src/claude_code/`.
+  Antigravity is `src/antigravity/`: its gateway renders the plan and compaction view into
+  each model request and forwards it to Google's Cloud Code with the routed account, plan
+  tools are served over MCP, and history is read from the agent's SQLite step journal.
 - **Plugin and extension**: code that runs inside the host process and renders model
   requests: `opencode2-plugin/thalamus/` and `pi-extension/thalamus/`. The hook asks the
   module when it needs a fresh plan. If the module has pre-authorized reuse and the held
@@ -72,7 +78,9 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
   history's SHA-256 digest. The receiver verifies both, then spools the native history
   privately before rebuilding the journal or streaming an OpenCode 2 import.
   `agent_streams.restore` remains the operator-only operation for rebuilding missing
-  harness data. See [agent moves](docs/module-surface.md#agent-moves).
+  harness data. See [agent moves](docs/module-surface.md#agent-moves). Separately,
+  `harness_move` (`src/runner/harness_move/`) switches an idle OpenCode 2 or Claude Code
+  head to another harness on the same computer.
 - **Compaction** (`src/neutral/`, `src/runner/compaction.rs`): the runner's side of the
   compaction contract.
 - **Tool lane** (`src/head_tools.rs`, `src/native_tools.rs`): runs plan tool calls

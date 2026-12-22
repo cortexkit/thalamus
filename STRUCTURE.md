@@ -25,13 +25,16 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `thalamus-harness-module` | The `ck-thalamus-harness` binary: the `thalamus-harness` module and its [operator commands](docs/module-surface.md#1-command-line). |
 | `thalamus-holder` | One holder process per OpenCode 2 server and hosted Pi head, with a control protocol, host-call and plugin listeners, and the module's attachment to it (`attached.rs`). The module binary re-executes itself to run the holder. |
 | `thalamus-harness` | Host-independent parts: shared harness types, the delivery ledger and the runner's base chain (`ledger.rs`, `schema.sql`), process identity, session-event v1 types and vectors, and compatibility with stored agent-data records. |
+| `thalamus-harness-runner` | The host-neutral part of the module: the llm-runner role, its store, compaction, the tool lane, routing, session events, agent streams and moves. It names no concrete host. |
 | `thalamus-harness-support` | Shared module support: management types, principal normalization, absence handling, private-file helpers, SQLite integer conversions, module identity, module ID, common error and clock. |
 | `thalamus-harness-opencode` | Prepares private OpenCode 2 servers for their holders and checks readiness (`host`); provides the OpenCode 2 API client (`v2`, over the loopback client in `http`). |
 | `thalamus-harness-pi` | Prepares Pi launches for holders and provides the read-only session journal reader (`content`). The module owns the hosted Pi RPC client. |
 | `thalamus-high-water` | `store.high-water`: detects an older store put back in place and keeps never-reused numbers unused; also the shared `restore-install` command. |
 | `thalamus-host-supervisor` | The supervisor the module re-executes itself as to launch and own a host process, and the executable pin that keeps host launches working after a deploy replaces the binary. |
 
-Inside `crates/thalamus-harness-module/src/`:
+Inside `crates/thalamus-harness-runner/src/` (host-neutral code) and
+`crates/thalamus-harness-module/src/` (hosts, wiring, and the host-specific side of a
+shared area, under the same folder name):
 
 | Path | What it holds |
 |---|---|
@@ -52,6 +55,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `high_water.rs`, `removals.rs`, `restore_install.rs`, `engram_catalog.rs` | Restore detection, the removals journal, `restore-install` and the backup catalog. |
 | `moved_view.rs`, `moved_rows.rs`, `session_rows.rs`, `move_sessions.rs` | Offline commands that help move a session onto the runner; `install-moved-rows` places a moved session's rows file, which the OpenCode 2 driver takes in instead of listing the session (`opencode2/driver/moved.rs`); `move-sessions` copies sessions another runner hosted into this module's store. |
 | `claude_code.rs`, `claude_code/` | The Claude Code host: one process per session, including native Windows launches; the session-file reader (`content.rs`), fork adapter (`fork.rs`), loopback gateway, Model Context Protocol server for plan tools, and billing roots. |
+| `antigravity/` | The Antigravity host: one agent process per session over the Agent Client Protocol, the loopback gateway that renders and forwards its model requests, plan tools over MCP, and the reader of its step journal, with the saved copy of steps the agent empties (`history/kept.rs`). |
 | `vault_relay.rs`, `vault_relay/` | The vault relay for auth plugins inside a host. |
 | `bridge/` | The window transport hosts report their stored messages over (`shim_v4.rs`: the routes the Pi extension calls and the batch types every host's intake hands the runner), and `shim.rs`: the edit types a view applies to stored messages and deletion of earlier step-protocol journal rows. The current runner adds no journal rows; the `thalamus` schema keeps the tables for retention and rollback, and `move-sessions` recognizes their old rows. |
 | `runner/stand_in.rs` | The in-memory OpenCode 2 host the shared runner's unit tests run on. |
@@ -62,17 +66,17 @@ holds the integration tests, including `real_daemon_e2e.rs` against a real daemo
 ## Where to add code
 
 - **A runner op or capability group**: the op in `runner/`, its name in the host's list
-  in `runner.rs` (`OPS_OPENCODE2`, `GROUPS_OPENCODE2`, `OPS_PI`, `GROUPS_PI`,
-  `OPS_CLAUDE_CODE`, `GROUPS_CLAUDE_CODE`) only once
+  in `runner.rs` (`OPS_*` and `GROUPS_*` for `OPENCODE2`, `PI`, `CLAUDE_CODE` and
+  `ANTIGRAVITY`) only once
   the host serves it end to end, and [docs/harness-llm-runner.md](docs/harness-llm-runner.md).
   The `role.describe` tests pin the exact OpenCode 2 and Pi lists and check selected
   Claude Code operations and capability groups.
-- **Host behaviour**: the host's module (`opencode2*`, `pi_head*`, `claude_code*`) behind
+- **Host behaviour**: the host's module (`opencode2*`, `pi_head*`, `claude_code*`, `antigravity/`) behind
   `runner::host::Host`, with the matching change in its plugin or extension. Keep the
-  runner host-neutral. Each host's `fork.rs` implements the shared fork contract; the
+  runner host-neutral. A host's `fork.rs` implements the shared fork contract; the
   runner keeps the fork records, admission and retention. `runner_assembly.rs` supplies
   the offline content adapters without requiring a live host. `runner_host_boundary.py`
-  checks the runner's non-test Rust module tree for new direct host references.
+  checks the runner crate's non-test modules for references to concrete host modules.
 - **Compaction**: contract rules in `neutral/`, their wiring in `runner/compaction.rs`,
   and the host's entry mapping in `neutral/<host>.rs`.
 - **Stored state**: add the next migration to the owning crate's chain; never edit a
@@ -82,7 +86,7 @@ holds the integration tests, including `real_daemon_e2e.rs` against a real daemo
   support** (management, principal normalization, absence handling, private files,
   SQLite integer conversions, module identity, module ID, common error and clock):
   `thalamus-harness-support`. Shared OpenCode 2 and Pi launch/client helpers: their
-  host-support crates; runner adapters and the Claude Code gateway remain in
+  host-support crates; the Claude Code gateway remains in
   `thalamus-harness-module`.
 - **A public contract change**: its document in `docs/` and its pinned test together,
   for example `tests/llm_runner_vectors.rs`.
@@ -133,15 +137,12 @@ stand-in model. Each needs its pinned version:
 
 - **OpenCode 2.5.1:** `probes/opencode-linux/fetch.sh <folder>` fetches the default
   Linux build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`.
-  Pass `2.6.6`, `2.6.5`, `2.6.4`, `2.6.3`, `2.6.2`, `2.6.1` or `2.6.0` explicitly for validation, or `2.5.0` for an earlier rollback.
+  Pass another version the script lists to validate or roll back to it.
   The two-version request tests also need
   `THALAMUS_OPENCODE2_COMPARE_BIN` pointing to the other version's executable.
-  OpenCode 2.5.0, 2.4.6, 2.4.5, 2.4.4, 2.4.3, 2.4.2 and 2.4.1 are still accepted, and probes that name 2.3.2
-  need it explicitly.
 - **Pi 1.11.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. For the two-release
-  tests, set `PI_ROLLBACK_BIN` to a separate Pi 1.10.0 executable. Hosted heads
-  still accept Pi 1.9.1, 1.9.0, 1.8.0, 1.7.0, 1.6.1 and 1.6.0 as well.
+  tests, set `PI_ROLLBACK_BIN` to a separate Pi 1.10.0 executable.
   The all-sign-in test (`real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials`)
   also needs the four published sign-in packages, staged outside the checkout:
 
@@ -157,13 +158,8 @@ stand-in model. Each needs its pinned version:
 - **Claude Code 2.1.354:** `probes/claude-code-linux/fetch.sh <folder>`; set
   `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`. To run the two-binary resume tests,
   also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.353` and set
-  `THALAMUS_CC_MID_TURN_RESUME_BIN=<rollback-folder>/claude`. Tests that start on
-  2.1.353 use 2.1.352, those on 2.1.352 use 2.1.351, those on 2.1.351 use 2.1.350,
-  those on 2.1.350 use 2.1.349, those on 2.1.349 use 2.1.348, those on 2.1.348 use
-  2.1.347, those on 2.1.347 use 2.1.346, those on 2.1.346 use 2.1.341, those on
-  2.1.341 use 2.1.337, those on 2.1.337 use 2.1.336, those on 2.1.336 use 2.1.335,
-  and those on 2.1.335 use 2.1.332. The rollback from 2.1.335 to 2.1.332 can rewrite
-  the cached conversation prefix once without losing the text added during the turn.
+  `THALAMUS_CC_MID_TURN_RESUME_BIN=<rollback-folder>/claude`. Tests that start on an
+  earlier release resume on the release before it.
   For Windows x64, run `probes/claude-code-windows/fetch.sh download <bundle>`
   on a networked machine, then `probes/claude-code-windows/fetch.sh stage <bundle> <folder>`
   in Git Bash on Windows and set `THALAMUS_CLAUDE_CODE_BIN` to the absolute path of
