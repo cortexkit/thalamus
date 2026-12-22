@@ -1511,11 +1511,9 @@ fn long_output(bytes: usize) -> String {
 }
 
 /// Case 11: long payloads, in two runs. The first calls `echo` with arguments over 2,048
-/// bytes, and the tool answers about 100 KB: more than the module's tool lane takes back
-/// for a tool that doesn't answer in `tool-result/v1` (64 KiB), so the call's result is the
-/// lane's `tool_result_too_large` error. The second's tool answers about 60 KB, which is
-/// stored whole. Both are read in display form with the app limits, and the long call, the
-/// refused result and the stored long result are each read exactly.
+/// bytes and is answered about 100 KB, the second about 60 KB. The runner cuts both
+/// answers to 51,200 bytes before Claude Code stores them. Both are read in display form
+/// with the app limits, and the long call and each stored result are read exactly.
 async fn long_payloads(rig: &Rig, routed: &Routed) -> Case {
     let mut case = Case::open(rig, "11-long-payloads", "cc-pages-long-payloads").await;
     let owner = case.owner();
@@ -1599,7 +1597,7 @@ async fn long_payloads(rig: &Rig, routed: &Routed) -> Case {
     };
     let exact = [
         ("call", ordinal_of(&|entry| entry["mid"] == "msg_long_args")),
-        ("refused-result", ordinal_of(&result_of("toolu_long_args"))),
+        ("longest-result", ordinal_of(&result_of("toolu_long_args"))),
         ("result", ordinal_of(&result_of("toolu_long_output"))),
     ];
     for (name, ordinal) in exact {
@@ -1614,18 +1612,43 @@ async fn long_payloads(rig: &Rig, routed: &Routed) -> Case {
             .await;
         }
     }
-    let refused = case
-        .kept("session-read-exact-refused-result.json")
-        .to_string();
-    case.expect(
-        refused.contains("tool_result_too_large"),
-        "the 100 KB output wasn't refused as too large",
-    );
-    let stored = case.kept("session-read-exact-result.json").to_string();
-    case.expect(
-        stored.contains("line 00001") && stored.len() > 60_000,
-        "the 60 KB output wasn't stored whole",
-    );
+    for (name, bytes, id) in [
+        ("longest-result", 100_000, "toolu_long_args"),
+        ("result", 60_000, "toolu_long_output"),
+    ] {
+        let rows = case.entries_of(&format!("session-read-exact-{name}.json"));
+        let block = rows[0]["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|part| part["tool_use_id"] == id)
+            .unwrap_or_else(|| panic!("{name}: no stored result for {id}"));
+        let stored = match &block["content"] {
+            Value::String(text) => text.clone(),
+            parts => parts
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| part["text"].as_str())
+                .collect(),
+        };
+        // Each line is 55 bytes, so 930 whole lines fit.
+        let original = long_output(bytes);
+        let (kept, left_out) = original.split_at(930 * 55);
+        let note = format!(
+            "[The runner cut this result: {} more lines ({} bytes) were left out.]",
+            left_out.lines().count(),
+            left_out.len()
+        );
+        case.expect(
+            stored == format!("{kept}{note}") && block["is_error"] != true,
+            format!(
+                "{name}: {} bytes were stored, tail {:?}",
+                stored.len(),
+                stored.get(stored.len().saturating_sub(105)..)
+            ),
+        );
+    }
     case
 }
 

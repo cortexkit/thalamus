@@ -48,11 +48,28 @@ impl Opencode2Host {
         }
     }
 
+    /// Drain the attached server when the model catalog it was launched with is no longer
+    /// trusted. The trust file can change at any time, so the watcher asks on every pass.
+    fn drain_if_untrusted(&self) {
+        let why = self
+            .program
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|record| self.compat().untrusted(record));
+        if let Some(why) = why {
+            self.begin_drain_with_reason(why);
+        }
+    }
+
     pub(super) async fn maybe_replace_drained(&self) -> bool {
         let Some(runner) = self.runner.get().and_then(Weak::upgrade) else {
             return false;
         };
         let holder_id = self.role.holder_id();
+        if runner.host_drain_deadline(holder_id).is_none() {
+            self.drain_if_untrusted();
+        }
         let Some(deadline) = runner.host_drain_deadline(holder_id) else {
             return false;
         };
@@ -79,9 +96,11 @@ impl Opencode2Host {
         if bound {
             // The ordinary interrupt reaches the attached server and must therefore run
             // outside the server lock, before asking its holder to stop the process.
-            let _ =
-                tokio::time::timeout(self.stop_within(), runner.interrupt_host_drain(holder_id))
-                    .await;
+            let _ = tokio::time::timeout(
+                crate::runner::CALLS_SETTLE_WITHIN + self.stop_within(),
+                runner.interrupt_host_drain(holder_id),
+            )
+            .await;
         }
         let mut server = self.server.lock().await;
         if !server.as_ref().is_some_and(|current| {

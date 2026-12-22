@@ -1,7 +1,9 @@
-//! Admission and settlement of plan tools during a daemon-wide shutdown.
+//! Admission and settlement of plan tools during a daemon-wide shutdown, and of one
+//! session's plan tools before its host is stopped to be replaced.
 
 use super::Runner;
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -58,21 +60,42 @@ pub(super) struct Calls {
     state: Mutex<State>,
     changed: Notify,
     unanswered: watch::Sender<Unanswered>,
+    /// Sessions whose host is about to be stopped, by reference, with the time until which
+    /// that host can still record an answer. They start no call.
+    stopping: watch::Sender<HashMap<String, Instant>>,
 }
 
 impl Calls {
     /// Take a place in the drain's wait set, or refuse to dispatch. The caller does
     /// this inside the write that records a keyed dispatch, before inserting the call.
-    pub(super) fn admit(self: &Arc<Self>) -> Option<Dispatch> {
+    /// `session` is the calling session's reference; a call without one belongs to a host
+    /// that records no calls.
+    pub(super) fn admit(self: &Arc<Self>, session: Option<&str>) -> Option<Dispatch> {
         let mut state = self.state.lock().unwrap();
-        if state.fenced {
+        if state.fenced
+            || session.is_some_and(|session| self.stopping.borrow().contains_key(session))
+        {
             return None;
         }
         state.active += 1;
         Some(Dispatch {
             calls: self.clone(),
+            session: session.map(str::to_owned),
             settled: None,
         })
+    }
+
+    /// Refuse session `session`'s new calls, and answer those still waiting as unknown,
+    /// until the returned guard is dropped. Their host has until `deadline` to record the
+    /// answers.
+    pub(super) fn stop_session(self: &Arc<Self>, session: &str, deadline: Instant) -> StoppedCalls {
+        self.stopping.send_modify(|stopping| {
+            stopping.insert(session.to_owned(), deadline);
+        });
+        StoppedCalls {
+            calls: self.clone(),
+            session: session.to_owned(),
+        }
     }
 
     pub(super) fn fenced(&self) -> bool {
@@ -101,6 +124,21 @@ impl Calls {
     }
 }
 
+/// A session that starts no call for now ([`Calls::stop_session`]).
+#[must_use]
+pub(super) struct StoppedCalls {
+    calls: Arc<Calls>,
+    session: String,
+}
+
+impl Drop for StoppedCalls {
+    fn drop(&mut self) {
+        self.calls
+            .stopping
+            .send_if_modified(|stopping| stopping.remove(&self.session).is_some());
+    }
+}
+
 #[derive(Debug)]
 enum Settlement {
     Finished,
@@ -111,6 +149,7 @@ enum Settlement {
 /// a known result leaves the call for the existing restart-cut policy to seal.
 pub(crate) struct Dispatch {
     calls: Arc<Calls>,
+    session: Option<String>,
     settled: Option<Settlement>,
 }
 
@@ -121,7 +160,32 @@ impl Dispatch {
         self.calls.state.lock().unwrap().accepting
     }
 
+    /// Wait until this call must be answered as unknown because its host is about to end,
+    /// and return the time until which that host can still record the answer.
     pub(crate) async fn shutdown_result(&self) -> Option<Instant> {
+        tokio::select! {
+            deadline = self.daemon_shutdown_result() => deadline,
+            deadline = self.host_stop_result() => Some(deadline),
+        }
+    }
+
+    async fn host_stop_result(&self) -> Instant {
+        let Some(session) = &self.session else {
+            return std::future::pending().await;
+        };
+        let mut stopping = self.calls.stopping.subscribe();
+        let deadline = stopping
+            .wait_for(|stopping| stopping.contains_key(session))
+            .await
+            .ok()
+            .and_then(|stopping| stopping.get(session).copied());
+        match deadline {
+            Some(deadline) => deadline,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn daemon_shutdown_result(&self) -> Option<Instant> {
         let mut unanswered = self.calls.unanswered.subscribe();
         let state = unanswered
             .wait_for(|state| !matches!(state, Unanswered::Waiting))
@@ -244,6 +308,6 @@ impl Runner {
     /// Legacy hosts may call without a durable key. They have no dispatch record to
     /// write, but their provider calls share the same admission and wait set.
     pub(crate) fn admit_unkeyed_call(&self) -> Option<Dispatch> {
-        self.shutdown_tools.admit()
+        self.shutdown_tools.admit(None)
     }
 }

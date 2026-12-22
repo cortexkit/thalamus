@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type {
   HostContext,
@@ -12,6 +15,7 @@ import { DELIVERY_KEY, createClient, createThalamus, registryKey, restartTrigger
 import type { RoutingAccessor } from "../routing.ts";
 import { installRouting } from "../routing.ts";
 import type { ModuleCall } from "../wire.ts";
+import { TRUST_ENV, TRUST_ID_ENV } from "../catalog-trust.ts";
 import { fake, offeredEvent } from "./fakes.ts";
 import type { Recorded } from "./fakes.ts";
 
@@ -343,6 +347,36 @@ test("a module that failed refuses with its own code, never as a session it does
   });
   await assert.rejects(createThalamus({ call: offering.call }).context(context(), request({ sessionID: "ses_1", tools: { board: {} } })),
     { code: "shim_unavailable" });
+});
+
+test("a server started on a withdrawn model list sends nothing and tells the module why", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "catalog-trust-"));
+  const path = join(folder, "trust.json");
+  const state = (state: string) => writeFileSync(path, JSON.stringify({ format: "cortexkit-catalog-trust/v1", state, id: "a" }));
+  process.env[TRUST_ENV] = path;
+  process.env[TRUST_ID_ENV] = "a";
+  t.after(() => {
+    delete process.env[TRUST_ENV];
+    delete process.env[TRUST_ID_ENV];
+    rmSync(folder, { recursive: true });
+  });
+  const send = () => fake<object>({ sessionID: "ses_1", request: new Request("https://provider.invalid/", { method: "POST", body: "{}" }) });
+  const step = () => request({ sessionID: "ses_1", tools: { board: {} } });
+
+  state("verified");
+  const trusted = context();
+  await Promise.all(setupWith(trusted, () => module({ "/oc2/surface": plan }).call));
+  await trusted.hooks.get("context")!(step());
+  await trusted.hooks.get("http.request")!(send());
+
+  // Each server reads the file for itself, so a new one sees the change at once.
+  state("withdrawn");
+  const endpoint = module({ "/oc2/surface": plan, "/oc2/step/refused": {} });
+  const ctx = context();
+  await Promise.all(setupWith(ctx, () => endpoint.call));
+  await assert.rejects(async () => ctx.hooks.get("context")!(step()), { code: "catalog_withdrawn" });
+  assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").map((c) => c.body.reason), ["catalog_withdrawn"]);
+  await assert.rejects(async () => ctx.hooks.get("http.request")!(send()), { code: "catalog_withdrawn" });
 });
 
 test("a busy module is asked again while the request's wait lasts", async () => {

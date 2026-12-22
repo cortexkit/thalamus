@@ -37,7 +37,23 @@ const ROUTING = "/oc2/routing";
 // `account_selection_refused` (routing code `account_selection_unavailable`) with
 // `retry_after_secs`, and asks again after that long, instead of getting `null` and
 // sending on a login of its own.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string; step?: string };
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string; step?: string; request_id?: string; after?: string; exhausted?: unknown };
+
+function requestId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= 256;
+}
+
+function reportFields(report: unknown): unknown {
+  if (!report || typeof report !== "object" || Array.isArray(report)) return report;
+  if (!("request_id" in report || "started_at_ms" in report || "observed_at_ms" in report)) return report;
+  const fields: Record<string, unknown> = { ...report };
+  if (!requestId(fields.request_id)) delete fields.request_id;
+  for (const key of ["started_at_ms", "observed_at_ms"]) {
+    const value = fields[key];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) delete fields[key];
+  }
+  return fields;
+}
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -227,7 +243,7 @@ export function installRouting(call: ModuleCall) {
   function send(sessionId: string, report: unknown) {
     const sequence = (sequences.get(sessionId) ?? 0) + 1;
     sequences.set(sessionId, sequence);
-    return call(ROUTING, { session_id: sessionId, op: "report", sequence, report });
+    return call(ROUTING, { session_id: sessionId, op: "report", sequence, report: reportFields(report) });
   }
   function deliver(sessionId: string, touch: Touch) {
     touch.failed = false;
@@ -250,7 +266,14 @@ export function installRouting(call: ModuleCall) {
           if (request?.hold_wait_max_s !== undefined) body.hold_wait_max_s = request.hold_wait_max_s;
           if (typeof request?.warm_credential === "string" && request.warm_credential) body.warm_credential = request.warm_credential;
           if (request?.candidates !== undefined) body.candidates = request.candidates;
-          if (request?.mode === "continue") body.mode = "continue";
+          if (requestId(request?.request_id)) body.account_request_id = request.request_id;
+          if (request?.mode === "continue") {
+            body.mode = "continue";
+            if (requestId(request.after)) body.after = request.after;
+            if (request.exhausted && typeof request.exhausted === "object" && !Array.isArray(request.exhausted)) {
+              body.exhausted = reportFields(request.exhausted);
+            }
+          }
           const asks = request?.refusals === true;
           if (asks) body.refusals = true;
           if (request?.waits_for_capacity === true) body.waits_for_capacity = true;

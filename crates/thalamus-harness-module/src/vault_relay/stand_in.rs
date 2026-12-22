@@ -118,7 +118,70 @@ pub(crate) struct StandIn {
     unreachable: AtomicBool,
 }
 
+/// The account [`receipt`] and [`USAGE`] name.
+pub(crate) const ACCOUNT: &str = "00000000-0000-4000-8000-000000000000";
+
 impl StandIn {
+    /// Answers `credential.get_scoped` for `credential` with `token`, as the listing's
+    /// account [`ACCOUNT`].
+    pub(crate) fn serve_account(&self, credential: &str, token: &str) {
+        let mut listing = self.listing.lock().unwrap();
+        let mut body: serde_json::Value = serde_json::from_str(&listing).unwrap();
+        let row = body["result"]["credentials"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["id"] == credential)
+            .unwrap();
+        row["account_id"] = serde_json::json!(ACCOUNT);
+        if credential == "chatgpt:openai" {
+            row["categories"] = serde_json::json!(["llm-provider", "openai-native"]);
+        }
+        let record_version = row["record_version"].as_u64().unwrap();
+        *listing = body.to_string();
+        self.receipts.lock().unwrap().insert(
+            credential.to_owned(),
+            serde_json::json!({"result": {
+                "account_id": ACCOUNT, "credential_id": credential,
+                "expires_at_ms": 4_000_000_000_000_u64, "payload": token.as_bytes(),
+                "record_version": record_version,
+            }})
+            .to_string(),
+        );
+    }
+
+    /// Gives the Claude and ChatGPT accounts a usage reading taken now, with room left.
+    pub(crate) fn refresh_usage(&self) {
+        let mut usage = self.usage.lock().unwrap();
+        let mut body: serde_json::Value = serde_json::from_str(&usage).unwrap();
+        let now = jiff::Timestamp::now();
+        let reset = (now + jiff::SignedDuration::from_secs(14_400)).to_string();
+        for row in body["result"].as_array_mut().unwrap() {
+            if row.get("usage").is_some() {
+                row["fetchedAt"] = serde_json::json!(now.to_string());
+            }
+            let is_anthropic = row["provider"] == "claude" && row["account"] == ACCOUNT;
+            if row["credentialRef"] == "chatgpt:openai" || is_anthropic {
+                row["usage"] = serde_json::json!({
+                    "primary": {"usedPercent": 1, "windowMinutes": 300, "resetsAt": reset},
+                    "secondary": {"usedPercent": 1, "windowMinutes": 10080, "resetsAt": reset},
+                });
+            }
+        }
+        *usage = body.to_string();
+    }
+
+    /// A ChatGPT access token that names [`ACCOUNT`] and has no real signature.
+    pub(crate) fn chatgpt_token() -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let claims =
+            serde_json::json!({"https://api.openai.com/auth": {"chatgpt_account_id": ACCOUNT}});
+        format!(
+            "e30.{}.fixture-not-a-signature",
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        )
+    }
+
     pub(crate) fn new() -> std::sync::Arc<Self> {
         let receipts = ROWS
             .iter()

@@ -48,6 +48,7 @@ mod mid_turn_samples;
 #[cfg(unix)]
 mod not_delivered;
 mod notices;
+mod ordered_pace;
 pub(super) mod pages;
 mod parity;
 mod payer_refusal_sample;
@@ -2238,7 +2239,7 @@ async fn real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on() {
         "2.1.330" => OUTPUT_CAP_CONTINUATION.to_owned(),
         "2.1.331" | "2.1.332" | "2.1.335" | "2.1.336" | "2.1.337" | "2.1.341" | "2.1.346"
         | "2.1.347" | "2.1.348" | "2.1.349" | "2.1.350" | "2.1.351" | "2.1.352" | "2.1.353"
-        | "2.1.354" => {
+        | "2.1.354" | "2.1.355" => {
             format!("<system-reminder>\n{OUTPUT_CAP_CONTINUATION}\n</system-reminder>")
         }
         version => panic!("no cap continuation expectation for {version}"),

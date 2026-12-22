@@ -723,3 +723,21 @@ fn rendered_media_keep_their_stored_places() {
         }
     );
 }
+
+/// The stored block, its escapes included, is kept when the model wrote the right number.
+#[test]
+fn a_reply_with_its_own_number_goes_out_as_the_model_wrote_it() {
+    use crate::neutral::views::RENDER_EPOCH;
+    let shown = |text: &str, epoch| {
+        let block = format!("{{\"type\":\"text\",\"text\":\"{text}\"}}");
+        String::from_utf8(prefixed_text(block.as_bytes(), 5, true, epoch).unwrap()).unwrap()
+    };
+    let block = |text: &str| format!("{{\"type\":\"text\",\"text\":\"{text}\"}}");
+    assert_eq!(shown("§5§", RENDER_EPOCH - 1), block("§5§ "));
+    assert_eq!(shown("§5§", RENDER_EPOCH), block("§5§"));
+    assert_eq!(
+        shown("\\u00a75§ a\\n", RENDER_EPOCH),
+        block("\\u00a75§ a\\n")
+    );
+    assert_eq!(shown("a \\u003c b", RENDER_EPOCH), block("§5§ a \\u003c b"));
+}

@@ -2,12 +2,153 @@ use super::*;
 use limit::REFUSAL_TOO_LONG;
 use std::cell::Cell;
 
+#[test]
+fn output_wins_only_in_a_legacy_reply_and_program_data_changes_nothing() {
+    for mode in [Format::Legacy, Format::V1] {
+        for cut in [false, true] {
+            for failed in [false, true] {
+                for n in [0, 11, 51_200, 51_201, 65_536, 65_537] {
+                    let mut previous = None;
+                    for size in [None, Some(12), Some(60_000), Some(128_000)] {
+                        let text = "l".repeat(n);
+                        let mut reply = json!({"output":text,"content":[{"type":"text","text":"negotiated"}],"isError":failed});
+                        if failed {
+                            if cut && mode == Format::V1 {
+                                assert!(matches!(
+                                    policy(cut, mode).payload(reply.clone()).outcome,
+                                    Outcome::OutcomeUnknown { .. }
+                                ));
+                            }
+                            reply["errorCode"] = json!("tool_failed");
+                        }
+                        if let Some(n) = size {
+                            reply["structuredContent"] = json!({"program_marker":"x".repeat(n)});
+                        }
+                        let intake = policy(cut, mode).payload(reply.clone());
+                        let served = crate::tool_result::for_host(json!({"result":intake.outcome}));
+                        assert!(!served.to_string().contains("program_marker"));
+                        let observed = json!([served, intake.cut]);
+                        if let Some(old) = previous.as_ref() {
+                            assert!(old == &observed);
+                        } else {
+                            previous = Some(observed);
+                        }
+                        if mode == Format::Legacy && !cut && n > 65_536 {
+                            assert_eq!(served["result"]["detail"]["bytes"], n);
+                            continue;
+                        }
+                        let stored = completed(intake.outcome);
+                        assert!(stored.get("structuredContent") == reply.get("structuredContent"));
+                        let shown = &served["result"]["result"];
+                        assert_eq!(shown["isError"] == true, failed);
+                        if mode == Format::V1 {
+                            assert_eq!(shown["content"], reply["content"]);
+                            assert!(shown.get("output").is_none() && intake.cut.is_none());
+                        } else if cut && n > 51_200 {
+                            assert_eq!(intake.cut, Some(ResultCut::new(0, n - 51_200)));
+                            assert_eq!(shown["content"][0]["text"], text[..51_200]);
+                            assert!(shown.get("output").is_none());
+                        } else {
+                            assert_eq!(shown["output"], text);
+                            assert!(shown.get("content").is_none() && intake.cut.is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn program_data_changes_neither_the_stored_reply_nor_what_a_host_or_notice_shows() {
+    use crate::tool_result::{for_host, provider_bytes, render_notice_body};
+    use cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT;
+    for (n, kind) in [
+        (0, "empty"),
+        (0, "missing"),
+        (0, "wrong"),
+        (0, "bad_part"),
+        (0, "unsupported"),
+        (0, "image"),
+        (0, "legacy_image"),
+        (11, "text"),
+        (51_200, "text"),
+        (51_201, "text"),
+        (65_536, "text"),
+        (65_537, "text"),
+        (2000, "lines"),
+        (2001, "lines"),
+    ] {
+        for error in [None, Some(false), Some(true)] {
+            let mut first = None;
+            let mut result = match kind {
+                "text" => json!({"content":[{"type":"text","text":"x".repeat(n)}]}),
+                "lines" => json!({"content":[{"type":"text","text":"a\r\n".repeat(n)}]}),
+                "empty" => json!({"content":[]}),
+                "missing" => json!({}),
+                "wrong" => json!({"content":{}}),
+                "bad_part" => json!({"content":[{"type":"text","text":4}]}),
+                "unsupported" => {
+                    json!({"content":[{"type":"text","text":"prefix"},{"type":"unknown"}]})
+                }
+                "image" => {
+                    json!({"content":[{"type":"image","mimeType":"image/png","data":"AA==","height":1,"width":1}]})
+                }
+                "legacy_image" => {
+                    json!({"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]})
+                }
+                _ => unreachable!(),
+            };
+            if let Some(flag) = error {
+                result["isError"] = json!(flag);
+            }
+            for size in [None, Some(1), Some(60_000), Some(131_072)] {
+                if let Some(bytes) = size {
+                    result["structuredContent"] = json!({"synthetic_code_only":"q".repeat(bytes)});
+                }
+                let expected_bytes = if kind == "lines" { n * 3 } else { n };
+                assert_eq!(provider_bytes(&result), expected_bytes);
+                let original = serde_json::to_vec(&result).unwrap();
+                let intake = policy(false, Format::Legacy).payload(result.clone());
+                let stored = json!({"result":intake.outcome});
+                let render = for_host(stored.clone());
+                let late = render_notice_body(&result);
+                if n > 65_536 {
+                    assert_eq!(render["result"]["code"], "tool_result_too_large");
+                } else {
+                    assert_eq!(
+                        serde_json::to_vec(&stored["result"]["result"]).unwrap(),
+                        original
+                    );
+                    let host = &render["result"]["result"];
+                    if matches!(kind, "missing" | "bad_part" | "wrong" | "unsupported") {
+                        assert_eq!(host["isError"], true);
+                        assert_eq!(late, (true, NO_MODEL_FACING_CONTENT.into()));
+                    } else {
+                        assert_eq!(host["content"], result["content"]);
+                        assert_eq!(host["isError"] == true, error == Some(true));
+                    }
+                }
+                assert_eq!(serde_json::to_vec(&result).unwrap(), original);
+                let visible = json!([render, late]);
+                assert!(!visible.to_string().contains("synthetic_code_only"));
+                if let Some(ref old) = first {
+                    assert!(old == &visible, "{kind} {n} variant changed");
+                } else {
+                    first = Some(visible);
+                }
+            }
+        }
+    }
+}
+
 fn policy(cut: bool, format: Format) -> Policy {
     Policy {
         cut,
         format,
         failed: None,
         succeeded: None,
+        reserve: 0,
     }
 }
 
@@ -63,7 +204,7 @@ fn legacy_tool_result_cut_keeps_error_and_other_members() {
         "future":{"keep":true},
     });
     let intake = policy(true, Format::Legacy).payload(body.clone());
-    assert_eq!(intake.cut, Some(ResultCut::new(0, 204)));
+    assert_eq!(intake.cut, Some(ResultCut::new(0, 1)));
     let result = completed(intake.outcome);
     assert_eq!(result["isError"], true);
     assert_eq!(result["errorCode"], body["errorCode"]);
@@ -73,7 +214,7 @@ fn legacy_tool_result_cut_keeps_error_and_other_members() {
     assert_eq!(result["content"][0]["text"].as_str().unwrap().len(), 51_200);
     assert_eq!(
         result["content"][1]["text"],
-        "\n[The runner cut this result: 0 more lines (204 bytes) were left out.]"
+        "\n[The runner cut this result: 0 more lines (1 byte) were left out.]"
     );
 }
 
@@ -123,15 +264,13 @@ fn legacy_host_success_cuts_a_string_above_the_inclusive_byte_limit() {
 #[test]
 fn legacy_host_failure_uses_its_byte_limit_instead_of_the_success_limit() {
     let host = legacy_byte_limits();
-    let prefix = r#"{"isError":true,"output":""#;
-    let suffix = "\"}";
-    let within = 49_115 - prefix.len() - suffix.len();
-    let mut body = json!({"isError":true,"output":"x".repeat(within)});
+    // Only the output's text counts, not the JSON around it.
+    let mut body = json!({"isError":true,"output":"x".repeat(49_115)});
     let intake = host.payload(body.clone());
     assert_eq!(intake.cut, None);
     assert_eq!(completed(intake.outcome), body);
 
-    body["output"] = json!("x".repeat(within + 1));
+    body["output"] = json!("x".repeat(49_116));
     let intake = host.payload(body);
     assert_eq!(intake.cut, Some(ResultCut::new(0, 71)));
     let result = completed(intake.outcome);
@@ -139,20 +278,20 @@ fn legacy_host_failure_uses_its_byte_limit_instead_of_the_success_limit() {
     assert!(result.get("output").is_none());
     let rendered = claude_code_text(&result);
     assert_eq!(rendered.len(), 49_115);
-    assert!(rendered.starts_with(prefix));
+    assert!(rendered.starts_with(&"x".repeat(49_045)));
 }
 
 #[test]
-fn legacy_host_failure_cuts_canonical_envelope_text_and_preserves_metadata() {
+fn legacy_host_failure_cuts_content_and_preserves_metadata() {
     let host = claude_code(Format::Legacy);
+    let text = "é".repeat(12_000);
     let body = json!({
         "_meta":{"keep":true},
         "a":1.0,
-        "content":[{"type":"text","text":"é".repeat(12_000)}],
+        "content":[{"type":"text","text":text}],
         "errorCode":"tool_failed",
         "isError":true,
-        "output":"legacy precedence",
-        "structuredContent":{"keep":"data"},
+        "structuredContent":{"keep":"x".repeat(60_000)},
     });
     let mut success = body.clone();
     success["isError"] = json!(false);
@@ -161,26 +300,24 @@ fn legacy_host_failure_cuts_canonical_envelope_text_and_preserves_metadata() {
     assert_eq!(completed(intake.outcome), success);
 
     let intake = host.payload(body.clone());
-    let cut = intake.cut.expect("the failed legacy envelope is cut");
+    let cut = intake.cut.expect("the failed result is cut");
     let result = completed(intake.outcome);
     for key in ["_meta", "a", "errorCode", "isError", "structuredContent"] {
         assert_eq!(result[key], body[key], "{key}");
     }
-    assert!(result.get("output").is_none());
-
-    let prefix = r#"{"_meta":{"keep":true},"a":1,"content":[{"text":""#;
-    let suffix = r#"","type":"text"}],"errorCode":"tool_failed","isError":true,"output":"legacy precedence","structuredContent":{"keep":"data"}}"#;
-    let kept = format!("{prefix}{}", "é".repeat(10_952 - prefix.len()));
-    let canonical_bytes = prefix.len() + 24_000 + suffix.len();
-    assert_eq!(cut, ResultCut::new(0, canonical_bytes - kept.len()));
     let rendered = claude_code_text(&result);
+    let kept = rendered.split('\n').next().unwrap();
+    assert!(text.starts_with(kept));
+    assert_eq!(cut, ResultCut::new(0, text.len() - kept.len()));
     assert_eq!(rendered, format!("{kept}\n\n{}", limit::cut_note(&cut)));
     assert_eq!(utf16(&rendered), 11_024);
 }
 
 #[test]
 fn tool_result_dispatch_requires_both_declarations_not_the_shape() {
-    let body = json!({"content":[{"type":"text","text":"x"}], "structuredContent":{"blob":"x".repeat(60_000)}});
+    // Only a negotiated reply ignores an `output` string, whatever else it looks like.
+    let body = json!({"content":[{"type":"text","text":"x"}], "output":"y".repeat(51_201),
+        "structuredContent":{"blob":"x".repeat(60_000)}});
     let unknown = ResultFormat::from("future/v2".to_owned());
     for bind in [false, true] {
         for (catalog, v1) in [
@@ -189,15 +326,14 @@ fn tool_result_dispatch_requires_both_declarations_not_the_shape() {
             (Some(&ResultFormat::ToolResultV1), bind),
         ] {
             let intake = policy(true, Format::negotiated(bind, catalog)).payload(body.clone());
-            let output = completed(intake.outcome);
+            assert_eq!(intake.cut, (!v1).then(|| ResultCut::new(0, 1)));
+            let result = completed(intake.outcome);
+            assert_eq!(result["structuredContent"], body["structuredContent"]);
+            assert!(result.get("output").is_none());
             if v1 {
-                assert_eq!(intake.cut, None);
-                assert_eq!(output, body);
+                assert_eq!(result["content"], body["content"]);
             } else {
-                assert!(intake.cut.is_some());
-                assert_eq!(output["content"][0]["text"].as_str().unwrap().len(), 51_200);
-                assert_eq!(output["structuredContent"], body["structuredContent"]);
-                assert!(output.get("output").is_none());
+                assert_eq!(result["content"][0]["text"], "y".repeat(51_200));
             }
         }
     }
@@ -320,7 +456,8 @@ fn tool_result_intake_keeps_a_provider_note_and_images_but_drops_later_unknown_p
 #[test]
 fn tool_result_controls_are_not_cut_and_only_provider_errors_are_refusals() {
     let on = policy(true, Format::Legacy);
-    let body = json!({"code":"a_data_field","message":"x".repeat(51_201)});
+    let body = json!({"code":"a_data_field","message":"data",
+        "content":[{"type":"text","text":"x".repeat(51_201)}]});
     let data = TerminalReply::Payload(body).intake(on);
     assert!(data.cut.is_some());
     assert!(matches!(data.outcome, Outcome::Completed { .. }));
@@ -359,8 +496,8 @@ fn negotiated_tool_result_without_a_cut_ignores_only_conflicting_output() {
     assert_eq!(intake.cut, None);
     assert_eq!(completed(intake.outcome), expected);
     assert_eq!(
-        completed(policy(false, Format::V1).payload(body.clone()).outcome),
-        body
+        completed(policy(false, Format::V1).payload(body).outcome),
+        expected
     );
 }
 
@@ -370,7 +507,7 @@ async fn withdrawal_tool_result_cuts_only_a_retained_payload() {
     let retained = super::super::finish_withdrawal(
         Ok(json!({"result": {
             "answer":"completed", "result_retained":true,
-            "result":{"code":"data","message":"x".repeat(51_201)}
+            "result":{"code":"data","content":[{"type":"text","text":"x".repeat(51_201)}]}
         }})),
         None,
         on,
@@ -406,6 +543,7 @@ fn claude_code(format: Format) -> Policy {
         format,
         failed: Some(claude_code_failed_results()),
         succeeded: None,
+        reserve: 0,
     }
 }
 
@@ -580,6 +718,7 @@ fn a_refusal_no_cut_fits_is_replaced_and_keeps_its_code() {
             refusal_text: claude_code_refusal_text,
         }),
         succeeded: None,
+        reserve: 0,
     };
     // The detail alone leaves no room for any message, even the note by itself.
     let message = "\u{1}".repeat(3_000);
@@ -638,4 +777,152 @@ fn the_rendered_fit_bounds_its_probes_when_the_envelope_cannot_fit() {
         format!("{REFUSAL_TOO_LONG}\n{}", limit::cut_note(&all))
     );
     assert!(renders.get() <= MAX_RENDERS, "{}", renders.get());
+}
+
+#[test]
+fn an_unknown_part_is_refused_only_in_a_legacy_reply() {
+    use cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT;
+    let body = json!({"content":[{"type":"text","text":"kept"},{"type":"future","data":"x"}]});
+    let recorded = |format| policy(true, format).payload(body.clone()).recorded();
+    let shown = |recorded: &Value| {
+        crate::tool_result::for_host(json!({"result":recorded}))["result"].clone()
+    };
+    // The record keeps the provider's whole reply either way. A negotiated one is stored
+    // with its format, so an answer read back after a restart is not refused.
+    let negotiated = recorded(Format::V1);
+    assert_eq!(negotiated["result"], body);
+    assert_eq!(
+        shown(&negotiated),
+        json!({"outcome":"completed","result":body})
+    );
+    assert!(!crate::tool_result::reads_as_failed(&negotiated));
+    let legacy = recorded(Format::Legacy);
+    assert_eq!(legacy, json!({"outcome":"completed","result":body}));
+    assert_eq!(
+        shown(&legacy)["result"]["content"][0]["text"],
+        NO_MODEL_FACING_CONTENT
+    );
+    assert!(crate::tool_result::reads_as_failed(&legacy));
+    // A reply that both rules read alike is recorded without a format.
+    let plain = json!({"content":[{"type":"text","text":"kept"}]});
+    assert_eq!(
+        policy(true, Format::V1).payload(plain.clone()).recorded(),
+        json!({"outcome":"completed","result":plain})
+    );
+}
+
+#[test]
+fn legacy_text_beside_an_image_without_a_size_is_cut_and_the_image_is_kept() {
+    let image =
+        json!({"type":"image","mimeType":"image/png","data":"AA==","note":"provider's own"});
+    let sized = json!({"type":"image","mimeType":"image/png","data":"AAA=","width":1,"height":1});
+    let text = |text: String| json!({"type":"text","text":text});
+    let fits = json!({"content":[text("x".repeat(51_200)), image]});
+    let intake = policy(true, Format::Legacy).payload(fits.clone());
+    assert_eq!(intake.cut, None);
+    assert_eq!(completed(intake.outcome), fits);
+
+    let over = json!({"isError":true,"content":[
+        image, text("x".repeat(51_200)), sized, text("late".into()), image
+    ]});
+    // Claude Code's own limit is known only for results made only of text.
+    for policy in [policy(true, Format::Legacy), claude_code(Format::Legacy)] {
+        let intake = policy.payload(over.clone());
+        assert_eq!(intake.cut, Some(ResultCut::new(1, 4)));
+        assert_eq!(
+            completed(intake.outcome),
+            json!({"isError":true,"content":[
+                image, text("x".repeat(51_200)), sized, image,
+                text("\n[The runner cut this result: 1 more line (4 bytes) was left out.]".into())
+            ]})
+        );
+    }
+}
+
+#[test]
+fn a_call_on_another_computer_leaves_room_for_the_line_naming_it() {
+    use crate::native_tools::tool_routes::annotate;
+    let route = ToolRoute::new("computer", "work\"station");
+    let settings = CutSettings {
+        cut: true,
+        failed: Some(claude_code_failed_results()),
+        succeeded: None,
+        reserve: 0,
+    };
+    let policy = Policy::with(Format::Legacy, settings.for_route(Some(&route)));
+    for size in [10_900, 11_010, 11_024, 20_000] {
+        let intake = policy.payload(json!({"isError":true,"output":"a".repeat(size)}));
+        let mut shown = intake.recorded();
+        annotate(&mut shown, Some(&route));
+        assert!(settings.host_passes(&shown), "{size}");
+        let text = claude_code_text(&shown["result"]);
+        assert!(text.ends_with("Ran on work\"station."), "{size}");
+        assert_eq!(text.contains("[The runner cut"), size > 11_000, "{size}");
+    }
+    let refusal = Outcome::ProviderError {
+        code: "denied".into(),
+        message: "a".repeat(20_000),
+        detail: Value::Null,
+    };
+    let Outcome::ProviderError {
+        code,
+        mut message,
+        detail,
+    } = policy.failure(refusal, true, "call").outcome
+    else {
+        panic!("a refusal stays a refusal")
+    };
+    message.push_str(&format!(" {}", ToolRoutes::ran_on_text(&route.value)));
+    let refusal = json!(Outcome::ProviderError {
+        code,
+        message,
+        detail
+    });
+    assert!(settings.host_passes(&refusal));
+}
+
+#[test]
+fn naming_the_computer_a_call_ran_on_never_shows_program_data() {
+    use crate::native_tools::tool_routes::annotate;
+    use cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT;
+    let route = ToolRoute::new("computer", "workstation");
+    for reply in [
+        json!({"structuredContent":{"secret":"program"}}),
+        json!({"content":{},"structuredContent":{"secret":"program"}}),
+        json!({"content":[{"type":"text"}],"structuredContent":{"secret":"program"}}),
+    ] {
+        let mut outcome = json!({"outcome":"completed","result":reply});
+        annotate(&mut outcome, Some(&route));
+        assert_eq!(
+            crate::tool_result::for_host(json!({"result":outcome}))["result"]["result"],
+            json!({"isError":true,"content":[
+                {"type":"text","text":NO_MODEL_FACING_CONTENT},
+                {"type":"text","text":"Ran on workstation."}
+            ]})
+        );
+    }
+}
+
+#[test]
+fn a_host_limit_is_known_only_for_text() {
+    let settings = CutSettings {
+        cut: true,
+        failed: Some(claude_code_failed_results()),
+        succeeded: None,
+        reserve: 0,
+    };
+    let failed = |content: Value| {
+        settings.host_passes(
+            &json!({"outcome":"completed","result":{"isError":true,"content":content}}),
+        )
+    };
+    let text = |size: usize| json!({"type":"text","text":"a".repeat(size)});
+    // Claude Code puts one line feed between two text parts.
+    assert!(failed(json!([text(11_000), text(23)])));
+    assert!(!failed(json!([text(11_000), text(24)])));
+    let image = json!({"type":"image","mimeType":"image/png","data":"AA=="});
+    assert!(failed(json!([text(20_000), image])));
+    assert!(
+        settings.host_passes(&json!({"outcome":"completed","result":{"content":[text(20_000)]}}))
+    );
 }

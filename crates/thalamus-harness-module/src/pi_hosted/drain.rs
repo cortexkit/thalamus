@@ -36,6 +36,10 @@ impl Settings {
     pub(in crate::pi_hosted) fn new(runner: Weak<Runner>, max: Duration) -> Self {
         Self { runner, max }
     }
+
+    pub(in crate::pi_hosted) fn max(&self) -> Duration {
+        self.max
+    }
 }
 
 /// Install the admission hold before the supervisor task can race the first recovery pass.
@@ -99,9 +103,20 @@ impl Watch<'_> {
         }
     }
 
-    pub(super) fn outcome(&self, rpc: &Arc<PiRpc>) -> Option<RunEnd> {
+    pub(super) fn outcome(&self, rpc: &Arc<PiRpc>, found: &HolderRecord) -> Option<RunEnd> {
         let runner = self.settings.update.runner.upgrade()?;
         let id = host_id(&self.listed.name);
+        // The model catalog this Pi was launched with can lose its trust at any time.
+        if runner.host_drain_deadline(&id).is_none() {
+            if let Some(why) = self.settings.compat.untrusted(found) {
+                runner.begin_host_drain(
+                    &id,
+                    HeldHost::PiHead(ran_on(found, self.listed)),
+                    why,
+                    self.settings.update.max,
+                );
+            }
+        }
         let deadline = runner.host_drain_deadline(&id)?;
         if self.settings.host.quiet_for_update(rpc) && runner.host_drain_idle(&id).unwrap_or(false)
         {
@@ -130,7 +145,8 @@ pub(super) async fn replace(
 ) -> bool {
     stopping(settings, &listed.name, bound);
     if bound {
-        let _ = tokio::time::timeout(STOP_BOUND, async {
+        let within = crate::runner::CALLS_SETTLE_WITHIN + STOP_BOUND;
+        let _ = tokio::time::timeout(within, async {
             if let Some(runner) = settings.update.runner.upgrade() {
                 let _ = runner.interrupt_host_drain(&attached.record.host_id).await;
             }

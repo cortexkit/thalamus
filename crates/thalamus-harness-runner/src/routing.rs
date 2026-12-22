@@ -21,10 +21,12 @@ mod admissions;
 mod budget;
 pub use budget::VERDICT_WAIT;
 mod continuation;
+pub(crate) use continuation::Continuation;
 mod live;
 mod model_retirement;
 pub(crate) use model_retirement::OPENCODE_GO;
 pub(crate) mod outbox;
+pub(crate) mod request_reports;
 mod spend_reask;
 pub(crate) use spend_reask::{Reasked, ReaskedChoice};
 #[cfg(any(test, feature = "test-seams"))]
@@ -588,6 +590,7 @@ pub enum GatewayAttempt {
 #[derive(Clone)]
 struct Admitted {
     id: String,
+    chosen_at: u64,
     used: bool,
     model_retirement: model_retirement::Offer,
     side: bool,
@@ -1237,11 +1240,14 @@ pub struct Relay {
     runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
     latest: Mutex<BTreeMap<String, Admitted>>,
     admissions: Mutex<admissions::ByRun>,
+    request_reports: Mutex<request_reports::RequestReports>,
     account_reuse: AtomicBool,
     /// Held across every outbox push, so observations are stored in the order they
     /// were decided. Ordinary selections never take it; continuation offers commit
     /// their switch under it before replying. Lock order is `order`, then
-    /// `admissions`, then `starts`/`limited`/outbox internals, never the reverse.
+    /// `admissions`, then `request_reports`/`starts`/`limited`/outbox internals,
+    /// never the reverse. Served reports lock `account_events` before reading the
+    /// matched admission and drop it before storing the attempt.
     /// A start is queued before its admission is published. An observer drains
     /// starts after it has read the admission and before it pushes. Never locked
     /// inside a store write ([`Relay::order`]).
@@ -1352,6 +1358,7 @@ impl Relay {
             runner: Default::default(),
             latest: Mutex::new(open.latest),
             admissions: Mutex::new(open.by_run),
+            request_reports: Default::default(),
             account_reuse: AtomicBool::new(ACCOUNT_REUSE),
             order: Mutex::new(()),
             starts: Mutex::new(Vec::new()),
@@ -1625,6 +1632,35 @@ impl Relay {
             }
             (Admission::Chosen(_), _) => {}
             _ => record.reusable.clear(),
+        }
+    }
+
+    pub(crate) fn record_question(
+        &self,
+        session: &str,
+        run: &str,
+        id: Option<&str>,
+        selection: &Selection,
+    ) {
+        let (Some(id), Some(ask), Admission::Chosen(choice)) =
+            (id, &selection.admission_id, &selection.admission)
+        else {
+            return;
+        };
+        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(admission) = admissions
+            .get(&(session.into(), run.into()))
+            .and_then(|record| {
+                record
+                    .held
+                    .iter()
+                    .find(|a| a.id == *ask && a.account == *choice)
+            })
+        {
+            self.request_reports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record(session, id, admission);
         }
     }
 
@@ -2238,6 +2274,7 @@ impl Relay {
                         };
                         let admitted = Admitted {
                             id: id.clone(),
+                            chosen_at: now(),
                             used: false,
                             model_retirement: Default::default(),
                             side: side_admission,
@@ -2632,7 +2669,7 @@ impl Relay {
             self.report_model_retirement(session, report);
             return;
         }
-        self.report_inner(session, sequence, report, false);
+        self.report_inner(session, &sequence.to_string(), report, false, None);
     }
 
     pub(crate) fn report_gateway_signed_out(
@@ -2641,19 +2678,92 @@ impl Relay {
         sequence: u64,
         account: &str,
         credential: &str,
+        request_id: Option<&str>,
     ) {
         self.report_inner(
             session,
-            sequence,
-            &json!({"outcome":"signed_out","account_id":account,"credential_id":credential}),
+            &sequence.to_string(),
+            &json!({"outcome":"signed_out","account_id":account,"credential_id":credential,
+                "request_id":request_id}),
             true,
+            None,
         );
     }
 
-    fn report_inner(&self, session: &str, sequence: u64, report: &Value, owned_gateway: bool) {
+    fn match_report(&self, session: &str, id: Option<&str>) -> (Option<Admitted>, bool) {
+        if let Some(admission) = id.and_then(|id| {
+            self.request_reports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .question(session, id)
+                .map(|q| q.admission.clone())
+        }) {
+            return (Some(admission), true);
+        }
+        (
+            self.latest
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session)
+                .cloned(),
+            false,
+        )
+    }
+
+    fn clear_served_events(
+        &self,
+        events: &mut BTreeMap<(String, String), AccountEvent>,
+        session: &str,
+        run: Option<&str>,
+        cleared: Option<&request_reports::Route>,
+    ) {
+        let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        // A report from an earlier request cannot resume an account wait. Only
+        // a choice actually handed to the waiting caller proves that it can send.
+        events.retain(|key, event| {
+            if let Some(route) = admissions
+                .get(key)
+                .and_then(|record| record.limit_event.as_ref())
+            {
+                if matches!(event, AccountEvent::Limit { .. }) {
+                    return cleared != Some(route);
+                }
+            }
+            key.0 != session || run.is_some_and(|run| key.1 != run) || event.pause().is_some()
+        });
+        if let Some(route) = cleared {
+            for record in admissions.values_mut() {
+                if record.exhausted.as_ref().is_some_and(|(id, evidence)| {
+                    record.held.iter().any(|a| {
+                        a.id == *id
+                            && a.account.credential_id == evidence.credential_id
+                            && request_reports::Route::from(a) == *route
+                    })
+                }) {
+                    record.exhausted = None;
+                }
+                if record.limit_event.as_ref() == Some(route) {
+                    record.limit_event = None;
+                }
+            }
+        }
+    }
+
+    fn report_inner(
+        &self,
+        session: &str,
+        seq: &str,
+        report: &Value,
+        owned_gateway: bool,
+        proof_run: Option<&str>,
+    ) {
+        let now = self.outbox.now_ms();
         let _order = self.order();
+        let id = request_reports::request_id(&report["request_id"]);
         let counters = &self.counters.reports;
-        counters.total.fetch_add(1, Ordering::Relaxed);
+        if proof_run.is_none() {
+            counters.total.fetch_add(1, Ordering::Relaxed);
+        }
         // One line for every report routing doesn't hear, and for every one it hears that
         // says more than "served": when an account stops being used, the log then shows
         // what the plugin said about it and what became of that. A served report that is
@@ -2676,24 +2786,24 @@ impl Relay {
             unheard("routing takes no sign-in failures from a plugin", None);
             return;
         }
-        // A served report can clear stale account errors even for a request the plugin
-        // sent on its own account. It cannot prove a request held on a wait (capacity, or
-        // routing's silence) resumed: an earlier admission's report can arrive late. The
-        // new choice already clears the wait before the held request can be sent.
-        if outcome == "served" {
-            let mut events = self
-                .account_events
+        // Match the report and update its event together. A choice published in the
+        // meantime can still clear its own event, but its event can't be erased here.
+        let events = (outcome == "served").then(|| {
+            self.account_events
                 .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            events.retain(|(of, _), event| of != session || event.pause().is_some());
+                .unwrap_or_else(|p| p.into_inner())
+        });
+        let (admission, known) = self.match_report(session, id);
+        if let Some(run) = proof_run {
+            if !known || admission.as_ref().is_none_or(|a| a.run != run) {
+                return;
+            }
+            counters.total.fetch_add(1, Ordering::Relaxed);
         }
-        let Some(admission) = self
-            .latest
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(session)
-            .cloned()
-        else {
+        let Some(admission) = admission else {
+            if let Some(mut events) = events {
+                self.clear_served_events(&mut events, session, None, None);
+            }
             counters
                 .ignored_no_admission
                 .fetch_add(1, Ordering::Relaxed);
@@ -2725,12 +2835,9 @@ impl Relay {
         // delayed report see that release removed its admission. The map lock is
         // released before any outbox write so selections never wait on the writer.
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-        let Some((exhausted, recorded)) = admissions
+        let Some(recorded) = admissions
             .get_mut(&(session.into(), admission.run.clone()))
-            .and_then(|record| {
-                let recorded = record.held.iter_mut().find(|a| a.id == admission.id)?;
-                Some((&mut record.exhausted, recorded))
-            })
+            .and_then(|record| record.held.iter_mut().find(|a| a.id == admission.id))
         else {
             counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
             if outcome != "served" {
@@ -2738,19 +2845,41 @@ impl Relay {
             }
             return;
         };
-        if outcome == "served" {
+        let route = request_reports::Route::from(&admission);
+        if outcome == "served" && recorded.account == admission.account {
             recorded.used = true;
-            if !another_account
-                && exhausted
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == &admission.id)
-            {
-                // A later success on the same account supersedes its quota evidence.
-                *exhausted = None;
-            }
         }
         drop(admissions);
-        let seq = sequence.to_string();
+        let served = if outcome != "served" || another_account {
+            request_reports::Served::NoLimit
+        } else {
+            let started = request_reports::report_time(&report["started_at_ms"], now);
+            let restored_limit = admission.chosen_at == 0
+                && self
+                    .limited
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .contains(&admission.id);
+            self.request_reports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .served(
+                    &route,
+                    started.unwrap_or(admission.chosen_at),
+                    restored_limit,
+                    id.is_none() && started.is_some(),
+                )
+        };
+        if let Some(mut events) =
+            events.filter(|_| !matches!(served, request_reports::Served::Blocked))
+        {
+            self.clear_served_events(
+                &mut events,
+                session,
+                known.then_some(admission.run.as_str()),
+                matches!(served, request_reports::Served::Cleared).then_some(&route),
+            );
+        }
         match outcome {
             // The reply finished: routing hears which account served it, as an attempt
             // under the admission. (That the admission started it heard already, when
@@ -2774,7 +2903,7 @@ impl Relay {
                     attempt["credential_id"] = json!(credential);
                 }
                 self.store_starts();
-                self.observe(&admission, &seq, "attempt", attempt);
+                self.observe(&admission, seq, "attempt", attempt);
             }
             "served" => {
                 counters.served.fetch_add(1, Ordering::Relaxed);
@@ -2785,8 +2914,9 @@ impl Relay {
                 // it for the credential the plugin actually confirms, and only after
                 // routing's describe has established that it reads the typed member.
                 // An unknown capability snapshot keeps the legacy attempt unchanged.
-                if report["credential_id"].as_str()
-                    == Some(admission.account.credential_id.as_str())
+                if !matches!(served, request_reports::Served::Blocked)
+                    && report["credential_id"].as_str()
+                        == Some(admission.account.credential_id.as_str())
                     && !admission.id.is_empty()
                     && !admission.account.account_id.is_empty()
                     && !admission.account.credential_id.is_empty()
@@ -2829,7 +2959,7 @@ impl Relay {
                     }
                 }
                 self.store_starts();
-                self.observe(&admission, &seq, "attempt", attempt);
+                self.observe(&admission, seq, "attempt", attempt);
             }
             "exhausted" => {
                 counters.exhausted.fetch_add(1, Ordering::Relaxed);
@@ -2871,6 +3001,36 @@ impl Relay {
                     fields["resets_at_ms"] = json!(reset);
                     fields["resets_at_source"] = json!("header");
                 }
+                let observed = request_reports::report_time(&report["observed_at_ms"], now);
+                let mut reports = self
+                    .request_reports
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !reports.take_limit(
+                    route.clone(),
+                    request_reports::LimitReport {
+                        session,
+                        id,
+                        observed,
+                        now,
+                        pooled: fields["pool"].is_string(),
+                    },
+                ) {
+                    return;
+                }
+                let mut exhausted = continuation::ExhaustedAccount::new(
+                    &admission.account.credential_id,
+                    &admission.account.account_id,
+                    limit_window,
+                    observed.unwrap_or(now),
+                );
+                exhausted.pool = fields["pool"].as_str().map(str::to_owned);
+                exhausted.resets_at_ms = fields["resets_at_ms"].as_u64();
+                exhausted.retry_after_s = report["retry_after_s"].as_u64();
+                if let Some(id) = id.filter(|_| known) {
+                    reports.note_evidence(session, id, exhausted.clone());
+                }
+                drop(reports);
                 // Older host accessors strip the continue marker. A confirmed limit
                 // still ends reuse before the plugin's next question.
                 if let Some(record) = self
@@ -2882,16 +3042,8 @@ impl Relay {
                     if self.account_reuse_enabled() {
                         record.forget_credential(&admission.account.credential_id);
                     }
-                    let mut exhausted = continuation::ExhaustedAccount::new(
-                        &admission.account.credential_id,
-                        &admission.account.account_id,
-                        limit_window,
-                        self.outbox.now_ms(),
-                    );
-                    exhausted.pool = fields["pool"].as_str().map(str::to_owned);
-                    exhausted.resets_at_ms = fields["resets_at_ms"].as_u64();
-                    exhausted.retry_after_s = report["retry_after_s"].as_u64();
                     record.exhausted = Some((admission.id.clone(), exhausted));
+                    record.limit_event = Some(route);
                 }
                 self.set_account_event(
                     session,
@@ -2911,7 +3063,7 @@ impl Relay {
                 self.store_starts();
                 self.store_observation(
                     &admission,
-                    &seq,
+                    seq,
                     "account_limit_exhausted",
                     fields,
                     true,
@@ -2952,7 +3104,7 @@ impl Relay {
                 self.store_starts();
                 self.observe(
                     &admission,
-                    &seq,
+                    seq,
                     "credential_refused",
                     json!({"provider_code": code}),
                 );
@@ -2967,7 +3119,7 @@ impl Relay {
                     record.forget_credential(&admission.account.credential_id);
                 }
                 self.store_starts();
-                self.store_observation(&admission, &seq, "signed_out", json!({}), true, None);
+                self.store_observation(&admission, seq, "signed_out", json!({}), true, None);
             }
             "transient_backoff" if backoff => {
                 if !self
@@ -3005,7 +3157,7 @@ impl Relay {
                     }
                 }
                 self.store_starts();
-                self.store_observation(&admission, &seq, "transient_backoff", fields, true, None);
+                self.store_observation(&admission, seq, "transient_backoff", fields, true, None);
             }
             _ => {}
         }
@@ -3027,20 +3179,22 @@ impl Relay {
     }
 
     /// A provider's rate-limit refusal of a request on a routed account, from the module's
-    /// own gateway: routing hears `account_limit_exhausted` for the session's latest
+    /// own gateway: routing hears `account_limit_exhausted` for the matching
     /// admission, under a report's checks (the refused account is that admission's, and
     /// its run still holds it). It counts among the reports, as `exhausted`.
-    pub(crate) fn rate_limited(&self, session: &str, sequence: u64, limit: &RateLimited) {
+    pub(crate) fn rate_limited_for(
+        &self,
+        session: &str,
+        sequence: u64,
+        limit: &RateLimited,
+        id: Option<&str>,
+        observed: Option<u64>,
+    ) {
+        let now = self.outbox.now_ms();
         let _order = self.order();
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
-        let Some(admission) = self
-            .latest
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(session)
-            .cloned()
-        else {
+        let Some(admission) = self.match_report(session, id).0 else {
             counters
                 .ignored_no_admission
                 .fetch_add(1, Ordering::Relaxed);
@@ -3062,10 +3216,29 @@ impl Relay {
             counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        counters.exhausted.fetch_add(1, Ordering::Relaxed);
+        let route = request_reports::Route::from(&admission);
+        if !self
+            .request_reports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_limit(
+                route.clone(),
+                request_reports::LimitReport {
+                    session,
+                    id,
+                    observed: observed.filter(|t| *t > 0 && *t <= now.saturating_add(5_000)),
+                    now,
+                    pooled: limit.pool.is_some(),
+                },
+            )
+        {
+            return;
+        }
+        record.limit_event = Some(route);
         if self.account_reuse_enabled() && limit.limit_window.is_some() {
             record.forget_credential(&admission.account.credential_id);
         }
-        counters.exhausted.fetch_add(1, Ordering::Relaxed);
         drop(admissions);
         let mut fields = json!({});
         if let Some(window) = limit.limit_window {
@@ -3101,6 +3274,11 @@ impl Relay {
             "account_limit_exhausted",
             fields,
         );
+    }
+
+    #[cfg(test)]
+    fn rate_limited(&self, session: &str, sequence: u64, limit: &RateLimited) {
+        self.rate_limited_for(session, sequence, limit, None, None);
     }
 
     /// A company gateway refused the credential of the current, still-held admission.
@@ -3220,6 +3398,10 @@ impl Relay {
             .remove(&run_key);
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         let released = admissions.remove(&run_key).unwrap_or_default().held;
+        self.request_reports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .release(session, run);
         let mut ending = None;
         // A run that returned to a model can end on a reused admission, rather
         // than the last admission that was created.
@@ -3893,6 +4075,7 @@ impl Relay {
         let admitted = Admitted {
             gateway_attempt: None,
             id: admission_id.to_owned(),
+            chosen_at: 0,
             used: false,
             model_retirement: Default::default(),
             side: false,

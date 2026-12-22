@@ -55,14 +55,7 @@ pub(crate) fn result(answer: &Value, tool: &Value) -> Value {
         }
         return result;
     }
-    // This loopback MCP boundary serves model-facing content only. Claude Code prefers
-    // structuredContent over content when both are present, hiding the text and images.
-    // Code programs and stored call records read the lane result before this conversion.
-    let mut result = outcome_result(&answer["result"], tool["module_id"].as_str());
-    if let Some(fields) = result.as_object_mut() {
-        fields.remove("structuredContent");
-    }
-    result
+    outcome_result(&answer["result"], tool["module_id"].as_str())
 }
 
 use crate::runner::store::entry_codec::anthropic_formats::outcome_result;

@@ -573,6 +573,20 @@ impl HeadTools {
     /// a call before the submit block must not be gated again by its arrival time.
     pub async fn call_after_structured_gate(
         self: &Arc<Self>,
+        host: NoticeTarget,
+        reference: &str,
+        session: &str,
+        op: ToolOp,
+        value: &Value,
+        slot: Option<crate::runner::ResultJoin>,
+    ) -> Result<Value, &'static str> {
+        self.provider_answer(host, reference, session, op, value, slot)
+            .await
+            .map(crate::tool_result::for_host)
+    }
+
+    async fn provider_answer(
+        self: &Arc<Self>,
         _host: NoticeTarget,
         reference: &str,
         session: &str,
@@ -732,7 +746,7 @@ impl HeadTools {
                     .record_call_dispatch(&reference, &key, module, pin)
                     .map_err(|_| ())
             };
-            let outcome = lane
+            let intake = lane
                 .execute_identified(
                     target,
                     handle,
@@ -751,18 +765,18 @@ impl HeadTools {
                     },
                     args,
                 )
-                .await
-                .outcome;
+                .await;
             drop(calling);
-            if matches!(outcome, Outcome::Cancelled) {
+            if matches!(intake.outcome, Outcome::Cancelled) {
                 runner.plan_call_cancelled(&reference, &key);
             }
-            let mut result = match outcome {
+            let mut result = match intake.outcome {
                 Outcome::UpgradeCutoff => crate::runner::daemon_upgrade::unknown(),
-                other => json!(other),
+                _ => intake.recorded(),
             };
             if let Some(ticket) = loop_ticket {
-                ticket.answered(&mut result);
+                let settings = runner.cut_settings(&reference);
+                ticket.answered_within(&mut result, |noted| settings.host_passes(noted));
             }
             // This token belongs to the call, not the host's execute/wait request or
             // the answer kept around in case the host has not collected it yet.

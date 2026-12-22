@@ -1,0 +1,30 @@
+{
+  "recorded_on": "2026-12-21",
+  "command": "antigravity --version",
+  "environment": "empty except HOME and TMPDIR pointing to a fresh empty folder and PATH=/usr/bin:/bin; stdin closed",
+  "recordings": [
+    {
+      "platform": "darwin-arm64",
+      "release_version": "1.5.29",
+      "executable_sha256": "73515a20ad4c9902aabf1bb2198099eaf1d9b5d96b700c96d16dbc166a1093a4",
+      "stdout": "1.5.29\n",
+      "stderr": "",
+      "exit_code": 0
+    },
+    {
+      "platform": "darwin-arm64",
+      "release_version": "1.6.1",
+      "executable_sha256": "dac8e7543ff4327494157505beac2f0ceb9f4f36c8a2040a7508da451c3c202f",
+      "stdout": "1.6.1\n",
+      "stderr": "",
+      "exit_code": 0
+    },
+    {
+      "platform": "linux-x64",
+      "release_version": "1.5.29",
+      "archive": "cli_linux_x64.tar.gz",
+      "archive_sha256": "617ab53be8c77ad6c496ca9d3d108f569612b82785d639c69c45b0075b263555",
+      "stdout": "1.5.29\n"
+    }
+  ]
+}

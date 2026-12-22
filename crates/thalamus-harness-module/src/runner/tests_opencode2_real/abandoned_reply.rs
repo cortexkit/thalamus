@@ -276,7 +276,7 @@ async fn cut_mid_call(rig: &Rig, binding: &super::super::Binding) -> CutCall {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held": {"reason": "waiting for consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}),
     );
     // Read through a compaction provider, as Magic Context reads a session: every body
     // it reads is checked against its digest.

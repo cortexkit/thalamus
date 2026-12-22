@@ -15,6 +15,7 @@ pub mod attachments;
 pub mod billing;
 pub mod cache_policy;
 pub use cache_policy::claude_code_marker_ttl_ms;
+pub mod catalog_trust;
 pub mod effort_catalog;
 pub use crate::neutral::rides::ThinkingMode;
 pub mod compaction;
@@ -51,6 +52,7 @@ mod history;
 mod hook_times;
 pub mod host;
 pub(crate) mod host_drain;
+pub use host_drain::CALLS_SETTLE_WITHIN;
 pub mod host_journal;
 pub mod host_parts;
 pub mod host_retry;
@@ -1228,10 +1230,15 @@ pub fn declared_host_groups(harness: &str) -> Vec<&'static str> {
     declared_host_groups_with_block_order(harness, declare_block_order())
 }
 
-// Off until every block of a reply is announced before its words. A block with no live
-// start (OpenCode 2 streams reasoning without one) held every later delta on the ordered
-// lane until the reply was stored, so ordered readers saw replies arrive in one piece.
-const DECLARE_BLOCK_ORDER: bool = false;
+// Keep this on only while every host this runner declares it for announces each block of a
+// reply (`block_started`) as it streams, no later than the block's first words and without
+// skipping a position. The ordered lane sends words only once every block up to theirs has
+// started, so one missing start holds back all later words until the whole reply is
+// stored, and readers see the reply arrive in one piece. The module's
+// `the_ordered_feed_keeps` tests check this on real OpenCode 2, Pi and Claude Code, and
+// `subscribe/ordered.rs` logs each reply whose words were held for long. Antigravity can't
+// order its frames and is left out in `block_order_declared`.
+const DECLARE_BLOCK_ORDER: bool = true;
 
 fn declare_block_order() -> bool {
     #[cfg(feature = "test-support")]
@@ -2203,6 +2210,10 @@ pub struct RunRecord {
     /// next run and never this one. Absent when the run started without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<cortexkit_role_llm_runner::cache::Cache>,
+    /// The model-catalog trust period the run was admitted in, on a host whose requests
+    /// the module checks one by one. Its requests go out only while that period lasts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<catalog_trust::Held>,
 }
 impl RunRecord {
     pub fn terminal(&self) -> bool {
@@ -2226,6 +2237,9 @@ pub struct Runner {
     tracker_catalog: std::sync::OnceLock<billing::TrackerCatalog>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
     sweep_skips: Mutex<BTreeMap<String, SweepSkip>>,
+    /// The cleanup tasks sweeps started, for tests that wait for them between ticks.
+    #[cfg(test)]
+    sweep_cleanups: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Which sessions the watcher's sweep visits on a tick ([`SweepSets`]).
     sweep_sets: Mutex<SweepSets>,
     spend_reasks: spend_resume::Reasks,
@@ -2343,10 +2357,10 @@ pub struct Runner {
     restarting_with_hosts: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-seams"))]
     tool_versions_for_test: std::sync::atomic::AtomicBool,
-    /// Set by `Runner::enable_tool_result_cut_for_test`: the cut applies on this runner
-    /// although the shipped switch is off.
+    /// Set by `Runner::set_tool_result_cut_for_test`: whether the cut applies on this
+    /// runner. `None` follows the shipped switch.
     #[cfg(any(test, feature = "test-seams"))]
-    tool_result_cut_for_test: std::sync::atomic::AtomicBool,
+    tool_result_cut_for_test: std::sync::Mutex<Option<bool>>,
     #[cfg(any(test, feature = "test-seams"))]
     pub hold_run_starts: std::sync::atomic::AtomicBool,
     carry_containment: std::sync::atomic::AtomicBool,
@@ -2421,6 +2435,10 @@ impl StepRefusal {
         (self.reason == steps::COMPACTION_UNAVAILABLE)
             .then(|| steps::compaction_step_refused(session, why))
             .flatten()
+            .or_else(|| {
+                catalog_trust::TrustRefusal::from_reason(&self.reason)
+                    .map(catalog_trust::TrustRefusal::run_error)
+            })
             .unwrap_or_else(|| {
                 cortexkit_role_llm_runner::run::RunError::new(
                     "runner",
@@ -2441,6 +2459,7 @@ impl StepRefusal {
         match error["provider_code"].as_str()? {
             "step_refused" => error["reason"].as_str(),
             steps::COMPACTION_UNAVAILABLE => Some(steps::COMPACTION_UNAVAILABLE),
+            errors::CATALOG_WITHDRAWN => Some(errors::CATALOG_WITHDRAWN),
             cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED => {
                 Some(cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED)
             }
@@ -2689,6 +2708,8 @@ impl Runner {
             tracker_catalog: std::sync::OnceLock::new(),
             locks: Mutex::new(BTreeMap::new()),
             sweep_skips: Default::default(),
+            #[cfg(test)]
+            sweep_cleanups: Default::default(),
             sweep_sets: Default::default(),
             spend_reasks: Default::default(),
             fork_base_reconciliation: Default::default(),

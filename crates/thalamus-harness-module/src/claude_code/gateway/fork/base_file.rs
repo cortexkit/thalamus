@@ -1,6 +1,7 @@
 //! A private snapshot of a fork's base. One JSON metadata line precedes the request
 //! body, which is stored verbatim, not parsed or rendered again.
 use super::{ForkBase, KeptRequest};
+use crate::catalog_trust::Held;
 use crate::claude_code::gateway::credential::Account;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ struct Metadata {
     sent_at_ms: u64,
     account: Account,
     generation: Option<u64>,
+    /// Absent in a file an older build saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog: Option<Held>,
     answer: Option<Vec<Value>>,
     body_len: usize,
 }
@@ -49,6 +53,7 @@ impl ForkBase {
             sent_at_ms: request.sent_at_ms,
             account: request.account.clone(),
             generation: request.generation,
+            catalog: Some(request.catalog.clone()),
             answer: self.answer.clone(),
             body_len: request.body.len(),
         };
@@ -109,7 +114,8 @@ impl ForkBase {
                     metadata.sent_at_ms,
                     metadata.account,
                 )
-                .with_generation(metadata.generation),
+                .with_generation(metadata.generation)
+                .with_catalog(metadata.catalog.unwrap_or(Held::Data(None))),
             ),
             answer: metadata.answer,
         })

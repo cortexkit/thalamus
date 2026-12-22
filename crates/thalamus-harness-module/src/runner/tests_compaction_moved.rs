@@ -530,7 +530,7 @@ async fn real_opencode2_a_marker_whose_view_was_dropped_before_opencode_wrote_it
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held": {"reason": "waiting for consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}),
     );
     let sent = rig
         .call(

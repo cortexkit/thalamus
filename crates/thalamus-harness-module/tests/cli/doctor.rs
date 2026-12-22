@@ -101,7 +101,7 @@ fn check_and_full_check_do_not_change_bytes_mtime_or_sqlite_sidecars() {
 }
 
 #[test]
-fn fresh_homes_report_only_missing_store_and_deployment() {
+fn fresh_homes_report_only_that_nothing_is_set_up_yet() {
     let program = super::staged_harness();
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
@@ -130,7 +130,7 @@ fn fresh_homes_report_only_missing_store_and_deployment() {
         .iter()
         .map(|finding| finding.id().as_str())
         .collect::<Vec<_>>();
-    assert_eq!(ids, ["store.missing", "deployment.missing"]);
+    assert_eq!(ids, ["store.missing", "deployment.none"]);
     assert!(!data.exists());
 }
 

@@ -206,14 +206,14 @@ is sent the call's `tool_started` only once the call returns (`frames_while_call
 ### 11-long-payloads
 
 Two runs. The first calls `echo` with arguments over 2,048 bytes, and the tool answers
-about 100 KB. The module's tool lane takes back at most 64 KiB of a result from a tool that
-doesn't answer in `tool-result/v1`, on every host, so that call's result is the lane's
-error `tool_result_too_large` (`session-read-exact-refused-result.json`, with the output's
-`bytes` and the `limit`, 65536); the tool's 100 KB never reach Claude Code. The second
-run's tool answers about 60 KB, stored whole (`session-read-exact-result.json`).
-`session-history-display-app-limits.json` is the display history with the app limits
-(`limits: {arguments_bytes: 2048, result_bytes: 16384, error_result_bytes: 65536}`): the
-long arguments come back `arguments_truncated` and the 60 KB result `truncated`.
+about 100 KB; the second run's tool answers about 60 KB. A model reads at most 51,200 bytes
+or 2,000 lines of a result, so the module cuts both before Claude Code stores them: each
+stored result holds the whole lines that fit and a last line saying how many lines and
+bytes were left out (`session-read-exact-longest-result.json` and
+`session-read-exact-result.json`). `session-history-display-app-limits.json` is the display
+history with the app limits (`limits: {arguments_bytes: 2048, result_bytes: 16384,
+error_result_bytes: 65536}`): the long arguments come back `arguments_truncated` and the
+stored results `truncated`.
 `session-read-exact-call.json` reads the long call's message alone, whole.
 
 ### 12-run-endings

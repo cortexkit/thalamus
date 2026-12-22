@@ -150,7 +150,13 @@ impl Opencode2Host {
             .session(&native.0)
             .await
             .map_err(|error| refusal("host_unavailable", error))?;
-        let model = model_ref(launch.model.as_ref(), launch.variant.as_deref());
+        // The launch names the model as the fleet does. A session whose next prompt names no
+        // model keeps the one set here, so it has to be the server's own name for it.
+        let model = launch
+            .model
+            .clone()
+            .map(crate::runner::provider_names::native_by_id);
+        let model = model_ref(model.as_ref(), launch.variant.as_deref());
         let created = existing.is_none();
         match existing {
             None => {

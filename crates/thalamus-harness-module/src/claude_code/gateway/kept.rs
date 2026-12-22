@@ -15,6 +15,7 @@
 //! go once the module no longer hosts the session. This ring doesn't survive a module
 //! restart; a prepared fork saves its own base separately.
 use super::{credential::Account, GatewaySessions};
+use crate::catalog_trust::Held;
 use bytes::Bytes;
 use hyper::HeaderMap;
 use serde_json::Value;
@@ -53,6 +54,9 @@ pub(crate) struct KeptRequest {
     /// The version of the head's session plan whose system text and tools rendered this request.
     /// Without it, the fork cannot recover an authoritative tool catalog.
     pub(super) generation: Option<u64>,
+    /// What the request's run held from the model catalog. Anything sent again from this
+    /// request may go out only in the same trust period.
+    pub(super) catalog: Held,
     /// What came back for it, once the response ended.
     reply: Mutex<Option<KeptReply>>,
 }
@@ -94,6 +98,7 @@ impl KeptRequest {
             sent_at_ms,
             account,
             generation: None,
+            catalog: Held::Data(None),
             reply: Mutex::new(None),
         }
     }
@@ -111,6 +116,11 @@ impl KeptRequest {
 
     pub(super) fn with_generation(mut self, generation: Option<u64>) -> Self {
         self.generation = generation;
+        self
+    }
+
+    pub(super) fn with_catalog(mut self, held: Held) -> Self {
+        self.catalog = held;
         self
     }
 

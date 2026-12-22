@@ -846,7 +846,8 @@ async fn a_yielded_reply_nobody_asked_for_holds_the_call() {
 fn the_notice_text_is_pinned() {
     let finished = Outcome::Completed {
         result: json!({"content": [{"type": "text", "text": "line one"},
-            {"type": "image", "data": "..."}, {"type": "text", "text": "line two"}]}),
+            {"type": "image", "mimeType": "image/png", "data": "AAAA"},
+            {"type": "text", "text": "line two"}]}),
     };
     assert_eq!(
         call_yield::notice_text("work", "msg_1/call_1", &finished),

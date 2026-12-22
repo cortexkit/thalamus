@@ -368,10 +368,16 @@ fn refuse_fork(flight: &crate::runner::fork::Flight, report: &Value) {
         .collect();
     tracing::info!(target: "opencode2", fork = %flight.fork_id, %reason, %detail,
         "the plugin refused a fork's model request");
-    flight.refuse(crate::runner::Refusal::new(
-        reason,
-        &format!("the fork's model request was refused: {detail}"),
-        None,
+    let untrusted = crate::catalog_trust::TrustRefusal::from_reason(reason);
+    flight.refuse(untrusted.map_or_else(
+        || {
+            crate::runner::Refusal::new(
+                reason,
+                &format!("the fork's model request was refused: {detail}"),
+                None,
+            )
+        },
+        |refusal| refusal.refusal(),
     ));
 }
 
@@ -2221,6 +2227,79 @@ impl Endpoint {
 }
 
 #[cfg(test)]
+pub(crate) mod continuation_bridge_test {
+    use super::*;
+    use crate::routing::tests::Fake;
+
+    pub(crate) fn proof_calls(
+        bridge: &str,
+        session: &str,
+        provider: &str,
+        model: &str,
+        window: &str,
+    ) -> (Arc<Fake>, [Value; 2], Value) {
+        let proof = json!({"account":"a", "credential_id":"c", "limit_window":window,
+            "observed_at_ms":200, "resets_at_ms":500, "started_at_ms":100,
+            "pool":"model-weekly", "retry_after_s":60});
+        let output = std::process::Command::new("node")
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .args(["--input-type=module", "--eval", r#"
+                const [bridge, sessionId, provider, modelId, proof] = process.argv.slice(1);
+                const requests = [];
+                const routing = async (body) => {
+                  requests.push(body);
+                  return { choice: { account_id: 'a', credential_id: 'c' } };
+                };
+                if (bridge === 'opencode') {
+                  const { installRouting } = await import('./opencode2-plugin/thalamus/routing.ts');
+                  installRouting((_path, body) => routing(body));
+                } else {
+                  const { installRouting } = await import('./pi-extension/thalamus/head/routing.ts');
+                  const connection = { routing };
+                  installRouting({ session: () => ({ connection }) });
+                }
+                const handle = globalThis[Symbol.for('cortexkit.routing')](sessionId);
+                await handle.accountFor({ provider, modelId, request_id: 'first-question' });
+                await handle.accountFor({ provider, modelId, request_id: 'next-question',
+                  mode: 'continue', after: 'first-question', exhausted: JSON.parse(proof) });
+                console.log(JSON.stringify(requests));
+            "#])
+            .args([bridge, session, provider, model, &proof.to_string()])
+            .output()
+            .expect("Node with TypeScript support runs the plugin bridge");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bodies: [Value; 2] =
+            serde_json::from_slice(&output.stdout).expect("two bridge questions");
+        assert_eq!(bodies[1]["exhausted"], proof);
+        let mut expected = proof;
+        expected.as_object_mut().unwrap().remove("started_at_ms");
+        let fake = Fake::new();
+        *fake.capabilities.lock().unwrap() = Some(["account_continue".to_owned()].into());
+        *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"a","credential_id":"c"},
+            "reason":{"decision_id":"bridge-choice"}}));
+        (fake, bodies, expected)
+    }
+
+    pub(crate) async fn check_proof(fake: &Fake, first: &Value, expected: Value) {
+        let asks = fake.account_requests();
+        let continued = asks.last().expect("routing received the continuation");
+        assert_eq!(
+            continued["mode"], "continue",
+            "the proof must lead to a typed question"
+        );
+        assert_eq!(continued["admission_id"], first["ask"]);
+        assert_eq!(continued["exhausted"], expected);
+        let observations = fake.observations(2).await;
+        assert_eq!(observations[1]["kind"], "account_limit_exhausted");
+        assert_eq!(observations[1]["admission_id"], first["ask"]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use super::{bring_in_failure, runs_first_request, BUSY_PASS};
@@ -2759,6 +2838,28 @@ mod tests {
         assert_eq!(observed[1]["terminal_reason"], "not_sent");
     }
 
+    #[tokio::test]
+    #[ignore = "needs Node with TypeScript support to run the OpenCode bridge"]
+    async fn routing_bridge_proof_reaches_the_opencode_continuation() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let (fake, [first, next], expected) = continuation_bridge_test::proof_calls(
+            "opencode",
+            &f.host.only(),
+            "anthropic",
+            "claude-opus-5",
+            "five_hour",
+        );
+        f.runner
+            .set_routing(crate::routing::Relay::new(fake.clone()));
+        let (status, first) = endpoint.exchange(endpoint.token(), ROUTING, first).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["choice"]["credential_id"], "c");
+        let (status, result) = endpoint.exchange(endpoint.token(), ROUTING, next).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        continuation_bridge_test::check_proof(&fake, &first, expected).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn tools_wait_after_restart_keeps_reading_a_delayed_held_result() {
         check_tools_wait_after_restart(RestartReply::Held).await;
@@ -2838,7 +2939,7 @@ mod tests {
             .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
         f.provider.tool_replies.lock().unwrap().insert(
             ("aft".into(), "bash".into()),
-            json!({"held":{"reason":"running"}}),
+            json!({"content": [{"type": "text", "text": "Waiting."}], "held":{"reason":"running"}}),
         );
         let unanswered = case != RestartReply::Held;
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -4726,7 +4827,8 @@ mod tests {
     fn the_plugin_renders_by_the_modules_render_epochs() {
         use crate::neutral::views::{
             RENDER_EPOCH, RENDER_EPOCH_CUT_REPLIES, RENDER_EPOCH_EFFORT_MARKERS,
-            RENDER_EPOCH_HOST_NOTES, RENDER_EPOCH_RESULT_EDITS, UNRECORDED_RENDER_EPOCH,
+            RENDER_EPOCH_HOST_NOTES, RENDER_EPOCH_OWN_BYTES, RENDER_EPOCH_RESULT_EDITS,
+            UNRECORDED_RENDER_EPOCH,
         };
         let render = include_str!("../../../../opencode2-plugin/thalamus/render.ts");
         assert_eq!(
@@ -4749,8 +4851,12 @@ mod tests {
             declared_ms(render, "RENDER_EPOCH_HOST_NOTES"),
             u64::from(RENDER_EPOCH_HOST_NOTES)
         );
+        assert_eq!(
+            declared_ms(render, "RENDER_EPOCH_OWN_BYTES"),
+            u64::from(RENDER_EPOCH_OWN_BYTES)
+        );
         // A view applied now is served by the plugin's newest rules.
-        assert_eq!(RENDER_EPOCH, RENDER_EPOCH_HOST_NOTES);
+        assert_eq!(RENDER_EPOCH, RENDER_EPOCH_OWN_BYTES);
     }
 
     /// A pass the runner refused as busy reaches the endpoint only as the driver's text

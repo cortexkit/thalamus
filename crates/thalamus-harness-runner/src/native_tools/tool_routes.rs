@@ -292,13 +292,16 @@ pub(super) fn federation_outcome(outcome: Outcome, pure: bool) -> Outcome {
     }
 }
 
-/// Attach the location to a parts result, including when replayed from its call record.
+/// Attach the location to a result a host is about to get, including when replayed from
+/// its call record. The result becomes the model's part of the reply first, so no other
+/// member of the reply is ever written into its text.
 pub(crate) fn annotate(outcome: &mut Value, route: Option<&ToolRoute>) {
     let Some(route) = route else { return };
     if outcome["outcome"] != "completed" {
         return;
     }
     let part = json!({"type":"text", "text":ToolRoutes::ran_on_text(&route.value)});
+    tool_result::project_outcome(outcome);
     let body = &mut outcome["result"];
     if let Some(text) = body["output"].as_str() {
         let content = json!([{"type":"text","text":text},part]);

@@ -1,7 +1,10 @@
 use super::*;
-use crate::vault_relay::{stand_in::StandIn, vault::Service, HostVault, Relay};
+use crate::vault_relay::{
+    stand_in::{StandIn, ACCOUNT},
+    vault::Service,
+    HostVault, Relay,
+};
 
-const ACCOUNT: &str = "00000000-0000-4000-8000-000000000000";
 const ANTHROPIC: &str = "oauth:anthropic";
 const OPENAI: &str = "chatgpt:openai";
 const DEEPSEEK: &str = "apikey:deepseek";
@@ -51,51 +54,6 @@ async fn launch_on_demand(
     let status = ended(runner, &owner, &sent["run_id"], 30).await;
     assert_eq!(status["state"], "completed", "{session}: {status}");
     owner
-}
-
-fn receipt(vault: &StandIn, credential: &str, token: &str) {
-    let mut listing = vault.listing.lock().unwrap();
-    let mut body: Value = serde_json::from_str(&listing).unwrap();
-    let row = body["result"]["credentials"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|row| row["id"] == credential)
-        .unwrap();
-    row["account_id"] = json!(ACCOUNT);
-    if credential == OPENAI {
-        row["categories"] = json!(["llm-provider", "openai-native"]);
-    }
-    let record_version = row["record_version"].as_u64().unwrap();
-    *listing = body.to_string();
-    vault.receipts.lock().unwrap().insert(
-        credential.to_owned(),
-        json!({"result": {
-            "account_id": ACCOUNT, "credential_id": credential, "expires_at_ms": 4_000_000_000_000_u64,
-            "payload": token.as_bytes(), "record_version": record_version,
-        }})
-        .to_string(),
-    );
-}
-
-fn refresh_usage(vault: &StandIn) {
-    let mut usage = vault.usage.lock().unwrap();
-    let mut body: Value = serde_json::from_str(&usage).unwrap();
-    let now = jiff::Timestamp::now();
-    let reset = now + jiff::SignedDuration::from_secs(14_400);
-    for row in body["result"].as_array_mut().unwrap() {
-        if row.get("usage").is_some() {
-            row["fetchedAt"] = json!(now.to_string());
-        }
-        let is_anthropic = row["provider"] == "claude" && row["account"] == ACCOUNT;
-        if row["credentialRef"] == OPENAI || is_anthropic {
-            row["usage"] = json!({
-                "primary": {"usedPercent": 1, "windowMinutes": 300, "resetsAt": reset.to_string()},
-                "secondary": {"usedPercent": 1, "windowMinutes": 10080, "resetsAt": reset.to_string()},
-            });
-        }
-    }
-    *usage = body.to_string();
 }
 
 fn auth_packages() -> [PathBuf; 4] {
@@ -165,20 +123,13 @@ async fn real_hosted_pi_loads_sealed_sign_in_plugins_and_relays_credentials() {
     std::fs::remove_file(rig.home.join(".pi/agent/settings.json")).unwrap();
     let agent = prepare_on_demand_agent(&rig);
 
-    let openai_token = {
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-        let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": ACCOUNT}});
-        format!(
-            "e30.{}.fixture-not-a-signature",
-            URL_SAFE_NO_PAD.encode(claims.to_string())
-        )
-    };
+    let openai_token = StandIn::chatgpt_token();
     let anthropic_token = "anthropic-vault-fixture-token";
     let vault = StandIn::new();
-    receipt(&vault, OPENAI, &openai_token);
-    receipt(&vault, ANTHROPIC, anthropic_token);
-    receipt(&vault, DEEPSEEK, DEEPSEEK_KEY);
-    refresh_usage(&vault);
+    vault.serve_account(OPENAI, &openai_token);
+    vault.serve_account(ANTHROPIC, anthropic_token);
+    vault.serve_account(DEEPSEEK, DEEPSEEK_KEY);
+    vault.refresh_usage();
     let relay = Relay::start(&rig.data, vault.clone()).unwrap();
     let mut settings = rig.settings(open_tests::host(&rig.f));
     settings.hosted.plugins = Some(auth_packages().into());
@@ -364,9 +315,9 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
         (GOOGLE, "antigravity-vault-fixture-token"),
         (DEEPSEEK, DEEPSEEK_KEY),
     ] {
-        receipt(&vault, id, placeholder);
+        vault.serve_account(id, placeholder);
     }
-    refresh_usage(&vault);
+    vault.refresh_usage();
     let relay = Relay::start(&rig.data, vault.clone()).unwrap();
     let runner = open_tests::runner(&rig.f);
     let mut settings = rig.settings(open_tests::host(&rig.f));
@@ -672,7 +623,7 @@ async fn real_hosted_pi_runs_google_models_on_claustrums_google_platform_provide
     // consent for an empty slot. The package still has to find the key in its vault share.
 
     let vault = StandIn::new();
-    receipt(&vault, GEMINI, GEMINI_KEY);
+    vault.serve_account(GEMINI, GEMINI_KEY);
     let relay = Relay::start(&rig.data, vault.clone()).unwrap();
     let runner = open_tests::runner(&rig.f);
     let routing = crate::routing::tests::Fake::new();
@@ -804,4 +755,240 @@ async fn real_hosted_pi_runs_google_models_on_claustrums_google_platform_provide
             .unwrap();
         }
     }
+}
+
+const PLAIN_KEY: &str = "plain-fixture-key";
+
+/// Loads the hosted extension with `loopback-fetch.mjs`. With `check` false the extension
+/// is loaded as if the module had named no trust file, so only a sign-in plugin's own check
+/// can refuse a request.
+fn withdrawal_loader(settings: &Settings, check: bool) {
+    let wrapper = settings.hosted.loader.clone().unwrap();
+    if check {
+        return;
+    }
+    let file = wrapper.join("index.ts");
+    let written = std::fs::read_to_string(&file).unwrap();
+    let extension = written.split(" from ").nth(1).unwrap().trim_end();
+    assert!(extension.ends_with("index.ts\";"), "{written}");
+    std::fs::write(
+        &file,
+        format!(
+            "import './loopback-fetch.mjs';\nimport extension from {extension}\n\
+             const NAME = 'CORTEXKIT_MODEL_FACTS_TRUST';\n\
+             export default async (pi) => {{\n  const path = process.env[NAME];\n  \
+             if (!path) throw new Error('no trust file was named');\n  delete process.env[NAME];\n  \
+             try {{ return await extension(pi); }} finally {{ process.env[NAME] = path; }}\n}};\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// Sends once the Pi just started lists the model: its sign-in plugins register theirs after
+/// it attaches. A failure names the models Pi lists.
+async fn sent_once_listed(
+    rig: &Rig,
+    runner: &crate::runner::Runner,
+    core: &crate::runner::Binding,
+    send: &Value,
+) -> Value {
+    let began = std::time::Instant::now();
+    loop {
+        let refusal = match open_tests::call_as(runner, core, "session.send", send.clone()).await {
+            Ok(reply) if reply["state"] != "pending" => return reply,
+            Ok(reply) => reply.to_string(),
+            Err(refusal) => format!("{refusal:?}"),
+        };
+        if began.elapsed() > Duration::from_secs(40) {
+            let names = |models: &[Value]| {
+                models
+                    .iter()
+                    .map(|row| format!("{}/{}", row["provider"], row["id"]))
+                    .collect::<Vec<_>>()
+            };
+            let rpc = rig.pipe(runner);
+            let kept = rpc.available_models().await.map(|models| names(&models));
+            let fresh = rpc
+                .call(
+                    json!({"type": "get_available_models"}),
+                    Duration::from_secs(10),
+                )
+                .await
+                .map(|answer| names(answer["models"].as_array().unwrap()));
+            panic!("{send} never went out: {refusal}; kept {kept:?}; Pi lists {fresh:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// A withdrawal while a reply streams: the reply finishes, and the next request of the same
+/// turn is refused before anything is sent, for each sign-in plugin and for a provider none
+/// of them serves. A second send is refused too, and requests go out again once the catalog
+/// is trusted under a new id.
+async fn withdrawal_stops_sends(check: bool) {
+    use super::host_update_drain::{identity, with_model_facts};
+    use crate::catalog_trust::tests::{recover, verified, withdrawn, write_trust};
+    use crate::model_facts::publish_trusted_version;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let upstream = fixture.path().join("upstream.py");
+    std::fs::write(
+        &upstream,
+        include_str!("sign_in_plugins/streaming_upstream.py"),
+    )
+    .unwrap();
+    let mock = Mock::start_script(&upstream);
+    let rig = rig_with_commit("012345678".into()).await;
+    std::fs::remove_file(rig.home.join(".pi/agent/settings.json")).unwrap();
+    let mut models = probe_models(rig.mock.1);
+    let model = |id: &str| {
+        json!({"id": id, "name": id, "input": ["text"], "contextWindow": 32768,
+            "maxTokens": 1024, "reasoning": false})
+    };
+    models["providers"]["deepseek"] = json!({"baseUrl": "https://api.deepseek.com/v1",
+        "api": "openai-completions", "models": [model("deepseek-fixture")]});
+    models["providers"]["plain"] = json!({"baseUrl": format!("http://127.0.0.1:{}/v1", mock.1),
+        "api": "openai-completions", "apiKey": PLAIN_KEY, "models": [model("plain-fixture")]});
+    std::fs::write(
+        agent_folder(&rig.data, "demo").join("models.json"),
+        models.to_string(),
+    )
+    .unwrap();
+
+    let openai_token = StandIn::chatgpt_token();
+    let vault = StandIn::new();
+    vault.serve_account(OPENAI, &openai_token);
+    vault.serve_account(ANTHROPIC, "anthropic-vault-fixture-token");
+    vault.serve_account(DEEPSEEK, DEEPSEEK_KEY);
+    vault.refresh_usage();
+    let relay = Relay::start(&rig.data, vault.clone()).unwrap();
+
+    let mut period = 0_u8;
+    let mut next_id = || {
+        period += 1;
+        format!("{period:02x}").repeat(16)
+    };
+    let first = next_id();
+    publish_trusted_version(&rig.data, 42, true, Some(&first));
+    write_trust(&rig.data, &verified(&first));
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    settings.hosted.plugins = Some(auth_packages().into());
+    settings.vault_relay = Some(HostVault::Relay(relay.hosted()));
+    let trace = loopback_fetch(&rig, &mut settings, fixture.path(), mock.1);
+    withdrawal_loader(&settings, check);
+    let settings = with_model_facts(&rig, settings);
+    let (compat, config) = (
+        settings.compat.clone(),
+        settings.compat.source.as_ref().unwrap().config.clone(),
+    );
+    open_tests::host(&rig.f)
+        .catalog_trust
+        .set_launches(compat.clone());
+    let runner = open_tests::runner(&rig.f);
+    let routing = crate::routing::tests::Fake::new();
+    runner.set_routing(crate::routing::Relay::new(routing.clone()));
+    let hosted = start_with(settings);
+    until("the hosted head to attach", 60, &rig.stderr, || {
+        open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    rig.adopt(&runner, false).await;
+    let core = rig.core();
+    let diagnosis = || {
+        format!(
+            "captured {:?}; fetch: {}; Pi stderr: {}",
+            open_tests::captures(mock.1),
+            std::fs::read_to_string(&trace).unwrap_or_default(),
+            std::fs::read_to_string(&rig.stderr).unwrap_or_default(),
+        )
+    };
+
+    for (provider, id, credential) in [
+        ("anthropic", "claude-sonnet-5-5", ANTHROPIC),
+        ("openai", "gpt-example", OPENAI),
+        ("deepseek", "deepseek-fixture", DEEPSEEK),
+        ("plain", "plain-fixture", ""),
+    ] {
+        if provider == "plain" && !check {
+            // Only the extension covers a provider that no sign-in plugin serves.
+            continue;
+        }
+        *routing.answer.lock().unwrap() = Ok(json!({"account": {
+            "account_id": ACCOUNT, "credential_id": credential,
+        }}));
+        let send = |name: &str, prompt: &str| {
+            json!({"send_id": format!("{provider}-{name}"), "prompt": prompt,
+                "model": {"provider": provider, "model": id}})
+        };
+        let before = open_tests::captures(mock.1).len();
+        let sent = sent_once_listed(&rig, &runner, &core, &send("cut", "HOLD this reply.")).await;
+        until("the held request", 30, &rig.stderr, || {
+            open_tests::captures(mock.1).len() > before
+        })
+        .await;
+        let pi = identity(&rig, "demo").unwrap();
+
+        write_trust(&rig.data, &withdrawn());
+        // A plugin reuses the trust file it read for one second.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        open_tests::release_held_reply(mock.1);
+        let status = ended(&runner, &core, &sent["run_id"], 60).await;
+        eprintln!("{provider} check={check} ended: {status}");
+        // Long enough to see a retry go out.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(
+            open_tests::captures(mock.1).len(),
+            before + 1,
+            "{provider} sent a request under a withdrawn catalog: {status}; {}",
+            diagnosis()
+        );
+        assert_ne!(status["state"], "completed", "{provider}: {status}");
+        let refused = open_tests::call_as(
+            &runner,
+            &core,
+            "session.send",
+            send("while-withdrawn", "Hello."),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, "catalog_withdrawn", "{refused:?}");
+
+        let fresh = next_id();
+        recover(
+            &rig.data,
+            &compat,
+            config.clone(),
+            42 + i64::from(fresh.as_bytes()[1] - b'0'),
+            &fresh,
+        );
+        until("a new Pi to attach", 120, &rig.stderr, || {
+            identity(&rig, "demo").is_some_and(|next| next != pi)
+                && open_tests::attached(&rig.f, &rig.session)
+        })
+        .await;
+        let sent = sent_once_listed(&rig, &runner, &core, &send("after", "Say done.")).await;
+        let status = ended(&runner, &core, &sent["run_id"], 60).await;
+        assert_eq!(
+            status["state"],
+            "completed",
+            "{provider}: {status}; {}",
+            diagnosis()
+        );
+        assert_eq!(open_tests::captures(mock.1).len(), before + 2, "{provider}");
+    }
+    let log = std::fs::read_to_string(&trace).unwrap_or_default();
+    eprintln!("fetches: {log}");
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi 1.11.0 (PI_BIN), the Pi sign-in packages with the catalog check (THALAMUS_TEST_PI_AUTH_PACKAGES), THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+async fn real_hosted_pi_sends_nothing_after_its_model_catalog_is_withdrawn() {
+    withdrawal_stops_sends(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real Pi 1.11.0 (PI_BIN), the Pi sign-in packages with the catalog check (THALAMUS_TEST_PI_AUTH_PACKAGES), THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+async fn real_hosted_pi_sign_in_plugins_refuse_a_withdrawn_catalog_themselves() {
+    withdrawal_stops_sends(false).await;
 }

@@ -14,6 +14,10 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "../../harness_ops/wire_tests.rs"]
+mod harness_management;
+
 const KEY: [u8; 32] = [7; 32];
 const DAEMON_ID: [u8; 16] = [19; 16];
 const VERSION: &str = "0.53.0";
@@ -90,6 +94,18 @@ impl Daemon {
         signal: Arc<Upgrade>,
         serving: watch::Sender<Serving>,
     ) -> (Control<'_>, DuplexStream) {
+        let management = harness_ops::StatusReader::unconfigured(
+            self.deployment.parent().unwrap().canonicalize().unwrap(),
+        );
+        self.running_with_management(signal, serving, Arc::new(management))
+    }
+
+    fn running_with_management(
+        &self,
+        signal: Arc<Upgrade>,
+        serving: watch::Sender<Serving>,
+        management: Arc<harness_ops::StatusReader>,
+    ) -> (Control<'_>, DuplexStream) {
         let (module, daemon) = tokio::io::duplex(16 * 1024);
         let control = Control::new(
             &self.path,
@@ -99,6 +115,7 @@ impl Daemon {
             Box::new(module),
             self.ack.clone(),
             Default::default(),
+            management,
             Default::default(),
             serving,
             signal,

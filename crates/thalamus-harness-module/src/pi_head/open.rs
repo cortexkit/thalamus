@@ -36,10 +36,8 @@ pub(crate) const RUN_CONTROL: &str = "rpc";
 /// then does it announce reply blocks (pi-extension/thalamus/head/events.ts). While the
 /// declaration is off the member is absent, so the answer and the extension's frames
 /// stay exactly as they were before block order existed.
-fn declare_block_order(reply: &mut Value) {
-    if crate::runner::declared_host_groups(crate::runner::host::PI)
-        .contains(&cortexkit_role_llm_runner::capabilities::BLOCK_ORDER)
-    {
+fn declare_block_order(runner: &Runner, reply: &mut Value) {
+    if runner.block_order_on(crate::runner::host::PI) {
         reply["block_order"] = json!(true);
     }
 }
@@ -1694,7 +1692,7 @@ impl Endpoint {
         // The module controls this Pi's turns over RPC; an extension that doesn't find
         // this would report and stop turns itself, so it refuses to attach instead.
         reply["run_control"] = json!(RUN_CONTROL);
-        declare_block_order(&mut reply);
+        declare_block_order(&self.runner, &mut reply);
         let credential = self
             .sessions
             .lock()

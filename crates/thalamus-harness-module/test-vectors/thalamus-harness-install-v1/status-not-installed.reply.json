@@ -1,0 +1,22 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "harness": "claude-code",
+        "state": "not_installed"
+      },
+      {
+        "harness": "antigravity",
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "state": "not_installed"
+      }
+    ]
+  }
+}

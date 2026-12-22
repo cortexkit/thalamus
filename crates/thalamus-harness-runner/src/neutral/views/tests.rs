@@ -1348,3 +1348,35 @@ fn view_handover_uses_the_library_attachment_id_check() {
         }
     }
 }
+
+/// What a model wrote after being shown §4§, and how it goes out numbered 5: by the rules
+/// before `RENDER_EPOCH_OWN_BYTES`, then by those from it on.
+#[test]
+fn a_reply_with_its_own_number_keeps_the_models_white_space() {
+    use super::{numbered_reply, RENDER_EPOCH_HOST_NOTES, RENDER_EPOCH_OWN_BYTES};
+    for (written, before, now) in [
+        ("§5§", "§5§ ", "§5§"),
+        ("§5§ ", "§5§ ", "§5§ "),
+        ("§5§ Tides", "§5§ Tides", "§5§ Tides"),
+        ("§5§ Tides\n", "§5§ Tides", "§5§ Tides\n"),
+        ("§5§\n\nTides", "§5§ Tides", "§5§\n\nTides"),
+        // Cleaning removes more than white space, or the number is another one.
+        ("§5§ Tides §3§", "§5§ Tides", "§5§ Tides"),
+        ("§5§ §5§ Tides", "§5§ Tides", "§5§ Tides"),
+        ("§6§ Tides\n", "§5§ Tides", "§5§ Tides"),
+        ("§55§ Tides", "§5§ Tides", "§5§ Tides"),
+        ("Tides\n", "§5§ Tides", "§5§ Tides"),
+        ("", "§5§ ", "§5§ "),
+    ] {
+        assert_eq!(
+            numbered_reply(5, written, RENDER_EPOCH_HOST_NOTES),
+            before,
+            "{written:?}"
+        );
+        assert_eq!(
+            numbered_reply(5, written, RENDER_EPOCH_OWN_BYTES),
+            now,
+            "{written:?}"
+        );
+    }
+}

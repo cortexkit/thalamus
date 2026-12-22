@@ -176,12 +176,59 @@ fn gemini_request() -> Value {
     })
 }
 
+/// Allows a number of sends, then refuses as for a withdrawn catalog.
+struct Allows(std::sync::Mutex<usize>);
+
+#[async_trait]
+impl crate::antigravity::gateway::CatalogCheck for Allows {
+    async fn check(&self, _session: &crate::antigravity::gateway::Session) -> Result<(), Refusal> {
+        let mut left = self.0.lock().unwrap();
+        *left = left.checked_sub(1).ok_or_else(|| {
+            Refusal::new(
+                StatusCode::BAD_REQUEST,
+                crate::antigravity::gateway::services::CATALOG_WITHDRAWN,
+                "withdrawn",
+            )
+        })?;
+        Ok(())
+    }
+}
+
+fn session() -> crate::antigravity::gateway::Session {
+    crate::antigravity::gateway::Session {
+        session_ref: "session-1".into(),
+        run: crate::antigravity::gateway::RunBinding {
+            run_id: "run-1".into(),
+            turn_id: "turn-1".into(),
+            model: "google/gemini-4-neon".into(),
+            route_id: ROUTE.into(),
+            input_token_limit: 1,
+            output_token_limit: 1,
+            spend_admission_id: None,
+        },
+    }
+}
+
 async fn send(
     forward: &NativeForward<HttpConnector>,
     body: &Value,
     retry: bool,
     fresh: bool,
 ) -> Response<Body> {
+    send_while(forward, body, retry, fresh, usize::MAX)
+        .await
+        .unwrap()
+}
+
+/// Send while the catalog's trust state allows `allowed` requests to the model.
+async fn send_while(
+    forward: &NativeForward<HttpConnector>,
+    body: &Value,
+    retry: bool,
+    fresh: bool,
+    allowed: usize,
+) -> Result<Response<Body>, Refusal> {
+    let (allows, session) = (Allows(allowed.into()), session());
     let account = account();
     let agent = HeaderValue::from_static(AGENT);
     forward
@@ -195,9 +242,55 @@ async fn send(
             user_agent: Some(&agent),
             retry,
             fresh,
+            catalog: crate::antigravity::gateway::CatalogGate {
+                check: &allows,
+                session: &session,
+            },
         })
         .await
+}
+
+fn generations(seen: &Mutex<Vec<Seen>>) -> usize {
+    seen.lock()
         .unwrap()
+        .iter()
+        .filter(|seen| seen.line.contains("streamGenerateContent"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_withdrawn_catalog_sends_no_generation_to_any_host() {
+    let (address, seen) = upstream(vec![models("MODEL_PLACEHOLDER_M534")]).await;
+    let refusal = send_while(&forward(&[address]), &gemini_request(), false, false, 0)
+        .await
+        .expect_err("the request was sent");
+    assert_eq!(refusal.code, "CATALOG_WITHDRAWN");
+    assert_eq!(generations(&seen), 0);
+}
+
+#[tokio::test]
+async fn a_catalog_withdrawn_while_the_first_host_fails_does_not_reach_the_next() {
+    let (first, failed) = upstream(vec![
+        models("MODEL_PLACEHOLDER_M534"),
+        Answer {
+            status: 503,
+            content_type: "application/json",
+            body: b"{}".to_vec(),
+        },
+    ])
+    .await;
+    let (second, fallback) = upstream(vec![stream()]).await;
+    let refusal = send_while(
+        &forward(&[first, second]),
+        &gemini_request(),
+        false,
+        false,
+        1,
+    )
+    .await
+    .expect_err("the request reached the next host");
+    assert_eq!(refusal.code, "CATALOG_WITHDRAWN");
+    assert_eq!((generations(&failed), generations(&fallback)), (1, 0));
 }
 
 async fn text(response: Response<Body>) -> String {
@@ -463,6 +556,7 @@ async fn a_request_without_the_agents_user_agent_is_refused_before_any_send() {
     let forward = forward(&[address]);
     let account = account();
     let body = gemini_request();
+    let (allows, session) = (Allows(usize::MAX.into()), session());
     let refusal = forward
         .send(ForwardCall {
             session_ref: "session-1",
@@ -474,6 +568,10 @@ async fn a_request_without_the_agents_user_agent_is_refused_before_any_send() {
             user_agent: None,
             retry: false,
             fresh: false,
+            catalog: crate::antigravity::gateway::CatalogGate {
+                check: &allows,
+                session: &session,
+            },
         })
         .await
         .unwrap_err();

@@ -523,7 +523,7 @@ async fn stopping_the_sessions_calls_stops_a_running_call_in_its_lane() {
 #[tokio::test]
 async fn a_held_call_stopped_then_settled_late_is_answered_from_its_record() {
     let hosted = hosted("claude-session-1").await;
-    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}));
     hosted
         .provider
         .result_formats
@@ -610,7 +610,7 @@ async fn a_held_call_stopped_then_settled_late_is_answered_from_its_record() {
 async fn a_cancel_after_a_restart_sets_an_earlier_runs_held_call_unknown_and_its_late_result_settles_it(
 ) {
     let hosted = hosted("claude-session-1").await;
-    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}));
     hosted
         .provider
         .result_formats

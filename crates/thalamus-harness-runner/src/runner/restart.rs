@@ -318,7 +318,9 @@ impl Runner {
                         return Ok(());
                     };
                     for id in cut_ids {
-                        if tx.entry_by_mid(&session.lineage, &id)?.is_none() {
+                        if tx.entry_by_mid(&session.lineage, &id)?.is_none()
+                            && !tx.has_calls_of_reply(&id)?
+                        {
                             session.excluded_message_ids.insert(id);
                         }
                     }
@@ -928,6 +930,15 @@ impl Runner {
             })?
             .and_then(|(excluded, _)| excluded)
             .unwrap_or_default())
+    }
+
+    /// Whether a tool call that host message `mid` asked for was sent. The reply a restart
+    /// cut is left out of the resumed step only without one: the model has to see a call
+    /// that may have run, with its result. For hosts whose call keys start with the
+    /// message's id (OpenCode 2).
+    pub fn reply_sent_calls(&self, reference: &str, mid: &str) -> Result<bool, Error> {
+        self.store
+            .snapshot(reference, |tx| tx.has_calls_of_reply(mid))
     }
 
     pub async fn exclude_host_message(&self, reference: &str, mid: &str) -> Result<(), Error> {

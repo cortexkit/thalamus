@@ -4,9 +4,11 @@
 
 use super::gateway::{
     native_forward::{AccessToken, NativeForward, TokenVault},
-    services::{Account, AccountReport, Receipt, ReceiptRead, VaultReport},
-    Compaction, Forward, GatewayDeps, HistoryRender, HistoryStep, PayerSink, Refusal, Routing,
-    Session, SpendGate, StepPlan, Vault,
+    services::{
+        Account, AccountReport, AttemptTimes, Receipt, ReceiptRead, VaultReport, CATALOG_WITHDRAWN,
+    },
+    CatalogCheck, Compaction, Forward, GatewayDeps, HistoryRender, HistoryStep, PayerSink, Refusal,
+    Routing, Session, SpendGate, StepPlan, Vault,
 };
 use crate::runner::Runner;
 use crate::Error;
@@ -73,7 +75,11 @@ pub(crate) fn deps(
         }),
         vault,
         spend: Arc::new(RunnerPort(runner.clone())),
-        payer: Arc::new(RunnerPort(runner)),
+        payer: Arc::new(RunnerPort(runner.clone())),
+        catalog: Arc::new(CatalogPort {
+            runner,
+            host: Arc::downgrade(host),
+        }),
     })
 }
 
@@ -105,6 +111,38 @@ fn vault_ports(
 }
 
 struct RunnerPort(Weak<Runner>);
+
+/// Checks each model request against the catalog trust period its run was admitted in.
+struct CatalogPort {
+    runner: Weak<Runner>,
+    host: Weak<super::host::AntigravityHost>,
+}
+
+#[async_trait::async_trait]
+impl CatalogCheck for CatalogPort {
+    async fn check(&self, session: &Session) -> Result<(), Refusal> {
+        let (Some(runner), Some(host)) = (self.runner.upgrade(), self.host.upgrade()) else {
+            return Err(Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "the module is stopping",
+            ));
+        };
+        let held = runner.run_catalog(&session.session_ref);
+        let Err(refusal) = host.catalog_trust.check(&held).await else {
+            return Ok(());
+        };
+        tracing::warn!(target: "antigravity", session = %session.session_ref, reason = refusal.reason(),
+            "a model request was not sent: the model catalog it was built from is not trusted");
+        runner.refuse_step_for_catalog(&session.session_ref, refusal);
+        Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            CATALOG_WITHDRAWN,
+            refusal.message(),
+        )
+        .ending_run(refusal.run_error()))
+    }
+}
 
 /// A token the stand-in upstream accepts; it never leaves the loopback rig.
 #[cfg(any(test, feature = "test-support"))]
@@ -155,7 +193,12 @@ impl Routing for Accounts {
             .upgrade()
             .ok_or_else(|| unavailable("no_runner", "the Antigravity runner stopped"))?;
         let admission = runner
-            .admit_gateway_account(&session.session_ref, provider, &session.run.model)
+            .admit_gateway_account_for(
+                &session.session_ref,
+                provider,
+                &session.run.model,
+                Some(&session.run.run_id),
+            )
             .await;
         let choice = match admission {
             crate::routing::Admission::Chosen(choice) => choice,
@@ -194,22 +237,32 @@ impl Routing for Accounts {
         Ok(account)
     }
 
-    async fn report(&self, session: &Session, account: &Account, observation: AccountReport) {
+    async fn report(
+        &self,
+        session: &Session,
+        account: &Account,
+        observation: AccountReport,
+        times: AttemptTimes,
+    ) {
         let Some(runner) = self.runner.upgrade().filter(|_| !self.synthetic_account) else {
             return;
         };
         let reference = &session.session_ref;
+        // The gateway selects one account per run, so side requests report under the same ID.
+        let request_id = &session.run.run_id;
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
         match observation {
             AccountReport::Served => {
                 runner.route_account_reply(reference, &json!({"op":"report","sequence":seq,"report":{
                     "outcome":"served","account_id":account.account_id,"credential_id":account.credential_id,
+                    "request_id":request_id,"started_at_ms":times.started_at_ms,
                 }})).await;
             }
             AccountReport::TransientBackoff { retry_at_ms } => {
                 runner.route_account_reply(reference, &json!({"op":"report","sequence":seq,"report":{
                     "kind":"transient_backoff","retry_at_ms":retry_at_ms,
                     "account_id":account.account_id,"credential_id":account.credential_id,"status":429,
+                    "request_id":request_id,
                 }})).await;
             }
             AccountReport::Exhausted { resets_at_ms } => {
@@ -229,7 +282,7 @@ impl Routing for Accounts {
                         resets_at_ms,
                         crate::now().0,
                     );
-                    runner.rate_limited(
+                    runner.rate_limited_for(
                         reference,
                         seq,
                         &crate::routing::RateLimited {
@@ -240,6 +293,8 @@ impl Routing for Accounts {
                                 .map(|ms| (ms, crate::routing::ResetSource::Body)),
                             headers: Default::default(),
                         },
+                        Some(request_id),
+                        Some(times.observed_at_ms),
                     );
                 }
             }
@@ -248,6 +303,7 @@ impl Routing for Accounts {
                 seq,
                 &account.account_id,
                 &account.credential_id,
+                Some(request_id),
             ),
         }
     }
@@ -403,6 +459,7 @@ impl Compaction for HistoryPort {
                 plan: step.plan,
                 cut: step.cut,
                 view_version: step.view_version,
+                render_epoch: step.render_epoch,
             })),
             Err(refusal) => {
                 tracing::warn!(target: "antigravity", session = %reference, code = %refusal.code,
@@ -547,6 +604,13 @@ impl Compaction for HistoryPort {
             .unwrap_or_default()
             .to_owned();
         Ok(Some((start, applied)))
+    }
+
+    async fn listed_tools(&self, session: &Session) -> Vec<serde_json::Value> {
+        match self.host.upgrade() {
+            Some(host) => host.listed_tools(&session.session_ref).await,
+            None => Vec::new(),
+        }
     }
 
     async fn plan_render_failed(&self, session: &Session, _why: &str) {

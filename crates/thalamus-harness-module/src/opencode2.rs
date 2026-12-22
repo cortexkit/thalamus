@@ -741,6 +741,9 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
                     Ok(Some(_)) => {
                         tracing::info!(target: "opencode2", "the OpenCode 2 server is reachable again");
                         retry = Retry::default();
+                        if let Some(runner) = host.runner.get().and_then(std::sync::Weak::upgrade) {
+                            runner.host_reachable_again();
+                        }
                     }
                     Ok(None) => retry = Retry::default(),
                     Err(error) => {
@@ -951,6 +954,9 @@ pub struct Opencode2Host {
     auth_plugin_failure: Mutex<Option<String>>,
     auth_plugin_trials: Mutex<Vec<auth_plugins::Trial>>,
     machine_config_block: Mutex<Option<(String, Value)>>,
+    /// The attached server's holder record, for questions that can't wait on the server's
+    /// lock.
+    program: Mutex<Option<thalamus_holder::record::HolderRecord>>,
     /// Whether a server is wanted: set when an operation first asks for one, cleared when
     /// the module shuts it down. Changed only under `server`'s lock. The watcher keeps a
     /// wanted server up ([`watch`]).
@@ -1498,6 +1504,7 @@ impl Opencode2Host {
             auth_plugin_failure: Mutex::new(None),
             auth_plugin_trials: Mutex::default(),
             machine_config_block: Mutex::new(None),
+            program: Mutex::new(None),
             wanted: std::sync::atomic::AtomicBool::new(false),
             shut_down: std::sync::atomic::AtomicBool::new(false),
             watch: Mutex::new(Watch::default()),
@@ -1561,6 +1568,10 @@ impl Opencode2Host {
         directory: &str,
     ) -> Result<OpenModel, crate::runner::host::ModelsUnknown> {
         use crate::runner::provider_names;
+        let by_id = provider_names::native_by_id(model.clone());
+        if by_id != *model {
+            return Ok(by_id);
+        }
         let Some(local) = provider_names::local_alias(&model.provider) else {
             return Ok(model.clone());
         };
@@ -2216,6 +2227,7 @@ impl Opencode2Host {
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
         server.take();
+        *self.program.lock().unwrap() = None;
         self.publish_catalog(None);
         *self.adoption.lock().unwrap() = Adoption::NotClassified;
         let trials = self.cancel_auth_plugin_trials();
@@ -2430,7 +2442,7 @@ impl Opencode2Host {
     async fn reach(&self, mode: ReachMode) -> Result<Reached, Value> {
         if matches!(mode, ReachMode::Call) {
             if let Some(why) = self.unknown() {
-                return Err(refusal("host_unknown", why));
+                return Err(refusal(crate::runner::host::HOST_UNKNOWN, why));
             }
         }
         let mut server = self.server.lock().await;
@@ -2496,6 +2508,7 @@ impl Opencode2Host {
     /// detaches this instance and keeps the server.
     fn stop_server(&self, server: &mut Option<Server>) {
         server.take();
+        *self.program.lock().unwrap() = None;
         self.publish_catalog(None);
         *self.adoption.lock().unwrap() = Adoption::NotClassified;
         publish_endpoint(&self.server_key(), None);
@@ -2557,7 +2570,7 @@ impl Opencode2Host {
         tracing::warn!(target: "opencode2", %why, "the OpenCode 2 server's state is unknown; no second server starts");
         self.health_for(Some(format!("OpenCode 2 server unknown: {why}")));
         *self.adoption.lock().unwrap() = Adoption::Unknown(why.clone());
-        refusal("host_unknown", why)
+        refusal(crate::runner::host::HOST_UNKNOWN, why)
     }
 
     fn mark_known(&self) {
@@ -2772,6 +2785,7 @@ impl Opencode2Host {
         // Inputs earlier instances sent whose outcome the holder couldn't confirm: until
         // each is resolved, the holder refuses its session's next inputs.
         let handed = held.attachment().handed_ops.clone();
+        *self.program.lock().unwrap() = Some(held.record.clone());
         *server = Some(Server {
             held,
             ready: !ending,
@@ -2867,11 +2881,17 @@ impl Opencode2Host {
         // the database inside it after that.
         let resume = self.state_dir.exists();
         let mut host = self.host_config();
-        let paths = self.compat().model_paths();
-        let config = self.config_with_model_paths(paths.as_ref());
-        if let Some(paths) = &paths {
+        let untrusted = |why: crate::catalog_trust::TrustRefusal| {
+            tracing::warn!(target: "opencode2", %why, "the OpenCode 2 server was not started");
+            refusal(why.reason(), why)
+        };
+        let compat = self.compat();
+        let catalog = compat.launch_catalog().await.map_err(untrusted)?;
+        let config = self.config_with_model_paths(catalog.paths.as_ref());
+        if let Some(paths) = &catalog.paths {
             paths.apply(&mut host.env);
         }
+        catalog.apply_trust(&mut host.env);
         let vault = self.module.vault_relay.get();
         let families = vault
             .and_then(crate::vault_relay::HostVault::relay)
@@ -2979,6 +2999,11 @@ impl Opencode2Host {
         let image = crate::holder_launch::image().map_err(|error| unavailable(&error))?;
         // Preparation may spend time running sign-ins. Check again before starting the holder.
         self.check_machine_config()?;
+        compat
+            .trust
+            .check(&catalog.held())
+            .await
+            .map_err(untrusted)?;
         // Once started, let the holder handshake publish its record, so even an
         // interrupted trial can stop the holder by its authenticated identity.
         if stop
@@ -2994,7 +3019,7 @@ impl Opencode2Host {
                 &image,
                 &spec,
                 vault.zip(families.map(|(_, plugins)| plugins)),
-                paths,
+                catalog.paths,
             )
             .await;
         let launched = match launched {
@@ -4244,6 +4269,34 @@ impl Host for Opencode2Host {
         self.ready_handover(key, request).await
     }
 
+    fn catalog_turn(
+        &self,
+        _key: &str,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> Option<crate::catalog_trust::TrustRefusal> {
+        self.compat()
+            .catalog_turn(self.program.lock().unwrap().as_ref())
+    }
+
+    fn catalog_stale(&self) -> bool {
+        self.compat().facts_stale()
+    }
+
+    async fn prepare_catalog(&self) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.compat().launch_catalog().await.map(drop)
+    }
+
+    fn catalog_now(&self) -> Option<crate::catalog_trust::Held> {
+        self.compat().trust.period()
+    }
+
+    async fn check_catalog(
+        &self,
+        held: &crate::catalog_trust::Held,
+    ) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.compat().trust.check(held).await
+    }
+
     fn launch_block(&self) -> Option<(String, Value)> {
         self.machine_config_block.lock().unwrap().clone()
     }
@@ -4325,13 +4378,14 @@ impl Host for Opencode2Host {
                 provider: model.provider.clone(),
                 id: model.model.clone(),
             };
-            // The session runs the model under the server's own provider name for it. A
-            // list that can't be read leaves the fleet name, as before the server had
-            // other names.
-            let native = match self.directory(key, &session) {
-                Some(directory) => self.native_model(&fleet, &directory).await.unwrap_or(fleet),
-                None => fleet,
+            // The session runs the model under the server's own provider name for it.
+            // Without the server's model list, only the model's id can tell that name.
+            let listed = match self.directory(key, &session) {
+                Some(directory) => self.native_model(&fleet, &directory).await.ok(),
+                None => None,
             };
+            let native =
+                listed.unwrap_or_else(|| crate::runner::provider_names::native_by_id(fleet));
             let reference =
                 model_ref(Some(&native), model.variant.as_deref()).expect("a model reference");
             let current = client

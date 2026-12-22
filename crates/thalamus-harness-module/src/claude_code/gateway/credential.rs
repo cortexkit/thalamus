@@ -446,7 +446,7 @@ pub(super) async fn choose(
     session_ref: &str,
     model: &str,
 ) -> Result<Chosen, Refusal> {
-    pick(sessions, vault, session_ref, model, None)
+    pick(sessions, vault, session_ref, model, None, "test-request")
         .await?
         .lease(vault)
         .await
@@ -470,28 +470,20 @@ pub(super) async fn pick(
     session_ref: &str,
     model: &str,
     main: Option<MainStep<'_>>,
+    request_id: &str,
 ) -> Result<Picked, Refusal> {
     let held_until = tokio::time::Instant::now() + HOLD_WAIT_MAX;
     loop {
-        let admission = match main {
-            Some(step) => {
-                sessions
-                    .main_account_for(
-                        session_ref,
-                        step.run_id,
-                        step.messages_digest,
-                        "anthropic",
-                        model,
-                        HOLD_WAIT_MAX.as_secs(),
-                    )
-                    .await
-            }
-            None => {
-                sessions
-                    .account_for(session_ref, "anthropic", model, HOLD_WAIT_MAX.as_secs())
-                    .await
-            }
-        };
+        let admission = sessions
+            .account_for_request(
+                session_ref,
+                request_id,
+                "anthropic",
+                model,
+                HOLD_WAIT_MAX.as_secs(),
+                main.map(|step| (step.run_id, step.messages_digest)),
+            )
+            .await;
         match admission {
             Admission::Chosen(choice) => {
                 return Ok(Picked {
@@ -756,7 +748,7 @@ fn header_pairs(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.as_str(), v)))
 }
 
-fn millis(at: SystemTime) -> u64 {
+pub(super) fn millis(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()

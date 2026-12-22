@@ -1264,6 +1264,9 @@ fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::Last
     if let Some(window) = error.limit_window {
         head = head.with_limit_window(window);
     }
+    if let Some(cause) = error.cause {
+        head = head.with_cause(cause);
+    }
     Some(head)
 }
 

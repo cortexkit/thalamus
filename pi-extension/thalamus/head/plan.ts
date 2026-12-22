@@ -28,6 +28,19 @@ export type ToMessages = (entry: SessionEntry) => AgentMessage[];
 type Rendered = AgentMessage & { content?: string | ContentBlock[] };
 
 const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
+
+// A reply's text as a request shows it: its number, then the text cleaned of the numbers
+// the model echoed into it. The provider holds a reply's bytes from when the model wrote
+// them, so any other form ends the cached prefix there; a text the model already started
+// with the right number therefore stays as written unless cleaning removes more than white
+// space. The module has the same rule (`neutral::views::numbered_reply`).
+export function numberedReply(tag: number, written: string, clean: (text: string) => string, epoch: number): string {
+  const number = prefix(tag);
+  const cleaned = clean(written);
+  const own = number.trimEnd();
+  if (epoch >= RENDER_EPOCH_OWN_BYTES && written.startsWith(own) && written.slice(own.length).trim() === cleaned) return written;
+  return number + cleaned;
+}
 // A view edit this request couldn't render: the message and contract part its `replace`
 // names, and the field it replaces. A `plan_stale` that one replace caused carries it, so
 // the step can tell the module (`/pi/step/render_failed`), which then serves the view
@@ -41,6 +54,7 @@ const isText = (block: ContentBlock | undefined): block is TextBlock => block?.t
 
 export const UNRECORDED_RENDER_EPOCH = 1;
 export const RENDER_EPOCH_RESULT_EDITS = 3;
+export const RENDER_EPOCH_OWN_BYTES = 7;
 
 // A tool result's content with `instruction` applied: replaced text, kept attachments
 // (image blocks, by their index), then the prefix in front of the result text.
@@ -92,7 +106,7 @@ function renderResult(message: ToolResultMessage, instruction: Instruction, epoc
 // One message's content blocks with each part's instruction applied. Blocks the plan
 // drops are left out; blocks that aren't parts (empty text) stay as they are.
 function renderContent(message: Rendered, instructions: Map<string, Instruction>, dropped: Set<string>,
-  clean: (text: string) => string): Rendered {
+  clean: (text: string) => string, epoch: number): Rendered {
   const assistant = message.role === "assistant";
   const render = (block: ContentBlock, instruction: Instruction) => {
     let out: ContentBlock = block;
@@ -103,7 +117,7 @@ function renderContent(message: Rendered, instructions: Map<string, Instruction>
       }
     }
     if (instruction.prefix && instruction.tag != null && isText(out)) {
-      out = { ...out, text: prefix(instruction.tag) + (assistant ? clean(out.text) : out.text) };
+      out = { ...out, text: assistant ? numberedReply(instruction.tag, out.text, clean, epoch) : prefix(instruction.tag) + out.text };
     }
     return out;
   };
@@ -155,7 +169,7 @@ export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
     const own = results.get(row.id);
     for (const message of toMessages(row.entry)) {
       if (message.role === "toolResult") continue;
-      emit(renderContent(message as Rendered, instructions, dropped, clean), row.id);
+      emit(renderContent(message as Rendered, instructions, dropped, clean, epoch), row.id);
       if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
       for (const [blockIndex, block] of (message.content as ContentBlock[]).entries()) {
         const id = blockId(block, blockIndex);

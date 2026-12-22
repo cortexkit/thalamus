@@ -1,0 +1,62 @@
+{
+  "format": "harness-versions/v1",
+  "seq": 1,
+  "issued_at": "2040-01-01T00:00:00Z",
+  "valid_until": "2040-01-02T00:00:00Z",
+  "harnesses": {
+    "claude-code": {
+      "default": "2.1.10",
+      "versions": [
+        {
+          "version": "2.1.10",
+          "label": "verified",
+          "min_level": 1,
+          "artifacts": {
+            "darwin-arm64": {"url":"http://127.0.0.1/claude-mac.tgz","kind":"tgz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","entry":"package/claude"},
+            "darwin-x64": {"url":"http://127.0.0.1/claude-intel-mac.tgz","kind":"tgz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","entry":"package/claude"},
+            "linux-x64": {"url":"https://artifacts.example.invalid/claude.tgz","kind":"tgz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","entry":"package/claude"},
+            "linux-arm64": {"url":"http://127.0.0.1/claude-linux-arm.tgz","kind":"tgz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","entry":"package/claude"},
+            "win32-x64": {"url":"http://127.0.0.1/claude-win.tgz","kind":"tgz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","entry":"package/claude.exe"},
+            "win32-arm64": {"url":"http://127.0.0.1/claude-win-arm.tgz","kind":"tgz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","entry":"package/claude.exe"}
+          }
+        },
+        {"version":"2.1.9","label":"known_broken","reason":"Stalls before the first reply"},
+        {"version":"2.1.8","label":"known_broken","reason":"Requires a newer reader","min_level":2},
+        {"version":"2.1","label":"verified"},
+        {
+          "version": "2.0",
+          "label": "verified",
+          "artifacts": {
+            "linux-x64": {"url":"http://127.0.0.1/claude-older.tgz","kind":"tgz","sha256":"2222222222222222222222222222222222222222222222222222222222222222","entry":"package/claude"}
+          }
+        }
+      ]
+    },
+    "antigravity": {
+      "default": "1.5.29",
+      "versions": [
+        {
+          "version": "1.5.29",
+          "label": "verified",
+          "artifacts": {
+            "darwin-arm64": {"url":"http://127.0.0.1/agy-mac.tar.gz","kind":"tar.gz","sha256":"3333333333333333333333333333333333333333333333333333333333333333","entry":"antigravity"},
+            "linux-x64": {"url":"http://127.0.0.1/agy.tar.gz","kind":"tar.gz","sha256":"3333333333333333333333333333333333333333333333333333333333333333","entry":"antigravity"},
+            "linux-arm64": {"url":"http://127.0.0.1/agy-linux-arm.tar.gz","kind":"tar.gz","sha256":"3333333333333333333333333333333333333333333333333333333333333333","entry":"antigravity"},
+            "win32-x64": {"url":"http://127.0.0.1/agy-win.exe","kind":"file","sha256":"3333333333333333333333333333333333333333333333333333333333333333","entry":"cli_windows_x64.exe"},
+            "win32-arm64": {"url":"http://127.0.0.1/agy-win-arm.exe","kind":"file","sha256":"3333333333333333333333333333333333333333333333333333333333333333","entry":"cli_windows_arm64.exe"}
+          }
+        }
+      ]
+    },
+    "opencode": {
+      "default": "2.5.1",
+      "versions": [{"version":"2.5.1","label":"verified"}]
+    },
+    "pi": {
+      "default": "1.10.0",
+      "versions": [{"version":"1.10.0","label":"verified"}]
+    },
+    "node": {"default":"24.12.0","versions":[]},
+    "future-harness": "ignored even though this is not a harness object"
+  }
+}

@@ -1,9 +1,45 @@
 use super::*;
 use crate::runner::test_fakes::{
-    answer_plan_result_probe, assert_no_argument_chat_tools, model_tool_result_bytes,
+    answer_plan_result_probe, assert_no_argument_chat_tools, long_answers, model_tool_result_bytes,
     model_tool_results, plan_tool_size_cases, record_tool_result_sample, record_tool_routes_sample,
     PROBE_RESULT_TEXT, ROUTED_TEST_PROVIDER,
 };
+
+/// A provider's program-only data must not change, or appear in, any request to the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_program_only_data_never_reaches_the_model() {
+    let rig = Rig::start("real-opencode2-program-only-data").await;
+    let mut seen = crate::program_only_data::Seen::default();
+    for (i, case) in crate::program_only_data::cases().into_iter().enumerate() {
+        let binding = rig.binding(&format!("ses_program_only_{i}"));
+        let mut plan = plan(&["aft", "prefrontal-core"]);
+        rig.provider.no_argument_probes(&mut plan, "aft");
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "probe_no_properties".into()),
+            case.reply.clone(),
+        );
+        let start = rig.captures().len();
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt":"NO_PROPERTIES_PROBE program data","send_id":"program-data",
+                    "plan":plan,"model":model()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{}: {status}", case.name);
+        let requests = rig.captures().split_off(start);
+        let results: Vec<_> = requests
+            .iter()
+            .flat_map(|request| model_tool_results(request, false))
+            .collect();
+        let [result] = results.as_slice() else {
+            panic!("{}: expected one tool result: {results:?}", case.name);
+        };
+        seen.check(&case, &requests, result);
+    }
+    rig.running.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.5.0 or 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
@@ -120,64 +156,76 @@ async fn real_opencode2_delivered_tool_result_errors() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.5.0 or 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_plan_tool_output_obeys_the_lane_limit() {
-    let rig = Rig::start("real-opencode2-result-limit").await;
-    let first = "x".repeat(32_768);
-    let second = "y".repeat(32_768);
-    let multipart = format!("{first}\n{second}");
-    let legacy = plan_tool_size_cases();
-    let multipart_index = legacy.len();
-    for (i, text) in legacy.into_iter().chain([multipart]).enumerate() {
+    check_output_limit(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_negotiated_tool_output_obeys_the_lane_limit() {
+    check_output_limit(true).await;
+}
+
+/// The model reads the same text whether the tool answers in `tool-result/v1` or not.
+async fn check_output_limit(negotiated: bool) {
+    let rig = Rig::start(&format!("real-opencode2-result-limit-{negotiated}")).await;
+    let key = ("aft".to_owned(), "probe_no_properties".to_owned());
+    if negotiated {
+        rig.provider
+            .result_formats
+            .lock()
+            .unwrap()
+            .insert(key.clone(), "tool-result/v1".into());
+    }
+    let mut cases: Vec<(Value, String)> = plan_tool_size_cases()
+        .into_iter()
+        .map(|case| {
+            let shown = case.shown("\n");
+            (json!({"content":[{"type":"text","text":case.text}]}), shown)
+        })
+        .collect();
+    // Both text blocks count, but not the newline OpenCode puts between them.
+    let (first, second) = ("x".repeat(32_768), "y".repeat(32_768));
+    cases.push((
+        json!({"content":[{"type":"text","text":first},{"type":"text","text":second}]}),
+        format!(
+            "{first}\n{}\n\n[The runner cut this result: 0 more lines (14336 bytes) were left out.]",
+            &second[..18_432]
+        ),
+    ));
+    for (i, (reply, expected)) in cases.into_iter().enumerate() {
         let binding = rig.binding(&format!("ses_result_limit_{i}"));
         let mut plan = plan(&["aft", "prefrontal-core"]);
         rig.provider.no_argument_probes(&mut plan, "aft");
-        let key = ("aft".into(), "probe_no_properties".into());
-        let reply = if i == multipart_index {
-            // Thalamus counts both text blocks, but not the newline OpenCode inserts.
-            rig.provider
-                .result_formats
-                .lock()
-                .unwrap()
-                .insert(key.clone(), "tool-result/v1".into());
-            json!({"content":[{"type":"text","text":first},{"type":"text","text":second}]})
-        } else {
-            json!({"content":[{"type":"text","text":text}]})
-        };
-        rig.provider.tool_replies.lock().unwrap().insert(key, reply);
-        let prompt = format!("NO_PROPERTIES_PROBE case-{i}");
+        rig.provider
+            .tool_replies
+            .lock()
+            .unwrap()
+            .insert(key.clone(), reply);
+        let start = rig.captures().len();
         let status = rig
             .turn(
                 &binding,
-                json!({"prompt":prompt,"send_id":"limit","plan":plan,"model":model()}),
+                json!({"prompt":format!("NO_PROPERTIES_PROBE case-{i}"),"send_id":"limit",
+                    "plan":plan,"model":model()}),
             )
             .await;
         assert_eq!(status["state"], "completed", "{status}");
-        let requests = rig.captures();
-        let output = requests
+        let requests = rig.captures().split_off(start);
+        let results: Vec<_> = requests
             .iter()
-            .find_map(|request| {
-                let messages = request["body"]["messages"].as_array()?;
-                if !messages.iter().any(|message| {
-                    message["role"] == "user" && message["content"].to_string().contains(&prompt)
-                }) {
-                    return None;
-                }
-                messages.iter().find(|message| message["role"] == "tool")?["content"].as_str()
-            })
-            .expect("a model request containing the tool response");
+            .flat_map(|request| model_tool_results(request, false))
+            .collect();
+        let [result] = results.as_slice() else {
+            panic!("case {i}: expected one tool result, got {}", results.len());
+        };
+        let output = result["content"].as_str().expect("tool result text");
         assert!(
-            !output.contains("full output saved"),
-            "case {i} was truncated"
+            output == expected,
+            "case {i}: expected {} bytes, got {}, tail {:?}",
+            expected.len(),
+            output.len(),
+            output.get(output.len().saturating_sub(100)..)
         );
-        if i == 4 {
-            assert!(output.contains("tool_result_too_large"), "{output}");
-        } else {
-            assert!(
-                output == text,
-                "case {i} changed: expected {} bytes, got {}",
-                text.len(),
-                output.len()
-            );
-        }
     }
     rig.running.shutdown().await;
 }
@@ -188,47 +236,52 @@ async fn real_opencode2_plan_tool_output_alias_obeys_the_lane_limit() {
     let rig = Rig::start("real-opencode2-output-alias-limit").await;
     let mut plan = plan(&["aft", "prefrontal-core"]);
     rig.provider.no_argument_probes(&mut plan, "aft");
-    let key = ("aft".into(), "probe_no_properties".into());
-    rig.provider
-        .result_formats
-        .lock()
-        .unwrap()
-        .insert(key.clone(), "tool-result/v1".into());
-
-    let fits = "é".repeat(32_768);
-    for (case, text) in [("fits", fits.clone()), ("oversized", format!("{fits}!"))] {
+    let key = ("aft".to_owned(), "probe_no_properties".to_owned());
+    let fits = "é".repeat(25_600);
+    let over = format!("{fits}!");
+    let note = "[The runner cut this result: 0 more lines (1 byte) were left out.]";
+    // An older provider's `output` string comes before `content`. In `tool-result/v1` it
+    // is an unknown member, so only `content` counts.
+    for (case, negotiated, output, expected) in [
+        ("fits", false, &fits, fits.clone()),
+        ("oversized", false, &over, format!("{fits}\n\n{note}")),
+        ("negotiated", true, &over, "the content".to_owned()),
+    ] {
+        if negotiated {
+            rig.provider
+                .result_formats
+                .lock()
+                .unwrap()
+                .insert(key.clone(), "tool-result/v1".into());
+        }
         let binding = rig.binding(&format!("ses_output_alias_{case}"));
         rig.provider.tool_replies.lock().unwrap().insert(
             key.clone(),
-            json!({"content":[{"type":"text","text":"not shown"}],"output":text}),
+            json!({"content":[{"type":"text","text":"the content"}],"output":output}),
         );
-        let prompt = format!("NO_PROPERTIES_PROBE output-alias-{case}");
+        let start = rig.captures().len();
         let status = rig
             .turn(
                 &binding,
-                json!({"prompt":prompt,"send_id":"output-alias","plan":plan,"model":model()}),
+                json!({"prompt":format!("NO_PROPERTIES_PROBE output-alias-{case}"),
+                    "send_id":"output-alias","plan":plan,"model":model()}),
             )
             .await;
         assert_eq!(status["state"], "completed", "{status}");
-        let requests = rig.captures();
-        let results = requests
+        let requests = rig.captures().split_off(start);
+        let results: Vec<_> = requests
             .iter()
-            .rev()
-            .filter(|request| request["body"]["messages"].to_string().contains(&prompt))
-            .map(|request| model_tool_results(request, false))
-            .find(|results| results.len() == 1)
-            .expect("a model request containing the tool response");
-        let received = results[0]["content"].as_str().expect("tool result text");
-        if case == "oversized" {
-            assert!(received.contains("tool_result_too_large"));
-            assert!(!received.contains("ééé"), "oversized output leaked");
-        } else {
-            assert!(
-                received == text,
-                "the output changed ({} bytes)",
-                received.len()
-            );
-        }
+            .flat_map(|request| model_tool_results(request, false))
+            .collect();
+        let [result] = results.as_slice() else {
+            panic!("{case}: expected one tool result, got {}", results.len());
+        };
+        let received = result["content"].as_str().expect("tool result text");
+        assert!(
+            received == expected,
+            "{case}: the output changed ({} bytes)",
+            received.len()
+        );
     }
     rig.running.shutdown().await;
 }
@@ -415,11 +468,7 @@ async fn real_opencode2_tool_finished_output_bytes_match_session_read() {
             "long-failure",
             json!({"content":[{"type":"text","text":long.clone()}],"isError":true,"errorCode":"probe_failed"}),
             "error",
-            if crate::native_tools::EXPECT_RESULT_CUT {
-                51_273
-            } else {
-                long.len()
-            },
+            51_273,
         ),
     ];
     for (name, reply, outcome, expected_bytes) in cases {
@@ -511,14 +560,10 @@ async fn real_opencode2_tool_finished_output_bytes_match_session_read() {
                 .or_else(|| error.as_str())
                 .unwrap();
             if name == "long-failure" {
-                let expected = if crate::native_tools::EXPECT_RESULT_CUT {
-                    format!(
-                        "{}\n\n[The runner cut this result: 0 more lines (10001 bytes) were left out.]",
-                        "x".repeat(51_200)
-                    )
-                } else {
-                    long.clone()
-                };
+                let expected = format!(
+                    "{}\n\n[The runner cut this result: 0 more lines (10001 bytes) were left out.]",
+                    "x".repeat(51_200)
+                );
                 assert_eq!(text, expected, "{name}: the saved error changed");
             } else {
                 assert_eq!(text, "FAILED 🪄", "{name}: the saved error changed");
@@ -543,6 +588,53 @@ async fn real_opencode2_tool_finished_output_bytes_match_session_read() {
         assert_eq!(early["output_bytes"], stored_bytes, "{name}: {early}");
     }
     rig.provider.tool_gates_by_call.lock().unwrap().clear();
+    rig.running.shutdown().await;
+}
+
+/// A long result is cut once: the text the host saved and the text in each later model
+/// request are the same, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_saves_the_cut_result_it_sends_and_keeps_it_after_a_restart() {
+    let mut rig = Rig::start("real-opencode2-saved-cut").await;
+    let mut before = Vec::new();
+    for stage in ["first", "restart"] {
+        if stage == "restart" {
+            rig.restart().await;
+        }
+        for (i, answer) in long_answers().into_iter().enumerate() {
+            let name = answer.name;
+            let binding = rig.binding(&format!("ses_saved_cut_{name}"));
+            let mut send = json!({"prompt":"Reply with done.","send_id":stage,"model":model()});
+            if stage == "first" {
+                let mut plan = plan(&["aft", "prefrontal-core"]);
+                rig.provider.no_argument_probes(&mut plan, "aft");
+                answer.script(&rig.provider, ("aft".into(), "probe_no_properties".into()));
+                send["prompt"] = json!(format!("NO_PROPERTIES_PROBE {name}"));
+                send["plan"] = plan;
+            }
+            let status = rig.turn(&binding, send).await;
+            assert_eq!(status["state"], "completed", "{name} {stage}: {status}");
+            let request = rig
+                .captures()
+                .into_iter()
+                .rfind(|request| !model_tool_results(request, false).is_empty())
+                .expect("a model request with the result");
+            let results = model_tool_results(&request, false);
+            let [result] = results.as_slice() else {
+                panic!("{name} {stage}: expected one tool result");
+            };
+            let saved = rig
+                .call(&binding, "session.history", json!({"form":"display"}))
+                .await;
+            answer.check(&saved, result);
+            if stage == "first" {
+                before.push(result.clone());
+            } else {
+                assert_eq!(*result, before[i], "{name}: the restart changed the result");
+            }
+        }
+    }
     rig.running.shutdown().await;
 }
 
@@ -576,9 +668,7 @@ async fn real_opencode2_records_the_cut_sample_sets() {
                 if stage == "restart" {
                     rig.restart().await;
                 }
-                if cut {
-                    rig.runner.enable_tool_result_cut_for_test();
-                }
+                rig.runner.set_tool_result_cut_for_test(cut);
                 let send = if stage == "first" {
                     json!({"prompt": format!("NO_PROPERTIES_PROBE {case}"), "send_id": stage,
                         "plan": plan, "model": model()})

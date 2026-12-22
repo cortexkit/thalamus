@@ -14,6 +14,17 @@ use tokio::time::Instant;
 // threshold, not a new timeout on the host or a promise to start the run.
 const START_ALLOWANCE_MS: u64 = 60_000;
 
+// What `interrupt_host_drain` spends on a session's running calls before it interrupts the
+// turn: the provider's window to hand a call back, with a margin for the host to record the
+// reply, then the time the host gets to record that a call left over may have run.
+const HAND_BACK_WITHIN: Duration =
+    Duration::from_millis(cortexkit_role_tool_provider::CALL_YIELD_DEADLINE_MS + 1_000);
+const RECORD_WITHIN: Duration = Duration::from_secs(2);
+/// The longest `interrupt_host_drain` can take before its first interrupt goes out.
+pub const CALLS_SETTLE_WITHIN: Duration =
+    Duration::from_millis(HAND_BACK_WITHIN.as_millis() as u64 + RECORD_WITHIN.as_millis() as u64);
+const RUNNER_RESTART: &str = "runner_restart";
+
 #[derive(Default)]
 pub(super) struct Drains(Mutex<BTreeMap<String, Drain>>);
 
@@ -110,6 +121,10 @@ impl Runner {
     }
 
     /// Draining holds new turns; stopping also fences deliveries that would join a turn.
+    ///
+    /// A session whose program may start no turn because of the model catalog's trust state
+    /// holds its accepted sends the same way, drain or not: they go out once the program was
+    /// replaced, or end when their turn is due ([`Runner::end_sends_for_catalog`]).
     pub(super) fn host_drain_phase(&self, session: &SessionRecord) -> Option<Phase> {
         self.host_drains
             .0
@@ -118,6 +133,7 @@ impl Runner {
             .values()
             .find(|drain| drain.host.runs(session))
             .map(|drain| drain.phase)
+            .or_else(|| self.catalog_holds(session).then_some(Phase::Draining))
     }
 
     fn session_drain(&self, session: &SessionRecord) -> Option<Drain> {
@@ -314,6 +330,8 @@ impl Runner {
             let runner = self.self_ref.clone();
             interrupts.spawn(async move {
                 if let Some(runner) = runner.upgrade() {
+                    // Held until the interrupt went out: no call starts in between.
+                    let _stopped = runner.settle_calls_before_stop(&reference).await;
                     let mut guard = Some(runner.lock(&reference).await);
                     if let Ok(Some(session)) = runner.session(&reference) {
                         if let Err(error) = runner.interrupt_host(&reference, &mut guard, &session).await {
@@ -325,6 +343,76 @@ impl Runner {
         }
         while interrupts.join_next().await.is_some() {}
         Ok(())
+    }
+
+    /// Give every running tool call of session `reference` a result its host records, before
+    /// that host is stopped. An interrupt instead ends a call as cancelled and the reply that
+    /// asked for it as aborted, although the tool may have done its work.
+    ///
+    /// Each provider is first asked to hand its call back: a command then goes on in the
+    /// background and its result reaches the session later. A call no provider hands back is
+    /// answered that it may have run. The session starts no call until the returned guard is
+    /// dropped.
+    async fn settle_calls_before_stop(
+        &self,
+        reference: &str,
+    ) -> super::shutdown_tools::StoppedCalls {
+        let open = || -> Result<Vec<String>, Error> {
+            Ok(self
+                .open_tool_calls_of(reference)?
+                .into_iter()
+                .map(|record| record.call_key)
+                .collect())
+        };
+        let running = open().unwrap_or_else(|error| {
+            tracing::warn!(target: "host_drain", session = %reference, ?error,
+                "could not read the running tool calls before a host update");
+            Vec::new()
+        });
+        if !running.is_empty() {
+            let id = self
+                .session(reference)
+                .ok()
+                .flatten()
+                .and_then(|session| session.host)
+                .map(|host| host.id.0);
+            if let (Some(provider), Some(id)) = (self.plan_provider(), id) {
+                let until = Instant::now() + HAND_BACK_WITHIN;
+                crate::native_tools::hand_back(&provider, &id, RUNNER_RESTART);
+                self.calls_recorded(reference, &running, until).await;
+            }
+        }
+        let until = Instant::now() + RECORD_WITHIN;
+        let stopped = self.shutdown_tools.stop_session(reference, until);
+        // A call the turn started while the others were handed back is answered here too.
+        let left = open().unwrap_or_default();
+        if !running.is_empty() || !left.is_empty() {
+            let recorded = self.calls_recorded(reference, &left, until).await;
+            tracing::info!(target: "host_drain", session = %reference, running = running.len(),
+                unknown = left.len(), recorded, "settled the running tool calls before a host update");
+        }
+        stopped
+    }
+
+    /// Wait until the host has recorded a result for each of `calls`, at most until
+    /// `deadline`; whether it has.
+    async fn calls_recorded(&self, reference: &str, calls: &[String], deadline: Instant) -> bool {
+        use super::store::tool_call_records::CallState;
+        loop {
+            // An unreadable record is not proof of a result.
+            let recorded = calls.iter().all(|key| {
+                self.tool_call_record(reference, key).is_ok_and(|record| {
+                    record.is_none_or(|record| record.state == CallState::Tombstone)
+                })
+            });
+            if recorded {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub fn finish_host_drain(&self, name: &str) {

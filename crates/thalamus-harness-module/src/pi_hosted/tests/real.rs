@@ -16,6 +16,7 @@ mod delivery_groups;
 mod host_unavailable;
 mod on_demand;
 mod on_demand_restart;
+mod ordered_pace;
 mod plan_view;
 mod read_tool;
 #[cfg(unix)]
@@ -1727,7 +1728,7 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held": {"reason": "waiting for consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}),
     );
     let mut plan = open_tests::head_plan(false, false, false);
     plan["senders"] = json!([PlanSender::new("aft").with_idle_start()]);

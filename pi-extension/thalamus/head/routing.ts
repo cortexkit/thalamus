@@ -51,7 +51,23 @@ export const MAX_DEADLINE_MS = 2000;
 // `account_selection_refused` (routing code `account_selection_unavailable`) with
 // `retry_after_secs`, and asks again after that long, instead of getting `null` and
 // sending on a login of its own.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string; step?: string };
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string; step?: string; request_id?: string; after?: string; exhausted?: unknown };
+
+function requestId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && Buffer.byteLength(value) <= 256;
+}
+
+function reportFields(report: unknown): unknown {
+  if (!report || typeof report !== "object" || Array.isArray(report)) return report;
+  if (!("request_id" in report || "started_at_ms" in report || "observed_at_ms" in report)) return report;
+  const fields: Record<string, unknown> = { ...report };
+  if (!requestId(fields.request_id)) delete fields.request_id;
+  for (const key of ["started_at_ms", "observed_at_ms"]) {
+    const value = fields[key];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) delete fields[key];
+  }
+  return fields;
+}
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -214,7 +230,13 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
               ...(typeof hold === "number" && Number.isInteger(hold) ? { hold_wait_max_s: hold } : {}),
               ...(typeof request?.warm_credential === "string" && request.warm_credential ? { warm_credential: request.warm_credential } : {}),
               ...(request?.candidates === undefined ? {} : { candidates: request.candidates }),
-              ...(request?.mode === "continue" ? { mode: "continue" as const } : {}),
+              ...(requestId(request?.request_id) ? { account_request_id: request.request_id } : {}),
+              ...(request?.mode === "continue" ? {
+                mode: "continue" as const,
+                ...(requestId(request.after) ? { after: request.after } : {}),
+                ...(request.exhausted && typeof request.exhausted === "object" && !Array.isArray(request.exhausted)
+                  ? { exhausted: reportFields(request.exhausted) } : {}),
+              } : {}),
               ...(request?.waits_for_capacity === true ? { waits_for_capacity: true as const } : {}),
               ...(asks && request?.waits_for_selection === true ? { waits_for_selection: true as const } : {}),
               // A main model step of the run, checked against its spending limits; a plugin
@@ -267,7 +289,7 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
           }
           const sequence = (sequences.get(connection) ?? 0) + 1;
           sequences.set(connection, sequence);
-          void connection.routing({ op: "report", sequence, report: sent, ...named }).catch(() => {});
+          void connection.routing({ op: "report", sequence, report: reportFields(sent), ...named }).catch(() => {});
         } catch {}
       },
       // Every live turn note the module placed in this session, in landing order, as

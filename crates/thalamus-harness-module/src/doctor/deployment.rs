@@ -62,7 +62,12 @@ pub(super) fn check(
     let path = paths.root().join("config.json");
     let deployment = match read(&path, &paths.data_home) {
         Ok(None) => {
-            deployment_finding(out, &path, "deployment.missing");
+            let id = if ran_agents(paths.root()) {
+                "deployment.missing"
+            } else {
+                "deployment.none"
+            };
+            deployment_finding(out, &path, id);
             Deployment::default()
         }
         result => match result
@@ -94,6 +99,23 @@ pub(super) fn check(
             out,
         );
     }
+}
+
+/// Whether an agent program ever ran under data folder `root`. Each one keeps its chats in
+/// a folder of its own, made when it first starts. Without any of them, a missing install
+/// file means that no agent program was set up yet, not that the file was lost.
+fn ran_agents(root: &Path) -> bool {
+    [
+        "opencode2-server",
+        "opencode2-worker-server",
+        "pi-sessions",
+        "claude-code",
+        "antigravity",
+    ]
+    .iter()
+    .any(|folder| {
+        std::fs::read_dir(root.join(folder)).is_ok_and(|mut entries| entries.next().is_some())
+    })
 }
 
 fn deployment_finding(out: &mut Vec<Finding>, path: &Path, id: &str) {

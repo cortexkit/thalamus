@@ -161,7 +161,14 @@ impl Flight {
     /// Preserve the first refusal of the initial request. Refusals after that request
     /// do not replace the error recorded here.
     pub fn refuse(&self, refusal: crate::runner::Refusal) {
-        if self.steps() <= 1 {
+        // A question one of whose requests went out has an answer, if a failed one.
+        let sent = refusal.code == cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN
+            && self
+                .admission
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .used;
+        if self.steps() <= 1 && !sent {
             self.refusal
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

@@ -15,6 +15,7 @@ directory is `0700` and the files are `0444`.
 ```json
 {
   "schema": 1,
+  "trust_id": "0123456789abcdef0123456789abcdef",
   "catalog_version": 42,
   "resolved_at_ms": 1786532400000,
   "models": {
@@ -32,6 +33,9 @@ directory is `0700` and the files are `0444`.
   }
 }
 ```
+
+`trust_id` names the period of trust the catalog was read in (see [Trust](#trust)). It is
+absent when Model Catalog gave none.
 
 Model keys are `provider_id/model_id` (split at the first slash). `models` is
 the ordinary catalog read; no login method applies. Thalamus copies only the
@@ -74,7 +78,7 @@ newest files it has already published. With no files, it leaves the configured
 model list alone and omits the marker. It publishes only when the exported facts
 or OpenCode model list changes, not for a version or timestamp change alone.
 The facts file and the rendered model list are both part of each host's launch.
-A newly published pair never drains or replaces a running host: draining the
+A newer pair from the same trust period never drains or replaces a running host: draining the
 shared OpenCode 2 server holds every new message until its running turns finish,
 and catalog changes are frequent. A running OpenCode 2 server or Pi head that
 Thalamus keeps running keeps the files it started with, which stay in place, and
@@ -85,6 +89,46 @@ stays in place longer if a live holder still names it. A module restart can
 adopt a host whose only launch difference is the newer facts, provided its
 launch recorded the paths it used. Hosts from older builds without that record
 still drain on a launch digest mismatch.
+
+## Trust
+
+Model Catalog can withdraw a signed catalog. It says so in `fusiform/catalog-trust.json`
+in the CortexKit data folder, and no model request built from the catalog may go out after
+that. When the catalog is trusted again, the file carries a new id, and data read under an
+earlier id is not used any more.
+
+When Model Catalog has a trust object, hosted programs get two more variables:
+
+- `CORTEXKIT_MODEL_FACTS_TRUST`: the path of that file.
+- `CORTEXKIT_MODEL_FACTS_TRUST_ID`: the `trust_id` of the facts the program was launched
+  with. Absent when they have none, or when it was launched without facts.
+
+Thalamus sets both itself; a value from the configuration or a card is dropped. They are
+not part of the launch digest.
+
+- **What it reads.** The file, at most once per second. A file that is missing or can't be
+  read is read again for 100 ms, since it can be in the middle of a replacement. Then
+  `catalog.status` decides. An answer without a trust object comes from a Model Catalog that
+  can't withdraw anything, so everything works as before, except that data read under an id
+  is no longer used. With no answer, work goes on only on a computer that never saw a trust
+  object; everywhere else new requests stop with cause `trust_record_unreadable`.
+- **What it remembers.** The last object seen is kept in `model-facts/trust.json`. After a
+  withdrawal, only a `verified` file or status answer allows requests again, never a missing
+  file or a restart.
+- **Launches.** A program gets the newest saved facts of the current trust period. If only
+  others are saved, Thalamus reads the catalog first, for up to five seconds, and launches
+  nothing if that fails (`model_list_refresh_failed`). Nothing is launched while the catalog
+  is withdrawn. Before a first release (`first_release_pending`), programs start without facts.
+- **Running programs.** An OpenCode 2 server or Pi whose facts are no longer trusted takes
+  no new turn, finishes the turns it runs, and is replaced as for a host update. The same
+  check is made when Thalamus adopts a program after its own restart. Facts without an id
+  stay valid while the file's `since_ms` is 0, so the upgrade replaces nothing.
+- **Claude Code and Antigravity.** Their gateways check before every request to the
+  provider, retries, fallback hosts, cache warms and forks included. A run belongs to the
+  trust period it started in, and so does a fork's base.
+
+[The runner's reference](harness-llm-runner.md) describes how sends, runs and forks end for
+these causes.
 
 ## Review a saved catalog offline
 

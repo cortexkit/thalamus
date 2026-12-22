@@ -460,6 +460,43 @@ async fn worker_server_does_not_fall_back_for_a_model_only_heads_loaded() {
     }
 }
 
+/// A prompt that changes no model runs under the one its session has on the server. A
+/// relaunch that put the fleet's `google` there sent a paid Gemini chat's second question
+/// to the Google login, which refuses the model.
+#[tokio::test]
+async fn a_relaunch_keeps_a_paid_gemini_chat_on_its_provider() {
+    let rig = Rig::new(false);
+    let _runner = runner(&rig);
+    const GEMINI: &str = "gemini-3.5-flash-lite";
+    let server = serve_answering(&rig.host, MODEL, |request| {
+        request.starts_with("GET /api/session/ses_paid ").then(|| {
+            (
+                200,
+                json!({"data":{"agent": DEFAULT_AGENT,
+                    "model": {"providerID":"google-platform", "id":GEMINI}}}),
+            )
+        })
+    })
+    .await;
+    let launch = |id: &str| -> Launch {
+        serde_json::from_value(json!({"session_ref":"ref_paid", "project_root":rig.root,
+            "model":{"provider":"google", "id":id}, "native_id":"ses_paid",
+            "open_id":uuid::Uuid::nil()}))
+        .unwrap()
+    };
+    rig.host
+        .launch_session("paid", &launch(GEMINI))
+        .await
+        .unwrap();
+    assert!(!hit(&asked(&server), "POST", "ses_paid", "/model"));
+    // Another model is selected as before.
+    rig.host
+        .launch_session("paid", &launch("gemini-other"))
+        .await
+        .unwrap();
+    assert!(hit(&asked(&server), "POST", "ses_paid", "/model"));
+}
+
 #[tokio::test]
 async fn worker_server_forks_and_scenario_copies_stay_on_the_parent_server() {
     let mut rig = Rig::new(true);

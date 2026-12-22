@@ -469,9 +469,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-naming"
-version = "0.5.22"
+version = "0.5.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6aa6cc8f66c170fffa3e7735b0aeef0a20741b06881a21c03ef392cc9257f145"
+checksum = "d62b0288dc8c70d5f010dd38804fa6c04c4fa011cab7cb302f1c5aa464fbb118"
 
 [[package]]
 name = "cortexkit-bus-nats"
@@ -661,9 +661,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.49"
+version = "0.10.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44cab98934a71e06da4a1fdf3f1b061e9e3bc557cb426e2b833806cf4be5e838"
+checksum = "56f533b7b400210d6a24fe46e94f9cdb590bcda99c4bf202b5da1a24aff803ba"
 dependencies = [
  "base64",
  "cortexkit-rich-ui-syntax",
@@ -677,9 +677,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner-conformance"
-version = "0.19.51"
+version = "0.19.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4e2aab462b753d3ca84f8f7b19678e1e529339b7b7135743ccd1a76035e38d4"
+checksum = "08b3a312ebd33388ecd6b79f69257938f183541d1136edc1753ee722ed95253f"
 dependencies = [
  "async-trait",
  "base64",
@@ -747,9 +747,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.38"
+version = "0.15.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4d41654d09dd2a0393ca7b5f8e0a235fb37f35c2925a705aad5812b9e94a745"
+checksum = "b4960af0e78d5fee8827754e1aa1374b0ffe1aa15fbd5d760680b223fe0271ee"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -1181,9 +1181,9 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fusiform-protocol"
-version = "0.108.0"
+version = "0.110.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51d0270c6b9eba65dc4e3872365e75212248b21e2212d36319caaab8c68a4c87"
+checksum = "8a354c323b6c03ce244e944804fca82a539e6e3a81e25b8ef47e806df7ab2524"
 dependencies = [
  "serde",
  "serde_json",

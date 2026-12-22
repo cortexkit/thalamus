@@ -1,5 +1,5 @@
 use super::*;
-use crate::routing::{Admission, SelectionFence};
+use crate::routing::{Admission, Continuation, SelectionFence};
 use std::future::Future;
 use thalamus_harness::ledger::ReceiptState;
 
@@ -12,6 +12,22 @@ enum SpendAsk<'a> {
         run_id: &'a str,
         messages_digest: &'a str,
     },
+}
+
+#[derive(Default)]
+struct ReportQuestion<'a> {
+    id: Option<&'a str>,
+    continuation: Option<Continuation<'a>>,
+}
+
+#[cfg(test)]
+impl From<bool> for ReportQuestion<'_> {
+    fn from(continues: bool) -> Self {
+        Self {
+            id: None,
+            continuation: continues.then(Continuation::default),
+        }
+    }
 }
 
 fn stopped(stop: super::spend_check::Stop) -> crate::routing::Selection {
@@ -132,6 +148,7 @@ impl Runner {
                 // The plugin's own deadline for this ask, in milliseconds: routing is
                 // waited for a little less, so the plugin hears the answer before it gives up.
                 let reply_wait = crate::routing::plugin_reply_wait(value["deadline_ms"].as_u64());
+                let id = crate::routing::request_reports::request_id;
                 let selection = self
                     .admit_selection(
                         session,
@@ -141,7 +158,14 @@ impl Runner {
                         value.get("warm_credential"),
                         value.get("candidates"),
                         super::answers::request_id(value),
-                        value["mode"] == "continue",
+                        ReportQuestion {
+                            id: id(&value["account_request_id"])
+                                .or_else(|| id(&value["request_id"])),
+                            continuation: (value["mode"] == "continue").then(|| Continuation {
+                                after: id(&value["after"]),
+                                exhausted: value.get("exhausted"),
+                            }),
+                        },
                         waits_for_capacity,
                         waits_for_selection,
                         if !refusals {
@@ -228,6 +252,17 @@ impl Runner {
     /// account routing chose, with a rate limit: routing hears it for the session's latest
     /// admission (`Relay::rate_limited`). Without a relay there is no one to tell.
     pub fn rate_limited(&self, session: &str, sequence: u64, limit: &crate::routing::RateLimited) {
+        self.rate_limited_for(session, sequence, limit, None, None);
+    }
+
+    pub fn rate_limited_for(
+        &self,
+        session: &str,
+        sequence: u64,
+        limit: &crate::routing::RateLimited,
+        id: Option<&str>,
+        observed: Option<u64>,
+    ) {
         let relay = self
             .store
             .routing
@@ -235,7 +270,7 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(relay) = relay {
-            relay.rate_limited(session, sequence, limit);
+            relay.rate_limited_for(session, sequence, limit, id, observed);
         }
     }
 
@@ -258,6 +293,7 @@ impl Runner {
         sequence: u64,
         account: &str,
         credential: &str,
+        request_id: Option<&str>,
     ) {
         if let Some(relay) = self
             .store
@@ -266,7 +302,7 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            relay.report_gateway_signed_out(session, sequence, account, credential);
+            relay.report_gateway_signed_out(session, sequence, account, credential, request_id);
         }
     }
 
@@ -315,7 +351,10 @@ impl Runner {
             None,
             None,
             request_id,
-            false,
+            ReportQuestion {
+                id: request_id,
+                ..Default::default()
+            },
             false,
             false,
             SpendAsk::Legacy,
@@ -342,6 +381,29 @@ impl Runner {
         request_id: Option<&str>,
         abort: impl Future<Output = ()> + Send,
     ) -> Admission {
+        self.admit_gateway_request(
+            session,
+            provider,
+            model,
+            hold_wait_max_s,
+            request_id,
+            request_id,
+            abort,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_gateway_request(
+        &self,
+        session: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        request_id: Option<&str>,
+        report_request_id: Option<&str>,
+        abort: impl Future<Output = ()> + Send,
+    ) -> Admission {
         self.admit_selection(
             session,
             provider,
@@ -350,7 +412,10 @@ impl Runner {
             None,
             None,
             request_id,
-            false,
+            ReportQuestion {
+                id: report_request_id,
+                ..Default::default()
+            },
             true,
             false,
             SpendAsk::Legacy,
@@ -370,6 +435,17 @@ impl Runner {
         provider: &str,
         model: &str,
     ) -> Admission {
+        self.admit_gateway_account_for(session, provider, model, None)
+            .await
+    }
+
+    pub async fn admit_gateway_account_for(
+        &self,
+        session: &str,
+        provider: &str,
+        model: &str,
+        request_id: Option<&str>,
+    ) -> Admission {
         self.admit_selection(
             session,
             provider,
@@ -378,7 +454,10 @@ impl Runner {
             None,
             None,
             None,
-            true,
+            ReportQuestion {
+                id: request_id,
+                continuation: Some(Continuation::default()),
+            },
             true,
             false,
             SpendAsk::Legacy,
@@ -428,6 +507,33 @@ impl Runner {
         continues: bool,
         abort: impl Future<Output = ()> + Send,
     ) -> Admission {
+        self.admit_claude_request(
+            session,
+            run_id,
+            messages_digest,
+            provider,
+            model,
+            hold_wait_max_s,
+            continues,
+            abort,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_claude_request(
+        &self,
+        session: &str,
+        run_id: &str,
+        messages_digest: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        continues: bool,
+        abort: impl Future<Output = ()> + Send,
+        request_id: Option<&str>,
+    ) -> Admission {
         self.admit_selection(
             session,
             provider,
@@ -436,7 +542,10 @@ impl Runner {
             None,
             None,
             None,
-            continues,
+            ReportQuestion {
+                id: request_id,
+                continuation: continues.then(Continuation::default),
+            },
             true,
             false,
             SpendAsk::Claude {
@@ -463,7 +572,7 @@ impl Runner {
     /// wait meanwhile. A run that already holds an account keeps using it, as the plugin
     /// does when given no answer.
     #[allow(clippy::too_many_arguments)]
-    async fn admit_selection(
+    async fn admit_selection<'a>(
         &self,
         session: &str,
         provider: &str,
@@ -472,7 +581,7 @@ impl Runner {
         warm_credential: Option<&Value>,
         candidates: Option<&Value>,
         request_id: Option<&str>,
-        continues: bool,
+        report: impl Into<ReportQuestion<'a>>,
         waits_for_capacity: bool,
         waits_for_selection: bool,
         spend_ask: SpendAsk<'_>,
@@ -481,6 +590,10 @@ impl Runner {
         withholds: impl FnOnce(&crate::routing::Selection) -> bool,
     ) -> crate::routing::Selection {
         use crate::routing::Selection;
+        let ReportQuestion {
+            id: report_request_id,
+            continuation,
+        } = report.into();
         let deadline = tokio::time::Instant::now() + reply_wait;
         // The module couldn't read its own records of the session's runs: no reason for
         // the host to choose an account itself, so a plugin that waits is told to.
@@ -588,7 +701,7 @@ impl Runner {
         let reuse_enabled = relay.account_reuse_enabled();
         // With general reuse disabled, keep the exception for a run started with an
         // explicit routing decision and no candidate view.
-        let decision_choice = if !continues
+        let decision_choice = if continuation.is_none()
             && !reuse_enabled
             && candidates.is_none()
             && run.route_decision_id.is_some()
@@ -619,14 +732,14 @@ impl Runner {
                 selection.admission_id = Some(id.clone());
                 return selection;
             }
-            if reuse_enabled && !continues {
+            if reuse_enabled && continuation.is_none() {
                 if let Some(selection) =
                     relay.reuse_choice(session, &run.run_id, requested_provider, model, candidates)
                 {
                     return selection;
                 }
             }
-            let continuation = if continues && !protected_side {
+            let continuation = if let Some(continuation) = continuation {
                 relay
                     .continue_account(
                         session,
@@ -637,6 +750,7 @@ impl Runner {
                         head_scope,
                         run.scope.as_ref(),
                         Some(fence),
+                        continuation,
                         deadline,
                         || self.now(),
                     )
@@ -793,6 +907,7 @@ impl Runner {
             }
         }
         if protected_side || selection.side_admission {
+            relay.record_question(session, &run.run_id, report_request_id, &selection);
             return selection;
         }
         // Noted before the run is read again below: a run that ended meanwhile is
@@ -811,7 +926,10 @@ impl Runner {
             .store
             .snapshot(session, |tx| tx.run::<RunRecord>(&run.run_id))
         {
-            Ok(Some(current)) if !current.terminal() => selection,
+            Ok(Some(current)) if !current.terminal() => {
+                relay.record_question(session, &run.run_id, report_request_id, &selection);
+                selection
+            }
             // A request routing held for capacity stays refused when its run ends: `NoRun`
             // would let the gateway send it on an account of its own choosing.
             Ok(_)
@@ -1097,6 +1215,62 @@ impl Runner {
 mod tests {
     use super::*;
     use crate::routing::{tests::Fake, Relay};
+
+    #[tokio::test]
+    async fn routing_continuation_reads_bridge_ids_and_ignores_another_runs_proof() {
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        let fake = Fake::new();
+        *fake.capabilities.lock().unwrap() = Some(["account_continue".to_owned()].into());
+        *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"a","credential_id":"c"},
+            "reason":{"decision_id":"d"}}));
+        let relay = Relay::new(fake.clone());
+        f.runner.set_routing(relay.clone());
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"proof", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        let foreign = relay
+            .select(
+                &session,
+                "other-run",
+                "anthropic",
+                "opus",
+                None,
+                None,
+                None,
+                || f.runner.now(),
+            )
+            .await;
+        relay.record_question(&session, "other-run", Some("other-run-question"), &foreign);
+        let first = f.runner.route_account_reply(&session, &json!({"op":"account_for",
+            "provider":"anthropic", "model":"opus", "request_id":"envelope-1", "account_request_id":"first"})).await;
+        assert_eq!(first["choice"]["credential_id"], "c");
+        let mut next = json!({"op":"account_for", "provider":"anthropic", "model":"opus",
+            "request_id":"envelope-2", "account_request_id":"next", "mode":"continue", "after":"other-run-question",
+            "exhausted":{"account":"a", "credential_id":"c", "limit_window":"seven_day", "observed_at_ms":100}});
+        let plain = f.runner.route_account_reply(&session, &next).await;
+        assert_eq!(plain["choice"]["credential_id"], "c");
+        assert!(fake
+            .account_requests()
+            .last()
+            .unwrap()
+            .get("mode")
+            .is_none());
+        next["after"] = json!("next");
+        next["request_id"] = json!("envelope-3");
+        next["account_request_id"] = json!("last");
+        f.runner.route_account_reply(&session, &next).await;
+        let asks = fake.account_requests();
+        let typed = asks.last().unwrap();
+        assert_eq!(typed["mode"], "continue");
+        assert_eq!(typed["admission_id"], plain["ask"]);
+        let wire = fake.observations(4).await;
+        let proof = wire
+            .iter()
+            .find(|r| r["kind"] == "account_limit_exhausted")
+            .unwrap();
+        assert_eq!(proof["admission_id"], plain["ask"]);
+    }
 
     /// Only no router and no active run leave the account to the host. A refusal keeps
     /// routing's code for the host, though the plugins' relay shape still reads null.

@@ -434,9 +434,18 @@ impl Warmer {
             // still waiting when this attempt goes out, never to its successor.
             let attempt_run =
                 run_id.filter(|run| self.sessions.warm_run(session_ref).as_deref() == Some(*run));
+            let Ok(cleared) = forward::clear(&*self.sessions, &request.catalog).await else {
+                return Outcome::Refused;
+            };
             let response = match self
                 .sender
-                .send(&lease.upstream, &request.path, headers, body.clone())
+                .send(
+                    cleared,
+                    &lease.upstream,
+                    &request.path,
+                    headers,
+                    body.clone(),
+                )
                 .await
             {
                 Ok(response) => response,

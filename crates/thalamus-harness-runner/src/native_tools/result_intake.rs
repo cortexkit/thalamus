@@ -1,13 +1,16 @@
 //! Intake of model-facing provider answers. Control replies and already recorded
 //! outcomes do not pass through this boundary.
 
-use super::{bounded, Outcome, Route};
+use super::{bounded, tool_result, Outcome, Route};
 use cortexkit_role_llm_runner::tool_result_limit::{self as limit, HostErrorLimit, ResultCut};
-use cortexkit_role_tool_provider::result::{self, ResultFormat, ToolResult};
+use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
+use cortexkit_role_tool_provider::result::{
+    self, ContentPart, ImageContent, ResultFormat, ToolResult,
+};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 
-pub(crate) const CUT_TOOL_RESULTS: bool = false;
+pub(crate) const CUT_TOOL_RESULTS: bool = true;
 
 /// A host that shortens failed results itself (llm-runner §11.3.1): its own limit, and
 /// the text it receives for a provider refusal, which is what that limit measures.
@@ -25,6 +28,8 @@ pub struct CutSettings {
     pub(crate) cut: bool,
     pub(crate) failed: Option<HostFailedResults>,
     pub(crate) succeeded: Option<&'static HostErrorLimit>,
+    /// Bytes of a host's own limit held back for text the runner adds after the cut.
+    pub(crate) reserve: usize,
 }
 
 impl CutSettings {
@@ -35,8 +40,63 @@ impl CutSettings {
             cut: CUT_TOOL_RESULTS,
             failed: None,
             succeeded: None,
+            reserve: 0,
         }
     }
+
+    /// The settings for a call sent to another computer. Its answer gets a line naming
+    /// that computer after the cut, and the host's limit counts that line too.
+    pub(crate) fn for_route(self, route: Option<&ToolRoute>) -> Self {
+        let Some(route) = route else { return self };
+        let line = json!(ToolRoutes::ran_on_text(&route.value)).to_string();
+        // The JSON quotes cover the separator before the line. In a refusal the line is
+        // escaped, and no host unit counts more than one per byte.
+        Self {
+            reserve: line.len(),
+            ..self
+        }
+    }
+
+    /// Whether the host passes `outcome` on without shortening it, as far as its own
+    /// limits are known.
+    pub(crate) fn host_passes(&self, outcome: &Value) -> bool {
+        let fits = |limit: &HostErrorLimit, texts: &[&str]| {
+            let units: usize = texts.iter().map(|text| limit.unit.measure(text)).sum();
+            units + texts.len().saturating_sub(1) * limit.unit.measure(&limit.joiner) <= limit.max
+        };
+        if outcome["outcome"] != "completed" {
+            let Some(host) = self.failed else { return true };
+            return serde_json::from_value(outcome.clone())
+                .is_ok_and(|outcome| fits(host.limit, &[&(host.refusal_text)(&outcome)]));
+        }
+        let mut shown = outcome.clone();
+        tool_result::project_outcome(&mut shown);
+        let reply = &shown["result"];
+        let limit = if reply["isError"] == true {
+            self.failed.map(|host| host.limit)
+        } else {
+            self.succeeded
+        };
+        let Some(limit) = limit else { return true };
+        if let Some(text) = reply.as_str().or_else(|| reply["output"].as_str()) {
+            return fits(limit, &[text]);
+        }
+        // The host's limit is known only for results made only of text.
+        let texts: Option<Vec<&str>> = reply["content"]
+            .as_array()
+            .map(|parts| parts.iter().map(|part| part["text"].as_str()).collect())
+            .unwrap_or_default();
+        texts.is_none_or(|texts| fits(limit, &texts))
+    }
+}
+
+/// `limit` with `reserve` units held back.
+fn holding_back(limit: &HostErrorLimit, reserve: usize) -> HostErrorLimit {
+    HostErrorLimit::new(
+        limit.unit,
+        limit.max.saturating_sub(reserve),
+        limit.joiner.clone(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,6 +141,7 @@ pub(crate) struct Policy {
     pub(crate) format: Format,
     pub(crate) failed: Option<HostFailedResults>,
     pub(crate) succeeded: Option<&'static HostErrorLimit>,
+    pub(crate) reserve: usize,
 }
 
 impl Policy {
@@ -94,7 +155,18 @@ impl Policy {
             format,
             failed: settings.failed,
             succeeded: settings.succeeded,
+            reserve: settings.reserve,
         }
+    }
+
+    fn failed_limit(self) -> Option<HostErrorLimit> {
+        self.failed
+            .map(|host| holding_back(host.limit, self.reserve))
+    }
+
+    fn succeeded_limit(self) -> Option<HostErrorLimit> {
+        self.succeeded
+            .map(|limit| holding_back(limit, self.reserve))
     }
 
     pub(crate) fn validate(self, body: &Value) -> Result<Option<ToolResult>, Outcome> {
@@ -133,56 +205,64 @@ impl Policy {
     }
 
     pub(crate) fn validated(self, mut result: Value, decoded: Option<ToolResult>) -> Intake {
+        // Only a legacy response can supply an output string instead of content.
+        if self.format == Format::V1 && result["output"].is_string() {
+            result.as_object_mut().unwrap().remove("output");
+        }
         if !self.cut {
-            return bounded(Outcome::Completed { result }).into();
+            return self.completed(bounded(Outcome::Completed { result }), None);
         }
         let cut = if let Some(mut typed) = decoded {
             let cut = limit::cut_for_host_limits(
                 &mut typed,
-                self.failed.map(|host| host.limit),
-                self.succeeded,
+                self.failed_limit().as_ref(),
+                self.succeeded_limit().as_ref(),
             );
             if cut.is_some() {
                 result["content"] = json!(typed.content);
-            }
-            // Host adapters give the legacy output string priority over content. A
-            // negotiated reply uses content, even if an unknown member was named output.
-            if result["output"].is_string() {
-                result
-                    .as_object_mut()
-                    .expect("decoded tool result")
-                    .remove("output");
             }
             cut
         } else {
             self.cut_legacy(&mut result)
         };
+        self.completed(Outcome::Completed { result }, cut)
+    }
+
+    fn completed(self, outcome: Outcome, cut: Option<ResultCut>) -> Intake {
+        let negotiated = self.format == Format::V1
+            && matches!(&outcome, Outcome::Completed { result } if tool_result::needs_format(result));
         Intake {
-            outcome: Outcome::Completed { result },
+            outcome,
             cut,
+            negotiated,
         }
     }
 
     fn cut_legacy(self, result: &mut Value) -> Option<ResultCut> {
         // The cutter returns text, not the original error state. Choose the limit
         // from the original body and keep that state in the stored envelope.
-        let host = if result["isError"] == true {
-            self.failed.map(|host| host.limit)
+        let host = if tool_result::failed(result) {
+            self.failed_limit()
         } else {
-            self.succeeded
+            self.succeeded_limit()
         };
-        let (shortened, cut) = match host {
-            Some(host) => limit::cut_legacy_for_host(result, host),
-            None => limit::cut_legacy(result),
-        }?;
+        let (content, cut) = match (tool_result::legacy_output(result), &host) {
+            (Some(output), Some(host)) => limit::cut_legacy_for_host(output, host),
+            (Some(output), None) => limit::cut_legacy(output),
+            (None, host) if result.is_object() => limit::cut_legacy_envelope(result, host.as_ref()),
+            (None, Some(host)) => limit::cut_legacy_for_host(result, host),
+            (None, None) => limit::cut_legacy(result),
+        }
+        .map(|(shortened, cut)| (json!(shortened.content), cut))
+        .or_else(|| cut_beside_unmeasured_images(result))?;
         if let Some(envelope) = result.as_object_mut() {
-            envelope.insert("content".into(), json!(shortened.content));
+            envelope.insert("content".into(), content);
             // Adapters prefer a legacy output string to content. Don't let it hide the cut.
             if envelope.get("output").is_some_and(Value::is_string) {
                 envelope.remove("output");
             }
         } else {
-            *result = json!(shortened);
+            *result = json!({"content":content});
         }
         Some(cut)
     }
@@ -199,21 +279,64 @@ impl Policy {
         }
         let cut = match (&mut outcome, self.failed) {
             (Outcome::ProviderError { .. }, Some(host)) if provider_refusal => {
-                host.cut_refusal(&mut outcome, call)
+                host.cut_refusal(&holding_back(host.limit, self.reserve), &mut outcome, call)
             }
             (Outcome::ProviderError { message, .. }, None) if provider_refusal => {
                 limit::cut_refusal(message)
             }
             _ => None,
         };
-        Intake { outcome, cut }
+        Intake {
+            cut,
+            ..outcome.into()
+        }
     }
+}
+
+/// Cut a legacy reply whose images give no pixel size. The shared cut takes only images
+/// with one, so it is lent a size while the text around the images is cut, and the
+/// provider's own image parts are then put back. An image counts nothing toward the
+/// limits, whatever its size.
+fn cut_beside_unmeasured_images(result: &Value) -> Option<(Value, ResultCut)> {
+    if !result.is_object()
+        || tool_result::legacy_output(result).is_some()
+        || limit::project_legacy_envelope(result)
+            != limit::LegacyModelProjection::AdapterMediaRequired
+    {
+        return None;
+    }
+    let parts = result["content"].as_array()?;
+    let mut images = parts.iter().filter(|part| part["type"] == "image");
+    let mut reply = ToolResult::new(
+        parts
+            .iter()
+            .map(|part| match part["text"].as_str() {
+                Some(text) if part["type"] == "text" => ContentPart::text(text),
+                _ => ContentPart::image(ImageContent::new("image/png", "", 1, 1)),
+            })
+            .collect(),
+    );
+    let cut = limit::cut(&mut reply)?;
+    let content = reply
+        .content
+        .iter()
+        .map(|part| match part {
+            ContentPart::Image(_) => images.next().cloned().unwrap_or_default(),
+            part => json!(part),
+        })
+        .collect();
+    Some((content, cut))
 }
 
 impl HostFailedResults {
     /// Cut a refusal's message so the text the host receives for the whole outcome, its
     /// code and detail included, stays within the host's limit.
-    fn cut_refusal(self, outcome: &mut Outcome, call: &str) -> Option<ResultCut> {
+    fn cut_refusal(
+        self,
+        host: &HostErrorLimit,
+        outcome: &mut Outcome,
+        call: &str,
+    ) -> Option<ResultCut> {
         let Outcome::ProviderError {
             code,
             message,
@@ -236,7 +359,7 @@ impl HostFailedResults {
             (self.refusal_text)(&envelope)
         };
         let (cut, final_rendering_fits) =
-            limit::cut_refusal_for_host_rendered_checked(message, self.limit, render);
+            limit::cut_refusal_for_host_rendered_checked(message, host, render);
         if !final_rendering_fits {
             tracing::warn!(target: "native_tools", call_key = call,
                 "a refusal's message could not be fitted to the host's limit for failed results; it was replaced");
@@ -274,11 +397,44 @@ fn claude_code_refusal_text(outcome: &Outcome) -> String {
 pub struct Intake {
     pub(crate) outcome: Outcome,
     pub(crate) cut: Option<ResultCut>,
+    /// The completed reply can be read only as `tool-result/v1`
+    /// ([`tool_result::needs_format`]).
+    pub(crate) negotiated: bool,
 }
 
 impl From<Outcome> for Intake {
     fn from(outcome: Outcome) -> Self {
-        Self { outcome, cut: None }
+        Self {
+            outcome,
+            cut: None,
+            negotiated: false,
+        }
+    }
+}
+
+impl Intake {
+    /// The outcome as the call's record keeps it: the provider's whole reply, with its
+    /// format when the reply can't be read without it.
+    pub(crate) fn recorded(&self) -> Value {
+        let mut recorded = serde_json::to_value(&self.outcome).expect("an outcome is JSON");
+        if self.negotiated {
+            recorded[tool_result::FORMAT] = json!(Format::V1.as_str());
+        }
+        recorded
+    }
+
+    /// The outcome with a completed reply reduced to the model's part.
+    pub(crate) fn for_model(self) -> Outcome {
+        let mut recorded = self.recorded();
+        match self.outcome {
+            Outcome::Completed { .. } => {
+                tool_result::project_outcome(&mut recorded);
+                Outcome::Completed {
+                    result: recorded["result"].take(),
+                }
+            }
+            outcome => outcome,
+        }
     }
 }
 

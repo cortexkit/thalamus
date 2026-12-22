@@ -112,6 +112,9 @@ pub struct Driver {
     connections: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     event_client: std::sync::OnceLock<Arc<Client>>,
+    /// For tests: deliver text and reasoning starts late ([`late_starts::LateStarts`]).
+    #[cfg(test)]
+    pub(crate) late_starts: late_starts::LateStarts,
 }
 
 #[derive(PartialEq, Eq)]
@@ -202,6 +205,8 @@ impl Driver {
             connections: Default::default(),
             #[cfg(test)]
             event_client: Default::default(),
+            #[cfg(test)]
+            late_starts: Default::default(),
         });
         tokio::spawn(follow(Arc::downgrade(&driver)));
         driver
@@ -354,10 +359,16 @@ impl Driver {
                 queue
             }
         };
-        if queue.push(live::slim(event)) {
-            // The event stream itself is intact. Only the live projection fell behind;
-            // read the session's rows to recover what it couldn't show in real time.
-            self.wake(native);
+        #[cfg(test)]
+        let events = self.late_starts.reorder(live::slim(event));
+        #[cfg(not(test))]
+        let events = [live::slim(event)];
+        for event in events {
+            if queue.push(event) {
+                // The event stream itself is intact. Only the live projection fell behind;
+                // read the session's rows to recover what it couldn't show in real time.
+                self.wake(native);
+            }
         }
     }
 
@@ -1685,10 +1696,13 @@ async fn store_rows_inner(
                 continue;
             }
             // A polite stop can finish writing the cut reply as aborted. Like an
-            // unfinished reply from the previous server, it is not the resumed step.
+            // unfinished reply from the previous server, it is not the resumed step, unless
+            // it sent a tool call: the call may have run, so the model must see it.
             if previous_server && (unfinished || row["error"]["type"] == "aborted") {
                 if let Some(id) = id {
-                    if runner.waits_for_restart(reference)? {
+                    if runner.waits_for_restart(reference)?
+                        && !runner.reply_sent_calls(reference, id)?
+                    {
                         runner.exclude_host_message(reference, id).await?;
                         continue;
                     }
@@ -2208,6 +2222,65 @@ pub(crate) fn observe_retry(runner: &crate::runner::Runner, session: &str, event
         // starts next ends the wait whatever reply it names.
         Some("session.step.started") => runner.host_retry_cleared(session),
         _ => {}
+    }
+}
+
+/// For tests: real OpenCode 2 events of one session in the order a slow durable event
+/// gives them. OpenCode publishes an item's start durably and its fragments ephemerally,
+/// so a fragment can overtake its start, which a test can't make the real server do.
+#[cfg(test)]
+pub(crate) mod late_starts {
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub(crate) struct LateStarts(Mutex<State>);
+
+    #[derive(Default)]
+    struct State {
+        /// How many fragments overtake each text or reasoning start; none when 0.
+        fragments: usize,
+        /// The start held back now, and how many fragments passed it.
+        held: Option<(Value, usize)>,
+        overtaken: usize,
+    }
+
+    impl LateStarts {
+        /// From now on, let `fragments` fragments overtake each text or reasoning start.
+        pub(crate) fn after(&self, fragments: usize) {
+            self.0.lock().unwrap().fragments = fragments;
+        }
+
+        /// How many starts arrived after fragments of their item.
+        pub(crate) fn overtaken(&self) -> usize {
+            self.0.lock().unwrap().overtaken
+        }
+
+        /// The events to pass on now that `event` came. Durable events stay in order.
+        pub(super) fn reorder(&self, event: Value) -> Vec<Value> {
+            let mut state = self.0.lock().unwrap();
+            let kind = event["type"].as_str().unwrap_or_default();
+            if state.fragments == 0 {
+                return vec![event];
+            }
+            if matches!(kind, "session.text.started" | "session.reasoning.started") {
+                let earlier = state.held.replace((event, 0));
+                return earlier.into_iter().map(|(start, _)| start).collect();
+            }
+            let fragment = matches!(kind, "session.text.delta" | "session.reasoning.delta");
+            match state.held.take() {
+                Some((start, passed)) if fragment && passed + 1 < state.fragments => {
+                    state.held = Some((start, passed + 1));
+                    vec![event]
+                }
+                Some((start, _)) if fragment => {
+                    state.overtaken += 1;
+                    vec![event, start]
+                }
+                Some((start, _)) => vec![start, event],
+                None => vec![event],
+            }
+        }
     }
 }
 

@@ -1,8 +1,9 @@
 use crate::runner::import::app as chat_import;
 use crate::runner_assembly::UpgradeAssembly;
 use crate::{
-    cli, health::Health, management::SharedLedger, repair_hidden_pi_replies as pi_repair,
-    runner::retention::apply as retention_apply, Error, MODULE_ID,
+    cli, harness_ops, health::Health, management::SharedLedger,
+    repair_hidden_pi_replies as pi_repair, runner::retention::apply as retention_apply, Error,
+    MODULE_ID,
 };
 use cortexkit_role_routing::placement::HarnessCapability;
 use cortexkit_store::SqliteStore;
@@ -65,6 +66,8 @@ pub(crate) fn manifest_with_harnesses(
     let routine = vec![
         crate::runner::harness_move::TRANSLATE.into(),
         crate::scenario_copy::OPERATION.into(),
+        harness_ops::INSTALL.into(),
+        harness_ops::REMOVE.into(),
     ];
     ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
@@ -168,6 +171,21 @@ pub(crate) fn manifest_with_harnesses(
                     ),
                 },
                 ManagementOperation {
+                    name: harness_ops::STATUS.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("Read harness availability and install progress.".into()),
+                },
+                ManagementOperation {
+                    name: harness_ops::INSTALL.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Install a harness for Thalamus without changing personal copies.".into()),
+                },
+                ManagementOperation {
+                    name: harness_ops::REMOVE.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Remove a harness's private Thalamus copies.".into()),
+                },
+                ManagementOperation {
                     name: chat_import::LIST_SOURCES.into(),
                     kind: ManagementOperationKind::Query,
                     description: Some("List existing OpenCode and Pi chats without changing them.".into()),
@@ -223,6 +241,12 @@ pub(crate) fn manifest_with_harnesses(
         .expect("harness move reset has a declared operation and a valid title")
         .operation_title(crate::scenario_copy::OPERATION, "Copy an OpenCode chat")
         .expect("scenario copying has a declared operation and a valid title")
+        .operation_title(harness_ops::STATUS, "Read harness status")
+        .expect("harness status has a declared operation and a valid title")
+        .operation_title(harness_ops::INSTALL, "Install a harness")
+        .expect("harness install has a declared operation and a valid title")
+        .operation_title(harness_ops::REMOVE, "Remove a private harness")
+        .expect("harness removal has a declared operation and a valid title")
         .operation_title(chat_import::LIST_SOURCES, "List chats for import")
         .expect("import listing has a declared operation and a valid title")
         .operation_title(chat_import::PREPARE, "Prepare an existing chat for install")
@@ -710,6 +734,7 @@ pub(crate) fn open_runner(
         .map(|config| crate::claude_code::host::ClaudeCodeHost::new(ledger.clone(), config, root));
     if let Some(host) = &claude_code {
         hosts.insert(crate::claude_code::HARNESS.into(), host.clone());
+        host.catalog_trust.set(compat.trust.clone());
         host.set_health(health.clone());
     }
     let antigravity = config
@@ -718,6 +743,7 @@ pub(crate) fn open_runner(
         .map(|config| crate::antigravity::host::AntigravityHost::new(ledger.clone(), config, root));
     if let Some(host) = &antigravity {
         hosts.insert(crate::antigravity::HARNESS.into(), host.clone());
+        host.catalog_trust.set(compat.trust.clone());
     }
     // Pi heads, when the configuration has a `pi` section. Each head attaches through the
     // Pi attach endpoint, which starts with the hosted-head supervisor in `start_pi`.
@@ -729,6 +755,7 @@ pub(crate) fn open_runner(
         None => None,
     };
     if let Some((host, _)) = &pi {
+        host.catalog_trust.set_launches(compat.clone());
         hosts.insert(
             crate::pi_head::HARNESS.into(),
             host.clone() as Arc<dyn crate::runner::host::Host>,
@@ -779,10 +806,13 @@ pub(crate) fn open_runner(
     let effort_catalog = crate::runner::effort_catalog::Catalog::new(
         routes.shared_tool_transport(crate::runner::effort_catalog::MODULE),
     );
+    compat.trust.attach(&effort_catalog);
+    effort_catalog.set_trust(compat.trust.clone());
     let refresh = crate::model_facts::Refresh::new(
         root.to_path_buf(),
         Arc::new(config.clone()),
-        compat.clone(),
+        compat,
+        &effort_catalog,
     );
     effort_catalog.start(refresh.map(|refresh| Box::new(refresh) as _));
     runner.set_effort_catalog(effort_catalog);
@@ -962,7 +992,8 @@ pub(crate) fn start_compat(
         return compat;
     }
     let mut compat = crate::holder_launch::compat::Compat::this_build();
-    if let Some(paths) = config.cached_model_paths(root) {
+    compat.trust = crate::catalog_trust::Checker::open(root);
+    if let Some(paths) = config.cached_model_paths(root, &compat.trust) {
         compat.update_model_paths(root, config.clone(), paths);
     }
     compat.opencode2_launch =
@@ -982,6 +1013,9 @@ fn held_compat(
 ) -> crate::holder_launch::compat::Compat {
     let mut compat = start_compat(root, config);
     compat.silent = silent.clone();
+    // This process serves the folder, so what it sees of a withdrawal is kept for its next
+    // start.
+    compat.trust.own_marker();
     compat
 }
 
@@ -1310,6 +1344,7 @@ async fn run_inner(
         stream,
         ack.clone(),
         health.clone(),
+        Arc::new(harness_ops::StatusReader::unconfigured(root.clone())),
         drain.clone(),
         serving.clone(),
         #[cfg(not(windows))]
@@ -2383,6 +2418,7 @@ pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
         drain,
         claims,
         config_replies,
+        None,
         #[cfg(not(windows))]
         None,
     )
@@ -2398,6 +2434,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
     drain: &crate::drain::Drain,
     claims: Option<Arc<registration::Claims>>,
     config_replies: Option<&config_gate::Replies>,
+    management: Option<Arc<harness_ops::StatusReader>>,
     #[cfg(not(windows))] upgrade: Option<&upgrade::Notice>,
 ) -> Result<(), Error> {
     let _close_claims = registration::CloseClaims(claims.clone());
@@ -2959,6 +2996,47 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 match crate::scenario_copy::serve(runner.as_deref(), principal.as_ref(), scoped, &frame.body).await {
                                     Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
                                     Err((code, message)) => error(&frame, code, &message),
+                                }
+                            }).await;
+                            if let Ok(response) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
+                    if let Some(request) = (!frame.header.flags.is_binary()
+                        && frame.body.len() <= MAX_REQUEST_BYTES)
+                        .then(|| harness_ops::WireRequest::parse(&frame.body))
+                        .flatten()
+                    {
+                        let op = request.op.name();
+                        if let Err((code, message)) = admit_operator_management(op, binding.as_ref()) {
+                            send(tx, error(&frame, code, &message)?).await?;
+                            continue;
+                        }
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let Some(management) = management.clone() else {
+                            send(tx, error(&frame, "unavailable", "harness management has no module data directory")?).await?;
+                            continue;
+                        };
+                        let question = match request.confirmation(&management) {
+                            Ok(Some(summary)) => Some(confirmations.ask(tx, &frame, op, summary)?),
+                            Ok(None) => None,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
+                        };
+                        let egress = tx.clone();
+                        event_jobs.spawn(async move {
+                            let response = operator_confirm::then(&frame, question, async {
+                                match request.serve(&management).await {
+                                    Ok(value) => reply(&frame, FrameType::Response, value?),
+                                    Err(refusal) => refusal_frame(&frame, &refusal),
                                 }
                             }).await;
                             if let Ok(response) = response {

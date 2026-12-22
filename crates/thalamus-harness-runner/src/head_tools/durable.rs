@@ -252,10 +252,6 @@ fn recorded_answer(runner: &Runner, reference: &str, key: &str) -> Option<Value>
         .and_then(|record| answer_of(&record))
 }
 
-fn outcome_json(outcome: &Outcome) -> Value {
-    serde_json::to_value(outcome).expect("an outcome is JSON")
-}
-
 /// Whether the call's tool was declared `pure` when the call was sent: then it may be
 /// sent again after its result was lost. A tool declared nothing counts as mutating.
 fn pure(record: &ToolCallRecord) -> bool {
@@ -332,7 +328,7 @@ impl CallLog for RecordLog {
     }
 
     async fn withdrawal(&self, answer: &Value, outcome: Option<&Intake>) {
-        let body = outcome.map(|intake| outcome_json(&intake.outcome));
+        let body = outcome.map(Intake::recorded);
         write_outcome(&self.key, self.deadline + WITHDRAW_GRACE, || {
             if let Some(body) = &body {
                 self.runner.settle_withdrawal(
@@ -366,7 +362,7 @@ impl CallLog for RecordLog {
             &self.incarnation,
             self.dispatches,
             CallAnswer {
-                outcome: &outcome_json(&intake.outcome),
+                outcome: &intake.recorded(),
                 cut: intake.cut,
             },
         ) {
@@ -375,7 +371,7 @@ impl CallLog for RecordLog {
     }
 
     async fn yielded(&self, call: &HandedBack, intake: &Intake) -> Option<NoticeDone> {
-        let outcome = outcome_json(&intake.outcome);
+        let outcome = intake.recorded();
         match write_outcome(&self.key, self.deadline, || {
             self.runner.settle_yielded_answer(
                 &self.reference,
@@ -435,6 +431,14 @@ struct Sending {
     loop_ticket: Option<super::loops::Ticket>,
     remote: Option<(String, cortexkit_role_llm_runner::tool_routes::ToolRoute)>,
     pure: bool,
+}
+
+impl Sending {
+    fn cut_settings(&self, runner: &Runner) -> crate::native_tools::result_intake::CutSettings {
+        runner
+            .cut_settings(&self.reference)
+            .for_route(self.remote.as_ref().map(|(_, route)| route))
+    }
 }
 
 /// Forget keyed call `map_key`'s answer after [`UNCOLLECTED`], unless the key names a
@@ -983,10 +987,9 @@ impl HeadTools {
                     {
                         // The provider kept the earlier sending's result after all: it is
                         // the call's outcome, and the call isn't sent again.
-                        *prior_outcome.lock().unwrap() = Some(result.intake(Policy::with(
-                            *prior_format,
-                            runner.cut_settings(&sent.reference),
-                        )));
+                        *prior_outcome.lock().unwrap() = Some(
+                            result.intake(Policy::with(*prior_format, sent.cut_settings(&runner))),
+                        );
                         return Err(());
                     }
                 }
@@ -1054,7 +1057,7 @@ impl HeadTools {
                     upgrade: Some(&runner.daemon_upgrade),
                     late_ready: Some(late_ready),
                     kept_restart: Some(&kept_restart),
-                    cut: runner.cut_settings(&sent.reference),
+                    cut: sent.cut_settings(&runner),
                 };
                 match &sent.remote {
                     Some((provider, route)) => {
@@ -1087,9 +1090,10 @@ impl HeadTools {
             // A stored result found just before dispatch replaces the lane's refusal.
             // Keep it until recording the outcome and taking the provider's stored
             // late result can commit together.
-            let Intake { outcome, cut } = prior_outcome.into_inner().unwrap().unwrap_or(outcome);
+            let intake = prior_outcome.into_inner().unwrap().unwrap_or(outcome);
+            let cut = intake.cut;
             if matches!(
-                &outcome,
+                &intake.outcome,
                 Outcome::OutcomeUnknown {
                     route_end: Some(subc_client_rs::consumer::RouteEndReason::Daemon(
                         subc_client_rs::RouteCloseReason::Restart,
@@ -1117,7 +1121,7 @@ impl HeadTools {
                 let _ = settled.send(Some(json!({"pending": true})));
                 return;
             }
-            if matches!(outcome, Outcome::UpgradeCutoff) {
+            if matches!(intake.outcome, Outcome::UpgradeCutoff) {
                 if let Some(tools) = tools.upgrade() {
                     tools
                         .take_up_after_upgrade(target, sent, &lane, settled)
@@ -1125,7 +1129,7 @@ impl HeadTools {
                 }
                 return;
             }
-            let publish_by = if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+            let publish_by = if matches!(intake.outcome, Outcome::OutcomeUnknown { .. }) {
                 if publish_by.is_none() && sent.dispatch.waits_for_shutdown_result() {
                     sent.dispatch.shutdown_result().await
                 } else {
@@ -1134,11 +1138,17 @@ impl HeadTools {
             } else {
                 None
             };
-            let mut outcome = outcome_json(&outcome);
+            let mut outcome = intake.recorded();
             if let Some(ticket) = loop_ticket {
                 // Include guidance in the outcome itself, so a replay gives the host
                 // the same answer without rebuilding the in-memory streak.
-                ticket.answered(&mut outcome);
+                let settings = runner.cut_settings(&sent.reference);
+                let route = sent.remote.as_ref().map(|(_, route)| route);
+                ticket.answered_within(&mut outcome, |noted| {
+                    let mut shown = noted.clone();
+                    crate::native_tools::tool_routes::annotate(&mut shown, route);
+                    settings.host_passes(&shown)
+                });
             }
             let settle = if publish_by.is_some() {
                 Runner::settle_shutdown_tool_call
@@ -1392,7 +1402,9 @@ impl HeadTools {
     ) {
         let policy = Policy::with(
             self.runner.result_dispatch_format(&reference, &record),
-            self.runner.cut_settings(&reference),
+            self.runner
+                .cut_settings(&reference)
+                .for_route(record.remote_route()),
         );
         let deadline = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
         let until = instant_at(record.deadline_at);
@@ -1467,13 +1479,11 @@ impl HeadTools {
         };
         if pending && matches!(recovery, Recovery::Restart) {
             if let Some(reply) = reply {
-                let outcome = finish_withdrawal(reply, Some(&log), Some(policy))
-                    .await
-                    .outcome;
+                let intake = finish_withdrawal(reply, Some(&log), Some(policy)).await;
                 let answer = recorded_answer(&self.runner, &reference, &record.call_key)
-                    .unwrap_or_else(|| json!({"result": outcome}));
+                    .unwrap_or_else(|| json!({"result": intake.recorded()}));
                 let _ = settled.send(Some(answer));
-                if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+                if matches!(intake.outcome, Outcome::OutcomeUnknown { .. }) {
                     watch_recovered_late(
                         &self.runner,
                         &self.ledger,
@@ -1668,7 +1678,9 @@ impl HeadTools {
         ) {
             let intake = result.intake(Policy::with(
                 prior_format,
-                self.runner.cut_settings(reference),
+                self.runner
+                    .cut_settings(reference)
+                    .for_route(record.remote_route()),
             ));
             return match self.runner.settle_tool_answer(
                 reference,
@@ -1676,7 +1688,7 @@ impl HeadTools {
                 &record.incarnation,
                 record.dispatches,
                 CallAnswer {
-                    outcome: &outcome_json(&intake.outcome),
+                    outcome: &intake.recorded(),
                     cut: intake.cut,
                 },
             ) {
@@ -2064,7 +2076,7 @@ async fn settle_recovered(
     outcome: Option<&Intake>,
     recovery: Recovery,
 ) -> bool {
-    let body = outcome.map(|intake| outcome_json(&intake.outcome));
+    let body = outcome.map(Intake::recorded);
     let answer = body.as_ref().map(|body| CallAnswer {
         outcome: body,
         cut: outcome.and_then(|intake| intake.cut),
@@ -2204,10 +2216,14 @@ pub async fn await_late(
     }
     let missing = result.is_none();
     let outcome = match result {
-        Some(outcome) => Some(outcome.intake(Policy::with(
-            runner.result_dispatch_format(&reference, &record),
-            runner.cut_settings(&reference),
-        ))),
+        Some(outcome) => Some(
+            outcome.intake(Policy::with(
+                runner.result_dispatch_format(&reference, &record),
+                runner
+                    .cut_settings(&reference)
+                    .for_route(record.remote_route()),
+            )),
+        ),
         None if record.state == CallState::Held && matches!(recovery, Recovery::Restart) => Some(
             Outcome::unknown(
                 "deadline_exceeded",

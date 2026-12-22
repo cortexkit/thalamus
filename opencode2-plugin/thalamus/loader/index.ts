@@ -17,7 +17,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import type { Plugin } from "@opencode/plugin";
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission";
-import type { SessionCompaction, SessionContext, SessionHttpRequest, SessionPrompt, SessionWebSocketHandshake, SessionWebSocketSend } from "@opencode/plugin/promise/session";
+import type { SessionCompaction, SessionContext, SessionHttpRequest, SessionPrompt, SessionRetry, SessionWebSocketHandshake, SessionWebSocketSend } from "@opencode/plugin/promise/session";
 
 type Context = Plugin.Context;
 type ToolCallEvent = { readonly sessionID: string; tool: string };
@@ -45,8 +45,9 @@ export type Version = {
   compaction(event: SessionCompaction): Promise<unknown>;
   gate(event: ToolCallEvent): unknown;
   tierHttp?(event: SessionHttpRequest): Promise<void>;
-  tierHandshake?(event: SessionWebSocketHandshake): void;
-  tierFrame?(event: SessionWebSocketSend): void;
+  tierHandshake?(event: SessionWebSocketHandshake): void | Promise<void>;
+  tierFrame?(event: SessionWebSocketSend): void | Promise<void>;
+  stopRetry?(event: SessionRetry): void;
   hydrate(sessions: readonly Registered[]): Promise<void>;
   retire(): Promise<void>;
   // The questions this version is answering in fork sessions, which a newer version takes
@@ -341,6 +342,7 @@ export function setupLoader(ctx: Context, options?: LoaderOptions) {
     ctx.session.hook("http.request", (event) => loader.loaded()?.tierHttp?.(event)),
     ctx.session.hook("experimental.ws.handshake", (event) => loader.loaded()?.tierHandshake?.(event)),
     ctx.session.hook("experimental.ws.send", (event) => loader.loaded()?.tierFrame?.(event)),
+    ctx.session.hook("retry", (event) => loader.loaded()?.stopRetry?.(event)),
     ctx.tool.hook("execute.before", async (event) => { await (await loader.using()).gate(event); }),
     ctx.permission.hook("evaluate", (event) => answerPermission(event)),
     // Auxiliary model requests have no plan: a title or summary run would send the

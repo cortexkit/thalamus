@@ -3,7 +3,7 @@
 `real_runner_conformance` (`tests/live.rs`) runs the pinned conformance kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.5.1** server, or, with `KIT_HOST=claude-code`, on real Claude
-Code **2.1.354** (see [Claude Code](#claude-code)), or, with `KIT_HOST=pi`, on real
+Code **2.1.355** (see [Claude Code](#claude-code)), or, with `KIT_HOST=pi`, on real
 Pi **1.11.0** for [send-created sessions](#pi). It is an opt-in, Linux-only test
 (`#[ignore]`d, and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
 that the module and its private daemon start.
@@ -231,11 +231,11 @@ KIT_CASES=tool_routes_admission_refusals,tool_routes_offered_definition,tool_rou
 `KIT_HOST=claude-code` (unset or `opencode2` keeps OpenCode 2) runs the same cases on
 the module's Claude Code host, which starts one headless `claude` per session. The
 module's configuration gets a `claude_code` section naming the binary in
-`THALAMUS_CLAUDE_CODE_BIN`, whose `--version` must be `2.1.354 (Claude Code)`,
-`2.1.353 (Claude Code)`, `2.1.352 (Claude Code)`, `2.1.351 (Claude Code)`, `2.1.350 (Claude Code)`,
-`2.1.349 (Claude Code)`, `2.1.348 (Claude Code)`, `2.1.347 (Claude Code)`, `2.1.346 (Claude Code)`,
-`2.1.341 (Claude Code)`, `2.1.337 (Claude Code)`, `2.1.336 (Claude Code)`, `2.1.335 (Claude Code)`,
-or `2.1.332 (Claude Code)`
+`THALAMUS_CLAUDE_CODE_BIN`, whose `--version` must be `2.1.355 (Claude Code)`,
+`2.1.354 (Claude Code)`, `2.1.353 (Claude Code)`, `2.1.352 (Claude Code)`, `2.1.351 (Claude Code)`,
+`2.1.350 (Claude Code)`, `2.1.349 (Claude Code)`, `2.1.348 (Claude Code)`, `2.1.347 (Claude Code)`,
+`2.1.346 (Claude Code)`, `2.1.341 (Claude Code)`, `2.1.337 (Claude Code)`, `2.1.336 (Claude Code)`,
+`2.1.335 (Claude Code)`, or `2.1.332 (Claude Code)`
 (`probes/claude-code-linux/fetch.sh` stages it), and the repository's
 `claude-code-plugin/thalamus` plugin. The rig's runner routes and its reads of the
 module's store name the session's harness as `claude-code`, where the OpenCode 2 runs
@@ -282,13 +282,20 @@ so the rig never declares a group the runner does not serve. The rig adds the fi
 live `role.describe` before it sends a limit.
 
 `ToolResultCut` follows the activation constant in the source tree that builds the
-probe's harness executable; it is not an environment option. The cut cases read
-native text from `session.read` and counts from the private runner store. OpenCode
-2's embedded result joins by its assistant message and call id; the separate Pi
-and Claude Code results join by the stored result message and part. The kit
-checks the display `cut` member independently. `tool_result_cut_error_keeps_code`
-is inapplicable: the scripted provider can send a refusal but cannot set up a
-negotiated `tool-result/v1` error result. The runner test
+probe's harness executable; it is not an environment option. With the cut compiled
+in, only Claude Code also declares `ToolResultHostLimit`. It reports the published
+Claude Code text limit and measures refusals as their actual JSON envelope, with
+code `scripted_tool_error` and `detail: null`. The scripted legacy failure's session
+omits `tool-result/v1` from its tool catalog and receives a normal provider reply
+with `isError: true`, not a refusal.
+
+The cut cases read native text and error state from `session.read` and counts from
+the private runner store, never from the note. OpenCode 2's embedded result joins by
+its assistant message and call id; the separate Pi and Claude Code results join by
+the stored result message and part. The adapter only reports a separate Claude Code
+note part if the transcript preserves that part boundary. The kit checks the display
+`cut` member independently. `tool_result_cut_error_keeps_code` is inapplicable: the
+scripted provider cannot set up a negotiated `tool-result/v1` error result. The runner test
 `validated_tool_result_cuts_before_rendering_but_never_measures_its_own_note`
 checks that the cut preserves `isError` and `errorCode` on that intake path.
 
@@ -352,13 +359,13 @@ probes/harness-llm-runner-conformance/linux-kit.sh \
   "$CARGO_TARGET_DIR/opencode-linux-2.5.1/opencode"
 ```
 
-To test Claude Code instead of OpenCode, stage Claude Code 2.1.354 and pass its `claude` binary:
+To test Claude Code instead of OpenCode, stage Claude Code 2.1.355 and pass its `claude` binary:
 
 ```sh
-probes/claude-code-linux/fetch.sh "$CARGO_TARGET_DIR/claude-code-linux-2.1.354"
+probes/claude-code-linux/fetch.sh "$CARGO_TARGET_DIR/claude-code-linux-2.1.355"
 KIT_HOST=claude-code probes/harness-llm-runner-conformance/linux-kit.sh \
   "$SUBC_REPO" \
-  "$CARGO_TARGET_DIR/claude-code-linux-2.1.354/claude"
+  "$CARGO_TARGET_DIR/claude-code-linux-2.1.355/claude"
 ```
 
 `probes/opencode-linux/fetch.sh` downloads OpenCode 2.5.1's Linux x64 package by default and
@@ -396,7 +403,7 @@ KIT_CASES=attachments_restart_gone,crash_at_Terminal \
 
 The kit has no case-selection API, so the script extracts the kit crate the lockfile
 pins, checks its checksum and filters only the loop over its cases; case bodies and
-assertions are unchanged. It fetches OpenCode 2.5.1 by default, or Claude Code 2.1.354 with
+assertions are unchanged. It fetches OpenCode 2.5.1 by default, or Claude Code 2.1.355 with
 `KIT_HOST=claude-code`. For OpenCode, `KIT_OPENCODE_VERSION` can select 2.3.2, 2.4.1,
 2.4.2, 2.4.3, 2.4.4, 2.4.5, 2.4.6, 2.5.0, 2.6.0, 2.6.1, 2.6.2, 2.6.3, 2.6.4, 2.6.5 or 2.6.6 instead.
 The full Linux kit stages 2.5.1 for the 2.6.x request-byte comparisons, and
@@ -429,7 +436,7 @@ OpenCode or daemon:
 
 ## Status
 
-This probe uses conformance kit 0.19.45, pinned in `Cargo.toml`. Run the kit against
+This probe uses conformance kit 0.19.52, pinned in `Cargo.toml`. Run the kit against
 the specific host being reported before quoting a result.
 
 The probe leaves `ZeroDrainStop` undeclared on all three hosts. A zero-budget

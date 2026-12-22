@@ -20,6 +20,12 @@ pub enum AccountReport {
     SignedOut,
 }
 
+#[derive(Clone, Copy)]
+pub struct AttemptTimes {
+    pub started_at_ms: u64,
+    pub observed_at_ms: u64,
+}
+
 #[async_trait]
 pub trait Routing: Send + Sync {
     async fn account_for(
@@ -29,7 +35,13 @@ pub trait Routing: Send + Sync {
         plane: &str,
     ) -> Result<Account, Refusal>;
 
-    async fn report(&self, session: &Session, account: &Account, observation: AccountReport);
+    async fn report(
+        &self,
+        session: &Session,
+        account: &Account,
+        observation: AccountReport,
+        times: AttemptTimes,
+    );
 }
 
 /// The selected account's project and vault version, without its token.
@@ -73,6 +85,29 @@ pub trait SpendGate: Send + Sync {
     ) -> Result<Option<String>, Refusal>;
 }
 
+/// The code a request is refused with when the model catalog its run started with is no
+/// longer trusted, or can't be checked. Another try gets the same answer.
+pub const CATALOG_WITHDRAWN: &str = "CATALOG_WITHDRAWN";
+
+#[async_trait]
+pub trait CatalogCheck: Send + Sync {
+    /// Whether a model request of the session's run may go out now. A refusal is recorded
+    /// against the run and carries the error it ends with.
+    async fn check(&self, session: &Session) -> Result<(), Refusal>;
+}
+
+/// [`CatalogCheck`] for the session one request belongs to, asked again before each send.
+pub struct CatalogGate<'a> {
+    pub check: &'a dyn CatalogCheck,
+    pub session: &'a Session,
+}
+
+impl CatalogGate<'_> {
+    pub async fn clear(&self) -> Result<(), Refusal> {
+        self.check.check(self.session).await
+    }
+}
+
 pub trait PayerSink: Send + Sync {
     /// Record a finished, refused or cut physical upstream attempt. The sink must be
     /// callable even when the response is dropped before its first event is read.
@@ -88,6 +123,8 @@ pub struct StepPlan {
     pub cut: Option<String>,
     /// The applied view's version, `None` before the provider's first view.
     pub view_version: Option<u64>,
+    /// The render rules that the applied view was first served with.
+    pub render_epoch: u32,
 }
 
 /// The session's compaction, as the gateway renders a planner request's history from it.
@@ -149,6 +186,12 @@ pub trait Compaction: Send + Sync {
     /// gateway forwards the agent's system text as it is.
     async fn plan_texts(&self, _session: &Session) -> Result<Option<(String, String)>, String> {
         Ok(None)
+    }
+
+    /// The plan tools the session's agent was given to list, with the descriptions the
+    /// gateway puts into its requests ([`super::tools`]).
+    async fn listed_tools(&self, _session: &Session) -> Vec<serde_json::Value> {
+        Vec::new()
     }
 
     /// A request was refused because its system text couldn't be rendered from the plan

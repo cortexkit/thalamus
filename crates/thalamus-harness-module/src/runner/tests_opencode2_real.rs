@@ -17,6 +17,7 @@ mod agent_streams;
 mod attest;
 mod auth_plugins;
 mod binary_versions;
+mod catalog_withdrawn_sends;
 mod dispatched_at_restart;
 mod first_send_hooks;
 mod fork_effort;
@@ -26,6 +27,7 @@ mod harness_move_agy;
 mod head_effort;
 #[cfg(unix)]
 mod host_unavailable;
+mod host_update_calls;
 mod host_update_drain;
 mod length_refusal;
 mod load;
@@ -37,6 +39,7 @@ mod moved_rows;
 mod moved_script_marker;
 mod not_delivered;
 mod number_fill;
+pub(crate) mod ordered_pace;
 mod oversized_event;
 mod parked_at_stop;
 mod payer_refusal_fallback;
@@ -507,7 +510,7 @@ impl Rig {
         // lease epoch, and an Unknown or silent server is named on health.
         host.set_generation(generation);
         host.set_secrets(secrets.clone());
-        if crate::model_facts::cached(root).is_some() {
+        if crate::model_facts::cached(root, &crate::catalog_trust::Checker::open(root)).is_some() {
             let config = Arc::new(crate::config::LaunchConfig {
                 model_facts_enabled: true,
                 opencode2: Some(config.clone()),
@@ -6443,7 +6446,7 @@ async fn held_call_completes(rig_name: &str, session: &str, hold_secs: u64) {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held": {"reason": "waiting for consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}),
     );
     let binding = rig.binding(session);
     let started = rig
@@ -6572,7 +6575,7 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held": {"reason": "waiting for consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}),
     );
     let session = "ses_heldrestart01";
     let binding = rig.binding(session);
@@ -6797,7 +6800,7 @@ async fn real_opencode2_held_tool_call_survives_a_restart_keeping_its_server() {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held": {"reason": "waiting for consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}),
     );
     let binding = rig.binding("ses_heldkept01");
     let reference = binding.session_ref().unwrap();

@@ -778,7 +778,14 @@ impl Runner {
                     if tx.run_state::<super::RunRecord>(run_id)?.is_none() {
                         started_person = Some(run_id.clone());
                         super::rich_ui::record_start(tx, &mut session, now)?;
-                        let run = person_run(&session, run_id, mid, now, person_effort_fact);
+                        let run = person_run(
+                            &session,
+                            run_id,
+                            mid,
+                            now,
+                            person_effort_fact,
+                            self.run_catalog_period(&session),
+                        );
                         tx.put_run(run_id, &run)?;
                         tx.event(run.started_event());
                     }
@@ -1259,7 +1266,14 @@ impl Runner {
                             started_person = Some(run_id.clone());
                             let person_effort_fact = self.person_effort_fact(&session);
                             super::rich_ui::record_start(tx, &mut session, now)?;
-                            let run = person_run(&session, &run_id, mid, now, person_effort_fact);
+                            let run = person_run(
+                                &session,
+                                &run_id,
+                                mid,
+                                now,
+                                person_effort_fact,
+                                self.run_catalog_period(&session),
+                            );
                             tx.put_run(&run_id, &run)?;
                             tx.event(run.started_event());
                         }
@@ -1336,6 +1350,7 @@ fn person_run(
     mid: &str,
     now: u64,
     effort_change_cache: Option<bool>,
+    catalog: Option<super::catalog_trust::Held>,
 ) -> super::RunRecord {
     super::RunRecord {
         held_calls: Vec::new(),
@@ -1380,6 +1395,7 @@ fn person_run(
         effort_change_cache,
         // It starts now, under the session's latest accepted cache policy.
         cache: super::cache_policy::of_frozen(&session.frozen),
+        catalog,
     }
 }
 

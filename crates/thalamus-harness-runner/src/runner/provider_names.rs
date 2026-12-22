@@ -95,6 +95,16 @@ pub fn local_alias(provider: &str) -> Option<&'static str> {
         .map(|alias| alias.local)
 }
 
+/// Fleet model `model` under the provider name a harness selects it by, as far as its id
+/// alone tells: which of the two Google sign-ins serves it. Every other name depends on
+/// the harness's model list ([`native_provider`]) and stays as it is.
+pub fn native_by_id(mut model: OpenModel) -> OpenModel {
+    if model.provider == "google" {
+        model.provider = google_provider(&model.id).to_owned();
+    }
+    model
+}
+
 /// The provider name a harness selects fleet model `provider`/`id` under.
 ///
 /// `listed` says whether the harness lists `id` under a given provider name, when its
@@ -194,6 +204,18 @@ mod tests {
 
     #[test]
     fn provider_names_without_a_model_list_keep_the_google_sign_ins_separate() {
+        for (provider, id, native) in [
+            ("google", "gemini-2.5-flash-lite", "google-platform"),
+            ("google", "antigravity-a", "google"),
+            ("google-platform", "gemini", "google-platform"),
+            ("openai", "a", "openai"),
+        ] {
+            let model = native_by_id(OpenModel {
+                provider: provider.into(),
+                id: id.into(),
+            });
+            assert_eq!((model.provider.as_str(), model.id.as_str()), (native, id));
+        }
         assert_eq!(
             native_provider("google", "gemini", None, None),
             "google-platform"

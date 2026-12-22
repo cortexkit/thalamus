@@ -113,6 +113,8 @@ pub(super) struct Journal {
     profile: &'static str,
     shapes: Vec<Value>,
     added: Mutex<HashMap<String, Value>>,
+    /// Facts the host finished after it wrote the message, by message.
+    finished_late: Mutex<HashMap<String, StepFacts>>,
     /// Bodies read so far.
     pub(super) read: AtomicUsize,
     /// How many of the next reads another writer changes the run's stored summary during.
@@ -154,9 +156,16 @@ impl HarnessContent for Journal {
             .collect())
     }
     fn entry_facts(&self, mids: &[&str]) -> Result<HashMap<String, StepFacts>, String> {
+        let late = self.finished_late.lock().unwrap();
         Ok(mids
             .iter()
-            .map(|mid| ((*mid).to_owned(), claude_facts(mid, &[])))
+            .map(|mid| {
+                let facts = late.get(*mid).cloned();
+                (
+                    (*mid).to_owned(),
+                    facts.unwrap_or_else(|| claude_facts(mid, &[])),
+                )
+            })
             .collect())
     }
 }
@@ -310,6 +319,7 @@ impl Chat {
             },
             shapes: shapes.iter().map(|shape| shape.body.clone()).collect(),
             added: Mutex::default(),
+            finished_late: Mutex::default(),
             read: AtomicUsize::new(0),
             disturbed: AtomicUsize::new(0),
             store: f.store.clone(),
@@ -980,6 +990,46 @@ async fn a_rewritten_runs_summary_is_the_fold_of_all_its_messages() {
     assert!(continued >= 60, "{continued}");
     assert!(below >= 5, "{below}");
     assert!(fresh >= 5, "{fresh}");
+}
+
+/// A host can finish a message's facts after storing it, which changes no history version.
+/// A remembered fold therefore ends `MEMO_MARGIN` messages below the cut, and the next
+/// rewrite reads the messages after it again.
+#[tokio::test]
+async fn facts_finished_after_a_rewrite_count_in_the_next_one() {
+    let chat = Chat::new(CLAUDE_CODE, SMALL).await;
+    let kept = SMALL - 4;
+    let rewrite = |mid: &'static str| {
+        chat.rewrite(
+            kept,
+            vec![(mid, claude_answer("Again."))],
+            vec![claude_facts(mid, &[])],
+        )
+    };
+    rewrite("varied-1").await;
+    let (_, memo) = chat
+        .f
+        .runner
+        .store
+        .fold_memo_for_test(&chat.reference)
+        .unwrap();
+    // The oldest reply the remembered fold must leave out. Every fourth seeded message is
+    // a reply without calls ([`shapes`]).
+    let oldest = kept + 1 - i64::try_from(store::run_folds::MEMO_MARGIN).unwrap();
+    let reply = (oldest..=kept).find(|n| n % 4 == 0).unwrap();
+    let mid = format!("seed-{reply:06}");
+    let mut finished = claude_facts(&mid, &[]);
+    finished.output_tokens = Some(900);
+    chat.journal
+        .finished_late
+        .lock()
+        .unwrap()
+        .insert(mid, finished);
+    let work = rewrite("varied-2").await;
+    let read = usize::try_from(kept).unwrap() - usize::try_from(memo.through).unwrap();
+    assert!(work.bodies <= read + 12, "read the whole run again");
+    let (stored, folded) = chat.summaries();
+    assert_eq!(stored, folded);
 }
 
 /// The run's stored summary changes while its messages are read for a rewrite: the read is

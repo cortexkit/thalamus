@@ -43,7 +43,10 @@ import type { Conversion } from "./restore.ts";
 import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
 import { withOutputCap } from "./limits.ts";
-import { clearChosenTier, tierFrame, tierHandshake, tierHttp } from "./service-tier.ts";
+import { clearChosenTier } from "./service-tier.ts";
+import { createTrustCheck } from "./catalog-trust.ts";
+import type { TrustCheck } from "./catalog-trust.ts";
+import { createSends } from "./sends.ts";
 import { added, inventory, limitsKey, measure, overLimits, requestBytes, withNotes } from "./media.ts";
 import type { MediaAnswer, MediaLimits, MediaSummary } from "./media.ts";
 import { load } from "./vendor/compaction-view/index.mjs";
@@ -756,6 +759,8 @@ export type ThalamusOptions = {
   // plugin is offered no tool at all; without the loader no rule names it, and tools
   // register as before.
   toolPermission?: string;
+  // Whether the model list the server was started with may still be used; none checks nothing.
+  untrusted?: TrustCheck;
 };
 
 // A registration OpenCode answers for a tool transform, which removes it.
@@ -771,6 +776,7 @@ export function createThalamus({
   recorder,
   baseFiles,
   toolPermission,
+  untrusted,
 }: ThalamusOptions) {
   // Each tool's definition as the server offers it, so a changed one is registered
   // again. OpenCode keeps one definition per name for the whole server. A definition is
@@ -1146,6 +1152,10 @@ export function createThalamus({
     const original = { messages: event.messages, system: event.system, tools: event.tools, options: event.options };
     try {
       if (runOver.has(event.sessionID)) throw failure("thalamus_submit_done");
+      // Checked again as the request leaves (sends.ts). Refused here, the module learns the
+      // reason and the run ends with it.
+      const refusal = await untrusted?.();
+      if (refusal) throw refusal;
       // A view edit the request can't render is reported. When the module then serves the
       // view differently (without that part's replaces, or with no view), the request is
       // rendered again in full under the new plan, with nothing kept to join to. At most
@@ -2074,11 +2084,14 @@ export function answerPermission(event: PermissionEvaluation) {
 export function setupWith(ctx: HostContext, makeCall: () => ModuleCall) {
   let thalamus: ReturnType<typeof createThalamus> | undefined;
   let broken: Error | undefined;
+  const untrusted = createTrustCheck();
+  const sends = createSends(untrusted);
   try {
     const call = makeCall();
     const state = stateDirOf(process.env);
     thalamus = createThalamus({
       call,
+      ...(untrusted ? { untrusted } : {}),
       recorder: createRecorder(state),
       baseFiles: createBaseFiles(state === undefined ? undefined : join(state, "thalamus-fork-bases")),
     });
@@ -2095,9 +2108,10 @@ export function setupWith(ctx: HostContext, makeCall: () => ModuleCall) {
     ctx.session.hook("context", (event) => ready().context(ctx, event)),
     ctx.session.hook("prompt", (event) => ready().prompt(ctx, event)),
     ctx.session.hook("compaction", (event) => ready().compaction(event)),
-    ctx.session.hook("http.request", tierHttp),
-    ctx.session.hook("experimental.ws.handshake", tierHandshake),
-    ctx.session.hook("experimental.ws.send", tierFrame),
+    ctx.session.hook("http.request", sends.http),
+    ctx.session.hook("experimental.ws.handshake", sends.handshake),
+    ctx.session.hook("experimental.ws.send", sends.frame),
+    ctx.session.hook("retry", sends.retry),
     ctx.tool.hook("execute.before", (event) => ready().gate(event)),
     ctx.tool.hook("execute.after", (event) => thalamus?.namePlanTool(event)),
     // Answered by rule even when the module can't be reached: a prompt would wait unseen.
@@ -2145,8 +2159,11 @@ export function instance(ctx: HostContext, host: VersionHost) {
     outboxDir: outboxDirOf(process.env), headers: host.headers, observe: host.observe,
   });
   const state = stateDirOf(process.env);
+  const untrusted = createTrustCheck();
+  const sends = createSends(untrusted);
   const thalamus = createThalamus({
     call,
+    ...(untrusted ? { untrusted } : {}),
     recorder: createRecorder(state),
     baseFiles: createBaseFiles(state === undefined ? undefined : join(state, "thalamus-fork-bases")),
     toolPermission: host.toolPermission,
@@ -2157,7 +2174,9 @@ export function instance(ctx: HostContext, host: VersionHost) {
     context: (event: SessionContext) => thalamus.context(ctx, event),
     prompt: (event: Parameters<typeof thalamus.prompt>[1]) => thalamus.prompt(ctx, event),
     compaction: (event: Parameters<typeof thalamus.compaction>[0]) => thalamus.compaction(event),
-    tierHttp, tierHandshake, tierFrame,
+    // The loader calls the first three by the names they had when they only set the service
+    // tier: an older loader in a running server knows no others.
+    tierHttp: sends.http, tierHandshake: sends.handshake, tierFrame: sends.frame, stopRetry: sends.retry,
     gate: (event: ToolCallEvent) => thalamus.gate(event),
     async hydrate(sessions: readonly Registered[]) {
       await thalamus.hydrate(ctx, sessions);

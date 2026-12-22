@@ -1,0 +1,25 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "harness": "claude-code",
+        "path": "/fixture/explicit/missing",
+        "reason": "/fixture/explicit/missing: No such file or directory (os error 2)",
+        "source": "config",
+        "state": "failed"
+      },
+      {
+        "harness": "antigravity",
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "state": "not_installed"
+      }
+    ]
+  }
+}

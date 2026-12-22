@@ -31,6 +31,8 @@ pub struct ForwardCall<'a> {
     pub retry: bool,
     /// Google refused the account's last token: read one the vault has renewed.
     pub fresh: bool,
+    /// Asked before every request to the model, once per host that is tried.
+    pub catalog: super::CatalogGate<'a>,
 }
 
 /// Send to a synthetic upstream at a loopback socket address without following redirects.
@@ -65,6 +67,7 @@ impl Forward for SyntheticForward {
             .header(CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(payload.to_string())))
             .expect("a loopback socket address forms a valid HTTP URI");
+        call.catalog.clear().await?;
         let response =
             tokio::time::timeout(generate::UPSTREAM_TIMEOUT, self.client.request(upstream))
                 .await

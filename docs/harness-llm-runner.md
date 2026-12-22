@@ -28,7 +28,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.plan_view`, `session.history`, `session.head`, `session.release`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `session.retract`, `session.user_command`, `session.user_command_status`, `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.plan_view`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.promote`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` |
-| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `reply_method`, `serves`, `agent-data/v1`, `harness_move`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `max_steps`, `max_output_tokens`, `plans`, `adopt`, `queue`, `attachments`, `media_refs`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `fork_effort`, `reply_method`, `serves`, `agent-data/v1`, `harness_move`, `service_tier` |
+| capabilities | `tool_routes`, `session_retention`, `structured_output`, `submit_streamed_siblings`, `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `retract_own_send`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `tool_versions`, `refresh_relaunch`, `plan_notes`, `plan_view`, `turn_end_word`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `send_promote`, `fork_answer`, `admission_reports`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `serves`, `agent-data/v1`, `harness_move`, `service_tier` | `tool_routes`, `plan_notes`, `head_sender`, `turn_directives`, `rich_ui_stamp`, `system_text_default`, `run_usage`, `session_usage`, `retract`, `retract_own_send`, `interrupt`, `user_commands`, `streaming`, `retention`, `max_steps`, `max_output_tokens`, `plans`, `adopt`, `queue`, `attachments`, `media_refs`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `structured_output`, `submit_streamed_siblings`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `send_promote`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `template_datetime`, `session_change`, `tool_versions`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `tag_read_history`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports`, `interrupt_reason`, `fork_answer`, `plan_view`, `turn_end_word`, `tool_media_refs`, `fork_effort`, `block_order`, `reply_method`, `serves`, `agent-data/v1`, `harness_move`, `service_tier` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `service_tiers` | `openai.chatgpt_responses`: `fast`, `ultrafast`; served level `unknown` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
@@ -545,11 +545,44 @@ there is one, and otherwise places the note according to the provider's message-
   the shortest matching cycle for both the note and the stop and compares raw results
   before adding the note. On OpenCode 2, Pi and Claude Code, the note is appended to
   a string result, an `output` string, or a provider error message. A `content[]`
-  result gets one extra text part. Fallback JSON and scalar results, outcomes without
-  a message, and infrastructure outcomes such as provider unavailability or an unknown
-  outcome (including a closed provider route) get no note; they still count toward
-  the stop. A new run starts with empty history, and the history is not restored
+  result gets one extra text part. Replies with nothing for the model, scalar results,
+  outcomes without a message, and infrastructure outcomes such as provider
+  unavailability or an unknown outcome (including a closed provider route) get no note.
+  Neither does a result the note would push past its host's own limit (see *What the
+  model reads of a tool's reply*), because the host would then shorten the whole result.
+  They all still count toward the stop. A new run starts with empty history, and the history is not restored
   after a restart.
+- **What the model reads of a tool's reply** (every host). A reply's `content` is for the
+  model: its text and images, in order. Everything beside it, `structuredContent`
+  included, is for programs and never reaches a model, whatever its size. A tool that
+  doesn't answer in `tool-result/v1` may give an `output` string instead, which is then
+  used in place of `content`. The runner reads a reply as `tool-result/v1` only when the
+  tool and the connection both declared it, never because the reply looks like one.
+
+  A reply with no usable `content` gives the model the error “Tool returned no
+  model-facing content.” The call reads as failed, which doesn't prove that the tool
+  failed. An empty `content` list from a tool that doesn't answer in `tool-result/v1` is a
+  valid empty result.
+
+  The model reads at most 51,200 bytes and 2,000 lines of a result. Only the text for the
+  model counts: not the JSON around it, images, or data for programs. A longer result
+  keeps its start, cut after the last whole line that fits, or within the first line when
+  that alone is too long. It ends with a note on its own line, such as
+  `[The runner cut this result: 12 more lines (840 bytes) were left out.]`. The note is not
+  counted. Images stay, a failed result stays failed, and a refusal keeps its code while
+  its message is cut the same way. The tool is never run again to see the rest.
+
+  Some hosts shorten long text results themselves. The runner fits those results, with
+  the note, to the host's own limit first, so the model sees one cut and one note: 11,024
+  UTF-16 units for failed results on Claude Code, and 49,115 bytes for failed and 10,240
+  bytes for successful results on Antigravity. Those limits apply to results made only of
+  text. Antigravity can still shorten long text beside an image a second time.
+
+  The cut is made once, when the reply arrives, and the cut result is what the session
+  stores and every later request repeats. Late results, results of handed-back calls and
+  results in a fork follow the same rules. Results stored before a runner had these rules
+  keep their text. Display rows report what was left out as
+  [`cut`](data-model.md#stored-data).
 - **Uploads** (OpenCode 2). `session.upload_begin`, `_append`, `_status` and `_commit`
   stage a file for a send, verified by size and SHA-256 before it can be sent. A send's
   uploads go into its prompt as OpenCode's inline files, refused by name when the model's
@@ -942,10 +975,10 @@ with that failure instead.
 ## Auth-plugin account questions
 
 OpenCode 2 and Pi auth plugins ask their session's routing accessor with
-`accountFor({provider, modelId, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?, step?})`.
+`accountFor({provider, modelId, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?, request_id?, after?, exhausted?, step?})`.
 The accessor relays these to the module's
 `/oc2/routing` or `/pi/routing` endpoint as
-`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?, step?}`
+`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?, account_request_id?, after?, exhausted?, step?}`
 (OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
 The accessor forwards `waits_for_selection: true` and `step: "main"` only with
 `refusals: true`.
@@ -1076,13 +1109,32 @@ used to report the run's eventual end, not to answer a new account request. A no
 routing chooses an account again. If the plugin supplies candidates, the held
 credential must still be among them.
 
-Only `mode: "continue"` is passed to the runner. It bypasses per-run reuse. If a matching
+`mode: "continue"` bypasses per-run reuse. If a matching
 exhausted-account report and routing's `account_continue` capability are available, the
 runner sends a typed `route.account_for` continuation under the original admission and a
 fresh selection ID. Otherwise the request is plain; a typed answer is not followed by a
 plain ask. An `exhausted` report of a spent usage window also ends reuse when the report
 matches the held credential, even if an older host accessor strips the `continue` marker.
 A new chosen answer becomes the held choice.
+
+A plugin can send a `request_id` (1–256 UTF-8 bytes) with its account question and
+repeat it on reports about that choice. The bridges carry the question's ID as
+`account_request_id`, separate from the transport and routing admission IDs. A report
+can include `started_at_ms` (when the model request went out) and, for an `exhausted`
+report, `observed_at_ms` (when the limit was seen). These are positive integer Unix
+milliseconds; a time over five seconds ahead of the relay is ignored. A success does
+not lift a standing limit for its login and model unless the request started after
+the limit was seen. For older plugins, the relay uses the admission's original choice
+time and the limit report's arrival time. Neither time is persisted.
+
+A continuation can name the earlier question in `after` and include an `exhausted`
+proof. The proof uses `account`, `credential_id`, and `limit_window` (`five_hour` or
+`seven_day`), with optional `observed_at_ms`, `started_at_ms`, `pool`, `resets_at_ms`,
+and `retry_after_s`. It does not use a standalone report's `account_id`, `window`, or
+`resets_at` names. An auth plugin's `signed_out` proof is ignored rather than treated
+as a quota limit. The relay takes the proof first if `after` belongs to this run; a
+typed continuation uses only that question's evidence and only while its admission
+is still the latest choice. A later report of the same proof is not sent twice.
 
 A non-empty string `warm_credential` is relayed as it is; other values
 are silently omitted by the accessor. The module accepts only a non-empty string
@@ -1418,6 +1470,14 @@ An open subscription waits on the session's change signal instead of polling. A 
 from another session, an earlier history line or before a store restore is
 `cursor_expired`.
 
+With `block_order: true` each block of a reply is announced with its position before its
+words, and words wait until every block up to theirs has started. When a reply's words
+waited more than half a second, the runner logs one line at the reply's end (target
+`thalamus-harness.display`, "a reply's live words were held back from ordered readers")
+with the message id, how many pieces waited, the longest wait and the block they waited
+for. Claude Code keeps a reply's tool calls behind all of its text, so a reply with text
+after a call streams in the order the model wrote it but is stored without `part_orders`.
+
 ## Compaction
 
 A plan's `compaction_item` names the session's compaction provider. The runner sends it
@@ -1478,6 +1538,19 @@ can resend the request anyway. If every attempt is refused, nothing reaches the
 model and the run ends `error` with `compaction_unavailable`. A Claude Code session whose
 plan names no compaction provider skips that render. A refusal from the model provider
 itself follows the [provider HTTP 400 rules](#claude-code-notes), not this gateway check.
+
+The Claude Code and Antigravity gateways also check before each request that the
+[model catalog](model-facts.md#trust) the run started with is still trusted. If it isn't,
+nothing reaches the provider or is billed, and the run ends `error` / `catalog_withdrawn`,
+`class: "transient"`. `error.cause` is absent for a withdrawal, `model_list_replaced` when
+another catalog is trusted now, and `trust_record_unreadable` when that can't be told. An
+OpenCode 2 or Pi plugin that refuses a request for the same reasons reports
+`catalog_withdrawn`, `catalog_replaced` or `catalog_unchecked`, and its run ends the same way.
+
+A send accepted before a withdrawal stays queued until its own turn is due. If no turn may
+start then, it ends `not_delivered` with reason `catalog_withdrawn`, and its run ends `error`
+with the same code and no model step, in one write. If only the session's program has to be
+replaced, the send waits for the replacement, as during a host update.
 
 A `session.entries` read that needs messages from before the session's window (the
 messages after its cut) reads just those messages from the host, and numbers their parts
@@ -1766,7 +1839,7 @@ may call it, and `session_ref` must be the route's own session.
 
 How a Claude Code session meets the parts of the runner contract where Claude Code
 does something of its own. With `KIT_HOST=claude-code`, the conformance kit runs on
-Claude Code 2.1.354 by default and also accepts 2.1.353 for rollback (see the
+Claude Code 2.1.355 by default and also accepts 2.1.354 for rollback (see the
 [conformance probe](../probes/harness-llm-runner-conformance/README.md#claude-code)).
 The observations below that explicitly name 2.1.318 were made on that earlier release.
 
@@ -1902,9 +1975,9 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   reply becomes `final_message`; the empty entry remains in history before it, still
   without step usage. The kit's `run_result_completed_no_text_is_empty` checks this rule.
 - **Tool results with media.** The default read serves a tool result holding an image as
-  the one text its parts make, each image's marker in its place, as on OpenCode 2. A
-  result whose model-visible bytes pass 64 KiB is discarded as `tool_result_too_large` on
-  every host; an image counts only in a result that decodes as `tool-result/v1`.
+  the one text its parts make, each image's marker in its place, as on OpenCode 2. Images
+  don't count toward the limits on a result's text, and a failed result holding one is not
+  held to Claude Code's own limit for failed results.
 - **Claude Code's own context guard.** Automatic compaction is off, so when the context
   Claude Code counts from its last response's usage is over the model's window, it
   refuses the next request without sending it and writes a `<synthetic>` answer "Prompt is
@@ -1935,3 +2008,4 @@ The codes are the contract's. The ones this runner gives most often:
 | `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
 | `transient` | The host is unavailable or its transport failed; retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. |
 | `host_unavailable` | The host can't start sessions until an operator fixes it: its configuration is invalid, its version or platform is unsupported, or its executable is missing. `detail.host_error` names the host's code (`host_configuration_invalid`, `host_version_unsupported`, `host_platform_unsupported`, `host_executable_missing`). Not retried. When a session's host is relaunched after a module restart and meets one of these faults, the runner stops retrying: it parks the session, recording why the relaunch failed, and the session's next send tries the relaunch again. |
+| `catalog_withdrawn` | The [model catalog](model-facts.md#trust) lets no turn start (llm-runner §14.8). Nothing was recorded, so the same `send_id` or `ask_id` can be used again. `detail.cause` is absent while the catalog is withdrawn; otherwise it is `trust_record_unreadable` (neither the trust file nor Model Catalog can tell), `model_list_refresh_failed` (a new catalog is trusted but couldn't be read yet) or, for a fork's question, `model_list_replaced` (the catalog changed since the base was prepared: prepare a new fork). |

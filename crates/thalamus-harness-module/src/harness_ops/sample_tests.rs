@@ -1,0 +1,399 @@
+use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
+
+use tokio::io::AsyncWriteExt;
+
+use super::*;
+use crate::{
+    harness_install::{DownloadProgress, JobState},
+    harness_ops::tests::until,
+};
+
+const VECTORS: &str = "test-vectors/thalamus-harness-install-v1";
+const OUTPUT: &str = "THALAMUS_HARNESS_INSTALL_VECTOR_OUTPUT";
+const STATUS: &str = "harness.status";
+const INSTALL: &str = "harness.install";
+const REMOVE: &str = "harness.remove";
+
+#[derive(Default)]
+struct Capture(BTreeMap<String, String>);
+
+impl Capture {
+    fn body(&mut self, case: &str, kind: &str, body: &Value) {
+        let name = format!("{case}.{kind}.json");
+        let bytes = serde_json::to_string_pretty(body).unwrap() + "\n";
+        assert!(self.0.insert(name, bytes).is_none(), "duplicate {case}");
+    }
+
+    fn finish(self) {
+        if let Some(output) = std::env::var_os(OUTPUT) {
+            let output = Path::new(&output);
+            // Write only to a new directory, never over a pinned sample set.
+            fs::create_dir(output).unwrap();
+            for (name, body) in self.0 {
+                fs::write(output.join(name), body).unwrap();
+            }
+            return;
+        }
+
+        let pinned = Path::new(env!("CARGO_MANIFEST_DIR")).join(VECTORS);
+        for (name, body) in &self.0 {
+            let recorded = fs::read_to_string(pinned.join(name))
+                .unwrap_or_else(|why| panic!("cannot read sample {name}: {why}"));
+            assert_eq!(body, &recorded, "wire body changed for {name}");
+        }
+        for file in fs::read_dir(pinned).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            if name.ends_with(".json") {
+                assert!(self.0.contains_key(&name), "unrecorded sample {name}");
+            }
+        }
+    }
+}
+
+enum Outcome<'a> {
+    Query,
+    Confirmed,
+    Refusal(&'a str),
+    ConfirmedRefusal(&'a str),
+}
+
+struct Recorder<'a> {
+    _control: Control<'a>,
+    wire: DuplexStream,
+    rig: &'a Rig,
+}
+
+impl<'a> Recorder<'a> {
+    async fn new(daemon: &'a Daemon, rig: &'a Rig) -> Self {
+        let (_control, mut wire) = running(daemon, rig);
+        bind(&mut wire, Principal::Direct).await;
+        Self {
+            _control,
+            wire,
+            rig,
+        }
+    }
+
+    async fn record(
+        &mut self,
+        capture: &mut Capture,
+        case: &str,
+        method: &str,
+        params: Value,
+        outcome: Outcome<'_>,
+    ) -> Value {
+        call(&mut self.wire, CALL, method, params.clone()).await;
+        if matches!(outcome, Outcome::Confirmed | Outcome::ConfirmedRefusal(_)) {
+            let corr = question(&mut self.wire, method).await;
+            approve(&mut self.wire, corr).await;
+        }
+        let mut reply = match outcome {
+            Outcome::Query | Outcome::Confirmed => {
+                let reply = answer(&mut self.wire, CALL, FrameType::Response).await;
+                assert!(reply["result"].is_object(), "{case}: {reply}");
+                reply
+            }
+            Outcome::Refusal(code) | Outcome::ConfirmedRefusal(code) => {
+                let reply = answer(&mut self.wire, CALL, FrameType::Error).await;
+                assert_eq!(reply["code"], code, "{case}: {reply}");
+                assert!(reply["message"].as_str().is_some_and(|s| !s.is_empty()));
+                reply
+            }
+        };
+
+        let config = self.rig.path("config.json");
+        let root = config.parent().unwrap();
+        remap_paths(&mut reply, root.to_str().unwrap());
+        remap_paths(&mut reply, root.canonicalize().unwrap().to_str().unwrap());
+        capture.body(case, "params", &params);
+        capture.body(case, "reply", &reply);
+        reply
+    }
+
+    async fn status(&mut self, capture: &mut Capture, case: &str) -> Value {
+        self.record(capture, case, STATUS, json!({}), Outcome::Query)
+            .await
+    }
+}
+
+fn remap_paths(value: &mut Value, from: &str) {
+    match value {
+        Value::String(s) => *s = s.replace(from, "/fixture"),
+        Value::Array(values) => values.iter_mut().for_each(|v| remap_paths(v, from)),
+        Value::Object(map) => map.values_mut().for_each(|v| remap_paths(v, from)),
+        _ => {}
+    }
+}
+
+fn list(url: &str) -> Value {
+    let document: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/harness-versions/document.json"
+    ))
+    .unwrap();
+    let mut harnesses = document["harnesses"].clone();
+    harnesses["claude-code"]["versions"][0]["artifacts"]["linux-x64"]["url"] = json!(url);
+    harnesses
+}
+
+fn loopback_list() -> Value {
+    list("http://127.0.0.1/claude.tgz")
+}
+
+async fn record_explicit_paths(capture: &mut Capture, daemon: &Daemon) {
+    let rig = Rig::for_wire_with_list(loopback_list());
+    let mut wire = Recorder::new(daemon, &rig).await;
+    let absent = wire.status(capture, "status-not-installed").await;
+    let rows = absent["result"]["harnesses"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row["state"] == "not_installed"));
+
+    let bad_probe = rig.script("explicit/bad-probe", "exit 4");
+    let broken = rig.script("explicit/known-broken", "echo '2.1.9 (Claude Code)'");
+    for (name, path, state) in [
+        ("explicit-missing", rig.path("explicit/missing"), "failed"),
+        ("explicit-not-a-file", rig.path("explicit"), "failed"),
+        ("explicit-probe-failed", bad_probe, "failed"),
+        ("explicit-known-broken", broken, "needs_update"),
+    ] {
+        rig.config(json!({"format": 2, "claude_code": {"executable":path, "version":"2.1.9"}}));
+        let reply = wire.status(capture, name).await;
+        let row = &reply["result"]["harnesses"][0];
+        assert_eq!(row["state"], state, "{name}: {row}");
+        assert_eq!(row["source"], "config");
+    }
+    let refused = wire
+        .record(
+            capture,
+            "refusal-harness-broken",
+            INSTALL,
+            claude(),
+            Outcome::ConfirmedRefusal("harness_broken"),
+        )
+        .await;
+    assert_eq!(refused["message"], "Stalls before the first reply");
+}
+
+async fn record_refusals(capture: &mut Capture, daemon: &Daemon) {
+    let rig = Rig::for_wire_with_list(loopback_list());
+    let mut wire = Recorder::new(daemon, &rig).await;
+    for (harness, code) in [("unknown", "invalid_params"), ("pi", "unsupported_harness")] {
+        wire.record(
+            capture,
+            &format!("refusal-{}", code.replace('_', "-")),
+            INSTALL,
+            json!({"harness":harness}),
+            Outcome::Refusal(code),
+        )
+        .await;
+    }
+
+    let mut not_listed = loopback_list();
+    not_listed.as_object_mut().unwrap().remove("claude-code");
+    let mut update_required = loopback_list();
+    update_required["claude-code"]["versions"][0]["min_level"] = json!(2);
+    let mut unsupported_platform = loopback_list();
+    unsupported_platform["claude-code"]["versions"][0]["artifacts"]
+        .as_object_mut()
+        .unwrap()
+        .remove("linux-x64");
+    for (harnesses, code) in [
+        (not_listed, "not_listed"),
+        (update_required, "update_required"),
+        (unsupported_platform, "unsupported_platform"),
+        (loopback_list(), "no_list"),
+        (loopback_list(), "list_damaged"),
+        (loopback_list(), "install_state_damaged"),
+        (loopback_list(), "unsafe_path"),
+    ] {
+        let rig = Rig::for_wire_with_list(harnesses);
+        match code {
+            "no_list" => rig.expire_list(),
+            "list_damaged" => {
+                fs::write(rig.path("harness-versions.high-water.json"), "bad").unwrap()
+            }
+            "install_state_damaged" => {
+                rig.seed_for_wire();
+                fs::write(rig.path("harnesses/claude-code/.install-state.json"), "bad").unwrap();
+            }
+            "unsafe_path" => {
+                let entry = rig.seed_for_wire();
+                fs::remove_file(&entry).unwrap();
+                symlink(rig.script("foreign/claude", "exit 4"), entry).unwrap();
+            }
+            _ => {}
+        }
+        let mut wire = Recorder::new(daemon, &rig).await;
+        wire.record(
+            capture,
+            &format!("refusal-{}", code.replace('_', "-")),
+            INSTALL,
+            claude(),
+            Outcome::ConfirmedRefusal(code),
+        )
+        .await;
+        assert_eq!(rig.store().job_state(CLAUDE).unwrap(), None, "{code}");
+    }
+}
+
+async fn record_download(capture: &mut Capture, daemon: &Daemon) {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/claude.tgz", server.local_addr().unwrap());
+    let rig = Rig::for_wire_with_list(list(&url));
+    rig.script("bin/claude.exe", "echo '2.1.9 (Claude Code)'");
+    let mut wire = Recorder::new(daemon, &rig).await;
+    let initial = wire
+        .record(
+            capture,
+            "download-start",
+            INSTALL,
+            claude(),
+            Outcome::Confirmed,
+        )
+        .await;
+    let mut pending = receive_download(&server).await;
+    let before = wire.status(capture, "download-before-headers").await;
+    assert_eq!(before["result"]["harnesses"][0], initial["result"]);
+    let row = &initial["result"];
+    assert_eq!(row["state"], "installing");
+    assert_eq!(row["received_bytes"], 0);
+    assert!(row.get("total_bytes").is_none());
+    assert!(row.get("reason").is_none());
+
+    let joined = wire
+        .record(
+            capture,
+            "download-joined",
+            INSTALL,
+            claude(),
+            Outcome::Confirmed,
+        )
+        .await;
+    assert_eq!(joined, initial);
+
+    pending
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nba")
+        .await
+        .unwrap();
+    let job = || rig.store().job_state(CLAUDE).unwrap();
+    until(|| {
+        matches!(
+            job(),
+            Some(JobState::Running(DownloadProgress {
+                total_bytes: Some(4),
+                received_bytes: 2,
+            }))
+        )
+    })
+    .await;
+    let progress = wire.status(capture, "download-in-progress").await;
+    let row = &progress["result"]["harnesses"][0];
+    assert_eq!(row["state"], "installing");
+    assert_eq!(row["total_bytes"], 4);
+    assert_eq!(row["received_bytes"], 2);
+
+    // Complete the body with bytes that do not match the listed digest.
+    pending.write_all(b"d!").await.unwrap();
+    drop(pending);
+    until(|| matches!(job(), Some(JobState::Failed { .. }))).await;
+    let failed = wire.status(capture, "download-failed").await;
+    let row = &failed["result"]["harnesses"][0];
+    assert_eq!(row["state"], "failed");
+    assert_eq!(row["received_bytes"], 4);
+    assert_eq!(row["source"], "person");
+    assert_eq!(row["label"], "known_broken");
+    assert!(row["reason"].as_str().unwrap().contains("SHA-256"));
+    assert_eq!(wire.status(capture, "download-failed-poll").await, failed);
+
+    let retry = wire
+        .record(
+            capture,
+            "download-retry",
+            INSTALL,
+            claude(),
+            Outcome::Confirmed,
+        )
+        .await;
+    assert_eq!(retry, initial);
+    let mut pending = receive_download(&server).await;
+    pending
+        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    drop(pending);
+    until(|| matches!(job(), Some(JobState::Failed { .. }))).await;
+    let early = wire
+        .status(capture, "download-failed-before-transfer")
+        .await;
+    let row = &early["result"]["harnesses"][0];
+    assert_eq!(row["state"], "failed");
+    assert_eq!(row["received_bytes"], 0);
+    assert!(row.get("total_bytes").is_none());
+    assert!(row["reason"].as_str().unwrap().contains("503"));
+}
+
+async fn record_remove(capture: &mut Capture, daemon: &Daemon) {
+    let mut harnesses = loopback_list();
+    harnesses["claude-code"]["versions"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|version| version["version"] != "2.1.8");
+    let rig = Rig::for_wire_with_list(harnesses);
+    let entry = rig.seed_for_wire();
+    let rollback = rig.path("harnesses/claude-code/2.1.7/package/claude");
+    rig.script("bin/agy.exe", "echo 1.5.29");
+    rig.config(json!({"format": 2, "pi": {}}));
+    let mut wire = Recorder::new(daemon, &rig).await;
+    let ready = wire.status(capture, "status-ready").await;
+    assert_eq!(ready["result"]["harnesses"][0]["state"], "ready");
+
+    let pin = rig
+        .store()
+        .selected(CLAUDE, SelectionMode::Launch)
+        .unwrap()
+        .unwrap()
+        .guard;
+    assert!(pin.is_some());
+    wire.record(
+        capture,
+        "refusal-busy",
+        REMOVE,
+        claude(),
+        Outcome::Refusal("busy"),
+    )
+    .await;
+    assert!(entry.is_file() && rollback.is_file());
+    drop(pin);
+
+    let removed = wire
+        .record(
+            capture,
+            "remove-recorded",
+            REMOVE,
+            claude(),
+            Outcome::Confirmed,
+        )
+        .await;
+    assert_eq!(removed["result"]["state"], "not_installed");
+    assert!(!entry.exists() && !rollback.exists());
+    let empty = wire
+        .record(
+            capture,
+            "remove-nothing-recorded",
+            REMOVE,
+            claude(),
+            Outcome::Confirmed,
+        )
+        .await;
+    assert_eq!(empty, removed);
+}
+
+#[tokio::test]
+async fn harness_management_install_vectors_match_recorded_wire_bodies() {
+    let daemon = Daemon::new();
+    let mut capture = Capture::default();
+    record_explicit_paths(&mut capture, &daemon).await;
+    record_refusals(&mut capture, &daemon).await;
+    record_download(&mut capture, &daemon).await;
+    record_remove(&mut capture, &daemon).await;
+    capture.finish();
+}

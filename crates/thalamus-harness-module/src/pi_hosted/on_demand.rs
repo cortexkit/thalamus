@@ -943,6 +943,10 @@ impl Supervisor {
         let mut halt = self.halt.clone();
         loop {
             self.maintain_billing();
+            tokio::select! {
+                _ = halt.wait_for(|halt| *halt != Halt::Run) => break,
+                _ = self.replace_untrusted() => {},
+            }
             let minutes = self.settings.idle_stop_minutes;
             tokio::select! {
                 _ = halt.wait_for(|halt| *halt != Halt::Run) => break,
@@ -1032,6 +1036,76 @@ impl Supervisor {
                 found.host_id == id && record::absence(&found) == record::Absence::Gone
             })
         })
+    }
+
+    /// Replace the Pis whose model catalog data is no longer trusted. Each takes no new
+    /// turn from here on, finishes the one it runs, and is stopped. Its session's next
+    /// turn, one that waits already included, starts a new Pi once one may be launched.
+    async fn replace_untrusted(&self) {
+        use crate::runner::held_ends::HeldHost;
+        let Some(runner) = self.runner() else { return };
+        let generations: Vec<_> = self
+            .room
+            .lock()
+            .unwrap()
+            .slots
+            .values()
+            .filter(|slot| !slot.claimed && slot.generation.is_active())
+            .map(|slot| slot.generation.clone())
+            .collect();
+        for generation in generations {
+            let Some(found) = generation.holder.get() else {
+                continue;
+            };
+            let host = &found.host_id;
+            let Some(deadline) = runner.host_drain_deadline(host) else {
+                if let Some(why) = self.settings.compat.untrusted(found) {
+                    let file = generation.request.paths.session_file.clone();
+                    let max = self.settings.update.max();
+                    runner.begin_host_drain(host, HeldHost::PiHead(file), why, max);
+                }
+                continue;
+            };
+            let idle = runner.host_drain_idle(host).unwrap_or(false)
+                && generation
+                    .rpc()
+                    .is_none_or(|rpc| self.host().quiet_for_update(&rpc));
+            let bound = !idle && tokio::time::Instant::now() >= deadline;
+            if idle || bound {
+                self.replace_generation(&runner, &generation, bound).await;
+            }
+        }
+    }
+
+    async fn replace_generation(
+        &self,
+        runner: &crate::runner::Runner,
+        generation: &Arc<Generation>,
+        bound: bool,
+    ) {
+        let request = &generation.request;
+        let host = &request.paths.host_id;
+        runner.stopping_for_host_update(host, bound);
+        if bound {
+            let _ = tokio::time::timeout(
+                crate::runner::CALLS_SETTLE_WITHIN + super::STOP_BOUND,
+                runner.interrupt_host_drain(host),
+            )
+            .await;
+        }
+        let parked = runner
+            .park_host_generation(&request.launch.session_ref, &request.key, generation.id())
+            .await
+            .unwrap_or(false);
+        // A session with a send still waiting can't be parked. The Pi is stopped under it,
+        // and the runner starts another as after any Pi that ended.
+        if !parked {
+            generation.retire(crate::runner::held_ends::PLUGIN_REPLACED, false);
+        }
+        if generation.wait_stopped().await {
+            let _ = generation.cleaned.subscribe().wait_for(|done| *done).await;
+        }
+        runner.finish_host_drain(host);
     }
 
     pub(in crate::pi_hosted) async fn park_idle(&self, idle: Duration) {
@@ -1387,7 +1461,7 @@ impl Supervisor {
             request.paths.launch_dir.parent().expect("launch tree"),
         )
         .map_err(|error| error.to_string())?;
-        let (hosted, model_paths) = super::hosted_launch(settings);
+        let (hosted, catalog) = super::launch_config(settings).await?;
         let _ = generation
             .program_revision
             .set(program_revision(&hosted, &settings.home)?);
@@ -1414,12 +1488,14 @@ impl Supervisor {
             &settings.data,
             settings.commit.as_deref(),
         )?;
+        let mut env: std::collections::BTreeMap<_, _> = held.env.into_iter().collect();
+        catalog.apply_trust(&mut env);
         let spec = thalamus_holder::LaunchSpec {
             host_id: request.paths.host_id.clone(),
             kind: "pi".into(),
             program: held.executable,
             args: held.arguments,
-            env: held.env.into_iter().collect(),
+            env,
             env_clear: true,
             cwd: Some(held.working_dir),
             launch_digest: digests.launch,
@@ -1450,7 +1526,7 @@ impl Supervisor {
         if generation.state.borrow().phase == Phase::Retired {
             return Err("launch abandoned before starting its holder".into());
         }
-        let found = super::spawn_holder(settings, &hosted, &spec, model_paths).await?;
+        let found = super::spawn_holder(settings, &hosted, &spec, catalog.paths).await?;
         let found = generation.holder.get_or_init(|| found);
         let (send, events) = tokio::sync::mpsc::unbounded_channel();
         let answer = super::plugin_answerer(settings, generation.id(), &request.key);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { StoredRow } from "../host.ts";
-import { leavesOutHostNotes, RENDER_EPOCH_EFFORT_MARKERS, RENDER_EPOCH_ERROR_RESULTS, RENDER_EPOCH_HOST_NOTES, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutHostNotes, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides } from "../render.ts";
+import { leavesOutHostNotes, numberedReply, renderNumbered, RENDER_EPOCH_EFFORT_MARKERS, RENDER_EPOCH_ERROR_RESULTS, RENDER_EPOCH_HOST_NOTES, RENDER_EPOCH_OWN_BYTES, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutHostNotes, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides } from "../render.ts";
 import type { Message, Part, ResultValue } from "../render.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import type { HostPlan, PlanItem, PlanPart, Ride } from "../wire.ts";
@@ -687,4 +687,33 @@ test("reasoning signed under the native key reads as signed", () => {
   ];
   assert.deepEqual(JSON.parse(JSON.stringify(withoutUnsignedReasoning(messages, "anthropic"))), expected);
   assert.deepEqual(JSON.parse(JSON.stringify(withoutUnsignedReasoning(messages, "claude"))), expected);
+});
+
+// The same cases as the module's `a_reply_with_its_own_number_keeps_the_models_white_space`.
+test("a reply with its own number keeps the model's white space", async () => {
+  const library = await load();
+  const clean = (text: string) => (library.call("clean_reply", { text }) as { ok: { text: string } }).ok.text;
+  for (const [written, before, now] of [
+    ["\u00a75\u00a7", "\u00a75\u00a7 ", "\u00a75\u00a7"],
+    ["\u00a75\u00a7 ", "\u00a75\u00a7 ", "\u00a75\u00a7 "],
+    ["\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["\u00a75\u00a7 Tides\n", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides\n"],
+    ["\u00a75\u00a7\n\nTides", "\u00a75\u00a7 Tides", "\u00a75\u00a7\n\nTides"],
+    ["\u00a75\u00a7 Tides \u00a73\u00a7", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["\u00a75\u00a7 \u00a75\u00a7 Tides", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["\u00a76\u00a7 Tides\n", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["\u00a755\u00a7 Tides", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["Tides\n", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["", "\u00a75\u00a7 ", "\u00a75\u00a7 "],
+  ] as const) {
+    assert.equal(numberedReply(5, written, clean, RENDER_EPOCH_OWN_BYTES - 1), before, JSON.stringify(written));
+    assert.equal(numberedReply(5, written, clean, RENDER_EPOCH_OWN_BYTES), now, JSON.stringify(written));
+  }
+});
+
+test("a rendered reply of only its own number goes out as the model wrote it", () => {
+  const reply = fake<Message>({ role: "assistant", content: [{ type: "text", text: "\u00a75\u00a7" }] });
+  const texts = [RENDER_EPOCH_HOST_NOTES, RENDER_EPOCH_OWN_BYTES].map((epoch) =>
+    partOf(renderNumbered(reply, [5], (text) => text.replace("\u00a75\u00a7", "").trim(), epoch), 0).text);
+  assert.deepEqual(texts, ["\u00a75\u00a7 ", "\u00a75\u00a7"]);
 });

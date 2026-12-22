@@ -14,6 +14,39 @@ async fn test_rig() -> Rig {
     rig_with_commit("012345678".into()).await
 }
 
+/// A provider's program-only data must not change, or appear in, any request to the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
+async fn real_pi_program_only_data_never_reaches_the_model() {
+    let mut seen = crate::program_only_data::Seen::default();
+    for case in crate::program_only_data::cases() {
+        let rig = test_rig().await;
+        let provider = open_tests::provider(&rig.f);
+        let mut plan = open_tests::head_plan(false, false, false);
+        provider.no_argument_probes(&mut plan, "aft");
+        provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "probe_no_properties".into()),
+            case.reply.clone(),
+        );
+        let (hosted, owner) = super::on_demand::start_sessions(&rig);
+        let runner = open_tests::runner(&rig.f);
+        completed(
+            &runner,
+            &owner,
+            json!({"prompt":"NO_PROPERTIES_PROBE program data","send_id":"program-data",
+                "plan":plan,"model":{"provider":MODEL,"model":MODEL}}),
+        )
+        .await;
+        let requests = open_tests::captures(rig.mock.1);
+        let results = model_tool_results(requests.last().expect("a model request"), false);
+        let [result] = results.as_slice() else {
+            panic!("{}: expected one tool result: {results:?}", case.name);
+        };
+        seen.check(&case, &requests, result);
+        hosted.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs --features test-support, real Pi (PI_BIN), Node and python3"]
 async fn real_pi_plan_tool_output_obeys_the_lane_limit() {
@@ -23,10 +56,10 @@ async fn real_pi_plan_tool_output_obeys_the_lane_limit() {
     provider.no_argument_probes(&mut plan, "aft");
     let (hosted, owner) = super::on_demand::start_sessions(&rig);
     let runner = open_tests::runner(&rig.f);
-    for (i, text) in plan_tool_size_cases().into_iter().enumerate() {
+    for (i, case) in plan_tool_size_cases().into_iter().enumerate() {
         provider.tool_replies.lock().unwrap().insert(
             ("aft".into(), "probe_no_properties".into()),
-            json!({"content":[{"type":"text","text":text}]}),
+            json!({"content":[{"type":"text","text":case.text}]}),
         );
         let prompt = format!("NO_PROPERTIES_PROBE case-{i}");
         let mut send = json!({"prompt":prompt,"send_id":format!("limit-{i}"),"model":{"provider":MODEL,"model":MODEL}});
@@ -38,16 +71,14 @@ async fn real_pi_plan_tool_output_obeys_the_lane_limit() {
         let results = model_tool_results(requests.last().expect("model request"), false);
         assert_eq!(results.len(), i + 1);
         let output = results[i]["content"].as_str().expect("tool result text");
-        if i == 4 {
-            assert!(output.contains("tool_result_too_large"), "{output}");
-        } else {
-            assert!(
-                output == text,
-                "case {i} changed: expected {} bytes, got {}",
-                text.len(),
-                output.len()
-            );
-        }
+        let expected = case.shown("\n");
+        assert!(
+            output == expected,
+            "case {i}: expected {} bytes, got {}, tail {:?}",
+            expected.len(),
+            output.len(),
+            output.get(output.len().saturating_sub(100)..)
+        );
     }
     hosted.shutdown().await;
 }

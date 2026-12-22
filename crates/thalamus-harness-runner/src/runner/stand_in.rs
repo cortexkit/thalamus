@@ -243,6 +243,14 @@ pub struct StandInHost {
     pub structured_on_send: std::sync::atomic::AtomicBool,
     pub configured_model: AtomicBool,
     pub model_inputs: Mutex<BTreeMap<(String, String), cortexkit_role_llm_runner::read::HeadInput>>,
+    /// Why the session's program can't start a turn for the model catalog's trust state
+    /// (`Host::catalog_turn`), and the trust period runs are admitted in on a host whose
+    /// requests are checked one by one (`Host::catalog_period`). Neither by default.
+    pub catalog_turn: Mutex<Option<crate::runner::catalog_trust::TrustRefusal>>,
+    pub catalog_period: Mutex<Option<crate::runner::catalog_trust::Held>>,
+    /// Why the catalog can't be made ready for a launch (`Host::prepare_catalog`), which
+    /// is asked only while the saved data is stale or a turn is refused.
+    pub catalog_prepare: Mutex<Option<crate::runner::catalog_trust::TrustRefusal>>,
 }
 
 impl StandInHost {
@@ -319,6 +327,9 @@ impl StandInHost {
             // Fixtures unrelated to model selection run with a deployment default.
             configured_model: AtomicBool::new(true),
             model_inputs: Mutex::default(),
+            catalog_turn: Mutex::default(),
+            catalog_period: Mutex::default(),
+            catalog_prepare: Mutex::default(),
         })
     }
     /// The runner whose sessions this host reports to.
@@ -446,6 +457,40 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    fn catalog_turn(
+        &self,
+        _key: &str,
+        _content: Option<&store::harness_content::ContentLocator>,
+    ) -> Option<crate::runner::catalog_trust::TrustRefusal> {
+        *self.catalog_turn.lock().unwrap()
+    }
+
+    fn catalog_period(&self) -> Option<crate::runner::catalog_trust::Held> {
+        self.catalog_period.lock().unwrap().clone()
+    }
+
+    fn catalog_stale(&self) -> bool {
+        self.catalog_prepare.lock().unwrap().is_some()
+    }
+
+    async fn prepare_catalog(&self) -> Result<(), crate::runner::catalog_trust::TrustRefusal> {
+        self.catalog_prepare.lock().unwrap().map_or(Ok(()), Err)
+    }
+
+    fn catalog_now(&self) -> Option<crate::runner::catalog_trust::Held> {
+        self.catalog_period.lock().unwrap().clone()
+    }
+
+    async fn check_catalog(
+        &self,
+        held: &crate::runner::catalog_trust::Held,
+    ) -> Result<(), crate::runner::catalog_trust::TrustRefusal> {
+        match self.catalog_period.lock().unwrap().as_ref() {
+            Some(now) if now != held => Err(crate::runner::catalog_trust::TrustRefusal::Changed),
+            _ => Ok(()),
+        }
+    }
+
     fn plan_view_tool_order(
         &self,
         runner: &super::Runner,

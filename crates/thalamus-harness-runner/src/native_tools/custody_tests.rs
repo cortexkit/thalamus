@@ -399,7 +399,10 @@ fn text(outcome: &Outcome) -> &str {
 
 #[tokio::test]
 async fn tool_result_dispatch_uses_the_frozen_catalog_and_the_bind_that_received_the_call() {
+    // Only a legacy reading takes `output` before `content`, so what is kept shows which
+    // format was used.
     let payload = json!({"content":[{"type":"text","text":"short"}],
+        "output":"y".repeat(51_201),
         "structuredContent":{"blob":"x".repeat(60_000)}});
     for (declared, bind) in [None, Some("future/v2"), Some("tool-result/v1")]
         .into_iter()
@@ -457,19 +460,17 @@ async fn tool_result_dispatch_uses_the_frozen_catalog_and_the_bind_that_received
             let Outcome::Completed { result } = intake.outcome else {
                 panic!("the call did not complete: {:?}", intake.outcome);
             };
-            if !result_intake::CUT_TOOL_RESULTS || format == Format::V1 {
+            assert_eq!(result["structuredContent"], payload["structuredContent"]);
+            if format == Format::V1 {
                 assert_eq!(intake.cut, None);
-                assert_eq!(result, payload);
+                assert_eq!(result["content"], payload["content"]);
             } else {
-                // This JSON has 76 bytes outside the structured blob, all on one line.
-                assert_eq!(intake.cut, Some(ResultCut::new(0, 8_876)));
-                assert_eq!(result["content"][0]["text"].as_str().unwrap().len(), 51_200);
+                assert_eq!(intake.cut, Some(ResultCut::new(0, 1)));
                 assert_eq!(
-                    result["content"][1]["text"],
-                    "\n[The runner cut this result: 0 more lines (8876 bytes) were left out.]"
+                    result["content"],
+                    json!([{"type":"text","text":"y".repeat(51_200)}, {"type":"text",
+                        "text":"\n[The runner cut this result: 0 more lines (1 byte) were left out.]"}])
                 );
-                // The legacy model text is cut, not the data read by code programs.
-                assert_eq!(result["structuredContent"], payload["structuredContent"]);
             }
         };
         rig.provider.reply(Reply::Direct(payload.clone()));

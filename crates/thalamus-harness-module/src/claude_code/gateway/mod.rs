@@ -64,7 +64,7 @@ pub(crate) mod tests;
 #[cfg(feature = "test-support")]
 pub use credential::TestUpstreams;
 pub use credential::{UpstreamSource, Vault};
-pub(crate) use fork::{ForkAsk, ForkBase, ForkLane, ForkSent};
+pub(crate) use fork::{ForkAsk, ForkBase, ForkLane, ForkSent, NotSent};
 #[cfg(test)]
 pub(crate) use kept::ReplyUsage;
 mod vault_upstream;
@@ -85,6 +85,7 @@ pub use render::{
 pub(crate) use request::PLACEHOLDER_TOOL;
 pub use stream::{LiveFrame, ResponseOutcome, Usage};
 
+use crate::catalog_trust::{Held, TrustRefusal};
 use crate::claude_code::spend_gate;
 use crate::routing::{Admission, RateLimited};
 use async_trait::async_trait;
@@ -434,6 +435,25 @@ pub trait GatewaySessions: Send + Sync {
         hold_wait_max_s: u64,
     ) -> Admission;
 
+    /// Ask under the request ID that the gateway will include in its provider report.
+    async fn account_for_request(
+        &self,
+        session_ref: &str,
+        _request_id: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+        main: Option<(&str, &str)>,
+    ) -> Admission {
+        if let Some((run, digest)) = main {
+            self.main_account_for(session_ref, run, digest, provider, model, hold_wait_max_s)
+                .await
+        } else {
+            self.account_for(session_ref, provider, model, hold_wait_max_s)
+                .await
+        }
+    }
+
     /// The spending limits' answer for a main-thread step of run `run_id`, checked just
     /// before it is forwarded on `credential_id`, or with no credential when no account
     /// could be used. Only `Forward` lets a request with a credential go out.
@@ -463,6 +483,17 @@ pub trait GatewaySessions: Send + Sync {
 
     /// The provider's 429 proved exhaustion of the routed account or a usage window.
     async fn rate_limited(&self, _session_ref: &str, _sequence: u64, _limit: RateLimited) {}
+
+    async fn rate_limited_for(
+        &self,
+        session_ref: &str,
+        sequence: u64,
+        limit: RateLimited,
+        _request_id: &str,
+        _observed_at_ms: u64,
+    ) {
+        self.rate_limited(session_ref, sequence, limit).await;
+    }
 
     /// A main-thread model request is being sent upstream, after all admission checks.
     fn provider_request_started(&self, _session_ref: &str) {}
@@ -755,6 +786,21 @@ pub trait GatewaySessions: Send + Sync {
     /// The gateway refused a compaction step of the session itself, for the reason `why`:
     /// its run ends `error` with `code` ([`COMPACTION_UNAVAILABLE`]).
     async fn compaction_refused(&self, _session_ref: &str, _code: &str, _why: &str) {}
+
+    /// What the session's run in progress holds from the model catalog, which says in
+    /// which trust period its requests may go out.
+    fn run_catalog(&self, _session_ref: &str) -> Held {
+        Held::NoCatalogData
+    }
+
+    /// Whether a model request built from `held` may go out now.
+    async fn check_catalog(&self, _held: &Held) -> Result<(), TrustRefusal> {
+        Ok(())
+    }
+
+    /// A model request of the session's run was refused by [`Self::check_catalog`]: never
+    /// sent, so its run ends `error` with the refusal's code.
+    fn catalog_refused(&self, _session_ref: &str, _refusal: TrustRefusal) {}
 
     /// The signed reasoning the session's signed floor leaves out of every request
     /// (llm-runner §11.1.1) that `sent`, a main-thread request as Claude Code sent it,
@@ -1112,6 +1158,26 @@ fn require_run(sessions: &dyn GatewaySessions, session_ref: &str) -> Result<Admi
     }
 }
 
+/// Refuse a run's model request because its catalog data is no longer trusted. Claude Code
+/// can send a refused request again, so the run keeps this answer for every later one.
+fn untrusted(
+    state: &State,
+    hosted: &HostedSession,
+    run: &AdmittedRun,
+    refusal: TrustRefusal,
+) -> Refusal {
+    tracing::warn!(target: "claude_code", session = %hosted.session_ref, reason = refusal.reason(),
+        "a model request was not sent: the model catalog it was built from is not trusted");
+    state.sessions.catalog_refused(&hosted.session_ref, refusal);
+    let refusal = Refusal::invalid(&format!(
+        "the model step was refused ({}): {}",
+        cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN,
+        refusal.message()
+    ));
+    run.refused(&refusal);
+    refusal
+}
+
 async fn serve(
     state: &State,
     hosted: &HostedSession,
@@ -1190,6 +1256,7 @@ async fn serve(
         run_id,
         messages_digest: &messages_digest,
     });
+    let request_id = uuid::Uuid::new_v4().to_string();
     // Kept only for the tests' record of what each request would have been sent as.
     #[cfg(test)]
     let written = request.body.clone();
@@ -1258,6 +1325,7 @@ async fn serve(
                             &hosted.session_ref,
                             model,
                             main_step,
+                            &request_id,
                         )
                         .await
                         {
@@ -1548,7 +1616,13 @@ async fn serve(
     // no vault and chosen by no routing; the checks above have run all the same.
     #[cfg(feature = "test-support")]
     if passes_through {
-        require_run(&*state.sessions, &hosted.session_ref)?;
+        let run = require_run(&*state.sessions, &hosted.session_ref)?;
+        let cleared = forward::clear(
+            &*state.sessions,
+            &state.sessions.run_catalog(&hosted.session_ref),
+        )
+        .await
+        .map_err(|refusal| untrusted(state, hosted, &run, refusal))?;
         spent.log(
             hosted,
             messages,
@@ -1558,7 +1632,7 @@ async fn serve(
             None,
         );
         record_handoff().await;
-        let response = pass_through::send(state, hosted, parts, path, outbound).await?;
+        let response = pass_through::send(cleared, state, hosted, parts, path, outbound).await?;
         return respond(
             state,
             hosted,
@@ -1579,6 +1653,7 @@ async fn serve(
             &hosted.session_ref,
             model,
             main_step,
+            &request_id,
         )
         .await
         {
@@ -1641,7 +1716,8 @@ async fn serve(
     let sent_at_ms = step_now_ms();
     let mut sending = None;
     let mut renewed = false;
-    let (response, now) = loop {
+    let held = state.sessions.run_catalog(&hosted.session_ref);
+    let (response, now, model_started_at_ms) = loop {
         // Rendering, admission and leasing may have waited while the run ended.
         let current = require_run(&*state.sessions, &hosted.session_ref)?;
         if let Some(response) = run.same_as(&current).then(|| run.replay()).flatten() {
@@ -1649,6 +1725,9 @@ async fn serve(
         }
         let headers =
             forward::upstream_headers(&parts.headers, &chosen.lease.token, &chosen.lease.upstream)?;
+        let cleared = forward::clear(&*state.sessions, &held)
+            .await
+            .map_err(|refusal| untrusted(state, hosted, &run, refusal))?;
         if sending.is_none() {
             record_handoff().await;
             state.sessions.provider_request_started(&hosted.session_ref);
@@ -1658,9 +1737,16 @@ async fn serve(
                     .sending(&*state.sessions, &hosted.session_ref, sent_at_ms),
             );
         }
+        let model_started_at_ms = step_now_ms();
         let mut response = state
             .sender
-            .send(&chosen.lease.upstream, path, headers, outbound.clone())
+            .send(
+                cleared,
+                &chosen.lease.upstream,
+                path,
+                headers,
+                outbound.clone(),
+            )
             .await?;
         let received_at = std::time::SystemTime::now();
         vault_upstream::remove_reflected_headers(response.headers_mut(), &chosen.lease);
@@ -1695,7 +1781,7 @@ async fn serve(
                 }
             }
         }
-        break (response, received_at);
+        break (response, received_at, model_started_at_ms);
     };
     // Kept once the provider has answered it, as sent: a fork of the session may be based
     // on it, with the reply that comes back for it.
@@ -1711,6 +1797,7 @@ async fn serve(
                 chosen.lease.account.clone(),
             )
             .with_generation(handed)
+            .with_catalog(held)
             .with_upstream(&parts.headers, &chosen.lease.upstream),
         );
 
@@ -1778,11 +1865,21 @@ async fn serve(
             if let Some(limit) =
                 credential::rate_limited(&chosen.lease.account, response.headers(), now)
             {
-                sessions.rate_limited(&session_ref, sequence, limit).await;
+                sessions
+                    .rate_limited_for(
+                        &session_ref,
+                        sequence,
+                        limit,
+                        &request_id,
+                        credential::millis(now),
+                    )
+                    .await;
             }
-        } else if let Some(report) =
+        } else if let Some(mut report) =
             credential::report(&chosen.lease.account, status.as_u16(), response.headers())
         {
+            report["request_id"] = json!(request_id);
+            report["started_at_ms"] = json!(model_started_at_ms);
             tokio::spawn(async move {
                 sessions
                     .route_account(
@@ -2384,11 +2481,15 @@ impl Refusal {
         )
     }
 
-    fn response(&self) -> Response<GatewayBody> {
+    fn body(&self) -> Bytes {
         let body = json!({"type": "error", "error": {"type": self.kind,
             "message": format!("thalamus gateway: {}", self.message)}});
+        Bytes::from(body.to_string())
+    }
+
+    fn response(&self) -> Response<GatewayBody> {
         let mut response = Response::new(
-            Full::new(Bytes::from(body.to_string()))
+            Full::new(self.body())
                 .map_err(|never| match never {})
                 .boxed_unsync(),
         );

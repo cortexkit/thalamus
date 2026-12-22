@@ -101,7 +101,11 @@ fn stamps(events: &[Value]) -> Vec<(&str, Option<u64>)> {
 #[tokio::test]
 async fn block_order_is_a_boolean_and_requires_the_declared_capability() {
     let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
-    assert!(!super::super::declared_host_groups(owner.harness()).contains(&groups::BLOCK_ORDER));
+    assert!(super::super::declared_host_groups(owner.harness()).contains(&groups::BLOCK_ORDER));
+    assert!(
+        !super::super::declared_host_groups_with_block_order(owner.harness(), false)
+            .contains(&groups::BLOCK_ORDER)
+    );
     assert!(
         super::super::declared_host_groups_with_block_order(owner.harness(), true)
             .contains(&groups::BLOCK_ORDER)
@@ -2034,4 +2038,118 @@ async fn block_order_attach_snapshot_comes_before_later_controls() {
         position(&frames, ("text_delta", Some(0))) < position(&frames, ("message_started", None)),
         "{frames:?}"
     );
+}
+
+/// What `run` logs about words held back from ordered readers, one line per reply.
+async fn held_lines(run: impl std::future::Future<Output = ()>) -> Vec<String> {
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let capture = logs.clone();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || capture.clone())
+            .finish(),
+    );
+    run.await;
+    drop(guard);
+    let out = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    out.lines()
+        .filter(|line| line.contains("held back from ordered readers"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn longest_ms(line: &str) -> u64 {
+    let (_, rest) = line.split_once("longest_ms=").expect("the longest hold");
+    rest.split(' ').next().unwrap().parse().unwrap()
+}
+
+/// Words that arrive before an earlier block's start are held on the ordered lane. A hold
+/// of more than half a second is logged once, when the reply ends, with what the words
+/// waited for and none of the words.
+#[tokio::test]
+async fn block_order_logs_a_long_hold_once_when_the_reply_ends() {
+    let start = |position, kind| block_started(BlockMessage::Mid(REPLY), position, kind, None);
+    let stored = |f: &stand_in::Fixture| {
+        f.host.push(json!({"id":REPLY, "type":"assistant",
+            "time":{"created":1230,"completed":1240}, "finish":"stop", "content":[
+                {"type":"reasoning", "text":"thought"}, {"type":"text", "text":"SECRET WORDS"}]}));
+    };
+    for (hold_ms, starts_late) in [(600, true), (600, false), (0, true)] {
+        let (f, owner) = ready(crate::runner::host::OPENCODE2).await;
+        let reference = owner.session_ref().unwrap();
+        let mut follow = ordered(&f, &owner, json!({"block_order":true})).await;
+        let lines = held_lines(async {
+            ingest(&f, &owner, vec![start(1, "text"), text(1, "SECRET ")]).await;
+            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+            ingest(&f, &owner, vec![text(1, "WORDS")]).await;
+            assert!(events(&f, &mut follow).is_empty());
+            if starts_late {
+                ingest(&f, &owner, vec![start(0, "reasoning")]).await;
+                assert_eq!(events(&f, &mut follow)[2]["delta"], "SECRET WORDS");
+            }
+            stored(&f);
+            end_display(&f, &owner).await;
+            f.observe(&reference).await;
+            // The same display end again finds the reply already logged.
+            end_display(&f, &owner).await;
+        })
+        .await;
+        if hold_ms == 0 {
+            assert!(lines.is_empty(), "{lines:?}");
+            continue;
+        }
+        let [line] = lines.as_slice() else {
+            panic!("expected one line: {lines:?}");
+        };
+        assert!((500..10_000).contains(&longest_ms(line)), "{line}");
+        let ended_by = if starts_late {
+            "ended_by=BlockStart"
+        } else {
+            "ended_by=StoredReply"
+        };
+        let session = format!("session=\"{reference}\"");
+        for part in [
+            " INFO ",
+            "mid=\"m_reply\"",
+            "pieces=2",
+            "waited_for=the start of block 0",
+            ended_by,
+            &session,
+        ] {
+            assert!(line.contains(part), "{part} in {line}");
+        }
+        assert!(!line.contains("SECRET"), "{line}");
+    }
+}
+
+/// A reply that is taken off the display while its words are still held logs that too:
+/// those readers never got the words live at all.
+#[tokio::test]
+async fn block_order_logs_a_long_hold_of_a_withdrawn_reply() {
+    let (f, owner) = ready(crate::runner::host::CLAUDE_CODE).await;
+    let _follow = ordered(&f, &owner, json!({"block_order":true})).await;
+    let lines = held_lines(async {
+        ingest(&f, &owner, vec![text(1, "draft")]).await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let reset = json!({"kind":"display", "event":{"type":"display_reset"}});
+        ingest(&f, &owner, vec![reset.clone()]).await;
+        ingest(&f, &owner, vec![reset]).await;
+    })
+    .await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("pieces=1"), "{lines:?}");
+    assert!(lines[0].contains("ended_by=Withdrawn"), "{lines:?}");
 }

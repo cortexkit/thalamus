@@ -233,21 +233,22 @@ fn inner(text: &str) -> Vec<u8> {
     literal[1..literal.len() - 1].to_vec()
 }
 
-/// The text block with `§tag§ ` in front of its text; an answer's text (`clean`) is first
-/// cleaned of the numbers the model echoed into it.
-fn prefixed_text(block: &[u8], tag: u64, clean: bool) -> Result<Vec<u8>, String> {
+/// The text block with `§tag§ ` in front of its text; an answer's text (`clean`) is
+/// numbered by the rules of `epoch` (`neutral::views::numbered_reply`).
+fn prefixed_text(block: &[u8], tag: u64, clean: bool, epoch: u32) -> Result<Vec<u8>, String> {
     let fields = fields(block).map_err(walk)?;
     let literal = scan::member(&fields, "text")
         .map(|text| text.value.clone())
         .ok_or("a text block has no text")?;
     let written = scan::string(block, &literal).ok_or("a text block's text is not a string")?;
     let mut edits = Edits::default();
-    let cleaned = clean
-        .then(|| cortexkit_compaction_view::clean::clean_reply(&written).text)
-        .filter(|cleaned| *cleaned != written);
-    match cleaned {
-        Some(cleaned) => edits.replace(literal, encoded(&format!("{}{cleaned}", prefix(tag)))),
-        None => edits.replace(literal.start + 1..literal.start + 1, inner(&prefix(tag))),
+    let shown = clean.then(|| crate::neutral::views::numbered_reply(tag, &written, epoch));
+    match shown {
+        Some(shown) if shown == written => return Ok(block.to_vec()),
+        Some(shown) if shown.strip_prefix(&prefix(tag)) != Some(written.as_str()) => {
+            edits.replace(literal, encoded(&shown));
+        }
+        _ => edits.replace(literal.start + 1..literal.start + 1, inner(&prefix(tag))),
     }
     edits.apply(block).map_err(walk)
 }
@@ -267,6 +268,7 @@ fn rendered_part(
     block: Vec<u8>,
     part: &PlanPart,
     clean: bool,
+    epoch: u32,
     prefixed: &mut HashSet<String>,
 ) -> Result<Vec<u8>, String> {
     let mut block = block;
@@ -294,7 +296,7 @@ fn rendered_part(
     }
     if let Some(tag) = part.tag.filter(|_| part.prefix) {
         if kind(&block).as_deref() == Some("text") && prefixed.insert(part.id.clone()) {
-            block = prefixed_text(&block, tag, clean)?;
+            block = prefixed_text(&block, tag, clean, epoch)?;
         }
     }
     Ok(block)
@@ -807,7 +809,7 @@ fn rendered_message(
                 Some(id) => match parts.get(id.as_str()) {
                     None => Some(block),
                     Some(part) => Some(
-                        rendered_part(block, part, clean, &mut prefixed)
+                        rendered_part(block, part, clean, epoch, &mut prefixed)
                             .map_err(|why| located(why, &known[at].mid, part))?,
                     ),
                 },

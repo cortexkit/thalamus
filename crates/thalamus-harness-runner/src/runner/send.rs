@@ -688,6 +688,9 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
             );
         }
     }
+    if let Some(refusal) = super::catalog_trust::TrustRefusal::from_reason(&error) {
+        return refusal.refusal();
+    }
     let with_host_message = |summary: &str| match reply["message"].as_str() {
         Some(message) if !message.trim().is_empty() => format!("{summary}: {message}"),
         _ => summary.to_owned(),
@@ -1274,7 +1277,17 @@ impl Runner {
             return self.recorded_reply(&session_ref, &existing.send_id);
         }
         if super::recovery_reads::local_only() {
-            return Err(super::recovery_reads::recovering());
+            // A program stopped because its catalog can't be used starts again only once a
+            // new one is trusted. Say that, not that the program is on its way back.
+            let stopped = record
+                .as_ref()
+                .and_then(|session| self.catalog_turn_refusal(session))
+                .filter(|refusal| *refusal != super::catalog_trust::TrustRefusal::Changed);
+            return Err(
+                stopped.map_or_else(super::recovery_reads::recovering, |refusal| {
+                    refusal.refusal()
+                }),
+            );
         }
 
         // Check the session's frozen policy and replacement owner before consulting the
@@ -1394,6 +1407,15 @@ impl Runner {
                 }
             }
         }
+        self.check_catalog_trust(
+            &session_ref,
+            &mut _guard,
+            binding.harness(),
+            live,
+            &preflight.1,
+            preflight.2.as_ref(),
+        )
+        .await?;
         let uploads = self.send_uploads(&session_ref, record.is_some(), &object)?;
         // Catch-up can ingest host rows and waking a private host renews retention.
         // Neither should happen for a request local validation already refuses.
@@ -3019,6 +3041,44 @@ impl Runner {
         Ok(boundary(None))
     }
 
+    /// Refuse a send whose turn could not start because the model catalog is withdrawn,
+    /// can't be checked or can't be read again, before anything is recorded for it. A send
+    /// that may join the turn in progress is accepted, because it starts no turn. So is one
+    /// whose program only has to be replaced: it waits for the replacement, as it does while
+    /// a host update drains.
+    async fn check_catalog_trust(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        harness: &str,
+        live: Option<&SessionRecord>,
+        delivery: &str,
+        ordered: Option<&delivery::OrderedSend>,
+    ) -> Result<(), Refusal> {
+        use super::catalog_trust::TrustRefusal;
+        let host = match live {
+            Some(session) => self.host_for(session)?,
+            None => self.host_for_harness(harness)?,
+        };
+        let refusal = self
+            .catalog_start_refusal(session_ref, guard, &**host, live)
+            .await?;
+        let Some(refusal) = refusal.filter(|refusal| *refusal != TrustRefusal::Changed) else {
+            return Ok(());
+        };
+        if let Some(session) = live {
+            let active = self.send_run_boundary(session_ref, session)?.active;
+            if active.is_some()
+                && (delivery == "steer" || super::service_tier::has_joining_mode(ordered))
+            {
+                return Ok(());
+            }
+        }
+        tracing::info!(target: "runner", session = session_ref, reason = refusal.reason(),
+            "a send was refused: the model catalog's trust state allows no new turn");
+        Err(refusal.refusal())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn check_attachment_target(
         &self,
@@ -3530,6 +3590,7 @@ impl Runner {
                         effort_change_cache: None,
                         // The run never starts.
                         cache: None,
+                        catalog: None,
                     },
                 )?;
                 tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
@@ -3580,6 +3641,7 @@ impl Runner {
                         effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
                         cache: super::cache_policy::of_frozen(&session.frozen),
+                        catalog: self.run_catalog_period(session),
                     },
                 )?;
             }
@@ -4657,6 +4719,12 @@ pub(super) fn reply_for(
             .with_reason(&not_delivered.reason);
         if run.is_some() {
             reply = reply.with_run_id(&send.run_id);
+        }
+        // The contract's answer for this reason names the submission too.
+        if not_delivered.reason == cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN
+            && names_submission(harness)
+        {
+            reply = reply.with_submission_id(Runner::submission_id(send));
         }
         if send.first {
             reply = reply.with_baseline(baseline.clone());

@@ -813,14 +813,7 @@ async fn real_antigravity_tool_result_sends_only_model_facing_content() {
         .await;
     let status = settle(&module.runner, &binding, &run, 45).await;
     assert_eq!(status["state"], "completed", "{status}");
-    let replies: Vec<_> = rig
-        .requests()
-        .into_iter()
-        .flat_map(|request| request["contents"].as_array().cloned().unwrap_or_default())
-        .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
-        .filter(|part| part["functionResponse"]["name"] == "mcp_thalamus_echo")
-        .map(|mut part| part["functionResponse"].take())
-        .collect();
+    let replies = echo_responses(&rig.requests());
     assert!(!replies.is_empty(), "the model did not call echo");
     assert!(
         replies
@@ -835,6 +828,87 @@ async fn real_antigravity_tool_result_sends_only_model_facing_content() {
         "structured content reached the model: {replies:?}"
     );
     module.stop().await;
+}
+
+/// A provider's program-only data must not change, or appear in, any request to the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_program_only_data_never_reaches_the_model() {
+    let mut seen = crate::program_only_data::Seen::default();
+    for case in crate::program_only_data::cases() {
+        let rig = Rig::new();
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("prefrontal-core".into(), "echo".into()),
+            case.reply.clone(),
+        );
+        let module = rig.start().await;
+        let binding = rig.binding();
+        let run = module
+            .start_run(&binding, "program-data", "ANTIGRAVITY_TOOL_CASE")
+            .await;
+        let status = settle(&module.runner, &binding, &run, 45).await;
+        assert_eq!(status["state"], "completed", "{}: {status}", case.name);
+        let requests = rig.requests();
+        let results = echo_responses(&requests);
+        let [result] = results.as_slice() else {
+            panic!("{}: expected one tool result: {results:?}", case.name);
+        };
+        seen.check(&case, &requests, result);
+        module.stop().await;
+    }
+}
+
+/// A long result is cut once: the text the host saved and the text in each later model
+/// request are the same, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_saves_the_cut_result_it_sends_and_keeps_it_after_a_restart() {
+    // Text beside an image is left out: Antigravity shortens it again by a limit of its own
+    // that the runner doesn't apply, so the saved and kept texts differ there.
+    let text_only = crate::runner::test_fakes::long_answers()
+        .into_iter()
+        .filter(|answer| answer.name != "image");
+    for answer in text_only {
+        let name = answer.name;
+        let rig = Rig::new();
+        answer.script(&rig.provider, ("prefrontal-core".into(), "echo".into()));
+        let binding = rig.binding();
+        let mut before = None;
+        for (stage, prompt) in [
+            ("first", "ANTIGRAVITY_TOOL_CASE"),
+            ("restart", "ANTIGRAVITY_SEED"),
+        ] {
+            let start = rig.requests().len();
+            let module = rig.start().await;
+            module.runner.background_recovery().await;
+            let run = module.start_run(&binding, stage, prompt).await;
+            let status = settle(&module.runner, &binding, &run, 45).await;
+            assert_eq!(status["state"], "completed", "{name} {stage}: {status}");
+            let results = echo_responses(&rig.requests().split_off(start));
+            let saved = module
+                .call(&binding, "session.history", json!({"form":"display"}))
+                .await;
+            assert!(!results.is_empty(), "{name} {stage}: no result was sent");
+            for result in &results {
+                answer.check(&saved, result);
+                let before = before.get_or_insert_with(|| result.clone());
+                assert_eq!(result, before, "{name} {stage}: the result changed");
+            }
+            module.stop().await;
+        }
+    }
+}
+
+/// The answers to `echo` that `requests` give the model.
+fn echo_responses(requests: &[Value]) -> Vec<Value> {
+    requests
+        .iter()
+        .flat_map(|request| request["contents"].as_array().into_iter().flatten())
+        .flat_map(|content| content["parts"].as_array().into_iter().flatten())
+        .map(|part| &part["functionResponse"])
+        .filter(|response| response["name"] == "mcp_thalamus_echo")
+        .cloned()
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1988,9 +2062,7 @@ async fn real_antigravity_records_the_cut_sample_sets() {
                 },
             );
             let module = rig.start().await;
-            if cut {
-                module.runner.enable_tool_result_cut_for_test();
-            }
+            module.runner.set_tool_result_cut_for_test(cut);
             let binding = rig.binding();
             let run = module.start_run(&binding, "first", PROMPT).await;
             let status = settle(&module.runner, &binding, &run, 45).await;

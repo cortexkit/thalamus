@@ -62,6 +62,7 @@ impl Connection {
         stream: Box<dyn ModuleStream>,
         _ack: &ModuleHelloAckBody,
         health: Arc<Health>,
+        management: Arc<harness_ops::StatusReader>,
         serving: watch::Receiver<Serving>,
         drain: Arc<Drain>,
         claims: Option<Arc<registration::Claims>>,
@@ -87,6 +88,7 @@ impl Connection {
                     biased;
                      result = serve_control(
                          &mut reader, &tx, health.clone(), serving, &drain, claims.clone(), Some(&replies),
+                         Some(management),
                          #[cfg(not(windows))]
                          LIVE_UPGRADE.then_some(&*notice),
                      ) => result,
@@ -219,6 +221,9 @@ pub(super) struct Control<'a> {
     deployment: &'a Path,
     user: &'a Path,
     health: Arc<Health>,
+    // Install jobs belong to the module process, not to the wire that admitted them.
+    #[cfg(not(windows))]
+    management: Arc<harness_ops::StatusReader>,
     #[cfg(not(windows))]
     drain: Arc<Drain>,
     #[cfg(not(windows))]
@@ -242,6 +247,7 @@ impl<'a> Control<'a> {
         stream: Box<dyn ModuleStream>,
         ack: ModuleHelloAckBody,
         health: Arc<Health>,
+        management: Arc<harness_ops::StatusReader>,
         drain: Arc<Drain>,
         serving: watch::Sender<Serving>,
         #[cfg(not(windows))] signal: Arc<Upgrade>,
@@ -262,6 +268,7 @@ impl<'a> Control<'a> {
             stream,
             &ack,
             health.clone(),
+            management.clone(),
             serving.subscribe(),
             Arc::clone(&drain),
             claims.clone(),
@@ -278,6 +285,8 @@ impl<'a> Control<'a> {
             deployment,
             user,
             health,
+            #[cfg(not(windows))]
+            management,
             #[cfg(not(windows))]
             drain,
             #[cfg(not(windows))]
@@ -444,6 +453,7 @@ impl<'a> Control<'a> {
             stream,
             &ack,
             self.health.clone(),
+            self.management.clone(),
             self.serving.subscribe(),
             self.drain.clone(),
             self.claims.clone(),

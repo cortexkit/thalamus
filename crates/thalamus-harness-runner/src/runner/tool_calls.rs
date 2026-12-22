@@ -161,7 +161,7 @@ fn record_bytes(record: &ToolCallRecord) -> Option<u64> {
 
 /// What became of a Claude Code call, from the first of these that tells:
 /// - its record, while the record holds the call's outcome (`succeeded` when its provider
-///   completed it unstopped with a result whose MCP `isError` isn't true, else `failed`) or the
+///   completed it unstopped with a result that doesn't read as failed, else `failed`) or the
 ///   call is still running or has no known result (`indeterminate`);
 /// - otherwise (a tombstoned record, whose outcome Claude Code's own result now carries,
 ///   or no record: the call never reached the gate, or ran before calls were recorded, or
@@ -182,11 +182,7 @@ pub(super) fn anthropic_outcome(
     use super::store::tool_call_records::CallState as Recorded;
     match record.map(|record| (record, record.state)) {
         Some((record, Recorded::Done)) => {
-            let succeeded = record.withdrawal.is_none()
-                && record.outcome.as_ref().is_some_and(|outcome| {
-                    outcome["outcome"] == "completed" && outcome["result"]["isError"] != true
-                });
-            if succeeded {
+            if record.reads_as_succeeded() {
                 outcomes::SUCCEEDED
             } else {
                 outcomes::FAILED

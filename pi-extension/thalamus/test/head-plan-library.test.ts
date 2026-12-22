@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import { load } from "../vendor/compaction-view/index.mjs";
-import { renderWithPlan } from "../head/plan.ts";
+import { renderWithPlan, numberedReply, RENDER_EPOCH_OWN_BYTES } from "../head/plan.ts";
 import { withRides } from "../head/step.ts";
 import type { AgentMessage, SessionEntry } from "../host.ts";
 import type { PlanItem } from "../wire.ts";
@@ -103,4 +103,37 @@ test("rides land where the shared helper puts them, on the helper's own vectors"
   for (const vector of rideVectors.content) {
     assert.deepEqual(carried(vector.input.map(block), vector.rides), vector.expected.map(block), vector.name);
   }
+});
+
+// The same cases as the module's `a_reply_with_its_own_number_keeps_the_models_white_space`.
+test("a reply with its own number keeps the model's white space", async () => {
+  const library = await load();
+  const clean = (text: string) => (library.call("clean_reply", { text }) as { ok: { text: string } }).ok.text;
+  for (const [written, before, now] of [
+    ["\u00a75\u00a7", "\u00a75\u00a7 ", "\u00a75\u00a7"],
+    ["\u00a75\u00a7 ", "\u00a75\u00a7 ", "\u00a75\u00a7 "],
+    ["\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["\u00a75\u00a7 Tides\n", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides\n"],
+    ["\u00a75\u00a7\n\nTides", "\u00a75\u00a7 Tides", "\u00a75\u00a7\n\nTides"],
+    ["\u00a75\u00a7 Tides \u00a73\u00a7", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["\u00a75\u00a7 \u00a75\u00a7 Tides", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["\u00a76\u00a7 Tides\n", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["\u00a755\u00a7 Tides", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["Tides\n", "\u00a75\u00a7 Tides", "\u00a75\u00a7 Tides"],
+    ["", "\u00a75\u00a7 ", "\u00a75\u00a7 "],
+  ] as const) {
+    assert.equal(numberedReply(5, written, clean, RENDER_EPOCH_OWN_BYTES - 1), before, JSON.stringify(written));
+    assert.equal(numberedReply(5, written, clean, RENDER_EPOCH_OWN_BYTES), now, JSON.stringify(written));
+  }
+});
+
+test("a rendered reply of only its own number goes out as the model wrote it", () => {
+  const entry = fake<SessionEntry>({ type: "message", id: "a", message: { role: "assistant", content: [{ type: "text", text: "\u00a75\u00a7" }] } });
+  const plan = fake<Parameters<typeof renderWithPlan>[1]>({ items: [{ item: "entry", ordinal: 1, mid: "a", parts: [{ id: "0", tag: 5, prefix: true }] }], dropped: {}, through: "a" });
+  const toMessages = (row: SessionEntry) => (row.type === "message" ? [row.message] : []);
+  const texts = [RENDER_EPOCH_OWN_BYTES - 1, RENDER_EPOCH_OWN_BYTES].map((epoch) => {
+    const { messages } = renderWithPlan([{ id: "a", entry }], plan, { clean: (text) => text.replace("\u00a75\u00a7", "").trim(), toMessages, epoch });
+    return (messages[0] as Observed).content[0].text;
+  });
+  assert.deepEqual(texts, ["\u00a75\u00a7 ", "\u00a75\u00a7"]);
 });

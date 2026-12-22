@@ -348,7 +348,7 @@ async fn tools_execute_after_restart_keeps_reading_a_delayed_held_result() {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     f.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held":{"reason":"running"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held":{"reason":"running"}}),
     );
     // Dropping this runtime stops its detached tool task, not just its HTTP request.
     std::thread::scope(|threads| {
@@ -2793,6 +2793,59 @@ async fn routing_unused_releases_the_choice_on_the_pi_route() {
     assert_eq!(observed[1]["admission_id"], started[0]["admission_id"]);
     assert_eq!(observed[1]["kind"], "run_finished");
     assert_eq!(observed[1]["terminal_reason"], "not_sent");
+}
+
+#[tokio::test]
+#[ignore = "needs Node with TypeScript support to run the Pi bridge"]
+async fn routing_bridge_proof_reaches_the_pi_continuation() {
+    use crate::opencode2::endpoint::continuation_bridge_test;
+
+    let f = fixture();
+    let core = adopted_head(&f, "pi-one").await;
+    let (fake, [first, next], expected) =
+        continuation_bridge_test::proof_calls("pi", "pi-one", "test", "pi-model", "seven_day");
+    f.endpoint
+        .runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({
+            "send_id":"routing-proof", "prompt":"synthetic prompt",
+        }),
+    )
+    .await
+    .unwrap();
+    given_to_pi(&f, 1).await;
+    let token = f
+        .endpoint
+        .sessions
+        .lock()
+        .unwrap()
+        .get("pi-one")
+        .unwrap()
+        .clone();
+    let envelope = |body: Value| {
+        let mut request = payload("pi-one");
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        request
+    };
+    let (status, first) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_ROUTING, envelope(first))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["choice"]["credential_id"], "c");
+    let (status, result) = f
+        .endpoint
+        .exchange(&token, shim_v4::PI_ROUTING, envelope(next))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    continuation_bridge_test::check_proof(&fake, &first, expected).await;
 }
 
 #[tokio::test]
@@ -9773,7 +9826,9 @@ async fn real_pi_head_billing_report_matches_its_row_by_response_id() {
 /// independently of a later build raising the newest render epoch.
 #[test]
 fn the_extension_renders_by_the_modules_render_epochs() {
-    use crate::neutral::views::{RENDER_EPOCH_RESULT_EDITS, UNRECORDED_RENDER_EPOCH};
+    use crate::neutral::views::{
+        RENDER_EPOCH_OWN_BYTES, RENDER_EPOCH_RESULT_EDITS, UNRECORDED_RENDER_EPOCH,
+    };
     let source = include_str!("../../../../../pi-extension/thalamus/head/plan.ts");
     let declared = |name: &str| -> u32 {
         source
@@ -9789,6 +9844,7 @@ fn the_extension_renders_by_the_modules_render_epochs() {
         declared("RENDER_EPOCH_RESULT_EDITS"),
         RENDER_EPOCH_RESULT_EDITS
     );
+    assert_eq!(declared("RENDER_EPOCH_OWN_BYTES"), RENDER_EPOCH_OWN_BYTES);
 }
 
 #[cfg(windows)]

@@ -329,6 +329,7 @@ pub fn render(
     known: &[Known],
     unsent: &HashSet<String>,
     plan: &HostPlan,
+    epoch: u32,
 ) -> Result<Vec<Value>, Failed> {
     if items.len() != known.len() {
         return Err("the request's items and their steps don't pair"
@@ -454,7 +455,7 @@ pub fn render(
             Slot::Inserted(item) => Some(item),
             Slot::Item(at) => match &known[at] {
                 Known::Entry { mid, parts, .. } => {
-                    rendered_entry(&items[at], mid, parts, &modes[&at])?
+                    rendered_entry(&items[at], mid, parts, &modes[&at], epoch)?
                 }
                 Known::Results { results } => {
                     let (owner_mid, owner_mode) = match &known[at - 1] {
@@ -520,6 +521,7 @@ fn rendered_entry(
     mid: &str,
     known: &[Option<String>],
     mode: &Mode<'_>,
+    epoch: u32,
 ) -> Result<Option<Value>, Failed> {
     let Mode::Kept { parts, dropped } = mode else {
         return Ok(Some(item.clone()));
@@ -544,7 +546,7 @@ fn rendered_entry(
         match parts.get(id.as_str()) {
             None => kept.push(part.clone()),
             Some(plan_part) => kept.push(
-                rendered_part(part.clone(), plan_part, reply, &mut prefixed)
+                rendered_part(part.clone(), plan_part, reply, epoch, &mut prefixed)
                     .map_err(|why| located(why, mid, plan_part))?,
             ),
         }
@@ -582,6 +584,7 @@ fn rendered_part(
     mut part: Value,
     plan_part: &PlanPart,
     reply: bool,
+    epoch: u32,
     prefixed: &mut HashSet<String>,
 ) -> Result<Value, String> {
     for replace in &plan_part.replace {
@@ -618,11 +621,11 @@ fn rendered_part(
         if part["thought"] != true && prefixed.insert(plan_part.id.clone()) {
             if let Some(text) = part["text"].as_str() {
                 let text = if reply {
-                    cortexkit_compaction_view::clean::clean_reply(text).text
+                    crate::neutral::views::numbered_reply(tag, text, epoch)
                 } else {
-                    text.to_owned()
+                    format!("{}{text}", tag_prefix(tag))
                 };
-                part["text"] = json!(format!("{}{text}", tag_prefix(tag)));
+                part["text"] = json!(text);
             }
         }
     }
@@ -776,6 +779,8 @@ struct Paired {
 pub struct HistoryRender {
     compaction: std::sync::Arc<dyn super::services::Compaction>,
     paired: std::sync::Mutex<HashMap<String, Paired>>,
+    /// The plan tools each session's newest planner request lacked, when it lacked any.
+    missing: std::sync::Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl HistoryRender {
@@ -783,6 +788,7 @@ impl HistoryRender {
         Self {
             compaction,
             paired: std::sync::Mutex::default(),
+            missing: std::sync::Mutex::default(),
         }
     }
 
@@ -906,6 +912,32 @@ impl HistoryRender {
     }
 }
 
+impl HistoryRender {
+    /// Put the plan tools' descriptions into `body` ([`super::tools`]). A planner request
+    /// that lacks one of the tools still goes out, since the turn can go on without it,
+    /// and the missing names are logged once.
+    async fn describe_tools(
+        &self,
+        body: &mut Value,
+        class: super::RequestClass,
+        session: &super::Session,
+    ) {
+        let listed = self.compaction.listed_tools(session).await;
+        let missing = super::tools::describe(body, &listed);
+        if class != super::RequestClass::Planner {
+            return;
+        }
+        let mut reported = self.missing.lock().unwrap_or_else(|p| p.into_inner());
+        if missing.is_empty() {
+            reported.remove(&session.session_ref);
+        } else if reported.get(&session.session_ref) != Some(&missing) {
+            tracing::warn!(target: "antigravity", session = %session.session_ref, ?missing,
+                "Antigravity left plan tools out of its request, so the model can't call them");
+            reported.insert(session.session_ref.clone(), missing);
+        }
+    }
+}
+
 /// Whether the agent sent its own summary in place of its history: after its checkpoint
 /// it opens the history with a `<CONTEXT_SUMMARY>` user item.
 fn summarized(items: &[Value]) -> bool {
@@ -955,6 +987,7 @@ impl super::Render for HistoryRender {
         // The title generator's request carries its own system text, not the plan's.
         if class != super::RequestClass::Title {
             self.render_system(&mut request.body, session).await?;
+            self.describe_tools(&mut request.body, class, session).await;
         }
         if class != super::RequestClass::Planner {
             return Ok(request);
@@ -996,7 +1029,7 @@ impl super::Render for HistoryRender {
         // the view without that part's edits, and after a second failure without the view.
         let mut round = 0;
         let rendered = loop {
-            let failed = match render(items, &known, &unsent, &step.plan) {
+            let failed = match render(items, &known, &unsent, &step.plan, step.render_epoch) {
                 Ok(rendered) => break rendered,
                 Err(failed) => failed,
             };

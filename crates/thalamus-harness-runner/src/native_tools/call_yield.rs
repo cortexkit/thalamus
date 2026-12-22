@@ -632,7 +632,7 @@ fn handed_back_text(tool: &str, call_key: &str, (failed, body): (bool, String)) 
 
 fn notice_reply(reply: TerminalReply, policy: Policy) -> (bool, String) {
     let outcome = if policy.cut {
-        reply.intake(policy).outcome
+        reply.intake(policy).for_model()
     } else {
         bounded_as(reply.into_outcome(), tool_result::notice_text_bytes)
     };
@@ -666,6 +666,7 @@ fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_member(
                 format: Format::V1,
                 failed: None,
                 succeeded: None,
+                reserve: 0,
             }
         ),
         (false, "model text".into())
@@ -678,6 +679,7 @@ fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_member(
                 format: Format::V1,
                 failed: None,
                 succeeded: None,
+                reserve: 0,
             }
         ),
         (false, "not an envelope".into())

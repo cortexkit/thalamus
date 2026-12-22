@@ -34,6 +34,8 @@
 //! configured, otherwise OpenCode 2's bridge plugin or a Pi head's extension. With a loader,
 //! implementation changes keep the host, but changed launch settings replace it.
 
+mod kept;
+
 use super::compat::{Digests, Expectation, Source};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -58,12 +60,12 @@ pub fn launch_digest(facts: &serde_json::Value) -> String {
     format!("sha256:{}", hex(&Sha256::digest(bytes)))
 }
 
-/// `sha256:<hex>` of the file at `path`'s content, following links.
+/// `sha256:<hex>` of the file at `path`'s content, following links. A file is read once per
+/// process while it stays unchanged ([`kept`]).
 pub fn file_digest(path: &Path) -> io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)?;
-    Ok(format!("sha256:{}", hex(&hasher.finalize())))
+    static KEPT: std::sync::LazyLock<kept::Kept> = std::sync::LazyLock::new(Default::default);
+    KEPT.digest(path, std::time::SystemTime::now())
+        .map(|(digest, _)| digest)
 }
 
 /// `sha256:<hex>` of everything under `path`: each entry's path relative to it, in sorted
@@ -119,7 +121,7 @@ pub(crate) fn expected(
     config: std::sync::Arc<crate::config::LaunchConfig>,
 ) -> BTreeMap<String, Digests> {
     let config = config
-        .cached_model_paths(root)
+        .cached_model_paths(root, &crate::catalog_trust::Checker::open(root))
         .map(|paths| std::sync::Arc::new(config.with_model_paths(&paths)))
         .unwrap_or(config);
     measured(expectations(&source(root, config)))

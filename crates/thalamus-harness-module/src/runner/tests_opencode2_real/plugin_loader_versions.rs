@@ -108,7 +108,7 @@ async fn real_opencode2_real_loader_switch_with_a_held_tool_delivers_once() {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held":{"reason":"waiting for consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held":{"reason":"awaiting_consent"}}),
     );
     let binding = rig.binding("ses_real_loader_held");
     let reference = binding.session_ref().unwrap();

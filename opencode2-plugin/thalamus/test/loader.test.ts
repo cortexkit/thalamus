@@ -71,7 +71,7 @@ test("setup registers every hook, then the first version takes over the folder's
   const { loader, hooks: registered } = setupLoader(ctx, options(async () => version("a", seen), fetchImpl));
   await Promise.all(registered);
   assert.deepEqual([...hooks.keys()].sort(), [
-    "permission.evaluate", "session.compaction", "session.context", "session.experimental.ws.handshake", "session.experimental.ws.send", "session.generate", "session.http.request", "session.prompt", "session.title", "tool.execute.before",
+    "permission.evaluate", "session.compaction", "session.context", "session.experimental.ws.handshake", "session.experimental.ws.send", "session.generate", "session.http.request", "session.prompt", "session.retry", "session.title", "tool.execute.before",
   ]);
   await loader.start();
   assert.deepEqual(seen, ["a:instance", "a:hydrate:ses_a"]);
