@@ -993,6 +993,11 @@ async fn real_antigravity_records_chat_reader_pages() {
     let raw_rows = read["messages"].as_array().unwrap();
     assert_eq!(display_rows.len(), raw_rows.len());
     assert_eq!(facts_rows.len(), raw_rows.len());
+    let native = module
+        .host
+        .open_session(&binding.session_ref().unwrap())
+        .unwrap()
+        .native;
     for ((raw, fact), shown) in raw_rows.iter().zip(facts_rows).zip(display_rows) {
         let body = &raw["message"];
         let row = &shown["row"];
@@ -1026,7 +1031,7 @@ async fn real_antigravity_records_chat_reader_pages() {
                 assert_eq!(part["name"], "echo");
                 part["name"] = json!("mcp_thalamus_echo");
                 let key = json!(format!(
-                    "{}/{}",
+                    "g:{native}/{}/{}",
                     raw["mid"].as_str().unwrap(),
                     part["tool_call_id"].as_str().unwrap()
                 ));
