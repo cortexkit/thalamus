@@ -17,6 +17,7 @@ mod agent_streams;
 mod attest;
 mod auth_plugins;
 mod binary_versions;
+mod catalog_withdrawn_sends;
 mod dispatched_at_restart;
 mod first_send_hooks;
 mod fork_effort;

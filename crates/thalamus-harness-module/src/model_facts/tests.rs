@@ -453,12 +453,22 @@ pub(crate) fn publish_trusted_version(
     with_models: bool,
     trust_id: Option<&str>,
 ) -> Paths {
+    let models = with_models.then(base);
+    publish_trusted_models(root, version, models.as_ref(), trust_id)
+}
+
+/// [`publish_trusted_version`] with the model list `models`.
+pub(crate) fn publish_trusted_models(
+    root: &Path,
+    version: i64,
+    models: Option<&Value>,
+    trust_id: Option<&str>,
+) -> Paths {
     let dir = cache::prepare(&cache::folder(root)).unwrap();
     let mut snapshot = fixture();
     snapshot.facts.catalog_version = version;
     snapshot.facts.trust_id = trust_id.map(str::to_owned);
-    let models = with_models.then(base);
-    cache::publish(&dir, &snapshot, models.as_ref(), None).unwrap()
+    cache::publish(&dir, &snapshot, models, None).unwrap()
 }
 
 #[cfg(target_os = "linux")]

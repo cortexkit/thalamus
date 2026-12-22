@@ -50,8 +50,27 @@ pub(crate) fn recover(
     id: &str,
 ) -> crate::model_facts::Paths {
     let paths = crate::model_facts::publish_trusted_version(root, version, true, Some(id));
+    recover_with(root, compat, config, id, paths)
+}
+
+/// [`recover`] with the model facts `paths`, published for the trust period `id`.
+pub(crate) fn recover_with(
+    root: &Path,
+    compat: &crate::holder_launch::compat::Compat,
+    config: Arc<crate::config::LaunchConfig>,
+    id: &str,
+    paths: crate::model_facts::Paths,
+) -> crate::model_facts::Paths {
     write_trust(root, &verified(id));
-    compat.update_model_paths(root, config, paths.clone());
+    // A rig that names a commit of its own keeps it: a build with local changes has none,
+    // and couldn't adopt the Pi it launches next.
+    match compat.source.clone() {
+        Some(source) => compat.install_model_paths(
+            crate::holder_launch::compat::Source { config, ..source },
+            paths.clone(),
+        ),
+        None => compat.update_model_paths(root, config, paths.clone()),
+    }
     compat.trust.expire();
     paths
 }

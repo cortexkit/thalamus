@@ -18,7 +18,7 @@ mod tests;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use tests::assert_process_paths;
 #[cfg(test)]
-pub(crate) use tests::{publish_test_version, publish_trusted_version};
+pub(crate) use tests::{publish_test_version, publish_trusted_models, publish_trusted_version};
 
 // These two served keys are newer than the pinned protocol's SERVED_FACTS list.
 const INPUT_LIMIT: &str = "limit.input";
