@@ -56,17 +56,38 @@ Antigravity sessions declare much less. Their ops are `role.describe`,
 `session.read`, `session.plan_view`, `session.history`, `session.head`,
 `session.subscribe`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`,
 `run.result`, `run.status`, `run.cancel` and `session.adopt`. Their capabilities are `tool_routes`, `plans`,
-`structured_output`, `submit_streamed_siblings`, `queue`, `send_status`, `run_status`,
+`structured_output`, `submit_streamed_siblings`, `queue`, `steer`, `send_status`, `run_status`,
 `run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
 `transcript_reads`, `host_history`, `history_display`, `read_display_facts`,
 `call_identity`, `app_readers`, `session_change`, `plan_view`, `reply_method`, `serves`,
 `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan names in `readers` (Chat Views,
 say) may read the session's head, its raw and display pages, a run's status and its
 subscription; any other module is refused `scope_owner_mismatch`, and a reader may not
-send. The only delivery mode is `idle_start`. `max_bytes` and
+send. The delivery modes are `steer` and `idle_start`. `max_bytes` and
 `session_capabilities_from` are as above. Its `extensions` are `["harness.host_start"]`,
 which with `session.adopt` starts a head moved here. Antigravity declares no `retention`,
 `fork_idle_s`, `step_events` or `step_hooks`.
+
+A steer reaches an Antigravity run after the tool calls that are running. Google's agent
+takes no message during a turn, so the module's gateway keeps back the model request that
+follows the finished results: nothing goes to Google, and no account, spending check,
+billing row or model step is counted for it. The host ends the agent's turn there and sends
+the steer as the next prompt. The next model request carries the whole results and then the
+steer as a user message of its own.
+
+- The run stays the same: it ends once, and its usage covers all of it. The steer's receipt
+  is `as: "step"`, naming the message, once the agent has stored it.
+- Several steers go in order, with no model request between them.
+- No running call is asked to hand back (`call_yield` is not declared), so a steer waits as
+  long as the call does.
+- A steer that finds no later tool call, because the model is writing its last answer,
+  starts a run of its own when that run ends (`as: "turn"`). Others left with it join that
+  run. The same holds for a steer whose run was stopped before the agent got it. A steer
+  sent with a delivery list goes back to the queue instead, where `idle_start` can start it.
+- A module restart ends the running run, as before. A steer the agent had stored isn't sent
+  again, and one it hadn't starts a run of its own.
+
+Samples: [`thalamus-antigravity-steer-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-steer-v1/).
 
 An Antigravity session takes a plan change (`session_change`) under the `immediately`
 rung only. Its `session.baseline` lists just that rung for tools and system text, and a

@@ -1115,7 +1115,11 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
 /// (`runner::plan_notes::note_form`), appending it to the result otherwise.
 const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 
-/// A session-scoped agent accepts only one prompt at a time.
+/// The agent runs one prompt at a time and takes no message during a turn. A steer still
+/// joins the running run: the module's gateway keeps the model request that follows the
+/// running tool call from going out, and the host ends the agent's turn there and sends the
+/// steer as the next prompt of the same run (`antigravity::host::steers`). No waiting call
+/// is asked to hand back for it, so `call_yield` is not declared.
 pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::TOOL_ROUTES,
     groups::PLANS,
@@ -1123,6 +1127,7 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::QUEUE,
+    groups::STEER,
     groups::SEND_STATUS,
     groups::RUN_STATUS,
     groups::RUN_OPS,
@@ -1420,7 +1425,7 @@ fn describe_antigravity_contract() -> cortexkit_role_llm_runner::describe::RoleD
     .with_harness_move(harness_moves())
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
-    .with_delivery_order_modes(vec!["idle_start".to_owned()])
+    .with_delivery_order_modes(vec!["steer".to_owned(), "idle_start".to_owned()])
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
 }
 

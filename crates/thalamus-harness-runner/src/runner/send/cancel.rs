@@ -55,6 +55,12 @@ impl Runner {
             .ledger
             .lock()
             .map_err(|_| Refusal::transient("ledger unavailable"))?;
+        if self
+            .host_for(&session)
+            .is_ok_and(|host| host.steer_with_agent(&DeliveryId(send.delivery_id.clone())))
+        {
+            return Ok(json!("already_started"));
+        }
         let now = self.now();
         let withdrawn = self.store.write(&session_ref, |tx| {
             // An adapter may already be preparing the handoff. Retire the delivery

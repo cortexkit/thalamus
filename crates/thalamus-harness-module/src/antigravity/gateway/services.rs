@@ -134,6 +134,11 @@ pub trait Compaction: Send + Sync {
         false
     }
 
+    /// See [`super::Render::hold_for_steer`].
+    async fn hold_for_steer(&self, _session: &Session, _body: &serde_json::Value) -> bool {
+        false
+    }
+
     /// Whether the session's plan names a compaction provider.
     async fn manages(&self, session: &Session) -> Result<bool, String>;
     /// Save the session's stored steps up to and including step `through`, which the agent

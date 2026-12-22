@@ -60,6 +60,17 @@ struct AttachmentTarget {
     model: Option<OpenModel>,
 }
 
+/// Where a delivery's send stands with the run it names ([`Runner::delivery_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryPlace {
+    /// It starts the run, which hasn't started.
+    StartsRun,
+    /// It joins a run another send started, which hasn't ended.
+    JoinsRun,
+    /// The run it was sent for has ended.
+    RunEnded,
+}
+
 fn may_join(
     active: Option<&RunRecord>,
     delivery: &str,
@@ -1764,8 +1775,41 @@ impl Runner {
                 .delivered
                 .as_ref()
                 .is_none_or(|d| d.r#as == delivered_as::PENDING)
-            && !self.handed(&send);
+            && !self.handed(&send)
+            // No row can come before that host's agent stores the steer, which it does only
+            // when its running tool call is over.
+            && !self
+                .session(session_ref)?
+                .and_then(|session| self.host_for(&session).ok().cloned())
+                .is_some_and(|host| host.keeps_steers_until_stored());
         Ok(waiting && (!chosen_now || run.is_some_and(|run| run.state == "active")))
+    }
+
+    /// Where the send of `delivery`, one the host still keeps unsent, stands with its run.
+    /// `None` when no accepted, undelivered send of the session has this delivery.
+    pub fn delivery_place(
+        &self,
+        session_ref: &str,
+        delivery: &DeliveryId,
+    ) -> Result<Option<DeliveryPlace>, Error> {
+        self.store.snapshot(session_ref, |tx| {
+            let Some(send) = tx.live_sends::<SendRecord>()?.into_iter().find(|send| {
+                send.delivery_id == delivery.0
+                    && send.state == SendState::Accepted
+                    && !send.delivered.as_ref().is_some_and(|d| d.is_delivered())
+            }) else {
+                return Ok(None);
+            };
+            Ok(tx.run_state::<RunRecord>(&send.run_id)?.map(|run| {
+                if run.terminal() {
+                    DeliveryPlace::RunEnded
+                } else if run.send_id == send.send_id && run.state == "pending" {
+                    DeliveryPlace::StartsRun
+                } else {
+                    DeliveryPlace::JoinsRun
+                }
+            }))
+        })
     }
 
     /// Boxed here so unoptimised callers keep pointers, not stack copies of the awaited future.

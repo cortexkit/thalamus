@@ -3,13 +3,15 @@ use crate::bridge::shim_v4::{Batch, EventBatch, Message, Step, StepFacts};
 use cortexkit_role_llm_runner::live::tool_outcomes;
 use std::collections::HashMap;
 use std::time::Duration;
-use thalamus_harness::ledger::HostDeliveryMetadata;
 use tokio::sync::{mpsc, Notify};
 
 const JOURNAL_WAIT: Duration = Duration::from_secs(30);
 const JOURNAL_POLL: Duration = Duration::from_millis(50);
 const TURN_WAIT: Duration = Duration::from_secs(30 * 60);
 const REFUSAL_CANCEL_WAIT: Duration = Duration::from_secs(2);
+/// How long the agent may take to end its turn for a steer. It answers a cancel within
+/// milliseconds when its model request is held (measured offline).
+const STEER_CANCEL_WAIT: Duration = Duration::from_secs(10);
 /// The reason a run ends with when its prompt was kept from the agent because the agent
 /// didn't list the tools of the plan change due at the run's start.
 const PLAN_TOOLS_UNLISTED: &str = "plan_tools_unlisted";
@@ -40,6 +42,10 @@ pub(super) struct Turn {
     /// run's start couldn't be put on it ([`AntigravityHost::install_due_change`]).
     unsent: Mutex<Option<RunError>>,
     outcome: Mutex<Option<TurnOutcome>>,
+    /// The messages that go in while the turn runs, each a native prompt of its own.
+    pub steers: steers::Steers,
+    /// The stored prompt steps of the turn whose deliveries have landed.
+    landed_rows: Mutex<Vec<i64>>,
 }
 
 impl Turn {
@@ -56,6 +62,26 @@ impl Turn {
             .unwrap()
             .as_ref()
             .and_then(|outcome| outcome.usage.clone())
+    }
+
+    /// Whether this turn is the one of run `run_id`.
+    pub fn runs(&self, run_id: &str) -> bool {
+        self.run_id.as_deref() == Some(run_id)
+    }
+
+    /// Whether the turn was asked to stop.
+    pub fn stopping(&self) -> bool {
+        self.interrupting.load(Ordering::Acquire)
+    }
+
+    /// Whether the agent was given `delivery` in this turn.
+    pub fn carries(&self, delivery: &DeliveryId) -> bool {
+        self.id == *delivery || self.steers.carries(delivery)
+    }
+
+    /// The stored prompt step `idx` is a delivery of this turn that has landed.
+    pub fn landed_on(&self, idx: i64) {
+        self.landed_rows.lock().unwrap().push(idx);
     }
 
     pub fn refusal(&self, proved_unsent: bool) -> Option<RunError> {
@@ -131,9 +157,6 @@ impl AntigravityHost {
         session: Arc<Session>,
         request: DeliveryRequest,
     ) -> Result<Receipt, DeliverError> {
-        if request.class != DeliveryClass::Queue {
-            return Err(DeliverError::SteerUnsupported);
-        }
         if request.origin != DeliveryOrigin::Person {
             return Err(DeliverError::SystemNoticeUnsupported);
         }
@@ -235,6 +258,8 @@ impl AntigravityHost {
             tool_mids: Mutex::default(),
             unsent: Mutex::default(),
             outcome: Mutex::new(None),
+            steers: Default::default(),
+            landed_rows: Mutex::default(),
         });
         *current = Some(turn.clone());
         let refusal = turn.live.gateway.lock().unwrap().as_ref().map(|gateway| {
@@ -263,18 +288,15 @@ impl AntigravityHost {
         turn.hold_final_row.store(false, Ordering::Release);
         let error = refusal.as_ref().and_then(|signal| signal.borrow().clone());
         let answered = matches!(&result, Ok(Ok(reply)) if matches!(reply["stopReason"].as_str(), Some("end_turn" | "cancelled")));
-        let (mut ending, usage) = match result {
-            Ok(Ok(reply)) if reply["stopReason"] == "cancelled" => {
-                (TurnEnding::Interrupted, reply_usage(&reply))
-            }
-            Ok(Ok(reply)) => (TurnEnding::Completed, reply_usage(&reply)),
-            Ok(Err(error)) if error == acp::STDOUT_CLOSED => (TurnEnding::HostExited, None),
-            Ok(Err(error)) => (failed(&error), None),
-            Err(_) => (
-                failed("Antigravity turn exceeded the host wait limit"),
-                None,
-            ),
+        let mut ending = match result {
+            Ok(Ok(reply)) if reply["stopReason"] == "cancelled" => TurnEnding::Interrupted,
+            Ok(Ok(_)) => TurnEnding::Completed,
+            Ok(Err(error)) if error == acp::STDOUT_CLOSED => TurnEnding::HostExited,
+            Ok(Err(error)) => failed(&error),
+            Err(_) => failed("Antigravity turn exceeded the host wait limit"),
         };
+        // From here on a steer isn't this turn's: the runner gives it a run of its own.
+        turn.steers.close();
         if ending != TurnEnding::Completed && !(error.is_some() && answered) {
             // No later delivery may be written to a connection with a stopped or
             // unproven turn. Retire it and resume its session on the next send.
@@ -307,10 +329,11 @@ impl AntigravityHost {
                 let _ = ledger.transition(&turn.id, ReceiptState::OutcomeUnknown, crate::now());
             }
         }
+        self.settle_unlanded(&turn);
         turn.live.gate.end();
         *turn.outcome.lock().unwrap() = Some(TurnOutcome {
             ending,
-            usage,
+            usage: turn.steers.usage(),
             refused_unsent,
         });
         turn.sent.notify_one();
@@ -348,47 +371,33 @@ impl AntigravityHost {
                 return Err(why);
             }
         }
-        let (send, mut updates) = mpsc::channel(128);
-        let prompt = turn
-            .live
-            .acp
-            .prompt(turn.native, &turn.text, &turn.sent, move |update| {
-                let _ = send.try_send(update);
-            });
-        tokio::pin!(prompt);
-        let poll = tokio::time::interval(JOURNAL_POLL);
-        tokio::pin!(poll);
+        let mut steer = None;
         let reply = loop {
-            tokio::select! {
-                biased;
-                _ = wait_for_refusal(refusal) => {
-                    // Finish reading the cancelled prompt before reusing the ACP connection.
-                    let (_, reply) = tokio::time::timeout(REFUSAL_CANCEL_WAIT, async {
-                        tokio::join!(turn.interrupt(), &mut prompt)
-                    }).await.map_err(|_| "Antigravity did not answer the refusal cancel")?;
-                    break reply?;
-                }
-                result = &mut prompt => break result?,
-                Some(update) = updates.recv() => self.publish_update(session, update).await,
-                _ = poll.tick() => {
-                    if let Err(error) = self.sync(session).await {
-                        tracing::debug!(target:"antigravity", %error, "Antigravity step journal is not ready");
-                    }
-                }
+            let (reply, steered) = self
+                .run_prompt(session, turn, steer.as_ref(), refusal)
+                .await?;
+            if refusal
+                .as_ref()
+                .is_some_and(|signal| signal.borrow().is_some())
+            {
+                return Ok(reply);
             }
+            if !steered {
+                break reply;
+            }
+            #[cfg(test)]
+            self.pause_before_steer().await;
+            // A stop that came meanwhile found no prompt running to cancel.
+            steer = self.next_steer(session, turn)?;
+            let Some(next) = &steer else {
+                return Ok(json!({"stopReason":"cancelled"}));
+            };
+            tracing::info!(target: "antigravity", session = %session.reference, delivery = %next.id.0,
+                "a message goes to the agent after its finished tool call, in the same run");
         };
-        while let Ok(update) = updates.try_recv() {
-            self.publish_update(session, update).await;
-        }
         turn.hold_final_row.store(false, Ordering::Release);
-        if refusal
-            .as_ref()
-            .is_some_and(|signal| signal.borrow().is_some())
-        {
-            return Ok(reply);
-        }
         match reply["stopReason"].as_str() {
-            Some("cancelled") if turn.interrupting.load(Ordering::Acquire) => return Ok(reply),
+            Some("cancelled") if turn.stopping() => return Ok(reply),
             Some("end_turn") => (),
             _ => return Err("Antigravity did not finish its turn".into()),
         }
@@ -402,7 +411,7 @@ impl AntigravityHost {
                 self.sync(session)
                     .await
                     .map_err(|error| error.to_string())?;
-                if turn.landed.load(Ordering::Acquire) {
+                if turn.landed.load(Ordering::Acquire) && turn.steers.landed() {
                     return Ok(reply);
                 }
             }
@@ -413,6 +422,81 @@ impl AntigravityHost {
                 _ = wait_for_refusal(refusal) => return Ok(reply),
                 _ = tokio::time::sleep(JOURNAL_POLL) => (),
             }
+        }
+    }
+
+    /// Write one native prompt of the turn, the run's own or `steer`, and wait until the
+    /// agent answers it. Answers the agent's reply, and whether its turn was ended here for
+    /// the next steer.
+    async fn run_prompt(
+        &self,
+        session: &Arc<Session>,
+        turn: &Turn,
+        steer: Option<&steers::Kept>,
+        refusal: &mut TerminalRefusal,
+    ) -> Result<(Value, bool), String> {
+        let (send, mut updates) = mpsc::channel(128);
+        let written = Notify::new();
+        let (text, sent) = match steer {
+            Some(steer) => (&steer.text, &written),
+            None => (&turn.text, &turn.sent),
+        };
+        let prompt = turn
+            .live
+            .acp
+            .prompt(turn.native, text, sent, move |update| {
+                let _ = send.try_send(update);
+            });
+        tokio::pin!(prompt);
+        let poll = tokio::time::interval(JOURNAL_POLL);
+        tokio::pin!(poll);
+        let mut steered_by = None;
+        let reply = loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_refusal(refusal) => {
+                    // Finish reading the cancelled prompt before reusing the ACP connection.
+                    let (_, reply) = tokio::time::timeout(REFUSAL_CANCEL_WAIT, async {
+                        tokio::join!(turn.interrupt(), &mut prompt)
+                    }).await.map_err(|_| "Antigravity did not answer the refusal cancel")?;
+                    break reply?;
+                }
+                _ = written.notified() => {
+                    // A stop asked for while this prompt was being written cancelled the
+                    // prompt before it, or nothing.
+                    if turn.stopping() {
+                        turn.live.acp.cancel(turn.native).await?;
+                    }
+                }
+                _ = turn.steers.request_held(), if steered_by.is_none() => {
+                    steered_by = Some(tokio::time::Instant::now() + STEER_CANCEL_WAIT);
+                    turn.live.acp.cancel(turn.native).await?;
+                }
+                result = &mut prompt => break result?,
+                Some(update) = updates.recv() => self.publish_update(session, update).await,
+                _ = poll.tick() => {
+                    if steered_by.is_some_and(|by| tokio::time::Instant::now() >= by) {
+                        return Err("Antigravity did not end its turn for a message".into());
+                    }
+                    if let Err(error) = self.sync(session).await {
+                        tracing::debug!(target:"antigravity", %error, "Antigravity step journal is not ready");
+                    }
+                }
+            }
+        };
+        while let Ok(update) = updates.try_recv() {
+            self.publish_update(session, update).await;
+        }
+        turn.steers.part_ended(reply_usage(&reply));
+        Ok((reply, steered_by.is_some()))
+    }
+
+    #[cfg(test)]
+    async fn pause_before_steer(&self) {
+        let gate = self.steer_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.go.notified().await;
         }
     }
 
@@ -434,11 +518,11 @@ impl AntigravityHost {
             None => -1,
         };
         let turn = session.turn.lock().unwrap().clone();
-        if let Some(turn) = turn
-            .as_ref()
-            .filter(|turn| !turn.landed.load(Ordering::Acquire))
-        {
-            self.prove_delivery(&session.journal, turn)?;
+        if let Some(turn) = turn.as_ref() {
+            if !turn.landed.load(Ordering::Acquire) {
+                self.prove_delivery(&session.journal, turn)?;
+            }
+            self.prove_steers(&session.journal, turn)?;
         }
         if let Some(tip) = tip {
             let point = session
@@ -511,7 +595,8 @@ impl AntigravityHost {
                     {
                         break;
                     }
-                    if body["kind"] == "prompt" && !turn.landed.load(Ordering::Acquire) {
+                    if body["kind"] == "prompt" && !turn.landed_rows.lock().unwrap().contains(&idx)
+                    {
                         break;
                     }
                     tool_steps.extend(stored_tools(&body));
@@ -585,7 +670,7 @@ impl AntigravityHost {
         {
             return Ok(());
         }
-        self.land(turn, *idx)
+        self.land_start(turn, *idx)
     }
 
     fn refusal_landing(
@@ -600,7 +685,7 @@ impl AntigravityHost {
         loop {
             let page = journal.page(after)?;
             if let Some((idx, _)) = page.iter().find(|(_, row)| matches_prompt(row, &turn.text)) {
-                self.land(turn, *idx)?;
+                self.land_start(turn, *idx)?;
                 return Ok(true);
             }
             if page.len() < history::PAGE {
@@ -610,19 +695,10 @@ impl AntigravityHost {
         }
     }
 
-    fn land(&self, turn: &Turn, idx: i64) -> Result<(), crate::Error> {
-        self.ledger
-            .lock()
-            .map_err(|_| "receipt ledger unavailable")?
-            .land_named(
-                &turn.id,
-                HostDeliveryMetadata {
-                    encoding: crate::compaction::GEMINI_SERIALIZER_PROFILE.into(),
-                    message_id: MessageId(history::mid(idx)),
-                    part_id: String::new(),
-                },
-                crate::now(),
-            )?;
+    /// Land the prompt that started the turn on the stored step `idx`.
+    fn land_start(&self, turn: &Turn, idx: i64) -> Result<(), crate::Error> {
+        self.land(&turn.id, idx)?;
+        turn.landed_on(idx);
         turn.landed.store(true, Ordering::Release);
         Ok(())
     }
@@ -644,7 +720,7 @@ impl AntigravityHost {
     }
 }
 
-fn matches_prompt(row: &Value, text: &str) -> bool {
+pub(super) fn matches_prompt(row: &Value, text: &str) -> bool {
     row["kind"] == "prompt" && row["parts"][0]["text"] == text
 }
 

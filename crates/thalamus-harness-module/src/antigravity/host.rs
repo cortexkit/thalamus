@@ -3,6 +3,7 @@
 mod moved;
 #[cfg(test)]
 mod result_limits_tests;
+mod steers;
 #[cfg(all(test, target_os = "linux"))]
 mod tests_real;
 mod turns;
@@ -12,14 +13,17 @@ use crate::claude_code::mcp;
 use crate::management::{OpenModel, SharedLedger};
 use crate::native_tools::HostFailedResults;
 use crate::runner::{
-    host::{Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, TurnEnding},
+    host::{
+        Host, HostState, Launch, LaunchCommit, LaunchLease, Launched, SteerHandoff, TurnEnding,
+        UntakenSteers,
+    },
     store::harness_content::ContentLocator,
     Runner,
 };
 use cortexkit_role_llm_runner::run::RunError;
 use cortexkit_role_llm_runner::tool_result_limit::{HostErrorLimit, HostUnit};
 use serde_json::{json, value::RawValue, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -55,6 +59,13 @@ pub(crate) struct AntigravityHost {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     launching: AsyncMutex<()>,
     closing: AtomicBool,
+    /// The steers written to an agent whose receipts still say `accepted`. A leaf lock: it is
+    /// taken with the ledger held, and nothing is taken while it is held.
+    steers_with_agent: Mutex<HashSet<DeliveryId>>,
+    /// For tests: a gate each steer waits at between the agent's cancelled turn and its own
+    /// prompt ([`steers::Gate`]).
+    #[cfg(test)]
+    steer_gate: Mutex<Option<Arc<steers::Gate>>>,
 }
 
 struct Session {
@@ -207,6 +218,9 @@ impl AntigravityHost {
             sessions: Mutex::default(),
             launching: AsyncMutex::new(()),
             closing: AtomicBool::new(false),
+            steers_with_agent: Mutex::default(),
+            #[cfg(test)]
+            steer_gate: Mutex::default(),
         })
     }
 
@@ -996,6 +1010,29 @@ impl Host for AntigravityHost {
     fn steer_joins_only_a_running_turn(&self) -> bool {
         true
     }
+    /// The agent names a message only when it stores it, so a steer's ids can't be reserved.
+    fn steer_handoff(&self) -> SteerHandoff {
+        SteerHandoff::Delivered
+    }
+    /// A steer lands once the agent has stored its step, which every later model request
+    /// carries ([`steers`]).
+    fn landing_proves_step(&self) -> bool {
+        true
+    }
+    fn keeps_steers_until_stored(&self) -> bool {
+        true
+    }
+    fn steer_with_agent(&self, delivery: &DeliveryId) -> bool {
+        self.steers_with_agent.lock().unwrap().contains(delivery)
+    }
+    fn untaken_steers(
+        &self,
+        key: &str,
+        session: &SessionId,
+        steers: &[DeliveryId],
+    ) -> Vec<UntakenSteers> {
+        self.steers_left(key, session, steers)
+    }
     fn runner_holds_queued_sends(&self) -> bool {
         true
     }
@@ -1105,6 +1142,15 @@ impl Host for AntigravityHost {
                 .start_live(reference, launch_id, native, surface, &selected, route_id)
                 .await
                 .map_err(refused)?;
+            if native.is_some() {
+                // A steer an earlier module instance wrote to the agent may be in its history
+                // without a receipt that says so. It must land before the runner reads that
+                // history, and is never sent again.
+                if let Err(error) = self.land_stored_steers(id, &journal) {
+                    live.stop().await;
+                    return Err(refused(format!("its steers can't be settled: {error}")));
+                }
+            }
             let session = Arc::new(Session {
                 reference: reference.clone(),
                 folder: self.root.join(launch_id.to_string()),
@@ -1168,7 +1214,18 @@ impl Host for AntigravityHost {
         let session = self
             .session(key, &request.session)
             .ok_or(DeliverError::SessionGone)?;
-        self.deliver_idle(session, request).await
+        if request.class != DeliveryClass::Steer {
+            return self.deliver_idle(session, request).await;
+        }
+        if let Some(receipt) = self.keep_steer(&session, &request)? {
+            return Ok(receipt);
+        }
+        let id = request.delivery_id.clone();
+        let started = self.deliver_idle(session, request).await;
+        if let Err(error) = &started {
+            self.refuse_kept(&id, error);
+        }
+        started
     }
 
     fn local_turn_ending(
@@ -1181,7 +1238,8 @@ impl Host for AntigravityHost {
         let session = self.session(key, session)?;
         let turn = session.turn.lock().unwrap().clone()?;
         deliveries
-            .contains(&turn.id)
+            .iter()
+            .any(|delivery| turn.carries(delivery))
             .then(|| turn.ending())
             .flatten()
     }

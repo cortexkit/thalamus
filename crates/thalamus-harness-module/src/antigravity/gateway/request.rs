@@ -58,6 +58,13 @@ pub trait Render: Send + Sync {
         false
     }
 
+    /// Keep a planner request inside the gateway while a message a person sent waits to go
+    /// in before it. Answers once the agent's turn has ended; the request then goes nowhere,
+    /// and the agent sends another one with the message in it.
+    async fn hold_for_steer(&self, _session: &Session, _body: &Value) -> bool {
+        false
+    }
+
     /// A planner request is about to be forwarded upstream. Return its plan generation
     /// so a late response cannot report tool order for a newer plan.
     async fn forwarding(&self, _session: &Session) -> Option<u64> {

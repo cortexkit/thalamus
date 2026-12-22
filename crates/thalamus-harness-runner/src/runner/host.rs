@@ -598,6 +598,21 @@ pub trait Host: std::any::Any + Send + Sync {
     fn steer_joins_only_a_running_turn(&self) -> bool {
         false
     }
+    /// Whether this host keeps a steer itself until its running turn can take it, with the
+    /// receipt still `accepted` until its agent has stored the message. Antigravity's agent
+    /// takes no message during a turn, so its host does. A steer the turn ended without is
+    /// then one the host never handed on: it is given a run of its own
+    /// ([`Self::untaken_steers`], [`super::Runner::delivery_place`]).
+    fn keeps_steers_until_stored(&self) -> bool {
+        false
+    }
+    /// Whether a steer this host keeps is already with the agent though its receipt still
+    /// says `accepted`, so that it can't be withdrawn any more
+    /// ([`Self::keeps_steers_until_stored`]). Asked with the receipt ledger locked: an answer
+    /// must not wait on a lock that is held while the ledger is taken.
+    fn steer_with_agent(&self, _delivery: &DeliveryId) -> bool {
+        false
+    }
     /// Keep a queued send without an explicit delivery order in the runner while
     /// this host has an active turn.
     fn runner_holds_queued_sends(&self) -> bool {
