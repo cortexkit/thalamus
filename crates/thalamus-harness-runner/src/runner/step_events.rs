@@ -216,6 +216,8 @@ pub fn notice_with_switches(
         host.finished_at_ms,
     )
     .with_harness_step_ref(harness_step_ref);
+    hint.sent_to_last_content_ms = host.sent_to_last_ms;
+    hint.first_to_last_content_ms = host.first_to_last_ms;
     if let Some(stopped) = &step.facts.stopped {
         let counts = stopped.counts();
         hint = hint.with_usage(super::usage::stopped::step_counts(&counts));
@@ -369,6 +371,10 @@ pub fn harness_step_ref(harness: &str, row: &Value, mid: &str) -> Result<String,
 pub struct HostStep {
     started_at_ms: u64,
     finished_at_ms: u64,
+    /// From sending the request to the reply's last content, and from its first content
+    /// to its last, where the host's row records them.
+    sent_to_last_ms: Option<u64>,
+    first_to_last_ms: Option<u64>,
     pub terminal_status: &'static str,
 }
 
@@ -395,17 +401,33 @@ pub fn host_step(
         // OpenCode 2 stamps an assistant row when its model call starts (`time.created`)
         // and when the step ends (`time.completed`), and marks a step it stopped with
         // `error: {type: "aborted"}`.
-        crate::runner::host::OPENCODE2 => Some(HostStep {
-            started_at_ms: row["time"]["created"].as_u64()?,
-            finished_at_ms: row["time"]["completed"].as_u64()?,
-            terminal_status: ending(row["error"]["type"] == "aborted"),
-        }),
+        //
+        // `completed` comes after the step's tools have run, so the content times end at
+        // `streamed`, when the model's own reply was over. A request the provider refused
+        // leaves no row, so `created` belongs to the attempt that answered.
+        crate::runner::host::OPENCODE2 => {
+            let time = |name: &str| row["time"][name].as_u64();
+            let started_at_ms = time("created")?;
+            let since = |start: u64| time("streamed")?.checked_sub(start);
+            Some(HostStep {
+                started_at_ms,
+                finished_at_ms: time("completed")?,
+                sent_to_last_ms: since(started_at_ms),
+                // A hint whose reply began before its request is refused whole.
+                first_to_last_ms: time("firstToken")
+                    .filter(|&first| first >= started_at_ms)
+                    .and_then(since),
+                terminal_status: ending(row["error"]["type"] == "aborted"),
+            })
+        }
         // Pi stamps an assistant message as its model call starts (`message.timestamp`, in
         // milliseconds) and writes its journal entry as the message ends (`timestamp`),
         // with the step's ending in `stopReason`.
         crate::runner::host::PI => Some(HostStep {
             started_at_ms: row["message"]["timestamp"].as_u64()?,
             finished_at_ms: super::read::pi_entry_time(row)?,
+            sent_to_last_ms: None,
+            first_to_last_ms: None,
             terminal_status: ending(row["message"]["stopReason"] == "aborted"),
         }),
         // Neither host's row says when its request ran: their gateways do.
@@ -415,6 +437,8 @@ pub fn host_step(
             Some(HostStep {
                 started_at_ms: timing.started_at_ms,
                 finished_at_ms: timing.finished_at_ms,
+                sent_to_last_ms: None,
+                first_to_last_ms: None,
                 terminal_status: match timing.ending {
                     StepEnding::Completed => "completed",
                     StepEnding::Failed => "failed",

@@ -322,6 +322,7 @@ ck.{acct}.live.thalamus-harness.step.finished.v1
 | `tools_digest`, `system_digest` | SHA-256 of the ordered plan tool definitions (`name`, `description`, `input_schema` as compact JSON), and of the plan system text's UTF-8 bytes. Cache markers and registration metadata are excluded; generation is not hashed. Compare only within one session. These identify the plan surface, not downstream provider serialization or additions. OpenCode 2 and Pi use the frozen surface when no matching request facts are recorded. Claude Code includes the digests only when its gateway recorded the surface of a matching request. |
 | `signed_floor` | Every OpenCode 2 and Pi step carries the signed floor in force, once one exists, as its stable entry id. Claude Code omits this until its gateway records request facts. |
 | `started_at_ms`, `finished_at_ms` | OpenCode 2: the message's `time.created` and `time.completed`. Pi: the reply's `timestamp`, stamped as its model call starts, and its journal entry's `timestamp`, written as the reply ends. Claude Code: the start and finish recorded for the step. Antigravity: when the gateway sent the request and saw the end of the answer. |
+| `sent_to_last_content_ms`, `first_to_last_content_ms` | OpenCode 2 only: the time to the end of the model's own reply (`time.streamed`), from `time.created` and from `time.firstToken`. `finished_at_ms` is no substitute there, because OpenCode stamps it after the step's tools have run. A wait inside the request, for an account say, counts as part of the first. Each is left out when a stamp it needs is missing or out of order. |
 
 Request-time view, digests and floor are kept in memory for the latest eight asked
 requests per session, correlated by run, history line and the transcript position before
@@ -339,8 +340,8 @@ Synthetic exact bodies for each host are in
 `route_decision_id` is the routing decision the step's run started under, when the run
 records one. Other unknown members of the hint are left out, because the runner doesn't know
 it: a provider request id, an attempt id, the kind of work the step did (`work_class`),
-the cache-write split by lifetime, the request size, the context limit, and content
-timings.
+the cache-write split by lifetime, the request size, the context limit, and, except on
+OpenCode 2, content timings.
 
 ## Module publication and retrieval
 

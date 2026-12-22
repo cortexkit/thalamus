@@ -140,6 +140,68 @@ async fn store_row(
     publisher.pending_for_test(0).await.split_off(before)
 }
 
+/// OpenCode 2 stamps `completed` once the step's tools have run, so the times of the
+/// model's own reply end at `streamed`. A time whose stamp is missing or out of order is
+/// left out, never sent as zero, and the hint still goes out.
+#[tokio::test]
+async fn a_hint_times_the_models_reply_without_the_tools_that_ran_after() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, _) = active_run(&f).await;
+    let cases = [
+        (
+            json!({"firstToken": 2_100, "streamed": 2_350}),
+            (Some(350), Some(250)),
+        ),
+        (
+            json!({"firstToken": 2_100, "streamed": 2_100}),
+            (Some(100), Some(0)),
+        ),
+        (json!({"streamed": 2_350}), (Some(350), None)),
+        (json!({"firstToken": 2_100}), (None, None)),
+        (
+            json!({"firstToken": 2_350, "streamed": 2_100}),
+            (Some(100), None),
+        ),
+        (
+            json!({"firstToken": 1_900, "streamed": 2_350}),
+            (Some(350), None),
+        ),
+        (
+            json!({"firstToken": 1_800, "streamed": 1_900}),
+            (None, None),
+        ),
+    ];
+    for (at, (time, _)) in cases.iter().enumerate() {
+        let mut row = opencode2_step(
+            &format!("m_step_{at}"),
+            2_000,
+            90_000,
+            "tool-calls",
+            json!({"input": 12, "output": 30}),
+        );
+        for (name, value) in time.as_object().unwrap() {
+            row["time"][name] = value.clone();
+        }
+        f.host.push(row);
+    }
+    f.host.stop_turn(&f.host.only());
+    f.observe(&key).await;
+    let queued = tokio::time::timeout(
+        Duration::from_secs(5),
+        publisher.pending_for_test(cases.len() + 2),
+    )
+    .await
+    .expect("the turn's notices did not reach the publisher");
+    println!("CONTENT_TIMES_BODY {}", queued[1].body);
+    let sent: Vec<_> = steps(&queued)
+        .iter()
+        .map(|hint| (hint.sent_to_last_content_ms, hint.first_to_last_content_ms))
+        .collect();
+    let wanted: Vec<_> = cases.iter().map(|(_, wanted)| *wanted).collect();
+    assert_eq!(sent, wanted);
+}
+
 fn cancel_requested(f: &Fixture, key: &str, run: &str) {
     f.runner
         .store
