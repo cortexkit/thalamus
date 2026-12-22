@@ -1277,7 +1277,17 @@ impl Runner {
             return self.recorded_reply(&session_ref, &existing.send_id);
         }
         if super::recovery_reads::local_only() {
-            return Err(super::recovery_reads::recovering());
+            // A program stopped because its catalog can't be used starts again only once a
+            // new one is trusted. Say that, not that the program is on its way back.
+            let stopped = record
+                .as_ref()
+                .and_then(|session| self.catalog_turn_refusal(session))
+                .filter(|refusal| *refusal != super::catalog_trust::TrustRefusal::Changed);
+            return Err(
+                stopped.map_or_else(super::recovery_reads::recovering, |refusal| {
+                    refusal.refusal()
+                }),
+            );
         }
 
         // Check the session's frozen policy and replacement owner before consulting the

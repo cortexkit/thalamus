@@ -177,6 +177,36 @@ async fn an_accepted_send_waits_for_its_program_to_be_replaced() {
     assert_eq!(delivered(), before + 1);
 }
 
+/// A withdrawal stops the program too. A send that finds it gone is told of the withdrawal,
+/// which lasts until a new catalog is trusted, and not that the program is coming back.
+#[tokio::test]
+async fn a_send_to_a_stopped_program_is_told_of_the_withdrawal() {
+    use crate::runner::host::HeldClassification;
+    use std::sync::atomic::Ordering;
+
+    let f = fixture();
+    let reference = finished_first_turn(&f).await;
+    f.host.held.store(true, Ordering::SeqCst);
+    *f.host.held_classification.lock().unwrap() = HeldClassification::NotClassified;
+    let before = runs(&f, &reference).len();
+    for (refusal, code) in [
+        (Some(TrustRefusal::Withdrawn), "catalog_withdrawn"),
+        (Some(TrustRefusal::Unchecked), "catalog_withdrawn"),
+        // The program is only being replaced.
+        (Some(TrustRefusal::Changed), "transient"),
+        (None, "transient"),
+    ] {
+        refuse_turns(&f, refusal);
+        let refused = f
+            .call(&owner(), "session.send", send("again", "second"))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, code, "{refusal:?}: {refused:?}");
+        assert_eq!(runs(&f, &reference).len(), before);
+        assert!(sends(&f, &reference).is_empty());
+    }
+}
+
 /// What a caller reads of the send `send_id` and the newest run, by the names the
 /// published cases use.
 async fn answers(f: &Fixture, send_id: &str, run_id: &str) -> Value {
