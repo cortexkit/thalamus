@@ -1241,7 +1241,10 @@ impl Host for AntigravityHost {
         key: &str,
         session: &SessionId,
     ) -> Result<(HostState, Option<Usage>), ReadError> {
-        let session = self.session(key, session).ok_or(ReadError::SessionGone)?;
+        // The runner starts the agent of a session this host doesn't hold on this answer
+        // alone. With any other, a send that comes before a restart's own recovery reaches
+        // the session is refused as undeliverable.
+        let session = self.session(key, session).ok_or(ReadError::NotAdmitted)?;
         let turn = session.turn.lock().unwrap().clone();
         let state = if turn.as_ref().is_some_and(|turn| turn.ending().is_none()) {
             HostState::Busy

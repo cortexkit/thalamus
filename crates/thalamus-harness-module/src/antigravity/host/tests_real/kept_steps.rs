@@ -69,10 +69,23 @@ async fn real_antigravity_keeps_the_steps_it_empties_readable() {
     };
     let before = stored(&history::Journal::new(file.clone(), decoder.clone()));
 
+    // No recovery runs first: the send itself starts the agent again. When the runner's own
+    // pass starts it at the same moment, the send is refused as transient, and its sender
+    // sends it again.
     let module = rig.start().await;
-    let run = module
-        .start_run(&binding, "measured", "Please list the labels.")
-        .await;
+    let send = json!({
+        "send_id":"measured","prompt":"Please list the labels.",
+        "model":{"provider":"google","model":"antigravity-gemini-4-neon"},"plan":plan(),
+    });
+    let request = json!({"method":"session.send","params":send}).to_string();
+    for _ in 0..100 {
+        match Box::pin(module.runner.dispatch(&binding, request.as_bytes())).await {
+            Ok(_) => break,
+            Err(refusal) => assert_eq!(refusal.code, "transient", "{refusal:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let run = module.start_run_with(&binding, send).await;
     let ended = settle(&module.runner, &binding, &run, 90).await;
     assert_eq!(ended["state"], "completed", "{ended}");
     let agent =

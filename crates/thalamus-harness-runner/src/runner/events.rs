@@ -1872,6 +1872,7 @@ impl Runner {
                         continue;
                     }
                     let mut tried = false;
+                    let mut refused = None;
                     if let Some(request) = send
                         .prompt
                         .as_deref()
@@ -1915,6 +1916,7 @@ impl Runner {
                             break;
                         };
                         tried = true;
+                        refused = handed.as_ref().err().map(|error| format!("{error:?}"));
                         if matches!(handed, Err(host::HandoverError::HostNotReady)) {
                             host_not_ready = true;
                         }
@@ -1950,7 +1952,7 @@ impl Runner {
                                 send.redelivered = true;
                                 moved_uploads.push((earlier, send.delivery_id.clone()));
                                 changed_sends.push(index);
-                                tracing::info!(target: "runner", session = session_ref, send = %send.send_id,
+                                tracing::info!(target: "runner", session = session_ref, send = %send.send_id, error = refused.as_deref(),
                                     "a hand-over refused before it left the module is tried once more");
                                 continue;
                             }
@@ -1965,7 +1967,7 @@ impl Runner {
                             );
                             retire.push(send.delivery_id.clone());
                             changed_sends.push(index);
-                            tracing::warn!(target: "runner", session = session_ref, send = %send.send_id,
+                            tracing::warn!(target: "runner", session = session_ref, send = %send.send_id, error = refused.as_deref(),
                                 "a send's second hand-over was refused before it left the module too; it reads not_delivered");
                             continue;
                         }
