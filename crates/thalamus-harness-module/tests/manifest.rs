@@ -1,12 +1,15 @@
 use thalamus_harness_module::{session_events::EVENT_NAMES, wire};
 
 #[test]
-fn manifest_exposes_only_events_get_to_flows() {
+fn manifest_exposes_only_its_two_reads_to_flows() {
     let manifest = wire::manifest(None);
 
     assert_eq!(
         manifest.flow_operations,
-        Some(vec!["events_get".to_owned()])
+        Some(vec![
+            "events_get".to_owned(),
+            "diagnostics.findings".to_owned()
+        ])
     );
     manifest
         .validate_flow_operations()

@@ -131,8 +131,8 @@ compaction provider) are attested with its own identity.
 
 Operations that need a specific caller check the principal and scope stamp the daemon
 put on the route, never a field in the request: a session's owner, the senders and
-readers its plan names, its compaction provider, and who may read an event through
-`events_get`.
+readers its plan names, its compaction provider, who may read an event through
+`events_get`, and who may ask `diagnostics.findings`.
 
 On macOS a same-user debugger can attach to a process without hardened runtime and
 use its registration channel or read its nonce from memory, so placed binaries should

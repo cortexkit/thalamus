@@ -272,6 +272,7 @@ pub(crate) mod output_refs;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod pause;
 // Payer records waiting for their row or for the payer store (`crate::payer`).
+pub mod failing_turns;
 pub mod payer_queue;
 pub(crate) mod projections;
 pub(crate) mod provider_notice_keys;
@@ -564,6 +565,9 @@ pub struct Tx<'a> {
     /// Set when this transaction moved the session to another history line. The writer
     /// raises the session in [`Store::lines_changed`] after the commit.
     line_changed: std::cell::Cell<bool>,
+    /// Set when this transaction changed how an already ended run ended, or whose chat the
+    /// session is: the chat's failed turns are then read again ([`failing_turns`]).
+    turns_reread: std::cell::Cell<bool>,
     native_session: std::cell::RefCell<Option<Option<native_sessions::Association>>>,
     session_record_changes: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// The payer store, on a write the store opened while it is open: a session record
@@ -643,6 +647,7 @@ impl<'a> Tx<'a> {
             high_water: None,
             lifetime_changed: Default::default(),
             line_changed: Default::default(),
+            turns_reread: Default::default(),
             native_session: Default::default(),
             session_record_changes: Default::default(),
             content: None,
@@ -899,6 +904,11 @@ impl Tx<'_> {
             .any(|field| next[*field] != old[*field])
         {
             self.lifetime_changed.set(true);
+        }
+        if next["head_scope"] != old["head_scope"]
+            || next["launch"]["agent"] != old["launch"]["agent"]
+        {
+            self.turns_reread.set(true);
         }
         // The line the session leaves is dead once this write commits, and the dead-line
         // task deletes it ([`dead_lines`]).
@@ -1761,6 +1771,7 @@ impl Store {
                     high_water: None,
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
+                    turns_reread: Default::default(),
                     native_session: Default::default(),
                     session_record_changes: Default::default(),
                     content: Some(&content),
@@ -2075,6 +2086,7 @@ impl Store {
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
+                    turns_reread: Default::default(),
                     native_session: Default::default(),
                     session_record_changes: Default::default(),
                     content: Some(&self.content),
@@ -2096,7 +2108,7 @@ impl Store {
                 let ending_ids = handle.new_endings.take();
                 let endings: Vec<_> = ending_ids
                     .iter()
-                    .filter_map(|id| finished.get(id))
+                    .filter_map(|id| Some((id.as_str(), finished.get(id)?)))
                     .collect();
                 let answered = handle.finished_steps.take();
                 let hints = handle.step_hints.as_ref().map(|hints| hints.pending.take());
@@ -2105,17 +2117,22 @@ impl Store {
                     None => Vec::new(),
                 };
                 let native = handle.native_session.take();
-                let refusal =
-                    if !endings.is_empty() || lifetime || native.is_some() || line_changed.get() {
-                        let index = self
-                            .refusal_health
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        let next = index.next_or_none(tx, session_ref, &endings);
-                        Some((index, next))
-                    } else {
-                        None
-                    };
+                let reread = handle.turns_reread.get();
+                let refusal = if !endings.is_empty()
+                    || lifetime
+                    || native.is_some()
+                    || line_changed.get()
+                    || reread
+                {
+                    let index = self
+                        .refusal_health
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let next = index.next_or_none(tx, session_ref, &endings, reread);
+                    Some((index, next))
+                } else {
+                    None
+                };
                 let touched = handle.session_record_changes.take();
                 budget_release_added.set(handle.budget_release_added.get());
                 let appended = handle.flush()?;
@@ -2288,6 +2305,7 @@ impl Store {
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
                     line_changed: Default::default(),
+                    turns_reread: Default::default(),
                     native_session: Default::default(),
                     session_record_changes: Default::default(),
                     content: Some(&self.content),
@@ -2304,7 +2322,7 @@ impl Store {
                 let ending_ids = handle.new_endings.take();
                 let endings: Vec<_> = ending_ids
                     .iter()
-                    .filter_map(|id| finished.get(id))
+                    .filter_map(|id| Some((id.as_str(), finished.get(id)?)))
                     .collect();
                 let answered = handle.finished_steps.take();
                 let native = handle.native_session.take();
@@ -2312,7 +2330,12 @@ impl Store {
                     .refusal_health
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                let refusal = refusal_index.next_or_none(tx, session_ref, &endings);
+                let refusal = refusal_index.next_or_none(
+                    tx,
+                    session_ref,
+                    &endings,
+                    handle.turns_reread.get(),
+                );
                 let touched = handle.session_record_changes.take();
                 budget_release_added.set(handle.budget_release_added.get());
                 let appended = handle.flush()? || lifetime;
@@ -2654,6 +2677,7 @@ impl Store {
             high_water: None,
             lifetime_changed: Default::default(),
             line_changed: Default::default(),
+            turns_reread: Default::default(),
             native_session: Default::default(),
             session_record_changes: Default::default(),
             content: Some(&self.content),

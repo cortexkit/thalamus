@@ -588,7 +588,8 @@ running it on the live store.
 ## 4. Management operations
 
 The module declares `events_get` (query), described in
-[session events](harness-session-events.md#events_get). It also declares
+[session events](harness-session-events.md#events_get), and `diagnostics.findings`
+(query), described [below](#diagnosticsfindings). It also declares
 `agent_streams.restore` (mutate), which `restore-agents` calls. An unscoped operator
 can rebuild missing harness data from agent streams. Other callers are refused
 `caller_forbidden`; a restorer that is not running or cannot complete the request
@@ -608,6 +609,51 @@ leaves the operation undone. Where required, confirmation applies to one request
 including previews; an approval does not carry over to a subsequent write. The session-bound
 module routes for `harness_move.freeze`, `harness_move.translate`, `harness_move.list_page`
 and `harness_move.abort` keep their existing admission and do not ask for confirmation.
+
+### `diagnostics.findings`
+
+A flow asks this query every few minutes and wakes its owner when something is wrong. It
+follows the fleet's `diagnostics-findings-v1` contract; the
+[samples](../crates/thalamus-harness-module/test-vectors/thalamus-diagnostics-findings-v1/)
+hold its requests and replies.
+
+Request: `{"method":"diagnostics.findings","params":{"window_ms":21600000}}`. `window_ms`
+may be omitted or null (six hours) and must be from 1 to 604,800,000. A value out of range
+and an unknown parameter are refused `invalid_request`.
+
+The caller needs a route from a reserved module whose stamp is owned by prefrontal with
+`owner_authorized: true`, and which is either a flow's (a `flow_id`, with or without an
+agent) or an agent's own (a head scope with an `agent_id` and no `run_id`). Workers, runs,
+and routes without a stamp are refused `caller_forbidden`.
+
+| `check` | `key` | Reported while | `severity` |
+|---|---|---|---|
+| `turns_failing` | The chat's session reference | A live agent's chat has had two or more failed turns in a row, and the newest ended within the window. | `error` when this module refused the newest turn's model step before it was sent (`compaction_unavailable`, `catalog_withdrawn`), otherwise `warn` |
+| `health_degraded` | `health_degraded` | `health.check` answers `degraded`. The window doesn't apply. | `warn` |
+
+A failed turn is a run that ended in the state `error`. A `completed` run clears the row.
+Every other ending neither counts nor clears, and neither does an error that says the
+person's account or money ran out: `provider_code` `account_limit_exhausted`,
+`billing_exhausted`, `insufficient_quota` or `spend_limit_reached`, `routing_code`
+`spend_limit_reached`, `provider_detail_code` `usage_limit_reached`, or any `limit_window`.
+Chats of workers, chats without an agent, forks, and chats that ended or were erased are
+not reported.
+
+For `turns_failing`, `count` is the number of failed turns in the row, and `samples` holds
+the newest five, newest first, as `{run_id, ended_at_ms, provider_code, cause}`. A code that
+is missing or doesn't have the shape of a code (1 to 64 letters, digits, `_`, `-`, `.` or
+`:`) is null. No message or error text is served. For `health_degraded`, the one sample is
+`{detail}`: the health report's reason, cut to 400 characters.
+
+Findings come in this order: errors, `health_degraded`, then warnings, each with the most
+failed turns first. Whole findings are kept in that order while the response body stays
+below 64 KiB, and the rest are left out without a mark.
+
+The store keeps each chat's row in memory beside the `sessions_refusing_steps` tally (§5),
+advances it in the write that ends a run, and reads it back when it opens, so a question
+reads no runs. While the module has no runner, because its start was refused or its store
+didn't open, only `health_degraded` is answered; if health names nothing wrong, the query
+is refused `unavailable`.
 
 ### Importing a chat
 
