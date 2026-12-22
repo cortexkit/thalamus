@@ -130,7 +130,7 @@ fn route_error(code: &str) -> Outcome {
 #[tokio::test(start_paused = true)]
 async fn withdraw_pending_stays_open_until_the_provider_confirms_it() {
     let hosted = hosted().await;
-    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}));
     hosted
         .provider
         .result_formats

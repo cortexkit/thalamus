@@ -323,15 +323,158 @@ pub fn record_tool_routes_sample(name: &str, body: &Value) {
 pub const PROBE_RESULT_TEXT: &str =
     "Approval needed 🪄\nCall again with {\"resume_id\":\"probe\"}.";
 
-pub fn plan_tool_size_cases() -> [String; 5] {
-    let prefix = "line has a marker\n".repeat(1_336);
-    [
-        "x".repeat(40 * 1024),
-        format!("{prefix}{}END", "x".repeat(56_320 - prefix.len() - 3)),
-        "short\n".repeat(3_000).trim_end().to_owned(),
-        "x".repeat(65_490),
-        "x".repeat(160 * 1024),
+/// One text a provider answers in the size tests, and what the model must read of it.
+pub struct SizeCase {
+    pub text: String,
+    /// The bytes and lines the runner leaves out; `None` for a text within the limits.
+    omitted: Option<(usize, usize)>,
+}
+
+impl SizeCase {
+    /// The text the model reads when its host puts `joiner` between two text blocks.
+    pub fn shown(&self, joiner: &str) -> String {
+        let Some((bytes, lines)) = self.omitted else {
+            return self.text.clone();
+        };
+        let kept = &self.text[..self.text.len() - bytes];
+        let line_end = if kept.ends_with('\n') { "" } else { "\n" };
+        let unit = if bytes == 1 { "byte" } else { "bytes" };
+        let lines = if lines == 1 {
+            format!("1 more line ({bytes} {unit}) was")
+        } else {
+            format!("{lines} more lines ({bytes} {unit}) were")
+        };
+        format!("{kept}{joiner}{line_end}[The runner cut this result: {lines} left out.]")
+    }
+}
+
+/// Texts around the limits of 51,200 bytes and 2,000 lines. A text over either keeps its
+/// whole lines that fit, or, when its first line alone is too long, the bytes that fit.
+pub fn plan_tool_size_cases() -> Vec<SizeCase> {
+    let case = |text: String, omitted| SizeCase { text, omitted };
+    let lines = "line has a marker\n".repeat(1_336);
+    vec![
+        case("x".repeat(40 * 1024), None),
+        case("x".repeat(51_200), None),
+        case("x".repeat(51_201), Some((1, 0))),
+        case(
+            format!("{lines}{}END", "x".repeat(32_269)),
+            Some((32_272, 1)),
+        ),
+        case("short\n".repeat(2_000), None),
+        case(
+            "short\n".repeat(3_000).trim_end().to_owned(),
+            Some((5_999, 1_000)),
+        ),
+        case("x".repeat(65_490), Some((14_290, 0))),
+        case("x".repeat(160 * 1024), Some((112_640, 0))),
     ]
+}
+
+/// A provider answer over the limits, for the tests which compare the result a host saves
+/// with the one its later model requests carry.
+pub struct LongAnswer {
+    pub name: &'static str,
+    pub answer: Result<Value, Outcome>,
+    /// How many [`LONG_CHAR`]s the provider sent.
+    chars: usize,
+}
+
+/// A character no host, note or image data uses, so counting it measures the kept text.
+const LONG_CHAR: char = 'ж';
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+/// A success, a failure in an older provider's form, a refusal, and text around an image.
+pub fn long_answers() -> [LongAnswer; 4] {
+    let long = |chars: usize| LONG_CHAR.to_string().repeat(chars);
+    [
+        LongAnswer {
+            name: "success",
+            answer: Ok(json!({"content":[{"type":"text","text":long(30_000)}]})),
+            chars: 30_000,
+        },
+        LongAnswer {
+            name: "failure",
+            answer: Ok(json!({"output":long(30_000),"isError":true})),
+            chars: 30_000,
+        },
+        LongAnswer {
+            name: "refusal",
+            answer: Err(Outcome::ProviderError {
+                code: "probe_refused".into(),
+                message: long(30_000),
+                detail: Value::Null,
+            }),
+            chars: 30_000,
+        },
+        LongAnswer {
+            name: "image",
+            answer: Ok(json!({"content":[
+                {"type":"text","text":long(25_600)},
+                {"type":"image","mimeType":"image/png","data":PNG},
+                {"type":"text","text":long(100)},
+            ]})),
+            chars: 25_700,
+        },
+    ]
+}
+
+impl LongAnswer {
+    pub fn script(&self, provider: &FakeProvider, key: (String, String)) {
+        match &self.answer {
+            Ok(reply) => {
+                provider
+                    .tool_replies
+                    .lock()
+                    .unwrap()
+                    .insert(key, reply.clone());
+            }
+            Err(refusal) => {
+                provider
+                    .tool_refusals
+                    .lock()
+                    .unwrap()
+                    .insert(key, [refusal.clone()].into());
+            }
+        }
+    }
+
+    /// The `saved` display history and the tool result `sent` to the model must hold the
+    /// same kept text and the same single note, with the counts the runner recorded.
+    pub fn check(&self, saved: &Value, sent: &Value) {
+        let name = self.name;
+        // A session can hold results of the host's own tools too; only one was cut.
+        let cut: Vec<_> = saved["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|message| message["row"]["parts"].as_array().into_iter().flatten())
+            .filter(|part| part["type"] == "tool_result" && part["cut"].is_object())
+            .collect();
+        let [part] = cut.as_slice() else {
+            panic!("{name}: {} saved results record a cut", cut.len());
+        };
+        let bytes = part["cut"]["bytes_omitted"].as_u64().unwrap() as usize;
+        let lines = match part["cut"]["lines_omitted"].as_u64() {
+            Some(1) => format!("1 more line ({bytes} bytes) was"),
+            lines => format!("{} more lines ({bytes} bytes) were", lines.unwrap()),
+        };
+        let note = format!("[The runner cut this result: {lines} left out.]");
+        for (which, text) in [("saved", &part["content"]), ("sent", sent)] {
+            let text = text.to_string();
+            assert_eq!(text.matches(&note).count(), 1, "{name}: the {which} note");
+            assert_eq!(
+                text.matches("The runner cut this result").count(),
+                1,
+                "{name}: notes in the {which} result"
+            );
+            assert_eq!(
+                text.matches(LONG_CHAR).count(),
+                self.chars - bytes / LONG_CHAR.len_utf8(),
+                "{name}: the {which} text"
+            );
+        }
+    }
 }
 
 pub fn answer_plan_result_probe(provider: &FakeProvider, failed: bool, legacy: bool) {
@@ -341,6 +484,9 @@ pub fn answer_plan_result_probe(provider: &FakeProvider, failed: bool, legacy: b
         reply["error"] = json!({"code":"spend_approval_pending","message":PROBE_RESULT_TEXT});
     } else {
         reply["isError"] = json!(failed);
+        if failed {
+            reply["errorCode"] = json!("spend_approval_pending");
+        }
     }
     provider.tool_replies.lock().unwrap().insert(key, reply);
 }
@@ -825,6 +971,10 @@ impl Route for FakeRoute {
                 .catalog_waits
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _permit = gate.acquire().await.unwrap();
+        }
+        if body["tool_call_id"].is_string() {
+            // A tool call no test scripted a reply for.
+            return Ok(json!({"content": [{"type": "text", "text": "FAKE_TOOL_RAN"}]}));
         }
         let composition = arguments.get("composition").cloned();
         if let Some(composition) = &composition {

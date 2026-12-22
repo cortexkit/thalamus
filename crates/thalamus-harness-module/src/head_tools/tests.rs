@@ -692,7 +692,7 @@ async fn wait_and_cancel_of_an_unrecorded_key_find_no_call() {
 #[tokio::test]
 async fn a_held_call_survives_a_module_restart() {
     let hosted = hosted().await;
-    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}));
     hosted
         .provider
         .result_formats
@@ -790,7 +790,9 @@ async fn an_inherited_call_is_not_delayed_by_fifty_attached_heads_with_ended_sco
             "the session stays recorded after its scope ends"
         );
     }
-    hosted.bash_answers(json!({"held":{"reason":"running"}}));
+    hosted.bash_answers(
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held":{"reason":"running"}}),
+    );
     hosted
         .provider
         .result_formats
@@ -842,7 +844,9 @@ async fn an_inherited_call_is_not_delayed_by_fifty_attached_heads_with_ended_sco
 
 async fn check_restarted_held_call_waiting_pace(reads_fail: bool, unanswered: bool) {
     let hosted = hosted_with(|provider| Arc::new(provider)).await;
-    hosted.bash_answers(json!({"held": {"reason": "running"}}));
+    hosted.bash_answers(
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "running"}}),
+    );
     if unanswered {
         hosted.bash_is(ExecutionMode::Mutating);
         hosted.bash_answers(json!({"content":[{"type":"text","text":"not returned"}]}));
@@ -1232,7 +1236,7 @@ async fn a_call_whose_result_the_history_holds_is_not_answered_again() {
 #[tokio::test]
 async fn a_held_calls_late_result_is_recorded_before_it_is_answered() {
     let hosted = hosted().await;
-    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}));
     hosted
         .provider
         .result_formats
@@ -1326,7 +1330,7 @@ async fn a_lost_call_of_a_tool_with_no_declared_mode_counts_as_mutating() {
 #[tokio::test]
 async fn a_stopped_held_call_is_withdrawn_and_the_answer_recorded() {
     let hosted = hosted().await;
-    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}));
     hosted
         .provider
         .result_formats
@@ -1406,7 +1410,7 @@ async fn a_withdrawal_that_finds_the_call_ran_or_gets_no_answer_does_not_claim_i
     .enumerate()
     {
         let hosted = hosted().await;
-        hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+        hosted.bash_answers(json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}));
         hosted
             .provider
             .result_formats

@@ -348,7 +348,7 @@ async fn tools_execute_after_restart_keeps_reading_a_delayed_held_result() {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     f.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held":{"reason":"running"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held":{"reason":"running"}}),
     );
     // Dropping this runtime stops its detached tool task, not just its HTTP request.
     std::thread::scope(|threads| {

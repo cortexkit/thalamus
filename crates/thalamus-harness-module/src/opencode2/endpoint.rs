@@ -2844,7 +2844,7 @@ mod tests {
             .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
         f.provider.tool_replies.lock().unwrap().insert(
             ("aft".into(), "bash".into()),
-            json!({"held":{"reason":"running"}}),
+            json!({"content": [{"type": "text", "text": "Waiting."}], "held":{"reason":"running"}}),
         );
         let unanswered = case != RestartReply::Held;
         let gate = Arc::new(tokio::sync::Semaphore::new(0));

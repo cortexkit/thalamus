@@ -616,6 +616,7 @@ pub fn cut_reply_for_test(
         cut: true,
         failed,
         succeeded,
+        reserve: 0,
     };
     let intake = Policy::with(Format::V1, settings).payload(reply);
     (intake.outcome, intake.cut)
@@ -642,9 +643,7 @@ const REFUSAL_DISCARDED: &str = "The tool call was refused, and the refusal's me
 /// refusal keeps its code and only its message is replaced. Nothing is shortened and the
 /// call is never sent again.
 fn bounded(outcome: Outcome) -> Outcome {
-    bounded_as(outcome, |reply| {
-        tool_result::Content::of(reply).text_bytes()
-    })
+    bounded_as(outcome, tool_result::provider_bytes)
 }
 
 fn bounded_as(outcome: Outcome, text_bytes: impl FnOnce(&Value) -> usize) -> Outcome {

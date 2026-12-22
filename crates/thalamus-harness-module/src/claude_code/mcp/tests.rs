@@ -1488,7 +1488,11 @@ fn a_lane_reply_becomes_the_tool_result_the_model_reads() {
     );
     assert_eq!(
         reply::result(&done(json!({"n": 2})), &tool),
-        json!({"content": [{"type": "text", "text": "{\"n\":2}"}]})
+        reply::refusal(cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT)
+    );
+    assert_eq!(
+        reply::result(&done(json!([1, 2])), &tool),
+        json!({"content": [{"type": "text", "text": "[1,2]"}]})
     );
     assert_eq!(
         reply::result(
@@ -1513,6 +1517,33 @@ fn a_lane_reply_becomes_the_tool_result_the_model_reads() {
         reply::result(&json!({}), &tool),
         reply::refusal("{\"outcome\":\"invalid_reply\"}")
     );
+}
+
+#[test]
+fn missing_model_text_never_echoes_program_data() {
+    let tool = echo_tool();
+    for shape in [
+        json!({}),
+        json!({"content":2}),
+        json!({"content":[]}),
+        json!({"content":[{"type":"text","text":"ok"}]}),
+    ] {
+        for error in [true, false] {
+            let mut reply = shape.clone();
+            reply["isError"] = json!(error);
+            let shown = |reply: &Value| {
+                reply::result(
+                    &json!({"result":{"outcome":"completed","result":reply}}),
+                    &tool,
+                )
+            };
+            let without = shown(&reply);
+            for size in [1, 60_000] {
+                reply["structuredContent"] = json!({"program_only":"q".repeat(size)});
+                assert_eq!(shown(&reply), without, "{shape} {error} {size}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1549,7 +1580,7 @@ fn a_lane_reply_sends_only_model_facing_tool_content() {
     );
     assert_eq!(
         reply::result(&done(json!({"structuredContent": {"n": 2}})), &tool),
-        json!({"content": [{"type": "text", "text": "{\"structuredContent\":{\"n\":2}}"}]})
+        reply::refusal(cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT)
     );
 }
 

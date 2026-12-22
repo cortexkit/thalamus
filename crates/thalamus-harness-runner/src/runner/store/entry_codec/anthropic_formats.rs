@@ -141,7 +141,8 @@ pub fn outcome_result(outcome: &Value, provider: Option<&str>) -> Value {
     }
 }
 
-/// A provider's result: text and images in order, and its structured content as given.
+/// A provider's result: text and images in order. Nothing else in the reply is for the
+/// model; Claude Code would show `structuredContent` in place of the content.
 fn completed(result: &Value) -> Value {
     let mut answer = completed_content(result);
     if result["isError"] == true {
@@ -162,11 +163,10 @@ fn completed_content(result: &Value) -> Value {
                     }
                 })
                 .collect();
-            let mut answer = json!({"content": content});
-            if let Some(structured) = result.get("structuredContent") {
-                answer["structuredContent"] = structured.clone();
-            }
-            answer
+            json!({"content": content})
+        }
+        Content::Json(reply) if reply.is_object() => {
+            refusal(cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT)
         }
         Content::Json(reply) => json!({"content": [{"type": "text", "text": reply.to_string()}]}),
     }

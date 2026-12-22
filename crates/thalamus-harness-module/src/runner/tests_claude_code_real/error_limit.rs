@@ -8,7 +8,9 @@
 use super::pages::{calls_echo, received, says};
 use super::*;
 use crate::native_tools::Outcome;
-use crate::runner::test_fakes::{model_tool_result_bytes, model_tool_results, record_cut_pages};
+use crate::runner::test_fakes::{
+    long_answers, model_tool_result_bytes, model_tool_results, record_cut_pages,
+};
 use cortexkit_role_llm_runner::tool_result_limit::{cut_note, ResultCut, REFUSAL_TOO_LONG};
 
 /// Claude Code's limit for failed results made only of text, in UTF-16 code units.
@@ -24,6 +26,8 @@ fn utf16(text: &str) -> usize {
 /// What the plan's `echo` tool answers: a reply, or a refusal from its provider.
 enum Answer {
     Reply(Value),
+    /// A reply that isn't in `tool-result/v1`.
+    Legacy(Value),
     Refusal(Outcome),
 }
 
@@ -32,15 +36,26 @@ enum Answer {
 /// module restart must send the model the same block. Each stage's reader pages are
 /// recorded for the cut sample sets as `claude-code-<case>-<stage>`.
 async fn delivered(case: &str, answer: Answer, cut: bool) -> Value {
+    delivered_and_saved(case, answer, cut).await.0
+}
+
+/// [`delivered`], with the session's display history after the restart.
+async fn delivered_and_saved(case: &str, answer: Answer, cut: bool) -> (Value, Value) {
     let mut rig = Rig::start(&format!("cc-error-limit-{case}")).await;
     let key = ("prefrontal-core".to_owned(), "echo".to_owned());
-    rig.provider
-        .result_formats
-        .lock()
-        .unwrap()
-        .insert(key.clone(), "tool-result/v1".into());
+    if !matches!(answer, Answer::Legacy(_)) {
+        rig.provider
+            .result_formats
+            .lock()
+            .unwrap()
+            .insert(key.clone(), "tool-result/v1".into());
+    }
+    let failed = match &answer {
+        Answer::Reply(body) | Answer::Legacy(body) => body["isError"] == true,
+        Answer::Refusal(_) => true,
+    };
     match answer {
-        Answer::Reply(body) => {
+        Answer::Reply(body) | Answer::Legacy(body) => {
             rig.provider.tool_replies.lock().unwrap().insert(key, body);
         }
         Answer::Refusal(outcome) => {
@@ -57,9 +72,7 @@ async fn delivered(case: &str, answer: Answer, cut: bool) -> Value {
         if stage == "restart" {
             rig.restart().await;
         }
-        if cut {
-            rig.runner.enable_tool_result_cut_for_test();
-        }
+        rig.runner.set_tool_result_cut_for_test(cut);
         let routed = rig.route_through_gateway().await;
         let mut send = json!({"send_id": stage, "model": model(), "prompt": "Reply with done."});
         if stage == "first" {
@@ -80,7 +93,11 @@ async fn delivered(case: &str, answer: Answer, cut: bool) -> Value {
         let [result] = results.as_slice() else {
             panic!("{case} {stage}: expected one tool result: {results:?}");
         };
-        assert_eq!(result["is_error"], true, "{case} {stage}: {result}");
+        assert_eq!(
+            result["is_error"] == true,
+            failed,
+            "{case} {stage}: {result}"
+        );
         record_cut_pages(
             &rig.runner,
             &binding,
@@ -97,7 +114,10 @@ async fn delivered(case: &str, answer: Answer, cut: bool) -> Value {
             ),
         }
     }
-    first.unwrap()
+    let saved = rig
+        .call(&binding, "session.history", json!({"form": "display"}))
+        .await;
+    (first.unwrap(), saved)
 }
 
 /// The text Claude Code handed the model as the failed result.
@@ -210,4 +230,26 @@ async fn real_claude_code_reads_a_refusal_no_cut_fits_as_the_fixed_text() {
         shown["message"],
         format!("{REFUSAL_TOO_LONG}\n{}", cut_note(&all))
     );
+}
+
+/// A long result is cut once: the text the host saved and the text in each later model
+/// request are the same, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.354 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_saves_the_cut_result_it_sends_and_keeps_it_after_a_restart() {
+    real_claude_version();
+    for long in long_answers() {
+        let answer = match &long.answer {
+            Ok(reply) => Answer::Legacy(reply.clone()),
+            Err(refusal) => Answer::Refusal(refusal.clone()),
+        };
+        let (sent, saved) =
+            delivered_and_saved(&format!("saved-{}", long.name), answer, true).await;
+        assert!(
+            !sent.to_string().contains(CLAUDE_CODE_MARKER),
+            "{}",
+            long.name
+        );
+        long.check(&saved, &sent);
+    }
 }

@@ -94,6 +94,10 @@ impl Provider for ProbeProvider {
 
 #[async_trait::async_trait]
 impl Route for Probe {
+    fn declares_tool_result_v1(&self) -> bool {
+        true
+    }
+
     async fn request(&self, body: Value, _budget: Duration) -> Result<Value, Outcome> {
         let is_withdraw = body["name"] == "tool.withdraw";
         let earlier_withdrawals = {
@@ -452,9 +456,9 @@ async fn fork_call_refuses_unsolicited_held_and_yielded_replies() {
         json!({"reason": "running"}),
         json!({"reason": "running", "yielded": true}),
     ] {
-        *rig.probe.reply.lock().unwrap() = Some(json!({"result": {
+        *rig.probe.reply.lock().unwrap() = Some(json!({
             "content": [{"type": "text", "text": "interim result"}], "held": held,
-        }}));
+        }));
         assert_eq!(
             tokio::time::timeout(
                 Duration::from_secs(2),

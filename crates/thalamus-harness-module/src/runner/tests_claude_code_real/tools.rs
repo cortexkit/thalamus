@@ -12,6 +12,51 @@ use crate::claude_code::host::{FAILED_RELAUNCHES, STALE_LISTS, SUPPRESSED_RELIST
 use cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
 use serde_json::{json, value::RawValue, Value};
 
+/// A provider's program-only data must not change, or appear in, any request to the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.354 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_program_only_data_never_reaches_the_model() {
+    let rig = Rig::start_with(
+        "cc-program-only-data",
+        None,
+        &json!({"program-data":[
+            {"text":"Calling echo", "tools":[{"name":"mcp__thalamus__echo","input":{"text":"hi"}}]},
+            {"text":"Done."}
+        ]}),
+    )
+    .await;
+    let _gateway = rig.through_gateway().await;
+    let mut seen = crate::program_only_data::Seen::default();
+    for case in crate::program_only_data::cases() {
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("prefrontal-core".into(), "echo".into()),
+            case.reply.clone(),
+        );
+        let binding = rig.binding(&format!("cc-{}", case.name));
+        let prompt = format!("program data case {}", case.name);
+        let run_id = rig
+            .start_run(
+                &binding,
+                json!({"prompt":format!("[[script:program-data]] {prompt}"),
+                    "send_id":"program-data","model":model(),"plan":plan()}),
+            )
+            .await;
+        let status = settle(&rig.runner, &binding, &run_id, 90).await;
+        assert_eq!(status["state"], "completed", "{}: {status}", case.name);
+        let requests = carrying(&rig, &prompt);
+        let results: Vec<_> = requests
+            .iter()
+            .flat_map(|request| {
+                crate::runner::test_fakes::model_tool_results(&json!({"body":request}), true)
+            })
+            .collect();
+        let [result] = results.as_slice() else {
+            panic!("{}: expected one tool result: {results:?}", case.name);
+        };
+        seen.check(&case, &requests, result);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_tool_routes_reach_the_model() {

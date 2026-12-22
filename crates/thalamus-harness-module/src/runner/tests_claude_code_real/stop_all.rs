@@ -178,7 +178,7 @@ async fn real_claude_code_a_result_after_stop_alls_run_end_settles_the_record_an
     );
     rig.provider.tool_replies.lock().unwrap().insert(
         ("prefrontal-core".into(), "echo".into()),
-        json!({"held": {"reason": "awaiting_consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}),
     );
     let ran = json!({"answer": "completed", "result_retained": true,
         "result": {"content": [{"type": "text", "text": LATE}]}});

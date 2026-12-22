@@ -193,6 +193,67 @@ async fn real_pi_session_tool_turn_survives_module_restart() {
     hosted.shutdown().await;
 }
 
+/// A long result is cut once: the text the host saved and the text in each later model
+/// request are the same, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_saves_the_cut_result_it_sends_and_keeps_it_after_a_restart() {
+    use crate::runner::test_fakes::{long_answers, model_tool_results};
+    let mut rig = rig_with_commit("012345678".into()).await;
+    let (mut hosted, owner) = super::on_demand::start_sessions(&rig);
+    let mut before = Vec::new();
+    for stage in ["first", "restart"] {
+        if stage == "restart" {
+            rig.go_away(hosted).await;
+            rig.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hosted = boot(&rig);
+        }
+        let runner = open_tests::runner(&rig.f);
+        for (i, answer) in long_answers().into_iter().enumerate() {
+            let name = answer.name;
+            let mut owner = owner.clone();
+            owner.identity.session = format!("saved-cut-{name}");
+            let mut send = json!({"prompt":"Reply with done.","send_id":stage,
+                "model":{"provider":"probe","model":"probe"}});
+            if stage == "first" {
+                let provider = open_tests::provider(&rig.f);
+                let mut plan = open_tests::head_plan(false, false, false);
+                provider.no_argument_probes(&mut plan, "aft");
+                answer.script(&provider, ("aft".into(), "probe_no_properties".into()));
+                send["prompt"] = json!(format!("NO_PROPERTIES_PROBE {name}"));
+                send["plan"] = plan;
+            }
+            let turn = open_tests::went_out(&runner, &owner, &send).await;
+            let end = ended(&runner, &owner, &turn["run_id"], 60).await;
+            assert_eq!(end["state"], "completed", "{name} {stage}: {end}");
+            let request = open_tests::captures(rig.mock.1)
+                .into_iter()
+                .rfind(|request| !model_tool_results(request, false).is_empty())
+                .expect("a model request with the result");
+            let results = model_tool_results(&request, false);
+            let [result] = results.as_slice() else {
+                panic!("{name} {stage}: expected one tool result");
+            };
+            let saved = open_tests::call_as(
+                &runner,
+                &owner,
+                "session.history",
+                json!({"form":"display"}),
+            )
+            .await
+            .unwrap();
+            answer.check(&saved, result);
+            if stage == "first" {
+                before.push(result.clone());
+            } else {
+                assert_eq!(*result, before[i], "{name}: the restart changed the result");
+            }
+        }
+    }
+    hosted.shutdown().await;
+}
+
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -380,9 +441,7 @@ async fn real_pi_records_the_cut_sample_sets() {
                 let rig = rig().await;
                 let (hosted, owner) = super::on_demand::start_sessions(&rig);
                 let runner = open_tests::runner(&rig.f);
-                if cut {
-                    runner.enable_tool_result_cut_for_test();
-                }
+                runner.set_tool_result_cut_for_test(cut);
                 let provider = open_tests::provider(&rig.f);
                 let mut plan = open_tests::head_plan(false, false, false);
                 provider.no_argument_probes(&mut plan, "aft");

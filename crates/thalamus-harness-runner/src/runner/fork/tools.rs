@@ -668,7 +668,7 @@ impl Call {
                         {
                             refused_tool()
                         }
-                        Ok(decoded) => policy.validated(result, decoded).outcome,
+                        Ok(decoded) => policy.validated(result, decoded).for_model(),
                     }
                 }
                 Err(failure) => {

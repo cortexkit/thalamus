@@ -116,6 +116,16 @@ impl ToolCallRecord {
             .then(|| withdrawal["retry_at"].as_u64().unwrap_or_default())
     }
 
+    /// Whether the call's settled outcome reached the model as a successful result. A reply
+    /// with nothing for the model counts as failed: the model was given a fixed error.
+    pub fn reads_as_succeeded(&self) -> bool {
+        self.withdrawal.is_none()
+            && self
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| !crate::tool_result::reads_as_failed(outcome))
+    }
+
     /// Whether this record says the module stopped the call before its provider answered
     /// it: a stop withdrew the call from a provider holding it, or cut off the module's
     /// request to the provider, which is then recorded as the outcome `cancelled`. The

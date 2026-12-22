@@ -545,11 +545,44 @@ there is one, and otherwise places the note according to the provider's message-
   the shortest matching cycle for both the note and the stop and compares raw results
   before adding the note. On OpenCode 2, Pi and Claude Code, the note is appended to
   a string result, an `output` string, or a provider error message. A `content[]`
-  result gets one extra text part. Fallback JSON and scalar results, outcomes without
-  a message, and infrastructure outcomes such as provider unavailability or an unknown
-  outcome (including a closed provider route) get no note; they still count toward
-  the stop. A new run starts with empty history, and the history is not restored
+  result gets one extra text part. Replies with nothing for the model, scalar results,
+  outcomes without a message, and infrastructure outcomes such as provider
+  unavailability or an unknown outcome (including a closed provider route) get no note.
+  Neither does a result the note would push past its host's own limit (see *What the
+  model reads of a tool's reply*), because the host would then shorten the whole result.
+  They all still count toward the stop. A new run starts with empty history, and the history is not restored
   after a restart.
+- **What the model reads of a tool's reply** (every host). A reply's `content` is for the
+  model: its text and images, in order. Everything beside it, `structuredContent`
+  included, is for programs and never reaches a model, whatever its size. A tool that
+  doesn't answer in `tool-result/v1` may give an `output` string instead, which is then
+  used in place of `content`. The runner reads a reply as `tool-result/v1` only when the
+  tool and the connection both declared it, never because the reply looks like one.
+
+  A reply with no usable `content` gives the model the error “Tool returned no
+  model-facing content.” The call reads as failed, which doesn't prove that the tool
+  failed. An empty `content` list from a tool that doesn't answer in `tool-result/v1` is a
+  valid empty result.
+
+  The model reads at most 51,200 bytes and 2,000 lines of a result. Only the text for the
+  model counts: not the JSON around it, images, or data for programs. A longer result
+  keeps its start, cut after the last whole line that fits, or within the first line when
+  that alone is too long. It ends with a note on its own line, such as
+  `[The runner cut this result: 12 more lines (840 bytes) were left out.]`. The note is not
+  counted. Images stay, a failed result stays failed, and a refusal keeps its code while
+  its message is cut the same way. The tool is never run again to see the rest.
+
+  Some hosts shorten long text results themselves. The runner fits those results, with
+  the note, to the host's own limit first, so the model sees one cut and one note: 11,024
+  UTF-16 units for failed results on Claude Code, and 49,115 bytes for failed and 10,240
+  bytes for successful results on Antigravity. Those limits apply to results made only of
+  text.
+
+  The cut is made once, when the reply arrives, and the cut result is what the session
+  stores and every later request repeats. Late results, results of handed-back calls and
+  results in a fork follow the same rules. Results stored before a runner had these rules
+  keep their text. Display rows report what was left out as
+  [`cut`](data-model.md#stored-data).
 - **Uploads** (OpenCode 2). `session.upload_begin`, `_append`, `_status` and `_commit`
   stage a file for a send, verified by size and SHA-256 before it can be sent. A send's
   uploads go into its prompt as OpenCode's inline files, refused by name when the model's
@@ -1915,9 +1948,9 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   reply becomes `final_message`; the empty entry remains in history before it, still
   without step usage. The kit's `run_result_completed_no_text_is_empty` checks this rule.
 - **Tool results with media.** The default read serves a tool result holding an image as
-  the one text its parts make, each image's marker in its place, as on OpenCode 2. A
-  result whose model-visible bytes pass 64 KiB is discarded as `tool_result_too_large` on
-  every host; an image counts only in a result that decodes as `tool-result/v1`.
+  the one text its parts make, each image's marker in its place, as on OpenCode 2. Images
+  don't count toward the limits on a result's text, and a failed result holding one is not
+  held to Claude Code's own limit for failed results.
 - **Claude Code's own context guard.** Automatic compaction is off, so when the context
   Claude Code counts from its last response's usage is over the model's window, it
   refuses the next request without sending it and writes a `<synthetic>` answer "Prompt is

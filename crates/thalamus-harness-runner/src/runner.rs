@@ -2348,10 +2348,10 @@ pub struct Runner {
     restarting_with_hosts: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "test-seams"))]
     tool_versions_for_test: std::sync::atomic::AtomicBool,
-    /// Set by `Runner::enable_tool_result_cut_for_test`: the cut applies on this runner
-    /// although the shipped switch is off.
+    /// Set by `Runner::set_tool_result_cut_for_test`: whether the cut applies on this
+    /// runner. `None` follows the shipped switch.
     #[cfg(any(test, feature = "test-seams"))]
-    tool_result_cut_for_test: std::sync::atomic::AtomicBool,
+    tool_result_cut_for_test: std::sync::Mutex<Option<bool>>,
     #[cfg(any(test, feature = "test-seams"))]
     pub hold_run_starts: std::sync::atomic::AtomicBool,
     carry_containment: std::sync::atomic::AtomicBool,

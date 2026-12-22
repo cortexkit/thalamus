@@ -251,14 +251,11 @@ impl Runner {
     }
 
     /// Whether this runner cuts provider results (llm-runner §11.3.1): the shipped
-    /// switch, unless a test turned the cut on for this runner.
+    /// switch, unless a test set it for this runner.
     pub(crate) fn cut_tool_results(&self) -> bool {
         #[cfg(any(test, feature = "test-seams"))]
-        if self
-            .tool_result_cut_for_test
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return true;
+        if let Some(cut) = *self.tool_result_cut_for_test.lock().unwrap() {
+            return cut;
         }
         crate::native_tools::result_intake::CUT_TOOL_RESULTS
     }
@@ -277,6 +274,7 @@ impl Runner {
             cut: self.cut_tool_results(),
             failed,
             succeeded,
+            reserve: 0,
         }
     }
 
@@ -287,16 +285,17 @@ impl Runner {
             cut: self.cut_tool_results(),
             failed: None,
             succeeded: None,
+            reserve: 0,
         }
     }
 
-    /// Turn the cut on for this runner whatever the shipped switch says, so a test can
-    /// drive the cut through a host before it ships.
+    /// Turn the cut on or off for this runner whatever the shipped switch says, so a test
+    /// can see what a host does to a result the runner didn't cut.
     #[cfg(any(test, feature = "test-seams"))]
-    pub fn enable_tool_result_cut_for_test(&self) {
-        self.tool_result_cut_for_test
-            .store(true, std::sync::atomic::Ordering::Release);
+    pub fn set_tool_result_cut_for_test(&self, cut: bool) {
+        *self.tool_result_cut_for_test.lock().unwrap() = Some(cut);
     }
+
     pub(crate) async fn model_tool_position(
         &self,
         reference: &str,

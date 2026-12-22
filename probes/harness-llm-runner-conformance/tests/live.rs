@@ -48,6 +48,104 @@ async fn real_runner_preflight_spawn() {
     subject.assert_shutdown_succeeded();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the private pinned daemon and KIT_HOST=claude-code with its pinned host binary"]
+async fn real_claude_dispatch_result_formats_do_not_leak_between_sessions() {
+    use cortexkit_role_harness::Harness;
+    use cortexkit_role_llm_runner_conformance::{
+        LlmRunnerSubject, Reply, RunnerRoute, Script, ScriptedPart, ScriptedToolCall,
+        ScriptedToolOutcome, ScriptedTurn,
+    };
+    use serde_json::{json, Value};
+    use std::{path::PathBuf, time::Duration};
+
+    assert_eq!(host::Host::selected(), host::Host::ClaudeCode);
+    let subject = rig::Subject::new();
+    let scratch = PathBuf::from(
+        std::env::var_os("THALAMUS_CONFORMANCE_SCRATCH")
+            .expect("set THALAMUS_CONFORMANCE_SCRATCH to private job storage"),
+    );
+    rig::private_dir(&scratch).unwrap();
+    let root = tempfile::tempdir_in(scratch).unwrap();
+    let runner = subject.spawn(&root.path().join("probe")).await.unwrap();
+    let arguments = json!({"marker":"dispatch-format"});
+    let legacy_session = "legacy-dispatch";
+    subject
+        .set_scripted_tool_outcome(
+            legacy_session,
+            &arguments,
+            ScriptedToolOutcome::LegacyErrorResult {
+                body: json!({"output":"failed 😀\n","isError":true}),
+            },
+        )
+        .await
+        .unwrap();
+    // Both calls reuse the same id and arguments. Start the ordinary session while
+    // the legacy error is configured, so a change to other sessions' formats is visible.
+    for (session, expected) in [
+        ("ordinary-dispatch", "tool-result/v1"),
+        (legacy_session, "legacy"),
+    ] {
+        let key = (native::bound_name(session), arguments.to_string());
+        let session_ref = native::session_ref_for_host(session, host::Host::ClaudeCode).unwrap();
+        subject
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .dispatch_formats
+            .insert(
+                key.clone(),
+                tool_result_cut::DispatchFormatProbe::new(&runner.root, session_ref),
+            );
+        subject
+            .install_script(
+                session,
+                Script {
+                    turns: vec![
+                        ScriptedTurn::new(vec![ScriptedPart::ToolCall(ScriptedToolCall {
+                            tool_call_id: "dispatch-format-call".into(),
+                            tool: "conformance_echo".into(),
+                            arguments: arguments.clone(),
+                            result: json!("ordinary success"),
+                            hold: false,
+                        })]),
+                        ScriptedTurn::new(vec![ScriptedPart::Text("finished".into())]),
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        let route = subject
+            .session_route(&runner, session, &subject.owner_stamp())
+            .await
+            .unwrap();
+        let mut params = subject.send_fields(session, true);
+        params.insert("prompt".into(), json!("Run the scripted tool once."));
+        params.insert("send_id".into(), json!(session));
+        let admission = route.request("session.send", Value::Object(params)).await;
+        assert!(matches!(admission, Ok(Reply::Response(_))), "{admission:?}");
+        let observed = tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                let observed = subject.model.shared.0.lock().unwrap().dispatch_formats[&key]
+                    .observed
+                    .clone();
+                if !observed.is_empty() {
+                    break observed;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the provider saw no dispatch for {session}"));
+        assert_eq!(observed, [Ok(expected.to_owned())], "{session}");
+        println!("DISPATCH_RESULT_FORMAT session={session} format={expected}");
+    }
+    drop(runner);
+    subject.assert_shutdown_succeeded();
+}
+
 /// A daemon lost while its harness module's process group holds a survivor: the next
 /// daemon on the root refuses the module (`module_warming`) until the survivor exits,
 /// then starts it. This is the daemon-loss control, not a runner kill; the runner-only
