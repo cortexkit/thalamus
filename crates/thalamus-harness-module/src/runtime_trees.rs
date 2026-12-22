@@ -697,4 +697,27 @@ print(json.dumps({
         assert!(path.is_file());
         assert!(write_lock(&path).is_ok());
     }
+
+    /// Two chats that start at once both get the tree: the second waits for the first.
+    #[test]
+    fn a_runtime_write_waits_for_the_one_before_it() {
+        let data = data();
+        let path = data.path().join("shared.lock");
+        let held = write_lock(&path).unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        let second = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let lock = private_fs::open_regular(&path).unwrap();
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                tell.send(()).unwrap();
+                lock_before(&path, lock, Instant::now() + Duration::from_secs(10)).map(drop)
+            })
+        };
+        told.recv().unwrap();
+        // Several of the waiter's 20 ms retries find the lock still held.
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        second.join().unwrap().unwrap();
+    }
 }
