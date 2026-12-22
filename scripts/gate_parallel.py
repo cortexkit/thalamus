@@ -25,6 +25,9 @@ PARTS = (
     ("plugins", 2, 3, True),
 )
 NAMES = tuple(part[0] for part in PARTS)
+# Seconds a part may wait for a server. The runner's own default, half an hour, is too
+# short when the build servers are full.
+QUEUE_WAIT = 7200
 
 
 def git(*args, cwd=None):
@@ -128,7 +131,8 @@ def run(sha, subconscious, root):
         for part, cpus, memory, network in PARTS:
             log = logs / f"{part}.log"
             command = ["ck", "motor", "run", "--vcpus", str(cpus), "--memory", str(memory),
-                       "--timeout", "3600", "--cwd", str(worktrees[part])]
+                       "--timeout", "3600", "--queue-wait", str(QUEUE_WAIT),
+                       "--cwd", str(worktrees[part])]
             if network:
                 command.append("--net")
             if part == "daemon":
