@@ -576,7 +576,7 @@ there is one, and otherwise places the note according to the provider's message-
   the note, to the host's own limit first, so the model sees one cut and one note: 11,024
   UTF-16 units for failed results on Claude Code, and 49,115 bytes for failed and 10,240
   bytes for successful results on Antigravity. Those limits apply to results made only of
-  text.
+  text. Antigravity can still shorten long text beside an image a second time.
 
   The cut is made once, when the reply arrives, and the cut result is what the session
   stores and every later request repeats. Late results, results of handed-back calls and
