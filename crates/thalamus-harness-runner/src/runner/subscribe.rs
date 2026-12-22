@@ -914,7 +914,7 @@ impl Runner {
                 std::mem::take(&mut subscription.attach)
                     .into_iter()
                     .filter(|event| {
-                        subscription.block_order || event["mid"].as_str().is_none_or(&active)
+                        subscription.block_order || event["mid"].as_str().is_none_or(active)
                     })
                     .map(|event| {
                         (
@@ -949,7 +949,7 @@ impl Runner {
                         }
                         // An ordered frame can't arrive after the control that ended its
                         // message, so only unordered text needs the live-message check.
-                        if order.is_none() && !event["mid"].as_str().is_none_or(&active)
+                        if order.is_none() && !event["mid"].as_str().is_none_or(active)
                         {
                             continue;
                         }

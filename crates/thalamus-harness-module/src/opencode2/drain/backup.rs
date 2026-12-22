@@ -234,7 +234,7 @@ fn copy_database(source: &Path, target: &Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::copy(source, target)?;
         fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
-        return fs::File::open(target)?.sync_all();
+        fs::File::open(target)?.sync_all()
     }
     #[cfg(not(target_os = "macos"))]
     {
