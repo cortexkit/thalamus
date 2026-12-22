@@ -769,7 +769,33 @@ impl Drop for Lease {
 }
 
 fn refused(error: impl std::fmt::Display) -> Value {
+    // A caller keeps only the code in its own log line.
+    tracing::warn!(target: "antigravity", reason = %error, "a session's agent was not started");
     json!({"ok":false,"error":"antigravity_launch_refused","message":error.to_string()})
+}
+
+/// Whether this release of the agent reads a chat's newest stored steps exactly as the
+/// release that recorded them did. The runner's index holds a digest of each step as read,
+/// so a release that reads a field differently would make every earlier step unreadable.
+/// The newest step is left out: an agent stopped in the middle of it writes it again.
+fn reads_alike(runner: &Runner, reference: &str, journal: &history::Journal) -> Result<(), String> {
+    const COMPARED: usize = 64;
+    let known = runner
+        .stored_entries_before(reference, None, COMPARED)
+        .map_err(|error| error.to_string())?;
+    let Some(newest) = known.entries.iter().map(|entry| entry.ordinal).max() else {
+        return Ok(());
+    };
+    for entry in known.entries.iter().filter(|entry| entry.ordinal < newest) {
+        let step = history::index(&entry.mid).ok_or("its index has a message without a step")?;
+        let stored = journal
+            .point(step)?
+            .ok_or_else(|| format!("its step {step} is missing"))?;
+        if turns::digest(&stored) != entry.entry_digest {
+            return Err(format!("this release reads its step {step} differently"));
+        }
+    }
+    Ok(())
 }
 
 fn selected_route(model: &RunModel) -> Result<&'static str, route::RouteError> {
@@ -858,6 +884,7 @@ impl Host for AntigravityHost {
     ) -> Result<Vec<crate::runner::structured::JournalSubmit>, crate::Error> {
         let Some(ContentLocator::Antigravity {
             file,
+            executable,
             version,
             sha256,
             ..
@@ -865,14 +892,23 @@ impl Host for AntigravityHost {
         else {
             return Ok(Vec::new());
         };
-        let (digest, decoder) = self.decoder().await?;
-        if digest != sha256 || version != &self.config.version {
-            return Err("Antigravity's pinned executable differs from the recorded session".into());
-        }
-        let journal = history::Journal::new(file.clone(), decoder.clone());
         let Some(start) = history::index(start) else {
             return Ok(Vec::new());
         };
+        let (current, decoder) = self.decoder().await?;
+        let decoder = if current == sha256 && version == &self.config.version {
+            decoder.clone()
+        } else {
+            // The chat hasn't been opened since the agent was updated.
+            let (executable, version, sha256) =
+                (executable.clone(), version.clone(), sha256.clone());
+            tokio::task::spawn_blocking(move || {
+                descriptor::load(&executable, &version, Some(&sha256))
+            })
+            .await??
+            .1
+        };
+        let journal = history::Journal::new(file.clone(), decoder);
         Ok(tokio::task::spawn_blocking(move || tools::refused_submits(&journal, start)).await??)
     }
 
@@ -965,20 +1001,28 @@ impl Host for AntigravityHost {
         if reference.is_empty() {
             return Err(refused("Antigravity needs a runner session reference"));
         }
-        let (sha256, _) = self.decoder().await.map_err(refused)?;
+        let (sha256, decoder) = self.decoder().await.map_err(refused)?;
         if let Some(runner) = self.runner() {
             if let Some(ContentLocator::Antigravity {
-                sha256: expected,
+                file,
+                sha256: recorded,
                 version,
                 ..
             }) = runner
                 .recorded_content_locator(reference)
                 .map_err(refused)?
             {
-                if expected != *sha256 || version != self.config.version {
-                    return Err(refused(
-                        "Antigravity's pinned executable differs from the recorded session",
-                    ));
+                if recorded != *sha256 || version != self.config.version {
+                    let journal = history::Journal::new(file, decoder.clone());
+                    let reference = reference.clone();
+                    tokio::task::spawn_blocking(move || reads_alike(&runner, &reference, &journal))
+                        .await
+                        .map_err(refused)?
+                        .map_err(|why| {
+                            refused(format!(
+                                "this chat was written by Antigravity {version}, and {why}"
+                            ))
+                        })?;
                 }
             }
         }

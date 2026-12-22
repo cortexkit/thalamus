@@ -85,6 +85,8 @@ class StandIn(BaseHTTPRequestHandler):
         self.send_header('Connection', 'close')
         self.end_headers()
         self.close_connection = True
+        # A nearly full context makes the agent write a checkpoint on a later long prompt.
+        self.prompt_tokens = 200_000 if 'ANTIGRAVITY_REPORTS_200K' in prompt else 23
         submit = 'mcp_thalamus_submit_result'
         try:
             if is_title:
@@ -165,8 +167,8 @@ class StandIn(BaseHTTPRequestHandler):
         response = {'candidates': [candidate]}
         if finished:
             candidate['finishReason'] = 'STOP'
-            response['usageMetadata'] = {'promptTokenCount': 23, 'candidatesTokenCount': 5,
-                                         'totalTokenCount': 28, 'cachedContentTokenCount': 3}
+            response['usageMetadata'] = {'promptTokenCount': self.prompt_tokens, 'candidatesTokenCount': 5,
+                                         'totalTokenCount': self.prompt_tokens + 5, 'cachedContentTokenCount': 3}
         self.wfile.write(('data: ' + json.dumps({'response': response}) + '\n\n').encode())
         self.wfile.flush()
 

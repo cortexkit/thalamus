@@ -141,3 +141,36 @@ fn restored_parallel_results_are_one_item_without_private_ids() {
         "b"
     );
 }
+
+#[test]
+fn a_checkpoint_before_any_cut_restores_the_chat_from_its_first_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("agent.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL)")
+        .unwrap();
+    let put = |idx: i64, kind, text: &str| {
+        db.execute(
+            "INSERT OR REPLACE INTO steps VALUES(?1,?2)",
+            rusqlite::params![idx, synthetic(kind, text)],
+        )
+        .unwrap();
+    };
+    let journal = Journal::new(
+        path.clone(),
+        std::sync::Arc::new(crate::antigravity::descriptor::synthetic_decoder()),
+    );
+    put(0, 14, "first");
+    put(1, 14, "second");
+    let proof = marker("s", 1, &journal.point(1).unwrap().unwrap()).unwrap();
+    put(2, 23, &proof);
+    let wrapper = format!("<CONTEXT_SUMMARY>\nold context\n{proof}\n</CONTEXT_SUMMARY>");
+    let sent = vec![json!({"role":"user","parts":[{"text":wrapper}]})];
+    let mut items = sent.clone();
+    restore("s", &journal, &mut items, None, |_| Ok(())).unwrap();
+    let text = |text| json!({"role":"user","parts":[{"text":text}]});
+    assert_eq!(items, [text("first"), text("second")]);
+
+    db.execute("DELETE FROM steps WHERE idx = 0", []).unwrap();
+    assert!(restore("s", &journal, &mut sent.clone(), None, |_| Ok(())).is_err());
+}

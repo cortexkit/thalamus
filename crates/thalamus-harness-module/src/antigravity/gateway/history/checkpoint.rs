@@ -59,7 +59,8 @@ fn checkpoint_index(reference: &str, text: &str) -> Result<i64, String> {
     Ok(idx + 1)
 }
 
-/// Read only the interval between this view's cut and the verified checkpoint.
+/// Read only the interval between this view's cut, or the start of a chat without one, and
+/// the verified checkpoint.
 /// Reconstruct model-shaped items, not final results: the normal renderer still
 /// applies the current view's inserts, drops, replacements and numbering once.
 pub(in crate::antigravity) fn restore(
@@ -85,7 +86,6 @@ pub(in crate::antigravity) fn restore(
     if tail::literal_first(items, &suffix, cut.unwrap_or(-1)) {
         return Ok(());
     }
-    let cut = cut.ok_or("the checkpoint has no applied cut")?;
     let checkpoint = checkpoint_index(reference, text)?;
     let anchor = journal
         .point(checkpoint - 1)?
@@ -103,7 +103,9 @@ pub(in crate::antigravity) fn restore(
         return Err("checkpoint marker does not match the stored step".into());
     }
     let mut before = Vec::new();
-    let mut after = cut;
+    // The agent can write a checkpoint before the session has any cut. Its request then
+    // carries every message, so all of them go back.
+    let mut after = cut.unwrap_or(-1);
     while after < checkpoint - 1 {
         let mut rows = journal.page(after)?;
         rows.retain(|(idx, _)| *idx < checkpoint);
