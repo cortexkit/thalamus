@@ -43,9 +43,8 @@ path = "tests/restart_survival_real.rs"
 required-features = ["restart-survival-real"]
 
 [dependencies]
-# The installer tests verify signed version lists with the shared trust library.
-# Replace this local export with the published crate before shipping.
-cortexkit-trust = { path = "../../private-trust" }
+# Verifies the signed harness version list.
+cortexkit-trust = "=0.1.0"
 ed25519-dalek = "2.2"
 cortexkit-doctor = "=0.4.2"
 cortexkit-role-agent-data = { workspace = true }
