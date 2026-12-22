@@ -1059,7 +1059,8 @@ impl super::Render for HistoryRender {
         };
         let marker = match checkpoint::answer(&session.session_ref, body, &steps) {
             Ok(marker) => marker,
-            // Without a compaction provider the agent's model answers whatever this is.
+            // Without a compaction provider the model answers every request, including one
+            // that can't be told from a checkpoint.
             Err(_) if !managed => return Ok(Checkpoint::Forward),
             Err(why) => return Err(self.refuse(session, why).await),
         };

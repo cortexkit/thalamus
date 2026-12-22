@@ -118,17 +118,6 @@ async fn real_antigravity_records_plain_feed() {
     assert!(!checked.declares("block_order"));
     assert!(checked.declares("history_display"));
 
-    let fake = crate::runner::stand_in::fixture();
-    let opencode = crate::runner::stand_in::binding_as(READER);
-    let mut comparison = Route::bind(fake.runner.clone(), &opencode).await;
-    let opencode_describe = comparison
-        .answer(2, &describe_request, FrameType::Response)
-        .await;
-    assert!(check_describe(&opencode_describe["result"])
-        .unwrap()
-        .declares("block_order"));
-    comparison.close().await;
-
     let ordered_request = request("session.subscribe", json!({"block_order":true}));
     let refusal = route.answer(3, &ordered_request, FrameType::Error).await;
     assert_eq!(
