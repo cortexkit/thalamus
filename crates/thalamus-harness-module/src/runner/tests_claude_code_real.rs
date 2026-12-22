@@ -48,6 +48,7 @@ mod mid_turn_samples;
 #[cfg(unix)]
 mod not_delivered;
 mod notices;
+mod ordered_pace;
 pub(super) mod pages;
 mod parity;
 mod payer_refusal_sample;

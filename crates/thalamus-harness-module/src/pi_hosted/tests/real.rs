@@ -16,6 +16,7 @@ mod delivery_groups;
 mod host_unavailable;
 mod on_demand;
 mod on_demand_restart;
+mod ordered_pace;
 mod plan_view;
 mod read_tool;
 #[cfg(unix)]

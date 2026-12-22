@@ -8,7 +8,11 @@ use crate::runner::{
 };
 use cortexkit_role_llm_runner::live::block_kinds;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeBounds,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct PartKey(Option<u32>, pub String);
@@ -21,6 +25,8 @@ impl PartKey {
 
 #[derive(Default)]
 pub(super) struct Ordered {
+    /// The session these replies belong to, named in the log line about held words.
+    session: String,
     messages: BTreeMap<String, Message>,
     /// The last response to announce its first block. Keep it across a reset: a
     /// withdrawn draft still proves its host already started the next response.
@@ -42,6 +48,85 @@ struct Message {
     blocks: BTreeMap<u32, Block>,
     sent: u32,
     closing_parts: BTreeMap<u32, Value>,
+    held: Held,
+}
+
+/// How long words may be kept back before the reply's end logs it.
+const LONG_HOLD: Duration = Duration::from_millis(500);
+
+/// The pieces of one reply (text, reasoning and tool arguments) that ordered readers got
+/// late, because a block before theirs had not started yet.
+#[derive(Default)]
+struct Held {
+    /// When the oldest piece still kept back for each block position arrived.
+    waiting: BTreeMap<u32, Instant>,
+    /// Every piece that was kept back, for however long.
+    pieces: u64,
+    longest: Option<Hold>,
+}
+
+/// One hold that is over: how long it lasted, the block whose missing start caused it,
+/// and what ended it.
+struct Hold {
+    lasted: Duration,
+    block: u32,
+    ended_by: HoldEnd,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HoldEnd {
+    /// The missing block started.
+    BlockStart,
+    /// The block never started; the words waited until the whole reply was stored.
+    StoredReply,
+    /// The block never started, and the reply was taken off the display.
+    Withdrawn,
+}
+
+impl Held {
+    fn keep(&mut self, position: u32) {
+        self.pieces += 1;
+        self.waiting.entry(position).or_insert_with(Instant::now);
+    }
+
+    /// The pieces kept back at `positions` wait no longer for `block`'s start.
+    fn release(&mut self, positions: impl RangeBounds<u32>, block: u32, ended_by: HoldEnd) {
+        self.waiting.retain(|position, since| {
+            if !positions.contains(position) {
+                return true;
+            }
+            let lasted = since.elapsed();
+            if self
+                .longest
+                .as_ref()
+                .is_none_or(|hold| hold.lasted < lasted)
+            {
+                self.longest = Some(Hold {
+                    lasted,
+                    block,
+                    ended_by,
+                });
+            }
+            false
+        });
+    }
+}
+
+impl Message {
+    /// The reply is over on this lane. If it kept words back for long, log that once, so a
+    /// reply that reached its readers in one piece can be told from one the host sent
+    /// that way.
+    fn end(mut self, session: &str, mid: &str, ended_by: HoldEnd) {
+        self.held.release(.., self.sent, ended_by);
+        let Some(hold) = self.held.longest.filter(|hold| hold.lasted > LONG_HOLD) else {
+            return;
+        };
+        tracing::info!(target: "thalamus-harness.display", session, mid,
+            pieces = self.held.pieces, longest_ms = hold.lasted.as_millis() as u64,
+            waited_for = %format_args!("the start of block {}", hold.block),
+            ended_by = ?hold.ended_by,
+            "a reply's live words were held back from ordered readers");
+    }
 }
 
 pub(in crate::runner) struct Seal {
@@ -70,8 +155,17 @@ impl Ordered {
 
     pub fn forget(&mut self, mid: &str) {
         if !self.pending.contains(mid) {
-            self.messages.remove(mid);
+            self.end(mid, HoldEnd::StoredReply);
         }
+    }
+
+    /// Drop the reply `mid` and answer how many of its blocks were announced.
+    fn end(&mut self, mid: &str, ended_by: HoldEnd) -> u32 {
+        self.messages.remove(mid).map_or(0, |message| {
+            let sent = message.sent;
+            message.end(&self.session, mid, ended_by);
+            sent
+        })
     }
 }
 
@@ -388,6 +482,14 @@ impl DisplayState {
         )
     }
 
+    /// Note whether `session`'s replies are announced block by block.
+    pub(super) fn set_block_order(&mut self, session: &str, on: bool) {
+        self.block_order = on;
+        if on && self.ordered.session.is_empty() {
+            self.ordered.session = session.to_owned();
+        }
+    }
+
     pub(super) fn note_message(&mut self, mid: &str) {
         self.ordered.messages.entry(mid.to_owned()).or_default();
     }
@@ -410,6 +512,9 @@ impl DisplayState {
             message.sent = next;
         }
         let through = message.sent;
+        message
+            .held
+            .release(from..through, from, HoldEnd::BlockStart);
         if from == 0 && through != 0 {
             self.ordered.latest_response = Some(id.to_owned());
         }
@@ -465,6 +570,8 @@ impl DisplayState {
         if position < message.sent {
             let at = take_order(&mut chunk);
             self.send_ordered(delta_at(chunk, position), at);
+        } else {
+            message.held.keep(position);
         }
     }
 
@@ -481,10 +588,12 @@ impl DisplayState {
     }
 
     pub(super) fn ordered_reset(&mut self, at: u64) {
-        if std::mem::take(&mut self.ordered.messages)
-            .values()
-            .any(|message| message.sent != 0)
-        {
+        let mut announced = false;
+        for (mid, message) in std::mem::take(&mut self.ordered.messages) {
+            announced |= message.sent != 0;
+            message.end(&self.ordered.session, &mid, HoldEnd::Withdrawn);
+        }
+        if announced {
             self.send_ordered(self.ordered_reset_frame(), Some(at));
         }
     }
@@ -590,7 +699,7 @@ impl DisplayState {
         for frame in frames {
             self.send_ordered(frame, Some(at));
         }
-        self.ordered.messages.remove(&mid);
+        self.ordered.end(&mid, HoldEnd::StoredReply);
         self.send_ordered(json!({"type":"_block_order_sealed", "mid":mid}), Some(at));
     }
 
@@ -599,9 +708,7 @@ impl DisplayState {
     pub(super) fn withdraw_ordered(&mut self, mids: &[String]) {
         let mut announced = false;
         for mid in mids {
-            if let Some(message) = self.ordered.messages.remove(mid) {
-                announced |= message.sent != 0;
-            }
+            announced |= self.ordered.end(mid, HoldEnd::Withdrawn) != 0;
         }
         if announced {
             let at = self.next_order();

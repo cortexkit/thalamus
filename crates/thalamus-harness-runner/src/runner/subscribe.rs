@@ -3107,7 +3107,7 @@ impl Runner {
                                 )
                             });
                             let state = states.entry(session.to_owned()).or_default();
-                            state.block_order = block_order;
+                            state.set_block_order(session, block_order);
                             let mut plans = plans.into_iter();
                             let mut ended = Vec::new();
                             let mut drained = std::collections::BTreeSet::new();
@@ -3208,7 +3208,7 @@ impl Runner {
             let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
             let state = states.entry(session.to_owned()).or_default();
             state.clean_text = clean_text;
-            state.block_order = block_order;
+            state.set_block_order(session, block_order);
             state.ordered.pending.extend(stored_pending);
             for frame in shown {
                 // Preceding starts in this batch already belong to the display when

@@ -1229,10 +1229,15 @@ pub fn declared_host_groups(harness: &str) -> Vec<&'static str> {
     declared_host_groups_with_block_order(harness, declare_block_order())
 }
 
-// Off until every block of a reply is announced before its words. A block with no live
-// start (OpenCode 2 streams reasoning without one) held every later delta on the ordered
-// lane until the reply was stored, so ordered readers saw replies arrive in one piece.
-const DECLARE_BLOCK_ORDER: bool = false;
+// Keep this on only while every host this runner declares it for announces each block of a
+// reply (`block_started`) as it streams, no later than the block's first words and without
+// skipping a position. The ordered lane sends words only once every block up to theirs has
+// started, so one missing start holds back all later words until the whole reply is
+// stored, and readers see the reply arrive in one piece. The module's
+// `the_ordered_feed_keeps` tests check this on real OpenCode 2, Pi and Claude Code, and
+// `subscribe/ordered.rs` logs each reply whose words were held for long. Antigravity can't
+// order its frames and is left out in `block_order_declared`.
+const DECLARE_BLOCK_ORDER: bool = true;
 
 fn declare_block_order() -> bool {
     #[cfg(feature = "test-support")]
