@@ -111,6 +111,21 @@ async fn late_success_leaves_the_newer_limit_across_runs_and_on_a_reused_choice(
     }
 }
 
+/// A reply of one run says nothing about what stopped another run of the chat.
+#[tokio::test]
+async fn a_success_clears_only_what_stopped_its_own_run() {
+    let relay = Relay::new(router());
+    ask(&relay, "old", "opus", Some("one"), 100).await;
+    ask(&relay, "new", "opus", Some("two"), 200).await;
+    let refused = || Some(AccountEvent::Unreachable { withheld: true });
+    relay.set_account_event("s", "old", refused());
+    relay.set_account_event("s", "new", refused());
+    relay.report("s", 1, &success(Some("one"), Some(150)));
+    let events = relay.account_events.lock().unwrap();
+    assert!(!events.contains_key(&("s".into(), "old".into())));
+    assert!(events.contains_key(&("s".into(), "new".into())));
+}
+
 #[tokio::test]
 async fn request_start_and_limit_observation_decide_even_with_the_same_id() {
     for (started, success_first, same_id) in [250, 300, 350].into_iter().flat_map(|start| {
