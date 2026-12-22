@@ -18,6 +18,9 @@ use super::{
 
 const PROVIDER: &str = "google";
 const PLANE: &str = "antigravity";
+/// The code a request held for a person's message is refused with, once the agent's turn is
+/// over. The agent doesn't ask again after a 400; normally it closed the request already.
+pub(super) const RUN_STEERED: &str = "RUN_STEERED";
 const MAX_TRANSIENT_RETRIES: u8 = 2;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(5);
 pub(super) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
@@ -73,6 +76,14 @@ pub(super) async fn serve(
             StatusCode::BAD_REQUEST,
             "RUN_COMPLETED",
             "the run ended with submit_result",
+        ));
+    }
+    // Before anything counts the request: no step, no account, no spend and no billing row.
+    if class == RequestClass::Planner && deps.render.hold_for_steer(session, &request.body).await {
+        return Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            RUN_STEERED,
+            "a message waits to go in before this request",
         ));
     }
     let digest = format!("{:x}", Sha256::digest(request.body["contents"].to_string()));

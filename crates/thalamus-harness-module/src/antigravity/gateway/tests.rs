@@ -356,6 +356,66 @@ fn planner() -> Value {
     json!({"contents": [{"role": "user", "parts": [{"text": "synthetic prompt"}]}], "project": "not-the-receipt-project"})
 }
 
+/// Holds every request that ends in tool results, as the host does while a message waits.
+#[derive(Default)]
+struct Steered {
+    rendered: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl Render for Steered {
+    async fn render(
+        &self,
+        request: ModelRequest,
+        _class: RequestClass,
+        _session: &Session,
+    ) -> Result<ModelRequest, Refusal> {
+        self.rendered.fetch_add(1, Ordering::SeqCst);
+        Ok(request)
+    }
+
+    async fn hold_for_steer(&self, _session: &Session, body: &Value) -> bool {
+        body["contents"]
+            .as_array()
+            .and_then(|items| items.last())
+            .is_some_and(history::is_results)
+    }
+}
+
+#[tokio::test]
+async fn a_request_held_for_a_message_counts_nowhere() {
+    let render = Steered::default();
+    let rendered = render.rendered.clone();
+    let fixture = Fixture::new(vec![success()], render).await;
+    let mut held = planner();
+    held["contents"].as_array_mut().unwrap().extend([
+        json!({"role": "model", "parts": [{"functionCall": {"name": "echo", "args": {}}}]}),
+        json!({"role": "user", "parts": [{"functionResponse": {"name": "echo", "response": {"output": "done"}}}]}),
+    ]);
+    let (status, body) = fixture.generate(held).await;
+    // The agent asks again after a 429 or a 5xx, and never after a 400.
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["status"], generate::RUN_STEERED);
+    let services = &fixture.services;
+    let counted = || {
+        (
+            rendered.load(Ordering::SeqCst),
+            services.choices.lock().unwrap().len(),
+            services.reads.lock().unwrap().len(),
+            services.spend_checks.lock().unwrap().len(),
+            fixture.upstream.seen.lock().unwrap().len(),
+            services.rows.lock().unwrap().len(),
+        )
+    };
+    assert_eq!(counted(), (0, 0, 0, 0, 0, 0));
+    assert!(fixture.terminal.borrow().is_none(), "the run goes on");
+
+    let (status, _) = fixture.generate(planner()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(counted(), (1, 1, 1, 1, 1, 1));
+}
+
 #[tokio::test]
 async fn listener_checks_launch_key_and_only_serves_the_bound_model() {
     let fixture = Fixture::new(vec![], IdentityRender).await;

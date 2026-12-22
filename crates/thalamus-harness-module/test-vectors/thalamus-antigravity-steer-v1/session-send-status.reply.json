@@ -1,0 +1,10 @@
+{
+  "result": {
+    "delivered": {
+      "as": "step",
+      "ref": "step-3"
+    },
+    "run_id": "run_c356b001c1592c67ece11802",
+    "state": "finished"
+  }
+}

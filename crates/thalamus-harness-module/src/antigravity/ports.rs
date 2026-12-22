@@ -416,6 +416,14 @@ impl Compaction for HistoryPort {
             .await
     }
 
+    async fn hold_for_steer(&self, session: &Session, body: &serde_json::Value) -> bool {
+        let Some(host) = self.host.upgrade() else {
+            return false;
+        };
+        host.hold_for_steer(&session.session_ref, &session.run.run_id, body)
+            .await
+    }
+
     async fn manages(&self, session: &Session) -> Result<bool, String> {
         let record = self
             .runner

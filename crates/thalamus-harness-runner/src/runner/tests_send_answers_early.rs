@@ -1,8 +1,9 @@
 //! Durable acceptance does not wait for host hand-over, but the next admission does.
 use super::{fixture, owner, send, Fixture};
-use crate::runner::RunRecord;
+use crate::runner::{RunRecord, SendRecord};
 use serde_json::{json, Value};
 use std::time::Duration;
+use thalamus_harness::contract::DeliveryId;
 use tokio::sync::oneshot;
 
 fn pause_delivery(f: &Fixture) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -598,4 +599,55 @@ async fn a_recorded_pi_own_run_steer_builds_a_prompt_on_recovery_but_joins_stay_
     assert!(ordered.ordered.is_some());
     assert_eq!(ordered.delivery, "steer");
     assert_eq!(request(&ordered).class, DeliveryClass::Steer);
+}
+
+/// A host that keeps a steer until its agent can take it asks where the steer's send stands:
+/// it joins a run that goes on, it lost a run that ended, or it starts one itself.
+#[tokio::test]
+async fn a_kept_deliverys_place_follows_the_run_it_names() {
+    use crate::runner::send::DeliveryPlace;
+    let f = fixture();
+    let key = owner().session_ref().unwrap();
+    let place = |id: &str| {
+        let id = json!(["prefrontal-core", id]).to_string();
+        let send: SendRecord = f
+            .runner
+            .store
+            .read(&key, |tx| tx.send(&id))
+            .unwrap()
+            .unwrap();
+        f.runner
+            .delivery_place(&key, &DeliveryId(send.delivery_id))
+            .unwrap()
+    };
+    *f.host.hold_next_handoff.lock().unwrap() = true;
+    f.runner
+        .send(&owner(), send("start", "start"))
+        .await
+        .unwrap();
+    handover_finished(&f).await;
+    assert_eq!(place("start"), Some(DeliveryPlace::StartsRun));
+
+    let mut join = send("join", "join");
+    join["delivery"] = json!("steer");
+    *f.host.hold_next_handoff.lock().unwrap() = true;
+    f.runner.send(&owner(), join).await.unwrap();
+    assert_eq!(place("join"), Some(DeliveryPlace::JoinsRun));
+    assert_eq!(
+        f.runner
+            .delivery_place(&key, &DeliveryId("unknown".into()))
+            .unwrap(),
+        None
+    );
+
+    let run = f.runner.admitted_run(&key).unwrap().unwrap().run_id;
+    f.runner
+        .store
+        .write(&key, |tx| {
+            let mut run: RunRecord = tx.run(&run)?.unwrap();
+            run.state = "completed".into();
+            tx.put_run(&run.run_id, &run)
+        })
+        .unwrap();
+    assert_eq!(place("join"), Some(DeliveryPlace::RunEnded));
 }

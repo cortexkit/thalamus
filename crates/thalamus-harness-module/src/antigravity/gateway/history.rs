@@ -125,7 +125,7 @@ fn parts(item: &Value) -> &[Value] {
     item["parts"].as_array().map_or(&[], Vec::as_slice)
 }
 
-fn is_results(item: &Value) -> bool {
+pub(crate) fn is_results(item: &Value) -> bool {
     item["role"] == "user"
         && !parts(item).is_empty()
         && parts(item)
@@ -954,7 +954,7 @@ impl HistoryRender {
 
 /// Whether the agent sent its own summary in place of its history: after its checkpoint
 /// it opens the history with a `<CONTEXT_SUMMARY>` user item.
-fn summarized(items: &[Value]) -> bool {
+pub(crate) fn summarized(items: &[Value]) -> bool {
     items.first().is_some_and(|item| {
         parts(item)
             .iter()
@@ -982,6 +982,10 @@ fn thinking_mode(body: &Value) -> crate::runner::ThinkingMode {
 impl super::Render for HistoryRender {
     async fn hold_submit_request(&self, session: &super::Session, body: &Value) -> bool {
         self.compaction.hold_submit_request(session, body).await
+    }
+
+    async fn hold_for_steer(&self, session: &super::Session, body: &Value) -> bool {
+        self.compaction.hold_for_steer(session, body).await
     }
 
     async fn forwarding(&self, session: &super::Session) -> Option<u64> {

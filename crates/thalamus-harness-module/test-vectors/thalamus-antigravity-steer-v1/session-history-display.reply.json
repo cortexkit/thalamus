@@ -1,0 +1,104 @@
+{
+  "result": {
+    "history_version": 0,
+    "incarnation": "inc_e7049024d2a949ed8ed7fb4ef32bcb19",
+    "messages": [
+      {
+        "mid": "step-0",
+        "ordinal": 1,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text."
+        },
+        "written_at": 1797967314604
+      },
+      {
+        "mid": "step-1",
+        "ordinal": 2,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "parts": [
+            {
+              "part": "0",
+              "text": "I will echo the sample text.",
+              "type": "text"
+            },
+            {
+              "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}",
+              "call_key": "g:ea866465-d199-4f2f-92be-4628899887dd/step-1/767ee794-5624-40c3-a040-3bfe3512d5f8",
+              "finished_at": 1797967315336,
+              "name": "echo",
+              "part": "1",
+              "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+              "started_at": 1797967314719,
+              "tool_call_id": "767ee794-5624-40c3-a040-3bfe3512d5f8",
+              "type": "tool_call"
+            }
+          ],
+          "role": "assistant",
+          "text": "I will echo the sample text."
+        },
+        "written_at": 1797967314632
+      },
+      {
+        "mid": "step-2",
+        "ordinal": 3,
+        "row": {
+          "parts": [
+            {
+              "content": "ECHO_RECOVERED",
+              "part": "0",
+              "tool_call_id": "767ee794-5624-40c3-a040-3bfe3512d5f8",
+              "type": "tool_result"
+            }
+          ],
+          "role": "tool",
+          "text": ""
+        },
+        "written_at": 1797967314690
+      },
+      {
+        "mid": "step-3",
+        "ordinal": 4,
+        "row": {
+          "parts": [
+            {
+              "part": "0",
+              "text": "Please also count the words.",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "sender": "prefrontal-core",
+          "text": "Please also count the words."
+        },
+        "written_at": 1797967315389
+      },
+      {
+        "mid": "step-4",
+        "ordinal": 5,
+        "row": {
+          "model": "antigravity-gemini-4-neon",
+          "parts": [
+            {
+              "part": "0",
+              "text": "Stand-in final response.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "text": "Stand-in final response."
+        },
+        "written_at": 1797967315421
+      }
+    ]
+  }
+}

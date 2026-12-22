@@ -1,0 +1,158 @@
+[
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 1
+    },
+    "kind": "control",
+    "lineage_id": "lin_065b06bd92ac16dc43cfd95c",
+    "runner_event": "admitted",
+    "seq": 1
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 1,
+      "wal_seq": 1
+    },
+    "delivery": "queue",
+    "kind": "control",
+    "run_id": "run_c356b001c1592c67ece11802",
+    "runner_event": "send_accepted",
+    "send_id": "[\"prefrontal-core\",\"start\"]",
+    "seq": 2
+  },
+  {
+    "event": {
+      "delta": "I will echo the sample text.",
+      "message_id": "",
+      "mid": "step-1",
+      "part": "0",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 3
+  },
+  {
+    "as": "turn",
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 2
+    },
+    "kind": "control",
+    "ref": "run_c356b001c1592c67ece11802",
+    "runner_event": "delivered",
+    "send_id": "[\"prefrontal-core\",\"start\"]",
+    "seq": 4
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 1,
+      "wal_seq": 2
+    },
+    "event": {
+      "run_id": "run_c356b001c1592c67ece11802",
+      "type": "run_started"
+    },
+    "kind": "control",
+    "run_id": "run_c356b001c1592c67ece11802",
+    "runner_event": "run_started",
+    "seq": 5
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 3
+    },
+    "event": {
+      "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}",
+      "arguments_truncated": false,
+      "call_key": "g:ea866465-d199-4f2f-92be-4628899887dd/step-1/767ee794-5624-40c3-a040-3bfe3512d5f8",
+      "mid": "step-1",
+      "name": "echo",
+      "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "started_at": 1797967314719,
+      "tool_call_id": "767ee794-5624-40c3-a040-3bfe3512d5f8",
+      "type": "tool_started"
+    },
+    "kind": "control",
+    "seq": 6
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 4
+    },
+    "delivery": "steer",
+    "kind": "control",
+    "run_id": "run_c356b001c1592c67ece11802",
+    "runner_event": "send_accepted",
+    "send_id": "[\"prefrontal-core\",\"steer\"]",
+    "seq": 7
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 5
+    },
+    "event": {
+      "call_key": "g:ea866465-d199-4f2f-92be-4628899887dd/step-1/767ee794-5624-40c3-a040-3bfe3512d5f8",
+      "finished_at": 1797967315336,
+      "mid": "step-1",
+      "outcome": "ok",
+      "output_bytes": 14,
+      "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
+      "tool_call_id": "767ee794-5624-40c3-a040-3bfe3512d5f8",
+      "type": "tool_finished"
+    },
+    "kind": "control",
+    "seq": 8
+  },
+  {
+    "as": "step",
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 6
+    },
+    "kind": "control",
+    "ref": "step-3",
+    "runner_event": "delivered",
+    "send_id": "[\"prefrontal-core\",\"steer\"]",
+    "seq": 9
+  },
+  {
+    "event": {
+      "delta": "Stand-in final response.",
+      "message_id": "",
+      "mid": "step-4",
+      "part": "0",
+      "type": "text_delta"
+    },
+    "kind": "display",
+    "seq": 10
+  },
+  {
+    "cursor": {
+      "session": "b4a23d79216825fd",
+      "sub_index": 0,
+      "wal_seq": 7
+    },
+    "event": {
+      "reason": "completed",
+      "run_id": "run_c356b001c1592c67ece11802",
+      "type": "run_finished"
+    },
+    "kind": "control",
+    "run_id": "run_c356b001c1592c67ece11802",
+    "runner_event": "run_ended",
+    "seq": 11,
+    "state": "completed"
+  }
+]
