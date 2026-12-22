@@ -2,6 +2,7 @@
 name = "thalamus-harness-pi"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 publish = false
 description = "Pi launch preparation and session journal reader for the harness module"
 

@@ -2,6 +2,7 @@
 name = "thalamus-harness-support"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 publish = false
 description = "Shared types and utilities for the Thalamus harness"
 
