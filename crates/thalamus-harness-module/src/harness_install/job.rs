@@ -8,16 +8,19 @@ use thalamus_harness_support::private_fs;
 use crate::harness_versions::EligibleDefault;
 
 use super::{
+    archive,
     disk::{self, DirectoryId, Layout, Record, State},
-    prune, ArtifactId, ErrorCode, Harness, InstallError, InstallStore, Phase, Result,
+    download, probe, prune, ArtifactId, ArtifactPlatform, DownloadProgress, ErrorCode, Harness,
+    InstallError, InstallStore, Phase, Result,
 };
 
 /// Identity of a job's initial default or of a freshly revalidated eligible default.
 /// Construct from a current, authorized list; the URL does not enter the identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct InstallTarget {
     version: String,
     artifact: ArtifactId,
+    url: String,
 }
 
 impl From<&EligibleDefault<'_>> for InstallTarget {
@@ -25,6 +28,7 @@ impl From<&EligibleDefault<'_>> for InstallTarget {
         Self {
             version: default.version.into(),
             artifact: default.artifact.into(),
+            url: default.artifact.url.clone(),
         }
     }
 }
@@ -52,6 +56,7 @@ pub struct InstallJob {
     harness: Harness,
     target: InstallTarget,
     stage: Option<Stage>,
+    scratch: Option<Stage>,
     pending: Option<DirectoryId>,
 }
 
@@ -79,11 +84,85 @@ pub(super) fn begin(
         harness,
         target,
         stage: None,
+        scratch: None,
         pending: None,
     })
 }
 
 impl InstallJob {
+    /// Fetch, verify and probe a vacant native candidate. On success the caller still
+    /// needs to record, publish and select it under the current-list checks. This job
+    /// cleans its own staging on failure and keeps the previous selection unchanged.
+    pub async fn download_and_stage(
+        self,
+        name_key: impl Fn(&str) -> String + Send + 'static,
+        report: impl FnMut(DownloadProgress) + Send,
+    ) -> Result<Self> {
+        let platform = ArtifactPlatform::native().ok_or_else(|| {
+            InstallError::new(
+                ErrorCode::InstallFailed,
+                "unsupported native artifact platform",
+            )
+        })?;
+        let mut job = self.download_for(platform, name_key, report).await?;
+        let entry = job.staged_entry()?;
+        let folder = job.checked_stage(job.scratch.as_ref())?;
+        probe::verify(job.harness, &entry, &folder, &job.target.version).await?;
+        job.checked_stage(job.scratch.as_ref())?;
+        job.clear_scratch()?;
+        Ok(job)
+    }
+
+    async fn download_for(
+        mut self,
+        platform: ArtifactPlatform,
+        name_key: impl Fn(&str) -> String + Send + 'static,
+        mut report: impl FnMut(DownloadProgress) + Send,
+    ) -> Result<Self> {
+        report(DownloadProgress::default());
+        platform.check_artifact(self.harness, &self.target.artifact)?;
+        let uri = download::loopback_uri(&self.target.url)?;
+        self.create_stage(&name_key)?;
+        self.scratch = Some(new_stage(
+            &self.store.layout(self.harness),
+            ".install-work",
+        )?);
+        let folder = self.checked_stage(self.scratch.as_ref())?;
+        let file = tempfile::tempfile_in(&folder)
+            .map_err(|error| InstallError::at(ErrorCode::InstallFailed, &folder, error))?;
+        let file = download::verified(uri, file, &self.target.artifact.sha256, report).await?;
+        // The blocking task owns the job while it writes. If the waiter is dropped, the
+        // staging cleanup cannot race the still-running extractor.
+        tokio::task::spawn_blocking(move || {
+            let stage = self.checked_stage(self.stage.as_ref())?;
+            archive::extract(file, &stage, &self.target.artifact, &name_key, || {
+                self.checked_stage(self.stage.as_ref()).map(|_| ())
+            })?;
+            let entry = self.staged_entry()?;
+            platform.check_entry(&entry)?;
+            Ok(self)
+        })
+        .await
+        .map_err(|error| InstallError::new(ErrorCode::InstallFailed, error.to_string()))?
+    }
+
+    fn checked_stage(&self, stage: Option<&Stage>) -> Result<PathBuf> {
+        let stage = stage.ok_or_else(|| {
+            InstallError::new(ErrorCode::InstallFailed, "job has no staging directory")
+        })?;
+        inspect_stage(&self.store.layout(self.harness), stage)?;
+        Ok(stage.path.clone())
+    }
+
+    fn clear_scratch(&mut self) -> Result<()> {
+        if let Some(scratch) = self.scratch.take() {
+            self.store
+                .layout(self.harness)
+                .delete_owned_tree(&scratch.name, scratch.directory)?;
+        }
+        Ok(())
+    }
+
     /// Resolve an occupied target for reselection, or return `None` for a vacant path.
     /// `name_key` applies Unicode Normalization Form KC (NFKC), Unicode case folding,
     /// and trailing-dot/space stripping.
@@ -136,31 +215,7 @@ impl InstallJob {
         }
         self.vacant(&layout, &layout.read()?, name_key)?;
         layout.create_harness()?;
-        loop {
-            let name = format!(".install-{}", uuid::Uuid::new_v4());
-            let path = layout.child(&name);
-            match private_fs::create_dir(&path) {
-                Ok(()) => {
-                    let directory = layout.child_id(&name)?.ok_or_else(|| {
-                        InstallError::at(
-                            ErrorCode::UnsafePath,
-                            &path,
-                            "staging directory disappeared",
-                        )
-                    })?;
-                    return Ok(&self
-                        .stage
-                        .insert(Stage {
-                            name,
-                            path,
-                            directory,
-                        })
-                        .path);
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                Err(error) => return Err(InstallError::at(ErrorCode::InstallFailed, &path, error)),
-            }
-        }
+        Ok(&self.stage.insert(new_stage(&layout, ".install")?).path)
     }
 
     /// Write the placed record before publishing. The caller has already checked the
@@ -339,7 +394,7 @@ impl InstallJob {
     }
 
     fn check_target(&self, current: InstallTarget) -> Result<()> {
-        if current == self.target {
+        if current.version == self.target.version && current.artifact == self.target.artifact {
             Ok(())
         } else {
             Err(InstallError::new(
@@ -380,7 +435,9 @@ impl InstallJob {
         } else {
             Ok(())
         };
-        placed.and(staged)
+        drop(active);
+        let scratch = self.clear_scratch();
+        placed.and(staged).and(scratch)
     }
 
     #[cfg(test)]
@@ -449,6 +506,33 @@ impl InstallJob {
     }
 }
 
+fn new_stage(layout: &Layout<'_>, prefix: &str) -> Result<Stage> {
+    loop {
+        let name = format!("{prefix}-{}", uuid::Uuid::new_v4());
+        let path = layout.child(&name);
+        // Check the managed parent again immediately before creating a sibling.
+        layout.child_id(&name)?;
+        match private_fs::create_dir(&path) {
+            Ok(()) => {
+                let directory = layout.child_id(&name)?.ok_or_else(|| {
+                    InstallError::at(
+                        ErrorCode::UnsafePath,
+                        &path,
+                        "staging directory disappeared",
+                    )
+                })?;
+                return Ok(Stage {
+                    name,
+                    path,
+                    directory,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(InstallError::at(ErrorCode::InstallFailed, &path, error)),
+        }
+    }
+}
+
 fn inspect_stage(layout: &Layout<'_>, stage: &Stage) -> Result<()> {
     if layout.child_id(&stage.name)? != Some(stage.directory) {
         return Err(InstallError::at(
@@ -459,6 +543,10 @@ fn inspect_stage(layout: &Layout<'_>, stage: &Stage) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "staging_tests.rs"]
+mod staging_tests;
 
 impl Drop for InstallJob {
     fn drop(&mut self) {

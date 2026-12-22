@@ -1,0 +1,12 @@
+[
+  {"harness":"claude-code","platform":"linux-x64","kind":"tgz","entry":"package/claude"},
+  {"harness":"claude-code","platform":"linux-arm64","kind":"tgz","entry":"package/claude"},
+  {"harness":"claude-code","platform":"darwin-arm64","kind":"tgz","entry":"package/claude"},
+  {"harness":"claude-code","platform":"win32-x64","kind":"tgz","entry":"package/claude.exe"},
+  {"harness":"claude-code","platform":"win32-arm64","kind":"tgz","entry":"package/claude.exe"},
+  {"harness":"antigravity","platform":"linux-x64","kind":"tar.gz","entry":"antigravity"},
+  {"harness":"antigravity","platform":"linux-arm64","kind":"tar.gz","entry":"antigravity"},
+  {"harness":"antigravity","platform":"darwin-arm64","kind":"tar.gz","entry":"antigravity"},
+  {"harness":"antigravity","platform":"win32-x64","kind":"file","entry":"cli_windows_x64.exe"},
+  {"harness":"antigravity","platform":"win32-arm64","kind":"file","entry":"cli_windows_arm64.exe"}
+]

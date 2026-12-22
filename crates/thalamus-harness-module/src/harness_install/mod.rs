@@ -1,7 +1,11 @@
-//! Standalone private-install storage, not a downloader or a host launcher.
+//! Private-install staging and storage, independent of host launch.
 
+mod archive;
 mod disk;
+mod download;
 mod job;
+mod platform;
+mod probe;
 
 use std::{
     collections::BTreeMap,
@@ -18,7 +22,9 @@ use crate::{
 };
 
 use disk::{DirectoryId, Layout, State, Verified};
+pub use download::DownloadProgress;
 pub use job::{InstallJob, InstallTarget, OutgoingSelection};
+pub use platform::ArtifactPlatform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
