@@ -2520,7 +2520,9 @@ impl Store {
         Ok(page)
     }
     /// [`Store::entry_page_unlocked`], awaiting the harness's answer instead of blocking
-    /// the calling thread on it.
+    /// the calling thread on it. The harness is asked for the page's messages in runs: a
+    /// server that takes tens of milliseconds for a message takes seconds for a hundred
+    /// asked for one by one.
     pub(crate) async fn entry_page_later(
         &self,
         session_ref: &str,
@@ -2530,7 +2532,7 @@ impl Store {
         max_bytes: usize,
     ) -> Result<entries::Page, Error> {
         let (catalog, entries) = self
-            .entries_later(session_ref, false, |tx| {
+            .entries_runs_later(session_ref, lineage, false, |tx| {
                 let page = tx.entry_page_index(lineage, start, limit, max_bytes)?;
                 Ok((page.catalog, page.entries))
             })

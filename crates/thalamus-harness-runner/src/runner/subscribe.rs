@@ -522,14 +522,19 @@ impl Runner {
         } else {
             let (live, stored) = self
                 .store
-                .entries_runs_later(&subscription.session_ref, &subscription.lineage, |tx| {
-                    tool_index(
-                        tx,
-                        &subscription.lineage,
-                        &page.events,
-                        subscription.block_order,
-                    )
-                })
+                .entries_runs_later(
+                    &subscription.session_ref,
+                    &subscription.lineage,
+                    true,
+                    |tx| {
+                        tool_index(
+                            tx,
+                            &subscription.lineage,
+                            &page.events,
+                            subscription.block_order,
+                        )
+                    },
+                )
                 .await?;
             tool_sources(
                 &page.harness,
