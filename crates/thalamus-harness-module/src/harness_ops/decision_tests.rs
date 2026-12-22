@@ -66,7 +66,7 @@ fn inventory(rig: &Rig, version: &str, digest: &str) -> (PathBuf, Value) {
     (entry, record)
 }
 
-fn seed(rig: &Rig, active: &str, rollback: Option<&str>) -> PathBuf {
+pub(super) fn seed(rig: &Rig, active: &str, rollback: Option<&str>) -> PathBuf {
     let (entry, record) = inventory(rig, active, &"1".repeat(64));
     let mut versions = json!({active:record});
     if let Some(rollback) = rollback {
@@ -85,7 +85,7 @@ fn disk_state(rig: &Rig) -> Value {
     serde_json::from_slice(&fs::read(rig.path(STATE)).unwrap()).unwrap()
 }
 
-fn signed_bundle(harnesses: Value) -> Vec<u8> {
+pub(super) fn signed_bundle(harnesses: Value) -> Vec<u8> {
     // Reuse the public RFC 8032 example signer already trusted by the list fixtures.
     let signer = SigningKey::from_bytes(b"\x4c\xcd\x08\x9b\x28\xff\x96\xda\x9d\xb6\xc3\x46\xec\x11\x4e\x0f\x5b\x8a\x31\x9f\x35\xab\xa6\x24\xda\x8c\xf6\xed\x4f\xb8\xa6\xfb");
     let document = json!({
@@ -102,7 +102,7 @@ fn signed_bundle(harnesses: Value) -> Vec<u8> {
     .unwrap()
 }
 
-fn listed(version: &str, min_level: u32, artifacts: Value) -> Value {
+pub(super) fn listed(version: &str, min_level: u32, artifacts: Value) -> Value {
     json!({"claude-code":{"default":version,"versions":[{
         "version":version,"label":"verified","min_level":min_level,"artifacts":artifacts
     }]}})
@@ -347,7 +347,7 @@ async fn mutation_install_refuses_each_ineligible_default_without_a_usable_copy(
     }
 }
 
-async fn receive(listener: &TcpListener) -> TcpStream {
+pub(crate) async fn receive(listener: &TcpListener) -> TcpStream {
     timeout(Duration::from_secs(5), async {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
