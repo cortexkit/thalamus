@@ -223,7 +223,7 @@ pub struct FallbackMove {
 pub const UNRECORDED_PLAN_VERSION: u32 = 2;
 
 /// The newest host render epoch, used for a view applied now.
-pub const RENDER_EPOCH: u32 = 6;
+pub const RENDER_EPOCH: u32 = 7;
 
 /// The epoch from which a view's output and attachment edits of one tool result apply
 /// together to the stored result, on all three hosts.
@@ -257,6 +257,31 @@ pub const RENDER_EPOCH_EFFORT_MARKERS: u32 = 5;
 /// entries of the session's compaction history, so no session's entry numbers change. Pi
 /// and the Claude Code gateway don't read this epoch.
 pub const RENDER_EPOCH_HOST_NOTES: u32 = 6;
+
+/// The epoch from which a reply whose own leading number is the one it renders under goes
+/// out byte for byte as the model wrote it when cleaning would change only white space
+/// ([`numbered_reply`]). Before it, such a reply's white space after the number and at its
+/// end is normalised, on every host.
+pub const RENDER_EPOCH_OWN_BYTES: u32 = 7;
+
+/// A reply's text as a request shows it: the number `tag`, then `written` cleaned of the
+/// numbers the model echoed into it. From [`RENDER_EPOCH_OWN_BYTES`] on, a text the model
+/// already started with that number stays exactly as written unless cleaning removes more
+/// than white space (rule T7 of the compaction contract). The provider holds those bytes
+/// from when the model wrote them, so any other form ends the cached prefix there. The
+/// OpenCode 2 plugin and the Pi extension carry the same rule as `numberedReply`.
+pub fn numbered_reply(tag: u64, written: &str, epoch: u32) -> String {
+    use cortexkit_compaction_view::clean::{clean_reply, is_js_space};
+    let number = cortexkit_compaction_view::tags::tag_prefix(tag);
+    let cleaned = clean_reply(written).text;
+    let own = written.strip_prefix(number.trim_end());
+    if epoch >= RENDER_EPOCH_OWN_BYTES
+        && own.is_some_and(|rest| rest.trim_matches(is_js_space) == cleaned)
+    {
+        return written.to_owned();
+    }
+    number + &cleaned
+}
 
 /// The host lowering rules of a view applied by a build that didn't record them, and of
 /// a session with no applied view: the rules every request was served under before

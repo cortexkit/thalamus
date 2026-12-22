@@ -1,4 +1,5 @@
 use super::*;
+use crate::neutral::views::RENDER_EPOCH as EPOCH;
 
 #[test]
 fn private_thought_is_not_the_answer_or_a_new_numbered_part() {
@@ -192,7 +193,7 @@ fn a_cut_renders_the_summary_the_kept_reply_and_newer_items() {
         json!({}),
         Some("step-6"),
     );
-    let out = render(&items, &known, &HashSet::new(), &plan).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH).unwrap();
     assert_eq!(
         out,
         vec![
@@ -221,7 +222,7 @@ fn results_follow_their_calls_edits_and_a_dropped_first_call() {
         json!({"step-3": ["c2"]}),
         Some("step-6"),
     );
-    let out = render(&items, &known, &HashSet::new(), &plan).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH).unwrap();
     assert_eq!(out.len(), 4, "{out:#?}");
     assert_eq!(
         out[0],
@@ -261,7 +262,7 @@ fn a_moved_reply_s_unsigned_first_call_takes_the_placeholder() {
         json!({}),
         Some("step-6"),
     );
-    let out = render(&items, &known, &HashSet::new(), &plan).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH).unwrap();
     assert_eq!(
         out[0],
         json!({"role": "model", "parts": [{"functionCall": {"name": "echo", "args": {"text": "a"}}, "thoughtSignature": "skip_thought_signature_validator"}]})
@@ -281,7 +282,7 @@ fn a_replaced_text_loses_its_signature_and_two_adjacent_replies_are_refused() {
         json!({}),
         Some("step-6"),
     );
-    let out = render(&items, &known, &HashSet::new(), &replaced).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &replaced, EPOCH).unwrap();
     assert_eq!(
         out[1],
         json!({"role": "model", "parts": [{"text": "shorter"}]})
@@ -295,7 +296,7 @@ fn a_replaced_text_loses_its_signature_and_two_adjacent_replies_are_refused() {
         Some("step-6"),
     );
     // step-1 keeps no part and is left out, so its neighbours are a reply and a prompt.
-    assert!(render(&items, &known, &HashSet::new(), &adjacent).is_ok());
+    assert!(render(&items, &known, &HashSet::new(), &adjacent, EPOCH).is_ok());
     let two_replies = plan(
         json!([
             {"item": "entry", "ordinal": 2, "mid": "step-1", "parts": [{"id": "c1", "prefix": false}]},
@@ -305,7 +306,7 @@ fn a_replaced_text_loses_its_signature_and_two_adjacent_replies_are_refused() {
         Some("step-6"),
     );
     // step-1's results go right after it, so the two replies never touch.
-    assert!(render(&items, &known, &HashSet::new(), &two_replies).is_ok());
+    assert!(render(&items, &known, &HashSet::new(), &two_replies, EPOCH).is_ok());
 }
 
 #[test]
@@ -319,7 +320,7 @@ fn an_edit_the_render_cant_apply_names_its_entry_and_part() {
         json!({}),
         Some("step-6"),
     );
-    let failed = render(&items, &known, &HashSet::new(), &plan).unwrap_err();
+    let failed = render(&items, &known, &HashSet::new(), &plan, EPOCH).unwrap_err();
     assert_eq!(failed.edit, Some(("step-6".to_owned(), "0".to_owned())));
 }
 
@@ -349,9 +350,9 @@ fn a_step_the_agent_never_sends_is_left_out_of_the_render() {
         json!({}),
         Some("step-7"),
     );
-    let out = render(&items, &paired.known, &unsent, &plan).unwrap();
+    let out = render(&items, &paired.known, &unsent, &plan, EPOCH).unwrap();
     assert_eq!(out, vec![items[5].clone(), items[6].clone()]);
-    assert!(render(&items, &paired.known, &HashSet::new(), &plan).is_err());
+    assert!(render(&items, &paired.known, &HashSet::new(), &plan, EPOCH).is_err());
 }
 
 /// A step stored after the request's last item (the reply the request asks for, stored as
@@ -369,7 +370,7 @@ fn a_step_stored_after_the_request_is_left_out() {
         json!({}),
         Some("step-8"),
     );
-    let out = render(&items, &known, &HashSet::new(), &plan).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH).unwrap();
     assert_eq!(out, vec![items[5].clone(), items[6].clone()]);
 }
 
@@ -403,7 +404,7 @@ fn the_resumed_agents_notice_takes_no_step_and_goes_as_sent() {
         json!({}),
         Some("step-6"),
     );
-    let out = render(&items, &paired.known, &HashSet::new(), &plan).unwrap();
+    let out = render(&items, &paired.known, &HashSet::new(), &plan, EPOCH).unwrap();
     assert_eq!(
         out,
         vec![
@@ -421,7 +422,7 @@ fn the_resumed_agents_notice_takes_no_step_and_goes_as_sent() {
     let again = pair(&later, &steps).unwrap().unwrap();
     assert_eq!(again.known[..8], paired.known[..]);
     assert_eq!(again.known[8], entry(10, &[Some("0")]));
-    let out = render(&later, &again.known, &HashSet::new(), &plan).unwrap();
+    let out = render(&later, &again.known, &HashSet::new(), &plan, EPOCH).unwrap();
     assert_eq!(out[3], notice());
     assert_eq!(out[4], later[8]);
 }
@@ -459,7 +460,7 @@ fn clipped_request_preserves_absolute_steps_and_the_visible_reply() {
         json!({}),
         Some("step-6"),
     );
-    let rendered = render(&clipped, &matched.known, &HashSet::new(), &view).unwrap();
+    let rendered = render(&clipped, &matched.known, &HashSet::new(), &view, EPOCH).unwrap();
     assert_eq!(rendered.len(), 4);
     assert_eq!(rendered[0]["parts"][0]["text"], "SUMMARY");
     assert_eq!(rendered[1..], clipped[3..]);
@@ -479,4 +480,23 @@ fn a_real_continue_prompt_keeps_its_ordinal() {
     request[0]["parts"][0]["text"] = json!("Continue");
     let matched = tail::align(&request, &rows, 0).unwrap().unwrap();
     assert_eq!(matched.known[0], entry(0, &[Some("0")]));
+}
+
+#[test]
+fn a_reply_of_only_its_own_number_goes_out_as_the_model_wrote_it() {
+    let part: PlanPart =
+        serde_json::from_value(json!({"id": "0", "tag": 5, "prefix": true})).unwrap();
+    let shown = |epoch| {
+        rendered_part(
+            json!({"text": "§5§"}),
+            &part,
+            true,
+            epoch,
+            &mut HashSet::new(),
+        )
+        .unwrap()["text"]
+            .clone()
+    };
+    assert_eq!(shown(EPOCH - 1), "§5§ ");
+    assert_eq!(shown(EPOCH), "§5§");
 }

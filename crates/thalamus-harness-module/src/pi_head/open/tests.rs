@@ -9773,7 +9773,9 @@ async fn real_pi_head_billing_report_matches_its_row_by_response_id() {
 /// independently of a later build raising the newest render epoch.
 #[test]
 fn the_extension_renders_by_the_modules_render_epochs() {
-    use crate::neutral::views::{RENDER_EPOCH_RESULT_EDITS, UNRECORDED_RENDER_EPOCH};
+    use crate::neutral::views::{
+        RENDER_EPOCH_OWN_BYTES, RENDER_EPOCH_RESULT_EDITS, UNRECORDED_RENDER_EPOCH,
+    };
     let source = include_str!("../../../../../pi-extension/thalamus/head/plan.ts");
     let declared = |name: &str| -> u32 {
         source
@@ -9789,6 +9791,7 @@ fn the_extension_renders_by_the_modules_render_epochs() {
         declared("RENDER_EPOCH_RESULT_EDITS"),
         RENDER_EPOCH_RESULT_EDITS
     );
+    assert_eq!(declared("RENDER_EPOCH_OWN_BYTES"), RENDER_EPOCH_OWN_BYTES);
 }
 
 #[cfg(windows)]

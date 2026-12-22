@@ -329,6 +329,7 @@ pub fn render(
     known: &[Known],
     unsent: &HashSet<String>,
     plan: &HostPlan,
+    epoch: u32,
 ) -> Result<Vec<Value>, Failed> {
     if items.len() != known.len() {
         return Err("the request's items and their steps don't pair"
@@ -454,7 +455,7 @@ pub fn render(
             Slot::Inserted(item) => Some(item),
             Slot::Item(at) => match &known[at] {
                 Known::Entry { mid, parts, .. } => {
-                    rendered_entry(&items[at], mid, parts, &modes[&at])?
+                    rendered_entry(&items[at], mid, parts, &modes[&at], epoch)?
                 }
                 Known::Results { results } => {
                     let (owner_mid, owner_mode) = match &known[at - 1] {
@@ -520,6 +521,7 @@ fn rendered_entry(
     mid: &str,
     known: &[Option<String>],
     mode: &Mode<'_>,
+    epoch: u32,
 ) -> Result<Option<Value>, Failed> {
     let Mode::Kept { parts, dropped } = mode else {
         return Ok(Some(item.clone()));
@@ -544,7 +546,7 @@ fn rendered_entry(
         match parts.get(id.as_str()) {
             None => kept.push(part.clone()),
             Some(plan_part) => kept.push(
-                rendered_part(part.clone(), plan_part, reply, &mut prefixed)
+                rendered_part(part.clone(), plan_part, reply, epoch, &mut prefixed)
                     .map_err(|why| located(why, mid, plan_part))?,
             ),
         }
@@ -582,6 +584,7 @@ fn rendered_part(
     mut part: Value,
     plan_part: &PlanPart,
     reply: bool,
+    epoch: u32,
     prefixed: &mut HashSet<String>,
 ) -> Result<Value, String> {
     for replace in &plan_part.replace {
@@ -618,11 +621,11 @@ fn rendered_part(
         if part["thought"] != true && prefixed.insert(plan_part.id.clone()) {
             if let Some(text) = part["text"].as_str() {
                 let text = if reply {
-                    cortexkit_compaction_view::clean::clean_reply(text).text
+                    crate::neutral::views::numbered_reply(tag, text, epoch)
                 } else {
-                    text.to_owned()
+                    format!("{}{text}", tag_prefix(tag))
                 };
-                part["text"] = json!(format!("{}{text}", tag_prefix(tag)));
+                part["text"] = json!(text);
             }
         }
     }
@@ -1026,7 +1029,7 @@ impl super::Render for HistoryRender {
         // the view without that part's edits, and after a second failure without the view.
         let mut round = 0;
         let rendered = loop {
-            let failed = match render(items, &known, &unsent, &step.plan) {
+            let failed = match render(items, &known, &unsent, &step.plan, step.render_epoch) {
                 Ok(rendered) => break rendered,
                 Err(failed) => failed,
             };

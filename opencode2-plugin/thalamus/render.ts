@@ -80,6 +80,9 @@ export const RENDER_EPOCH_EFFORT_MARKERS = 5;
 // From this epoch on, OpenCode's own notes never go out (`withoutHostNotes`). A session
 // without a compaction plan leaves them out under every epoch (`leavesOutHostNotes`).
 export const RENDER_EPOCH_HOST_NOTES = 6;
+// From this epoch on, a reply that already starts with its number goes out byte for byte
+// as the model wrote it when cleaning would change only white space (`numberedReply`).
+export const RENDER_EPOCH_OWN_BYTES = 7;
 
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
 export type ResultPart = Omit<ToolResultPart, "result"> & { readonly result: ResultValue; readonly resultType?: "error" };
@@ -94,6 +97,19 @@ export type Traced = { message: Message; owner: string | null; ids: (string | nu
 type Clean = (text: string) => string;
 
 const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
+
+// A reply's text as a request shows it: its number, then the text cleaned of the numbers
+// the model echoed into it. The provider holds a reply's bytes from when the model wrote
+// them, so any other form ends the cached prefix there; a text the model already started
+// with the right number therefore stays as written unless cleaning removes more than white
+// space. The module has the same rule (`neutral::views::numbered_reply`).
+export function numberedReply(tag: number, written: string, clean: Clean, epoch: number): string {
+  const number = prefix(tag);
+  const cleaned = clean(written);
+  const own = number.trimEnd();
+  if (epoch >= RENDER_EPOCH_OWN_BYTES && written.startsWith(own) && written.slice(own.length).trim() === cleaned) return written;
+  return number + cleaned;
+}
 const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 // A view edit this request couldn't render: the message and contract part its `replace`
@@ -506,7 +522,7 @@ function renderMessage(
       }
       if (instruction.prefix && instruction.tag != null && rendered.type === "text" && !prefixed.has(id)) {
         prefixed.add(id);
-        rendered = { ...rendered, text: prefix(instruction.tag) + (assistant ? clean(rendered.text) : rendered.text) };
+        rendered = { ...rendered, text: assistant ? numberedReply(instruction.tag, rendered.text, clean, epoch) : prefix(instruction.tag) + rendered.text };
       }
       out.push(rendered);
     } catch (error) {
