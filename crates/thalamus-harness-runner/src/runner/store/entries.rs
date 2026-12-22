@@ -65,6 +65,15 @@ pub(crate) fn refusal(error: EntryError) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(error))
 }
 
+/// Whether `error` is [`Tx::entry_catalog`] saying that the history line holds no message
+/// yet.
+pub(crate) fn unknown_lineage(error: &rusqlite::Error) -> bool {
+    let rusqlite::Error::ToSqlConversionFailure(inner) = error else {
+        return false;
+    };
+    matches!(inner.downcast_ref(), Some(EntryError::UnknownLineage))
+}
+
 /// Codec-derived metadata travels separately from the original JSON string. The
 /// codec owns message/parts validation and canonical semantic/content digests.
 #[derive(Clone, Debug)]

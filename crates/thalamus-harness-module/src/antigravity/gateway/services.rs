@@ -112,6 +112,10 @@ pub trait PayerSink: Send + Sync {
     /// Record a finished, refused or cut physical upstream attempt. The sink must be
     /// callable even when the response is dropped before its first event is read.
     fn record(&self, row: Row);
+
+    /// The upstream answered a planner request in full, before the agent sees the end of
+    /// the answer: `row` is the request's billing row, which names the response.
+    fn answered(&self, _row: &Row, _times: AttemptTimes) {}
 }
 
 /// The session's compaction step for one planner request ([`Compaction::step`]).

@@ -25,6 +25,9 @@ pub enum Fill {
     /// The step's usage sums more than one run of its request; this is the prompt size of
     /// the run that answered.
     Answered(u64),
+    /// The host's row has no usage; this is the prompt size the runner saw the provider
+    /// report for the step's request.
+    Reported(u64),
     /// The step's usage sums more than one run of its request, and the answering run's
     /// prompt size isn't known: the step has no fill reading.
     Unmeasured,
@@ -42,7 +45,7 @@ impl StepFills {
             Fill::Usage => {
                 self.0.remove(mid);
             }
-            Fill::Answered(tokens) => {
+            Fill::Answered(tokens) | Fill::Reported(tokens) => {
                 self.0.insert(mid.to_owned(), Some(tokens));
             }
             Fill::Unmeasured => {

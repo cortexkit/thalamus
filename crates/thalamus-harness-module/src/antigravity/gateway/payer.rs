@@ -4,13 +4,16 @@ use hyper::HeaderMap;
 use serde_json::{json, Map, Value};
 use thalamus_harness_runner::payer::report::{kinds, names, Row, NO_COUNTS};
 
-use super::{Account, PayerSink, RequestClass, Session};
+use super::{services::AttemptTimes, Account, PayerSink, RequestClass, Session};
 
 pub(super) struct Attempt {
     payer: Arc<dyn PayerSink>,
     row: Row,
     usage: Map<String, Value>,
     not_sent: bool,
+    planner: bool,
+    started_at_ms: u64,
+    finished_at_ms: Option<u64>,
 }
 
 impl Attempt {
@@ -31,6 +34,9 @@ impl Attempt {
             payer,
             usage: Map::new(),
             not_sent: false,
+            planner: class == RequestClass::Planner,
+            started_at_ms: crate::now().0,
+            finished_at_ms: None,
             row: Row {
                 attempt_id: uuid::Uuid::new_v4().to_string(),
                 harness: "antigravity".into(),
@@ -83,6 +89,7 @@ impl Attempt {
         }
         if finish {
             self.row.outcome = Some(names::COMPLETED.into());
+            self.finished_at_ms = Some(crate::now().0);
         }
     }
 }
@@ -115,6 +122,13 @@ impl Drop for Attempt {
                 usage["reasoning_included_in_output"] = false.into();
             }
             self.row.usage_json = Some(usage.to_string());
+        }
+        if let Some(observed_at_ms) = self.finished_at_ms.filter(|_| self.planner) {
+            let times = AttemptTimes {
+                started_at_ms: self.started_at_ms,
+                observed_at_ms,
+            };
+            self.payer.answered(&self.row, times);
         }
         self.payer.record(self.row.clone());
     }

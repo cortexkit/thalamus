@@ -64,6 +64,7 @@ pub(crate) fn deps(
         host: Arc::downgrade(host),
     });
     let runner = Arc::downgrade(runner);
+    let host = Arc::downgrade(host);
     Ok(GatewayDeps {
         forward,
         render: Arc::new(HistoryRender::new(history)),
@@ -75,11 +76,11 @@ pub(crate) fn deps(
         }),
         vault,
         spend: Arc::new(RunnerPort(runner.clone())),
-        payer: Arc::new(RunnerPort(runner.clone())),
-        catalog: Arc::new(CatalogPort {
-            runner,
-            host: Arc::downgrade(host),
+        payer: Arc::new(PayerPort {
+            runner: runner.clone(),
+            host: host.clone(),
         }),
+        catalog: Arc::new(CatalogPort { runner, host }),
     })
 }
 
@@ -111,6 +112,11 @@ fn vault_ports(
 }
 
 struct RunnerPort(Weak<Runner>);
+
+struct PayerPort {
+    runner: Weak<Runner>,
+    host: Weak<super::host::AntigravityHost>,
+}
 
 /// Checks each model request against the catalog trust period its run was admitted in.
 struct CatalogPort {
@@ -348,9 +354,15 @@ impl SpendGate for RunnerPort {
     }
 }
 
-impl PayerSink for RunnerPort {
+impl PayerSink for PayerPort {
+    fn answered(&self, row: &crate::payer::report::Row, times: AttemptTimes) {
+        if let Some(host) = self.host.upgrade() {
+            host.record_answer(&row.session, row, times);
+        }
+    }
+
     fn record(&self, mut row: crate::payer::report::Row) {
-        let Some(runner) = self.0.upgrade() else {
+        let Some(runner) = self.runner.upgrade() else {
             return;
         };
         let Some(payer) = runner.payer() else { return };

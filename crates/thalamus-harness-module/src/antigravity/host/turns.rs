@@ -1,5 +1,5 @@
 use super::*;
-use crate::bridge::shim_v4::{Batch, EventBatch, Message, Step, StepFacts};
+use crate::bridge::shim_v4::{Batch, EventBatch, Message, Step};
 use cortexkit_role_llm_runner::live::tool_outcomes;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -8,7 +8,6 @@ use tokio::sync::{mpsc, Notify};
 
 const JOURNAL_WAIT: Duration = Duration::from_secs(30);
 const JOURNAL_POLL: Duration = Duration::from_millis(50);
-const TURN_WAIT: Duration = Duration::from_secs(30 * 60);
 const REFUSAL_CANCEL_WAIT: Duration = Duration::from_secs(2);
 /// The reason a run ends with when its prompt was kept from the agent because the agent
 /// didn't list the tools of the plan change due at the run's start.
@@ -256,24 +255,21 @@ impl AntigravityHost {
         turn: Arc<Turn>,
         mut refusal: TerminalRefusal,
     ) {
-        let result =
-            tokio::time::timeout(TURN_WAIT, self.watch_turn(&session, &turn, &mut refusal)).await;
-        // A disconnected or timed-out agent may never send the prompt reply. Do
-        // not wait for it before reconciling the journal on the existing end path.
+        // No limit on a turn's length: a tool call can run for hours. A turn ends with the
+        // agent's answer, its process, or a stop the sender asks for.
+        let result = self.watch_turn(&session, &turn, &mut refusal).await;
+        // A disconnected agent may never send the prompt reply. Do not wait for it before
+        // reconciling the journal on the existing end path.
         turn.hold_final_row.store(false, Ordering::Release);
         let error = refusal.as_ref().and_then(|signal| signal.borrow().clone());
-        let answered = matches!(&result, Ok(Ok(reply)) if matches!(reply["stopReason"].as_str(), Some("end_turn" | "cancelled")));
+        let answered = matches!(&result, Ok(reply) if matches!(reply["stopReason"].as_str(), Some("end_turn" | "cancelled")));
         let (mut ending, usage) = match result {
-            Ok(Ok(reply)) if reply["stopReason"] == "cancelled" => {
+            Ok(reply) if reply["stopReason"] == "cancelled" => {
                 (TurnEnding::Interrupted, reply_usage(&reply))
             }
-            Ok(Ok(reply)) => (TurnEnding::Completed, reply_usage(&reply)),
-            Ok(Err(error)) if error == acp::STDOUT_CLOSED => (TurnEnding::HostExited, None),
-            Ok(Err(error)) => (failed(&error), None),
-            Err(_) => (
-                failed("Antigravity turn exceeded the host wait limit"),
-                None,
-            ),
+            Ok(reply) => (TurnEnding::Completed, reply_usage(&reply)),
+            Err(error) if error == acp::STDOUT_CLOSED => (TurnEnding::HostExited, None),
+            Err(error) => (failed(&error), None),
         };
         if ending != TurnEnding::Completed && !(error.is_some() && answered) {
             // No later delivery may be written to a connection with a stopped or
@@ -527,6 +523,21 @@ impl AntigravityHost {
                         });
                     }
                 }
+                if body["kind"] == "model" && body["status"] == history::STEP_DONE {
+                    if let Some(facts) = session.answered_step(idx)? {
+                        let prompt = [facts.input_tokens, facts.cached_input_tokens];
+                        if prompt.iter().any(Option::is_some) {
+                            // Before the step is stored: the notice that tells the
+                            // compaction provider of it carries its prompt size.
+                            runner.request_answered(
+                                &session.reference,
+                                &facts.mid,
+                                prompt.into_iter().flatten().sum(),
+                            );
+                        }
+                        step_facts.push(facts);
+                    }
+                }
                 after = idx;
                 finished.push(body);
             }
@@ -655,6 +666,28 @@ async fn wait_for_refusal(refusal: &mut TerminalRefusal) {
         }
     }
     std::future::pending().await
+}
+
+impl Session {
+    /// What the gateway saw of the request that step `idx` stores the reply of, once.
+    /// `None` for a step whose request another module instance forwarded.
+    fn answered_step(&self, idx: i64) -> Result<Option<StepFacts>, crate::Error> {
+        if self.answers.lock().unwrap().is_empty() {
+            return Ok(None);
+        }
+        let Some(response) = self.journal.response_id(idx)? else {
+            return Ok(None);
+        };
+        let mut answers = self.answers.lock().unwrap();
+        Ok(answers
+            .iter()
+            .position(|(id, _)| *id == response)
+            .and_then(|at| answers.remove(at))
+            .map(|(_, facts)| StepFacts {
+                mid: history::mid(idx),
+                ..facts
+            }))
+    }
 }
 
 pub(super) fn digest(value: &Value) -> String {

@@ -1159,6 +1159,22 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // reports each planner request it forwards as the plan's newest step.
     groups::PLAN_VIEW,
     groups::TURN_END_WORD,
+    // A plan's model and effort hold from the next run on: the host starts the agent
+    // again on the new route, resuming the same conversation (`antigravity::host`).
+    groups::HEAD_SELECTION,
+    // Each model request whose reply the agent stored, with Google's own counts: the
+    // gateway sees the request, and the journal names the response its step came from.
+    groups::STEP_EVENTS,
+    // What the steps cost, summed per run and per session from the same counts.
+    groups::RUN_USAGE,
+    groups::SESSION_USAGE,
+    // An automatic message (a finished command, a worker's result) says it is one, whose
+    // words it carries, and whether compaction must keep it. The runner keeps the marks
+    // beside the send, so the agent has no part in them.
+    groups::MESSAGE_MARKS,
+    groups::NOTICE_WITH_SPEAKS_FOR,
+    groups::NOTICE_KEEP,
+    groups::CLIENT_MESSAGE_ID,
 ];
 
 pub const OPS_ANTIGRAVITY: &[&str] = &[
@@ -1420,6 +1436,7 @@ fn describe_antigravity_contract() -> cortexkit_role_llm_runner::describe::RoleD
     .with_harness_move(harness_moves())
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
+    .with_step_events(step_events::policy())
     .with_delivery_order_modes(vec!["idle_start".to_owned()])
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
 }

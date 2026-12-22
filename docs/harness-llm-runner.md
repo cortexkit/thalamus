@@ -59,14 +59,16 @@ Antigravity sessions declare much less. Their ops are `role.describe`,
 `structured_output`, `submit_streamed_siblings`, `queue`, `send_status`, `run_status`,
 `run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
 `transcript_reads`, `host_history`, `history_display`, `read_display_facts`,
-`call_identity`, `app_readers`, `session_change`, `plan_view`, `reply_method`, `serves`,
-`agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan names in `readers` (Chat Views,
+`call_identity`, `app_readers`, `session_change`, `plan_view`, `head_selection`,
+`step_events`, `run_usage`, `session_usage`, `message_marks`, `notice_with_speaks_for`,
+`notice_keep`, `client_message_id`, `reply_method`, `serves`, `agent-data/v1` and
+`harness_move`. With `app_readers`, the modules a plan names in `readers` (Chat Views,
 say) may read the session's head, its raw and display pages, a run's status and its
 subscription; any other module is refused `scope_owner_mismatch`, and a reader may not
 send. The only delivery mode is `idle_start`. `max_bytes` and
 `session_capabilities_from` are as above. Its `extensions` are `["harness.host_start"]`,
-which with `session.adopt` starts a head moved here. Antigravity declares no `retention`,
-`fork_idle_s`, `step_events` or `step_hooks`.
+which with `session.adopt` starts a head moved here. Its `step_events` are as above.
+Antigravity declares no `retention`, `fork_idle_s` or `step_hooks`.
 
 An Antigravity session takes a plan change (`session_change`) under the `immediately`
 rung only. Its `session.baseline` lists just that rung for tools and system text, and a
@@ -93,6 +95,11 @@ and conversation id stay the same:
   run ends `error` (`step_refused`, reason `plan_render_failed`).
 
 A change that keeps the system text and the tools leaves the request bytes as they were.
+
+A changed model or effort (`head_selection`) holds from the next run on: the module starts
+the agent's process again on the new model and resumes the same conversation. It refuses
+a model its Antigravity release doesn't serve, and an effort the model doesn't have.
+
 `session.plan_view` lists the plan's tools in the frozen plan's order, which is the order
 the agent declares them in, and names the newest planner request the gateway forwarded.
 Samples: [`thalamus-antigravity-plan-changes-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-plan-changes-v1/).
