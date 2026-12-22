@@ -590,10 +590,14 @@ impl super::Store {
     /// Hydrate a sparse selection in transcript order, without changing the caller's
     /// event order. Gaps are skipped by the run reader; an unusable page falls back to
     /// by-id reads, with the same intake-digest checks on every body served.
+    ///
+    /// `full_pages` asks the harness for whole pages, for a caller that reads on through
+    /// the session; without it a page holds little more than the messages wanted.
     pub(crate) async fn entries_runs_later<A>(
         &self,
         session_ref: &str,
         lineage: &str,
+        full_pages: bool,
         index: impl FnOnce(&Tx<'_>) -> rusqlite::Result<(A, Vec<Entry>)>,
     ) -> Result<(A, Vec<Entry>), super::Error> {
         let (first, found, read, previous) = self.snapshot(session_ref, |tx| {
@@ -612,7 +616,7 @@ impl super::Store {
         // Cache keys include the session, message, intake digest and cleaning rule, so
         // a later page can reuse verified bytes without borrowing another version.
         let read = read.map(|read| BodyRead {
-            full_pages: true,
+            full_pages,
             ..read.cached()
         });
         Ok((first, fill_run_bodies_later(found, read, previous).await?))

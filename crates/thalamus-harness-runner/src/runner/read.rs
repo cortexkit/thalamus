@@ -29,6 +29,8 @@ const PAGE_ENVELOPE_ROOM: usize = 64 * 1024;
 /// The most stored bytes of entry bodies a descriptors page reads from the harness in
 /// one batch, so a page of large entries is never held in memory whole.
 const DESCRIBED_BATCH_BYTES: usize = 16 * 1024 * 1024;
+/// A page that takes longer than this to build is logged with where the time went.
+const SLOW_PAGE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The ordinals of a descriptors page's next batch of entries, from `sizes` (each entry's
 /// stored size, in page order): the first, then as many more as fit
@@ -1587,6 +1589,9 @@ impl Runner {
         options: ReadOptions,
         mut display: Option<&mut super::history::DisplayRows<'_>>,
     ) -> Result<String, Refusal> {
+        let started = std::time::Instant::now();
+        // How long the page waited for message bodies the runner doesn't hold.
+        let mut bodies = std::time::Duration::ZERO;
         let head = self.store.last_cursor(session_ref)?;
         let catalog = self
             .store
@@ -1946,6 +1951,7 @@ impl Runner {
                 total += size;
             }
             if let (Some(&low), Some(&high)) = (planned.iter().min(), planned.iter().max()) {
+                let asked = std::time::Instant::now();
                 let page = self
                     .store
                     .entry_page_later(
@@ -1956,6 +1962,7 @@ impl Runner {
                         super::store::entries::MAX_ENTRY_BYTES,
                     )
                     .await?;
+                bodies += asked.elapsed();
                 prefetched.extend(
                     page.entries
                         .into_iter()
@@ -1976,10 +1983,12 @@ impl Runner {
                     // reaches one the last batch didn't hold.
                     if !prefetched.contains_key(&index) {
                         let batch = described_batch(sizes.get(position..).unwrap_or_default());
+                        let asked = std::time::Instant::now();
                         prefetched.extend(
                             self.page_entries_at(session_ref, &session.lineage, &batch)
                                 .await?,
                         );
+                        bodies += asked.elapsed();
                     }
                     match prefetched.remove(&index) {
                         Some(stored) => self.described(
@@ -2058,6 +2067,14 @@ impl Runner {
                 .len() as u64
                 + FRAME_HEADER;
             if framed <= FRAME_LIMIT {
+                let took = started.elapsed();
+                if took >= SLOW_PAGE {
+                    tracing::info!(target: "runner", session = %session_ref,
+                        messages = picked.len(), bytes = page.len(), media = ?media,
+                        elapsed_ms = took.as_millis() as u64,
+                        bodies_ms = bodies.as_millis() as u64,
+                        "a page of session messages was slow to build");
+                }
                 return Ok(page);
             }
             if picked.len() <= 1 {
@@ -2173,8 +2190,8 @@ impl Runner {
     }
 
     /// The entries at `ordinals` of `lineage` with their bodies, by ordinal: their index
-    /// rows in one snapshot, then the bodies the runner doesn't hold in one read from the
-    /// harness, with no store connection held while it answers.
+    /// rows in one snapshot, then the bodies the runner doesn't hold from the harness, in
+    /// runs of neighbouring messages, with no store connection held while it answers.
     async fn page_entries_at(
         &self,
         session_ref: &str,
@@ -2183,7 +2200,7 @@ impl Runner {
     ) -> Result<std::collections::HashMap<usize, super::store::entries::Entry>, Refusal> {
         let ((), found) = self
             .store
-            .entries_later(session_ref, false, |tx| {
+            .entries_runs_later(session_ref, lineage, false, |tx| {
                 Ok(((), tx.entry_indexes_at(lineage, ordinals)?))
             })
             .await?;
