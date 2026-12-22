@@ -272,7 +272,6 @@ pub(crate) mod output_refs;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod pause;
 // Payer records waiting for their row or for the payer store (`crate::payer`).
-pub mod failing_turns;
 pub mod payer_queue;
 pub(crate) mod projections;
 pub(crate) mod provider_notice_keys;
@@ -289,6 +288,7 @@ mod stopped_steps;
 /// field existed does.
 pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>, bool, bool);
 pub mod deferred_interrupts;
+pub mod failing_turns;
 pub(crate) mod report_acks;
 pub(crate) mod request_answers;
 pub(crate) mod restore_calls;
