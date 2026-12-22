@@ -371,6 +371,12 @@ async fn service_tier_examples_are_admitted_on_both_hosts() {
             f.runner.set_service_tier_for_test(true);
             let mut request = send("example", Some(json!(tier)));
             request["model"]["provider"] = json!(provider);
+            if tier.is_exact_only() {
+                // This runner offers no level that needs an exact match.
+                let refusal = f.call(&binding, "session.send", request).await.unwrap_err();
+                assert_eq!(refusal.message, "unsupported_tier", "{tier:?}");
+                continue;
+            }
             let reply = f
                 .call(&binding, "session.send", request.clone())
                 .await
