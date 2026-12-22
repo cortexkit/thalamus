@@ -193,8 +193,7 @@ async fn each_server_prepares_its_own_holder_and_credentials() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let executable = root.join("opencode");
-    fs::write(&executable, b"#!/bin/sh\ncase \"$1\" in\n--version) echo 'opencode v2.4.2';;\nauth) echo \"$*\" >> \"$XDG_DATA_HOME/login-args\";;\n*) exit 1;;\nesac\n").unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    thalamus_harness::test_support::write_executable(&executable, b"#!/bin/sh\ncase \"$1\" in\n--version) echo 'opencode v2.4.2';;\nauth) echo \"$*\" >> \"$XDG_DATA_HOME/login-args\";;\n*) exit 1;;\nesac\n".as_slice()).unwrap();
     let plugin = root.join("plugin");
     fs::create_dir(&plugin).unwrap();
     fs::write(plugin.join("index.ts"), b"export {}\n").unwrap();

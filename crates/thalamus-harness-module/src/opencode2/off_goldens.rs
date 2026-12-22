@@ -15,12 +15,11 @@ async fn off_mode_matches_the_legacy_heads_server_byte_for_byte() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let executable = root.join("opencode");
-    fs::write(
+    thalamus_harness::test_support::write_executable(
         &executable,
-        b"#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf 'opencode v2.4.2\\n'\n",
+        b"#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf 'opencode v2.4.2\\n'\n".as_slice(),
     )
     .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let plugin = root.join("plugin");
     fs::create_dir(&plugin).unwrap();
     fs::write(plugin.join("index.ts"), b"export {}\n").unwrap();

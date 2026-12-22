@@ -121,8 +121,11 @@ impl Rig {
     pub(crate) fn script(&self, name: &str, body: &str) -> PathBuf {
         let path = self.path(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        thalamus_harness::test_support::write_executable(
+            &path,
+            format!("#!/bin/sh\n{body}\n").as_bytes(),
+        )
+        .unwrap();
         path
     }
 

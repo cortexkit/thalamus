@@ -96,8 +96,7 @@ async fn an_executable_change_cannot_launch_when_the_database_copy_fails() {
     fs::write(plugin.join("index.js"), "export const plugin = () => {};\n").unwrap();
     // Only the isolated version probe is allowed to run before the backup succeeds.
     let marker = root.join("started-serve");
-    fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then\n echo 'opencode v{version}'\nelse\n touch '{}'\nfi\n", marker.display())).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    thalamus_harness::test_support::write_executable(&executable, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then\n echo 'opencode v{version}'\nelse\n touch '{}'\nfi\n", marker.display()).as_bytes()).unwrap();
     fs::write(&old_executable, b"old executable").unwrap();
     let (_, ledger) = crate::tests::open(&root.join("store.db"));
     let config = Config {

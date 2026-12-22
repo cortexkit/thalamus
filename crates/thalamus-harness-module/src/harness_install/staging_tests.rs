@@ -83,8 +83,7 @@ impl Rig {
         let package = job.create_stage().unwrap().join("package");
         fs::create_dir(&package).unwrap();
         let binary = package.join("claude");
-        fs::write(&binary, executable).unwrap();
-        fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
+        thalamus_harness::test_support::write_executable(&binary, executable).unwrap();
         job.record_placement(|| Ok(old.clone())).unwrap();
         job.publish_placement().unwrap();
         job.commit("1", OutgoingSelection::None, || Ok(old))

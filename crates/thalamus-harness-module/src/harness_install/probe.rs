@@ -275,12 +275,11 @@ mod tests {
 
     fn script(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("probe");
-        fs::write(
+        thalamus_harness::test_support::write_executable(
             &path,
-            format!("#!/bin/sh\necho \"$$\" > \"$HOME/pid\"\n{body}\n"),
+            format!("#!/bin/sh\necho \"$$\" > \"$HOME/pid\"\n{body}\n").as_bytes(),
         )
         .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
     }
 
