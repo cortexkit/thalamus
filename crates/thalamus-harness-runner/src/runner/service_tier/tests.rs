@@ -362,7 +362,7 @@ fn service_tier_payer_row_keeps_usage_members_flat() {
 }
 
 #[tokio::test]
-async fn service_tier_examples_are_admitted_on_both_hosts() {
+async fn service_tiers_a_host_applies_are_admitted_and_exact_only_ones_refused() {
     for (harness, provider) in [(host::OPENCODE2, "openai"), (host::PI, "openai")] {
         for tier in ServiceTier::ALL {
             let f = fixture_for(harness);
@@ -371,11 +371,18 @@ async fn service_tier_examples_are_admitted_on_both_hosts() {
             f.runner.set_service_tier_for_test(true);
             let mut request = send("example", Some(json!(tier)));
             request["model"]["provider"] = json!(provider);
-            let reply = f
-                .call(&binding, "session.send", request.clone())
-                .await
-                .unwrap();
+            let reply = f.call(&binding, "session.send", request.clone()).await;
             let reference = binding.session_ref().unwrap();
+            // No host applies the exact-only levels, so none is declared.
+            if tier.is_exact_only() {
+                assert_eq!(
+                    reply.unwrap_err().data.unwrap()["reason"],
+                    "unsupported_tier"
+                );
+                assert!(f.runner.session(&reference).unwrap().is_none());
+                continue;
+            }
+            let reply = reply.unwrap();
             let session = f.runner.session(&reference).unwrap().unwrap();
             let stored = f
                 .runner
