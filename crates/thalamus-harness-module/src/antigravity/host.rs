@@ -3,6 +3,7 @@
 mod moved;
 #[cfg(test)]
 mod result_limits_tests;
+mod resume;
 mod steers;
 #[cfg(all(test, target_os = "linux"))]
 mod tests_real;
@@ -95,6 +96,8 @@ struct Surface {
 
 struct Live {
     acp: acp::Connection,
+    /// Set once this module stops the agent: its end is then no surprise.
+    stopping: AtomicBool,
     process: AsyncMutex<Option<process::Process>>,
     gateway: Mutex<Option<GatewaySession>>,
     gate: Arc<tools::Gate>,
@@ -489,10 +492,13 @@ impl AntigravityHost {
                 return Err(error);
             }
         };
-        let journal = Arc::new(history::Journal::new(
-            history::path(&process::home(&folder), native),
-            decoder.clone(),
-        ));
+        let journal = Arc::new(
+            history::Journal::new(
+                history::path(&process::home(&folder), native),
+                decoder.clone(),
+            )
+            .leaving_out(self.left_out(reference)),
+        );
         let plan = crate::runner::store::transcript::digest(&json!(surface.tools));
         let lane = services.tools.lane.session(
             reference,
@@ -525,6 +531,7 @@ impl AntigravityHost {
             journal,
             Arc::new(Live {
                 acp,
+                stopping: AtomicBool::new(false),
                 process: AsyncMutex::new(Some(process)),
                 gateway: Mutex::new(registration),
                 gate,
@@ -774,6 +781,7 @@ impl Live {
     }
 
     async fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
         self.gate.end();
         self.gateway.lock().unwrap().take();
         self.acp.close().await;
@@ -995,7 +1003,7 @@ impl Host for AntigravityHost {
             executable,
             version,
             sha256,
-            ..
+            session,
         }) = content
         else {
             return Ok(Vec::new());
@@ -1016,7 +1024,10 @@ impl Host for AntigravityHost {
             .await??
             .1
         };
-        let journal = history::Journal::new(file.clone(), decoder);
+        let mut journal = history::Journal::new(file.clone(), decoder);
+        if let Some(reference) = self.reference_of(session) {
+            journal = journal.leaving_out(self.left_out(&reference));
+        }
         Ok(tokio::task::spawn_blocking(move || tools::refused_submits(&journal, start)).await??)
     }
 
@@ -1220,10 +1231,14 @@ impl Host for AntigravityHost {
             if native.is_some() {
                 // A steer an earlier module instance wrote to the agent may be in its history
                 // without a receipt that says so. It must land before the runner reads that
-                // history, and is never sent again.
-                if let Err(error) = self.land_stored_steers(id, &journal) {
+                // history, and is never sent again. The same holds for the prompt of a run
+                // that waits to be resumed.
+                let landed = self
+                    .land_stored_start(reference, id, &journal)
+                    .and_then(|()| self.land_stored_steers(id, &journal));
+                if let Err(error) = landed {
                     live.stop().await;
-                    return Err(refused(format!("its steers can't be settled: {error}")));
+                    return Err(refused(format!("its messages can't be settled: {error}")));
                 }
             }
             let session = Arc::new(Session {
@@ -1302,6 +1317,18 @@ impl Host for AntigravityHost {
             self.refuse_kept(&id, error);
         }
         started
+    }
+
+    /// Start the turn a restart cut again on the resumed agent ([`resume`]).
+    async fn restart_turn(
+        &self,
+        key: &str,
+        session: &SessionId,
+        trigger: &str,
+        original_delivery: Option<&str>,
+    ) -> Result<bool, &'static str> {
+        self.resume_turn(key, session, trigger, original_delivery)
+            .await
     }
 
     fn local_turn_ending(

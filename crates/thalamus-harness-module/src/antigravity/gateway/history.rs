@@ -63,7 +63,7 @@ pub enum Known {
 pub const NOTICE_PREFIX: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user";
 
 /// Whether `item` is the agent's own notice ([`NOTICE_PREFIX`]).
-fn is_notice(item: &Value) -> bool {
+pub(in crate::antigravity) fn is_notice(item: &Value) -> bool {
     item["role"] == "user"
         && parts(item)
             .first()
@@ -160,19 +160,32 @@ fn answered_call(step: &Step) -> Result<(&Value, &Value), String> {
     }
 }
 
+/// Whether the agent sends step `at` of `steps` to a model: a prompt, a tool's result, or a
+/// reply it finished. It never sends a reply that was stopped half way, unless a tool step
+/// answers a call of it.
+fn sent(steps: &[Step], at: usize) -> bool {
+    match steps[at].body["kind"].as_str() {
+        Some("prompt" | "tool") => true,
+        Some("model") => {
+            !super::super::history::unfinished_reply(&steps[at].body)
+                || steps
+                    .get(at + 1)
+                    .is_some_and(|next| next.body["kind"] == "tool")
+        }
+        _ => false,
+    }
+}
+
 /// Pair request items with stored steps. `steps` are the stored steps after those already
 /// paired, oldest first; each call takes them in order. Steps the agent never sends are
 /// passed over and listed, and the agent's notice takes none ([`Known::Notice`]). `Ok(None)`
 /// when `steps` end before every item is paired: the
 /// newest steps aren't stored yet.
 pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
-    let sent = |step: &&Step| {
-        matches!(
-            step.body["kind"].as_str(),
-            Some("prompt" | "model" | "tool")
-        )
-    };
-    let mut steps = all.iter().filter(sent).peekable();
+    let mut steps = (0..all.len())
+        .filter(|at| sent(all, *at))
+        .map(|at| &all[at])
+        .peekable();
     let mut known = Vec::with_capacity(items.len());
     for (at, item) in items.iter().enumerate() {
         if is_results(item) {
@@ -240,10 +253,9 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
         });
     }
     let through = known.iter().rev().find_map(Known::last_idx);
-    let unsent = all
-        .iter()
-        .filter(|step| !sent(step) && through.is_some_and(|through| step.idx < through))
-        .map(|step| super::super::history::mid(step.idx))
+    let unsent = (0..all.len())
+        .filter(|at| !sent(all, *at) && through.is_some_and(|through| all[*at].idx < through))
+        .map(|at| super::super::history::mid(all[at].idx))
         .collect();
     Ok(Some(Pairing { known, unsent }))
 }
@@ -986,6 +998,13 @@ impl super::Render for HistoryRender {
 
     async fn hold_for_steer(&self, session: &super::Session, body: &Value) -> bool {
         self.compaction.hold_for_steer(session, body).await
+    }
+
+    async fn left_out(
+        &self,
+        session: &super::Session,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        self.compaction.left_out(session).await
     }
 
     async fn forwarding(&self, session: &super::Session) -> Option<u64> {

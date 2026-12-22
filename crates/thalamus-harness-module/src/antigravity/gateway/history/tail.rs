@@ -1,6 +1,6 @@
 //! A long conversation reaches the planner as a suffix. Work back from the journal
 //! tip, then let the ordinary forward matcher verify every item against its step.
-use super::{is_notice, is_results, pair, parts, Known, Pairing, Step};
+use super::{is_notice, is_results, pair, parts, sent, Known, Pairing, Step};
 use crate::antigravity::history::{self, Journal};
 use serde_json::Value;
 
@@ -9,13 +9,6 @@ pub(super) fn digest(items: &[Value]) -> [u8; 32] {
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, items).expect("JSON values serialize");
     hash.finalize().into()
-}
-
-fn sent(step: &Step) -> bool {
-    matches!(
-        step.body["kind"].as_str(),
-        Some("prompt" | "model" | "tool")
-    )
 }
 
 /// A single request item may contain several separate tool steps.
@@ -44,7 +37,9 @@ pub(in crate::antigravity) fn read(journal: &Journal, slots: usize) -> Result<Ve
         for (idx, body) in rows {
             before = idx;
             let step = Step { idx, body };
-            count += usize::from(sent(&step));
+            // Read newest first, so the step after this one isn't its neighbour here. A
+            // reply that was stopped half way isn't counted: reading one step more is free.
+            count += usize::from(sent(std::slice::from_ref(&step), 0));
             steps.push(step);
         }
         if !full {
@@ -63,7 +58,7 @@ fn bounds(items: &[Value], steps: &[Step], cut: i64) -> Option<(usize, bool, i64
         .iter()
         .enumerate()
         .rev()
-        .filter(|(_, s)| sent(s))
+        .filter(|(at, _)| sent(steps, *at))
         .peekable();
     if stored
         .peek()
@@ -122,8 +117,13 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
     let Some((start, padding, newest)) = bounds(items, steps, cut) else {
         return Ok(None);
     };
+    // Steps a restart left behind are missing from `steps`. When it reaches back to the cut,
+    // a gap right after the cut can only be such steps.
     let first = &steps[start];
-    if first.idx > cut + 1 {
+    let only_left_out = start
+        .checked_sub(1)
+        .is_some_and(|before| steps[before].idx <= cut);
+    if first.idx > cut + 1 && !only_left_out {
         return Err("the agent left out steps after the applied cut".into());
     }
     let Some(mut found) = pair(&items[usize::from(padding)..], &steps[start..])? else {

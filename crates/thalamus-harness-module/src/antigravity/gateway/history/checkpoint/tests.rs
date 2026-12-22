@@ -108,9 +108,9 @@ fn an_answer_names_its_own_session_and_anchor() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(checkpoint_index("chat", &answer).unwrap(), 21);
-    assert!(checkpoint_index("different", &answer).is_err());
-    assert!(checkpoint_index("chat", "<CONTEXT_SUMMARY>arbitrary text</CONTEXT_SUMMARY>").is_err());
+    assert_eq!(anchor_index("chat", &answer).unwrap(), 20);
+    assert!(anchor_index("different", &answer).is_err());
+    assert!(anchor_index("chat", "<CONTEXT_SUMMARY>arbitrary text</CONTEXT_SUMMARY>").is_err());
     assert_ne!(
         marker("chat", 20, &json!({"stepDigest":"changed"})).unwrap(),
         answer

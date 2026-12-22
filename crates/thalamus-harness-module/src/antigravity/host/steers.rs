@@ -96,7 +96,7 @@ impl Steers {
     }
 
     /// Keep `steer` for this turn's next point; `false` once the turn takes no more.
-    fn keep(&self, steer: Kept) -> bool {
+    pub fn keep(&self, steer: Kept) -> bool {
         let mut state = self.state();
         if state.closed {
             return false;
@@ -235,11 +235,8 @@ fn follows_results(contents: &[Value], newest: impl FnOnce() -> bool) -> bool {
 /// Whether the newest step the agent sends to a model is a tool's result.
 fn newest_is_a_result(journal: &history::Journal) -> Result<bool, String> {
     Ok(journal
-        .newest(history::PAGE)?
-        .iter()
-        .rev()
-        .find(|(_, row)| matches!(row["kind"].as_str(), Some("prompt" | "model" | "tool")))
-        .is_some_and(|(_, row)| row["kind"] == "tool" && history::written(row)))
+        .newest_sent()?
+        .is_some_and(|(_, row)| row["kind"] == "tool" && history::written(&row)))
 }
 
 impl AntigravityHost {
@@ -285,16 +282,19 @@ impl AntigravityHost {
         true
     }
 
-    /// The model is about to read the steers written to the agent: their receipts say so
-    /// first. One whose step doesn't show in time is recorded as handed over, so that a
+    /// The model is about to read the turn's prompt and the steers written to the agent:
+    /// their receipts say so first. A steer whose step doesn't show in time is recorded as handed over, so that a
     /// crash never leads to its being sent again.
     async fn settle_before_request(&self, session: &Session, turn: &Turn) {
         let deadline = tokio::time::Instant::now() + STORED_WAIT;
-        while !turn.steers.landed() {
-            if let Err(error) = self.prove_steers(&session.journal, turn) {
-                tracing::debug!(target: "antigravity", %error, "a steer's stored step can't be read yet");
+        while !(turn.landed() && turn.steers.landed()) {
+            let proved = self
+                .prove_start(&session.journal, turn)
+                .and_then(|()| self.prove_steers(&session.journal, turn));
+            if let Err(error) = proved {
+                tracing::debug!(target: "antigravity", %error, "a message's stored step can't be read yet");
             }
-            if turn.steers.landed() {
+            if turn.landed() && turn.steers.landed() {
                 return;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -576,10 +576,71 @@ impl AntigravityHost {
         }]
     }
 
+    /// Land the prompt of the session's waiting run if the agent stored it under an agent or
+    /// a module that ended before it could say so. Nothing else is landed late: only a run
+    /// that waits to be resumed asks the journal whether the agent has its prompt.
+    pub(super) fn land_stored_start(
+        &self,
+        reference: &str,
+        native: Uuid,
+        journal: &history::Journal,
+    ) -> Result<(), crate::Error> {
+        let Some(runner) = self.runner() else {
+            return Ok(());
+        };
+        if !runner.waits_for_restart(reference)? {
+            return Ok(());
+        }
+        let session = SessionId(native.to_string());
+        let receipts = self
+            .ledger
+            .lock()
+            .map_err(|_| "receipt ledger unavailable")?
+            .session_receipts(&session)?;
+        for receipt in receipts {
+            let id = &receipt.request.delivery_id;
+            if !matches!(
+                receipt.state,
+                ReceiptState::HandedToHost | ReceiptState::OutcomeUnknown
+            ) || runner.delivery_place(reference, id)? != Some(DeliveryPlace::StartsRun)
+            {
+                continue;
+            }
+            let mut prompts = prompts_since(journal, receipt.accepted_at.0)?;
+            if let Some(at) = self.stored_prompt(&session, &prompts, &receipt) {
+                let (idx, _) = prompts.swap_remove(at);
+                tracing::info!(target: "antigravity", session = %native, step = idx,
+                    "the prompt of a cut run was stored before the restart");
+                self.land(id, idx)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Which of `prompts` is the stored step of `receipt`'s delivery: the first with its text
+    /// that the agent stored since it came and that is no other delivery's.
+    fn stored_prompt(
+        &self,
+        session: &SessionId,
+        prompts: &[(i64, Value)],
+        receipt: &Receipt,
+    ) -> Option<usize> {
+        prompts.iter().position(|(idx, row)| {
+            matches_prompt(row, &receipt.request.text)
+                && row["createdAt"]
+                    .as_u64()
+                    .is_some_and(|at| at >= receipt.accepted_at.0)
+                && self.ledger.lock().is_ok_and(|ledger| {
+                    ledger
+                        .unique_delivery_for_message(session, &history::mid(*idx))
+                        .is_ok_and(|owner| owner.is_none())
+                })
+        })
+    }
+
     /// Land the steers of session `native` still `accepted` whose prompts the agent stored
-    /// under an earlier module instance, which ended before it could say so. The prompt is
-    /// the first one with the steer's text that the agent stored since the steer came and
-    /// that is no other delivery's.
+    /// under an earlier module instance, which ended before it could say so
+    /// ([`Self::stored_prompt`]).
     pub(super) fn land_stored_steers(
         &self,
         native: Uuid,
@@ -600,33 +661,9 @@ impl AntigravityHost {
         let Some(since) = kept.iter().map(|receipt| receipt.accepted_at.0).min() else {
             return Ok(());
         };
-        let mut prompts = Vec::new();
-        let mut rows = journal.newest(history::PAGE)?;
-        rows.reverse();
-        while let Some(oldest) = rows.last().map(|(idx, _)| *idx) {
-            let reached = rows
-                .iter()
-                .any(|(_, row)| row["createdAt"].as_u64().is_some_and(|at| at < since));
-            prompts.extend(rows.into_iter().filter(|(_, row)| row["kind"] == "prompt"));
-            if reached {
-                break;
-            }
-            rows = journal.before(oldest, -1)?;
-        }
-        prompts.reverse();
+        let mut prompts = prompts_since(journal, since)?;
         for receipt in kept {
-            let stored = prompts.iter().position(|(idx, row)| {
-                matches_prompt(row, &receipt.request.text)
-                    && row["createdAt"]
-                        .as_u64()
-                        .is_some_and(|at| at >= receipt.accepted_at.0)
-                    && self.ledger.lock().is_ok_and(|ledger| {
-                        ledger
-                            .unique_delivery_for_message(&session, &history::mid(*idx))
-                            .is_ok_and(|owner| owner.is_none())
-                    })
-            });
-            if let Some(at) = stored {
+            if let Some(at) = self.stored_prompt(&session, &prompts, &receipt) {
                 let (idx, _) = prompts.remove(at);
                 tracing::info!(target: "antigravity", session = %native, step = idx,
                     "a steer the agent stored before the module stopped has landed");
@@ -636,6 +673,25 @@ impl AntigravityHost {
         }
         Ok(())
     }
+}
+
+/// The prompts the agent stored since `since`, oldest first, and maybe a few before it.
+fn prompts_since(journal: &history::Journal, since: u64) -> Result<Vec<(i64, Value)>, String> {
+    let mut prompts = Vec::new();
+    let mut rows = journal.newest(history::PAGE)?;
+    rows.reverse();
+    while let Some(oldest) = rows.last().map(|(idx, _)| *idx) {
+        let reached = rows
+            .iter()
+            .any(|(_, row)| row["createdAt"].as_u64().is_some_and(|at| at < since));
+        prompts.extend(rows.into_iter().filter(|(_, row)| row["kind"] == "prompt"));
+        if reached {
+            break;
+        }
+        rows = journal.before(oldest, -1)?;
+    }
+    prompts.reverse();
+    Ok(prompts)
 }
 
 /// A gate a test closes between a turn's native parts.

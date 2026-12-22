@@ -1046,17 +1046,39 @@ impl Tx<'_> {
                 "no harness store in this transaction".into(),
             ))
         })?;
-        if let Some(reader) = sources.open_reader(self.session_ref) {
-            return Ok(reader);
+        let reader = match sources.open_reader(self.session_ref) {
+            Some(reader) => reader,
+            None => {
+                let locator = self.content_locator()?.ok_or_else(|| {
+                    refusal(EntryError::ContentUnreadable(
+                        "no harness store recorded for the session".into(),
+                    ))
+                })?;
+                sources
+                    .reader(self.session_ref, &locator, self.host_text_rules()?)
+                    .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?
+            }
+        };
+        // Read again for every use: the reader stays open while a restart adds to them.
+        if reader.leaves_out() {
+            reader.leave_out(self.excluded_message_ids()?);
         }
-        let locator = self.content_locator()?.ok_or_else(|| {
-            refusal(EntryError::ContentUnreadable(
-                "no harness store recorded for the session".into(),
-            ))
-        })?;
-        sources
-            .reader(self.session_ref, &locator, self.host_text_rules()?)
-            .map_err(|error| refusal(EntryError::ContentUnreadable(error)))
+        Ok(reader)
+    }
+
+    /// The host messages a restart left behind, which the session never shows. Only the one
+    /// member is read: an agent's record holds its whole plan beside it.
+    pub(crate) fn excluded_message_ids(
+        &self,
+    ) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+        // A projection reads at least two members; the second only fills the array.
+        Ok(self
+            .session_projection::<(
+                Option<std::collections::BTreeSet<String>>,
+                serde::de::IgnoredAny,
+            )>(&["$.excluded_message_ids", "$.lineage"])?
+            .and_then(|(excluded, _)| excluded)
+            .unwrap_or_default())
     }
 
     /// The host-text rules version the session was recorded with when it was created

@@ -7,7 +7,8 @@ impl Runner {
     /// killed before the shutdown write commits, startup recovery records a crash instead.
     /// A run still waiting for its prompt to reach the host stays pending: the module's
     /// delivery ledger keeps that prompt queued across the restart, and the run starts
-    /// when it lands, or ends when the host gives the prompt up.
+    /// when it lands, or ends when the host gives the prompt up. A run whose prompt
+    /// Antigravity was given is sealed too ([`Runner::cut_before_start`]).
     pub async fn shutdown(&self) -> Result<(), Error> {
         self.fence_restart_triggers();
         let sealing = self.seal_shutdown_runs(None);
@@ -50,12 +51,15 @@ impl Runner {
             };
             self.observe_locked(&session_ref, &mut _guard).await;
             let now = self.now();
+            let unstarted = self.cut_before_start(&session_ref)?;
             self.store.write(&session_ref, |tx| {
                 // The current lineage's runs the host took, found by their summaries. Only
                 // a run being sealed is read with its calls, so the seal's budget isn't
                 // spent reading every run the session ever had.
                 for live in tx.live_runs::<RunRecord>()? {
-                    if live.state == "active" && !live.is_spend_paused() {
+                    if (live.state == "active" || unstarted.contains(&live.run_id))
+                        && !live.is_spend_paused()
+                    {
                         let Some(mut run) = tx.run::<RunRecord>(&live.run_id)? else { continue };
                         if self.resume_after_restart() {
                             self.seal_restart_cut(tx, &mut run, now, RUNNER_SHUTDOWN)?;

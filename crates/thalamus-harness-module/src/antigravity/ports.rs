@@ -424,6 +424,17 @@ impl Compaction for HistoryPort {
             .await
     }
 
+    async fn left_out(
+        &self,
+        session: &Session,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        self.runner
+            .upgrade()
+            .ok_or("the runner isn't attached")?
+            .excluded_host_messages(&session.session_ref)
+            .map_err(|error| error.to_string())
+    }
+
     async fn manages(&self, session: &Session) -> Result<bool, String> {
         let record = self
             .runner
@@ -537,29 +548,30 @@ impl Compaction for HistoryPort {
                 &mut contents,
                 cut,
                 |rows| {
-                    let last = rows.last().ok_or("missing checkpoint rows")?.0;
-                    let Some(tip) = runner
+                    let tip = runner
                         .newest_stored_entry(&reference)
                         .map_err(|e| e.to_string())?
-                    else {
-                        return Err("checkpoint has no indexed history".into());
-                    };
-                    let through = tip.ordinal.min(last as u64 + 1);
-                    let indexed = runner
-                        .stored_entries_before(&reference, Some(through + 1), rows.len())
-                        .map_err(|e| e.to_string())?;
-                    for (idx, body) in rows.iter().filter(|(idx, _)| *idx < through as i64) {
+                        .ok_or("checkpoint has no indexed history")?;
+                    let newest =
+                        super::history::index(&tip.mid).ok_or("the index has a non-step id")?;
+                    // The index numbers the steps readers see one after another. What a
+                    // restart left behind takes no number, so a step's number can be lower
+                    // than its place in the journal.
+                    let mut before = None;
+                    for (idx, body) in rows.iter().filter(|(idx, _)| *idx <= newest) {
                         let mid = super::history::mid(*idx);
-                        if !indexed.entries.iter().any(|e| {
-                            e.mid == mid
-                                && e.ordinal == *idx as u64 + 1
-                                && e.entry_digest
-                                    == crate::runner::store::harness_content::entry_digest(body)
-                        }) {
-                            return Err(format!(
-                                "the stored checkpoint step {mid} does not match the index"
-                            ));
-                        }
+                        let known = runner
+                            .stored_entry_by_mid(&reference, &mid)
+                            .map_err(|e| e.to_string())?
+                            .filter(|known| {
+                                before.is_none_or(|before| known.ordinal == before + 1)
+                                    && known.entry_digest
+                                        == crate::runner::store::harness_content::entry_digest(body)
+                            })
+                            .ok_or_else(|| {
+                                format!("the stored checkpoint step {mid} does not match the index")
+                            })?;
+                        before = Some(known.ordinal);
                     }
                     Ok(())
                 },

@@ -29,7 +29,13 @@ pub(super) struct Turn {
     pub id: DeliveryId,
     run_id: Option<String>,
     native: Uuid,
+    /// The run's own prompt.
     text: String,
+    /// The trigger that makes the agent go on with a turn a restart cut, when that is the
+    /// turn's first native prompt.
+    trigger: Option<String>,
+    /// The agent went away under the turn.
+    cut: AtomicBool,
     floor: i64,
     live: Arc<Live>,
     sent: Notify,
@@ -47,7 +53,30 @@ pub(super) struct Turn {
     landed_rows: Mutex<Vec<i64>>,
 }
 
+/// What a turn starts from.
+pub(super) struct Begin {
+    pub id: DeliveryId,
+    pub text: String,
+    pub trigger: Option<String>,
+    pub run: Option<crate::runner::RunRecord>,
+    pub model: RunModel,
+    pub floor: i64,
+    pub live: Arc<Live>,
+    /// Messages that waited for this turn before it started.
+    pub steers: Vec<steers::Kept>,
+}
+
 impl Turn {
+    /// Whether this turn goes on with a cut one, started by `trigger`.
+    pub fn resumes(&self, trigger: &str) -> bool {
+        self.trigger.as_deref() == Some(trigger)
+    }
+
+    /// Whether the agent went away under the turn.
+    pub fn cut(&self) -> bool {
+        self.cut.load(Ordering::Acquire)
+    }
+
     pub fn ending(&self) -> Option<TurnEnding> {
         self.outcome
             .lock()
@@ -76,6 +105,11 @@ impl Turn {
     /// Whether the agent was given `delivery` in this turn.
     pub fn carries(&self, delivery: &DeliveryId) -> bool {
         self.id == *delivery || self.steers.carries(delivery)
+    }
+
+    /// Whether the turn's own prompt has landed on its stored step.
+    pub fn landed(&self) -> bool {
+        self.landed.load(Ordering::Acquire)
     }
 
     /// The stored prompt step `idx` is a delivery of this turn that has landed.
@@ -183,17 +217,10 @@ impl AntigravityHost {
             .upgrade()
             .ok_or(DeliverError::TransportUnavailable)?;
         let runner = self.runner().ok_or(DeliverError::TransportUnavailable)?;
-        let model = if let Some(model) = &request.model {
-            model.clone()
-        } else {
-            session
-                .live
-                .lock()
-                .await
-                .as_ref()
-                .map(|live| live.model.clone())
-                .ok_or(DeliverError::NotAdmitted)?
-        };
+        let model = session
+            .model_of(&request)
+            .await
+            .ok_or(DeliverError::NotAdmitted)?;
         if !self.serves_provider(&model.provider) {
             return Err(DeliverError::NotAdmitted);
         }
@@ -243,16 +270,53 @@ impl AntigravityHost {
                 tracing::warn!(target:"antigravity", %error, "could not record the model bound to the turn");
             }
         }
+        host.begin(
+            &session,
+            &mut current,
+            Begin {
+                id,
+                text,
+                trigger: None,
+                run,
+                model,
+                floor,
+                live,
+                steers: Vec::new(),
+            },
+        );
+        Ok(receipt)
+    }
+
+    /// Make a turn the session's running one and drive it to its end.
+    pub(super) fn begin(
+        self: Arc<Self>,
+        session: &Arc<Session>,
+        current: &mut Option<Arc<Turn>>,
+        begin: Begin,
+    ) {
+        let Begin {
+            id,
+            text,
+            trigger,
+            run,
+            model,
+            floor,
+            live,
+            steers,
+        } = begin;
         let turn = Arc::new(Turn {
             id,
             run_id: run.as_ref().map(|run| run.run_id.clone()),
             native: session.native,
             text,
+            // The agent has the run's own prompt already when a trigger goes in its place.
+            landed: AtomicBool::new(trigger.is_some()),
+            trigger,
+            cut: AtomicBool::new(false),
             floor,
             live,
             sent: Notify::new(),
             interrupting: AtomicBool::new(false),
-            landed: AtomicBool::new(false),
             hold_final_row: AtomicBool::new(true),
             tool_mids: Mutex::default(),
             unsent: Mutex::default(),
@@ -260,6 +324,9 @@ impl AntigravityHost {
             steers: Default::default(),
             landed_rows: Mutex::default(),
         });
+        for steer in steers {
+            turn.steers.keep(steer);
+        }
         *current = Some(turn.clone());
         let refusal = turn.live.gateway.lock().unwrap().as_ref().map(|gateway| {
             let hold = run
@@ -269,9 +336,7 @@ impl AntigravityHost {
             gateway.bind(turn.run_id.as_deref().unwrap_or_default(), &model, hold)
         });
         turn.live.gate.start(floor);
-        drop(current);
-        tokio::spawn(host.drive(session, turn, refusal));
-        Ok(receipt)
+        tokio::spawn(self.drive(session.clone(), turn, refusal));
     }
 
     async fn drive(
@@ -294,8 +359,14 @@ impl AntigravityHost {
             Err(error) if error == acp::STDOUT_CLOSED => TurnEnding::HostExited,
             Err(error) => failed(&error),
         };
-        // From here on a steer isn't this turn's: the runner gives it a run of its own.
+        // From here on a steer isn't this turn's: the runner gives it a run of its own, or
+        // the turn that goes on after a cut takes it.
         turn.steers.close();
+        let cut = ending == TurnEnding::HostExited
+            && error.is_none()
+            && !turn.live.stopping.load(Ordering::Acquire)
+            && !turn.live.gate.submitted();
+        turn.cut.store(cut, Ordering::Release);
         if ending != TurnEnding::Completed && !(error.is_some() && answered) {
             // No later delivery may be written to a connection with a stopped or
             // unproven turn. Retire it and resume its session on the next send.
@@ -321,7 +392,19 @@ impl AntigravityHost {
         if let Err(error) = self.sync(&session).await {
             tracing::warn!(target:"antigravity", %error, "Antigravity could not index the end of a turn");
         }
-        if refused_unsent.is_none() && !turn.landed.load(Ordering::Acquire) {
+        if cut {
+            if let Err(error) = self.seal_cut(&session, &turn).await {
+                tracing::warn!(target:"antigravity", session = %session.reference, %error,
+                    "the turn Antigravity's exit cut could not be recorded as cut");
+            }
+        }
+        // The agent's journal says after a restart whether it has the prompt of a cut run.
+        let goes_on = self.runner().is_some_and(|runner| {
+            runner
+                .waits_for_restart(&session.reference)
+                .unwrap_or(false)
+        });
+        if refused_unsent.is_none() && !goes_on && !turn.landed.load(Ordering::Acquire) {
             if let Ok(mut ledger) = self.ledger.lock() {
                 // A failed or killed process may have sent a request before it
                 // committed the proof. Missing history doesn't prove non-delivery.
@@ -353,8 +436,9 @@ impl AntigravityHost {
             .await
             .map_err(|error| error.to_string())?;
         // A plan change due at this run's start goes on the agent before its prompt.
-        // One the agent doesn't take keeps the prompt from it: the run ends with why.
-        if let Some(runner) = self.runner() {
+        // One the agent doesn't take keeps the prompt from it: the run ends with why. A
+        // turn that goes on after a cut keeps the plan its run started with.
+        if let Some(runner) = self.runner().filter(|_| turn.trigger.is_none()) {
             if let Err(why) = self
                 .install_due_change(&runner, &session.reference, &turn.live)
                 .await
@@ -436,9 +520,13 @@ impl AntigravityHost {
     ) -> Result<(Value, bool), String> {
         let (send, mut updates) = mpsc::channel(128);
         let written = Notify::new();
+        let resume = turn
+            .trigger
+            .as_deref()
+            .map(crate::antigravity::resume::prompt);
         let (text, sent) = match steer {
             Some(steer) => (&steer.text, &written),
-            None => (&turn.text, &turn.sent),
+            None => (resume.as_ref().unwrap_or(&turn.text), &turn.sent),
         };
         let prompt = turn
             .live
@@ -510,13 +598,20 @@ impl AntigravityHost {
         else {
             return Ok(());
         };
+        let turn = session.turn.lock().unwrap().clone();
+        // While a cut run waits for its turn, the reply it was cut in is still the newest
+        // step. No turn runs now, so an unfinished reply can be no other.
+        if turn.as_ref().is_none_or(|turn| turn.ending().is_some())
+            && runner.waits_for_restart(&session.reference)?
+        {
+            self.leave_out_cut_reply(session, &runner).await?;
+        }
         let mark = runner.dispatch_mark();
         let tip = runner.newest_stored_entry(&session.reference)?;
         let mut after = match tip.as_ref() {
             Some(tip) => history::index(&tip.mid).ok_or("Antigravity index has a non-step id")?,
             None => -1,
         };
-        let turn = session.turn.lock().unwrap().clone();
         if let Some(turn) = turn.as_ref() {
             if !turn.landed.load(Ordering::Acquire) {
                 self.prove_delivery(&session.journal, turn)?;
@@ -585,6 +680,10 @@ impl AntigravityHost {
                         break;
                     }
                     if body["kind"] == "model" && !history::written(&body) {
+                        break;
+                    }
+                    // A reply the agent's exit cut is left out, not indexed.
+                    if turn.cut() && history::unfinished_reply(&body) {
                         break;
                     }
                     // The agent can seal the final reply before ACP sends its last
@@ -687,6 +786,22 @@ impl AntigravityHost {
             return Ok(());
         }
         self.land_start(turn, *idx)
+    }
+
+    /// Land the turn's own prompt once its step is stored, as the agent asks for a model
+    /// step with it. A restart then finds a run that has started, whatever came of the
+    /// request.
+    pub(super) fn prove_start(
+        &self,
+        journal: &history::Journal,
+        turn: &Turn,
+    ) -> Result<(), crate::Error> {
+        match journal.page(turn.floor)?.first() {
+            Some((idx, row)) if !turn.landed() && matches_prompt(row, &turn.text) => {
+                self.land_start(turn, *idx)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn refusal_landing(

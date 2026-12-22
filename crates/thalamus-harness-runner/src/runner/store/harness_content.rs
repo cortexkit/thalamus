@@ -118,6 +118,13 @@ impl crate::runner::Runner {
 
 /// Reads one session's messages from its harness's store.
 pub trait HarnessContent: Send + Sync {
+    /// Whether the harness's store holds messages a restart left behind (the session
+    /// record's `excluded_message_ids`) that this reader has to leave out itself.
+    fn leaves_out(&self) -> bool {
+        false
+    }
+    /// What to leave out from now on, given before each use of a reader that asks for it.
+    fn leave_out(&self, _excluded: std::collections::BTreeSet<String>) {}
     /// Whether a body miss would contact the running host rather than read a local
     /// immutable/cache or read-only file source.
     fn requires_live_host(&self) -> bool {

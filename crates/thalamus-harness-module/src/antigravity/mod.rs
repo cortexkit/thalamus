@@ -10,6 +10,7 @@ pub mod hook;
 pub(crate) mod host;
 pub(crate) mod ports;
 mod process;
+mod resume;
 mod route;
 pub(crate) use route::served;
 mod steps;

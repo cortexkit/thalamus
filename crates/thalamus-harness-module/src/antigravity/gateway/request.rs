@@ -65,6 +65,15 @@ pub trait Render: Send + Sync {
         false
     }
 
+    /// What a restart left behind in the session, by the ids of its triggers: the prompts
+    /// that made the agent go on with a cut turn, which no request may carry.
+    async fn left_out(
+        &self,
+        _session: &Session,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(Default::default())
+    }
+
     /// A planner request is about to be forwarded upstream. Return its plan generation
     /// so a late response cannot report tool order for a newer plan.
     async fn forwarding(&self, _session: &Session) -> Option<u64> {

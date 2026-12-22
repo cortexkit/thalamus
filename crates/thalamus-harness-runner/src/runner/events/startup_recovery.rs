@@ -203,9 +203,12 @@ impl Runner {
             return Ok(());
         }
         if self.resume_after_restart() {
-            if session.harness == crate::runner::host::CLAUDE_CODE {
-                // This host sends its requests through a gateway that died with the old
-                // module. Unlike a held host, its in-flight request cannot survive.
+            if matches!(
+                session.harness.as_str(),
+                crate::runner::host::CLAUDE_CODE | crate::runner::host::ANTIGRAVITY
+            ) {
+                // These hosts send their requests through a gateway that died with the old
+                // module. Unlike a held host's, a request in flight cannot survive.
                 self.seal_session_restart_locked(session_ref, RUNNER_CRASH)?;
             }
             self.settle_restart_wait(session_ref, session.relaunch_failure.as_deref())?;

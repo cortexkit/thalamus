@@ -10,7 +10,13 @@ use tokio::sync::Mutex;
 
 const STARTUP: Duration = Duration::from_secs(30);
 const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// The agent is gone: its connection closed, or the process that serves the session ended
+/// under it.
 pub(super) const STDOUT_CLOSED: &str = "Antigravity ACP stdout closed";
+/// What the agent's front process answers a prompt with when the process that serves the
+/// session ended (measured on 1.5.29 and 1.6.1).
+const SESSION_PROCESS_EXITED: &str =
+    "The Antigravity process serving this session exited unexpectedly";
 
 pub(super) enum Auth<'a> {
     Gateway {
@@ -51,11 +57,13 @@ impl Connection {
         bytes.push(b'\n');
         let mut guard = self.stdin.lock().await;
         let stdin = guard.as_mut().ok_or("Antigravity ACP input is closed")?;
-        stdin
-            .write_all(&bytes)
-            .await
-            .map_err(|error| error.to_string())?;
-        stdin.flush().await.map_err(|error| error.to_string())
+        // An agent that went away reads nothing any more.
+        let failed = |error: std::io::Error| match error.kind() {
+            std::io::ErrorKind::BrokenPipe => STDOUT_CLOSED.to_owned(),
+            _ => error.to_string(),
+        };
+        stdin.write_all(&bytes).await.map_err(failed)?;
+        stdin.flush().await.map_err(failed)
     }
 
     pub async fn open(
@@ -218,6 +226,9 @@ impl Connection {
             }
             if let Some(result) = message.get_mut("result") {
                 return Ok(result.take());
+            }
+            if message["error"]["message"] == SESSION_PROCESS_EXITED {
+                return Err(STDOUT_CLOSED.into());
             }
             // Do not surface remote error text: some sign-in failures can include headers.
             let code = message["error"]["code"].as_i64().unwrap_or(-32603);

@@ -143,6 +143,14 @@ pub trait Compaction: Send + Sync {
         false
     }
 
+    /// See [`super::Render::left_out`].
+    async fn left_out(
+        &self,
+        _session: &Session,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(Default::default())
+    }
+
     /// Whether the session's plan names a compaction provider.
     async fn manages(&self, session: &Session) -> Result<bool, String>;
     /// Save the session's stored steps up to and including step `through`, which the agent

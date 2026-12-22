@@ -347,24 +347,90 @@ impl Runner {
         } else if looped {
             end(tx, run, now, "interrupted", Some(LOOP))
         } else {
-            run.state = "active".into();
+            // A run whose prompt the host had but never reported stored is still to start:
+            // it starts when that prompt lands, in the resumed turn.
+            if run.state != "pending" {
+                run.state = "active".into();
+            }
             tx.put_run(&run.run_id, run)
         }
+    }
+
+    /// The runs of `session` a restart cuts although they still read `pending`: the host was
+    /// given the run's prompt and hadn't reported it stored. Only Antigravity's are, because
+    /// its host tells from the agent's own journal, after the restart, whether the agent has
+    /// the prompt. Every other host's pending run keeps to its delivery receipt.
+    pub(super) fn cut_before_start(
+        &self,
+        session_ref: &str,
+    ) -> Result<std::collections::BTreeSet<String>, Error> {
+        if !self.resume_after_restart() {
+            return Ok(Default::default());
+        }
+        let pending = self.store.snapshot(session_ref, |tx| {
+            if tx
+                .session::<SessionRecord>()?
+                .is_none_or(|session| session.harness != super::host::ANTIGRAVITY)
+            {
+                return Ok(Vec::new());
+            }
+            let mut pending = Vec::new();
+            for run in tx.live_runs::<RunRecord>()? {
+                if run.state != "pending" {
+                    continue;
+                }
+                if let Some(send) = tx.send::<SendRecord>(&run.send_id)? {
+                    pending.push((run.run_id, send.delivery_id));
+                }
+            }
+            Ok(pending)
+        })?;
+        let mut cut = std::collections::BTreeSet::new();
+        for (run, delivery) in pending {
+            let had = self
+                .receipts
+                .record(&thalamus_harness::contract::DeliveryId(delivery))?
+                .is_some_and(|receipt| {
+                    use thalamus_harness::ledger::ReceiptState;
+                    matches!(
+                        receipt.state,
+                        ReceiptState::HandedToHost
+                            | ReceiptState::OutcomeUnknown
+                            | ReceiptState::Landed { .. }
+                    )
+                });
+            if had {
+                cut.insert(run);
+            }
+        }
+        Ok(cut)
     }
 
     pub(super) fn publish_restart_wait(&self, session_ref: &str) -> Result<(), Error> {
         if !self.resume_after_restart() {
             return Ok(());
         }
-        let wait = self.store.snapshot(session_ref, |tx| {
-            Ok(tx
+        let (wait, names_steps) = self.store.snapshot(session_ref, |tx| {
+            let wait = tx
                 .live_runs::<RunRecord>()?
                 .iter()
                 .filter(|run| run.is_waiting_for_restart())
-                .find_map(RunRecord::restart_wait))
+                .find_map(RunRecord::restart_wait);
+            // Antigravity names a message by its place in the agent's journal, and another
+            // message can take the place of a reply that was never stored. Its host leaves out
+            // the cut reply itself, once it has found it stored.
+            let names_steps = wait.is_some()
+                && tx
+                    .session::<SessionRecord>()?
+                    .is_some_and(|session| session.harness == super::host::ANTIGRAVITY);
+            Ok((wait, names_steps))
         })?;
         if wait.is_some() {
-            let cut_ids = self.restart_display_ids(session_ref);
+            let cut_ids = if names_steps {
+                Vec::new()
+            } else {
+                self.restart_display_ids(session_ref)
+            };
             if !cut_ids.is_empty() {
                 self.store.write(session_ref, |tx| {
                     let Some(mut session) = tx.session::<SessionRecord>()? else {
@@ -418,9 +484,10 @@ impl Runner {
         reason: &str,
     ) -> Result<(), Error> {
         let now = self.now();
+        let unstarted = self.cut_before_start(reference)?;
         self.store.write(reference, |tx| {
             for run in tx.live_runs::<RunRecord>()? {
-                if run.state != "active" {
+                if run.state != "active" && !unstarted.contains(&run.run_id) {
                     continue;
                 }
                 let Some(mut run) = tx.run::<RunRecord>(&run.run_id)? else {
@@ -529,6 +596,65 @@ impl Runner {
             }
             Ok(false)
         })
+    }
+
+    /// The run of the session that waits to be resumed after a restart.
+    pub fn waiting_run(&self, reference: &str) -> Result<Option<RunRecord>, Error> {
+        if !self.resume_after_restart() {
+            return Ok(None);
+        }
+        self.store.snapshot(reference, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .find(RunRecord::is_waiting_for_restart))
+        })
+    }
+
+    /// The host found calls of the cut step that its own history holds no result for, after
+    /// the runner had let the run resume: end the run, naming them. The model can't be asked
+    /// again with a call that may have run and no word of how it went.
+    pub async fn end_restart_unanswered(
+        &self,
+        reference: &str,
+        trigger: &str,
+        calls: Vec<String>,
+    ) -> Result<(), Error> {
+        let _guard = self.lock(reference).await;
+        let ended = self.store.write(reference, |tx| {
+            for run in tx.live_runs::<RunRecord>()? {
+                let named = run.restart.as_ref().is_some_and(|restart| {
+                    restart.awaits_restart() && restart.trigger.as_deref() == Some(trigger)
+                });
+                let Some(mut run) = named
+                    .then(|| tx.run::<RunRecord>(&run.run_id))
+                    .transpose()?
+                    .flatten()
+                else {
+                    continue;
+                };
+                if let Some(restart) = &mut run.restart {
+                    let known = &mut restart.indeterminate_tool_calls;
+                    known.extend(calls.iter().cloned());
+                    known.sort();
+                    known.dedup();
+                }
+                end(
+                    tx,
+                    &mut run,
+                    self.now(),
+                    "interrupted",
+                    Some(super::HOST_EXITED),
+                )?;
+                return Ok(true);
+            }
+            Ok(false)
+        })?;
+        if ended {
+            self.publish_wait_status(reference, None);
+            self.wake.notify_one();
+        }
+        Ok(())
     }
 
     pub fn restart_trigger_pending(&self, reference: &str, trigger: &str) -> Result<bool, Error> {
@@ -649,7 +775,12 @@ impl Runner {
                     restart.arm_spend_grant();
                 }
                 tx.put_run_state(&run.run_id, &run)?;
-                if session.harness == crate::runner::host::OPENCODE2 {
+                // These hosts store the trigger as a message of the session: it is left out
+                // of everything the session shows from before it is written.
+                if matches!(
+                    session.harness.as_str(),
+                    super::host::OPENCODE2 | super::host::ANTIGRAVITY
+                ) {
                     let mut stored = tx
                         .session::<SessionRecord>()?
                         .ok_or(rusqlite::Error::InvalidQuery)?;
@@ -693,23 +824,34 @@ impl Runner {
             Ok(false) => return Ok(true),
             Ok(true) if awaiting_step => return self.waits_for_restart(reference),
             Ok(true) => {
-                self.store.write(reference, |tx| {
+                let stopped = self.store.write(reference, |tx| {
                     let Some(mut run): Option<RunRecord> = tx.run_state(&run_id)? else {
-                        return Ok(());
+                        return Ok(false);
                     };
-                    if !run.terminal() {
-                        if let Some(restart) = run
-                            .restart
-                            .as_mut()
-                            .filter(|r| !r.is_spend() && r.trigger.as_deref() == Some(&trigger))
-                        {
-                            restart.resumed();
-                            tx.put_run_state(&run_id, &run)?;
-                        }
+                    if run.terminal() {
+                        return Ok(true);
                     }
-                    Ok(())
+                    if let Some(restart) = run
+                        .restart
+                        .as_mut()
+                        .filter(|r| !r.is_spend() && r.trigger.as_deref() == Some(&trigger))
+                    {
+                        restart.resumed();
+                        tx.put_run_state(&run_id, &run)?;
+                    }
+                    Ok(false)
                 })?;
                 self.publish_wait_status(reference, None);
+                if stopped {
+                    // The run was stopped while the host was starting its turn again. The
+                    // stop found no turn to end, so the turn is ended here.
+                    drop(guard.take());
+                    if let Err(error) = host.interrupt(&session.key, &native.id).await {
+                        tracing::warn!(target: "runner", session = %reference, run = %run_id, ?error,
+                            "a run stopped while it was being resumed could not be stopped on its host");
+                    }
+                    *guard = Some(self.lock(reference).await);
+                }
             }
             Err(reason) => {
                 self.settle_restart_wait(reference, Some(reason))?;
