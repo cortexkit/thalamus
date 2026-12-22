@@ -195,10 +195,47 @@ struct AntigravityDeployment {
     enabled: bool,
 }
 
+/// Paths in the deployment file, before disabled sections are filtered out for sessions.
+pub(crate) struct HarnessPaths {
+    pub claude_code: Option<PathBuf>,
+    pub antigravity: Option<PathBuf>,
+    pub opencode: Option<PathBuf>,
+    pub pi: Option<Option<PiProbePaths>>,
+}
+
+pub(crate) struct PiProbePaths {
+    pub entry: PathBuf,
+    pub node: PathBuf,
+}
+
+impl HarnessPaths {
+    pub(crate) fn read(path: &Path) -> Result<Self, FileProblem> {
+        let deployment = Deployment::read_with(path, Deployment::for_doctor)?;
+        Ok(Self {
+            claude_code: deployment.claude_code.map(|section| section.executable),
+            antigravity: deployment.antigravity.map(|section| section.executable),
+            opencode: deployment.opencode2.map(|section| section.executable),
+            pi: deployment.pi.map(|section| {
+                section.hosted_heads.map(|heads| PiProbePaths {
+                    entry: heads.pi,
+                    node: heads.node,
+                })
+            }),
+        })
+    }
+}
+
 impl Deployment {
     pub(crate) fn read(path: &Path) -> Result<Self, FileProblem> {
+        Self::read_with(path, Self::parse)
+    }
+
+    fn read_with(
+        path: &Path,
+        parse: impl FnOnce(&[u8]) -> Result<Self, Problem>,
+    ) -> Result<Self, FileProblem> {
         let result = match std::fs::read(path) {
-            Ok(bytes) => Self::parse(&bytes),
+            Ok(bytes) => parse(&bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(_) => Err(Problem::new("", "cannot read deployment file")),
         };

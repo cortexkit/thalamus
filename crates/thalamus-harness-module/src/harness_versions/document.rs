@@ -2,6 +2,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
     fmt,
+    sync::Arc,
 };
 
 use jiff::Timestamp;
@@ -15,12 +16,12 @@ pub const HARNESS_LIST_LEVEL: u64 = 1;
 
 /// A structurally valid document. Parsing does not establish signature authorization or
 /// sequence eligibility; the signed-list reader must check those before using it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Document {
     seq: u64,
     issued_at: Timestamp,
     valid_until: Timestamp,
-    harnesses: Harnesses,
+    harnesses: Arc<Harnesses>,
 }
 
 impl Document {
@@ -50,7 +51,7 @@ impl Document {
                 .valid_until
                 .parse()
                 .map_err(|why| format!("invalid list valid_until: {why}"))?,
-            harnesses: wire.harnesses,
+            harnesses: Arc::new(wire.harnesses),
         };
         document.check_current(now)?;
         for harness in [

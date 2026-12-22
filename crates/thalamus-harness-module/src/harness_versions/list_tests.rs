@@ -11,7 +11,7 @@ use super::{
     DefaultRefusal, Harness, Label, ListError, ListState,
 };
 
-pub(super) const BUNDLE: &[u8] =
+pub(crate) const BUNDLE: &[u8] =
     include_bytes!("../../tests/fixtures/harness-versions/bundled-envelope.json");
 pub(super) const BUNDLE_DIGEST: &str =
     "6e8c11c9fed44e41ecde8cd99d978f2e21022bc3e0ce6f5b457a233a1613a476";
@@ -78,15 +78,15 @@ pub(super) fn trust(purpose: &str, state: &str, cutoff: Option<(u64, &str)>) -> 
     .unwrap()
 }
 
-pub(super) fn active() -> VerifiedKeyList {
+pub(crate) fn active() -> VerifiedKeyList {
     trust("harness-versions", "active", None)
 }
 
-pub(super) fn now() -> Timestamp {
+pub(crate) fn now() -> Timestamp {
     "2040-01-01T00:00:00Z".parse().unwrap()
 }
 
-pub(super) fn expired() -> Timestamp {
+pub(crate) fn expired() -> Timestamp {
     "2040-01-02T00:00:00Z".parse().unwrap()
 }
 
