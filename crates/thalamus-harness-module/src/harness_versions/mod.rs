@@ -61,6 +61,6 @@ impl Label<'_> {
 }
 
 #[cfg(test)]
-mod list_tests;
+pub(crate) mod list_tests;
 #[cfg(test)]
 mod tests;

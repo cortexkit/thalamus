@@ -266,6 +266,10 @@ fn failed(source: Source, path: Option<PathBuf>, reason: String) -> Failure<'sta
     }
 }
 
+pub(crate) fn check_explicit(data_root: &Path, path: &Path) -> Result<(), String> {
+    external_file(&ManagedPaths::new(data_root), Source::Config, path).map(|_| ())
+}
+
 fn external_file(managed: &ManagedPaths, source: Source, path: &Path) -> Result<bool, String> {
     let config = source == Source::Config;
     if !path.is_absolute() {

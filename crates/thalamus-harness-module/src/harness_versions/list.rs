@@ -165,6 +165,15 @@ impl ListState {
             .update_available(harness, platform, probed, now)
     }
 
+    /// Keep a validated document while doing async work without holding the list lock.
+    pub(crate) fn snapshot(
+        &self,
+        trust: Option<&VerifiedKeyList>,
+        now: Timestamp,
+    ) -> Option<Document> {
+        self.current(trust, now).ok().flatten().cloned()
+    }
+
     fn current(
         &self,
         trust: Option<&VerifiedKeyList>,

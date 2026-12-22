@@ -28,6 +28,7 @@ pub use job::InstallTarget;
 #[cfg(test)]
 use job::{InstallJob, OutgoingSelection};
 pub use platform::ArtifactPlatform;
+pub(crate) use probe::status_reported as reported;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
