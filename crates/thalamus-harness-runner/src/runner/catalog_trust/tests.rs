@@ -40,7 +40,7 @@ async fn finished_first_turn(f: &Fixture) -> String {
 }
 
 /// The published answers for each case (llm-runner §14.8), copied from
-/// `cortexkit-role-llm-runner` 0.10.52.
+/// `cortexkit-role-llm-runner` 0.10.54.
 fn vectors() -> Value {
     let bytes = include_bytes!("test-vectors/catalog-withdrawn.json");
     let sum = format!(
@@ -383,6 +383,15 @@ async fn a_run_keeps_its_period_and_ends_with_the_refusals_cause() {
             published_case(case),
             &answers(&f, "first", &run).await,
         );
+        // Sample replies for the modules that read a head.
+        if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
+            let head = f.call(&owner, "session.head", json!({})).await.unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("{reason}.session-head.json")),
+                serde_json::to_vec(&head).unwrap(),
+            )
+            .unwrap();
+        }
     }
 }
 
