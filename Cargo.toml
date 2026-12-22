@@ -1,6 +1,5 @@
 [workspace]
 resolver = "2"
-exclude = ["private-fusiform"]
 members = ["crates/thalamus-harness", "crates/thalamus-host-supervisor", "crates/thalamus-harness-module", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-harness-runner", "crates/thalamus-harness-support", "crates/thalamus-high-water", "crates/thalamus-holder"]
 
 # This workspace builds `ck-thalamus-harness`, the CortexKit runner for OpenCode 2, Pi and Claude Code.
@@ -82,7 +81,7 @@ cortexkit-role-agent-data = "0.4.2"
 # it assigns.
 cortexkit-role-llm-runner = "=0.10.52"
 cortexkit-role-budget = "=0.1.4"
-fusiform-protocol = { path = "private-fusiform" }
+fusiform-protocol = "=0.110.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"
 # The host step keys Astrocyte records (`pi_step_ref`, `claude_code_step_ref`). Step

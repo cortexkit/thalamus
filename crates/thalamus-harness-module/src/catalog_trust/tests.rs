@@ -287,6 +287,42 @@ async fn a_missing_file_leaves_the_decision_to_one_status_answer() {
     );
 }
 
+/// A trust id can lose its record: an older Model Catalog took over and serves none.
+#[tokio::test]
+async fn an_id_is_replaced_when_an_older_model_catalog_took_over() {
+    let root = tempfile::tempdir().unwrap();
+    let fusiform = Arc::<Fusiform>::default();
+    write_trust(root.path(), &verified(ID));
+    let (checker, _catalog) = start(root.path(), &fusiform);
+    assert_eq!(checker.check(&data(Some(ID))).await, Ok(()));
+    remove_file(root.path());
+    *fusiform.trust.lock().unwrap() = Some(None);
+    checker.expire();
+    only_work_with_an_id_stops(&checker).await;
+}
+
+/// Or Model Catalog's store was reset, so it waits for a first release again.
+#[tokio::test]
+async fn an_id_is_replaced_when_a_first_release_is_pending_again() {
+    let root = tempfile::tempdir().unwrap();
+    write_trust(root.path(), &verified(ID));
+    let (checker, _catalog) = start(root.path(), &Arc::default());
+    assert_eq!(checker.check(&data(Some(ID))).await, Ok(()));
+    let pending = trust(CatalogTrustState::FirstReleasePending, OTHER, 1);
+    write_trust(root.path(), &pending);
+    checker.expire();
+    only_work_with_an_id_stops(&checker).await;
+}
+
+async fn only_work_with_an_id_stops(checker: &Checker) {
+    let refusal = checker.check(&data(Some(ID))).await.unwrap_err();
+    let error = refusal.run_error();
+    assert_eq!(error.provider_code, "catalog_withdrawn");
+    assert_eq!(error.cause.as_deref(), Some("model_list_replaced"));
+    assert_eq!(checker.check(&data(None)).await, Ok(()));
+    assert_eq!(checker.check(&Held::NoCatalogData).await, Ok(()));
+}
+
 /// Model Catalog's own answer stands in for a file that can't be read, as for a missing
 /// one.
 #[tokio::test]

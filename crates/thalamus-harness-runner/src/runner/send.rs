@@ -4709,6 +4709,12 @@ pub(super) fn reply_for(
         if run.is_some() {
             reply = reply.with_run_id(&send.run_id);
         }
+        // The contract's answer for this reason names the submission too.
+        if not_delivered.reason == cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN
+            && names_submission(harness)
+        {
+            reply = reply.with_submission_id(Runner::submission_id(send));
+        }
         if send.first {
             reply = reply.with_baseline(baseline.clone());
         }

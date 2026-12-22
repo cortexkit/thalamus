@@ -1225,7 +1225,7 @@ pub(crate) mod tests {
     #[test]
     fn only_a_lost_trust_drains_a_held_program() {
         type Change = fn(&std::path::Path);
-        let cases: [(&str, Change, Option<&str>); 5] = [
+        let cases: [(&str, Change, Option<&str>); 6] = [
             (
                 "same period",
                 |root| write_trust(root, &verified(&"a".repeat(32))),
@@ -1242,6 +1242,14 @@ pub(crate) mod tests {
                 Some("was withdrawn"),
             ),
             ("damaged", |root| write_file(root, b"{"), None),
+            (
+                "first release pending again",
+                |root| {
+                    let pending = fusiform_protocol::CatalogTrustState::FirstReleasePending;
+                    write_trust(root, &trust(pending, &"c".repeat(32), 1));
+                },
+                Some("no longer the trusted one"),
+            ),
             (
                 "an older model catalog",
                 |_| {},

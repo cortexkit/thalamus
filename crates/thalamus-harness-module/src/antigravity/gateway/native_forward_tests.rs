@@ -263,8 +263,7 @@ async fn a_withdrawn_catalog_sends_no_generation_to_any_host() {
     let (address, seen) = upstream(vec![models("MODEL_PLACEHOLDER_M534")]).await;
     let refusal = send_while(&forward(&[address]), &gemini_request(), false, false, 0)
         .await
-        .err()
-        .expect("the request was sent");
+        .expect_err("the request was sent");
     assert_eq!(refusal.code, "CATALOG_WITHDRAWN");
     assert_eq!(generations(&seen), 0);
 }
@@ -289,8 +288,7 @@ async fn a_catalog_withdrawn_while_the_first_host_fails_does_not_reach_the_next(
         1,
     )
     .await
-    .err()
-    .expect("the request reached the next host");
+    .expect_err("the request reached the next host");
     assert_eq!(refusal.code, "CATALOG_WITHDRAWN");
     assert_eq!((generations(&failed), generations(&fallback)), (1, 0));
 }

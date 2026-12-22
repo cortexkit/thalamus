@@ -706,13 +706,19 @@ mod tests {
         let started = Started::on(root, &Served::under(&id("a")));
         let launch = started.compat.launch_catalog().await.unwrap();
         assert_eq!(launch.paths, Some(saved));
-        let mut env = std::collections::BTreeMap::new();
+        let chosen = || {
+            [FILE_ENV, ID_ENV]
+                .map(|name| (name.to_owned(), "chosen".to_owned()))
+                .into()
+        };
+        let mut env = chosen();
         launch.apply_trust(&mut env);
         assert_eq!(env, Default::default());
 
         started.write(&trust(FirstReleasePending, &id("c"), 0));
         let launch = started.compat.launch_catalog().await.unwrap();
         assert_eq!(launch.paths, None);
+        let mut env = chosen();
         launch.apply_trust(&mut env);
         assert_eq!(env.into_keys().collect::<Vec<_>>(), [FILE_ENV]);
     }

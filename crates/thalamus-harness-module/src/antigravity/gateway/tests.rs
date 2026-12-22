@@ -1047,7 +1047,7 @@ async fn a_withdrawn_catalog_stops_the_first_send_and_a_retry() {
         assert_eq!(terminal.provider_code, "catalog_withdrawn");
         assert_eq!(
             terminal.message,
-            "The model list this agent was started with is no longer trusted, so nothing was sent."
+            "The model list was withdrawn. The next request was not sent."
         );
     }
 }

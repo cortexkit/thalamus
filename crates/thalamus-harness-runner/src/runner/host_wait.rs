@@ -322,6 +322,12 @@ impl Runner {
                     store::Retired::Now(notice) => notices.push(notice),
                     store::Retired::Nothing => {}
                 }
+                if refused.is_some() && !own_pending {
+                    // An ordered send gets its run when it starts one. This was the start,
+                    // so the run is there to say why it didn't happen.
+                    send.delivery = "queue".into();
+                    runs.push(super::events::pending_ordered_run(&session, send, None));
+                }
                 let mut events = Vec::new();
                 let mut changed = BTreeSet::new();
                 super::events::not_delivered(

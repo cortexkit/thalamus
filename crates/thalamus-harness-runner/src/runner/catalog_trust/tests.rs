@@ -133,7 +133,7 @@ async fn a_send_that_would_start_a_turn_is_refused_before_it_is_recorded() {
             .call(&owner, "session.send", send("hello", "first"))
             .await
             .unwrap();
-        assert_eq!(earlier["state"], "delivered", "{earlier}");
+        assert_eq!(earlier["state"], "finished", "{earlier}");
         refuse_turns(&f, None);
         f.call(&owner, "session.send", send("again", "second"))
             .await
@@ -206,7 +206,7 @@ async fn answers(f: &Fixture, send_id: &str, run_id: &str) -> Value {
         "result": call("run.result", json!({"run_id": run_id})).await,
         "head": head["last_run_state"],
         "last_run_error": head["last_run_error"],
-        "subscribe": ended,
+        "subscribe": ended.clone(),
     })
 }
 
@@ -229,8 +229,14 @@ async fn a_queued_send_ends_undelivered_when_its_turn_is_due() {
             .unwrap();
         f.handover_finished(&reference).await;
         f.observe(&reference).await;
+        // One send has a run from the moment it is accepted, the other gets one when it
+        // starts.
         for id in ["second", "third"] {
-            f.call(&owner, "session.send", send(id, id)).await.unwrap();
+            let mut queued = send(id, id);
+            if id == "second" {
+                queued["delivery"] = json!("queue");
+            }
+            f.call(&owner, "session.send", queued).await.unwrap();
         }
         refuse_turns(&f, Some(refusal));
         f.observe(&reference).await;
@@ -549,9 +555,9 @@ async fn a_run_that_waited_out_a_withdrawal_belongs_to_the_period_it_starts_in()
     *f.host.catalog_period.lock().unwrap() = Some(Held::Data(Some(first)));
     let reference = finished_first_turn(&f).await;
     *f.host.catalog_turn.lock().unwrap() = Some(TrustRefusal::Changed);
-    f.call(&owner(), "session.send", send("wait", "second"))
-        .await
-        .unwrap();
+    let mut queued = send("wait", "second");
+    queued["delivery"] = json!("queue");
+    f.call(&owner(), "session.send", queued).await.unwrap();
     f.handover_finished(&reference).await;
 
     *facts.id.lock().unwrap() = second.clone();
