@@ -8,7 +8,7 @@ use super::*;
 /// A pre-5.6 CLI can accept the model ID but substitute high for medium.
 /// Check the first request and the continuation after a real tool call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.354 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.354 or later in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_preserves_medium_on_both_56_models() {
     let rig = Rig::start("cc-medium-56").await;
     let _gateway = rig.through_gateway().await;

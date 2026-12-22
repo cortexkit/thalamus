@@ -373,7 +373,8 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     let claude_version = real_claude_version();
     assert!(matches!(
         claude_version,
-        "2.1.354"
+        "2.1.355"
+            | "2.1.354"
             | "2.1.353"
             | "2.1.352"
             | "2.1.351"
@@ -389,7 +390,13 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
             | "2.1.332"
     ));
     if app.is_some() {
-        assert_eq!(claude_version, crate::claude_code::process::PINNED_VERSION);
+        assert!(
+            matches!(
+                claude_version,
+                crate::claude_code::process::PINNED_VERSION | "2.1.354"
+            ),
+            "app moves need the default or rollback Claude Code, got {claude_version}"
+        );
     }
     let mc = Arc::new(super::super::test_providers::Mc::default());
     let mut rig = Rig::start_with("opencode-claude-move", Some(mc.clone())).await;
