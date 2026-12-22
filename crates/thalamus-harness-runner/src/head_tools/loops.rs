@@ -66,7 +66,19 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
-    pub(super) fn answered(mut self, result: &mut Value) {
+    #[cfg(test)]
+    fn answered(self, result: &mut Value) {
+        self.answered_within(result, |_| true);
+    }
+
+    /// Record the call's answer and add guidance to one that ends a third repetition.
+    /// Guidance is left out when `host_passes` refuses the longer answer: its host would
+    /// shorten the whole result again, and could remove the runner's own cut note.
+    pub(super) fn answered_within(
+        mut self,
+        result: &mut Value,
+        host_passes: impl FnOnce(&Value) -> bool,
+    ) {
         let call = self.call.take().expect("an unanswered ticket");
         let mut streak = self.streak.lock().unwrap();
         let serial = !streak.overlap;
@@ -82,16 +94,24 @@ impl Ticket {
         }
         streak.entries.push_back(Entry { call, answer });
         streak.previous_step = self.step.take();
-        match streak.matching_period(GUIDE_AT, None) {
-            Some(1) => add_guidance(result, &streak.entries.back().unwrap().call.name),
+        let period = streak.matching_period(GUIDE_AT, None);
+        if period.is_none() {
+            return;
+        }
+        let mut noted = result.clone();
+        match period {
+            Some(1) => add_guidance(&mut noted, &streak.entries.back().unwrap().call.name),
             Some(period) => append_guidance(
-                result,
+                &mut noted,
                 &format!(
                     "{GUIDANCE_PREFIX}You made the same {period} tool calls with the same arguments in the same order 3 times in a row, and got the same results. \
                      Repeating them is unlikely to help. Change your approach: use different arguments or another tool, or answer with what you have."
                 ),
             ),
             None => {}
+        }
+        if host_passes(&noted) {
+            *result = noted;
         }
     }
 }
@@ -307,6 +327,29 @@ mod tests {
             assert_eq!(answer.to_string(), raw.to_string());
         }
         assert!(start(&loops, "20", json!({})).is_err());
+    }
+
+    #[test]
+    fn tool_loop_guidance_is_left_out_when_the_host_would_shorten_the_result() {
+        let loops = ToolLoops::default();
+        let raw = json!({"outcome":"completed","result":"same"});
+        for n in 1..=4 {
+            let mut answer = raw.clone();
+            start(&loops, &n.to_string(), json!({}))
+                .unwrap()
+                .unwrap()
+                .answered_within(&mut answer, |noted| {
+                    assert_ne!(*noted, raw, "only a longer answer is checked");
+                    n == 4
+                });
+            // The repetition is still counted, so later guidance and the stop still come.
+            let expected = if n < 4 {
+                "same".into()
+            } else {
+                format!("same{NOTE}")
+            };
+            assert_eq!(answer["result"], expected, "call {n}");
+        }
     }
 
     #[test]

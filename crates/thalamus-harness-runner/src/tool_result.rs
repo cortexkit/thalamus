@@ -2,7 +2,7 @@ use cortexkit_role_llm_runner::tool_result_limit::{
     project_legacy_envelope, LegacyModelProjection,
 };
 use cortexkit_role_tool_provider::result::{
-    legacy_envelope_model_content, legacy_model_visible_bytes, NO_MODEL_FACING_CONTENT,
+    legacy_envelope_model_content, legacy_model_visible_bytes, ToolResult, NO_MODEL_FACING_CONTENT,
 };
 use serde_json::{json, Value};
 
@@ -10,14 +10,65 @@ use serde_json::{json, Value};
 /// caller keeps the complete reply, which a program reads and which a callback after a
 /// restart is matched against.
 pub(crate) fn for_host(mut answer: Value) -> Value {
-    if answer["result"]["outcome"] == "completed" {
-        if let Some(payload) = answer.get_mut("result").and_then(|o| o.get_mut("result")) {
-            if payload.is_object() {
-                *payload = envelope(payload);
-            }
-        }
+    if let Some(outcome) = answer.get_mut("result") {
+        project_outcome(outcome);
     }
     answer
+}
+
+/// Beside a completed `result` in a recorded outcome: the reply was negotiated as
+/// `tool-result/v1` and reads differently as a legacy reply ([`needs_format`]).
+pub(crate) const FORMAT: &str = "result_format";
+
+/// Reduce a completed outcome to the model's part of its reply, in place.
+pub(crate) fn project_outcome(outcome: &mut Value) {
+    if outcome["outcome"] != "completed" {
+        return;
+    }
+    let negotiated = outcome
+        .as_object_mut()
+        .and_then(|outcome| outcome.remove(FORMAT))
+        .is_some();
+    if let Some(payload) = outcome.get_mut("result").filter(|reply| reply.is_object()) {
+        *payload = negotiated
+            .then(|| negotiated_envelope(payload))
+            .flatten()
+            .unwrap_or_else(|| envelope(payload));
+    }
+}
+
+/// The model's part of a `tool-result/v1` reply. A part of a type this runner doesn't
+/// know stays in place: hosts leave it out, and a notice names its type.
+fn negotiated_envelope(payload: &Value) -> Option<Value> {
+    let typed: ToolResult = serde_json::from_value(payload.clone()).ok()?;
+    let mut reply = json!({"content":typed.content});
+    if typed.is_error == Some(true) {
+        reply["isError"] = json!(true);
+    }
+    Some(reply)
+}
+
+/// Whether a `tool-result/v1` reply must be recorded with its format, because the legacy
+/// rules would read it differently. They refuse a whole reply for one part of an unknown
+/// type, which `tool-result/v1` allows.
+pub(crate) fn needs_format(payload: &Value) -> bool {
+    negotiated_envelope(payload).is_some_and(|reply| reply != envelope(payload))
+}
+
+/// Whether a recorded outcome reaches the model as a failed result: its provider reported
+/// a failure, or the reply had nothing for the model and the fixed error took its place.
+pub(crate) fn reads_as_failed(outcome: &Value) -> bool {
+    if outcome["outcome"] != "completed" {
+        return true;
+    }
+    let payload = &outcome["result"];
+    if !payload.is_object() {
+        return false;
+    }
+    if outcome.get(FORMAT).is_some() {
+        return payload["isError"] == true;
+    }
+    failed(payload) || envelope(payload)["isError"] == true
 }
 
 /// The model's part of one reply envelope. A reply without usable `content` becomes a

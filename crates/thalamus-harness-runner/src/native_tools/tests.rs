@@ -1324,12 +1324,14 @@ async fn pushing_lane() -> (tempfile::TempDir, Arc<FakeAft>, Arc<Lane>, SessionH
     (root, provider, lane, session)
 }
 
-/// A request whose reply is lost may have run, so it is never sent again. A request the
-/// daemon refused `module_reloading` was never forwarded (llm-runner §14.5), so it is sent
-/// once more on a reopened route, and a second refusal stands.
+/// A request whose reply is lost may have run, so it is never sent again. Neither is one
+/// refused `module_reloading` with no mark that the refusal is the daemon's: the provider
+/// may have received it. A refusal the daemon marked as its own is sent once more, which
+/// `tool_result_dispatch_uses_the_frozen_catalog_and_the_bind_that_received_the_call`
+/// checks.
 #[tokio::test]
-async fn a_lost_reply_is_never_retried_and_module_reloading_is_retried_once() {
-    for (mode, expected, sent, opens) in [
+async fn a_lost_reply_and_an_unproven_reloading_refusal_are_never_retried() {
+    for (mode, expected) in [
         (
             6,
             Outcome::unknown_with_route_end(
@@ -1337,8 +1339,6 @@ async fn a_lost_reply_is_never_retried_and_module_reloading_is_retried_once() {
                 json!({"cause": "transport"}),
                 Some(subc_client_rs::consumer::RouteEndReason::ConnectionLost),
             ),
-            1,
-            2,
         ),
         (
             7,
@@ -1347,8 +1347,6 @@ async fn a_lost_reply_is_never_retried_and_module_reloading_is_retried_once() {
                 message: "provider refused".into(),
                 detail: Value::Null,
             },
-            2,
-            3,
         ),
     ] {
         let (_root, provider, lane, session) = pushing_lane().await;
@@ -1372,12 +1370,12 @@ async fn a_lost_reply_is_never_retried_and_module_reloading_is_retried_once() {
                 .iter()
                 .filter(|(_, body)| body["name"] == "bash")
                 .count(),
-            sent
+            1
         );
         assert_eq!(
             provider.opens.lock().unwrap().len(),
-            opens,
-            "the catalog route, the execution route, and one reopening per resend"
+            2,
+            "the catalog route and the execution route"
         );
         lane.close().await;
     }

@@ -616,6 +616,7 @@ pub fn cut_reply_for_test(
         cut: true,
         failed,
         succeeded,
+        reserve: 0,
     };
     let intake = Policy::with(Format::V1, settings).payload(reply);
     (intake.outcome, intake.cut)

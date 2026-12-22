@@ -668,7 +668,7 @@ impl Call {
                         {
                             refused_tool()
                         }
-                        Ok(decoded) => policy.validated(result, decoded).outcome,
+                        Ok(decoded) => policy.validated(result, decoded).for_model(),
                     }
                 }
                 Err(failure) => {
@@ -930,12 +930,7 @@ impl Runner {
             return Outcome::Cancelled;
         }
         tokio::spawn(call.dispatch(run.clone(), step, body));
-        match run.wait(fork_id, run_id, &key).await {
-            Outcome::Completed { result } if result.is_object() => Outcome::Completed {
-                result: crate::tool_result::envelope(&result),
-            },
-            outcome => outcome,
-        }
+        run.wait(fork_id, run_id, &key).await
     }
 
     /// Exercise run-bound close without a host in unit tests.
