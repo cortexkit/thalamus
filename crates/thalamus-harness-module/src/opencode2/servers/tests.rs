@@ -188,7 +188,6 @@ async fn worker_endpoint_driver_and_health_do_not_replace_heads_host_services() 
 #[tokio::test]
 async fn each_server_prepares_its_own_holder_and_credentials() {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

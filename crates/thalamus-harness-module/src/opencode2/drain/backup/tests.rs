@@ -84,7 +84,6 @@ fn a_copy_includes_committed_rows_left_in_a_wal_at_server_exit() {
 #[tokio::test]
 async fn an_executable_change_cannot_launch_when_the_database_copy_fails() {
     use crate::opencode2::{held, launcher, Config};
-    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

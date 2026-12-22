@@ -7,7 +7,6 @@ use crate::runner::{
 use crate::{RunnerAssembly, StoreAssembly};
 use serde_json::value::RawValue;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 #[tokio::test]
