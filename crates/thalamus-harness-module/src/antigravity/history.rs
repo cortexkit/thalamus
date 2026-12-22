@@ -1,8 +1,8 @@
 //! Point reads and bounded step pages from the agent's read-only SQLite journal.
 //!
 //! Every read leaves out what a restart left behind: the prompt that made the agent go on
-//! ([`super::resume`]) with the agent's notice after it, and a reply the restart cut. They
-//! stay in the agent's journal, but no reader learns that they are there.
+//! ([`super::resume`]) with the agent's notice after it, and a model step the restart cut.
+//! They stay in the agent's journal, but no reader learns that they are there.
 
 use super::descriptor::{self, Decoder, Message};
 use super::resume;
@@ -36,18 +36,20 @@ pub(super) fn index(mid: &str) -> Option<i64> {
 }
 
 /// Reads what a restart left behind in a session: the ids of its triggers and the
-/// [`left_out_key`]s of its cut replies, as the session's record holds them.
+/// [`left_out_key`]s of its cut model steps, as the session's record holds them.
 pub(super) type LeftOut = Arc<dyn Fn() -> Result<BTreeSet<String>, String> + Send + Sync>;
 
-/// The name a cut reply is left out under. Its place in the journal alone doesn't name it:
-/// had the agent never stored it, another step would take that place.
-pub(super) fn left_out_key(body: &Value) -> Option<String> {
+/// The name a step of a cut attempt is left out under. Its place in the journal alone
+/// doesn't name it: had the agent never stored it, another step would take that place.
+fn left_out_key(body: &Value) -> Option<String> {
     Some(format!("{}@{}", body["id"].as_str()?, body["createdAt"]))
 }
 
 /// The agent's step type of its own notice, which it stores right after the first prompt
 /// that follows a resume.
 const NOTICE_STEP: u64 = 101;
+/// The agent's step type of an error it reports, as when its model request broke off.
+const ERROR_STEP: u64 = 17;
 
 /// A stored step as read, before what a restart left behind is taken out.
 struct Stored {
@@ -89,21 +91,22 @@ impl Journal {
     /// emptied before it was saved stays the placeholder, which no reader takes for the
     /// original: its digest differs from the one recorded when the step was stored.
     fn row(&self, saved: &kept::Saved<'_>, idx: i64, payload: &[u8]) -> Result<Stored, String> {
-        let kind = self
-            .decoder
-            .step(payload)?
-            .number("type")
-            .unwrap_or_default();
-        let stored = body(idx, payload, &self.decoder)?;
-        let body = if stored["status"] == STEP_CLEARED {
-            match saved.payload(idx)? {
-                Some(original) => body(idx, &original, &self.decoder)?,
-                None => stored,
-            }
-        } else {
-            stored
+        let read = |payload: &[u8]| -> Result<Stored, String> {
+            let kind = self.decoder.step(payload)?.number("type");
+            Ok(Stored {
+                idx,
+                kind: kind.unwrap_or_default(),
+                body: body(idx, payload, &self.decoder)?,
+            })
         };
-        Ok(Stored { idx, kind, body })
+        let stored = read(payload)?;
+        if stored.body["status"] != STEP_CLEARED {
+            return Ok(stored);
+        }
+        match saved.payload(idx)? {
+            Some(original) => read(&original),
+            None => Ok(stored),
+        }
     }
 
     /// The steps of `found` that readers see.
@@ -112,7 +115,7 @@ impl Journal {
         connection: &Connection,
         saved: &kept::Saved<'_>,
         found: Vec<Stored>,
-    ) -> Result<Vec<(i64, Value)>, String> {
+    ) -> Result<Vec<Stored>, String> {
         let left_out = if found.iter().any(may_be_left_out) {
             (self.left_out)()?
         } else {
@@ -126,11 +129,11 @@ impl Journal {
                         .is_some_and(|before| is_trigger(&before.body, &left_out))
                 } else {
                     is_trigger(&step.body, &left_out)
-                        || (unfinished_reply(&step.body)
+                        || (of_a_cut_attempt(&step)
                             && left_out_key(&step.body).is_some_and(|key| left_out.contains(&key)))
                 };
             if !hidden {
-                shown.push((step.idx, step.body));
+                shown.push(step);
             }
         }
         Ok(shown)
@@ -170,13 +173,36 @@ impl Journal {
         )
     }
 
-    /// The newest reply, when the agent hadn't finished it and nothing it sends to a model
-    /// follows it: the part of a reply the agent was receiving when it stopped. The agent
-    /// never sends such a step.
-    pub(super) fn cut_reply(&self) -> Result<Option<(i64, Value)>, String> {
-        Ok(self
-            .newest_sent()?
-            .filter(|(_, body)| unfinished_reply(body)))
+    /// What the model request that a stop cut left behind, newest first, each with its
+    /// [`left_out_key`]: the part of a reply the agent had received and, when its connection
+    /// to the gateway broke before the agent itself went, the error it stored for that. The
+    /// agent sends neither to the model.
+    pub(super) fn cut_attempt(&self) -> Result<Vec<(i64, String)>, String> {
+        let mut found = Vec::new();
+        let Some(connection) = self.open()? else {
+            return Ok(found);
+        };
+        let saved = kept::Saved::new(&self.kept);
+        let mut before = i64::MAX;
+        loop {
+            let steps = self.select(&connection, &saved, NEWEST_FIRST, before, -1, PAGE)?;
+            let full = steps.len() == PAGE;
+            for step in steps {
+                before = step.idx;
+                if of_a_cut_attempt(&step) {
+                    let key = left_out_key(&step.body).ok_or("a stored step has no id")?;
+                    found.push((step.idx, key));
+                } else if matches!(
+                    step.body["kind"].as_str(),
+                    Some("prompt" | "model" | "tool")
+                ) {
+                    return Ok(found);
+                }
+            }
+            if !full {
+                return Ok(found);
+            }
+        }
     }
 
     /// The newest prompt, reply or tool step.
@@ -273,32 +299,49 @@ impl Journal {
     /// `from` on. `predicate` takes the step to go on from, `bound` and a limit.
     fn select(
         &self,
+        connection: &Connection,
+        saved: &kept::Saved<'_>,
         predicate: &str,
         mut from: i64,
         bound: i64,
         count: usize,
-    ) -> Result<Vec<(i64, Value)>, String> {
+    ) -> Result<Vec<Stored>, String> {
         let mut found = Vec::new();
-        let Some(connection) = self.open()? else {
-            return Ok(found);
-        };
-        let saved = kept::Saved::new(&self.kept);
         loop {
             let wanted = count - found.len();
             let steps = self.stored(
-                &connection,
-                &saved,
+                connection,
+                saved,
                 predicate,
                 [from, bound, i64::try_from(wanted).unwrap_or(i64::MAX)],
             )?;
             let last = steps.last().map(|step| step.idx);
             let more = steps.len() == wanted;
-            found.extend(self.shown(&connection, &saved, steps)?);
+            found.extend(self.shown(connection, saved, steps)?);
             match last {
                 Some(last) if more && found.len() < count => from = last,
                 _ => return Ok(found),
             }
         }
+    }
+
+    /// [`Self::select`] on a connection of its own, for a reader of the steps' bodies.
+    fn bodies(
+        &self,
+        predicate: &str,
+        from: i64,
+        bound: i64,
+        count: usize,
+    ) -> Result<Vec<(i64, Value)>, String> {
+        let Some(connection) = self.open()? else {
+            return Ok(Vec::new());
+        };
+        let saved = kept::Saved::new(&self.kept);
+        let steps = self.select(&connection, &saved, predicate, from, bound, count)?;
+        Ok(steps
+            .into_iter()
+            .map(|step| (step.idx, step.body))
+            .collect())
     }
 
     pub fn point(&self, idx: i64) -> Result<Option<Value>, String> {
@@ -310,7 +353,7 @@ impl Journal {
         Ok(self
             .shown(&connection, &saved, step.into_iter().collect())?
             .pop()
-            .map(|(_, body)| body))
+            .map(|step| step.body))
     }
 
     /// The provider's id of the response step `idx` stores, read apart from its body: the
@@ -340,7 +383,7 @@ impl Journal {
     }
 
     pub fn page(&self, after: i64) -> Result<Vec<(i64, Value)>, String> {
-        self.select(
+        self.bodies(
             "WHERE idx > ?1 AND idx < ?2 ORDER BY idx LIMIT ?3",
             after,
             i64::MAX,
@@ -349,13 +392,13 @@ impl Journal {
     }
 
     pub fn newest(&self, count: usize) -> Result<Vec<(i64, Value)>, String> {
-        let mut rows = self.select(NEWEST_FIRST, i64::MAX, -1, count.min(PAGE))?;
+        let mut rows = self.bodies(NEWEST_FIRST, i64::MAX, -1, count.min(PAGE))?;
         rows.reverse();
         Ok(rows)
     }
 
     pub fn before(&self, before: i64, floor: i64) -> Result<Vec<(i64, Value)>, String> {
-        self.select(NEWEST_FIRST, before, floor, PAGE)
+        self.bodies(NEWEST_FIRST, before, floor, PAGE)
     }
 }
 
@@ -376,7 +419,16 @@ fn trigger(body: &Value) -> Option<&str> {
 }
 
 fn may_be_left_out(step: &Stored) -> bool {
-    step.kind == NOTICE_STEP || trigger(&step.body).is_some() || unfinished_reply(&step.body)
+    step.kind == NOTICE_STEP || trigger(&step.body).is_some() || of_a_cut_attempt(step)
+}
+
+/// Whether a model request that broke off can have left the step: a reply that wasn't
+/// finished or failed, or the agent's report of the error. Many such steps are ordinary
+/// history; only those at the end of a cut turn are left out ([`Journal::cut_attempt`]).
+fn of_a_cut_attempt(step: &Stored) -> bool {
+    step.kind == ERROR_STEP
+        || unfinished_reply(&step.body)
+        || (step.body["kind"] == "model" && step.body["status"] == STEP_ERROR)
 }
 
 /// Whether the step is a reply the agent never finished: still arriving, or ended by a stop.
@@ -488,7 +540,7 @@ impl HarnessContent for Journal {
         found.extend(
             self.shown(&tx, &saved, steps)?
                 .into_iter()
-                .map(|(idx, body)| (mid(idx), body)),
+                .map(|step| (mid(step.idx), step.body)),
         );
         Ok(found)
     }
@@ -739,6 +791,46 @@ mod tests {
                 "id":"ad4082a6-309e-4a4c-b214-9fe8b2b1c34d","name":"manage_task","args":{"Action":"list"}
             })
         );
+    }
+
+    /// A call counts as answered only by the step that holds its result, in the turn that
+    /// starts at the given step.
+    #[test]
+    fn antigravity_history_names_the_calls_without_a_result() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("history/agent-1.5.29-steps.json")).unwrap();
+        let decode = |value: &Value| STANDARD.decode(value.as_str().unwrap()).unwrap();
+        let descriptors: Vec<_> = fixture["descriptors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(decode)
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("recorded.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL)")
+            .unwrap();
+        let put = |idx: i64, name: &str| {
+            db.execute(
+                "INSERT INTO steps VALUES (?1, ?2)",
+                (idx, decode(&fixture[name])),
+            )
+            .unwrap();
+        };
+        let decoder = Decoder::from_binary(&descriptors.join(&0)).unwrap();
+        let journal = Journal::new(path, Arc::new(decoder));
+        put(0, "prompt");
+        assert!(journal.unanswered_calls(0).unwrap().is_empty());
+        put(1, "call");
+        let call = "ad4082a6-309e-4a4c-b214-9fe8b2b1c34d";
+        assert_eq!(journal.unanswered_calls(0).unwrap(), [call]);
+        // The result of another call answers nothing.
+        put(2, "success");
+        assert_eq!(journal.unanswered_calls(0).unwrap(), [call]);
+        put(3, "denied");
+        assert!(journal.unanswered_calls(0).unwrap().is_empty());
+        assert!(journal.unanswered_calls(3).unwrap().is_empty());
     }
 
     #[test]

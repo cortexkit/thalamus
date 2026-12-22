@@ -416,6 +416,89 @@ async fn a_request_held_for_a_message_counts_nowhere() {
     assert_eq!(counted(), (1, 1, 1, 1, 1, 1));
 }
 
+/// Knows one trigger, and keeps what each hook and the upstream get to see.
+#[derive(Default)]
+struct Resumed {
+    seen: Arc<Mutex<Vec<(&'static str, Value)>>>,
+    unreadable: bool,
+}
+
+#[async_trait]
+impl Render for Resumed {
+    async fn render(
+        &self,
+        request: ModelRequest,
+        class: RequestClass,
+        _session: &Session,
+    ) -> Result<ModelRequest, Refusal> {
+        let class = match class {
+            RequestClass::Planner => "planner",
+            RequestClass::Checkpoint => "checkpoint",
+            RequestClass::Title => "title",
+        };
+        let contents = request.body["contents"].clone();
+        self.seen.lock().unwrap().push((class, contents));
+        Ok(request)
+    }
+
+    async fn hold_for_steer(&self, _session: &Session, body: &Value) -> bool {
+        let contents = body["contents"].clone();
+        self.seen.lock().unwrap().push(("hold", contents));
+        false
+    }
+
+    async fn left_out(
+        &self,
+        _session: &Session,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        if self.unreadable {
+            return Err("busy".into());
+        }
+        Ok(["msg_a".to_owned()].into())
+    }
+}
+
+/// The trigger and its notice are gone before anything looks at the request, whatever kind
+/// of request it is, and a session whose record can't be read sends nothing.
+#[tokio::test]
+async fn no_part_of_the_gateway_sees_a_trigger() {
+    let text = |text: &str| json!({"role": "user", "parts": [{"text": text}]});
+    let results = json!({"role": "user", "parts": [{"functionResponse": {"name": "echo", "response": {"output": "done"}}}]});
+    let trigger =
+        text("<USER_REQUEST>\nthalamus-resume:msg_a\n</USER_REQUEST>\n<ADDITIONAL_METADATA>");
+    let notice = text(&format!("{}. Stopped.", history::NOTICE_PREFIX));
+    let summarize = text(
+        "You have been working on the task described above but have not yet completed it. Write a summary.",
+    );
+    let render = Resumed::default();
+    let seen = render.seen.clone();
+    let fixture = Fixture::new(vec![success(), success()], render).await;
+    let cut = json!([text("go"), results]);
+    let resumed = json!([text("go"), results, trigger, notice]);
+    let (status, _) = fixture.generate(json!({ "contents": resumed })).await;
+    assert_eq!(status, StatusCode::OK);
+    let summary = json!([text("go"), results, trigger, notice, summarize]);
+    let (status, _) = fixture.generate(json!({ "contents": summary })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            ("hold", cut.clone()),
+            ("planner", cut),
+            ("checkpoint", json!([text("go"), results, summarize])),
+        ]
+    );
+
+    let render = Resumed {
+        unreadable: true,
+        ..Default::default()
+    };
+    let fixture = Fixture::new(vec![success()], render).await;
+    let (status, _) = fixture.generate(json!({ "contents": resumed })).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fixture.upstream.seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn listener_checks_launch_key_and_only_serves_the_bound_model() {
     let fixture = Fixture::new(vec![], IdentityRender).await;

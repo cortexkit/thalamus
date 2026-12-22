@@ -86,8 +86,9 @@ steer as a user message of its own.
   starts a run of its own when that run ends (`as: "turn"`). Others left with it join that
   run. The same holds for a steer whose run was stopped before the agent got it. A steer
   sent with a delivery list goes back to the queue instead, where `idle_start` can start it.
-- A module restart ends the running run, as before. A steer the agent had stored isn't sent
-  again, and one it hadn't starts a run of its own.
+- A module restart cuts the running run, which [goes on by itself](#runs-cut-by-a-restart).
+  A steer the agent had stored isn't sent again, and one it hadn't joins the resumed run
+  after the finished tool results.
 
 Samples: [`thalamus-antigravity-steer-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-steer-v1/).
 
@@ -862,6 +863,15 @@ The run ends instead when continuing could repeat or lose work:
 An OpenCode 2 server or a hosted Pi that a module restart keeps running is not cut at
 all, because the host makes the model request itself. A Claude Code session, whose
 requests pass through the module, is started again on its session file.
+
+An Antigravity session's requests pass through the module too. Its agent is started again
+on its session and goes on only when it gets a prompt, so Thalamus sends one of its own.
+Neither that prompt nor the agent's notice after it reaches the model or any reader: the
+gateway takes both out of every request, so the model is sent the cut request again, byte
+for byte, and the message reads leave both out, with no ordinal and no tag number. When the
+agent never stored the run's own prompt, that prompt is sent again instead, followed by the
+agent's notice, as after any message that follows a restart. A tool call the agent has no
+result for ends the run `interrupted`, and `indeterminate_tool_calls` names it.
 
 ### Runs paused at a spending limit
 

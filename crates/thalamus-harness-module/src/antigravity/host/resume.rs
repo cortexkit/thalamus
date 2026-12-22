@@ -6,8 +6,8 @@
 //! ([`AntigravityHost::resume_turn`]). The host then resumes the agent's session and:
 //!
 //! 1. settles what the agent stored before it stopped: the run's own prompt, the steers it
-//!    was given, and every finished step. A reply it was still receiving is left out for
-//!    good ([`history::Journal::cut_reply`]);
+//!    was given, and every finished step. What the cut model request left behind is left
+//!    out for good ([`history::Journal::cut_attempt`]);
 //! 2. ends the run when the journal holds a call without a result: nobody can say whether
 //!    the tool ran, and no tool runs twice;
 //! 3. sends the resume prompt ([`crate::antigravity::resume`]), which neither readers nor
@@ -210,30 +210,31 @@ impl AntigravityHost {
         Ok(Cut::Over)
     }
 
-    /// Leave out for good the reply the agent was receiving when it stopped, unless readers
-    /// have it already.
-    pub(super) async fn leave_out_cut_reply(
+    /// Leave out for good what the model request the restart cut left behind: a half reply
+    /// and the agent's report that the request broke off. A step readers have already stays.
+    pub(super) async fn leave_out_cut_attempt(
         &self,
         session: &Session,
         runner: &Runner,
     ) -> Result<(), crate::Error> {
-        let Some((idx, body)) = session.journal.cut_reply()? else {
-            return Ok(());
-        };
-        if runner
-            .stored_entry_by_mid(&session.reference, &history::mid(idx))?
-            .is_some()
-        {
-            return Ok(());
+        let mut keys = Vec::new();
+        for (idx, key) in session.journal.cut_attempt()? {
+            if runner
+                .stored_entry_by_mid(&session.reference, &history::mid(idx))?
+                .is_some()
+            {
+                break;
+            }
+            keys.push(key);
         }
-        let key = history::left_out_key(&body).ok_or("a stored step has no id")?;
         runner
-            .exclude_host_messages(&session.reference, &[key])
+            .exclude_host_messages(&session.reference, &keys)
             .await
     }
 
-    /// The agent is gone in the middle of `turn`, and nobody asked it to stop: hand the run
-    /// to the runner as cut, which asks for its turn again once the agent can run.
+    /// The agent is gone in the middle of `turn`: leave out the reply it was receiving and,
+    /// unless a stopping module has done so, hand the run to the runner as cut. The runner
+    /// asks for its turn again once the agent can run.
     pub(super) async fn seal_cut(
         &self,
         session: &Session,
@@ -243,7 +244,10 @@ impl AntigravityHost {
             return Ok(());
         };
         if !turn.stopping() {
-            self.leave_out_cut_reply(session, &runner).await?;
+            self.leave_out_cut_attempt(session, &runner).await?;
+        }
+        if !turn.cut() {
+            return Ok(());
         }
         // A run whose prompt has just landed is started first, so that its cuts are counted
         // from the same step every time.

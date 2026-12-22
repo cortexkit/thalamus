@@ -1790,6 +1790,44 @@ mod tests {
         assert_eq!(debts[0].call_key, held.call_key);
     }
 
+    /// A host finds in its own history that the cut step made a call it holds no result
+    /// for. The run ends and names the call; an offer of another trigger changes nothing.
+    #[tokio::test]
+    async fn a_call_the_host_finds_unanswered_ends_the_waiting_run() {
+        let f = fixture();
+        let (binding, reference, run) = started(&f).await;
+        f.runner
+            .seal_session_restart(&reference, "host_exited")
+            .await
+            .unwrap();
+        *f.host.restart_answer.lock().unwrap() = Some(Ok(false));
+        assert!(offer_restart(&f, &reference).await);
+        let waiting = f.runner.waiting_run(&reference).unwrap().unwrap();
+        assert_eq!(json!(waiting.run_id), run);
+        let trigger = waiting.restart.unwrap().trigger.unwrap();
+        let calls = || vec!["call-b".to_owned(), "call-a".to_owned()];
+        f.runner
+            .end_restart_unanswered(&reference, "another-trigger", calls())
+            .await
+            .unwrap();
+        assert!(f.runner.waits_for_restart(&reference).unwrap());
+        f.runner
+            .end_restart_unanswered(&reference, &trigger, calls())
+            .await
+            .unwrap();
+        assert!(f.runner.waiting_run(&reference).unwrap().is_none());
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "interrupted", "{status}");
+        assert_eq!(status["reason"], "host_exited", "{status}");
+        assert_eq!(
+            status["indeterminate_tool_calls"],
+            json!(["call-a", "call-b"])
+        );
+    }
+
     #[tokio::test]
     async fn a_repeated_send_reports_the_parked_restart_wait_and_can_be_cancelled() {
         let f = fixture();

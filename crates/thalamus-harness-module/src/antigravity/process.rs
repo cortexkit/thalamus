@@ -282,6 +282,12 @@ pub(super) struct Process {
 }
 
 impl Process {
+    /// For tests that end the agent from outside.
+    #[cfg(all(test, unix))]
+    pub fn outside(&self) -> identity::OwnedProcess {
+        self.child.process()
+    }
+
     pub async fn stop(self) {
         // The connection's stdin has already closed. Give the front process time to
         // shut down its per-session worker instead of leaving it with open store files.

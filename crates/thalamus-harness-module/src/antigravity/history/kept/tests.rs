@@ -7,12 +7,36 @@ const RUNNING: u8 = 2;
 const DONE: u8 = 3;
 const CLEARED: u8 = 5;
 
+const CANCELED: u8 = 6;
+const FAILED: u8 = 7;
+const STREAMING: u8 = 8;
+const PROMPT: u8 = 14;
+const MODEL: u8 = 15;
+const ERROR: u8 = 17;
+const CHECKPOINT: u8 = 23;
+const NOTICE: u8 = 101;
+const TOOL: u8 = 132;
+
 /// A prompt step in the synthetic descriptor's fields.
 fn step(status: u8, text: &str) -> Vec<u8> {
+    typed(PROMPT, status, text)
+}
+
+/// A step of type `kind`. Only a prompt's text is read back.
+fn typed(kind: u8, status: u8, text: &str) -> Vec<u8> {
+    let kind = if kind < 128 {
+        vec![kind]
+    } else {
+        vec![kind, 1]
+    };
     let size = text.len() as u8;
-    let mut bytes = vec![0xd8, 1, 14, 0xe0, 1, status, 0xea, 1, size + 2, 0x72, size];
-    bytes.extend(text.as_bytes());
-    bytes
+    [
+        [0xd8, 1].as_slice(),
+        &kind,
+        &[0xe0, 1, status, 0xea, 1, size + 2, 0x72, size],
+        text.as_bytes(),
+    ]
+    .concat()
 }
 
 struct Chat {
@@ -33,12 +57,24 @@ impl Chat {
     }
 
     fn put(&self, idx: i64, status: u8, text: &str) {
+        self.put_typed(idx, PROMPT, status, text);
+    }
+
+    fn put_typed(&self, idx: i64, kind: u8, status: u8, text: &str) {
         self.agent
             .execute(
                 "INSERT OR REPLACE INTO steps VALUES (?1, ?2)",
-                rusqlite::params![idx, step(status, text)],
+                rusqlite::params![idx, typed(kind, status, text)],
             )
             .unwrap();
+    }
+
+    /// The journal of a session whose record names `ids`.
+    fn leaving_out(&self, ids: &[&str]) -> Journal {
+        let ids: std::collections::BTreeSet<String> =
+            ids.iter().map(|id| (*id).to_owned()).collect();
+        self.journal()
+            .leaving_out(Arc::new(move || Ok(ids.clone())))
     }
 
     /// Opened again for every use, as after a restart.
@@ -156,4 +192,159 @@ fn a_damaged_copy_is_an_error_not_a_placeholder() {
     assert!(chat.journal().point(0).is_err());
     assert!(chat.journal().messages(&["step-0"]).is_err());
     assert!(chat.journal().keep().is_err());
+}
+
+fn places(rows: &[(i64, serde_json::Value)]) -> Vec<i64> {
+    rows.iter().map(|(idx, _)| *idx).collect()
+}
+
+/// A turn cut twice, once in a reply, and a person who typed a trigger's words.
+fn cut_chat() -> Chat {
+    let chat = Chat::new();
+    chat.put(0, DONE, "go");
+    chat.put_typed(1, MODEL, DONE, "");
+    chat.put_typed(2, TOOL, DONE, "");
+    chat.put_typed(3, MODEL, CANCELED, "");
+    chat.put(4, DONE, "thalamus-resume:msg_a");
+    chat.put_typed(5, NOTICE, DONE, "");
+    chat.put(6, DONE, "thalamus-resume:msg_b");
+    chat.put_typed(7, NOTICE, DONE, "");
+    chat.put_typed(8, MODEL, DONE, "");
+    chat.put(9, DONE, "thalamus-resume:msg_typed");
+    chat.put_typed(10, NOTICE, DONE, "");
+    chat.put_typed(11, MODEL, CANCELED, "");
+    chat
+}
+
+const LEFT: [&str; 3] = ["msg_a", "msg_b", "step-3@null"];
+
+#[test]
+fn no_read_shows_what_a_restart_left_behind() {
+    let chat = cut_chat();
+    let journal = chat.leaving_out(&LEFT);
+    let shown = [0, 1, 2, 8, 9, 10, 11];
+    assert_eq!(places(&journal.page(-1).unwrap()), shown);
+    assert_eq!(places(&journal.page(2).unwrap()), shown[3..]);
+    assert_eq!(places(&journal.newest(3).unwrap()), [9, 10, 11]);
+    assert_eq!(places(&journal.newest(5).unwrap()), [2, 8, 9, 10, 11]);
+    assert_eq!(places(&journal.before(9, -1).unwrap()), [8, 2, 1, 0]);
+    assert_eq!(places(&journal.before(9, 1).unwrap()), [8, 2]);
+    let ids: Vec<_> = (0..12).map(history::mid).collect();
+    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+    let points = journal.messages(&ids).unwrap();
+    for idx in 0..12 {
+        let seen = shown.contains(&idx);
+        assert_eq!(journal.point(idx).unwrap().is_some(), seen, "{idx}");
+        assert_eq!(points.contains_key(&history::mid(idx)), seen, "{idx}");
+    }
+    let rows = journal.transcript_after(None).unwrap().unwrap();
+    assert_eq!(rows.len(), shown.len());
+    let after = journal.transcript_after(Some("step-2")).unwrap().unwrap();
+    assert_eq!(after[0]["id"], "step-8");
+    // Without a record of them, every step is a message like any other.
+    assert_eq!(chat.journal().page(-1).unwrap().len(), 12);
+    assert_eq!(chat.leaving_out(&["msg_c"]).page(-1).unwrap().len(), 12);
+}
+
+/// What the agent emptied reads as it was saved, so a trigger stays out.
+#[test]
+fn an_emptied_trigger_stays_left_out() {
+    let chat = cut_chat();
+    assert_eq!(chat.leaving_out(&LEFT).keep().unwrap(), 11);
+    for idx in 0..9 {
+        chat.put(idx, CLEARED, "");
+    }
+    let shown = chat.leaving_out(&LEFT).page(-1).unwrap();
+    assert_eq!(places(&shown), [0, 1, 2, 8, 9, 10, 11]);
+}
+
+/// A page is full or the last one, however many of its steps are left out: its readers stop
+/// at the first page that isn't full.
+#[test]
+fn a_page_is_filled_past_what_is_left_out() {
+    let chat = Chat::new();
+    let page = history::PAGE as i64;
+    let mut ids = Vec::new();
+    let mut idx = 0;
+    // The notice of the last trigger of the first page starts the second.
+    while idx < 2 * page {
+        if (page - 7..page).contains(&idx) && (page - idx) % 2 == 1 {
+            ids.push(format!("msg_{idx}"));
+            chat.put(idx, DONE, &format!("thalamus-resume:msg_{idx}"));
+            chat.put_typed(idx + 1, NOTICE, DONE, "");
+            idx += 2;
+        } else {
+            chat.put(idx, DONE, "words");
+            idx += 1;
+        }
+    }
+    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+    assert_eq!(ids.len(), 4);
+    let journal = chat.leaving_out(&ids);
+    let first = journal.page(-1).unwrap();
+    assert_eq!(first.len(), history::PAGE);
+    assert_eq!(journal.newest(history::PAGE).unwrap().len(), history::PAGE);
+    assert_eq!(journal.before(2 * page, -1).unwrap().len(), history::PAGE);
+    let rows = journal.transcript_after(None).unwrap().unwrap();
+    assert_eq!(rows.len() as i64, 2 * page - 8);
+    assert!(rows.iter().all(|row| row["parts"][0]["text"] == "words"));
+}
+
+/// Where a cut turn stands: what its cut model request left behind, and the newest step
+/// the model was sent.
+#[test]
+fn a_cut_turn_is_read_from_its_newest_steps() {
+    let chat = cut_chat();
+    let journal = chat.leaving_out(&["msg_a", "msg_b"]);
+    assert_eq!(
+        journal.cut_attempt().unwrap(),
+        [(11, "step-11@null".to_owned())]
+    );
+
+    let chat = Chat::new();
+    chat.put(0, DONE, "go");
+    chat.put_typed(1, MODEL, DONE, "");
+    chat.put_typed(2, TOOL, DONE, "");
+    assert!(chat.journal().cut_attempt().unwrap().is_empty());
+    // The agent's checkpoint and a trigger after it hide no finished result.
+    chat.put_typed(3, CHECKPOINT, DONE, "");
+    chat.put(4, DONE, "thalamus-resume:msg_a");
+    chat.put_typed(5, NOTICE, DONE, "");
+    let journal = chat.leaving_out(&["msg_a"]);
+    assert_eq!(journal.newest_sent().unwrap().unwrap().0, 2);
+    chat.put_typed(6, MODEL, STREAMING, "");
+    let left = |journal: &Journal| -> Vec<i64> {
+        let left = journal.cut_attempt().unwrap();
+        left.into_iter().map(|(idx, _)| idx).collect()
+    };
+    assert_eq!(left(&journal), [6]);
+    // The agent's connection broke before the agent went: it reports a failed request.
+    chat.put_typed(6, MODEL, FAILED, "");
+    chat.put_typed(7, ERROR, DONE, "");
+    assert_eq!(left(&journal), [7, 6]);
+    let journal = chat.leaving_out(&["msg_a", "step-6@null", "step-7@null"]);
+    assert!(left(&journal).is_empty());
+    assert_eq!(places(&journal.page(-1).unwrap()), [0, 1, 2, 3]);
+    // A failed request that the agent got over is history.
+    chat.put_typed(8, MODEL, DONE, "");
+    assert!(left(&chat.leaving_out(&["msg_a"])).is_empty());
+    assert!(journal.all_left_out_between(3, 6).unwrap());
+    assert!(!journal.all_left_out_between(2, 6).unwrap());
+    chat.agent
+        .execute("DELETE FROM steps WHERE idx=4", [])
+        .unwrap();
+    assert!(!journal.all_left_out_between(3, 6).unwrap());
+}
+
+/// The runner's reader is told anew what to leave out before each use.
+#[test]
+fn the_runners_reader_leaves_out_what_it_was_last_told() {
+    let chat = cut_chat();
+    let reader = history::Reader::new(chat.journal());
+    assert!(reader.leaves_out());
+    let count = || reader.transcript_after(None).unwrap().unwrap().len();
+    assert_eq!(count(), 12);
+    reader.leave_out(LEFT.iter().map(|id| (*id).to_owned()).collect());
+    assert_eq!(count(), 7);
+    assert!(reader.messages(&["step-4"]).unwrap().is_empty());
 }

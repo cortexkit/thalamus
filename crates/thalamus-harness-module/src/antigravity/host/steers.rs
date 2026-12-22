@@ -283,8 +283,8 @@ impl AntigravityHost {
     }
 
     /// The model is about to read the turn's prompt and the steers written to the agent:
-    /// their receipts say so first. A steer whose step doesn't show in time is recorded as handed over, so that a
-    /// crash never leads to its being sent again.
+    /// their receipts say so first. A steer whose step doesn't show in time is recorded as
+    /// handed over, so that a crash never leads to its being sent again.
     async fn settle_before_request(&self, session: &Session, turn: &Turn) {
         let deadline = tokio::time::Instant::now() + STORED_WAIT;
         while !(turn.landed() && turn.steers.landed()) {
@@ -702,6 +702,8 @@ pub(super) struct Gate {
     pub go: Notify,
     /// Leave the steers' stored steps unread, as in a module that stops before it reads them.
     pub hides_steps: AtomicBool,
+    /// Close the gate before a turn's first prompt is written instead.
+    pub holds_prompt: AtomicBool,
 }
 
 #[cfg(test)]

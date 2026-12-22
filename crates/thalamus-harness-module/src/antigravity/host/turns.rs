@@ -36,6 +36,9 @@ pub(super) struct Turn {
     trigger: Option<String>,
     /// The agent went away under the turn.
     cut: AtomicBool,
+    /// The turn is over and wasn't cut, so a reply it stopped in is shown as it is. Until
+    /// then nobody knows whether that reply is left out.
+    shows_half_reply: AtomicBool,
     floor: i64,
     live: Arc<Live>,
     sent: Notify,
@@ -313,6 +316,7 @@ impl AntigravityHost {
             landed: AtomicBool::new(trigger.is_some()),
             trigger,
             cut: AtomicBool::new(false),
+            shows_half_reply: AtomicBool::new(false),
             floor,
             live,
             sent: Notify::new(),
@@ -367,6 +371,14 @@ impl AntigravityHost {
             && !turn.live.stopping.load(Ordering::Acquire)
             && !turn.live.gate.submitted();
         turn.cut.store(cut, Ordering::Release);
+        // A module that stops has already handed the run to the runner as cut.
+        let sealed = self.runner().is_some_and(|runner| {
+            runner
+                .waits_for_restart(&session.reference)
+                .unwrap_or(false)
+        });
+        turn.shows_half_reply
+            .store(!cut && !sealed, Ordering::Release);
         if ending != TurnEnding::Completed && !(error.is_some() && answered) {
             // No later delivery may be written to a connection with a stopped or
             // unproven turn. Retire it and resume its session on the next send.
@@ -392,7 +404,7 @@ impl AntigravityHost {
         if let Err(error) = self.sync(&session).await {
             tracing::warn!(target:"antigravity", %error, "Antigravity could not index the end of a turn");
         }
-        if cut {
+        if cut || sealed {
             if let Err(error) = self.seal_cut(&session, &turn).await {
                 tracing::warn!(target:"antigravity", session = %session.reference, %error,
                     "the turn Antigravity's exit cut could not be recorded as cut");
@@ -454,6 +466,8 @@ impl AntigravityHost {
                 return Err(why);
             }
         }
+        #[cfg(test)]
+        self.pause_at_gate(true).await;
         let mut steer = None;
         let reply = loop {
             let (reply, steered) = self
@@ -469,7 +483,7 @@ impl AntigravityHost {
                 break reply;
             }
             #[cfg(test)]
-            self.pause_before_steer().await;
+            self.pause_at_gate(false).await;
             // A stop that came meanwhile found no prompt running to cancel.
             steer = self.next_steer(session, turn)?;
             let Some(next) = &steer else {
@@ -579,9 +593,11 @@ impl AntigravityHost {
     }
 
     #[cfg(test)]
-    async fn pause_before_steer(&self) {
+    async fn pause_at_gate(&self, before_prompt: bool) {
         let gate = self.steer_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
+        let closed =
+            |gate: &Arc<steers::Gate>| gate.holds_prompt.load(Ordering::SeqCst) == before_prompt;
+        if let Some(gate) = gate.filter(closed) {
             gate.reached.notify_one();
             gate.go.notified().await;
         }
@@ -599,12 +615,12 @@ impl AntigravityHost {
             return Ok(());
         };
         let turn = session.turn.lock().unwrap().clone();
-        // While a cut run waits for its turn, the reply it was cut in is still the newest
-        // step. No turn runs now, so an unfinished reply can be no other.
+        // While a cut run waits for its turn, what its cut model request left behind is
+        // still the end of the journal. No turn runs now, so it can be nothing else.
         if turn.as_ref().is_none_or(|turn| turn.ending().is_some())
             && runner.waits_for_restart(&session.reference)?
         {
-            self.leave_out_cut_reply(session, &runner).await?;
+            self.leave_out_cut_attempt(session, &runner).await?;
         }
         let mark = runner.dispatch_mark();
         let tip = runner.newest_stored_entry(&session.reference)?;
@@ -682,8 +698,11 @@ impl AntigravityHost {
                     if body["kind"] == "model" && !history::written(&body) {
                         break;
                     }
-                    // A reply the agent's exit cut is left out, not indexed.
-                    if turn.cut() && history::unfinished_reply(&body) {
+                    // A reply that was stopped half way is shown when a person stopped it,
+                    // and left out when a restart cut it.
+                    if history::unfinished_reply(&body)
+                        && !turn.shows_half_reply.load(Ordering::Acquire)
+                    {
                         break;
                     }
                     // The agent can seal the final reply before ACP sends its last
