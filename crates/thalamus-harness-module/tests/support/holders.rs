@@ -1870,7 +1870,8 @@ fn append_line(path: &std::path::Path, line: &str) {
         .append(true)
         .open(path)
         .unwrap();
-    writeln!(file, "{line}").unwrap();
+    // In one write: several threads append to the same file.
+    file.write_all(format!("{line}\n").as_bytes()).unwrap();
 }
 
 fn serve_http(
