@@ -1,2 +1,2 @@
-# Doctor checks the embedded manifest's exact bytes, including its final LF.
-crates/thalamus-harness-module/doctor-manifest.json -text
+# `-text` rather than `text eol=lf`: tests and shipped plugin digests compare exact bytes, so Git must never rewrite a line ending, neither on checkout nor on commit.
+* -text
