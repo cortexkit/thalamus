@@ -19,6 +19,9 @@ use crate::{
     harness_versions::{list_tests as fixture, Artifact, EligibleDefault, ListState},
 };
 
+#[path = "decision_tests.rs"]
+mod decisions;
+
 struct Rig {
     temp: tempfile::TempDir,
     reader: StatusReader,
@@ -27,10 +30,14 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_bundle(fixture::BUNDLE)
+    }
+
+    fn with_bundle(bundle: &[u8]) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let trust = Arc::new(fixture::active());
-        let list = ListState::open(&root, Some(&trust), fixture::now(), Some(fixture::BUNDLE));
+        let list = ListState::open(&root, Some(&trust), fixture::now(), Some(bundle));
         let expired = Arc::new(AtomicBool::new(false));
         let clock = expired.clone();
         let list = Arc::new(ListClient::new(list, move || {
@@ -353,6 +360,36 @@ async fn status_rows_expire_probe_failures_but_invalidate_immediately_on_replace
 }
 
 #[tokio::test]
+async fn status_rows_do_not_accept_a_version_from_a_file_replaced_during_its_probe() {
+    let rig = Rig::new();
+    let replacement = rig.script("replacement", "echo 'opencode v2.5.2'");
+    let executable = rig.script(
+        "opencode",
+        &format!(
+            "/bin/mv '{}' '{}' || exit 3; echo 'opencode v2.5.1'",
+            replacement.display(),
+            rig.path("opencode").display(),
+        ),
+    );
+    let config = rig.config(
+        json!({"format": 2, "opencode2": {"executable":executable, "plugin":rig.path("plugin")}}),
+    );
+    let first = &rig.rows(&config).await[2];
+    assert_eq!(first["state"], "failed");
+    assert!(
+        first["reason"]
+            .as_str()
+            .unwrap()
+            .contains("changed during the version probe"),
+        "{first}"
+    );
+    assert!(first.get("version").is_none());
+    let second = &rig.rows(&config).await[2];
+    assert_eq!(second["state"], "ready");
+    assert_eq!(second["version"], "2.5.2");
+}
+
+#[tokio::test]
 async fn status_rows_overlay_real_job_counts_and_failures_without_losing_baseline() {
     let rig = Rig::new();
     let log = rig.path("runs");
@@ -463,4 +500,51 @@ async fn status_rows_overlay_real_job_counts_and_failures_without_losing_baselin
         .remove(DiscoverableHarness::ClaudeCode)
         .unwrap();
     assert_eq!(rig.rows(&config).await[0], baseline);
+}
+
+#[tokio::test]
+async fn status_rows_overlay_antigravity_install_jobs() {
+    let rig = Rig::new();
+    let config = rig.config(json!({"format": 2}));
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let harness = DiscoverableHarness::Antigravity;
+    rig.reader
+        .store
+        .start_or_join(
+            harness,
+            InstallTarget::from(&EligibleDefault {
+                version: "1.5.29",
+                artifact: &Artifact {
+                    url: format!("http://{}/agy.tar.gz", server.local_addr().unwrap()),
+                    kind: "tar.gz".into(),
+                    entry: "antigravity".into(),
+                    sha256: "2".repeat(64),
+                },
+            }),
+            rig.reader.list.clone(),
+        )
+        .unwrap();
+    let (stream, _) = timeout(Duration::from_secs(5), server.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = rig.rows(&config).await;
+    assert_eq!(rows[0], not_installed("claude-code"));
+    assert_eq!(
+        rows[1],
+        json!({"harness":"antigravity","state":"installing","received_bytes":0})
+    );
+
+    drop(stream);
+    until(|| {
+        matches!(
+            rig.reader.store.job_state(harness).unwrap(),
+            Some(JobState::Failed { .. })
+        )
+    })
+    .await;
+    let failed = &rig.rows(&config).await[1];
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["received_bytes"], 0);
+    assert!(!failed["reason"].as_str().unwrap().is_empty());
 }

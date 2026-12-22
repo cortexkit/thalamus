@@ -90,6 +90,7 @@ pub mod runner;
 mod runner_assembly;
 pub use runner_assembly::{RunnerAssembly, StoreAssembly};
 pub use thalamus_harness_runner::runner_snapshot;
+pub mod runtime_trees;
 pub(crate) mod scenario_copy;
 pub use thalamus_harness_runner::session_events;
 pub mod session_rows;

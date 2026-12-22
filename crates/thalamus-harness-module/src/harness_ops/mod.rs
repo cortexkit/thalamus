@@ -1,5 +1,6 @@
-//! Read-only harness management rows. Session launch does not use this probe cache.
+//! Harness management operations. Session launch does not use this probe cache.
 
+mod operations;
 mod probes;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod tests;
@@ -15,12 +16,14 @@ use serde::Serialize;
 use crate::{
     config::{self, HarnessPaths},
     harness_discovery::{
-        self, DiscoverableHarness, FailureKind, SearchPaths, SearchPlatform, Selection,
-        SelectionMode, SelectionRequest, Source,
+        self, DiscoverableHarness, FailureKind, PrivateCandidate, SearchPaths, SearchPlatform,
+        Selection, SelectionMode, SelectionRequest, Source,
     },
-    harness_install::{ArtifactPlatform, DownloadProgress, InstallStore, JobState},
-    harness_versions::{Document, Harness, Label, ListClient},
+    harness_install::{ArtifactPlatform, DownloadProgress, InstallStore, JobState, VersionPin},
+    harness_versions::{Document, Harness, Label, ListClient, ListError},
 };
+
+pub use operations::{decode_mutation, Reply};
 
 #[derive(Debug, Serialize)]
 pub struct StatusRows {
@@ -131,6 +134,37 @@ pub struct StatusReader {
     probes: probes::Probes,
 }
 
+struct SearchEnvironment {
+    path_dirs: Vec<PathBuf>,
+    home: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+}
+
+impl SearchEnvironment {
+    fn read() -> Self {
+        let path = std::env::var_os("PATH");
+        Self {
+            path_dirs: path.iter().flat_map(std::env::split_paths).collect(),
+            home: std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(PathBuf::from),
+            local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        }
+    }
+
+    fn paths(&self) -> SearchPaths<'_> {
+        SearchPaths {
+            platform: if cfg!(windows) {
+                SearchPlatform::Windows
+            } else {
+                SearchPlatform::Unix
+            },
+            path_dirs: &self.path_dirs,
+            home: self.home.as_deref(),
+            local_app_data: self.local_app_data.as_deref(),
+        }
+    }
+}
+
 impl StatusReader {
     pub fn new(root: PathBuf, store: InstallStore, list: Arc<ListClient>) -> Self {
         Self {
@@ -142,28 +176,22 @@ impl StatusReader {
     }
 
     pub async fn read(&self) -> Result<StatusRows, String> {
-        let config =
-            HarnessPaths::read(&config::config_path(&self.root)).map_err(|why| why.to_string())?;
-        let path = std::env::var_os("PATH");
-        let path_dirs: Vec<_> = path.iter().flat_map(std::env::split_paths).collect();
-        let windows = cfg!(windows);
-        let home =
-            std::env::var_os(if windows { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-        let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        self.rows(
-            &config,
-            &SearchPaths {
-                platform: if windows {
-                    SearchPlatform::Windows
-                } else {
-                    SearchPlatform::Unix
-                },
-                path_dirs: &path_dirs,
-                home: home.as_deref(),
-                local_app_data: local_app_data.as_deref(),
-            },
-        )
-        .await
+        let config = self.config_paths()?;
+        self.rows(&config, &SearchEnvironment::read().paths()).await
+    }
+
+    fn config_paths(&self) -> Result<HarnessPaths, String> {
+        HarnessPaths::read(&config::config_path(&self.root)).map_err(|why| why.to_string())
+    }
+
+    fn snapshot(&self) -> (Option<Document>, Timestamp) {
+        self.list
+            .read(|state, trust, now| (state.snapshot(trust, now), now))
+    }
+
+    fn revalidate(&self) -> Result<Option<u64>, ListError> {
+        self.list
+            .read(|state, trust, now| state.revalidate(trust, now))
     }
 
     async fn rows(
@@ -172,9 +200,7 @@ impl StatusReader {
         paths: &SearchPaths<'_>,
     ) -> Result<StatusRows, String> {
         loop {
-            let (document, now) = self
-                .list
-                .read(|state, trust, now| (state.snapshot(trust, now), now));
+            let (document, now) = self.snapshot();
             let list = CurrentList {
                 document: document.as_ref(),
                 now,
@@ -197,9 +223,7 @@ impl StatusReader {
             );
             // A probe may have finished after a list refresh, expiry or change in key
             // authorization. Revisit the candidates with the new list and cached probes.
-            let latest = self
-                .list
-                .read(|state, trust, now| state.revalidate(trust, now).ok().flatten());
+            let latest = self.revalidate().ok().flatten();
             if latest != document.as_ref().map(Document::seq) {
                 continue;
             }
@@ -225,6 +249,22 @@ impl StatusReader {
         paths: &SearchPaths<'_>,
         list: &CurrentList<'_>,
     ) -> StatusRow {
+        self.discover_with(harness, explicit, paths, list, || {
+            self.store
+                .selected(harness, SelectionMode::Status)
+                .map_err(|why| why.reason)
+        })
+        .await
+    }
+
+    async fn discover_with(
+        &self,
+        harness: DiscoverableHarness,
+        explicit: Option<&Path>,
+        paths: &SearchPaths<'_>,
+        list: &CurrentList<'_>,
+        selected_private: impl FnOnce() -> Result<Option<PrivateCandidate<VersionPin>>, String>,
+    ) -> StatusRow {
         let selection = harness_discovery::select(
             SelectionRequest {
                 harness,
@@ -233,11 +273,7 @@ impl StatusReader {
                 explicit,
                 mode: SelectionMode::Status,
             },
-            || {
-                self.store
-                    .selected(harness, SelectionMode::Status)
-                    .map_err(|why| why.reason)
-            },
+            selected_private,
             async |path| self.probes.get(harness.into(), path, None).await,
             |harness, version| list.label(harness, version),
         )
