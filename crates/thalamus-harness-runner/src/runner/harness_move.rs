@@ -1216,9 +1216,7 @@ impl Runner {
             .transpose()
             .map_err(unavailable)?;
         drop(move_in);
-        crate::private_fs::open_regular(&files.spool)
-            .and_then(|file| file.sync_all())
-            .map_err(unavailable)?;
+        crate::private_fs::sync_regular(&files.spool).map_err(unavailable)?;
         if std::time::Instant::now() >= deadline {
             return Err(unavailable("translation exceeded the staging time budget"));
         }

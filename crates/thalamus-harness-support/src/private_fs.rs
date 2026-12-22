@@ -122,8 +122,16 @@ fn not_reparse(_metadata: &fs::Metadata) -> bool {
 
 /// Do not follow a link at the final component or block opening a substituted FIFO.
 pub fn open_regular(path: &Path) -> io::Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
+    open_checked(path, fs::OpenOptions::new().read(true))
+}
+
+/// Flush a private file that another writer, such as SQLite, has already closed.
+/// Windows refuses to flush a file that was opened only for reading.
+pub fn sync_regular(path: &Path) -> io::Result<()> {
+    open_checked(path, fs::OpenOptions::new().read(true).write(cfg!(windows)))?.sync_all()
+}
+
+fn open_checked(path: &Path, options: &mut fs::OpenOptions) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -257,6 +265,17 @@ fn dropping_a_private_spool_directory_leaves_a_redirected_tree_alone() {
         fs::read(&sentinel).expect("foreign tree was removed"),
         b"unrelated data"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn a_closed_private_file_can_be_flushed_and_a_directory_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("closed");
+    fs::write(&path, b"test contents").unwrap();
+    sync_regular(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"test contents");
+    assert!(sync_regular(root.path()).is_err());
 }
 
 #[cfg(all(test, windows))]
