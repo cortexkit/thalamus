@@ -51,10 +51,7 @@ pub(super) fn loopback_uri(url: &str) -> Result<Uri> {
                 !p.is_empty()
                     && p.bytes().all(|b| b.is_ascii_digit())
                     && p.parse::<u16>().is_ok_and(|n| n != 0)
-            }) =>
-        {
-            ()
-        }
+            }) => {}
         _ => {
             return Err(failed(
                 "artifact URL requires a valid port and no credentials",
