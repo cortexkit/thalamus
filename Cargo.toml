@@ -84,7 +84,7 @@ cortexkit-role-agent-data = "0.4.2"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
 cortexkit-role-llm-runner = "=0.10.54"
-cortexkit-role-budget = "=0.1.4"
+cortexkit-role-budget = "=0.1.10"
 fusiform-protocol = "=0.110.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"

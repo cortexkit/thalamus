@@ -199,6 +199,16 @@ pub trait Provider: Send + Sync {
     async fn discover_budget(&self) -> Result<String, CallFailure> {
         Err(CallFailure::Unreachable)
     }
+    /// Whether the running module `module` lists `capability` now. The budget owner lists
+    /// its optional capabilities beside `budget/v1` in the daemon's catalog, so they are
+    /// looked up there, as the owner is, before every question that needs one.
+    async fn lists_capability(
+        &self,
+        _module: &str,
+        _capability: &str,
+    ) -> Result<bool, CallFailure> {
+        Ok(false)
+    }
     /// The optional groups routing's `role.describe` says it reads, including names
     /// this build does not know. `None` means not read yet or a failed read: do not
     /// send optional members on that evidence.

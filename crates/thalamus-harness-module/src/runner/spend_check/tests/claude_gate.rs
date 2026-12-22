@@ -10,18 +10,18 @@ use std::sync::Arc;
 const A: &str = "key-a";
 const B: &str = "key-b";
 
-async fn claude_rig(held: bool) -> Rig {
+pub(super) async fn claude_rig(held: bool) -> Rig {
     let mut owner = stand_in::owner();
     owner.identity.harness = host::CLAUDE_CODE.into();
     Rig::start(owner, false, held).await
 }
 
-fn digest(text: &str) -> String {
+pub(super) fn digest(text: &str) -> String {
     messages_digest(&json!([{"role":"user","content":text}]))
 }
 
 impl Rig {
-    async fn claude_admit(&self, digest: &str, continues: bool) -> Admission {
+    pub(super) async fn claude_admit(&self, digest: &str, continues: bool) -> Admission {
         self.f
             .runner
             .admit_claude_main(
@@ -37,7 +37,7 @@ impl Rig {
             .await
     }
 
-    async fn gate(&self, digest: &str, credential_id: Option<&str>) -> Answer {
+    pub(super) async fn gate(&self, digest: &str, credential_id: Option<&str>) -> Answer {
         spend_gate(
             &self.f.runner,
             &self.session,
@@ -49,16 +49,20 @@ impl Rig {
     }
 
     fn gate_predecessor(&self, num: i64) {
+        self.gate_predecessor_on(num, "opus");
+    }
+
+    pub(super) fn gate_predecessor_on(&self, num: i64, model: &str) {
         // The journal decoder has its own test. Seed a stored step here so the
         // stand-in exercises the same pricing path without running the CLI.
         let admission_id = self.stored().budget_hold.unwrap().admission_id;
         self.f.runner.store.write(&self.session, |tx| {
             tx.tx.execute("INSERT INTO harness_runner_held_step
                 (session_ref, mid, step_ref, run_id, step_number, provider, model, usage, admission_id)
-                VALUES (?1, ?2, ?2, ?3, ?4, 'anthropic', 'opus', ?5, ?6)",
+                VALUES (?1, ?2, ?2, ?3, ?4, 'anthropic', ?7, ?5, ?6)",
                 rusqlite::params![self.session, num.to_string(), self.run, num,
                     json!({"input_tokens":11,"output_tokens":10,"cached_input_tokens":2,"cache_write_tokens":4}).to_string(),
-                    admission_id,
+                    admission_id, model,
                 ])?;
             Ok(())
         }).unwrap();

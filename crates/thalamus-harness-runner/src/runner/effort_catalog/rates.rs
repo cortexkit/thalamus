@@ -92,7 +92,9 @@ impl Rates {
         }
     }
 
-    fn price(&self, counts: [u64; 4]) -> Option<NonZeroU64> {
+    /// `None` when a needed rate is unknown. `Some(0)` only when every needed rate is
+    /// stated as zero: each other term rounds up to at least one.
+    fn price(&self, counts: [u64; 4]) -> Option<u64> {
         let prompt: u128 = counts[..3].iter().copied().map(u128::from).sum();
         // The Spending Tracker counts upper context tiers as unpriced when measuring
         // spend against limits: the catalog does not say whether such a rate covers
@@ -110,7 +112,7 @@ impl Rates {
                 total = total.saturating_add(rate?.nanos(count));
             }
         }
-        NonZeroU64::new(total)
+        Some(total)
     }
 }
 
@@ -164,12 +166,9 @@ impl Catalog {
 impl Runner {
     /// Price the predecessor captured by the spend-check transaction. Call only once
     /// the transaction and session lock have been released, with the time still left
-    /// in the shared pre-send budget.
-    pub async fn price_held_step(
-        &self,
-        step: &HeldStepUsage,
-        remaining: Duration,
-    ) -> Option<NonZeroU64> {
+    /// in the shared pre-send budget. `None` means the price is unknown, `Some(0)` that
+    /// the catalog states the step cost nothing.
+    pub async fn price_held_step(&self, step: &HeldStepUsage, remaining: Duration) -> Option<u64> {
         let counts = token_counts(step.usage)?;
         if counts == [0; 4]
             || remaining.is_zero()

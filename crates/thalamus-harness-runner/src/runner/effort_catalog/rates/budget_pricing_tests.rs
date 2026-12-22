@@ -2,7 +2,7 @@ use super::*;
 use crate::compaction::client::{Error, Transport};
 use crate::routing::PlacedHold;
 use crate::runner::{stand_in, RunRecord};
-use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
 use std::sync::Mutex;
 use tokio::sync::oneshot;
 
@@ -15,6 +15,8 @@ pub struct PricingCatalog {
     pub calls: Mutex<Vec<Value>>,
     pub version: AtomicI64,
     pub stall_next_get: Mutex<Option<Pause>>,
+    /// The models named "unpriced" have rates now, as after the catalog learned them.
+    pub all_priced: AtomicBool,
 }
 
 fn fact(units: i64, exponent: u8, per: Option<u64>) -> Value {
@@ -53,8 +55,11 @@ impl Transport for PricingCatalog {
                     release.await.unwrap();
                 }
                 let key = format!("{provider}/{model}");
-                let facts = if model == "unpriced" {
+                let facts = if model == "unpriced" && !self.all_priced.load(SeqCst) {
                     json!({})
+                } else if model == "free" {
+                    json!({"rate.input":fact(0, 0, None), "rate.output":fact(0, 0, None),
+                        "rate.cache_read":fact(0, 0, None), "rate.cache_write":fact(0, 0, None)})
                 } else {
                     json!({"rate.input":fact(2 + version, 0, None), "rate.output":fact(5, 0, None),
                         "rate.cache_read":fact(1, 0, None), "rate.cache_write":fact(3, 0, None),
@@ -82,7 +87,7 @@ fn prices_exact_decimal_terms_and_rounds_each_up() {
         "rate.output":fact(1, 0, Some(3_000_000_000)), // 1/3 nano/token
         "rate.cache_read":fact(5, 10, Some(2)),       // 1/4 nano/token
     }));
-    assert_eq!(rates.price([10, 1, 0, 1]).map(NonZeroU64::get), Some(1_252));
+    assert_eq!(rates.price([10, 1, 0, 1]), Some(1_252));
 
     let tiny = TokenRate::from_fact(&fact(1, u8::MAX, None)).unwrap();
     assert_eq!(tiny.nanos(1), 1);
@@ -97,7 +102,7 @@ fn prices_exact_decimal_terms_and_rounds_each_up() {
         bare: [Some(ninth); 4],
         ..Rates::default()
     };
-    assert_eq!(sum.price([1, 1, 1, 1]).map(NonZeroU64::get), Some(u64::MAX));
+    assert_eq!(sum.price([1, 1, 1, 1]), Some(u64::MAX));
 }
 
 #[test]
@@ -109,20 +114,14 @@ fn context_boundary_counts_cache_read_and_write_but_not_output() {
         "rate.output.above_context.20":fact(8, 0, None),
         "rate.input.above_context.100":fact(9, 0, None),
     }));
-    assert_eq!(
-        rates.price([12, 4, 3, 70]).map(NonZeroU64::get),
-        Some(176_000)
-    );
-    assert_eq!(
-        rates.price([12, 4, 4, 70]).map(NonZeroU64::get),
-        Some(180_000)
-    );
+    assert_eq!(rates.price([12, 4, 3, 70]), Some(176_000));
+    assert_eq!(rates.price([12, 4, 4, 70]), Some(180_000));
     assert_eq!(rates.price([12, 4, 5, 70]), None);
     assert_eq!(rates.price([u64::MAX, u64::MAX, u64::MAX, 1]), None);
 }
 
 #[test]
-fn no_estimate_for_an_unknown_count_or_an_unpriced_required_rate_or_a_zero_total() {
+fn no_price_for_an_unknown_count_or_an_unpriced_required_rate_but_zero_for_stated_zero_rates() {
     let rates = rates(json!({
         "rate.input":{"state":"unpriced", "reason":"missing_rate"},
         "rate.output":fact(1, 0, None),
@@ -132,8 +131,8 @@ fn no_estimate_for_an_unknown_count_or_an_unpriced_required_rate_or_a_zero_total
     }));
     assert_eq!(rates.price([1, 0, 0, 1]), None);
     assert_eq!(rates.price([0, 1, 0, 1]), None);
-    assert_eq!(rates.price([0, 0, 1, 0]), None);
-    assert_eq!(rates.price([0, 0, 0, 1]).map(NonZeroU64::get), Some(1_000));
+    assert_eq!(rates.price([0, 0, 1, 0]), Some(0));
+    assert_eq!(rates.price([0, 0, 0, 1]), Some(1_000));
     let mut usage = StepUsage::unreported();
     usage.output_tokens = Some(1);
     assert_eq!(token_counts(usage), None);
@@ -146,7 +145,7 @@ fn no_estimate_for_an_unknown_count_or_an_unpriced_required_rate_or_a_zero_total
 async fn caches_answered_rates_by_route_and_invalidates_them_when_the_version_advances() {
     let remote = Arc::new(PricingCatalog::default());
     let catalog = Catalog::new(remote.clone());
-    let expected_price = |rates: Arc<Rates>| rates.price([1, 0, 0, 1]).unwrap().get();
+    let expected_price = |rates: Arc<Rates>| rates.price([1, 0, 0, 1]).unwrap();
     for _ in 0..2 {
         assert_eq!(
             expected_price(catalog.rates("anthropic", "opus", BUDGET).await.unwrap()),
@@ -211,7 +210,7 @@ async fn a_cold_timeout_and_a_reply_from_before_a_version_bump_cannot_fill_the_c
     unblock.send(()).unwrap();
     assert!(stale.await.unwrap().is_none());
     let rates = catalog.rates("anthropic", "opus", BUDGET).await.unwrap();
-    assert_eq!(rates.price([1, 0, 0, 1]).map(NonZeroU64::get), Some(9_000));
+    assert_eq!(rates.price([1, 0, 0, 1]), Some(9_000));
     assert_eq!(remote.calls.lock().unwrap().len(), 4);
 }
 
@@ -405,11 +404,7 @@ async fn prices_a_stored_opencode2_reasoning_step_once_with_the_payer_closed() {
     assert_eq!(step.usage.output_tokens, Some(10));
     // 11 input @ $2/M, 2 cache reads @ $1/M, 4 cache writes @ $3/M, 10 output @ $5/M.
     assert_eq!(
-        run.f
-            .runner
-            .price_held_step(&step, BUDGET)
-            .await
-            .map(NonZeroU64::get),
+        run.f.runner.price_held_step(&step, BUDGET).await,
         Some(86_000)
     );
 }

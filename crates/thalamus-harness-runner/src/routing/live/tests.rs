@@ -1127,3 +1127,72 @@ async fn whole_call_timeout_evicts_the_consumer_during_discovery_or_the_rpc() {
         assert_eq!(connections.load(Ordering::SeqCst), 2);
     }
 }
+
+/// The daemon's catalog: which one running module lists each capability.
+#[derive(Default)]
+struct Listed {
+    capabilities: Mutex<BTreeMap<&'static str, Result<&'static str, CallError>>>,
+}
+
+#[async_trait]
+impl Connection for Listed {
+    async fn resolve_provider(&self, capability: &str) -> Result<String, Failure> {
+        match self.capabilities.lock().unwrap().remove(capability) {
+            Some(Ok(module)) => Ok(module.into()),
+            Some(Err(error)) => Err(failure(error)),
+            None => Err(failure(CallError::CapabilityUnprovided {
+                capability: capability.into(),
+            })),
+        }
+    }
+    async fn call(
+        &self,
+        _: RouteTarget,
+        _: BindIdentity,
+        _: Vec<u8>,
+        _: CallOptions,
+    ) -> Result<Vec<u8>, Failure> {
+        panic!("a capability is read from the daemon's catalog, not from the module")
+    }
+}
+
+#[tokio::test]
+async fn a_budget_owner_capability_is_read_anew_from_the_catalog_and_must_be_the_owners() {
+    const CAPABILITY: &str = cortexkit_role_budget::BUDGET_UNPRICED_EXTEND_CAPABILITY;
+    let catalog = Arc::new(Listed::default());
+    let list = |capability, answer| {
+        catalog
+            .capabilities
+            .lock()
+            .unwrap()
+            .insert(capability, answer);
+    };
+    let (live, connections) = live(vec![Ok(catalog.clone()), Ok(catalog.clone())]);
+    list("budget/v1", Ok("tracker"));
+    assert_eq!(live.discover_budget().await.as_deref(), Ok("tracker"));
+
+    list(CAPABILITY, Ok("tracker"));
+    assert_eq!(live.lists_capability("tracker", CAPABILITY).await, Ok(true));
+    // The next version of the owner doesn't list it: nothing is remembered.
+    assert_eq!(
+        live.lists_capability("tracker", CAPABILITY).await,
+        Ok(false)
+    );
+    list(CAPABILITY, Ok("another-module"));
+    assert_eq!(
+        live.lists_capability("tracker", CAPABILITY).await,
+        Ok(false)
+    );
+    list(
+        CAPABILITY,
+        Err(CallError::CapabilityAmbiguous {
+            capability: CAPABILITY.into(),
+            claimants: vec!["another-module".into(), "tracker".into()],
+        }),
+    );
+    assert_eq!(
+        live.lists_capability("tracker", CAPABILITY).await,
+        Ok(false)
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+}
