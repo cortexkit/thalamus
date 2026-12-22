@@ -207,11 +207,6 @@ async fn real_antigravity_records_plain_feed() {
             Path::new(&dir),
             [
                 ("antigravity-role-describe", &describe_request, describe),
-                (
-                    "opencode2-role-describe",
-                    &describe_request,
-                    opencode_describe,
-                ),
                 ("ordered-subscribe", &ordered_request, refusal),
                 ("plain-subscribe", &plain_request, Value::Array(frames)),
                 ("session-history-display", &history_request, history),
@@ -375,7 +370,7 @@ fn check_planner_tool_parts(rig: &Rig) {
     );
 }
 
-fn write_samples(dir: &Path, samples: [(&str, &Value, Value); 5]) {
+fn write_samples(dir: &Path, samples: [(&str, &Value, Value); 4]) {
     let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
     let hostname = hostname.trim().to_ascii_lowercase();
     assert!(!hostname.is_empty(), "the Linux recording host has no name");
@@ -400,6 +395,11 @@ fn write_samples(dir: &Path, samples: [(&str, &Value, Value); 5]) {
             write(&format!("{stem}.{suffix}.json"), &text);
         }
     }
-    write("README.md", README);
+    // The recorded set also held an OpenCode 2 comparison, which this test no longer makes.
+    let readme: String = README
+        .split_inclusive('\n')
+        .filter(|line| !line.contains("opencode2-role-describe"))
+        .collect();
+    write("README.md", &readme);
     std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
 }
