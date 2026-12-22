@@ -133,7 +133,7 @@ old! {
         restart: Option<OldRestart>,
         #[serde(default)]
         spend_checks: Option<OldChecks>,
-        /// The members this change leaves alone.
+        /// Every other stored member, kept so the run can be written back whole.
         #[serde(flatten)]
         rest: serde_json::Map<String, Value>,
     }

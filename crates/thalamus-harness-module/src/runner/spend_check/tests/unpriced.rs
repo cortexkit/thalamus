@@ -333,7 +333,10 @@ async fn budget_check_unpriced_question_is_saved_before_it_is_sent_and_repeated_
     let mut rig = unpriced_rig(stand_in::owner()).await;
     let (waiting, release) = rig.stall_owner();
     let lost = rig.spawn(request("two"));
-    waiting.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the owner is asked")
+        .unwrap();
     let sent = rig.calls("budget.verdict")[0].clone();
     assert_unpriced(&rig, &sent);
     let id = sent["request_id"].as_str().unwrap();
