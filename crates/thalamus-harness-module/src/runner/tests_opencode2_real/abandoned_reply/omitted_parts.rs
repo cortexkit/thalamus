@@ -125,18 +125,32 @@ async fn real_opencode2_recounts_after_an_unrun_tool() {
     tokio::time::timeout(Duration::from_secs(40), new_server(&rig, pid))
         .await
         .expect("no replacement host answered");
-    let before = tokio::time::timeout(
-        Duration::from_secs(10),
-        rig.call(&provider, "session.entries", page.clone()),
-    )
-    .await
-    .expect("the page after replacement did not answer");
+    // A page answers from the runner's index, and the driver takes the cut reply in only
+    // after the new server answers. Keep the first page that holds the reply.
+    let dead = tokio::time::Instant::now() + Duration::from_secs(15);
+    let before = loop {
+        let before = tokio::time::timeout(
+            Duration::from_secs(10),
+            rig.call(&provider, "session.entries", page.clone()),
+        )
+        .await
+        .expect("the page after replacement did not answer");
+        let entries = before["entries"].as_array().unwrap();
+        if entries.iter().any(|entry| entry["mid"] == mid) {
+            break before;
+        }
+        assert!(
+            tokio::time::Instant::now() < dead,
+            "cut reply wasn't read: {before}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     let reply = before["entries"]
         .as_array()
         .unwrap()
         .iter()
         .find(|entry| entry["mid"] == mid)
-        .unwrap_or_else(|| panic!("cut reply wasn't read: {before}"));
+        .unwrap();
     let pending = part(reply).expect("the replacement did not expose the unfinished call");
     // The number the first part after the cut reply must take: the reply's unrun call
     // never keeps one, whether it is first read as running (and numbered, until it

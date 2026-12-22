@@ -2,6 +2,7 @@
 //! after a reply that reports a nearly full context, one long prompt is enough. Its later
 //! requests carry only its summary, and the gateway puts every message back.
 use super::*;
+use crate::runner::store::harness_content::HarnessContent;
 use cortexkit_role_compaction::view::{Edit, EditOp, View};
 
 const LONG: usize = 188_000;
