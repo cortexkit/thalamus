@@ -74,7 +74,7 @@ fn write_rows(database: &Path, rows: &[Value]) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.5.1 or 2.6.6 in THALAMUS_OPENCODE2_BIN and the holder image"]
+#[ignore = "needs OpenCode 2.5.1, 2.6.6 or 2.6.7 in THALAMUS_OPENCODE2_BIN and the holder image"]
 async fn real_opencode2_imports_interrupted_assistants_without_losing_ordinals() {
     let Some(source) = isolated(TEST, "XDG_DATA_HOME") else {
         return;

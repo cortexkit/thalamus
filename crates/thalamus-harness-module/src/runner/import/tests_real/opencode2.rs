@@ -529,7 +529,7 @@ async fn real_opencode2_imports_inline_parts_unchanged() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.6.0, 2.6.1, 2.6.2, 2.6.3, 2.6.4, 2.6.5 or 2.6.6 in THALAMUS_OPENCODE2_BIN and the holder image"]
+#[ignore = "needs OpenCode 2.6.0, 2.6.1, 2.6.2, 2.6.3, 2.6.4, 2.6.5, 2.6.6 or 2.6.7 in THALAMUS_OPENCODE2_BIN and the holder image"]
 async fn real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal() {
     let Some(source) = isolated("runner::import::tests_real::opencode2::real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusal", "XDG_DATA_HOME") else { return };
     let binary = fs::canonicalize(std::env::var_os("THALAMUS_OPENCODE2_BIN").unwrap()).unwrap();
@@ -544,7 +544,7 @@ async fn real_opencode2_260_import_replays_signed_thinking_and_names_blob_refusa
     assert!(
         matches!(
             writer.as_str(),
-            "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.6.6"
+            "2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.6.6" | "2.6.7"
         ),
         "got OpenCode {writer}"
     );
