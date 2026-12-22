@@ -1451,6 +1451,14 @@ An open subscription waits on the session's change signal instead of polling. A 
 from another session, an earlier history line or before a store restore is
 `cursor_expired`.
 
+With `block_order: true` each block of a reply is announced with its position before its
+words, and words wait until every block up to theirs has started. When a reply's words
+waited more than half a second, the runner logs one line at the reply's end (target
+`thalamus-harness.display`, "a reply's live words were held back from ordered readers")
+with the message id, how many pieces waited, the longest wait and the block they waited
+for. Claude Code keeps a reply's tool calls behind all of its text, so a reply with text
+after a call streams in the order the model wrote it but is stored without `part_orders`.
+
 ## Compaction
 
 A plan's `compaction_item` names the session's compaction provider. The runner sends it

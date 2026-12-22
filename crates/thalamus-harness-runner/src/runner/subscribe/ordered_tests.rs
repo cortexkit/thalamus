@@ -2103,7 +2103,7 @@ async fn block_order_logs_a_long_hold_once_when_the_reply_ends() {
             stored(&f);
             end_display(&f, &owner).await;
             f.observe(&reference).await;
-            // A later message's end finds the reply gone and logs nothing more.
+            // The same display end again finds the reply already logged.
             end_display(&f, &owner).await;
         })
         .await;
