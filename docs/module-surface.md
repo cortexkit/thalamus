@@ -79,7 +79,8 @@ paths if you invoke the module's `doctor check` command directly.
 | `store.missing` | The main database is absent, as it is before the first start. |
 | `store.schema_ahead` | The main or payer database was upgraded by a newer release; this build cannot use that schema. |
 | `settings.invalid` | User settings break a rule the module checks in addition to the declared settings schema. |
-| `deployment.missing` | The install file is absent. |
+| `deployment.none` | No agent program was set up on this computer yet: the install file is absent and no agent ever ran. |
+| `deployment.missing` | The install file is absent although agents ran here before. |
 | `deployment.invalid` | The install file could not be read or did not pass deployment validation. |
 | `host.executable_missing` | An enabled, installed host's program is missing or is not executable. |
 | `host.version_unsupported` | A version named in the install file is not supported by this build. Doctor does not launch a program to ask its version. |

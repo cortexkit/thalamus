@@ -92,8 +92,13 @@ fn settings_only_reports_rules_beyond_the_schema() {
 }
 
 #[test]
-fn deployment_missing_and_invalid_are_distinct() {
+fn deployment_none_missing_and_invalid_are_distinct() {
     let (_temp, paths) = rig();
+    assert_eq!(
+        ids(&deployment_findings(&paths, Mode::Quick)),
+        ["deployment.none"]
+    );
+    std::fs::create_dir_all(paths.root().join("pi-sessions/one")).unwrap();
     assert_eq!(
         ids(&deployment_findings(&paths, Mode::Quick)),
         ["deployment.missing"]
