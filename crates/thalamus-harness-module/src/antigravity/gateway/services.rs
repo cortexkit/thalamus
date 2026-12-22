@@ -123,6 +123,8 @@ pub struct StepPlan {
     pub cut: Option<String>,
     /// The applied view's version, `None` before the provider's first view.
     pub view_version: Option<u64>,
+    /// The render rules that the applied view was first served with.
+    pub render_epoch: u32,
 }
 
 /// The session's compaction, as the gateway renders a planner request's history from it.

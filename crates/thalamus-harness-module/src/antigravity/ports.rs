@@ -459,6 +459,7 @@ impl Compaction for HistoryPort {
                 plan: step.plan,
                 cut: step.cut,
                 view_version: step.view_version,
+                render_epoch: step.render_epoch,
             })),
             Err(refusal) => {
                 tracing::warn!(target: "antigravity", session = %reference, code = %refusal.code,
