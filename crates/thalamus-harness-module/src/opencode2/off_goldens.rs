@@ -77,6 +77,13 @@ async fn off_mode_matches_the_legacy_heads_server_byte_for_byte() {
         .unwrap()
         .to_owned();
 
+    // The stand-in server below lists Anthropic models, which OpenCode does only for a
+    // provider in its launch file. Name it there after the launch was recorded.
+    let launch = host.state_dir.join("opencode.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&launch).unwrap()).unwrap();
+    settings["enabled_providers"] = json!(["anthropic"]);
+    fs::write(&launch, settings.to_string()).unwrap();
+
     let mut created = false;
     let server = super::prompt_tests::server_replying(32, false, false, move |request| {
         let (method, target) = request.split_once(' ').unwrap();
