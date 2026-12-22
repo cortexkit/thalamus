@@ -3941,7 +3941,13 @@ async fn a_prompt_the_upgrade_stores_again_keeps_how_it_was_delivered() {
 async fn a_stored_result_tombstones_only_a_record_that_agrees_with_it() {
     use store::tool_call_records::{CallState, ToolCallRecord};
     let user = says("user", "deploy please");
-    let calls: Vec<Value> = ["toolu_agrees", "toolu_differs", "toolu_lost"]
+    let ids = [
+        "toolu_agrees",
+        "toolu_differs",
+        "toolu_lost",
+        "toolu_no_text",
+    ];
+    let calls: Vec<Value> = ids
         .iter()
         .map(|id| json!({"type":"tool_use","id":id,"name":"echo","input":{}}))
         .collect();
@@ -3949,7 +3955,9 @@ async fn a_stored_result_tombstones_only_a_record_that_agrees_with_it() {
     let result = json!({"role":"user","content":[
         {"type":"tool_result","tool_use_id":"toolu_agrees","content":"done"},
         {"type":"tool_result","tool_use_id":"toolu_differs","content":"stopped","is_error":true},
-        {"type":"tool_result","tool_use_id":"toolu_lost","content":"stopped","is_error":true}]});
+        {"type":"tool_result","tool_use_id":"toolu_lost","content":"stopped","is_error":true},
+        {"type":"tool_result","tool_use_id":"toolu_no_text","is_error":true,
+            "content":cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT}]});
     let text = [
         json!({"type":"user","message":user}).to_string(),
         request("calls-1", None, 0, &[&user]),
@@ -3976,7 +3984,9 @@ async fn a_stored_result_tombstones_only_a_record_that_agrees_with_it() {
     own_fact_turn(&rig, &user);
     let reference = rig.reference();
     let succeeded = json!({"outcome": "completed", "result": "ok"});
-    for id in ["toolu_agrees", "toolu_differs", "toolu_lost"] {
+    // Its provider reported no failure, but the model was given an error in its place.
+    let no_text = json!({"outcome": "completed", "result": {"structuredContent": {"n": 1}}});
+    for id in ids {
         let key = format!("msg_calls/{id}");
         let record = ToolCallRecord {
             tool_route: None,
@@ -4004,9 +4014,14 @@ async fn a_stored_result_tombstones_only_a_record_that_agrees_with_it() {
                 .lose_tool_call(&reference, &key, "earlier", 1)
                 .unwrap());
         } else {
+            let outcome = if id == "toolu_no_text" {
+                &no_text
+            } else {
+                &succeeded
+            };
             assert!(rig
                 .runner
-                .settle_tool_call(&reference, &key, "earlier", 1, &succeeded)
+                .settle_tool_call(&reference, &key, "earlier", 1, outcome)
                 .unwrap());
         }
     }
@@ -4018,6 +4033,7 @@ async fn a_stored_result_tombstones_only_a_record_that_agrees_with_it() {
             .map(|record| (record.state, record.outcome))
     };
     assert_eq!(state("toolu_agrees"), Some((CallState::Tombstone, None)));
+    assert_eq!(state("toolu_no_text"), Some((CallState::Tombstone, None)));
     assert_eq!(
         state("toolu_differs"),
         Some((CallState::Done, Some(succeeded))),

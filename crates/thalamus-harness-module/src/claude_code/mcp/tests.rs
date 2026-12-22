@@ -1488,7 +1488,11 @@ fn a_lane_reply_becomes_the_tool_result_the_model_reads() {
     );
     assert_eq!(
         reply::result(&done(json!({"n": 2})), &tool),
-        json!({"content": [{"type": "text", "text": "{\"n\":2}"}]})
+        reply::refusal(cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT)
+    );
+    assert_eq!(
+        reply::result(&done(json!([1, 2])), &tool),
+        json!({"content": [{"type": "text", "text": "[1,2]"}]})
     );
     assert_eq!(
         reply::result(
@@ -1518,22 +1522,28 @@ fn a_lane_reply_becomes_the_tool_result_the_model_reads() {
 #[test]
 fn missing_model_text_never_echoes_program_data() {
     let tool = echo_tool();
-    let mut broken = Vec::new();
-    for (name,shape) in [("missing",json!({})), ("malformed",json!({"content":2})), ("empty",json!({"content":[]})), ("explicit",json!({"content":[{"type":"text","text":"ok"}]}))] {
-        for error in [true,false] {
-            let mut first=None;
-            for n in [0,1,60000] {
-                let mut input=shape.clone();
-                input["isError"]=json!(error);
-                if n>0 {input["structuredContent"]=json!({"synthetic_code_only":"q".repeat(n)});}
-                let output=reply::result(&json!({"result":{"outcome":"completed","result":input}}),&tool);
-                let bytes=serde_json::to_vec(&output).unwrap();
-                if n==0 {first=Some(bytes.clone());}
-                if Some(&bytes)!=first.as_ref() || output.to_string().contains("synthetic_code_only") {broken.push((name,error,n,bytes.len()));}
+    for shape in [
+        json!({}),
+        json!({"content":2}),
+        json!({"content":[]}),
+        json!({"content":[{"type":"text","text":"ok"}]}),
+    ] {
+        for error in [true, false] {
+            let mut reply = shape.clone();
+            reply["isError"] = json!(error);
+            let shown = |reply: &Value| {
+                reply::result(
+                    &json!({"result":{"outcome":"completed","result":reply}}),
+                    &tool,
+                )
+            };
+            let without = shown(&reply);
+            for size in [1, 60_000] {
+                reply["structuredContent"] = json!({"program_only":"q".repeat(size)});
+                assert_eq!(shown(&reply), without, "{shape} {error} {size}");
             }
         }
     }
-    assert!(broken.is_empty(),"unexpected program-dependent MCP blocks: {broken:?}");
 }
 
 #[test]
@@ -1570,7 +1580,7 @@ fn a_lane_reply_sends_only_model_facing_tool_content() {
     );
     assert_eq!(
         reply::result(&done(json!({"structuredContent": {"n": 2}})), &tool),
-        json!({"content": [{"type": "text", "text": "{\"structuredContent\":{\"n\":2}}"}]})
+        reply::refusal(cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT)
     );
 }
 

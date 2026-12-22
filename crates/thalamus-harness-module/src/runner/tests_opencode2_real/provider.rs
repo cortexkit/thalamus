@@ -18,6 +18,13 @@ impl crate::native_tools::Route for ToolRoute {
     ) -> Result<Value, crate::native_tools::Outcome> {
         self.inner.request(body, timeout).await
     }
+    async fn request_model_tool(
+        &self,
+        body: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, crate::native_tools::ToolFailure> {
+        self.inner.request_model_tool(body, timeout).await
+    }
     fn declares_tool_result_v1(&self) -> bool {
         self.inner.declares_tool_result_v1()
     }

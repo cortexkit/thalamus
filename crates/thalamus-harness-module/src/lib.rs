@@ -76,14 +76,14 @@ pub(crate) use thalamus_harness_runner::payer;
 pub mod pi_head;
 pub mod pi_hosted;
 pub mod preflight;
+#[cfg(test)]
+mod program_only_data;
 pub mod reclaim_lines;
 pub mod repair_hidden_pi_replies;
 pub use thalamus_harness_runner::removals;
 pub mod restore_install;
 pub mod retention_apply_command;
 use thalamus_harness_runner::routing;
-#[cfg(test)]
-mod program_probe;
 pub mod runner;
 mod runner_assembly;
 pub use runner_assembly::{RunnerAssembly, StoreAssembly};

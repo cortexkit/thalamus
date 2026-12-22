@@ -6443,7 +6443,7 @@ async fn held_call_completes(rig_name: &str, session: &str, hold_secs: u64) {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held": {"reason": "waiting for consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}),
     );
     let binding = rig.binding(session);
     let started = rig
@@ -6572,7 +6572,7 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held": {"reason": "waiting for consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}),
     );
     let session = "ses_heldrestart01";
     let binding = rig.binding(session);
@@ -6797,7 +6797,7 @@ async fn real_opencode2_held_tool_call_survives_a_restart_keeping_its_server() {
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
-        json!({"held": {"reason": "waiting for consent"}}),
+        json!({"content": [{"type": "text", "text": "Waiting."}], "held": {"reason": "awaiting_consent"}}),
     );
     let binding = rig.binding("ses_heldkept01");
     let reference = binding.session_ref().unwrap();

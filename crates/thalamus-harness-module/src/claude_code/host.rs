@@ -3893,9 +3893,9 @@ fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
 
 /// How a call ended as its record tells, in the terms of a stored result
 /// ([`super::journal::StoredResult`]); `None` while the record holds no outcome (the call
-/// is still out, or may have run with its result lost). A provider's completed answer
-/// that is itself an error (`isError`) reaches Claude Code as a failed result
-/// (`anthropic_formats::outcome_result`), so it tells `Failed`, as Claude Code stores it.
+/// is still out, or may have run with its result lost). A completed answer that is itself
+/// an error, or has nothing for the model, reaches Claude Code as a failed result, so it
+/// tells `Failed`, as Claude Code stores it.
 fn recorded_result(
     record: &crate::runner::store::tool_call_records::ToolCallRecord,
 ) -> Option<super::journal::StoredResult> {
@@ -3904,11 +3904,7 @@ fn recorded_result(
     if record.state != CallState::Done {
         return None;
     }
-    let succeeded = record.withdrawal.is_none()
-        && record.outcome.as_ref().is_some_and(|outcome| {
-            outcome["outcome"] == "completed" && outcome["result"]["isError"] != true
-        });
-    Some(if succeeded {
+    Some(if record.reads_as_succeeded() {
         StoredResult::Succeeded
     } else {
         StoredResult::Failed

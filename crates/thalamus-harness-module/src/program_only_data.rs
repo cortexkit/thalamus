@@ -1,85 +1,134 @@
+//! Replies for the real-host tests which prove that a provider's program-only data never
+//! reaches a model. A reply can carry `structuredContent` for programs beside the
+//! `content` a model reads. Each host is given the same replies with and without such
+//! data, and the model requests it then makes must be the same and must not contain it,
+//! also when the reply has no usable `content` to send.
+use cortexkit_role_tool_provider::result::NO_MODEL_FACING_CONTENT;
 use serde_json::{json, Value};
-const PROBE: &str = "PROGRAM_DATA_ONLY_";
-pub fn samples() -> Vec<(String, Value)> {
+use std::collections::BTreeMap;
+
+const PROGRAM_ONLY: &str = "PROGRAM_ONLY_DATA_";
+const MODEL_TEXT: &str = "MODEL_FACING_TEXT";
+
+/// What the model must be given for a reply.
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Text,
+    /// Nothing: a host may put its own words in place of an empty result.
+    Empty,
+    /// The runner's fixed error.
+    NoContent,
+}
+
+pub struct Case {
+    pub name: String,
+    pub reply: Value,
+    /// Cases with the same group differ only in what the model must not notice.
+    group: String,
+    shown: Shown,
+}
+
+/// Every reply shape, with `isError` absent, false and true, and each of those without
+/// and with program data.
+pub fn cases() -> Vec<Case> {
+    let shapes = [
+        (
+            "text",
+            json!({"content":[{"type":"text","text":MODEL_TEXT}]}),
+            Shown::Text,
+        ),
+        ("missing-content", json!({}), Shown::NoContent),
+        (
+            "malformed-content",
+            json!({"content":{"text":"bad"}}),
+            Shown::NoContent,
+        ),
+        ("empty-content", json!({"content":[]}), Shown::Empty),
+        (
+            "empty-text",
+            json!({"content":[{"type":"text","text":""}]}),
+            Shown::Empty,
+        ),
+        ("output", json!({"output":MODEL_TEXT}), Shown::Text),
+        (
+            "output-and-content",
+            json!({"output":MODEL_TEXT,"content":[{"type":"text","text":"NOT_SHOWN"}]}),
+            Shown::Text,
+        ),
+    ];
     let mut cases = Vec::new();
-    let scenario = std::env::var("CONTROL_SCENARIO").unwrap_or_default();
-    for (name, shape) in [
-        (
-            "ordinary",
-            json!({"content":[{"type":"text","text":"MODEL_LABEL"}]}),
-        ),
-        ("missing", json!({})),
-        ("empty", json!({"content":[]})),
-        ("empty_text", json!({"content":[{"type":"text","text":""}]})),
-        ("malformed", json!({"content":{"text":"bad"}})),
-        ("output", json!({"output":"MODEL_LABEL"})),
-        (
-            "mixed",
-            json!({"output":"MODEL_LABEL","content":[{"type":"text","text":"NOT_THE_LEGACY_OUTPUT"}]}),
-        ),
-    ] {
-        for failed in [false, true] {
-            for n in [8, 60000] {
-                let mut v = shape.clone();
-                if scenario != "absent" || failed {
-                    v["isError"] = json!(failed);
+    for (shape, reply, shown) in shapes {
+        for (status, is_error) in [
+            ("no-status", None),
+            ("ok", Some(false)),
+            ("error", Some(true)),
+        ] {
+            for program in [false, true] {
+                let mut reply = reply.clone();
+                if let Some(is_error) = is_error {
+                    reply["isError"] = json!(is_error);
                 }
-                if scenario != "absent" || n > 8 {
-                    v["structuredContent"] = json!({"program":format!("{PROBE}{}", "x".repeat(n))});
+                if program {
+                    // Larger than the model's limit, so a copy would also be cut.
+                    reply["structuredContent"] =
+                        json!({"program":format!("{PROGRAM_ONLY}{}", "x".repeat(60_000))});
                 }
-                let flag = if scenario == "absent" && !failed {
-                    "no-status"
-                } else if failed {
-                    "true"
-                } else {
-                    "false"
-                };
-                cases.push((format!("{name}-{flag}"), v));
+                let failed = is_error == Some(true) || shown == Shown::NoContent;
+                cases.push(Case {
+                    name: format!(
+                        "{shape}-{status}-{}",
+                        if program { "program" } else { "plain" }
+                    ),
+                    reply,
+                    group: format!("{shape}-{failed}"),
+                    shown,
+                });
             }
         }
     }
     cases
 }
-pub fn check(host: &str, samples: Vec<(String, Value)>) {
-    assert_eq!(samples.len(), 28);
-    let mut problems = Vec::new();
-    for pair in samples.chunks_exact(2) {
-        let [(case, a), (next, b)] = pair else {
-            unreachable!()
-        };
-        assert_eq!(case, next);
-        let (one, two) = (a.to_string(), b.to_string());
-        let found = one.contains(PROBE) || two.contains(PROBE);
-        let same = one.as_bytes() == two.as_bytes();
-        eprintln!(
-            "PROJECTION {host} {case} equal={same} program={found} lengths={}/{}",
-            one.len(),
-            two.len()
+
+/// What one host's model was sent, checked case by case.
+#[derive(Default)]
+pub struct Seen(BTreeMap<String, String>);
+
+impl Seen {
+    /// Check the model `requests` made after `case` was answered, and the one tool
+    /// `result` they carry.
+    pub fn check(&mut self, case: &Case, requests: &[Value], result: &Value) {
+        let Case {
+            name, group, shown, ..
+        } = case;
+        assert!(!requests.is_empty(), "{name}: no model request");
+        assert!(
+            !json!(requests).to_string().contains(PROGRAM_ONLY),
+            "{name}: program data reached the model: {result}"
         );
-        let invalid = case.starts_with("missing-") || case.starts_with("malformed-");
-        if case.starts_with("mixed-") {
-            assert!(
-                one.contains("MODEL_LABEL") && !one.contains("NOT_THE_LEGACY_OUTPUT"),
-                "{host}: wrong mixed selection"
-            );
+        // Ids and cache marks differ between calls without any change to the result.
+        let mut result = result.clone();
+        for member in ["tool_use_id", "tool_call_id", "id", "cache_control"] {
+            result.as_object_mut().unwrap().remove(member);
         }
-        if case.starts_with("empty") && one.len() < 320 && !found {
-            eprintln!("EMPTY-SYNTHETIC {host} {case}: {one}");
-        }
-        if found
-            || !same
-            || (case.starts_with("ordinary-") && !one.contains("MODEL_LABEL"))
-            || (invalid && !one.contains("Tool returned no model-facing content."))
-        {
-            problems.push(case.clone());
-        }
+        let result = result.to_string();
+        assert!(!result.contains("NOT_SHOWN"), "{name}: {result}");
+        assert_eq!(
+            result.contains(MODEL_TEXT),
+            *shown == Shown::Text,
+            "{name}: {result}"
+        );
+        assert_eq!(
+            result.contains(NO_MODEL_FACING_CONTENT),
+            *shown == Shown::NoContent,
+            "{name}: {result}"
+        );
+        let first = self
+            .0
+            .entry(group.clone())
+            .or_insert_with(|| result.clone());
+        assert_eq!(
+            &result, first,
+            "{name}: the model could tell the replies apart"
+        );
     }
-    assert!(problems.is_empty(), "{host}: {problems:?}");
-}
-pub fn projection(mut r: Value) -> Value {
-    assert!(r.is_object());
-    for k in ["tool_use_id", "tool_call_id", "id", "cache_control"] {
-        r.as_object_mut().unwrap().remove(k);
-    }
-    r
 }
