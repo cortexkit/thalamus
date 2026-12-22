@@ -133,8 +133,8 @@ def run(sha, subconscious, root):
             command = ["ck", "motor", "run", "--vcpus", str(cpus), "--memory", str(memory),
                        "--timeout", "3600", "--queue-wait", str(QUEUE_WAIT),
                        "--cwd", str(worktrees[part])]
-            if network:
-                command.append("--net")
+            # A part without a network can also run on the runner's overflow machines.
+            command.append("--net" if network else "--allow-spill")
             if part == "daemon":
                 command += ["--sibling", str(subconscious)]
             sibling = "../" + subconscious.name
