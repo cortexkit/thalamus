@@ -83,6 +83,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::tool_lists::real_antigravity_refuses_a_first_prompt_whose_tools_were_never_listed",
     "thalamus-harness-module antigravity::host::tests_real::release_change::real_antigravity_a_chat_goes_on_under_another_release_and_back",
     "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_takes_added_changed_and_removed_tools_at_the_next_run",
+    # Twice the agent's own budget of tool descriptions: every tool still reaches the model.
+    "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_offers_every_tool_of_a_long_list",
     "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_renders_a_changed_system_text_from_the_next_run",
     "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_applies_a_change_made_during_a_run_only_after_it_ends",
     "thalamus-harness-module antigravity::host::tests_real::plan_changes::real_antigravity_internal_only_plan_change_keeps_the_request_bytes",

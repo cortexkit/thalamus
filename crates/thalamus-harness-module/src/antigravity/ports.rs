@@ -549,6 +549,13 @@ impl Compaction for HistoryPort {
         Ok(Some((start, applied)))
     }
 
+    async fn listed_tools(&self, session: &Session) -> Vec<serde_json::Value> {
+        match self.host.upgrade() {
+            Some(host) => host.listed_tools(&session.session_ref).await,
+            None => Vec::new(),
+        }
+    }
+
     async fn plan_render_failed(&self, session: &Session, _why: &str) {
         if let Some(runner) = self.runner.upgrade() {
             runner.refuse_step(

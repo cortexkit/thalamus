@@ -285,6 +285,18 @@ impl AntigravityHost {
         live.as_ref().map(|live| live.start_text.clone())
     }
 
+    /// The plan tools the running agent of the session the runner names `reference` was
+    /// given to list, with their descriptions.
+    pub(super) async fn listed_tools(&self, reference: &str) -> Vec<Value> {
+        let Some(session) = self.open_session(reference) else {
+            return Vec::new();
+        };
+        let live = session.live.lock().await;
+        live.as_ref()
+            .map(|live| live.gate.listing())
+            .unwrap_or_default()
+    }
+
     fn session(&self, key: &str, id: &SessionId) -> Option<Arc<Session>> {
         let native: Uuid = id.0.parse().ok()?;
         self.sessions

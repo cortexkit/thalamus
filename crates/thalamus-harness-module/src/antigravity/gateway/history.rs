@@ -776,6 +776,8 @@ struct Paired {
 pub struct HistoryRender {
     compaction: std::sync::Arc<dyn super::services::Compaction>,
     paired: std::sync::Mutex<HashMap<String, Paired>>,
+    /// The plan tools each session's newest planner request lacked, when it lacked any.
+    missing: std::sync::Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl HistoryRender {
@@ -783,6 +785,7 @@ impl HistoryRender {
         Self {
             compaction,
             paired: std::sync::Mutex::default(),
+            missing: std::sync::Mutex::default(),
         }
     }
 
@@ -906,6 +909,32 @@ impl HistoryRender {
     }
 }
 
+impl HistoryRender {
+    /// Put the plan tools' descriptions into `body` ([`super::tools`]). A planner request
+    /// that lacks one of the tools still goes out, since the turn can go on without it,
+    /// and the missing names are logged once.
+    async fn describe_tools(
+        &self,
+        body: &mut Value,
+        class: super::RequestClass,
+        session: &super::Session,
+    ) {
+        let listed = self.compaction.listed_tools(session).await;
+        let missing = super::tools::describe(body, &listed);
+        if class != super::RequestClass::Planner {
+            return;
+        }
+        let mut reported = self.missing.lock().unwrap_or_else(|p| p.into_inner());
+        if missing.is_empty() {
+            reported.remove(&session.session_ref);
+        } else if reported.get(&session.session_ref) != Some(&missing) {
+            tracing::warn!(target: "antigravity", session = %session.session_ref, ?missing,
+                "Antigravity left plan tools out of its request, so the model can't call them");
+            reported.insert(session.session_ref.clone(), missing);
+        }
+    }
+}
+
 /// Whether the agent sent its own summary in place of its history: after its checkpoint
 /// it opens the history with a `<CONTEXT_SUMMARY>` user item.
 fn summarized(items: &[Value]) -> bool {
@@ -955,6 +984,7 @@ impl super::Render for HistoryRender {
         // The title generator's request carries its own system text, not the plan's.
         if class != super::RequestClass::Title {
             self.render_system(&mut request.body, session).await?;
+            self.describe_tools(&mut request.body, class, session).await;
         }
         if class != super::RequestClass::Planner {
             return Ok(request);

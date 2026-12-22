@@ -151,6 +151,12 @@ pub trait Compaction: Send + Sync {
         Ok(None)
     }
 
+    /// The plan tools the session's agent was given to list, with the descriptions the
+    /// gateway puts into its requests ([`super::tools`]).
+    async fn listed_tools(&self, _session: &Session) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+
     /// A request was refused because its system text couldn't be rendered from the plan
     /// in effect (`why`): never sent, so its run ends `step_refused` with
     /// [`super::system::PLAN_RENDER_FAILED`].
