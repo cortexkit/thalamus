@@ -39,48 +39,102 @@ async fn finished_first_turn(f: &Fixture) -> String {
     reference
 }
 
-/// A send that would start a turn is refused while the catalog is withdrawn or can't be
-/// checked, for a new session and for one that has run before, and leaves no record. The
-/// same send is taken once the catalog is trusted again.
+/// The published answers for each case (llm-runner §14.8), copied from
+/// `cortexkit-role-llm-runner` 0.10.52.
+fn vectors() -> Value {
+    let bytes = include_bytes!("test-vectors/catalog-withdrawn.json");
+    let sum = format!(
+        "{:x}  catalog-withdrawn.json\n",
+        <sha2::Sha256 as sha2::Digest>::digest(bytes)
+    );
+    assert_eq!(sum, include_str!("test-vectors/SHA256SUMS"));
+    serde_json::from_slice(bytes).unwrap()
+}
+
+/// `actual` answers what the published case does. The case's ids and times are samples:
+/// only that they are there is compared.
+fn assert_published(name: &str, published: &Value, actual: &Value) {
+    match published {
+        Value::Object(members) => {
+            for (key, published) in members {
+                let actual = &actual[key];
+                match key.as_str() {
+                    "run_id" | "submission_id" => {
+                        assert!(actual.is_string(), "{name}: {key}: {actual}")
+                    }
+                    "since_ms" | "seq" => assert!(actual.is_u64(), "{name}: {key}: {actual}"),
+                    "cursor" => assert!(!actual.is_null(), "{name}: no {key}"),
+                    _ => assert_published(&format!("{name}: {key}"), published, actual),
+                }
+            }
+        }
+        _ => assert_eq!(actual, published, "{name}"),
+    }
+}
+
+fn refuse_turns(f: &Fixture, refusal: Option<TrustRefusal>) {
+    if refusal == Some(TrustRefusal::RefreshFailed) {
+        *f.host.catalog_prepare.lock().unwrap() = refusal;
+    } else {
+        *f.host.catalog_prepare.lock().unwrap() = None;
+        *f.host.catalog_turn.lock().unwrap() = refusal;
+    }
+}
+
+/// A send that would start a turn is refused while the catalog is withdrawn, can't be
+/// checked or can't be read again, for a new session and for one that has run before, and
+/// leaves no record. The same `send_id` is taken once the catalog is trusted again.
 #[tokio::test]
 async fn a_send_that_would_start_a_turn_is_refused_before_it_is_recorded() {
-    for (refusal, code, message) in [
-        (
-            TrustRefusal::Withdrawn,
-            "catalog_withdrawn",
-            "The model list this agent was started with is no longer trusted, so nothing was sent.",
-        ),
-        (
-            TrustRefusal::Unchecked,
-            "catalog_unchecked",
-            "The model list for this agent can't be checked, so nothing was sent.",
-        ),
-    ] {
+    let published = vectors();
+    let published = published["refused_sends"].as_array().unwrap();
+    assert_eq!(published.len(), 3);
+    for (refusal, published) in [
+        TrustRefusal::Withdrawn,
+        TrustRefusal::Unchecked,
+        TrustRefusal::RefreshFailed,
+    ]
+    .into_iter()
+    .zip(published)
+    {
+        let check = |refused: Refusal| {
+            assert_eq!(refused.code, published["code"], "{published}");
+            assert_eq!(refused.detail, Some(published["detail"].clone()));
+            assert_eq!(refused.message, refusal.message());
+            assert_eq!(
+                cortexkit_role_llm_runner::errors::is_retryable(&refused.code),
+                published["retryable"]
+            );
+        };
         let f = fixture();
         let owner = owner();
-        *f.host.catalog_turn.lock().unwrap() = Some(refusal);
-        let refused = f
-            .call(&owner, "session.send", send("hello", "first"))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, "host_unavailable");
-        assert_eq!(refused.message, message);
-        assert_eq!(refused.detail, Some(json!({"host_error": code})));
+        refuse_turns(&f, Some(refusal));
+        check(
+            f.call(&owner, "session.send", send("hello", "first"))
+                .await
+                .unwrap_err(),
+        );
         let reference = owner.session_ref().unwrap();
         assert!(f.runner.session(&reference).unwrap().is_none());
 
-        *f.host.catalog_turn.lock().unwrap() = None;
+        refuse_turns(&f, None);
         let reference = finished_first_turn(&f).await;
         let before = runs(&f, &reference).len();
-        *f.host.catalog_turn.lock().unwrap() = Some(refusal);
-        let refused = f
-            .call(&owner, "session.send", send("again", "second"))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, "host_unavailable");
+        refuse_turns(&f, Some(refusal));
+        check(
+            f.call(&owner, "session.send", send("again", "second"))
+                .await
+                .unwrap_err(),
+        );
         assert_eq!(runs(&f, &reference).len(), before);
         assert!(sends(&f, &reference).is_empty());
-        *f.host.catalog_turn.lock().unwrap() = None;
+        // A send accepted earlier is answered from its record.
+        let earlier = f
+            .call(&owner, "session.send", send("hello", "first"))
+            .await
+            .unwrap();
+        assert_eq!(earlier["state"], "delivered", "{earlier}");
+        refuse_turns(&f, None);
         f.call(&owner, "session.send", send("again", "second"))
             .await
             .unwrap();
@@ -89,24 +143,18 @@ async fn a_send_that_would_start_a_turn_is_refused_before_it_is_recorded() {
 }
 
 /// A program that only has to be replaced takes the send as a host update does: it is
-/// accepted, starts nothing, and goes out once the replacement holds trusted data. What
-/// was accepted before a withdrawal waits the same way, however long that lasts.
+/// accepted, starts nothing, and goes out once the replacement holds trusted data.
 #[tokio::test]
-async fn an_accepted_send_waits_until_its_program_may_start_a_turn() {
+async fn an_accepted_send_waits_for_its_program_to_be_replaced() {
     let f = fixture();
-    let owner = owner();
     let reference = finished_first_turn(&f).await;
     let delivered = || f.host.session(|session| session.rows.len());
     let before = delivered();
-    *f.host.catalog_turn.lock().unwrap() = Some(TrustRefusal::Changed);
-    f.call(&owner, "session.send", send("wait", "second"))
+    refuse_turns(&f, Some(TrustRefusal::Changed));
+    f.call(&owner(), "session.send", send("wait", "second"))
         .await
         .unwrap();
     f.handover_finished(&reference).await;
-    f.observe(&reference).await;
-    assert_eq!(delivered(), before);
-
-    *f.host.catalog_turn.lock().unwrap() = Some(TrustRefusal::Withdrawn);
     // Longer than an unreachable host is waited for.
     for _ in 0..3 {
         f.clock
@@ -123,10 +171,121 @@ async fn an_accepted_send_waits_until_its_program_may_start_a_turn() {
         "the waiting send was given up"
     );
 
-    *f.host.catalog_turn.lock().unwrap() = None;
+    refuse_turns(&f, None);
     f.observe(&reference).await;
     f.observe(&reference).await;
     assert_eq!(delivered(), before + 1);
+}
+
+/// What a caller reads of the send `send_id` and the newest run, by the names the
+/// published cases use.
+async fn answers(f: &Fixture, send_id: &str, run_id: &str) -> Value {
+    let owner = owner();
+    let call = async |method: &str, params: Value| f.call(&owner, method, params).await.unwrap();
+    let head = call("session.head", json!({})).await;
+    let mut subscription = f
+        .runner
+        .subscribe(
+            &owner,
+            &json!({"from": cortexkit_role_llm_runner::subscribe::SubscribeFrom::Start}),
+        )
+        .await
+        .unwrap();
+    let mut frames = Vec::new();
+    for _ in 0..4 {
+        frames.extend(f.runner.poll_later(&mut subscription).await.unwrap());
+    }
+    let ended = frames
+        .iter()
+        .rev()
+        .find(|frame| frame["run_id"] == run_id && frame["state"] == "error")
+        .unwrap_or_else(|| panic!("the run's end isn't in the stream: {frames:?}"));
+    json!({
+        "send_status": call("session.send_status", json!({"send_id": send_id})).await,
+        "status": call("run.status", json!({"run_id": run_id})).await,
+        "result": call("run.result", json!({"run_id": run_id})).await,
+        "head": head["last_run_state"],
+        "last_run_error": head["last_run_error"],
+        "subscribe": ended,
+    })
+}
+
+/// A send accepted before the withdrawal stays queued while the turn before it runs. When
+/// its own turn is due it ends undelivered with its run, in one write: a runner started
+/// right after it reads both. So does every send behind it.
+#[tokio::test]
+async fn a_queued_send_ends_undelivered_when_its_turn_is_due() {
+    let published = vectors();
+    let runs_published = published["runs"].as_array().unwrap();
+    for (refusal, published) in [
+        (TrustRefusal::Withdrawn, &runs_published[0]),
+        (TrustRefusal::RefreshFailed, &runs_published[4]),
+    ] {
+        let mut f = fixture();
+        let owner = owner();
+        let reference = owner.session_ref().unwrap();
+        f.call(&owner, "session.send", send("hello", "first"))
+            .await
+            .unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        for id in ["second", "third"] {
+            f.call(&owner, "session.send", send(id, id)).await.unwrap();
+        }
+        refuse_turns(&f, Some(refusal));
+        f.observe(&reference).await;
+        assert_eq!(
+            sends(&f, &reference).len(),
+            2,
+            "ended before its turn was due"
+        );
+
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&reference).await;
+        f.observe(&reference).await;
+        let rows = f.host.session(|session| session.rows.len());
+        f.restart();
+        assert!(sends(&f, &reference).is_empty());
+        for id in ["second", "third"] {
+            let status = f
+                .call(&owner, "session.send_status", json!({"send_id": id}))
+                .await
+                .unwrap();
+            let run = status["run_id"].as_str().unwrap().to_owned();
+            let answers = answers(&f, id, &run).await;
+            if id == "third" {
+                assert_published(
+                    published["name"].as_str().unwrap(),
+                    published_case(published),
+                    &answers,
+                );
+            } else {
+                assert_published(
+                    "send_status",
+                    &published["send_status"],
+                    &answers["send_status"],
+                );
+                assert_published("status", &published["status"], &answers["status"]);
+            }
+            assert!(answers["status"]
+                .get("usage")
+                .is_none_or(|usage| { usage["steps"].as_u64().unwrap_or_default() == 0 }));
+        }
+        refuse_turns(&f, None);
+        f.observe(&reference).await;
+        assert_eq!(
+            f.host.session(|session| session.rows.len()),
+            rows,
+            "words that read as undelivered were sent"
+        );
+    }
+}
+
+/// A published case without its name, which only describes it.
+fn published_case(case: &Value) -> &'static Value {
+    let mut case = case.clone();
+    case.as_object_mut().unwrap().remove("name");
+    Box::leak(Box::new(case))
 }
 
 /// A steer joins the turn in progress, which the program checks itself, so it is taken
@@ -149,17 +308,19 @@ async fn a_steer_into_a_running_turn_is_taken() {
         .call(&owner, "session.send", send("next", "queued"))
         .await
         .unwrap_err();
-    assert_eq!(refused.code, "host_unavailable");
+    assert_eq!(refused.code, "catalog_withdrawn");
 }
 
-/// A run keeps the trust period it was admitted in, and ends with the refusal's own code
-/// and message once its request is refused.
+/// A run keeps the trust period it was admitted in. Once its next request is refused it
+/// ends with the cause, under every name the gateways and plugins report it by, and keeps
+/// the usage of the step that went out.
 #[tokio::test]
-async fn a_run_keeps_its_period_and_ends_with_the_refusals_code() {
-    for (refusal, code) in [
-        (TrustRefusal::Withdrawn, "catalog_withdrawn"),
-        (TrustRefusal::Changed, "catalog_withdrawn"),
-        (TrustRefusal::Unchecked, "catalog_unchecked"),
+async fn a_run_keeps_its_period_and_ends_with_the_refusals_cause() {
+    let published = vectors();
+    for (reason, case) in [
+        ("catalog_withdrawn", 1),
+        ("catalog_replaced", 2),
+        ("catalog_unchecked", 3),
     ] {
         let f = fixture();
         let owner = owner();
@@ -173,16 +334,81 @@ async fn a_run_keeps_its_period_and_ends_with_the_refusals_code() {
         f.observe(&reference).await;
         *f.host.catalog_period.lock().unwrap() = Some(Held::Data(Some("b".repeat(32))));
         assert_eq!(f.runner.run_catalog(&reference), period);
+        f.host.push(json!({"id":"m9000", "type":"assistant",
+            "time":{"created":9000,"completed":9001}, "finish":"tool-calls",
+            "model":{"providerID":"stub","id":"stub-model"},
+            "tokens":{"input":400,"output":220,"reasoning":0,
+                "cache":{"read":16000,"write":1000}},
+            "content":[{"type":"text","text":"one step"}]}));
+        f.observe(&reference).await;
 
+        let refusal = TrustRefusal::from_reason(reason).unwrap();
         f.runner.refuse_step_for_catalog(&reference, refusal);
         f.host.stop_turn(&f.host.only());
         f.observe(&reference).await;
-        let run = runs(&f, &reference).remove(0);
-        assert_eq!(run.state, "error", "{run:?}");
-        let error = run.error.unwrap();
-        assert_eq!(error["provider_code"], code);
-        assert_eq!(error["message"], refusal.message());
+        let run = runs(&f, &reference).remove(0).run_id;
+        let case = &published["runs"][case];
+        assert_published(
+            case["name"].as_str().unwrap(),
+            published_case(case),
+            &answers(&f, "first", &run).await,
+        );
     }
+}
+
+/// A side question whose base came from another catalog, or that no program may ask, is
+/// refused with nothing recorded, so its `ask_id` stays free.
+#[tokio::test]
+async fn a_side_question_on_an_untrusted_base_is_refused_unrecorded() {
+    use crate::runner::fork::{stand_in::StandInForks, AskRecord};
+
+    let f = fixture();
+    let owner = owner();
+    let reference = owner.session_ref().unwrap();
+    assert!(f.host.forks.set(Arc::new(StandInForks::default())).is_ok());
+    let period = |id: &str| Some(Held::Data(Some(id.repeat(32))));
+    *f.host.catalog_period.lock().unwrap() = period("a");
+    let mut params = send("hello", "first");
+    params["plan"] = crate::runner::tests::worker_plan();
+    params["plan"]["fork_callers"] = json!(["prefrontal-core"]);
+    f.call(&owner, "session.send", params).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "answer");
+    f.observe(&reference).await;
+    let fork = f
+        .call(&owner, "session.fork_prepare", json!({}))
+        .await
+        .unwrap();
+    let ask = json!({"fork_id":fork["fork_id"], "ask_id":"side", "question":"Is this sent?"});
+    let refused = async || {
+        let refusal = f
+            .call(&owner, "session.fork_ask", ask.clone())
+            .await
+            .unwrap_err();
+        let recorded: Option<AskRecord> = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                tx.fork_ask(fork["fork_id"].as_str().unwrap(), "side")
+            })
+            .unwrap();
+        assert!(recorded.is_none());
+        json!({"code": refusal.code, "detail": refusal.detail})
+    };
+    let published = vectors();
+    let mut replaced = published["refused_side_questions"][0].clone();
+    for member in ["name", "retryable"] {
+        replaced.as_object_mut().unwrap().remove(member);
+    }
+    *f.host.catalog_period.lock().unwrap() = period("b");
+    assert_eq!(refused().await, replaced);
+
+    *f.host.catalog_period.lock().unwrap() = period("a");
+    refuse_turns(&f, Some(TrustRefusal::Withdrawn));
+    assert_eq!(
+        refused().await,
+        json!({"code":"catalog_withdrawn", "detail":{}})
+    );
 }
 
 /// A run without a period in its record was admitted before there were any.
@@ -256,7 +482,7 @@ impl Transport for Facts {
             *self.gets.lock().unwrap() += 1;
             if *self.refuses.lock().unwrap() {
                 return Err(TransportError::Refused {
-                    code: CATALOG_WITHDRAWN.into(),
+                    code: "catalog_withdrawn".into(),
                     message: "withdrawn".into(),
                 });
             }
@@ -336,4 +562,46 @@ async fn a_run_that_waited_out_a_withdrawal_belongs_to_the_period_it_starts_in()
     f.observe(&reference).await;
     assert_eq!(runs(&f, &reference).len(), 2);
     assert_eq!(f.runner.run_catalog(&reference), period);
+}
+
+/// The limits a session's requests use come from the catalog too. Those read before a
+/// withdrawal are replaced when the next run starts, and dropped when no answer replaces
+/// them.
+#[tokio::test]
+async fn a_sessions_limits_are_read_again_in_a_new_trust_period() {
+    for answered in [true, false] {
+        let f = fixture();
+        let facts = Arc::new(Facts {
+            id: Mutex::new("a".into()),
+            refuses: Mutex::new(false),
+            gets: Mutex::new(0),
+        });
+        let trust = Arc::new(Trusts::default());
+        *trust.0.lock().unwrap() = Some("a".into());
+        let catalog = Catalog::new(facts.clone());
+        catalog.set_trust(trust.clone());
+        f.runner.set_effort_catalog(catalog);
+        let mut first = send("hello", "first");
+        first["model"] = json!({"provider":"anthropic", "model":"model"});
+        let owner = owner();
+        let reference = owner.session_ref().unwrap();
+        f.call(&owner, "session.send", first).await.unwrap();
+        f.handover_finished(&reference).await;
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&reference).await;
+        let read_under = || {
+            let session = f.runner.session(&reference).unwrap().unwrap();
+            session.serving_facts.map(|facts| facts.trust_id)
+        };
+        assert_eq!(read_under(), Some(Some("a".into())));
+
+        *trust.0.lock().unwrap() = Some("b".into());
+        *facts.id.lock().unwrap() = "b".into();
+        *facts.refuses.lock().unwrap() = !answered;
+        let mut second = send("again", "second");
+        second["model"] = json!({"provider":"anthropic", "model":"model"});
+        f.call(&owner, "session.send", second).await.unwrap();
+        f.handover_finished(&reference).await;
+        assert_eq!(read_under(), answered.then(|| Some("b".into())));
+    }
 }

@@ -688,6 +688,9 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
             );
         }
     }
+    if let Some(refusal) = super::catalog_trust::TrustRefusal::from_reason(&error) {
+        return refusal.refusal();
+    }
     let with_host_message = |summary: &str| match reply["message"].as_str() {
         Some(message) if !message.trim().is_empty() => format!("{summary}: {message}"),
         _ => summary.to_owned(),
@@ -735,14 +738,6 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
         ),
         "unsupported_model" => super::head_selection::send_model_refusal(),
         "models_unknown" => super::head_selection::models_unknown(host::ModelsUnknown::Unavailable),
-        code @ (super::catalog_trust::CATALOG_WITHDRAWN
-        | super::catalog_trust::CATALOG_UNCHECKED) => {
-            super::catalog_trust::send_refusal(if code == super::catalog_trust::CATALOG_UNCHECKED {
-                super::catalog_trust::TrustRefusal::Unchecked
-            } else {
-                super::catalog_trust::TrustRefusal::Withdrawn
-            })
-        }
         code if OPERATOR_FAULTS.contains(&code) => Refusal::new(
             errors::HOST_UNAVAILABLE,
             &with_host_message("the host can't start sessions until an operator fixes it"),
@@ -3036,8 +3031,8 @@ impl Runner {
         Ok(boundary(None))
     }
 
-    /// Refuse a send whose turn could not start because the model catalog is withdrawn or
-    /// can't be checked, before anything is recorded for it. A send that may join the turn
+    /// Refuse a send whose turn could not start because the model catalog is withdrawn,
+    /// can't be checked or can't be read again, before anything is recorded for it. A send that may join the turn
     /// in progress is taken: it starts none. So is one whose program only has to be
     /// replaced: it waits for the replacement, as it does while a host update drains.
     async fn check_catalog_trust(
@@ -3049,21 +3044,14 @@ impl Runner {
         delivery: &str,
         ordered: Option<&delivery::OrderedSend>,
     ) -> Result<(), Refusal> {
-        use super::catalog_trust::{send_refusal, TrustRefusal};
+        use super::catalog_trust::TrustRefusal;
         let host = match live {
             Some(session) => self.host_for(session)?,
             None => self.host_for_harness(harness)?,
         };
-        let refused = || match live {
-            Some(session) => host.catalog_turn(&session.key, session.content.as_ref()),
-            None => host.catalog_turn(session_ref, None),
-        };
-        let mut refusal = refused();
-        if refusal == Some(TrustRefusal::Unchecked) {
-            self.session_io_host(session_ref, guard, host.ask_catalog())
-                .await?;
-            refusal = refused();
-        }
+        let refusal = self
+            .catalog_start_refusal(session_ref, guard, &**host, live)
+            .await?;
         let Some(refusal) = refusal.filter(|refusal| *refusal != TrustRefusal::Changed) else {
             return Ok(());
         };
@@ -3075,9 +3063,9 @@ impl Runner {
                 return Ok(());
             }
         }
-        tracing::info!(target: "runner", session = session_ref, code = refusal.code(),
+        tracing::info!(target: "runner", session = session_ref, reason = refusal.reason(),
             "a send was refused: the model catalog's trust state allows no new turn");
-        Err(send_refusal(refusal))
+        Err(refusal.refusal())
     }
 
     #[allow(clippy::too_many_arguments)]

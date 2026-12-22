@@ -64,7 +64,7 @@ pub(crate) mod tests;
 #[cfg(feature = "test-support")]
 pub use credential::TestUpstreams;
 pub use credential::{UpstreamSource, Vault};
-pub(crate) use fork::{ForkAsk, ForkBase, ForkLane, ForkSent};
+pub(crate) use fork::{ForkAsk, ForkBase, ForkLane, ForkSent, NotSent};
 #[cfg(test)]
 pub(crate) use kept::ReplyUsage;
 mod vault_upstream;
@@ -1136,12 +1136,12 @@ fn untrusted(
     run: &AdmittedRun,
     refusal: TrustRefusal,
 ) -> Refusal {
-    tracing::warn!(target: "claude_code", session = %hosted.session_ref, code = refusal.code(),
+    tracing::warn!(target: "claude_code", session = %hosted.session_ref, reason = refusal.reason(),
         "a model request was not sent: the model catalog it was built from is not trusted");
     state.sessions.catalog_refused(&hosted.session_ref, refusal);
     let refusal = Refusal::invalid(&format!(
         "the model step was refused ({}): {}",
-        refusal.code(),
+        cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN,
         refusal.message()
     ));
     run.refused(&refusal);

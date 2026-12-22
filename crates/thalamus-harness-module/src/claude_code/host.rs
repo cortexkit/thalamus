@@ -3955,8 +3955,19 @@ impl Host for ClaudeCodeHost {
         self.catalog_trust.turn()
     }
 
-    async fn ask_catalog(&self) {
-        self.catalog_trust.ask().await;
+    async fn prepare_catalog(&self) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.catalog_trust.prepare().await
+    }
+
+    fn catalog_now(&self) -> Option<crate::catalog_trust::Held> {
+        self.catalog_trust.period()
+    }
+
+    async fn check_catalog(
+        &self,
+        held: &crate::catalog_trust::Held,
+    ) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.catalog_trust.check(held).await
     }
 
     fn catalog_period(&self) -> Option<crate::catalog_trust::Held> {

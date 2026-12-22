@@ -43,6 +43,10 @@ const ANSWER_LASTS: Duration = POLL.saturating_add(Duration::from_secs(30));
 /// How soon Model Catalog is asked again after it didn't answer, or while a withdrawal is
 /// remembered that the file no longer shows.
 const ASK_AGAIN: Duration = Duration::from_secs(15);
+/// How long a missing or unreadable file is read again before Model Catalog is asked: it
+/// can be in the middle of being replaced.
+const SETTLE: Duration = Duration::from_millis(100);
+const SETTLE_STEP: Duration = Duration::from_millis(10);
 
 /// What is known of the trust state now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +57,7 @@ pub(crate) enum State {
     /// withdrawn anything.
     NoTrustObject,
     Withdrawn,
-    /// The local state is damaged, or gone with nobody to ask.
+    /// The file is missing or can't be read, and Model Catalog doesn't answer.
     Unchecked,
 }
 
@@ -61,10 +65,17 @@ impl State {
     /// Whether a request built from `held` may go out.
     pub(crate) fn check(&self, held: &Held) -> Result<(), TrustRefusal> {
         match (self, held) {
-            (Self::NoTrustObject, _) => Ok(()),
             (Self::Withdrawn, _) => Err(TrustRefusal::Withdrawn),
             (Self::Unchecked, _) => Err(TrustRefusal::Unchecked),
-            (Self::Known(_), Held::NoCatalogData) => Ok(()),
+            // An id names a catalog that a Model Catalog without trust objects, or a
+            // computer without a first release, doesn't serve.
+            (Self::NoTrustObject, Held::Data(Some(_))) => Err(TrustRefusal::Changed),
+            (Self::NoTrustObject, _) | (Self::Known(_), Held::NoCatalogData) => Ok(()),
+            (Self::Known(trust), Held::Data(None))
+                if trust.state == CatalogTrustState::FirstReleasePending =>
+            {
+                Ok(())
+            }
             (Self::Known(trust), Held::Data(id)) => match trust.permits(id.as_deref()) {
                 CatalogUse::Current => Ok(()),
                 CatalogUse::Refresh => Err(TrustRefusal::Changed),
@@ -186,19 +197,20 @@ impl Inner {
         }
         match file {
             Some(File::Found(trust)) => return (State::Known(trust.clone()), false),
-            Some(File::Unreadable) => return (State::Unchecked, false),
-            Some(File::Missing) | None => {}
+            Some(File::Missing | File::Unreadable) | None => {}
         }
+        // Without any sign of a trust object, there is nothing to be sure of.
+        let never = matches!(self.seen, Seen::Never) && !matches!(file, Some(File::Unreadable));
         let answer = self
             .answer
             .as_ref()
             .filter(|(at, answer)| {
-                let lasts = match (answer, &self.seen) {
-                    // Nobody answered on a computer that never saw a trust object: it may
-                    // go on as before, so nothing is gained by asking before every send.
-                    (Answer::None, Seen::Never) => ANSWER_LASTS,
-                    (Answer::None, _) => ASK_AGAIN,
-                    _ => ANSWER_LASTS,
+                // Nobody answered on a computer that never saw a trust object: it may go
+                // on as before, so nothing is gained by asking before every send.
+                let lasts = if matches!(answer, Answer::None) && !never {
+                    ASK_AGAIN
+                } else {
+                    ANSWER_LASTS
                 };
                 at.elapsed() < lasts
             })
@@ -207,8 +219,9 @@ impl Inner {
             (Some(Answer::Trust(trust)), _) => State::Known(trust.clone()),
             // The object seen may have been a withdrawn one.
             (_, Seen::Damaged) => State::Unchecked,
-            (Some(Answer::NoTrustObject), _) | (_, Seen::Never) => State::NoTrustObject,
-            (Some(Answer::None) | None, Seen::Object(_)) => State::Unchecked,
+            (Some(Answer::NoTrustObject), _) => State::NoTrustObject,
+            (Some(Answer::None) | None, _) if never => State::NoTrustObject,
+            (Some(Answer::None) | None, _) => State::Unchecked,
         };
         (state, answer.is_none())
     }
@@ -394,8 +407,27 @@ impl Checker {
         self.look().0
     }
 
+    /// Read a file that is missing or can't be read again, until it can be or it clearly
+    /// isn't just being replaced.
+    async fn settle(&self) {
+        if self.file.is_none() {
+            return;
+        }
+        let until = Instant::now() + SETTLE;
+        while !matches!(self.inner().file, Some((_, File::Found(_)))) && Instant::now() < until {
+            tokio::time::sleep(SETTLE_STEP).await;
+            let mut inner = self.inner();
+            inner.file = None;
+            self.read(&mut inner);
+        }
+    }
+
     async fn ask(&self) {
         let _one = self.asking.lock().await;
+        if !self.look().1 {
+            return;
+        }
+        self.settle().await;
         if !self.look().1 {
             return;
         }
@@ -511,11 +543,34 @@ impl TrustState for Checker {
 /// How a host asks the module's [`Checker`], which the module gives it as it starts. A host
 /// that has none yet, as in most tests, knows of no trust object and refuses nothing.
 #[derive(Default)]
-pub(crate) struct Gate(OnceLock<Arc<Checker>>);
+pub(crate) struct Gate(
+    OnceLock<Arc<Checker>>,
+    /// What the host's programs are launched with, for a host that launches them with
+    /// catalog data.
+    OnceLock<Arc<crate::holder_launch::compat::Compat>>,
+);
 
 impl Gate {
     pub(crate) fn set(&self, checker: Arc<Checker>) {
         let _ = self.0.set(checker);
+    }
+
+    pub(crate) fn set_launches(&self, compat: Arc<crate::holder_launch::compat::Compat>) {
+        self.set(compat.trust.clone());
+        let _ = self.1.set(compat);
+    }
+
+    pub(crate) fn stale(&self) -> bool {
+        self.1.get().is_some_and(|compat| compat.facts_stale())
+    }
+
+    /// Make sure that a program could be launched, or a turn could start, now.
+    pub(crate) async fn prepare(&self) -> Result<(), TrustRefusal> {
+        match (self.0.get(), self.1.get()) {
+            (_, Some(compat)) => compat.launch_catalog().await.map(drop),
+            (Some(checker), None) => checker.check(&Held::NoCatalogData).await,
+            (None, None) => Ok(()),
+        }
     }
 
     /// Why no turn may start on any program now, whatever it holds. Reads local state only.
@@ -525,12 +580,6 @@ impl Gate {
 
     pub(crate) fn period(&self) -> Option<Held> {
         self.0.get()?.period()
-    }
-
-    pub(crate) async fn ask(&self) {
-        if let Some(checker) = self.0.get() {
-            checker.state().await;
-        }
     }
 
     pub(crate) async fn check(&self, held: &Held) -> Result<(), TrustRefusal> {

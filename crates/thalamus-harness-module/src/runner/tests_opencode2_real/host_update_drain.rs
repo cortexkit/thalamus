@@ -206,8 +206,8 @@ async fn real_opencode2_a_withdrawn_catalog_stops_the_server_until_it_is_trusted
         let refusal = Box::pin(rig.runner.dispatch(&waiting, body.as_bytes()))
             .await
             .unwrap_err();
-        assert_eq!(refusal.code, "host_unavailable", "{refusal:?}");
-        assert_eq!(refusal.detail.unwrap()["host_error"], "catalog_withdrawn");
+        assert_eq!(refusal.code, "catalog_withdrawn", "{refusal:?}");
+        assert_eq!(refusal.detail, Some(json!({})));
         assert_eq!(rig.captures().len(), before);
     };
     refused("during").await;

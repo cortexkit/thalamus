@@ -283,35 +283,6 @@ impl LaunchCatalog {
     }
 }
 
-/// Why no program can be launched with what the model catalog gives now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LaunchRefusal {
-    Trust(TrustRefusal),
-    /// The saved facts are from before the catalog was trusted again, and the current ones
-    /// couldn't be read.
-    FactsUnavailable,
-}
-
-impl LaunchRefusal {
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Self::Trust(refusal) => refusal.code(),
-            Self::FactsUnavailable => "model_facts_unavailable",
-        }
-    }
-}
-
-impl std::fmt::Display for LaunchRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Trust(refusal) => refusal.message(),
-            Self::FactsUnavailable => {
-                "the current model list couldn't be read, and the saved one is no longer trusted"
-            }
-        })
-    }
-}
-
 #[derive(Clone, Debug)]
 struct ModelLaunch {
     paths: crate::model_facts::Paths,
@@ -429,39 +400,27 @@ impl Compat {
     /// The facts for a program about to be launched, all read under the current trust id.
     /// Refuses rather than launch a program on facts that are no longer trusted: it could
     /// send nothing.
-    pub(crate) async fn launch_catalog(&self) -> Result<LaunchCatalog, LaunchRefusal> {
+    pub(crate) async fn launch_catalog(&self) -> Result<LaunchCatalog, TrustRefusal> {
         let state = self.trust.state().await;
-        state
-            .check(&Held::NoCatalogData)
-            .map_err(LaunchRefusal::Trust)?;
-        let trust = match state {
-            // An older Model Catalog can't withdraw anything: launch as before.
-            State::NoTrustObject => {
-                return Ok(LaunchCatalog {
-                    paths: self.model_paths(),
-                    trust_file: None,
-                })
-            }
-            State::Known(trust) => trust,
-            State::Withdrawn | State::Unchecked => unreachable!("refused above"),
+        state.check(&Held::NoCatalogData)?;
+        // An older Model Catalog can't withdraw anything, so there is no file to check. A
+        // program that couldn't read one it was told of would refuse every request.
+        let trust_file = match &state {
+            State::Known(_) => Some(self.trust.file().ok_or(TrustRefusal::Unchecked)?.to_owned()),
+            _ => None,
         };
-        // A program that couldn't read the file would refuse every request.
-        let trust_file = self
-            .trust
-            .file()
-            .ok_or(LaunchRefusal::Trust(TrustRefusal::Unchecked))?
-            .to_owned();
         let launch = |paths| LaunchCatalog {
             paths,
-            trust_file: Some(trust_file.clone()),
+            trust_file: trust_file.clone(),
         };
-        if trust.state == fusiform_protocol::CatalogTrustState::FirstReleasePending {
+        if matches!(&state, State::Known(trust)
+            if trust.state == fusiform_protocol::CatalogTrustState::FirstReleasePending)
+        {
             return Ok(launch(None));
         }
         let current = || {
-            self.model_paths().filter(|paths| {
-                trust.permits(paths.trust_id.as_deref()) == fusiform_protocol::CatalogUse::Current
-            })
+            self.model_paths()
+                .filter(|paths| state.check(&Held::Data(paths.trust_id.clone())).is_ok())
         };
         if let Some(paths) = current() {
             return Ok(launch(Some(paths)));
@@ -474,13 +433,21 @@ impl Compat {
             .facts
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .ok_or(LaunchRefusal::FactsUnavailable)?;
+            .ok_or(TrustRefusal::RefreshFailed)?;
         if source.install_saved().await.is_none() {
             source.read_for_launch().await;
         }
         current()
             .map(|paths| launch(Some(paths)))
-            .ok_or(LaunchRefusal::FactsUnavailable)
+            .ok_or(TrustRefusal::RefreshFailed)
+    }
+
+    /// Whether the facts a launch would use now have to be read again first. Reads local
+    /// state only.
+    pub(crate) fn facts_stale(&self) -> bool {
+        self.model_paths().is_some_and(|paths| {
+            self.trust.local().check(&Held::Data(paths.trust_id)) == Err(TrustRefusal::Changed)
+        })
     }
 
     /// What the program `record` names got from the catalog at its launch.
@@ -542,7 +509,7 @@ impl Compat {
             Err(TrustRefusal::Changed) => {
                 "it was launched with a model catalog that is no longer the trusted one"
             }
-            Ok(()) | Err(TrustRefusal::Unchecked) => return None,
+            Ok(()) | Err(TrustRefusal::Unchecked | TrustRefusal::RefreshFailed) => return None,
         };
         Some(format!("{}: {why}", record.host_id))
     }
@@ -1275,7 +1242,11 @@ pub(crate) mod tests {
                 Some("was withdrawn"),
             ),
             ("damaged", |root| write_file(root, b"{"), None),
-            ("no trust object", |_| {}, None),
+            (
+                "an older model catalog",
+                |_| {},
+                Some("no longer the trusted one"),
+            ),
         ];
         for (name, change_trust, drains) in cases {
             let mut change = FactsChange::new();

@@ -657,7 +657,7 @@ async fn launch_config(
         .compat
         .launch_catalog()
         .await
-        .map_err(|why| format!("{}: {why}", why.code()))?;
+        .map_err(|why| format!("{}: {why}", why.reason()))?;
     let mut hosted = settings.hosted.clone();
     if let Some(paths) = &catalog.paths {
         paths.apply(&mut hosted.env);

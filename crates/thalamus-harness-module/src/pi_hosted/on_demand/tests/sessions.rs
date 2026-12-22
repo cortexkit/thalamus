@@ -1425,8 +1425,11 @@ async fn pi_session_is_replaced_after_its_turn_when_its_catalog_is_withdrawn() {
         write_trust(root, &verified(&first_id));
         let mut compat: Compat = crate::wire::start_compat(root, config.clone());
         compat.source = Some(digest::source(root, config.clone()));
-        settings.host.catalog_trust.set(compat.trust.clone());
         settings.compat = Arc::new(compat);
+        settings
+            .host
+            .catalog_trust
+            .set_launches(settings.compat.clone());
     });
     let root = &rig.layout.data;
     let compat = rig.supervisor.settings.compat.clone();
@@ -1448,8 +1451,8 @@ async fn pi_session_is_replaced_after_its_turn_when_its_catalog_is_withdrawn() {
             .await
             .unwrap()
             .unwrap_err();
-        assert_eq!(refusal.code, "host_unavailable", "{refusal:?}");
-        assert_eq!(refusal.detail.unwrap()["host_error"], "catalog_withdrawn");
+        assert_eq!(refusal.code, "catalog_withdrawn", "{refusal:?}");
+        assert_eq!(refusal.detail, Some(json!({})));
     };
     refused("during").await;
 

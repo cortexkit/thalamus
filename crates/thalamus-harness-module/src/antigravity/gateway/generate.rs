@@ -176,12 +176,7 @@ pub(super) async fn serve(
                 reread_receipt = true;
                 continue;
             }
-            Err(refusal)
-                if matches!(
-                    refusal.code,
-                    super::services::CATALOG_WITHDRAWN | super::services::CATALOG_UNCHECKED
-                ) =>
-            {
+            Err(refusal) if refusal.code == super::services::CATALOG_WITHDRAWN => {
                 // The agent doesn't end a turn whose request was refused, and it may ask
                 // again: every later request of the run gets this answer.
                 attempt.not_sent();

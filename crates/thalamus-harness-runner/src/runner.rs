@@ -2422,7 +2422,10 @@ impl StepRefusal {
         (self.reason == steps::COMPACTION_UNAVAILABLE)
             .then(|| steps::compaction_step_refused(session, why))
             .flatten()
-            .or_else(|| catalog_trust::run_error(&self.reason))
+            .or_else(|| {
+                catalog_trust::TrustRefusal::from_reason(&self.reason)
+                    .map(catalog_trust::TrustRefusal::run_error)
+            })
             .unwrap_or_else(|| {
                 cortexkit_role_llm_runner::run::RunError::new(
                     "runner",
@@ -2443,8 +2446,7 @@ impl StepRefusal {
         match error["provider_code"].as_str()? {
             "step_refused" => error["reason"].as_str(),
             steps::COMPACTION_UNAVAILABLE => Some(steps::COMPACTION_UNAVAILABLE),
-            catalog_trust::CATALOG_WITHDRAWN => Some(catalog_trust::CATALOG_WITHDRAWN),
-            catalog_trust::CATALOG_UNCHECKED => Some(catalog_trust::CATALOG_UNCHECKED),
+            errors::CATALOG_WITHDRAWN => Some(errors::CATALOG_WITHDRAWN),
             cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED => {
                 Some(cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED)
             }

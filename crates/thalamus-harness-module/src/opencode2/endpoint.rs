@@ -368,10 +368,16 @@ fn refuse_fork(flight: &crate::runner::fork::Flight, report: &Value) {
         .collect();
     tracing::info!(target: "opencode2", fork = %flight.fork_id, %reason, %detail,
         "the plugin refused a fork's model request");
-    flight.refuse(crate::runner::Refusal::new(
-        reason,
-        &format!("the fork's model request was refused: {detail}"),
-        None,
+    let untrusted = crate::catalog_trust::TrustRefusal::from_reason(reason);
+    flight.refuse(untrusted.map_or_else(
+        || {
+            crate::runner::Refusal::new(
+                reason,
+                &format!("the fork's model request was refused: {detail}"),
+                None,
+            )
+        },
+        |refusal| refusal.refusal(),
     ));
 }
 

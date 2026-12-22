@@ -1197,9 +1197,28 @@ pub trait Host: std::any::Any + Send + Sync {
     ) -> Option<super::catalog_trust::TrustRefusal> {
         None
     }
-    /// Ask Model Catalog for its trust state when nothing on this computer tells it.
-    /// Called without the session's lock.
-    async fn ask_catalog(&self) {}
+    /// Whether the saved catalog data a program launched now would get is no longer the
+    /// trusted one, so it has to be read again first. Reads local state only.
+    fn catalog_stale(&self) -> bool {
+        false
+    }
+    /// Make sure that a program could be launched with trusted catalog data: ask Model
+    /// Catalog what this computer can't tell, and read the catalog again when the saved
+    /// data is stale. Called without the session's lock.
+    async fn prepare_catalog(&self) -> Result<(), super::catalog_trust::TrustRefusal> {
+        Ok(())
+    }
+    /// The catalog's trust period now, for work prepared now and used later.
+    fn catalog_now(&self) -> Option<super::catalog_trust::Held> {
+        None
+    }
+    /// Whether work built from `held` may still send. Called without the session's lock.
+    async fn check_catalog(
+        &self,
+        _held: &super::catalog_trust::Held,
+    ) -> Result<(), super::catalog_trust::TrustRefusal> {
+        Ok(())
+    }
     /// The trust period a run admitted now belongs to, on a host whose model requests the
     /// module checks one by one. A host whose program holds the catalog data itself is
     /// checked as a whole ([`Host::catalog_turn`]) and answers `None`.

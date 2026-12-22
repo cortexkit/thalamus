@@ -139,7 +139,7 @@ impl Source {
             version == Some(*seen)
                 && match (&trust_id, id) {
                     (Some(_), id) => is_current(&self.trust, id.as_deref()),
-                    (None, _) => true,
+                    (None, id) => id.is_none(),
                 }
         });
         if published {
@@ -527,7 +527,6 @@ mod tests {
         tests::{trust, verified, withdrawn, write_trust},
         TrustRefusal, FILE_ENV, ID_ENV,
     };
-    use crate::holder_launch::compat::LaunchRefusal;
 
     /// A start of the module on `root` with the catalog `served`.
     struct Started {
@@ -658,7 +657,7 @@ mod tests {
         started.write(&withdrawn());
         assert_eq!(
             started.compat.launch_catalog().await,
-            Err(LaunchRefusal::Trust(TrustRefusal::Withdrawn))
+            Err(TrustRefusal::Withdrawn)
         );
 
         // Trusted again, but Model Catalog doesn't answer: the old facts aren't used.
@@ -666,7 +665,7 @@ mod tests {
         served.down.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             started.compat.launch_catalog().await,
-            Err(LaunchRefusal::FactsUnavailable)
+            Err(TrustRefusal::RefreshFailed)
         );
         served
             .down
@@ -677,6 +676,24 @@ mod tests {
         assert_eq!(served.reads(), 1);
         started.compat.launch_catalog().await.unwrap();
         assert_eq!(served.reads(), 1, "the facts read for a launch are kept");
+    }
+
+    /// A Model Catalog from before trust objects took over: facts read under an id are not
+    /// from the catalog it serves, so they are read again, and the program gets no id.
+    #[tokio::test]
+    async fn facts_with_an_id_are_not_used_under_an_older_model_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        crate::model_facts::publish_trusted_version(root.path(), 43, true, Some(&id("a")));
+        let served = Served::under(&id("a"));
+        *served.id.lock().unwrap() = None;
+        let started = Started::on(root, &served);
+        assert!(started.compat.facts_stale());
+        let launch = started.compat.launch_catalog().await.unwrap();
+        assert_eq!(launch.paths.as_ref().unwrap().trust_id, None);
+        assert!(!started.compat.facts_stale());
+        let mut env = std::collections::BTreeMap::new();
+        launch.apply_trust(&mut env);
+        assert_eq!(env, Default::default());
     }
 
     /// Before the first signed release there is no catalog: a program starts without facts,

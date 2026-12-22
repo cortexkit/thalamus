@@ -1479,6 +1479,19 @@ model and the run ends `error` with `compaction_unavailable`. A Claude Code sess
 plan names no compaction provider skips that render. A refusal from the model provider
 itself follows the [provider HTTP 400 rules](#claude-code-notes), not this gateway check.
 
+The Claude Code and Antigravity gateways also check before each request that the
+[model catalog](model-facts.md#trust) the run started with is still trusted. If it isn't,
+nothing reaches the provider or is billed, and the run ends `error` / `catalog_withdrawn`,
+`class: "transient"`. `error.cause` is absent for a withdrawal, `model_list_replaced` when
+another catalog is trusted now, and `trust_record_unreadable` when that can't be told. An
+OpenCode 2 or Pi plugin that refuses a request for the same reasons reports
+`catalog_withdrawn`, `catalog_replaced` or `catalog_unchecked`, and its run ends the same way.
+
+A send accepted before a withdrawal stays queued until its own turn is due. If no turn may
+start then, it ends `not_delivered` with reason `catalog_withdrawn`, and its run ends `error`
+with the same code and no model step, in one write. If only the session's program has to be
+replaced, the send waits for the replacement, as during a host update.
+
 A `session.entries` read that needs messages from before the session's window (the
 messages after its cut) reads just those messages from the host, and numbers their parts
 from the part numbers the runner keeps for each message. The messages a session held
@@ -1935,3 +1948,4 @@ The codes are the contract's. The ones this runner gives most often:
 | `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
 | `transient` | The host is unavailable or its transport failed; retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. |
 | `host_unavailable` | The host can't start sessions until an operator fixes it: its configuration is invalid, its version or platform is unsupported, or its executable is missing. `detail.host_error` names the host's code (`host_configuration_invalid`, `host_version_unsupported`, `host_platform_unsupported`, `host_executable_missing`). Not retried. When a session's host is relaunched after a module restart and meets one of these faults, the runner stops retrying: it parks the session, recording why the relaunch failed, and the session's next send tries the relaunch again. |
+| `catalog_withdrawn` | The [model catalog](model-facts.md#trust) lets no turn start (llm-runner §14.8). Nothing was recorded, so the same `send_id` or `ask_id` can be used again. `detail.cause` is absent while the catalog is withdrawn; otherwise it is `trust_record_unreadable` (neither the trust file nor Model Catalog can tell), `model_list_refresh_failed` (a new catalog is trusted but couldn't be read yet) or, for a fork's question, `model_list_replaced` (the catalog changed since the base was prepared: prepare a new fork). |

@@ -2874,9 +2874,9 @@ impl Opencode2Host {
         // the database inside it after that.
         let resume = self.state_dir.exists();
         let mut host = self.host_config();
-        let untrusted = |why: crate::holder_launch::compat::LaunchRefusal| {
+        let untrusted = |why: crate::catalog_trust::TrustRefusal| {
             tracing::warn!(target: "opencode2", %why, "the OpenCode 2 server was not started");
-            refusal(why.code(), why)
+            refusal(why.reason(), why)
         };
         let compat = self.compat();
         let catalog = compat.launch_catalog().await.map_err(untrusted)?;
@@ -2996,7 +2996,7 @@ impl Opencode2Host {
             .trust
             .check(&catalog.held())
             .await
-            .map_err(|why| untrusted(crate::holder_launch::compat::LaunchRefusal::Trust(why)))?;
+            .map_err(untrusted)?;
         // Once started, let the holder handshake publish its record, so even an
         // interrupted trial can stop the holder by its authenticated identity.
         if stop
@@ -4271,8 +4271,23 @@ impl Host for Opencode2Host {
             .catalog_turn(self.program.lock().unwrap().as_ref())
     }
 
-    async fn ask_catalog(&self) {
-        self.compat().trust.state().await;
+    fn catalog_stale(&self) -> bool {
+        self.compat().facts_stale()
+    }
+
+    async fn prepare_catalog(&self) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.compat().launch_catalog().await.map(drop)
+    }
+
+    fn catalog_now(&self) -> Option<crate::catalog_trust::Held> {
+        self.compat().trust.period()
+    }
+
+    async fn check_catalog(
+        &self,
+        held: &crate::catalog_trust::Held,
+    ) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.compat().trust.check(held).await
     }
 
     fn launch_block(&self) -> Option<(String, Value)> {

@@ -41,6 +41,35 @@ pub(super) mod base_file;
 /// fork's request keeps, so a whole one is only a provider's fallback.
 const MESSAGE_CAP: usize = 64 * 1024 * 1024;
 
+/// Why a fork's question wasn't sent.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotSent {
+    /// The model catalog its base was built from isn't the trusted one.
+    Untrusted(crate::catalog_trust::TrustRefusal),
+    Failed(String),
+}
+
+impl From<String> for NotSent {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl From<&str> for NotSent {
+    fn from(why: &str) -> Self {
+        Self::Failed(why.into())
+    }
+}
+
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Untrusted(refusal) => refusal.fmt(f),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
 /// How the module reaches what the gateway keeps for forks, and sends a fork's request.
 pub(crate) struct ForkLane {
     kept: Arc<Kept>,
@@ -253,7 +282,7 @@ impl ForkLane {
 
     /// Send a fork's question on `base` and read its reply. `Err` says why nothing was
     /// sent: the request couldn't be built, or no token could be read for its account.
-    pub(crate) async fn ask(&self, base: &ForkBase, ask: ForkAsk<'_>) -> Result<ForkSent, String> {
+    pub(crate) async fn ask(&self, base: &ForkBase, ask: ForkAsk<'_>) -> Result<ForkSent, NotSent> {
         let effort = ask.effort.and_then(|hint| lowered(&base.request, hint));
         let body = fork_body(
             &base.request.body,
@@ -327,6 +356,7 @@ impl ForkLane {
             ask.limit = deadline.saturating_duration_since(tokio::time::Instant::now());
             let sent = match self.send(base, &ask, body, effort).await {
                 Ok(sent) => sent,
+                Err(NotSent::Untrusted(refusal)) if step == 1 => return Err(refusal.refusal()),
                 Err(why) => {
                     tracing::warn!(target: "claude_code", %why, "the fork's request couldn't be sent");
                     return Ok(failed());
@@ -375,7 +405,7 @@ impl ForkLane {
         ask: &ForkAsk<'_>,
         body: Vec<u8>,
         effort: Option<ForkEffort>,
-    ) -> Result<ForkSent, String> {
+    ) -> Result<ForkSent, NotSent> {
         let deadline = tokio::time::Instant::now() + ask.limit;
         let mut stop = ask.stop.subscribe();
         let account = async {
@@ -430,7 +460,7 @@ impl ForkLane {
         };
         let cleared = forward::clear(&*self.sessions, &base.request.catalog)
             .await
-            .map_err(|refusal| refusal.message().to_owned())?;
+            .map_err(NotSent::Untrusted)?;
         let response = tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => return Ok(sent),

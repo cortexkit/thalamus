@@ -140,10 +140,16 @@ async fn each_state_of_the_file_allows_only_what_is_current() {
         (
             "first release pending",
             json(&trust(CatalogTrustState::FirstReleasePending, ID, 0)),
-            [OK, Err(Changed), Err(Changed), Err(Changed)],
+            [OK, Err(Changed), Err(Changed), OK],
             refused(Withdrawn),
         ),
-        ("missing", None, [OK; 4], refused(Withdrawn)),
+        // Nobody ever published a trust object here, so nothing without an id is touched.
+        (
+            "missing",
+            None,
+            [OK, Err(Changed), Err(Changed), OK],
+            refused(Withdrawn),
+        ),
         (
             "damaged",
             Some(b"{\"format\":".to_vec()),
@@ -269,10 +275,62 @@ async fn a_missing_file_leaves_the_decision_to_one_status_answer() {
         checker.check(&data(Some(ID))).await,
         Err(TrustRefusal::Unchecked)
     );
-    // An older one answers: it can't have withdrawn anything.
+    // An older one answers: it can't have withdrawn anything, but it doesn't serve the
+    // catalog an id names either.
     *fusiform.trust.lock().unwrap() = Some(None);
     let (checker, _catalog) = start(root.path(), &fusiform);
-    assert_eq!(checker.check(&data(Some(OTHER))).await, Ok(()));
+    assert_eq!(checker.check(&Held::NoCatalogData).await, Ok(()));
+    assert_eq!(checker.check(&data(None)).await, Ok(()));
+    assert_eq!(
+        checker.check(&data(Some(ID))).await,
+        Err(TrustRefusal::Changed)
+    );
+}
+
+/// Model Catalog's own answer stands in for a file that can't be read, as for a missing
+/// one.
+#[tokio::test]
+async fn a_damaged_file_leaves_the_decision_to_a_status_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let fusiform = Arc::<Fusiform>::default();
+    write_file(root.path(), b"{");
+    let (checker, _catalog) = start(root.path(), &fusiform);
+    assert_eq!(
+        checker.check(&data(None)).await,
+        Err(TrustRefusal::Unchecked)
+    );
+    *fusiform.trust.lock().unwrap() = Some(Some(verified(ID)));
+    let (checker, _catalog) = start(root.path(), &fusiform);
+    assert_eq!(checker.check(&data(Some(ID))).await, Ok(()));
+    *fusiform.trust.lock().unwrap() = Some(Some(withdrawn()));
+    let (checker, _catalog) = start(root.path(), &fusiform);
+    checker.ask().await;
+    assert_eq!(
+        checker.check(&data(Some(ID))).await,
+        Err(TrustRefusal::Withdrawn)
+    );
+}
+
+/// A file that is missing or cut short because it is just being replaced is read again
+/// before Model Catalog is asked.
+#[tokio::test]
+async fn a_file_in_the_middle_of_a_replacement_is_read_again() {
+    for damaged in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let fusiform = Arc::<Fusiform>::default();
+        if damaged {
+            write_file(root.path(), b"{");
+        }
+        let (checker, _catalog) = start(root.path(), &fusiform);
+        let replaced = async {
+            tokio::time::sleep(SETTLE_STEP * 2).await;
+            write_trust(root.path(), &verified(ID));
+        };
+        let held = data(Some(ID));
+        let (checked, ()) = tokio::join!(checker.check(&held), replaced);
+        assert_eq!(checked, Ok(()));
+        assert_eq!(fusiform.asked.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]

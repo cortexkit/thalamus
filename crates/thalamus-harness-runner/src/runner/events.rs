@@ -959,6 +959,9 @@ impl Runner {
         if waiting? {
             return Ok(host::HostState::Busy);
         }
+        // Before the host is asked anything: one that may not be launched can't answer.
+        self.end_sends_for_catalog(session_ref, guard, &session)
+            .await?;
         if session.expired_at.is_some() || session.parked {
             self.stalled_starters.lock().unwrap().remove(session_ref);
             self.dispatched_calls.forget(session_ref);

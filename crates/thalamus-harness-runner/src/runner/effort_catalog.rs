@@ -1,12 +1,12 @@
 //! Cache facts from Fusiform, the model catalog service, and invalidate them together.
 
 use super::{
-    catalog_trust::{TrustState, CATALOG_WITHDRAWN},
-    plan_notes::RunStart,
-    Refusal, RunRecord, Runner, SendRecord, SendState, SessionRecord,
+    catalog_trust::TrustState, plan_notes::RunStart, Refusal, RunRecord, Runner, SendRecord,
+    SendState, SessionRecord,
 };
 use crate::compaction::client::{Error, Transport};
 use cortexkit_role_compaction::media::{MediaCount, MediaKind, MediaLimits, MediaLongEdge};
+use cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN;
 use fusiform_protocol::{CatalogGetResponse, CatalogTrust, StatusResponse};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -64,6 +64,8 @@ pub trait VersionObserver: Send {
 
 #[derive(Clone, Default)]
 struct ModelFacts {
+    /// The catalog trust id the facts were read under.
+    trust_id: Option<String>,
     effort_change_cache: bool,
     preserved_reasoning: Option<bool>,
     media: MediaFacts,
@@ -94,6 +96,7 @@ impl ModelRead {
             return None;
         };
         Some(Box::new(ServingFacts {
+            trust_id: facts.trust_id.clone(),
             provider: provider.to_owned(),
             model: model.to_owned(),
             preserved_reasoning: facts.preserved_reasoning,
@@ -108,6 +111,10 @@ impl ModelRead {
 pub(super) struct ServingFacts {
     pub provider: String,
     pub model: String,
+    /// The catalog trust id the facts were read under. They are replaced at the next run's
+    /// start once it isn't the trusted one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserved_reasoning: Option<bool>,
     #[serde(default)]
@@ -384,6 +391,18 @@ impl Catalog {
         let _ = self.trust.set(trust);
     }
 
+    /// Whether facts read under `id` may be used now.
+    fn trusts(&self, id: Option<&str>) -> bool {
+        self.trust.get().is_none_or(|trust| trust.permits(id))
+    }
+
+    /// Whether `session` holds facts of this route from the trusted catalog.
+    fn froze(&self, session: &SessionRecord, provider: &str, model: &str) -> bool {
+        session
+            .serving_facts_for(provider, model)
+            .is_some_and(|facts| self.trusts(facts.trust_id.as_deref()))
+    }
+
     /// The cache, emptied first when the catalog its answers came from is not the trusted
     /// one any more.
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -400,7 +419,7 @@ impl Catalog {
     /// isn't the trusted one, so nothing of it may be used. An answer from another trust
     /// period than the cached ones replaces them all.
     fn read_under(&self, state: &mut State, id: Option<&str>) -> bool {
-        if !self.trust.get().is_none_or(|trust| trust.permits(id)) {
+        if !self.trusts(id) {
             return false;
         }
         if state
@@ -562,6 +581,7 @@ impl Catalog {
                 .and_then(Value::as_bool)
         };
         let facts = ModelFacts {
+            trust_id: reply.trust_id.clone(),
             effort_change_cache: fact(FACT) == Some(true),
             preserved_reasoning: fact(PRESERVED_REASONING),
             media: MediaFacts::from_catalog(facts),
@@ -741,7 +761,7 @@ impl Runner {
             return Ok(());
         };
         let run_id = run.as_ref().map(|run| run.run_id.as_str());
-        if session.serving_facts_for(provider, model).is_none() {
+        if !catalog.froze(session, provider, model) {
             let read = self
                 .read_at_run_start(
                     reference,
@@ -762,13 +782,14 @@ impl Runner {
             {
                 return Ok(());
             }
-            if let Some(facts) = read.serving(provider, model) {
+            let facts = read.serving(provider, model);
+            // Facts of a catalog that isn't trusted any more go, also when none replace them.
+            if facts.is_some() || session.serving_facts_for(provider, model).is_some() {
                 self.store.write(reference, |tx| {
                     if let Some(mut latest) = tx.session::<SessionRecord>()?.filter(|latest| {
-                        latest.lineage == session.lineage
-                            && latest.serving_facts_for(provider, model).is_none()
+                        latest.lineage == session.lineage && !catalog.froze(latest, provider, model)
                     }) {
-                        latest.serving_facts = Some(facts);
+                        latest.serving_facts = facts;
                         tx.put_session(&latest, self.now())?;
                     }
                     Ok(())
@@ -920,9 +941,10 @@ impl Runner {
                     .into_iter()
                     .find(|live| live.lineage == latest.lineage)
                     .is_some_and(|live| live.run_id == run.run_id);
-                if starts_now && latest.serving_facts_for(provider, model).is_none() {
-                    if let Some(facts) = read.serving(provider, model) {
-                        latest.serving_facts = Some(facts);
+                if starts_now && !catalog.froze(&latest, provider, model) {
+                    let facts = read.serving(provider, model);
+                    if facts.is_some() || latest.serving_facts_for(provider, model).is_some() {
+                        latest.serving_facts = facts;
                         tx.put_session(&latest, self.now())?;
                     }
                     return Ok((true, true));

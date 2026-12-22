@@ -2735,8 +2735,23 @@ impl Host for PiHeadHost {
         self.catalog_trust.turn()
     }
 
-    async fn ask_catalog(&self) {
-        self.catalog_trust.ask().await;
+    fn catalog_stale(&self) -> bool {
+        self.catalog_trust.stale()
+    }
+
+    async fn prepare_catalog(&self) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.catalog_trust.prepare().await
+    }
+
+    fn catalog_now(&self) -> Option<crate::catalog_trust::Held> {
+        self.catalog_trust.period()
+    }
+
+    async fn check_catalog(
+        &self,
+        held: &crate::catalog_trust::Held,
+    ) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.catalog_trust.check(held).await
     }
 
     fn held_identity(

@@ -731,7 +731,7 @@ pub(crate) fn open_runner(
         None => None,
     };
     if let Some((host, _)) = &pi {
-        host.catalog_trust.set(compat.trust.clone());
+        host.catalog_trust.set_launches(compat.clone());
         hosts.insert(
             crate::pi_head::HARNESS.into(),
             host.clone() as Arc<dyn crate::runner::host::Host>,

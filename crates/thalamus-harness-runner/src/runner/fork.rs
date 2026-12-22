@@ -134,6 +134,10 @@ pub struct ForkRecord {
     pub base: FormerBase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<FrozenAccount>,
+    /// The model catalog's trust period when the base was prepared. The fork's questions
+    /// go out only in the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<super::catalog_trust::Held>,
     pub prepared_at_ms: u64,
     /// When the fork's idle lifetime counts from: its prepare, then each answered ask.
     pub active_at_ms: u64,

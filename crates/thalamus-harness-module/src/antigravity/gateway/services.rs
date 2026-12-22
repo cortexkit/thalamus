@@ -74,9 +74,8 @@ pub trait SpendGate: Send + Sync {
 }
 
 /// The code a request is refused with when the model catalog its run started with is no
-/// longer trusted, and when that can't be told. Neither is worth another try.
+/// longer trusted, or can't be checked. Another try gets the same answer.
 pub const CATALOG_WITHDRAWN: &str = "CATALOG_WITHDRAWN";
-pub const CATALOG_UNCHECKED: &str = "CATALOG_UNCHECKED";
 
 #[async_trait]
 pub trait CatalogCheck: Send + Sync {

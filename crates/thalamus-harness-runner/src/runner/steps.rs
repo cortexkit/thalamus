@@ -9,12 +9,7 @@ pub const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
 /// Whether `code` is a refusal that kept the run's model request from ever going out, so
 /// the run ends with it whatever the host made of the refused request.
 pub(crate) fn never_sent(code: &str) -> bool {
-    matches!(
-        code,
-        COMPACTION_UNAVAILABLE
-            | super::catalog_trust::CATALOG_WITHDRAWN
-            | super::catalog_trust::CATALOG_UNCHECKED
-    )
+    matches!(code, COMPACTION_UNAVAILABLE | errors::CATALOG_WITHDRAWN)
 }
 
 /// An internal result for a model step or tool call that needs a temporarily unavailable

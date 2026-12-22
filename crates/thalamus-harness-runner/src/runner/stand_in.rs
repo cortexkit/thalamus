@@ -247,6 +247,9 @@ pub struct StandInHost {
     /// requests are checked one by one (`Host::catalog_period`). Neither by default.
     pub catalog_turn: Mutex<Option<crate::runner::catalog_trust::TrustRefusal>>,
     pub catalog_period: Mutex<Option<crate::runner::catalog_trust::Held>>,
+    /// Why the catalog can't be made ready for a launch (`Host::prepare_catalog`), which
+    /// is asked only while the saved data is stale or a turn is refused.
+    pub catalog_prepare: Mutex<Option<crate::runner::catalog_trust::TrustRefusal>>,
 }
 
 impl StandInHost {
@@ -324,6 +327,7 @@ impl StandInHost {
             model_inputs: Mutex::default(),
             catalog_turn: Mutex::default(),
             catalog_period: Mutex::default(),
+            catalog_prepare: Mutex::default(),
         })
     }
     /// The runner whose sessions this host reports to.
@@ -461,6 +465,28 @@ impl host::Host for StandInHost {
 
     fn catalog_period(&self) -> Option<crate::runner::catalog_trust::Held> {
         self.catalog_period.lock().unwrap().clone()
+    }
+
+    fn catalog_stale(&self) -> bool {
+        self.catalog_prepare.lock().unwrap().is_some()
+    }
+
+    async fn prepare_catalog(&self) -> Result<(), crate::runner::catalog_trust::TrustRefusal> {
+        self.catalog_prepare.lock().unwrap().map_or(Ok(()), Err)
+    }
+
+    fn catalog_now(&self) -> Option<crate::runner::catalog_trust::Held> {
+        self.catalog_period.lock().unwrap().clone()
+    }
+
+    async fn check_catalog(
+        &self,
+        held: &crate::runner::catalog_trust::Held,
+    ) -> Result<(), crate::runner::catalog_trust::TrustRefusal> {
+        match self.catalog_period.lock().unwrap().as_ref() {
+            Some(now) if now != held => Err(crate::runner::catalog_trust::TrustRefusal::Changed),
+            _ => Ok(()),
+        }
     }
 
     fn plan_view_tool_order(

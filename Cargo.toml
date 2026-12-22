@@ -75,12 +75,12 @@ subc-client-rs = "=0.50.4"
 subc-config = "=0.2.3"
 subc-jsonc = "=0.1.5"
 subc-os = "=0.1.62"
-cortexkit-role-tool-provider = "=0.15.38"
+cortexkit-role-tool-provider = "=0.15.40"
 cortexkit-role-step-transform-provider = "=0.5.2"
 cortexkit-role-agent-data = "0.4.2"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
-cortexkit-role-llm-runner = "=0.10.49"
+cortexkit-role-llm-runner = "=0.10.52"
 cortexkit-role-budget = "=0.1.4"
 fusiform-protocol = { path = "private-fusiform" }
 # The daemon's own project-root canonicalization: the spelling every route bind presents.

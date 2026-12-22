@@ -211,6 +211,15 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Forget a question that was never asked, so its id is free again.
+    pub fn remove_fork_ask(&self, fork_id: &str, ask_id: &str) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_fork_ask WHERE fork_id=?1 AND ask_id=?2",
+            params![fork_id, ask_id],
+        )?;
+        Ok(())
+    }
+
     /// Change only the named attempt while it is still in flight. A delayed callback
     /// cannot change a stored answer or a later attempt under the same ask id.
     pub(crate) fn update_fork_flight(

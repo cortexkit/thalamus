@@ -1,5 +1,5 @@
 //! A due prompt that can be proven not to have reached a host cannot wait forever for one.
-use super::*;
+use super::{catalog_trust::TrustRefusal, *};
 use std::collections::BTreeSet;
 use thalamus_harness::ledger::ReceiptState;
 
@@ -100,6 +100,21 @@ impl Runner {
         self.host_waiting_on(reference, cause, None)
     }
 
+    /// End the session's sends whose turn is due now, because the model catalog lets no
+    /// turn start. The same proof as for a host that never came is needed that the words
+    /// reached none. Whether one ended.
+    pub(super) fn end_due_sends(
+        &self,
+        reference: &str,
+        lineage: &str,
+        refusal: TrustRefusal,
+    ) -> Result<bool, Error> {
+        if self.intake_running(reference) {
+            return Ok(false);
+        }
+        self.retire_due(reference, None, Some(lineage), Some(refusal))
+    }
+
     /// A caller that has already read the current lineage under the session lock
     /// can use it directly instead of extracting it again from the session record.
     pub(super) fn host_waiting_on(
@@ -111,8 +126,8 @@ impl Runner {
         if self.intake_running(reference) {
             return Ok(());
         }
-        // A withdrawn or unreadable model catalog holds every session's starts for as long
-        // as it lasts, so their waiting sends must not run out of time meanwhile.
+        // The model catalog's trust state can hold a session's starts too. Their waiting
+        // sends end for that reason if they do, not because the host was away.
         let draining = (self.has_host_drains() || self.catalog_holds_starts())
             && self
                 .store
@@ -151,6 +166,20 @@ impl Runner {
                 Ok(())
             });
         }
+        self.retire_due(reference, cause, lineage, None).map(drop)
+    }
+
+    /// Note since when the session's due sends wait for a host that is away for `cause`,
+    /// and end those that waited too long, or every due one when `refused`. Answers
+    /// whether one ended.
+    fn retire_due(
+        &self,
+        reference: &str,
+        cause: Option<&str>,
+        lineage: Option<&str>,
+        refused: Option<TrustRefusal>,
+    ) -> Result<bool, Error> {
+        let now = self.now();
         // The session guard keeps the timing facts current until the write below.
         // Only a new wait or a deadline that can fire needs to read past live runs.
         let boundary = self.store.snapshot(reference, |tx| match lineage {
@@ -161,12 +190,13 @@ impl Runner {
                 .transpose(),
         })?;
         let Some((due_after, ceiling_wait, paused)) = boundary else {
-            return Ok(());
+            return Ok(false);
         };
         // An unreachable host does not prove that a context ceiling cleared.
         if ceiling_wait {
-            return Ok(());
+            return Ok(false);
         }
+        let mut any_ended = false;
         let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
         let notices = self.store.write(reference, |tx| {
             let Some(session) = tx.session::<SessionRecord>()? else {
@@ -244,19 +274,27 @@ impl Runner {
                 if !joining && (busy || !first || (!own_pending && !ordered_due)) {
                     continue;
                 }
-                if send.host_wait.is_none() {
-                    let Some(cause) = cause else { continue };
-                    send.host_wait = Some(HostWait {
-                        due_at_ms: send.accepted_at.max(if joining { 0 } else { due_after }),
-                        cause: cause.into(),
-                    });
-                    tx.put_send(&send.send_id, send)?;
-                }
-                let wait = send.host_wait.as_ref().expect("the host wait was recorded");
-                if now < wait.due_at_ms.saturating_add(WAIT_MS) {
+                // The turn a send joins is stopped by its own next model request.
+                if joining && refused.is_some() {
                     continue;
                 }
-                let cause = wait.cause.clone();
+                let cause = if refused.is_some() {
+                    None
+                } else {
+                    if send.host_wait.is_none() {
+                        let Some(cause) = cause else { continue };
+                        send.host_wait = Some(HostWait {
+                            due_at_ms: send.accepted_at.max(if joining { 0 } else { due_after }),
+                            cause: cause.into(),
+                        });
+                        tx.put_send(&send.send_id, send)?;
+                    }
+                    let wait = send.host_wait.as_ref().expect("the host wait was recorded");
+                    if now < wait.due_at_ms.saturating_add(WAIT_MS) {
+                        continue;
+                    }
+                    Some(wait.cause.clone())
+                };
                 for earlier in attempts
                     .iter()
                     .filter(|receipt| receipt.request.delivery_id.0 != send.delivery_id)
@@ -289,13 +327,22 @@ impl Runner {
                 super::events::not_delivered(
                     send,
                     &mut runs,
-                    cortexkit_role_llm_runner::send::REASON_HOST_UNAVAILABLE,
-                    Some(&cause),
+                    if refused.is_some() {
+                        cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN
+                    } else {
+                        cortexkit_role_llm_runner::send::REASON_HOST_UNAVAILABLE
+                    },
+                    cause.as_deref(),
                     now,
                     &mut events,
                     &mut changed,
                 );
-                if let Some((message, detail)) = launch_block.get_or_init(|| {
+                any_ended = true;
+                if let Some(refusal) = refused {
+                    for run in runs.iter_mut().filter(|run| changed.contains(&run.run_id)) {
+                        run.error = Some(json!(refusal.unstarted_run_error()));
+                    }
+                } else if let Some((message, detail)) = launch_block.get_or_init(|| {
                     self.host_for(&session)
                         .ok()
                         .and_then(|host| host.launch_block())
@@ -323,6 +370,6 @@ impl Runner {
         for notice in notices {
             notice.publish();
         }
-        Ok(())
+        Ok(any_ended)
     }
 }

@@ -94,8 +94,8 @@ async fn a_fork_of_a_withdrawn_catalog_asks_nothing() {
         )
         .await;
     assert_eq!(
-        answer.err().as_deref(),
-        Some(TrustRefusal::Withdrawn.message())
+        answer.err(),
+        Some(NotSent::Untrusted(TrustRefusal::Withdrawn))
     );
     assert_eq!(rig.received(), 1);
 }
