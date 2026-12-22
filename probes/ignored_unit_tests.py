@@ -389,6 +389,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::tool_input_delta::real_pi_records_tool_input_delta",
     "thalamus-harness-module pi_hosted::tests::real::stopped_usage::real_pi_stopped_usage_keeps_anthropic_message_start_counts",
     "thalamus-harness-module pi_hosted::tests::real::say_live::real_pi_say_live_and_read",
+    "thalamus-harness-module pi_hosted::tests::real::live_join::real_pi_records_live_join_with_live_ids",
+    "thalamus-harness-module pi_hosted::tests::real::live_join::real_pi_records_live_join_without_live_ids",
     # Real Pi and a slow loopback model: an ordered subscriber gets each piece of a reply
     # as soon as a plain one does.
     "thalamus-harness-module pi_hosted::tests::real::ordered_pace::real_pi_the_ordered_feed_keeps_the_plain_feeds_pace",
@@ -666,6 +668,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_steered_turn_whose_extra_request_fails_ends_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_subscription_carries_typed_run_message_and_tool_events",
     "thalamus-harness-module runner::tests_opencode2_real::say_live::real_opencode2_say_live_and_read",
+    "thalamus-harness-module runner::tests_opencode2_real::live_join::real_opencode2_records_live_join_during_reasoning",
+    "thalamus-harness-module runner::tests_opencode2_real::live_join::real_opencode2_records_live_join_during_text",
     # The same server and a slow loopback model: an ordered subscriber gets each piece of a
     # reply as soon as a plain one does, also when a block's words overtake its start.
     "thalamus-harness-module runner::tests_opencode2_real::ordered_pace::real_opencode2_the_ordered_feed_keeps_the_plain_feeds_pace",

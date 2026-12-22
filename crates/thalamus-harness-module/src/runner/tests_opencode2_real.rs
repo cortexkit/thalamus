@@ -30,6 +30,7 @@ mod host_unavailable;
 mod host_update_calls;
 mod host_update_drain;
 mod length_refusal;
+pub(crate) mod live_join;
 mod load;
 mod long_session_cost;
 mod marker_after_cut_reply;
