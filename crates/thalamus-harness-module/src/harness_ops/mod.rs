@@ -1,0 +1,399 @@
+//! Harness management operations. Session launch does not use this probe cache.
+
+mod operations;
+mod probes;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod tests;
+mod wire_request;
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use jiff::Timestamp;
+use serde::Serialize;
+
+use crate::{
+    config::{self, HarnessPaths},
+    harness_discovery::{
+        self, DiscoverableHarness, FailureKind, PrivateCandidate, SearchPaths, SearchPlatform,
+        Selection, SelectionMode, SelectionRequest, Source,
+    },
+    harness_install::{ArtifactPlatform, DownloadProgress, InstallStore, JobState, VersionPin},
+    harness_versions::{Document, Harness, Label, ListClient, ListError, ListState},
+};
+
+pub use operations::{decode_mutation, Reply};
+pub(crate) use wire_request::{WireRequest, INSTALL, REMOVE, STATUS};
+
+#[derive(Debug, Serialize)]
+pub struct StatusRows {
+    pub harnesses: [StatusRow; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    NotInstalled,
+    Installing,
+    Ready,
+    NeedsUpdate,
+    Failed,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusRow {
+    pub harness: &'static str,
+    pub state: State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+}
+
+impl StatusRow {
+    fn new(harness: Harness) -> Self {
+        Self {
+            harness: harness.as_str(),
+            state: State::NotInstalled,
+            source: None,
+            path: None,
+            version: None,
+            label: None,
+            reason: None,
+            update_available: None,
+            received_bytes: None,
+            total_bytes: None,
+        }
+    }
+
+    fn candidate(&mut self, source: Source, path: Option<PathBuf>) {
+        self.source = Some(match source {
+            Source::Config => "config",
+            Source::Person => "person",
+            Source::Thalamus => "thalamus",
+        });
+        self.path = path.map(|path| path.to_string_lossy().into_owned());
+    }
+
+    fn probed(&mut self, version: String, label: Label<'_>) {
+        self.version = Some(version);
+        self.label = Some(label.as_str());
+        match label {
+            Label::KnownBroken { reason } => {
+                self.state = State::NeedsUpdate;
+                self.reason = Some(reason.to_owned());
+            }
+            _ => self.state = State::Ready,
+        }
+    }
+
+    fn fail(&mut self, reason: String) {
+        self.state = State::Failed;
+        self.reason = Some(reason);
+    }
+
+    pub fn apply_job(&mut self, job: JobState) {
+        let progress = match job {
+            JobState::Running(progress) => {
+                self.state = State::Installing;
+                self.reason = None;
+                progress
+            }
+            JobState::Failed { reason, progress } => {
+                self.fail(reason);
+                progress
+            }
+        };
+        let DownloadProgress {
+            received_bytes,
+            total_bytes,
+        } = progress;
+        self.received_bytes = Some(received_bytes);
+        self.total_bytes = total_bytes;
+    }
+}
+
+/// Keep one reader per module so repeated status polls share probe results. Use the same
+/// install store as the job handlers; jobs do not write their progress to disk.
+pub struct StatusReader {
+    root: PathBuf,
+    store: InstallStore,
+    list: Arc<ListClient>,
+    probes: probes::Probes,
+    #[cfg(test)]
+    search: Option<SearchEnvironment>,
+}
+
+#[derive(Clone)]
+struct SearchEnvironment {
+    platform: SearchPlatform,
+    path_dirs: Vec<PathBuf>,
+    home: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+}
+
+impl SearchEnvironment {
+    fn read() -> Self {
+        let path = std::env::var_os("PATH");
+        Self {
+            platform: if cfg!(windows) {
+                SearchPlatform::Windows
+            } else {
+                SearchPlatform::Unix
+            },
+            path_dirs: path.iter().flat_map(std::env::split_paths).collect(),
+            home: std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .map(PathBuf::from),
+            local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        }
+    }
+
+    fn paths(&self) -> SearchPaths<'_> {
+        SearchPaths {
+            platform: self.platform,
+            path_dirs: &self.path_dirs,
+            home: self.home.as_deref(),
+            local_app_data: self.local_app_data.as_deref(),
+        }
+    }
+}
+
+impl StatusReader {
+    /// Management starts without a trust source, bundled list, or refresh endpoint.
+    pub(crate) fn unconfigured(root: PathBuf) -> Self {
+        let list = ListState::open(&root, None, Timestamp::now(), None);
+        let list = Arc::new(ListClient::new(list, || (None, Timestamp::now())));
+        Self::new(root.clone(), InstallStore::new(root), list)
+    }
+
+    pub fn new(root: PathBuf, store: InstallStore, list: Arc<ListClient>) -> Self {
+        Self {
+            root,
+            store,
+            list,
+            probes: Default::default(),
+            #[cfg(test)]
+            search: None,
+        }
+    }
+
+    pub async fn read(&self) -> Result<StatusRows, String> {
+        let config = self.config_paths()?;
+        self.rows(&config, &self.search_environment().paths()).await
+    }
+
+    fn search_environment(&self) -> SearchEnvironment {
+        #[cfg(test)]
+        if let Some(search) = &self.search {
+            return search.clone();
+        }
+        SearchEnvironment::read()
+    }
+
+    fn config_paths(&self) -> Result<HarnessPaths, String> {
+        HarnessPaths::read(&config::config_path(&self.root)).map_err(|why| why.to_string())
+    }
+
+    fn snapshot(&self) -> (Option<Document>, Timestamp) {
+        self.list
+            .read(|state, trust, now| (state.snapshot(trust, now), now))
+    }
+
+    fn revalidate(&self) -> Result<Option<u64>, ListError> {
+        self.list
+            .read(|state, trust, now| state.revalidate(trust, now))
+    }
+
+    async fn rows(
+        &self,
+        config: &HarnessPaths,
+        paths: &SearchPaths<'_>,
+    ) -> Result<StatusRows, String> {
+        loop {
+            let (document, now) = self.snapshot();
+            let list = CurrentList {
+                document: document.as_ref(),
+                now,
+            };
+            let (mut claude, mut antigravity, opencode, pi) = tokio::join!(
+                self.discover(
+                    DiscoverableHarness::ClaudeCode,
+                    config.claude_code.as_deref(),
+                    paths,
+                    &list
+                ),
+                self.discover(
+                    DiscoverableHarness::Antigravity,
+                    config.antigravity.as_deref(),
+                    paths,
+                    &list
+                ),
+                self.config_only(Harness::OpenCode, config.opencode.as_deref(), None, &list),
+                self.pi(config, &list),
+            );
+            // A probe may have finished after a list refresh, expiry or change in key
+            // authorization. Revisit the candidates with the new list and cached probes.
+            let latest = self.revalidate().ok().flatten();
+            if latest != document.as_ref().map(Document::seq) {
+                continue;
+            }
+            for (harness, row) in [
+                (DiscoverableHarness::ClaudeCode, &mut claude),
+                (DiscoverableHarness::Antigravity, &mut antigravity),
+            ] {
+                if let Some(job) = self.store.job_state(harness).map_err(|why| why.reason)? {
+                    // Copy only the progress and outcome; a job never changes selection.
+                    row.apply_job(job);
+                }
+            }
+            return Ok(StatusRows {
+                harnesses: [claude, antigravity, opencode, pi],
+            });
+        }
+    }
+
+    async fn discover(
+        &self,
+        harness: DiscoverableHarness,
+        explicit: Option<&Path>,
+        paths: &SearchPaths<'_>,
+        list: &CurrentList<'_>,
+    ) -> StatusRow {
+        self.discover_with(harness, explicit, paths, list, || {
+            self.store
+                .selected(harness, SelectionMode::Status)
+                .map_err(|why| why.reason)
+        })
+        .await
+    }
+
+    async fn discover_with(
+        &self,
+        harness: DiscoverableHarness,
+        explicit: Option<&Path>,
+        paths: &SearchPaths<'_>,
+        list: &CurrentList<'_>,
+        selected_private: impl FnOnce() -> Result<Option<PrivateCandidate<VersionPin>>, String>,
+    ) -> StatusRow {
+        let selection = harness_discovery::select(
+            SelectionRequest {
+                harness,
+                paths: SearchPaths { ..*paths },
+                data_root: &self.root,
+                explicit,
+                mode: SelectionMode::Status,
+            },
+            selected_private,
+            |path| {
+                let path = path.to_owned();
+                async move { self.probes.get(harness.into(), &path, None).await }
+            },
+            move |harness, version| list.label(harness, version),
+        )
+        .await;
+        let mut row = StatusRow::new(harness.into());
+        match selection {
+            Selection::Ready(copy) => {
+                row.candidate(copy.source, Some(copy.path));
+                row.probed(copy.version, copy.label);
+            }
+            Selection::Broken(failure) => {
+                row.candidate(failure.source, failure.path);
+                match failure.kind {
+                    FailureKind::KnownBroken { version, reason } => {
+                        row.probed(version, Label::KnownBroken { reason })
+                    }
+                    FailureKind::Failed(reason) => row.fail(reason),
+                }
+            }
+            Selection::NotInstalled => (),
+        }
+        row.update_available =
+            list.document
+                .zip(ArtifactPlatform::native())
+                .and_then(|(document, platform)| {
+                    document.update_available(
+                        harness.into(),
+                        platform.as_str(),
+                        row.version.as_deref(),
+                        list.now,
+                    )
+                });
+        row
+    }
+
+    async fn pi(&self, config: &HarnessPaths, list: &CurrentList<'_>) -> StatusRow {
+        match &config.pi {
+            None => StatusRow::new(Harness::Pi),
+            Some(None) => StatusRow {
+                state: State::Ready,
+                source: Some("config"),
+                ..StatusRow::new(Harness::Pi)
+            },
+            Some(Some(head)) => {
+                let node = head
+                    .node
+                    .join(if cfg!(windows) { "node.exe" } else { "node" });
+                self.config_only(Harness::Pi, Some(&head.entry), Some(&node), list)
+                    .await
+            }
+        }
+    }
+
+    async fn config_only(
+        &self,
+        harness: Harness,
+        path: Option<&Path>,
+        node: Option<&Path>,
+        list: &CurrentList<'_>,
+    ) -> StatusRow {
+        let mut row = StatusRow::new(harness);
+        if let Some(path) = path {
+            row.candidate(Source::Config, Some(path.to_owned()));
+            let checked = harness_discovery::check_explicit(&self.root, path).and_then(|()| {
+                node.map_or(Ok(()), |node| {
+                    harness_discovery::check_explicit(&self.root, node)
+                })
+            });
+            let result = match checked {
+                Ok(()) => self.probes.get(harness, path, node).await,
+                Err(why) => Err(why),
+            };
+            match result {
+                Ok(version) => {
+                    let label = list.label(harness, &version);
+                    row.probed(version, label);
+                }
+                Err(why) => row.fail(why),
+            }
+        }
+        row
+    }
+}
+
+struct CurrentList<'a> {
+    document: Option<&'a Document>,
+    now: Timestamp,
+}
+
+impl<'a> CurrentList<'a> {
+    fn label(&self, harness: Harness, version: &str) -> Label<'a> {
+        self.document.map_or(Label::NotVerifiedYet, |doc| {
+            doc.label(harness, version, self.now)
+        })
+    }
+}

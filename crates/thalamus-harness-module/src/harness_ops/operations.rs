@@ -1,0 +1,272 @@
+use std::{cmp::Ordering, path::Path};
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+use super::{CurrentList, State, StatusReader, StatusRow, StatusRows};
+use crate::{
+    config::HarnessPaths,
+    harness_discovery::{DiscoverableHarness, SearchPaths, SelectionMode},
+    harness_install::{
+        ArtifactPlatform, DownloadProgress, ErrorCode, InstallError, InstallTarget, JobState,
+    },
+    harness_versions::{compare_versions, DefaultRefusal, Document, ListError},
+    runner::Refusal,
+};
+
+#[derive(Debug, Serialize)]
+pub struct Reply<T> {
+    pub result: T,
+}
+
+/// Validate the raw JSON params before asking the operator to confirm an install.
+/// Decoding does not read or change install or job state.
+pub fn decode_mutation(params: &[u8]) -> Result<DiscoverableHarness, Refusal> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Params {
+        harness: String,
+    }
+    let params: Params = parse_params(params)?;
+    match params.harness.as_str() {
+        "claude-code" => Ok(DiscoverableHarness::ClaudeCode),
+        "antigravity" => Ok(DiscoverableHarness::Antigravity),
+        "opencode" | "pi" => Err(default_refusal(DefaultRefusal::UnsupportedHarness)),
+        name => Err(refusal(
+            "invalid_params",
+            &format!("unknown harness {name:?}"),
+        )),
+    }
+}
+
+impl StatusReader {
+    /// Handle `harness.status` with raw JSON params. Status does not need confirmation.
+    pub async fn status(&self, params: &[u8]) -> Result<Reply<StatusRows>, Refusal> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Params {}
+
+        parse_params::<Params>(params)?;
+        self.read()
+            .await
+            .map(|result| Reply { result })
+            .map_err(|why| refusal("unavailable", &why))
+    }
+
+    /// Handle `harness.install` after admission and confirmation.
+    pub async fn install(&self, params: &[u8]) -> Result<Reply<StatusRow>, Refusal> {
+        self.install_with(params, &self.search_environment().paths())
+            .await
+    }
+
+    pub(super) async fn install_with(
+        &self,
+        params: &[u8],
+        paths: &SearchPaths<'_>,
+    ) -> Result<Reply<StatusRow>, Refusal> {
+        let harness = decode_mutation(params)?;
+        self.store.clear_failure(harness).map_err(store_refusal)?;
+
+        let running = self.running(harness)?;
+        let config = self
+            .config_paths()
+            .map_err(|why| refusal("unavailable", &why))?;
+        let explicit = explicit_path(&config, harness);
+        if let Some(progress) = running {
+            let mut row = self.baseline(harness, explicit, paths).await;
+            row.apply_job(JobState::Running(progress));
+            return Ok(Reply { result: row });
+        }
+
+        loop {
+            let (document, now) = self.snapshot();
+            let list = CurrentList {
+                document: document.as_ref(),
+                now,
+            };
+            let mut private_refusal = None;
+            let mut row = self
+                .discover_with(harness, explicit, paths, &list, || {
+                    // This callback runs only after explicit and personal candidates.
+                    if let Err(why) = self.check_install_paths(harness) {
+                        let message = why.message.clone();
+                        private_refusal = Some(why);
+                        return Err(message);
+                    }
+                    self.store
+                        .selected(harness, SelectionMode::Status)
+                        .map_err(|why| {
+                            let message = why.reason.clone();
+                            if matches!(
+                                why.kind,
+                                ErrorCode::UnsafePath | ErrorCode::InstallStateDamaged
+                            ) {
+                                private_refusal = Some(store_refusal(why));
+                            }
+                            message
+                        })
+                })
+                .await;
+            let latest = self.revalidate();
+            if latest.as_ref().ok().copied().flatten() != document.as_ref().map(Document::seq) {
+                continue;
+            }
+            // A second call may have reserved the slot while this one was probing.
+            if let Some(progress) = self.running(harness)? {
+                row.apply_job(JobState::Running(progress));
+                return Ok(Reply { result: row });
+            }
+
+            if explicit.is_some() && row.state != State::Ready {
+                return Err(refusal(
+                    "harness_broken",
+                    row.reason
+                        .as_deref()
+                        .expect("broken explicit path has a reason"),
+                ));
+            }
+            if explicit.is_some() || row.source == Some("person") && row.state == State::Ready {
+                return Ok(Reply { result: row });
+            }
+            if let Err(why @ ListError::Damaged(_)) = latest {
+                return Err(refusal("list_damaged", &why.to_string()));
+            }
+            if let Some(why) = private_refusal {
+                return Err(why);
+            }
+
+            let default = document
+                .as_ref()
+                .ok_or(DefaultRefusal::NoList)
+                .and_then(|doc| {
+                    let platform = ArtifactPlatform::native().map_or("", ArtifactPlatform::as_str);
+                    doc.eligible_default(harness.into(), platform, now)
+                });
+            if row.state == State::Ready {
+                let installed = row
+                    .version
+                    .as_deref()
+                    .expect("ready private copy has a version");
+                let keep = match &default {
+                    Ok(target) => keeps_installed(installed, target.version),
+                    Err(_) => true,
+                };
+                if keep {
+                    return Ok(Reply { result: row });
+                }
+            }
+            let target = InstallTarget::from(&default.map_err(default_refusal)?);
+            let progress = self
+                .store
+                .start_or_join(harness, target, self.list.clone())
+                .map_err(store_refusal)?;
+            row.apply_job(JobState::Running(progress));
+            return Ok(Reply { result: row });
+        }
+    }
+
+    /// Fast, side-effect-free check before asking the operator to confirm a remove.
+    pub fn check_remove(&self, params: &[u8]) -> Result<DiscoverableHarness, Refusal> {
+        let harness = decode_mutation(params)?;
+        self.store
+            .check_remove_busy(harness)
+            .map_err(store_refusal)?;
+        Ok(harness)
+    }
+
+    /// Handle `harness.remove` after admission and confirmation. The store checks job
+    /// activity, pins and paths again before removing any recorded version.
+    pub async fn remove(&self, params: &[u8]) -> Result<Reply<StatusRow>, Refusal> {
+        self.remove_with(params, &self.search_environment().paths())
+            .await
+    }
+
+    pub(super) async fn remove_with(
+        &self,
+        params: &[u8],
+        paths: &SearchPaths<'_>,
+    ) -> Result<Reply<StatusRow>, Refusal> {
+        let harness = decode_mutation(params)?;
+        let config = self
+            .config_paths()
+            .map_err(|why| refusal("unavailable", &why))?;
+        self.store.remove(harness).map_err(store_refusal)?;
+        let result = self
+            .baseline(harness, explicit_path(&config, harness), paths)
+            .await;
+        Ok(Reply { result })
+    }
+
+    fn running(&self, harness: DiscoverableHarness) -> Result<Option<DownloadProgress>, Refusal> {
+        Ok(
+            match self.store.job_state(harness).map_err(store_refusal)? {
+                Some(JobState::Running(progress)) => Some(progress),
+                _ => None,
+            },
+        )
+    }
+
+    fn check_install_paths(&self, harness: DiscoverableHarness) -> Result<(), Refusal> {
+        if let Err(why @ ListError::Damaged(_)) = self.revalidate() {
+            return Err(refusal("list_damaged", &why.to_string()));
+        }
+        self.store.check_paths(harness).map_err(store_refusal)
+    }
+
+    async fn baseline(
+        &self,
+        harness: DiscoverableHarness,
+        explicit: Option<&Path>,
+        paths: &SearchPaths<'_>,
+    ) -> StatusRow {
+        loop {
+            let (document, now) = self.snapshot();
+            let list = CurrentList {
+                document: document.as_ref(),
+                now,
+            };
+            let row = self.discover(harness, explicit, paths, &list).await;
+            if self.revalidate().ok().flatten() == document.as_ref().map(Document::seq) {
+                return row;
+            }
+        }
+    }
+}
+
+fn explicit_path(config: &HarnessPaths, harness: DiscoverableHarness) -> Option<&Path> {
+    match harness {
+        DiscoverableHarness::ClaudeCode => config.claude_code.as_deref(),
+        DiscoverableHarness::Antigravity => config.antigravity.as_deref(),
+    }
+}
+
+fn keeps_installed(installed: &str, target: &str) -> bool {
+    installed == target
+        || matches!(
+            compare_versions(target, installed),
+            Some(Ordering::Equal | Ordering::Less)
+        )
+}
+
+fn parse_params<T: DeserializeOwned>(params: &[u8]) -> Result<T, Refusal> {
+    if params
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        != Some(b'{')
+    {
+        return Err(refusal("invalid_params", "params must be a JSON object"));
+    }
+    serde_json::from_slice(params).map_err(|why| refusal("invalid_params", &why.to_string()))
+}
+
+fn refusal(code: &str, message: &str) -> Refusal {
+    Refusal::new(code, message, None)
+}
+
+fn default_refusal(why: DefaultRefusal) -> Refusal {
+    refusal(why.code(), &why.to_string())
+}
+
+fn store_refusal(why: InstallError) -> Refusal {
+    refusal(why.code(), &why.reason)
+}

@@ -154,9 +154,14 @@ impl Daemon {
 }
 
 #[test]
-fn operator_confirmation_declares_only_translation_and_copy_as_routine() {
+fn operator_confirmation_declares_chat_and_harness_mutations_as_routine() {
     let advertised = json!(manifest(None));
-    let routine = json!(["harness_move.translate", "scenario.copy"]);
+    let routine = json!([
+        "harness_move.translate",
+        "scenario.copy",
+        "harness.install",
+        "harness.remove"
+    ]);
     assert_eq!(advertised["confirm_operations"], routine);
     assert_eq!(advertised["routine_operations"], routine);
 }

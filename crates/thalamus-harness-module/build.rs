@@ -1,11 +1,23 @@
-//! Record the source revision and tracked-tree state used to build the binary.
+//! Record build provenance and embed the runtime plugin trees.
 //!
 //! HEAD is resolved by reading `.git` directly, so no `git` binary is needed for the
 //! revision. Whether the tree is clean needs git's index and ignore rules, so that one
 //! question goes to `git status`; when no git answers, the state is recorded as
 //! unknown rather than guessed clean, since a commit claimed for a dirty tree would
 //! not describe the bytes that were built.
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const HOST_TREES: [(&str, &str); 3] = [
+    ("OPENCODE2", "opencode2-plugin/thalamus"),
+    ("PI", "pi-extension/thalamus"),
+    ("CLAUDE_CODE", "claude-code-plugin/thalamus"),
+];
 
 #[derive(Debug)]
 struct HeadResolution {
@@ -67,10 +79,137 @@ fn main() {
     };
     println!("cargo:rustc-env=CK_THALAMUS_HARNESS_BUILD_GIT_SHA={revision}");
     println!("cargo:rustc-env=CK_THALAMUS_HARNESS_BUILD_TREE_STATE={state}");
+    embed_trees(root, has_git_dir).expect("embed the runtime plugin trees");
+}
+
+fn embed_trees(root: &Path, has_git_dir: bool) -> io::Result<()> {
+    let tracked = has_git_dir
+        .then(|| {
+            Command::new("git")
+                .args(["ls-files", "--cached", "-z", "--"])
+                .args(HOST_TREES.map(|(_, tree)| tree))
+                .current_dir(root)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        })
+        .flatten();
+    let tracked = tracked
+        .as_ref()
+        .map(|output| std::str::from_utf8(&output.stdout))
+        .transpose()
+        .map_err(io::Error::other)?;
+    if tracked.is_none() {
+        println!("cargo:warning=Git runtime tree inventory unavailable; using source directories");
+        for (_, tree) in HOST_TREES {
+            println!("cargo:rerun-if-changed={}", root.join(tree).display());
+        }
+    }
+
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let mut generated = fs::File::create(out.join("runtime_trees.rs"))?;
+    for (name, tree) in HOST_TREES {
+        let paths = match tracked {
+            Some(tracked) => {
+                let prefix = format!("{tree}/");
+                tracked
+                    .split('\0')
+                    .filter_map(|path| path.strip_prefix(&prefix))
+                    .filter(|path| !path.split('/').any(excluded))
+                    .map(str::to_owned)
+                    .collect()
+            }
+            None => {
+                let mut paths = BTreeSet::new();
+                walk_sources(&root.join(tree), "", &mut paths)?;
+                paths
+            }
+        };
+        if paths.is_empty() {
+            return Err(io::Error::other(format!("empty runtime tree: {tree}")));
+        }
+        writeln!(generated, "const {name}: &[EmbeddedFile] = &[")?;
+        for path in paths {
+            // Check every component before include_bytes! reads it. In a dirty checkout,
+            // a tracked directory or file could have been replaced with a link.
+            let source = source_file(root, tree, &path)?;
+            // Watch the embedded files, not their folder: an edit to a plugin's tests or
+            // its node_modules must not rebuild this crate. A file added to the tree
+            // changes Git's index, which is watched already.
+            if tracked.is_some() {
+                println!("cargo:rerun-if-changed={}", source.display());
+            }
+            let source = source
+                .to_str()
+                .ok_or_else(|| io::Error::other("non-UTF-8 source path"))?;
+            writeln!(
+                generated,
+                "    EmbeddedFile {{ path: {path:?}, bytes: include_bytes!({source:?}) }},"
+            )?;
+        }
+        writeln!(generated, "];")?;
+    }
+    Ok(())
+}
+
+fn excluded(name: &str) -> bool {
+    matches!(name, "test" | "tests" | "node_modules")
+}
+
+fn walk_sources(dir: &Path, prefix: &str, paths: &mut BTreeSet<String>) -> io::Result<()> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "not a source directory: {}",
+            dir.display()
+        )));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| io::Error::other("non-UTF-8 runtime tree entry"))?;
+        if excluded(&name) {
+            continue;
+        }
+        let relative = format!("{prefix}{name}");
+        if entry.file_type()?.is_dir() {
+            walk_sources(&entry.path(), &format!("{relative}/"), paths)?;
+        } else {
+            paths.insert(relative);
+        }
+    }
+    Ok(())
+}
+
+fn source_file(root: &Path, tree: &str, relative: &str) -> io::Result<PathBuf> {
+    let mut path = root.to_owned();
+    let mut parts = tree.split('/').chain(relative.split('/')).peekable();
+    while let Some(part) = parts.next() {
+        if matches!(part, "" | "." | "..") || part.contains(['\\', ':']) {
+            return Err(io::Error::other(format!(
+                "invalid runtime tree path: {tree}/{relative}"
+            )));
+        }
+        path.push(part);
+        let metadata = fs::symlink_metadata(&path)?;
+        let expected = if parts.peek().is_some() {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        };
+        if !expected {
+            return Err(io::Error::other(format!(
+                "not a regular runtime tree path: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(path)
 }
 
 fn git_tree_state(root: &Path) -> Option<bool> {
-    let output = std::process::Command::new("git")
+    let output = Command::new("git")
         .args(["status", "--porcelain", "--untracked-files=no"])
         .current_dir(root)
         .output()

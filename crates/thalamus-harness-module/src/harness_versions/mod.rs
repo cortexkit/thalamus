@@ -1,0 +1,66 @@
+//! Probe syntax, signed version-list state, and optional loopback refresh, independent of host launch.
+
+mod client;
+mod document;
+mod envelope;
+mod high_water;
+mod list;
+mod version;
+
+pub use client::{ListClient, ListEndpoint};
+pub use document::{Artifact, DefaultRefusal, Document, EligibleDefault, HARNESS_LIST_LEVEL};
+pub use list::{ListError, ListState};
+pub use version::{
+    compare_versions, parse_claude_code_version_output, parse_opencode_version_output,
+    parse_pi_version_output, safe_version_component, valid_version_token, ProbeVersionError,
+};
+
+/// A harness understood by this build; OpenCode and Pi have labels but no managed installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Harness {
+    ClaudeCode,
+    Antigravity,
+    OpenCode,
+    Pi,
+}
+
+impl Harness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
+            Self::Pi => "pi",
+        }
+    }
+
+    fn managed(self) -> bool {
+        matches!(self, Self::ClaudeCode | Self::Antigravity)
+    }
+}
+
+/// Compatibility label for an exact, successfully probed version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Label<'a> {
+    Verified,
+    KnownBroken {
+        reason: &'a str,
+    },
+    #[default]
+    NotVerifiedYet,
+}
+
+impl Label<'_> {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::KnownBroken { .. } => "known_broken",
+            Self::NotVerifiedYet => "not_verified_yet",
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod list_tests;
+#[cfg(test)]
+mod tests;

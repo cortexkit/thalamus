@@ -1,0 +1,28 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "harness": "claude-code",
+        "label": "known_broken",
+        "path": "/fixture/explicit/known-broken",
+        "reason": "Stalls before the first reply",
+        "source": "config",
+        "state": "needs_update",
+        "update_available": true,
+        "version": "2.1.9"
+      },
+      {
+        "harness": "antigravity",
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "state": "not_installed"
+      }
+    ]
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "harness": "claude-code",
+        "path": "/fixture/explicit/bad-probe",
+        "reason": "--version exited unsuccessfully: exit status: 4",
+        "source": "config",
+        "state": "failed"
+      },
+      {
+        "harness": "antigravity",
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "state": "not_installed"
+      }
+    ]
+  }
+}
