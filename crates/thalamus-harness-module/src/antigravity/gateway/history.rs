@@ -142,6 +142,24 @@ pub struct Pairing {
     pub unsent: Vec<String>,
 }
 
+/// The tool name and id of the call a stored tool step answers. The agent stores no result
+/// for a call that ended with its stopped turn, yet answers it in its later requests: such a
+/// step names the call itself.
+fn answered_call(step: &Step) -> Result<(&Value, &Value), String> {
+    let body = &step.body;
+    let result = body["parts"]
+        .as_array()
+        .and_then(|parts| parts.first())
+        .and_then(|part| part.get("functionResponse"));
+    match result {
+        Some(result) => Ok((&result["name"], &result["id"])),
+        None if super::super::history::written(body) => {
+            Ok((&body["toolName"], &body["toolCallId"]))
+        }
+        None => Err(format!("tool step {} holds no result", step.idx)),
+    }
+}
+
 /// Pair request items with stored steps. `steps` are the stored steps after those already
 /// paired, oldest first; each call takes them in order. Steps the agent never sends are
 /// passed over and listed, and the agent's notice takes none ([`Known::Notice`]). `Ok(None)`
@@ -169,18 +187,14 @@ pub fn pair(items: &[Value], all: &[Step]) -> Result<Option<Pairing>, String> {
                         step.idx, step.body["kind"]
                     ));
                 }
-                let stored = step.body["parts"]
-                    .as_array()
-                    .and_then(|parts| parts.first())
-                    .and_then(|part| part.get("functionResponse"))
-                    .ok_or_else(|| format!("tool step {} holds no result", step.idx))?;
-                if stored["name"] != response["functionResponse"]["name"] {
+                let (name, call) = answered_call(step)?;
+                if *name != response["functionResponse"]["name"] {
                     return Err(format!(
-                        "item {at} answers {}, but step {} answers {}",
-                        response["functionResponse"]["name"], step.idx, stored["name"]
+                        "item {at} answers {}, but step {} answers {name}",
+                        response["functionResponse"]["name"], step.idx
                     ));
                 }
-                let call = stored["id"]
+                let call = call
                     .as_str()
                     .ok_or_else(|| format!("tool step {} names no call", step.idx))?;
                 results.push((super::super::history::mid(step.idx), call.to_owned()));

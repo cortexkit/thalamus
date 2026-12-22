@@ -132,6 +132,9 @@ pub(in crate::antigravity) fn restore(
 #[cfg(test)]
 mod tests;
 
+/// What the agent answers in its requests for a call that ended with its stopped turn.
+const STOPPED_CALL: &str = "Tool execution was canceled";
+
 fn append(items: &mut Vec<Value>, mut body: Value) -> Result<(), String> {
     let mut content = body["parts"].take();
     let parts = content.as_array_mut().ok_or("stored step has no parts")?;
@@ -145,10 +148,17 @@ fn append(items: &mut Vec<Value>, mut body: Value) -> Result<(), String> {
             items.push(json!({"role":body["role"],"parts":content}));
         }
         Some("tool") => {
-            let mut result = parts
-                .pop()
-                .filter(|_| parts.is_empty())
-                .ok_or("invalid stored tool response")?;
+            // A call that ended with its stopped turn is stored without a result.
+            let unanswered = parts.is_empty();
+            let mut result = if unanswered {
+                json!({"functionResponse":{
+                    "name":body["toolName"], "response":{"error":STOPPED_CALL}}})
+            } else {
+                parts
+                    .pop()
+                    .filter(|_| parts.is_empty())
+                    .ok_or("invalid stored tool response")?
+            };
             let response = result
                 .get_mut("functionResponse")
                 .and_then(Value::as_object_mut)

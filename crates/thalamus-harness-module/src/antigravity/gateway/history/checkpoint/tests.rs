@@ -174,3 +174,19 @@ fn a_checkpoint_before_any_cut_restores_the_chat_from_its_first_step() {
     db.execute("DELETE FROM steps WHERE idx = 0", []).unwrap();
     assert!(restore("s", &journal, &mut sent.clone(), None, |_| Ok(())).is_err());
 }
+
+#[test]
+fn a_stopped_call_comes_back_with_the_agents_answer_to_it() {
+    let mut items = Vec::new();
+    append(
+        &mut items,
+        json!({"kind": "tool", "role": "user", "status": 6, "toolCallId": "c1",
+            "toolName": "mcp_thalamus_echo", "parts": []}),
+    )
+    .unwrap();
+    assert_eq!(
+        items,
+        [json!({"role": "user", "parts": [{"functionResponse": {
+            "name": "mcp_thalamus_echo", "response": {"error": "Tool execution was canceled"}}}]})]
+    );
+}
