@@ -14,10 +14,14 @@ use serde_json::Value;
 use std::{
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 
 enum RequestBody {
     Bytes(Full<Bytes>),
@@ -156,6 +160,28 @@ impl Mutation {
     }
 }
 
+/// How many changes one client has under way at its holder. The holder has room for
+/// `thalamus_holder::proxy::MUTATIONS_AT_ONCE` and refuses the next one, so further changes
+/// wait here for their turn. The places left over are for stops, which never wait
+/// ([`waits_for_place`]), and for changes an earlier module instance left running.
+pub const CHANGES_AT_ONCE: usize = 20;
+
+/// A place among the changes a client has under way at its holder. Whoever holds one
+/// passes it to each change it sends: a change sent without it takes a place of its own,
+/// and holders waiting for a second place could keep each other waiting for good.
+pub struct Place {
+    _permit: Option<OwnedSemaphorePermit>,
+    /// Whether it was free only after a wait, so what the caller read before may be old.
+    pub waited: bool,
+}
+
+/// Whether a change waits for a [`Place`]. Stopping a run and withdrawing a prompt don't:
+/// a person pressing Stop must not wait behind the prompts of other sessions.
+fn waits_for_place(method: &str, path: &str) -> bool {
+    let withdraws = method == "DELETE" && path.contains("/inbox/");
+    !(matches!(method, "GET" | "HEAD") || path.ends_with("/interrupt") || withdraws)
+}
+
 /// Why a call to the server failed.
 #[derive(Debug)]
 pub enum ClientError {
@@ -221,6 +247,8 @@ pub(crate) struct Http {
     /// Through a holder: the generation the token is for, as its header value, or `None`
     /// for a read-only grant.
     holder: Option<Option<String>>,
+    /// The places for changes ([`CHANGES_AT_ONCE`]); a server called directly has no limit.
+    places: Option<Arc<Semaphore>>,
     client: Client<HttpConnector, RequestBody>,
 }
 
@@ -321,6 +349,7 @@ impl Http {
                     .encode(format!("opencode:{}", endpoint.password))
             ),
             holder: None,
+            places: None,
             client: Client::builder(TokioExecutor::new()).build_http(),
         })
     }
@@ -333,9 +362,35 @@ impl Http {
             base: endpoint.base_url.trim_end_matches('/').into(),
             authorization: format!("Bearer {}", endpoint.token),
             holder: Some(endpoint.generation.map(|generation| generation.to_string())),
+            places: Some(Arc::new(Semaphore::new(CHANGES_AT_ONCE))),
             client: Client::builder(TokioExecutor::new()).build_http(),
         })
     }
+
+    /// Wait for a place among the changes under way, first come, first served.
+    pub(crate) async fn place(&self) -> Place {
+        let Some(places) = &self.places else {
+            return Place {
+                _permit: None,
+                waited: false,
+            };
+        };
+        let free = places.clone().try_acquire_owned().ok();
+        let waited = free.is_none();
+        let permit = match free {
+            Some(permit) => permit,
+            None => places
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("the places are never closed"),
+        };
+        Place {
+            _permit: Some(permit),
+            waited,
+        }
+    }
+
     async fn request(
         &self,
         method: &str,
@@ -398,7 +453,21 @@ impl Http {
         body: Option<Value>,
         budget: Duration,
     ) -> Result<Option<Value>, ClientError> {
-        self.json_mode(method, path, body, budget, JSON_BYTES).await
+        self.json_mode(method, path, body, budget, JSON_BYTES, None)
+            .await
+    }
+
+    /// [`Self::json`] for a caller that already holds a [`Place`].
+    pub(crate) async fn json_in(
+        &self,
+        place: &Place,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        budget: Duration,
+    ) -> Result<Option<Value>, ClientError> {
+        self.json_mode(method, path, body, budget, JSON_BYTES, Some(place))
+            .await
     }
 
     /// Retry a durable host mutation under its original holder operation key. The
@@ -423,7 +492,7 @@ impl Http {
         budget: Duration,
         cap: usize,
     ) -> Result<Option<Value>, ClientError> {
-        self.json_mode("GET", path, None, budget, cap).await
+        self.json_mode("GET", path, None, budget, cap, None).await
     }
     /// The response body exactly as the server sent it, for readers that must pass its
     /// rows on without re-encoding them (re-encoding would reorder an object's keys).
@@ -471,6 +540,7 @@ impl Http {
         body: Option<Value>,
         budget: Duration,
         cap: usize,
+        place: Option<&Place>,
     ) -> Result<Option<Value>, ClientError> {
         let subject = subject_of(method, path, body.as_ref());
         let bytes = body
@@ -478,7 +548,7 @@ impl Http {
             .transpose()
             .map_err(|_| ClientError::InvalidResponse)?
             .unwrap_or_default();
-        self.json_sent(method, path, bytes.into(), budget, cap, subject)
+        self.json_sent(method, path, bytes.into(), budget, cap, subject, place)
             .await
     }
 
@@ -493,7 +563,7 @@ impl Http {
         budget: Duration,
         cap: usize,
     ) -> Result<Option<Value>, ClientError> {
-        self.json_sent(method, path, bytes.into(), budget, cap, None)
+        self.json_sent(method, path, bytes.into(), budget, cap, None, None)
             .await
     }
 
@@ -517,11 +587,14 @@ impl Http {
             budget,
             cap,
             None,
+            None,
         )
         .await
     }
 
-    /// [`Self::json_bytes`] naming `subject` for the holder ([`subject_of`]).
+    /// [`Self::json_bytes`] naming `subject` for the holder ([`subject_of`]). A change
+    /// sent without a `place` waits for one first; that wait is not part of `budget`.
+    #[allow(clippy::too_many_arguments)]
     async fn json_sent(
         &self,
         method: &str,
@@ -530,7 +603,13 @@ impl Http {
         budget: Duration,
         cap: usize,
         subject: Option<String>,
+        place: Option<&Place>,
     ) -> Result<Option<Value>, ClientError> {
+        let _own_place = if place.is_none() && waits_for_place(method, path) {
+            Some(self.place().await)
+        } else {
+            None
+        };
         let prompt =
             method == "POST" && path.starts_with("/api/session/") && path.ends_with("/prompt");
         let mut answered = false;
@@ -605,11 +684,12 @@ impl Http {
         Ok(response.into_body())
     }
 
-    /// What a failed answer says. Through a holder, three refusals prove the request never
+    /// What a failed answer says. Through a holder, four refusals prove the request never
     /// reached the server: an input refused behind an earlier op whose outcome is unknown
     /// (`409 blocked_by_unknown_op`, naming that op), a server the holder couldn't reach
-    /// (`502 host_unreachable`), and an op id answered from a record that says it was not
-    /// sent. A newer holder also marks every pre-forward refusal in a reserved header,
+    /// (`502 host_unreachable`), a holder with no room for another call (`503
+    /// request_budget`, or `connection_limit` before it read the request), and an op id
+    /// answered from a record that says it was not sent. A newer holder also marks every pre-forward refusal in a reserved header,
     /// so a refusal code this decoder doesn't know can carry the same proof. An unmarked
     /// unknown refusal proves nothing and remains [`ClientError::InvalidResponse`].
     async fn refused(&self, response: Response<Incoming>) -> ClientError {
@@ -658,6 +738,11 @@ impl Http {
                 cause: causes::HOST_UNREACHABLE,
                 blocking: None,
                 message: body["message"].as_str().map(str::to_owned),
+            }),
+            (503, Some("request_budget" | "connection_limit")) => ClientError::NotSent(NotSent {
+                cause: causes::HOLDER_FULL,
+                blocking: None,
+                message: code.map(str::to_owned),
             }),
             (_, Some("not_sent")) if replayed => ClientError::NotSent(NotSent {
                 cause: causes::HOST_UNREACHABLE,

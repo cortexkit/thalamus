@@ -2004,6 +2004,22 @@ fn serve_http(
             }
             respond(&mut stream, 200, json!({"done": param("name")}));
         }
+        // A server that is still starting: it takes prompts and answers none of them until
+        // the `started` marker exists.
+        ("POST", path) if path.ends_with("/prompt") => {
+            let prompt: Value = serde_json::from_slice(&body).unwrap();
+            append_line(
+                &markers.join("mutations-prompts"),
+                prompt["id"].as_str().unwrap(),
+            );
+            wait_until(Duration::from_secs(60), "the server's start", || {
+                markers.join("started").exists()
+            });
+            respond(&mut stream, 200, json!({"data": {"id": prompt["id"]}}));
+        }
+        ("POST", path) if path.ends_with("/interrupt") => {
+            respond(&mut stream, 200, json!({"interrupted": true}));
+        }
         _ => respond(&mut stream, 404, json!({"error": "no route"})),
     }
 }
@@ -2877,6 +2893,73 @@ fn host_calls_go_through_the_holder_at_the_attached_generation() {
         !rig.markers.join("read-stale").exists(),
         "the host received the displaced instance's read"
     );
+}
+
+/// More prompts than the holder has room for, all sent while the server is still starting:
+/// the client keeps the rest waiting on its own side, so the holder refuses none, a Stop
+/// goes through ahead of them, and every prompt reaches the server once.
+#[test]
+fn more_prompts_at_once_than_the_holder_has_room_for_all_reach_a_starting_server() {
+    use thalamus_harness_opencode::{
+        http::{HolderEndpoint, CHANGES_AT_ONCE},
+        v2::Client,
+    };
+    const PROMPTS: usize = 40;
+    let room = thalamus_holder::proxy::MUTATIONS_AT_ONCE;
+    assert!(PROMPTS > room, "{room} fit, so nothing has to wait");
+    let rig = Rig::new("holder-prompts-at-once");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    runtime().block_on(async {
+        let attached = client::hello(&rig.credentials(), "instance-a", 1)
+            .await
+            .unwrap();
+        let grant = attached.proxy.clone().unwrap();
+        let client = std::sync::Arc::new(
+            Client::through_holder(HolderEndpoint {
+                base_url: grant.endpoint,
+                token: grant.token,
+                generation: Some(1),
+            })
+            .unwrap(),
+        );
+        let sent: Vec<_> = (0..PROMPTS)
+            .map(|n| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    client
+                        .prompt(&format!("ses_{n}"), json!({"id": format!("msg_{n}")}))
+                        .await
+                })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while rig.mutations("prompts") < CHANGES_AT_ONCE {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the first prompts didn't reach the server");
+        tokio::time::timeout(Duration::from_secs(5), client.interrupt("ses_0"))
+            .await
+            .expect("a Stop waited behind the prompts")
+            .expect("the holder had no room for a Stop");
+        assert_eq!(rig.mutations("prompts"), CHANGES_AT_ONCE);
+        std::fs::write(rig.markers.join("started"), "").unwrap();
+        for (n, sent) in sent.into_iter().enumerate() {
+            let answer = sent.await.unwrap();
+            assert!(answer.is_ok(), "prompt {n} was lost: {answer:?}");
+        }
+        let mut arrived: Vec<_> = std::fs::read_to_string(rig.markers.join("mutations-prompts"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        arrived.sort();
+        let mut expected: Vec<_> = (0..PROMPTS).map(|n| format!("msg_{n}")).collect();
+        expected.sort();
+        assert_eq!(arrived, expected);
+    });
 }
 
 /// A mutation whose answer is lost after it reached the host is `unknown`: its op id is

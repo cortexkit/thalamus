@@ -146,6 +146,8 @@ pub mod not_forwarded_causes {
     pub const BLOCKED: &str = "blocked";
     pub const NOTHING_WRITTEN: &str = "nothing_written";
     pub const NO_STDIN: &str = "no_stdin";
+    /// The host's holder had no room for another call and refused this one unread.
+    pub const HOLDER_FULL: &str = "holder_full";
 }
 
 /// A stored attachment could not be read before the prompt was handed over.

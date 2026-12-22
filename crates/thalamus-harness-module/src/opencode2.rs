@@ -4364,7 +4364,7 @@ impl Host for Opencode2Host {
         }
         let body = json!({"id": trigger, "text": RESTART_PROMPT, "delivery": "queue"});
         Ok(self
-            .checked_prompt(&client, &session.0, trigger, body)
+            .checked_prompt(&client, client.place().await, &session.0, trigger, body)
             .await
             .is_ok())
     }
@@ -4380,10 +4380,13 @@ impl Host for Opencode2Host {
             .ok_or(DeliverError::SessionGone)?;
         #[cfg(test)]
         crate::runner::host::pause_admission(&request.delivery_id.0).await;
-        let client = self
-            .client()
-            .await
-            .map_err(|_| DeliverError::TransportUnavailable)?;
+        // The wait for a place comes before anything is read or recorded for this
+        // delivery: a send cancelled meanwhile is refused by the ledger below, and one
+        // still waiting at a restart was provably never handed over.
+        let (client, place) = self.client_for_handover().await?;
+        if place.waited && self.session(key).as_ref() != Some(&session) {
+            return Err(DeliverError::SessionGone);
+        }
         // A delivery that starts a run names the model it runs under. OpenCode 2 keeps the
         // model on the session and switches it for every later provider turn, a running
         // one included. So a delivery whose model differs from the session's waits in the
@@ -4424,7 +4427,7 @@ impl Host for Opencode2Host {
                         .map(|admission| admission.receipt)
                         .map_err(|_| DeliverError::TransportUnavailable);
                 }
-                if let Err(error) = client.switch_model(&session.0, reference).await {
+                if let Err(error) = client.switch_model_in(&place, &session.0, reference).await {
                     tracing::warn!(target: "opencode2", %error, delivery = %request.delivery_id.0, "switching the session's model before a delivery failed");
                     return Err(DeliverError::TransportUnavailable);
                 }
@@ -4523,7 +4526,7 @@ impl Host for Opencode2Host {
             );
         }
         let delivered = self
-            .checked_prompt(&client, &session.0, &message, body)
+            .checked_prompt(&client, place, &session.0, &message, body)
             .await;
         match delivered {
             Ok(_) => Ok(receipt),
@@ -4570,8 +4573,10 @@ impl Host for Opencode2Host {
                     &message,
                     &thalamus_harness_opencode::http::ClientError::NotSent(not_sent.clone()),
                 );
-                tracing::warn!(target: "opencode2", delivery = %id.0, blocking = ?not_sent.blocking,
+                tracing::warn!(target: "opencode2", delivery = %id.0, cause = not_sent.cause,
+                    detail = not_sent.message.as_deref(), blocking = ?not_sent.blocking,
                     "a delivery's prompt was never forwarded; it is recorded as not sent");
+                self.holder_full_pause(&not_sent).await;
                 Ok(self
                     .ledger
                     .lock()

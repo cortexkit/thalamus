@@ -2,7 +2,7 @@
 //! hosts many sessions, so every call names its session. Routes and shapes are read from
 //! OpenCode 2.2.3's `packages/protocol/src/groups/session.ts` and `message.ts`; each
 //! answer arrives as `{data: ...}`.
-use crate::http::{segment, ClientError, HolderEndpoint, Http, ServerEndpoint};
+use crate::http::{segment, ClientError, HolderEndpoint, Http, Place, ServerEndpoint};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -31,6 +31,12 @@ impl Client {
         Ok(Self {
             http: Http::through_holder(endpoint)?,
         })
+    }
+
+    /// Wait for a place among the changes this client has under way at its holder, for
+    /// changes sent with it (`*_in`).
+    pub async fn place(&self) -> Place {
+        self.http.place().await
     }
 
     /// Import a whole session through the server's own restore operation. Keep its JSON
@@ -131,12 +137,22 @@ impl Client {
     /// Admit one input. `body` carries the message `id` the runner chose, the prompt's
     /// `text` and `files`, `metadata`, `delivery` (`steer` or `queue`) and `resume`.
     pub async fn prompt(&self, session: &str, body: Value) -> Result<Value, ClientError> {
-        self.data(
-            "POST",
-            &format!("/api/session/{}/prompt", segment(session)),
-            Some(body),
-        )
-        .await
+        self.prompt_in(&self.place().await, session, body).await
+    }
+
+    /// [`Self::prompt`] for a caller that holds a [`Place`].
+    pub async fn prompt_in(
+        &self,
+        place: &Place,
+        session: &str,
+        body: Value,
+    ) -> Result<Value, ClientError> {
+        let path = format!("/api/session/{}/prompt", segment(session));
+        self.http
+            .json_in(place, "POST", &path, Some(body), BUDGET)
+            .await?
+            .ok_or(ClientError::Gone)
+            .map(|reply| reply["data"].clone())
     }
 
     /// Ask the session for a compaction, written as message `id` once the session is
@@ -154,8 +170,20 @@ impl Client {
     /// `model` is `{providerID, id, variant?}`. The server stores the switch as a
     /// `model-switched` message, and stores nothing when the model is already in use.
     pub async fn switch_model(&self, session: &str, model: Value) -> Result<(), ClientError> {
+        self.switch_model_in(&self.place().await, session, model)
+            .await
+    }
+
+    /// [`Self::switch_model`] for a caller that holds a [`Place`].
+    pub async fn switch_model_in(
+        &self,
+        place: &Place,
+        session: &str,
+        model: Value,
+    ) -> Result<(), ClientError> {
         self.http
-            .json(
+            .json_in(
+                place,
                 "POST",
                 &format!("/api/session/{}/model", segment(session)),
                 Some(json!({"model": model})),

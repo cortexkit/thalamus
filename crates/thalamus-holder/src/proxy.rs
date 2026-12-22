@@ -85,6 +85,13 @@ const MUTATION_SLOTS: usize = 32;
 const MUTATION_FRAMES: usize = 2;
 const MUTATION_BYTES: usize = OP_ANSWER_BYTES + (MUTATION_FRAMES + 3) * limits::HTTP_BUFFER_BYTES;
 const MUTATION_BYTE_BUDGET: usize = 32 << 20;
+/// How many mutations fit at one time; the next one is refused. A caller with more to send
+/// keeps them waiting on its own side.
+pub const MUTATIONS_AT_ONCE: usize = if MUTATION_BYTE_BUDGET / MUTATION_BYTES < MUTATION_SLOTS {
+    MUTATION_BYTE_BUDGET / MUTATION_BYTES
+} else {
+    MUTATION_SLOTS
+};
 
 /// How many displaced generations' tokens the holder remembers, so a request carrying one
 /// is told its generation is stale rather than that it was never admitted.

@@ -367,6 +367,25 @@ async fn an_unproven_prompt_error_keeps_its_unknown_outcome() {
 }
 
 #[tokio::test]
+async fn a_full_holder_is_proof_that_it_never_forwarded_the_prompt() {
+    for code in ["request_budget", "connection_limit"] {
+        let root = tempfile::tempdir().unwrap();
+        let host = host(root.path(), false);
+        let server = server_mode(vec![(503, json!({"error": code}))], true, false).await;
+        let receipt = deliver(&host, server.client.clone()).await;
+        assert!(
+            matches!(receipt.state, ReceiptState::NotSent { .. }),
+            "{code}: {receipt:?}"
+        );
+        assert_eq!(
+            receipt.not_forwarded.unwrap().cause,
+            thalamus_harness::ledger::not_forwarded_causes::HOLDER_FULL,
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_holder_made_502_keeps_the_prompt_unknown_without_running_the_proof() {
     let root = tempfile::tempdir().unwrap();
     let host = host(root.path(), false);

@@ -200,6 +200,53 @@ async fn a_typed_not_forwarded_proof_can_land_once_on_the_second_hand_over() {
     holds_through_restarts(&mut f, "proof-once", "lands once", 1, &answer).await;
 }
 
+/// A holder without room says nothing about the prompt, so its refusals don't count
+/// against the one second try: the send waits until there is room, or for the five minutes
+/// it would wait for a host that is away.
+#[tokio::test]
+async fn a_send_waits_for_room_at_its_holder_and_ends_after_five_minutes_without_any() {
+    use thalamus_harness::ledger::{not_forwarded_causes as causes, NotForwarded};
+    for frees in [true, false] {
+        let mut f = fixture();
+        *f.host.not_forwarded.lock().unwrap() = Some(NotForwarded {
+            cause: causes::HOLDER_FULL.into(),
+            blocked_by: None,
+        });
+        send_and_wait_for_handover(&f, send("needs room", "room")).await;
+        let accepted = stored_send(&f, "room").accepted_at;
+        for _ in 0..3 {
+            f.observe(&key()).await;
+        }
+        let waiting = stored_send(&f, "room");
+        assert!(!waiting.redelivered, "a full holder used up the second try");
+        assert_eq!(status(&f, "room").await["state"], "pending");
+        f.clock.store(accepted + 299_999, Ordering::SeqCst);
+        f.observe(&key()).await;
+        assert_eq!(status(&f, "room").await["state"], "pending");
+        if frees {
+            *f.host.not_forwarded.lock().unwrap() = None;
+            f.observe(&key()).await;
+            f.observe(&key()).await;
+            assert_eq!(received(&f, "needs room"), 1);
+            assert_eq!(status(&f, "room").await["delivered"]["as"], "turn");
+            f.host.answer(&f.host.only(), "done");
+            f.observe(&key()).await;
+            let answer = status(&f, "room").await;
+            holds_through_restarts(&mut f, "room", "needs room", 1, &answer).await;
+        } else {
+            f.clock.store(accepted + 300_000, Ordering::SeqCst);
+            f.observe(&key()).await;
+            let answer = status(&f, "room").await;
+            assert_eq!(answer["state"], "not_delivered", "{answer}");
+            assert_eq!(answer["reason"], "host_unavailable", "{answer}");
+            let result = call(&f, "run.result", json!({"run_id": waiting.run_id})).await;
+            assert_eq!(result["error"]["cause"], causes::HOLDER_FULL, "{result}");
+            *f.host.not_forwarded.lock().unwrap() = None;
+            holds_through_restarts(&mut f, "room", "needs room", 0, &answer).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_blocked_not_forwarded_proof_waits_for_the_earlier_unknown_delivery() {
     use thalamus_harness::ledger::{not_forwarded_causes as causes, NotForwarded};

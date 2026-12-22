@@ -1284,6 +1284,7 @@ impl Runner {
         let mut events = Vec::new();
         let mut changed_sends = Vec::new();
         let mut host_not_ready = false;
+        let mut holder_full = false;
         let mut changed_runs = BTreeSet::new();
         // Sends given a new delivery id this pass, from the id they had: their uploads move
         // to the new one in the pass's write.
@@ -2411,6 +2412,7 @@ impl Runner {
                         | causes::BLOCKED
                         | causes::NOTHING_WRITTEN
                         | causes::NO_STDIN
+                        | causes::HOLDER_FULL
                 )
             }) {
                 if permanent_refusal.is_none()
@@ -2427,10 +2429,16 @@ impl Runner {
                     {
                         continue;
                     }
-                    if !send.redelivered {
+                    // A full holder says nothing about this prompt or its host, so it
+                    // doesn't use up the one second try. The host wait recorded below
+                    // ends the send when it stays full.
+                    let full =
+                        proof.cause == thalamus_harness::ledger::not_forwarded_causes::HOLDER_FULL;
+                    holder_full |= full;
+                    if full || !send.redelivered {
                         let earlier =
                             super::send::hand_over_again(send, receipt.request.text.clone());
-                        send.redelivered = true;
+                        send.redelivered |= !full;
                         moved_uploads.push((earlier, send.delivery_id.clone()));
                     } else {
                         not_delivered(
@@ -4028,6 +4036,11 @@ impl Runner {
         // overwrite the deadline or revive a send retired by the host-wait write.
         if host_not_ready {
             self.host_waiting(session_ref, Some("loader_unavailable"))?;
+        } else if holder_full {
+            self.host_waiting(
+                session_ref,
+                Some(thalamus_harness::ledger::not_forwarded_causes::HOLDER_FULL),
+            )?;
         }
         if holder_managed
             && (starter_head.is_some()
