@@ -49,6 +49,7 @@ async fn real_claude_code_mid_turn_carrier_on_rollback() {
     .await;
 
     let rollback = match writing {
+        "2.1.356" => Some("2.1.355"),
         "2.1.355" => Some("2.1.354"),
         "2.1.354" => Some("2.1.353"),
         "2.1.353" => Some("2.1.352"),
@@ -208,7 +209,7 @@ pub(super) fn merged_carrier(version: &str) -> bool {
     match version {
         "2.1.332" | "2.1.335" | "2.1.336" | "2.1.337" | "2.1.341" | "2.1.346" | "2.1.347"
         | "2.1.348" | "2.1.349" | "2.1.350" | "2.1.351" | "2.1.352" | "2.1.353" | "2.1.354"
-        | "2.1.355" => true,
+        | "2.1.355" | "2.1.356" => true,
         "2.1.330" | "2.1.331" => false,
         _ => panic!("no mid-turn carrier expectation for {version}"),
     }
