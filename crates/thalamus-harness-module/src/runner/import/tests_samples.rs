@@ -773,7 +773,7 @@ async fn import_samples_match_approved_wire_examples() {
 }
 
 fn listing_sources(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-    let pi = root.join("agent/sessions");
+    let pi = root.join("agent").join("sessions");
     let project = pi.join("project");
     fs::create_dir_all(&project).unwrap();
     write_journal(
@@ -902,7 +902,7 @@ async fn import_record_converted_samples_v3() {
         return;
     };
     let root = Path::new(&root);
-    let path = root.join("opencode/opencode.db");
+    let path = root.join("opencode").join("opencode.db");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(crate::opencode2::stored_media::TEST_SCHEMA)

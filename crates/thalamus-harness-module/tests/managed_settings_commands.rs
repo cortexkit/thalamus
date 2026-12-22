@@ -82,6 +82,12 @@ fn staging_and_digest_commands_measure_legacy_settings_without_writing() {
     let legacy = root.join("legacy");
     let converted = root.join("converted");
     for (fixture, candidate) in [(LEGACY, &legacy), (DEPLOYMENT, &converted)] {
+        // The snapshot has Unix paths. On Windows an absolute path needs a drive, and Pi is
+        // started from its JavaScript entry.
+        #[cfg(windows)]
+        let fixture = &fixture
+            .replace("\"/example/", "\"C:/example/")
+            .replace("/bin/pi\"", "/cli.js\"");
         let mut config: Value = serde_json::from_str(fixture).unwrap();
         // The snapshot predates the Claude release this build accepts. Point both copies
         // at the current release and replace redacted OpenCode paths with measurable files.

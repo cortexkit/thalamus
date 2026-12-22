@@ -80,7 +80,7 @@ struct Paths {
 
 impl Paths {
     fn from_env() -> Result<Self, CheckError> {
-        use cortexkit_store_types::{module_store_path, resolve_config_home, resolve_data_home};
+        use cortexkit_store_types::{resolve_config_home, resolve_data_home, sqlite_store_path};
 
         // The resolver has legacy fallbacks. Doctor must never consult them.
         for key in ["XDG_DATA_HOME", "XDG_CONFIG_HOME"] {
@@ -88,10 +88,17 @@ impl Paths {
                 return Err(CheckError);
             }
         }
+        let data_home = PathBuf::from(resolve_data_home());
+        // The store path comes joined with `/`, which is an ordinary character in a Windows
+        // path that starts with `\\?\`. Add its parts to the data folder one by one.
+        let store: PathBuf = sqlite_store_path("", crate::MODULE_ID)
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect();
         Ok(Self {
-            data_home: resolve_data_home().into(),
+            store: data_home.join(store),
+            data_home,
             config_home: resolve_config_home().into(),
-            store: module_store_path(crate::MODULE_ID).into(),
             settings: crate::settings::user_path(),
         })
     }
