@@ -45,11 +45,9 @@ async fn real_antigravity_checkpoint_before_the_first_cut_keeps_every_message() 
     let wrote = checkpoint().is_some();
     assert_eq!(wrote, rig.config.version != "1.5.29");
     let third = turn("third", "AFTER_CHECKPOINT").await;
-    // Each request starts with the one before it, so the provider's cache keeps matching.
-    for (earlier, later) in [(&second, &third)] {
-        let (earlier, later) = (earlier.as_array().unwrap(), later.as_array().unwrap());
-        assert_eq!(later[..earlier.len()], earlier[..]);
-    }
+    // The request starts with the one before it, so the provider's cache keeps matching.
+    let (earlier, later) = (second.as_array().unwrap(), third.as_array().unwrap());
+    assert_eq!(later[..earlier.len()], earlier[..]);
     let text = third.to_string();
     assert!(!text.contains("CONTEXT_SUMMARY"));
     for prompt in ["SHORT_PROMPT", "LONG_PROMPT", "AFTER_CHECKPOINT"] {
