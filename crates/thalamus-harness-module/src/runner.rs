@@ -63,11 +63,10 @@ pub(crate) mod tests_opencode2_real;
 pub(crate) mod turn_reference_samples;
 // Runner test modules that live in the module (src/runner_tests.rs), re-exported under
 // `crate::runner` so the module's other tests reach them by their old `runner::` names.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) use crate::runner_tests::runner_daemon_upgrade_tests as daemon_upgrade_tests;
 #[cfg(test)]
-pub(crate) use crate::runner_tests::{
-    runner_daemon_upgrade_tests as daemon_upgrade_tests,
-    runner_tests_call_yield as tests_call_yield,
-};
+pub(crate) use crate::runner_tests::runner_tests_call_yield as tests_call_yield;
 #[cfg(test)]
 mod tests_pi_head_input;
 #[cfg(test)]
