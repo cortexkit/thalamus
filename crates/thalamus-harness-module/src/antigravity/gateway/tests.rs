@@ -69,7 +69,13 @@ impl Routing for Services {
         })
     }
 
-    async fn report(&self, _session: &Session, account: &Account, observation: AccountReport) {
+    async fn report(
+        &self,
+        _session: &Session,
+        account: &Account,
+        observation: AccountReport,
+        _times: services::AttemptTimes,
+    ) {
         self.route_reports
             .lock()
             .unwrap()

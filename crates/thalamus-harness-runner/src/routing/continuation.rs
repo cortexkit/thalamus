@@ -6,11 +6,15 @@ use cortexkit_role_routing::{
 };
 use tokio::time::Instant;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Continuation<'a> {
+    pub after: Option<&'a str>,
+    pub exhausted: Option<&'a Value>,
+}
+
 impl Relay {
-    /// Ask about the account named by the matched quota report. Plugins forward
-    /// `mode: "continue"` without the quota evidence. Without a matching report or
-    /// router support, the runner makes its usual account-selection request without
-    /// `mode` or `selection_id`. Never follow a typed continuation with a plain ask.
+    /// Ask about the account named by the matched quota report. Without evidence
+    /// for the latest choice or router support, ask without `mode` or `selection_id`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn continue_account(
         self: &Arc<Self>,
@@ -22,10 +26,31 @@ impl Relay {
         head_scope: bool,
         scope: Option<&SessionScope>,
         fence: Option<SelectionFence>,
+        continuation: Continuation<'_>,
         deadline: Instant,
         now: impl Fn() -> u64,
     ) -> Option<Selection> {
-        let (previous, exhausted) = self.exhausted_account(session, run, provider, model)?;
+        if let (Some(after), Some(proof)) = (continuation.after, continuation.exhausted) {
+            if let Some(mut fields) = proof.as_object().cloned() {
+                fields.remove("kind");
+                let mut report = Value::Object(fields);
+                report["outcome"] = json!("exhausted");
+                report["request_id"] = json!(after);
+                if self
+                    .take_continuation_proof(session, run, report, deadline)
+                    .await
+                    .is_err()
+                {
+                    return Some(Selection::of(Admission::Unavailable("timeout")));
+                }
+            }
+        }
+        if fence.is_some_and(|fence| fence.side && fence.held) {
+            // A side request can report a real limit but cannot switch the run's account.
+            return None;
+        }
+        let (previous, exhausted) =
+            self.exhausted_account(session, run, provider, model, continuation.after)?;
         let previous_decision = previous
             .decision_id
             .as_deref()
@@ -110,6 +135,7 @@ impl Relay {
                                 scope,
                                 budget_hold.clone(),
                                 fence,
+                                continuation.after,
                             )
                             .await;
                         // Even a losing offer may have reserved a hold. The runner compares it
@@ -163,29 +189,84 @@ impl Relay {
         Some(selection)
     }
 
+    async fn take_continuation_proof(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        report: Value,
+        deadline: Instant,
+    ) -> Result<(), ()> {
+        let known = request_reports::request_id(&report["request_id"]).is_some_and(|id| {
+            self.request_reports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .question(session, id)
+                .is_some_and(|question| question.admission.run == run)
+        });
+        if !known {
+            return Ok(());
+        }
+        let relay = self.clone();
+        let (session, run) = (session.to_owned(), run.to_owned());
+        // The proof uses the same ordered outbox as a separate report. Do not
+        // issue the question before the proof has been taken into that outbox.
+        tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || {
+                let seq = format!("proof-{}", uuid::Uuid::new_v4());
+                relay.report_inner(&session, &seq, &report, false, Some(&run));
+            }),
+        )
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
+    }
+
     fn exhausted_account(
         &self,
         session: &str,
         run: &str,
         provider: &str,
         model: &str,
+        after: Option<&str>,
     ) -> Option<(Admitted, ExhaustedAccount)> {
         let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         let record = admissions.get(&(session.into(), run.into()))?;
-        let (id, exhausted) = record.exhausted.as_ref()?;
+        let (id, exhausted, asked_choice) = if let Some(after) = after {
+            let reports = self
+                .request_reports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let question = reports
+                .question(session, after)
+                .filter(|q| q.admission.run == run)?;
+            (
+                question.admission.id.clone(),
+                question.exhausted.clone()?,
+                Some(question.admission.account.clone()),
+            )
+        } else {
+            let (id, exhausted) = record.exhausted.as_ref()?;
+            (id.clone(), exhausted.clone(), None)
+        };
         let latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
         let latest = latest.get(session)?;
-        if latest.run != run || latest.id != *id {
+        if latest.run != run
+            || latest.id != id
+            || asked_choice
+                .as_ref()
+                .is_some_and(|choice| latest.account != *choice)
+        {
             return None;
         }
         let previous = record.held.iter().find(|a| {
-            a.id == *id
+            a.id == id
                 && a.provider == provider
                 && a.model == model
                 && a.account.account_id == exhausted.account
                 && a.account.credential_id == exhausted.credential_id
         })?;
-        Some((previous.clone(), exhausted.clone()))
+        Some((previous.clone(), exhausted))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -200,6 +281,7 @@ impl Relay {
         scope: Option<&SessionScope>,
         budget_hold: Option<PlacedHold>,
         fence: Option<SelectionFence>,
+        after: Option<&str>,
     ) -> Selection {
         let valid_for = offer.valid_until_ms.saturating_sub(now_ms);
         if valid_for == 0 {
@@ -227,6 +309,7 @@ impl Relay {
         let session = session.to_owned();
         let scope = scope.cloned();
         let started = Instant::now();
+        let after = after.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let _order = relay.order();
             if started.elapsed() >= Duration::from_millis(valid_for) {
@@ -240,6 +323,8 @@ impl Relay {
                 scope.as_ref(),
                 budget_hold.as_ref(),
                 fence,
+                after.as_deref(),
+                now_ms.saturating_add(started.elapsed().as_millis() as u64),
             )
         })
         .await
@@ -256,11 +341,13 @@ impl Relay {
         scope: Option<&SessionScope>,
         budget_hold: Option<&PlacedHold>,
         fence: Option<SelectionFence>,
+        after: Option<&str>,
+        chosen_at: u64,
     ) -> Selection {
         let run = &question.run_id;
         let stale = || Selection::of(Admission::Unavailable("stale_continuation"));
         let Some((current, evidence)) =
-            self.exhausted_account(session, run, &previous.provider, &previous.model)
+            self.exhausted_account(session, run, &previous.provider, &previous.model, after)
         else {
             return stale();
         };
@@ -294,6 +381,7 @@ impl Relay {
         };
         previous.account.account_id = offer.account;
         previous.account.credential_id = offer.credential_id;
+        previous.chosen_at = chosen_at;
         // The account changed under the same ID. Only a new plugin choice can offer it.
         previous.model_retirement = Default::default();
         previous.decision_id = Some(offer.decision_id);

@@ -945,8 +945,11 @@ async fn routing_continuation_uses_live_legacy_ask_without_capability_or_evidenc
         (true, "c", true),
     ] {
         let (f, session, fake, _, admission) = continuation_rig(true, capability).await;
-        exhausted(&f, &session, "a", credential, 1).await;
         if served {
+            f.runner.route_account_reply(&session, &report(1, json!({
+                "outcome":"exhausted", "account_id":"a", "credential_id":credential,
+                "window":"5h", "pool":"opus", "request_id":"first-step", "observed_at_ms":100,
+            }))).await;
             f.runner
                 .route_account_reply(
                     &session,
@@ -954,10 +957,13 @@ async fn routing_continuation_uses_live_legacy_ask_without_capability_or_evidenc
                         2,
                         json!({
                             "outcome":"served", "account_id":"a", "credential_id":"c",
+                            "request_id":"first-step", "started_at_ms":200,
                         }),
                     ),
                 )
                 .await;
+        } else {
+            exhausted(&f, &session, "a", credential, 1).await;
         }
         *fake.answer.lock().unwrap() = chosen("b");
         let reply = f

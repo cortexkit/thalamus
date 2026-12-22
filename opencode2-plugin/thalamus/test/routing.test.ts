@@ -92,18 +92,33 @@ test("a malformed answer or a failed call leaves the plugin's own choice", async
   assert.equal(accessor()(""), null);
 });
 
-test("a continuation sends the reuse bypass and candidates, not selection evidence", async () => {
+test("a continuation and its reports forward request evidence and omit malformed fields", async () => {
   const bodies: Record<string, unknown>[] = [];
   installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => {
     bodies.push(body);
     return { choice: null, refused: { code: "account_selection_final", routing_code: "account_unservable", reason: "candidates_disjoint" } };
   }));
   const candidates = { view_digest: "digest", accounts: [{ account_id: "a", credential_id: "c" }] };
-  const followUp = { mode: "continue", request_id: "selection", exhausted: { limit_window: "signed_out" } };
-  assert.deepEqual(await handleFor("ses_a").accountFor({ ...followUp, provider: "anthropic", modelId: "m", candidates, refusals: true }), {
+  const handle = handleFor("ses_a");
+  const exhausted = { outcome: "exhausted", window: "7d", account_id: "a", credential_id: "c", observed_at_ms: 1234 };
+  const followUp = { mode: "continue", request_id: "é".repeat(128), after: "previous", exhausted };
+  const base = { provider: "anthropic", modelId: "m", candidates, refusals: true };
+  assert.deepEqual(await handle.accountFor({ ...followUp, ...base }), {
     refused: { code: "account_selection_final", routing_code: "account_unservable", reason: "candidates_disjoint" },
   });
-  assert.deepEqual(bodies, [{ session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", mode: "continue", candidates, refusals: true, deadline_ms: MAX_DEADLINE_MS }]);
+  const question = { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", mode: "continue", candidates, refusals: true, deadline_ms: MAX_DEADLINE_MS };
+  assert.deepEqual(bodies[0], { ...question, account_request_id: followUp.request_id, after: "previous", exhausted });
+  const { observed_at_ms: _, ...untimed } = exhausted;
+  await handle.accountFor({ ...base, ...followUp, request_id: "é".repeat(129), after: "", exhausted: { ...untimed, observed_at_ms: "1234" } });
+  assert.deepEqual(bodies[1], { ...question, exhausted: untimed });
+  await handle.accountFor({ ...base, mode: "continue", exhausted: [] });
+  assert.deepEqual(bodies[2], question);
+  const served = { outcome: "served", account_id: "a", credential_id: "c" };
+  const timed = { ...served, request_id: "previous", started_at_ms: 1200, observed_at_ms: 1234 };
+  handle.report(timed);
+  handle.report({ ...served, request_id: 17, started_at_ms: 1.5, observed_at_ms: 0 });
+  assert.deepEqual(bodies[3], { session_id: "ses_a", op: "report", sequence: 1, report: timed });
+  assert.deepEqual(bodies[4], { session_id: "ses_a", op: "report", sequence: 2, report: served });
 });
 
 test("a transient backoff report is passed through verbatim", () => {
@@ -171,9 +186,8 @@ test("a plugin that waits out a capacity cap says so, and is told the cap is ful
   assert.deepEqual(await handle.accountFor({ ...request, waits_for_capacity: true, request_id: "req_1" } as typeof request), {
     refused: { code: "concurrency_full", routing_code: "no_route", resets_at_ms: 1_800_000_060_000 },
   });
-  // The flag goes to the module; the plugin's own request id does not, so each ask is a
-  // new question for routing.
-  assert.deepEqual(bodies[0], { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_capacity: true, deadline_ms: MAX_DEADLINE_MS });
+  // The request ID supplied by the plugin is for matching reports, not transport or routing.
+  assert.deepEqual(bodies[0], { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_capacity: true, account_request_id: "req_1", deadline_ms: MAX_DEADLINE_MS });
   // Only exactly `true` says the plugin waits.
   await handle.accountFor({ ...request, waits_for_capacity: "yes" as unknown as boolean } as typeof request);
   assert.equal("waits_for_capacity" in bodies[1]!, false);

@@ -128,6 +128,7 @@ struct Sessions {
     /// What routing answers `account_for` with, in turn; the last one again once the
     /// others are used.
     admissions: Mutex<VecDeque<Admission>>,
+    account_request_ids: Mutex<Vec<String>>,
     calls: Mutex<Vec<(String, Value)>>,
     billed_runs: Mutex<Vec<Option<String>>>,
     outcomes: Mutex<Vec<(String, ResponseOutcome)>>,
@@ -232,6 +233,28 @@ fn chosen(account_id: &str, credential_id: &str) -> Admission {
 
 #[async_trait]
 impl GatewaySessions for Sessions {
+    async fn account_for_request(
+        &self,
+        session_ref: &str,
+        request_id: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+        main: Option<(&str, &str)>,
+    ) -> Admission {
+        self.account_request_ids
+            .lock()
+            .unwrap()
+            .push(request_id.to_owned());
+        if let Some((run, digest)) = main {
+            self.main_account_for(session_ref, run, digest, provider, model, hold_wait_max_s)
+                .await
+        } else {
+            self.account_for(session_ref, provider, model, hold_wait_max_s)
+                .await
+        }
+    }
+
     async fn gateway_credential_refused(
         &self,
         session_ref: &str,
@@ -1129,12 +1152,27 @@ async fn captured_requests_reach_the_provider_renamed_and_otherwise_unchanged() 
         (reports.len() == requests.len()).then_some(reports)
     })
     .await;
-    assert_eq!(
-        reports[0]["report"],
-        json!({"account_id": "acct-1", "credential_id": ONE, "outcome": "served",
-               "headers": {"anthropic-ratelimit-unified-5h-utilization": "0.25",
-                           "anthropic-ratelimit-unified-status": "allowed"}})
-    );
+    let mut ids = rig.sessions.account_request_ids.lock().unwrap().clone();
+    ids.sort_unstable();
+    let mut reported_ids = Vec::new();
+    for r in &reports {
+        let report = &r["report"];
+        let started_at_ms = report["started_at_ms"].as_u64().unwrap();
+        assert!(started_at_ms > 0);
+        let request_id = report["request_id"].as_str().unwrap();
+        reported_ids.push(request_id.to_owned());
+        assert_eq!(
+            report,
+            &json!({"account_id": "acct-1", "credential_id": ONE, "outcome": "served",
+            "request_id":request_id, "started_at_ms":started_at_ms,
+            "headers": {"anthropic-ratelimit-unified-5h-utilization": "0.25",
+                        "anthropic-ratelimit-unified-status": "allowed"}})
+        );
+    }
+    reported_ids.sort_unstable();
+    assert_eq!(reported_ids, ids);
+    ids.dedup();
+    assert_eq!(ids.len(), requests.len());
     let mut sequences: Vec<_> = reports
         .iter()
         .map(|r| r["sequence"].as_u64().unwrap())
