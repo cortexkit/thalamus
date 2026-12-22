@@ -10,6 +10,7 @@ import type { HeadConnection } from "../head/connect.ts";
 import type { PiHelpers } from "../head/step.ts";
 import type { SessionEntry } from "../host.ts";
 import type { ToolExecuteBody } from "../wire.ts";
+import { TRUST_ENV, TRUST_ID_ENV } from "../head/catalog-trust.ts";
 import { agentPi, message } from "./fake-pi.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
@@ -364,6 +365,20 @@ test("an attached managed head runs its agent and tools as usual", async (t) => 
   pi.start("hello");
   await pi.idle();
   await until(() => pi.module.calls.wrote >= 1, "the turn's end told to the module");
+});
+
+test("a Pi started on a withdrawn model list sends no request", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "catalog-trust-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const path = join(folder, "trust.json");
+  const env = { [TRUST_ENV]: path, [TRUST_ID_ENV]: "a" };
+  for (const [state, sent] of [["verified", 1], ["withdrawn", 0]] as const) {
+    writeFileSync(path, JSON.stringify({ format: "cortexkit-catalog-trust/v1", state, id: "a" }));
+    const pi = await managedPi(t, { env });
+    pi.start("hello");
+    await pi.idle();
+    assert.equal(pi.modelRequests, sent, state);
+  }
 });
 
 // An open the module answers only when the test says: `answer()` attaches the session with
