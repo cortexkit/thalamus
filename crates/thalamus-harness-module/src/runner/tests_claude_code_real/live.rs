@@ -698,14 +698,14 @@ async fn real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens() {
 /// provider's completion. The live size is the saved text's byte length, including when Claude
 /// Code itself shortens a long error. Session reads are the independent source of that text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.352 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs Claude Code 2.1.352 or later in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_tool_finishes_use_saved_errors_and_sizes() {
     let rig = Rig::start("real-claude-code-tool-error-events").await;
     let routed = rig.route_through_gateway().await;
     let binding = rig.binding("cc-tool-error-events");
     let mut watch = Watch::live(&rig, &binding).await;
-    // The long error fits the module's ordinary MCP lane (64 KiB), but exceeds Claude Code
-    // 2.1.352's own 11,024 UTF-16-unit error limit. This rig doesn't negotiate the shared cut.
+    // The long error is over Claude Code's own limit of 11,024 UTF-16 units. The runner cuts it
+    // to exactly that, so Claude Code saves it as it came and adds no note of its own.
     let cases = [
         ("short-error", "tool failed: é🙂".to_owned(), true),
         ("long-error", "x".repeat(50_000), true),
@@ -774,12 +774,9 @@ async fn real_claude_code_tool_finishes_use_saved_errors_and_sizes() {
         };
         match label {
             "long-error" => {
-                assert!(reply.encode_utf16().count() > 11_024);
-                assert!(
-                    saved.len() < reply.len() && saved.contains("characters truncated"),
-                    "Claude Code did not shorten its own error: {} saved bytes",
-                    saved.len()
-                );
+                assert_eq!(saved.encode_utf16().count(), 11_024);
+                assert!(saved.contains("[The runner cut this result:"), "{saved}");
+                assert!(!saved.contains("characters truncated"), "{saved}");
             }
             _ => assert_eq!(saved, reply, "{label}: Claude Code changed a short result"),
         }
