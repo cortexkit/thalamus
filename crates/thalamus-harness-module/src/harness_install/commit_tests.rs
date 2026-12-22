@@ -607,6 +607,66 @@ async fn install_job_reselection_uses_its_own_probe_even_when_pinned() {
     }
 }
 
+/// Another process of the module, as during a restart, puts its own folder and record of the
+/// same version in place between this job's probe and its switch. This job verified another
+/// folder, so it neither selects that one nor removes it.
+#[tokio::test]
+async fn install_job_does_not_select_a_folder_another_process_put_in_place() {
+    for (reselect, reason) in [
+        (false, "job's candidate was not published"),
+        (true, "replaced after probing"),
+    ] {
+        let rig = Rig::new();
+        rig.old_selection();
+        let fixture = tempfile::tempdir().unwrap();
+        let executable = native_fixture(fixture.path(), "2 (Claude Code)");
+        let bytes = tar_file(ENTRY, &executable);
+        let (url, transfer) = serve(bytes.clone()).await;
+        let two = target("2", url.clone(), "tgz", ENTRY, &bytes);
+        let boundary = if reselect {
+            place(&rig, &two, &executable).simulate_stop();
+            transfer.abort();
+            Boundary::Reselection
+        } else {
+            Boundary::Published
+        };
+        let (list, _) = client(
+            &rig,
+            &document(1, "2", vec![listed("2", &two.artifact, &url)]),
+        );
+        let list = Arc::new(list);
+        let (hook, arrived, release) = pause(boundary);
+        start_or_join(&rig.store, CC, eligible(&list), list, Some(hook)).unwrap();
+        bounded(arrived).await.unwrap();
+
+        let layout = rig.store.layout(CC);
+        let folder = layout.child("2");
+        let probed = layout.child_id("2").unwrap().unwrap();
+        // The probed folder stays on disk, so its number can't be given out again.
+        fs::rename(&folder, rig.temp.path().join("probed")).unwrap();
+        let entry = folder.join(ENTRY);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, &executable).unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+        let theirs = layout.child_id("2").unwrap().unwrap();
+        assert_ne!(theirs, probed);
+        let mut state = layout.read().unwrap();
+        state.versions.get_mut("2").unwrap().directory = theirs;
+        layout.write(&state).unwrap();
+
+        release.send(()).unwrap();
+        assert_failed(
+            finished(&rig.store).await,
+            reason,
+            (!reselect).then_some(bytes.len()),
+        );
+        ready_path(&rig.store, "1");
+        assert_eq!(json!(layout.read().unwrap()), json!(state));
+        assert_eq!(layout.child_id("2").unwrap(), Some(theirs));
+        assert_eq!(fs::read(entry).unwrap(), executable);
+    }
+}
+
 #[tokio::test]
 async fn install_job_broken_outgoing_selection_is_not_promoted_on_reselection() {
     let rig = Rig::new();
