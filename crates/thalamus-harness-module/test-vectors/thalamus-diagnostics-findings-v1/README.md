@@ -2,7 +2,7 @@
 
 Requests and replies of the read-only query `diagnostics.findings` as the module
 `thalamus-harness` serves it. The contract is the fleet's `diagnostics-findings-v1`, kept in
-basal's `test-vectors/`; `docs/module-surface.md` describes this module's checks.
+the repository of CortexKit's `basal` module under `test-vectors/`; `docs/module-surface.md` describes this module's checks.
 
 | File | What it is |
 |---|---|

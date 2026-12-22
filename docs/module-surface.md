@@ -649,7 +649,8 @@ Findings come in this order: errors, `health_degraded`, then warnings, each with
 failed turns first. Whole findings are kept in that order while the response body stays
 below 64 KiB, and the rest are left out without a mark.
 
-The store keeps each chat's row in memory beside the `sessions_refusing_steps` tally (§5),
+The store keeps each chat's row in memory beside the `sessions_refusing_steps` tally
+([Health](#5-health)),
 advances it in the write that ends a run, and reads it back when it opens, so a question
 reads no runs. While the module has no runner, because its start was refused or its store
 didn't open, only `health_degraded` is answered; if health names nothing wrong, the query
