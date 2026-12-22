@@ -12,7 +12,7 @@ pub mod v2;
 /// A fresh scratch directory for one test, under one owner-only root in the system
 /// temp folder, so a suite leaves a single entry there. The name joins the process id
 /// and a per-process counter, so two tests never share a path.
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn test_scratch_dir(label: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
