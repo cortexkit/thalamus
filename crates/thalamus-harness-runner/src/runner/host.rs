@@ -21,6 +21,10 @@ pub const PI: &str = "pi";
 pub const OPENCODE2_HOLDER: &str = "opencode2";
 pub const OPENCODE2_WORKERS_HOLDER: &str = "opencode2-workers";
 
+/// The code an operation is refused with while its host's state is unknown: the host's
+/// holder didn't answer, and the host isn't proven gone.
+pub const HOST_UNKNOWN: &str = "host_unknown";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ServerRole {
     Heads,

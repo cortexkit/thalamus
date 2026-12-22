@@ -741,6 +741,9 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
                     Ok(Some(_)) => {
                         tracing::info!(target: "opencode2", "the OpenCode 2 server is reachable again");
                         retry = Retry::default();
+                        if let Some(runner) = host.runner.get().and_then(std::sync::Weak::upgrade) {
+                            runner.host_reachable_again();
+                        }
                     }
                     Ok(None) => retry = Retry::default(),
                     Err(error) => {
@@ -2435,7 +2438,7 @@ impl Opencode2Host {
     async fn reach(&self, mode: ReachMode) -> Result<Reached, Value> {
         if matches!(mode, ReachMode::Call) {
             if let Some(why) = self.unknown() {
-                return Err(refusal("host_unknown", why));
+                return Err(refusal(crate::runner::host::HOST_UNKNOWN, why));
             }
         }
         let mut server = self.server.lock().await;
@@ -2563,7 +2566,7 @@ impl Opencode2Host {
         tracing::warn!(target: "opencode2", %why, "the OpenCode 2 server's state is unknown; no second server starts");
         self.health_for(Some(format!("OpenCode 2 server unknown: {why}")));
         *self.adoption.lock().unwrap() = Adoption::Unknown(why.clone());
-        refusal("host_unknown", why)
+        refusal(crate::runner::host::HOST_UNKNOWN, why)
     }
 
     fn mark_known(&self) {

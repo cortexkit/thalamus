@@ -479,6 +479,37 @@ async fn recovery_retries_a_transient_relaunch_failure_after_backoff() {
     assert!(f.runner.recovery_ready(&reference).is_ok());
 }
 
+/// A chat whose recovery failed only because its host was out of reach is recovered at the
+/// next sweep once the host answers, not at the end of its backoff. Another failure keeps
+/// its backoff: the host answering says nothing about it.
+#[tokio::test(start_paused = true)]
+async fn recovery_goes_on_at_once_when_an_unreachable_host_is_back() {
+    for (failure, at_once) in [(host::HOST_UNKNOWN, true), ("pi_start_failed", false)] {
+        let mut f = fixture();
+        let binding = owner();
+        let reference = binding.session_ref().unwrap();
+        f.call(&binding, "session.send", send("work on it", "first"))
+            .await
+            .unwrap();
+        f.host.forget();
+        f.restart();
+        *f.host.refuse.lock().unwrap() = Some(json!({"error": failure}));
+        f.runner.recover().await.unwrap();
+        assert_eq!(
+            f.runner.recovery_status()["pending"][0]["last_error"],
+            failure
+        );
+
+        f.runner.host_reachable_again();
+        f.runner.sweep().await;
+        assert_eq!(
+            f.runner.recovery_ready(&reference).is_ok(),
+            at_once,
+            "{failure}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn background_recovery_scans_at_start_and_explicit_recovery_scans_again() {
     let mut f = fixture();

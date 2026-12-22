@@ -486,6 +486,21 @@ impl Runner {
         );
     }
 
+    /// A host that couldn't be reached answers again: the sessions whose recovery failed
+    /// for that are tried at the next sweep instead of after their backoff, which can
+    /// have grown to minutes while every chat on the host waits.
+    pub fn host_reachable_again(&self) {
+        let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+        let now = tokio::time::Instant::now();
+        for retry in state.retries.values_mut() {
+            if retry.last_error == host::HOST_UNKNOWN {
+                retry.next_attempt = now;
+            }
+        }
+        drop(state);
+        self.recovery_changed.notify_waiters();
+    }
+
     /// A memory-only snapshot: health does no store or host I/O for recovery status.
     pub fn recovery_status(&self) -> Value {
         let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
