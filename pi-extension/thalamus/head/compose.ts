@@ -17,6 +17,7 @@ import { copyCachePolicy, installRouting, validCachePolicy, validOutputCap, vali
 import { clearChosenTier, tierPayload } from "./service-tier.ts";
 import { createStep, loadPiHelpers, renderRestored } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
+import { createTrustCheck } from "./catalog-trust.ts";
 import { parameters, registerPlanTools } from "./tools.ts";
 import { createWindow, registerWindow } from "./window.ts";
 import type { AgentMessage, ExtensionAPI, ExtensionContext } from "../host.ts";
@@ -223,6 +224,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     return tierPayload(id, ctx.model, capped ?? event.payload) ?? capped;
   });
 
+  const untrusted = createTrustCheck({ env: headOptions?.env ?? process.env });
   function create(session: HeadSession & { sessionID: string }) {
     const { sessionID, connection, initial } = session;
     const marker = createMarker({ connection, onError });
@@ -242,6 +244,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
         media: { get: () => mediaLimits.get(sessionID), set: (limits) => keepMedia(sessionID, limits) },
         planNotes: notes,
         asks, session: sessionID,
+        ...(untrusted ? { untrusted } : {}),
         ...(clean ? { clean } : {}), ...(records ? { recorder: records } : {}) }),
       // The turn's live lifecycle and text go out before the module reads the entries
       // that store it, so a reader never sees the run end ahead of the reply it

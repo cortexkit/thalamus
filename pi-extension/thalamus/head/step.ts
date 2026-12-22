@@ -15,6 +15,7 @@ import type { Asks } from "./asks.ts";
 import { added, inventory, limitsKey, measure, overLimits, placedByPath, placedByRender, requestBytes, withNotes } from "./media.ts";
 import type { MediaAnswer, MediaLimits, MediaSummary, Provenance } from "./media.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
+import type { TrustCheck } from "./catalog-trust.ts";
 import type { PlanNotes } from "./plan-notes.ts";
 import type { HostPlan, PlanItem, Ride, StepAnswer, StepBody, TurnNote } from "../wire.ts";
 
@@ -563,6 +564,8 @@ export type StepOptions = {
   recorder?: Recorder;
   session?: string;
   asks?: Asks;
+  // Whether the model list this Pi was started with may still be used; none checks nothing.
+  untrusted?: TrustCheck;
 };
 // A model request's `context` event, as far as the renderer reads it.
 export type StepEvent = { messages?: AgentMessage[] } | undefined;
@@ -610,7 +613,7 @@ export async function renderRestored(manager: SessionManager, answer: StepAnswer
 }
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
-  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, onLimits = () => {}, media, planNotes, recorder, session, asks }: StepOptions) {
+  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, onLimits = () => {}, media, planNotes, recorder, session, asks, untrusted }: StepOptions) {
   // The session's last request rendered from a plan, kept to join the next one from
   // (head/stitch.ts), and how the request now going out was built, for its report. A
   // session's requests come one at a time, so one of each is enough.
@@ -844,6 +847,8 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   // with the first limit it breaks as the detail.
   async function checked(event: StepEvent, manager: EntryReader, timing: Timing, model: string | undefined,
     gathered?: { answer?: unknown }): Promise<AgentMessage[] | undefined> {
+    const refusal = await untrusted?.();
+    if (refusal) await refuse(refusal.code);
     for (;;) {
       const messages = await step(event, manager, timing, model, gathered);
       const limits = media?.get();
