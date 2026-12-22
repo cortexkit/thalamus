@@ -31,16 +31,16 @@ struct Registered {
 
 impl Registered {
     fn new(root: &Path) -> Self {
+        // The module looks its probe up by the data folder it resolved at start, which on
+        // Windows is spelled differently from the one the test names.
+        let root = crate::private_fs::resolve_root(root).unwrap();
         let probe = Arc::new(Probe::default());
         assert!(probes()
             .lock()
             .unwrap()
-            .insert(root.to_path_buf(), Arc::downgrade(&probe))
+            .insert(root.clone(), Arc::downgrade(&probe))
             .is_none());
-        Self {
-            root: root.to_path_buf(),
-            probe,
-        }
+        Self { root, probe }
     }
 }
 
@@ -344,7 +344,7 @@ async fn module_starts_after_rollback_and_saves_the_new_legacy_deployment() {
 
     fs::copy(&backup, &deployment).unwrap();
     let mut restored: serde_json::Value = serde_json::from_slice(&previous_backup).unwrap();
-    let hosted = serde_json::json!({"pi": crate::tests::absolute_path("/card/pi"), "node": crate::tests::absolute_path("/card/node")});
+    let hosted = serde_json::json!({"pi": crate::tests::absolute_path("/card/cli.js"), "node": crate::tests::absolute_path("/card/node")});
     restored["pi"]["hosted_heads"] = hosted.clone();
     restored["carry_containment"] = serde_json::json!(true);
     let restored_bytes = serde_json::to_vec(&restored).unwrap();

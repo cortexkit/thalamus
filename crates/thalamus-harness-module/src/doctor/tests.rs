@@ -5,7 +5,10 @@ use tempfile::TempDir;
 
 fn rig() -> (TempDir, Paths) {
     let temp = tempfile::tempdir().unwrap();
-    let data_home = temp.path().join("data #?%");
+    // Characters that a SQLite URI must escape. Windows allows no `?` in a file name.
+    let data_home = temp
+        .path()
+        .join(if cfg!(windows) { "data #%" } else { "data #?%" });
     let config_home = temp.path().join("config");
     let paths = Paths {
         store: data_home.join("cortexkit/thalamus-harness/store.db"),
@@ -276,7 +279,7 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
     let temp = tempfile::tempdir().unwrap();
     let machine = temp.path();
     let claude = machine.join("managed-settings.json");
-    let opencode = machine.join("opencode/opencode.jsonc");
+    let opencode = machine.join("opencode").join("opencode.jsonc");
     let check = |settings| {
         let mut findings = Vec::new();
         machine::check_at(

@@ -240,7 +240,7 @@ fn card_wins_collisions_and_neither_host_gets_direct_vault_variables() {
         "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE":"sentinel",
         "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE":"sentinel"});
     card["opencode2"]["hosts"] = json!({"env":env});
-    card["pi"]["hosted_heads"] = json!({"node":crate::tests::absolute_path("/n"), "pi":crate::tests::absolute_path("/p"), "env":env});
+    card["pi"]["hosted_heads"] = json!({"node":crate::tests::absolute_path("/n"), "pi":crate::tests::absolute_path("/cli.js"), "env":env});
     let mut settings = Settings::default();
     settings.pi.env = [
         ("SHARED_DIR".into(), "loser".into()),

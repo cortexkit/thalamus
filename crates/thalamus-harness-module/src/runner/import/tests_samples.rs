@@ -791,7 +791,7 @@ fn listing_sources(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         &[user("u2")],
     );
 
-    let opencode = root.join("data/opencode/opencode.db");
+    let opencode = root.join("data").join("opencode").join("opencode.db");
     fs::create_dir_all(opencode.parent().unwrap()).unwrap();
     let conn = rusqlite::Connection::open(&opencode).unwrap();
     conn.execute_batch(crate::opencode2::stored_media::TEST_SCHEMA)

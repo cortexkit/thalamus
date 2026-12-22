@@ -536,7 +536,7 @@ fn cached_paths_are_applied_at_start_only_when_enabled_and_available() {
         "opencode2":{"executable":root.join("opencode"),"plugin":root,"hosts":{"env":{
             "CORTEXKIT_MODEL_FACTS":"not-the-cache", "OPENCODE_MODELS_PATH":"pinned.json"
         }}},
-        "pi":{"hosted_heads":{"node":root,"pi":root.join("pi")}}
+        "pi":{"hosted_heads":{"node":root,"pi":root.join("cli.js")}}
     });
     let config = |card: &Value| {
         Arc::new(LaunchConfig::resolve(

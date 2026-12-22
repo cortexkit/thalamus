@@ -95,7 +95,7 @@ impl FileCut {
         let bytes = format!("{row}\n").into_bytes();
         let expected = if kind == Pi {
             let mut relocated = row;
-            relocated["cwd"] = json!(folder.canonicalize().unwrap());
+            relocated["cwd"] = json!(folder);
             format!("{relocated}\n").into_bytes()
         } else {
             bytes.clone()
