@@ -373,7 +373,8 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     let claude_version = real_claude_version();
     assert!(matches!(
         claude_version,
-        "2.1.355"
+        "2.1.356"
+            | "2.1.355"
             | "2.1.354"
             | "2.1.353"
             | "2.1.352"
@@ -393,7 +394,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
         assert!(
             matches!(
                 claude_version,
-                crate::claude_code::process::PINNED_VERSION | "2.1.354"
+                crate::claude_code::process::PINNED_VERSION | "2.1.355"
             ),
             "app moves need the default or rollback Claude Code, got {claude_version}"
         );
