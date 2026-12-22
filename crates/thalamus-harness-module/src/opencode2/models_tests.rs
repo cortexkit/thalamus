@@ -228,6 +228,35 @@ async fn a_settled_catalog_can_refuse_an_unlisted_model_of_a_registered_provider
     assert_eq!(requests(&server), ["plugin", "model"]);
 }
 
+/// A provider the server was not started with can never register, so its model is refused
+/// without asking the server or waiting for the read budget. `google` counts as started
+/// when the auth plugin's own name for its models is.
+#[tokio::test]
+async fn a_provider_the_server_was_not_started_with_is_refused_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let server = server(vec![
+        (200, settled_plugins()),
+        (200, catalog("google-platform", "gemini-4")),
+    ])
+    .await;
+    let host = host_for_catalog(root.path(), &server);
+    let launch = host.state_dir.join("opencode.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&launch).unwrap()).unwrap();
+    settings["enabled_providers"] = json!([PROVIDER, "google-platform"]);
+    std::fs::write(&launch, settings.to_string()).unwrap();
+    let route = async |provider: &str, id: &str| {
+        let model = OpenModel {
+            provider: provider.into(),
+            id: id.into(),
+        };
+        host.model_route(&model, FOLDER).await
+    };
+    assert_eq!(route("nope", "m").await.unwrap(), None);
+    assert!(requests(&server).is_empty(), "{:?}", requests(&server));
+    assert!(route("google", "gemini-4").await.unwrap().is_some());
+    assert_eq!(requests(&server), ["plugin", "model"]);
+}
+
 #[tokio::test]
 async fn a_provider_that_never_registers_leaves_the_model_unknown() {
     let root = tempfile::tempdir().unwrap();

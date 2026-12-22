@@ -1596,7 +1596,8 @@ impl Opencode2Host {
     /// Learn from a folder's catalog only after its plugins have settled. The private
     /// launch file describes the server we reached, including when a failed sign-in plugin
     /// update left the earlier configuration in place. The read waits until one of
-    /// `providers` has models in the catalog.
+    /// `providers` has models in the catalog, unless the server was started with none of
+    /// them: then none can ever appear, and nothing is learned.
     async fn learn_models(
         &self,
         directory: &str,
@@ -1615,6 +1616,9 @@ impl Opencode2Host {
         })?;
         let read = async {
             let settings = self.catalog_settings()?;
+            if !can_offer_one_of(&settings, providers) {
+                return Ok(Vec::new());
+            }
             let plugins = settings["plugin"]
                 .as_array()
                 .ok_or("no launch plugin list")?;
@@ -3476,6 +3480,19 @@ async fn plugins_settled(
             })
         })
     }))
+}
+
+/// Whether a server started with the launch file `settings` can ever list models of one of
+/// `providers`: OpenCode loads no provider outside `enabled_providers`, whichever plugin
+/// registers it. A launch file without that list rules none out.
+fn can_offer_one_of(settings: &Value, providers: &[&str]) -> bool {
+    let Some(enabled) = settings["enabled_providers"].as_array() else {
+        return true;
+    };
+    enabled
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|enabled| providers.contains(&enabled))
 }
 
 async fn read_models(
