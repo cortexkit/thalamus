@@ -58,14 +58,28 @@ fn parts(value: &Value) -> impl Iterator<Item = &Value> {
     value["parts"].as_array().into_iter().flatten()
 }
 
+/// The final statuses of a step that ended before its tool answered: the agent's INVALID,
+/// CANCELED (the turn was stopped) and INTERRUPTED (`CortexStepStatus`).
+const ENDED_UNANSWERED: [u64; 3] = [4, 6, 12];
+
+/// The response to each call among `rows`, by the call's id: null for a call that ended
+/// without one, which the agent stores as a tool step without a result.
 pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<&str, &Value> {
-    rows.iter()
+    static UNANSWERED: Value = Value::Null;
+    let unanswered = rows.iter().filter_map(|row| {
+        let row = row.borrow();
+        let status = row["status"].as_u64()?;
+        let call = row["toolCallId"].as_str().filter(|call| !call.is_empty())?;
+        (row["kind"] == "tool" && ENDED_UNANSWERED.contains(&status)).then_some((call, &UNANSWERED))
+    });
+    let answered = rows
+        .iter()
         .flat_map(|row| parts(row.borrow()))
         .filter_map(|part| {
             let response = part.get("functionResponse")?;
             Some((response["id"].as_str()?, &response["response"]))
-        })
-        .collect()
+        });
+    unanswered.chain(answered).collect()
 }
 
 pub(super) fn entries<R: Borrow<Value>>(
@@ -142,19 +156,15 @@ pub(crate) fn entry(
                     let call = part.get("functionCall")?;
                     let id = call["id"].as_str()?;
                     let name = call["name"].as_str()?;
-                    let (status, output) = results
-                        .get(id)
-                        .and_then(|response| {
-                            response["error"]
-                                .as_str()
-                                .map(|error| (ToolStatus::Error, Some(error)))
-                                .or_else(|| {
-                                    response["output"]
-                                        .as_str()
-                                        .map(|output| (ToolStatus::Completed, Some(output)))
-                                })
-                        })
-                        .unwrap_or((ToolStatus::Running, None));
+                    let (status, output) = match results.get(id) {
+                        None => (ToolStatus::Running, None),
+                        Some(response) => match response["output"].as_str() {
+                            Some(output) if response["error"].is_null() => {
+                                (ToolStatus::Completed, Some(output))
+                            }
+                            _ => (ToolStatus::Error, response["error"].as_str()),
+                        },
+                    };
                     let mut tool = ToolPart::new(id, name, call["args"].clone(), status)
                         .with_output_format(OutputFormat::Text)
                         .with_delivered(
@@ -256,5 +266,31 @@ mod tests {
         assert_eq!(tool.output.as_deref(), Some("denied"));
         assert!(mapped[2].parts.is_empty());
         assert_eq!(mapped[3].parts[0].seal, Seal::Signed);
+    }
+
+    /// A running call would hold a cut back, so a call that ended with its stopped turn
+    /// must not look like one.
+    #[test]
+    fn a_call_that_ended_without_a_result_is_an_error_without_output() {
+        for (status, expected) in [
+            (2, ToolStatus::Running),
+            (4, ToolStatus::Error),
+            (6, ToolStatus::Error),
+            (12, ToolStatus::Error),
+        ] {
+            let rows = [
+                json!({"id":"step-0","kind":"model","role":"model","status":3,"parts":[{"functionCall":{"id":"call","name":"echo","args":{}}}]}),
+                json!({"id":"step-1","kind":"tool","role":"user","status":status,"toolCallId":"call","toolName":"echo","parts":[]}),
+            ];
+            let mapped = entries(&rows, 1, &Known::default()).unwrap();
+            let PartBody::Tool(tool) = &mapped[0].parts[0].body else {
+                panic!("expected a tool part")
+            };
+            assert_eq!(
+                (&tool.status, tool.output.as_deref()),
+                (&expected, None),
+                "{status}"
+            );
+        }
     }
 }

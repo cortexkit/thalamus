@@ -480,3 +480,42 @@ fn a_real_continue_prompt_keeps_its_ordinal() {
     let matched = tail::align(&request, &rows, 0).unwrap().unwrap();
     assert_eq!(matched.known[0], entry(0, &[Some("0")]));
 }
+
+/// A call that ended with its stopped turn has a step without a result. The agent answers
+/// it in the next request, which pairs by the call the step names.
+#[test]
+fn a_stopped_calls_answer_pairs_with_its_step_without_a_result() {
+    let stopped = |status: u64| {
+        let mut tool = step(2, "tool", "user", json!([]));
+        tool.body["status"] = json!(status);
+        tool.body["toolCallId"] = json!("c1");
+        tool.body["toolName"] = json!("echo");
+        vec![
+            step(0, "prompt", "user", json!([{"text": "FIRST"}])),
+            step(
+                1,
+                "model",
+                "model",
+                json!([{"functionCall": {"id": "c1", "name": "echo", "args": {}}}]),
+            ),
+            tool,
+        ]
+    };
+    let items = |name: &str| {
+        vec![
+            json!({"role": "user", "parts": [{"text": "FIRST"}]}),
+            json!({"role": "model", "parts": [{"functionCall": {"name": "echo", "args": {}}}]}),
+            json!({"role": "user", "parts": [{"functionResponse": {"name": name, "response": {"error": "stopped"}}}]}),
+        ]
+    };
+    let paired = pair(&items("echo"), &stopped(6)).unwrap().unwrap();
+    assert_eq!(
+        paired.known[2],
+        Known::Results {
+            results: vec![("step-2".into(), "c1".into())]
+        }
+    );
+    assert!(pair(&items("other"), &stopped(6)).is_err());
+    // A step still running has no answer to pair.
+    assert!(pair(&items("echo"), &stopped(2)).is_err());
+}

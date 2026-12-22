@@ -15,12 +15,14 @@ use std::time::Duration;
 use subc_protocol::BindIdentity;
 
 mod call_identity;
+mod cancelled_call;
 mod compaction_resume;
 mod early_checkpoint;
 mod kept_steps;
 mod plain_feed;
 mod plan_changes;
 mod release_change;
+mod step_events;
 mod tool_lists;
 mod turn_receipt;
 
@@ -59,10 +61,18 @@ struct Module {
 impl Module {
     async fn call(&self, binding: &crate::runner::Binding, method: &str, params: Value) -> Value {
         let request = json!({"method":method,"params":params}).to_string();
-        let answer = Box::pin(self.runner.dispatch(binding, request.as_bytes()))
-            .await
-            .unwrap_or_else(|refusal| panic!("{method}: {refusal:?}"));
-        serde_json::from_str(&answer).unwrap()
+        // A temporary refusal, as a session's first send after a restart can get, asks its
+        // sender to repeat the same request.
+        for _ in 0..50 {
+            match Box::pin(self.runner.dispatch(binding, request.as_bytes())).await {
+                Ok(answer) => return serde_json::from_str(&answer).unwrap(),
+                Err(refusal) if refusal.code == "transient" => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(refusal) => panic!("{method}: {refusal:?}"),
+            }
+        }
+        panic!("{method}: still refused as temporary after 5 seconds");
     }
 
     async fn send(&self, binding: &crate::runner::Binding, id: &str, prompt: &str) -> Value {
