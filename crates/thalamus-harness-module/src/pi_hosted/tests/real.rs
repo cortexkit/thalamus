@@ -14,6 +14,7 @@ use thalamus_harness::process_identity::read_identity;
 
 mod delivery_groups;
 mod host_unavailable;
+mod live_join;
 mod on_demand;
 mod on_demand_restart;
 mod ordered_pace;
