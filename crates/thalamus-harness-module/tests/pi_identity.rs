@@ -3,7 +3,7 @@
 use thalamus_harness_module::wire;
 
 /// The manifest declares what every hosted harness needs: flow-scoped routes (for the
-/// `events_get` flow operation), workdir scopes, routes that bind no project (a Pi
+/// `events_get` and `diagnostics.findings` flow operations), workdir scopes, routes that bind no project (a Pi
 /// head's folder comes from Pi), and the compaction provider's runner surface. The
 /// manifest also declares the internal agent-data move participant and offline doctor.
 #[test]
@@ -37,7 +37,7 @@ fn the_manifest_is_the_union_of_every_hosted_harness() {
     );
     assert_eq!(
         manifest["flow_operations"],
-        serde_json::json!(["events_get"])
+        serde_json::json!(["events_get", "diagnostics.findings"])
     );
 }
 

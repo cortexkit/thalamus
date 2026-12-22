@@ -28,6 +28,7 @@ use tokio::{
 };
 
 mod agent_data;
+mod diagnostics_findings;
 #[cfg(test)]
 pub(crate) mod move_samples;
 mod operator_confirm;
@@ -96,6 +97,13 @@ pub(crate) fn manifest_with_harnesses(
                     kind: ManagementOperationKind::Query,
                     description: Some(
                         "Read messages, run updates, and other recorded events for a chat.".into(),
+                    ),
+                },
+                ManagementOperation {
+                    name: diagnostics_findings::OPERATION.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some(
+                        "Read what is wrong now: agents' chats whose turns keep failing, and this module's own health.".into(),
                     ),
                 },
                 // The operator rebuilds harness data missing from disk from the agent
@@ -218,6 +226,8 @@ pub(crate) fn manifest_with_harnesses(
         }).chain(std::iter::once(agent_data::role())).collect())
         .operation_title("events_get", "Read chat events")
         .expect("events_get has a declared operation and a valid title")
+        .operation_title(diagnostics_findings::OPERATION, "Read current problems")
+        .expect("diagnostics findings has a declared operation and a valid title")
         .operation_title(crate::agent_streams::RESTORE_OPERATION, "Restore chat data")
         .expect("agent stream restore has a declared operation and a valid title")
         .operation_title(retention_apply::OPERATION, "Apply chat retention")
@@ -279,7 +289,10 @@ pub(crate) fn manifest_with_harnesses(
                 .map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into(), "agent".into()]))
                 .collect(),
         ))
-        .flow_operations(Some(vec!["events_get".into()]))
+        .flow_operations(Some(vec![
+            "events_get".into(),
+            diagnostics_findings::OPERATION.into(),
+        ]))
         .provenance(Some(cli::provenance(nonce)))
         // The name the CortexKit apps and `ck` show for this module, on their Permissions
         // pages among others. It is a fixed literal the protocol's display-name rules
@@ -2297,8 +2310,8 @@ fn admit_operator_management(
     crate::agent_streams::admit_operator(operation, principal, false)
 }
 
-/// Serve the control channel, `events_get`, and the `llm-runner/v1` surface wired to
-/// `runner`.
+/// Serve the control channel, `events_get`, `diagnostics.findings`, and the `llm-runner/v1`
+/// surface wired to `runner`.
 pub async fn serve_with_runner<R: AsyncRead + Unpin>(
     reader: &mut R,
     tx: &mpsc::Sender<Frame>,
@@ -2728,6 +2741,42 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             })
                             .await;
                             if let Ok(Ok(response)) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
+                    if frame.body.len() <= MAX_REQUEST_BYTES
+                        && diagnostics_findings::is_request(&frame.body)
+                    {
+                        let (principal, stamp) = binding
+                            .as_ref()
+                            .map(|(principal, _, stamp, _)| (principal.as_ref(), stamp.as_ref()))
+                            .unwrap_or_default();
+                        let window_ms = match diagnostics_findings::admit(principal, stamp)
+                            .and_then(|()| diagnostics_findings::window_ms(&frame.body))
+                        {
+                            Ok(window_ms) => window_ms,
+                            Err((code, message)) => {
+                                send(tx, error(&frame, code, &message)?).await?;
+                                continue;
+                            }
+                        };
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let (serving, health, egress) =
+                            (serving.clone(), health.clone(), tx.clone());
+                        event_jobs.spawn(async move {
+                            let runner = served_once_started(serving).await.map(|(runner, ..)| runner);
+                            let response =
+                                match diagnostics_findings::answer(runner, health, window_ms).await {
+                                    Ok(body) => reply(&frame, FrameType::Response, body),
+                                    Err(why) => error(&frame, "unavailable", &why),
+                                };
+                            if let Ok(response) = response {
                                 let _ = send(&egress, response).await;
                             }
                         });
@@ -3579,6 +3628,12 @@ fn is_blocking_control(frame: &Frame) -> bool {
     })
 }
 
+/// The report `health.check` answers with.
+async fn current_health(health: Arc<Health>) -> Result<HealthReport, Error> {
+    health.check_lease().await;
+    Ok(tokio::task::spawn_blocking(move || health.health_report()).await?)
+}
+
 async fn control(frame: &Frame, health: &Arc<Health>) -> Result<Frame, Error> {
     let mut body: serde_json::Value = serde_json::from_slice(&frame.body)?;
     match body["op"].as_str() {
@@ -3608,14 +3663,12 @@ async fn control(frame: &Frame, health: &Arc<Health>) -> Result<Frame, Error> {
     let response = match request {
         ModuleControlRequest::RouteBind { .. } => ModuleControlResponse::RouteBindAck {},
         ModuleControlRequest::HealthCheck {} => {
-            health.check_lease().await;
-            let health = health.clone();
             let HealthReport {
                 status,
                 detail,
                 metrics,
                 summary,
-            } = tokio::task::spawn_blocking(move || health.health_report()).await?;
+            } = current_health(health.clone()).await?;
             debug_assert!(status != HealthStatus::Failing);
             ModuleControlResponse::HealthCheck {
                 status,

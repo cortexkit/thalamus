@@ -1,13 +1,23 @@
-//! A committed, in-memory index of sessions unable to take a model step.
+//! A committed, in-memory index of sessions unable to take a model step, and of agents'
+//! chats whose turns keep failing ([`failing_turns`]).
+use super::failing_turns::{FailingChat, Row};
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+/// An agent's own chat, with its failed turns. A chat of a worker or of no agent has none.
 #[derive(Clone, Debug)]
+pub struct AgentChat {
+    agent: String,
+    turns: Row,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Session {
     pub harness: String,
     pub native: String,
     pub reason: Option<String>,
     pub streak: u8,
+    pub chat: Option<AgentChat>,
 }
 
 impl Session {
@@ -28,6 +38,10 @@ impl Session {
         }
     }
 
+    fn failing(&self) -> bool {
+        self.chat.as_ref().is_some_and(|chat| chat.turns.failing())
+    }
+
     fn blocked_reason(&self) -> Option<&str> {
         (self.streak == 3)
             .then_some(self.reason.as_deref())
@@ -40,6 +54,8 @@ pub struct Index {
     sessions: BTreeMap<String, Session>,
     reasons: BTreeMap<String, usize>,
     blocked: usize,
+    /// The sessions whose turns keep failing, so that a question reads only those.
+    failing: BTreeSet<String>,
 }
 
 impl Index {
@@ -50,7 +66,7 @@ impl Index {
             let references = query.query_map([], |row| row.get::<_, String>(0))?;
             for reference in references {
                 let reference = reference?;
-                if let Some(next) = index.next_or_none(conn, &reference, &[]) {
+                if let Some(next) = index.next_or_none(conn, &reference, &[], false) {
                     index.insert(&reference, next);
                 }
             }
@@ -62,13 +78,18 @@ impl Index {
     /// fails. This runs inside the store write that ended a run, and when the store
     /// opens: a health count must never be what fails either. A session whose tally
     /// can't be worked out leaves the count, with one line in the log.
+    ///
+    /// `endings` names each run that just ended. `reread` says that the chat's failed turns
+    /// can't be advanced from them, because an ended run's outcome or whose chat it is
+    /// changed.
     pub(super) fn next_or_none(
         &self,
         conn: &rusqlite::Connection,
         reference: &str,
-        endings: &[&crate::routing::RunEnd],
+        endings: &[(&str, &crate::routing::RunEnd)],
+        reread: bool,
     ) -> Option<Session> {
-        self.next(conn, reference, endings).unwrap_or_else(|error| {
+        self.next(conn, reference, endings, reread).unwrap_or_else(|error| {
             tracing::warn!(target: "runner", session = reference, %error,
                 "the count of sessions that cannot take a model step leaves this session out: its endings could not be read");
             None
@@ -84,21 +105,49 @@ impl Index {
         &self,
         conn: &rusqlite::Connection,
         reference: &str,
-        endings: &[&crate::routing::RunEnd],
+        endings: &[(&str, &crate::routing::RunEnd)],
+        reread: bool,
     ) -> rusqlite::Result<Option<Session>> {
         let identity = conn.query_row(
-            &format!("SELECT COALESCE(json_extract(s.record,'$.harness'),'unknown'), COALESCE(json_extract(s.record,'$.host.native_id'),json_extract(s.record,'$.host.id'),'unknown') FROM harness_runner_session s WHERE s.session_ref=?1 AND json_valid(s.record) AND {} AND json_extract(s.record,'$.ended_reason') IS NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_tombstone t WHERE t.session_ref=s.session_ref AND t.lineage=json_extract(s.record,'$.lineage'))", dead_lines::LIVE),
+            &format!("SELECT COALESCE(json_extract(s.record,'$.harness'),'unknown'), COALESCE(json_extract(s.record,'$.host.native_id'),json_extract(s.record,'$.host.id'),'unknown'), CASE WHEN json_type(s.record,'$.head_scope')='true' AND json_type(s.record,'$.launch.agent')='text' THEN json_extract(s.record,'$.launch.agent') END, COALESCE(json_extract(s.record,'$.session'),'') FROM harness_runner_session s WHERE s.session_ref=?1 AND json_valid(s.record) AND {} AND json_extract(s.record,'$.ended_reason') IS NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_tombstone t WHERE t.session_ref=s.session_ref AND t.lineage=json_extract(s.record,'$.lineage'))", dead_lines::LIVE),
             [reference],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?)),
         ).optional()?;
-        let Some((harness, native)) = identity else {
+        let Some((harness, native, agent, session)) = identity else {
             return Ok(None);
+        };
+        // A worker's scope can name the agent it works for, so the agent alone doesn't make
+        // the chat that agent's own: its scope must be a head's. A fork is no chat either.
+        let agent = agent.filter(|agent| {
+            !agent.is_empty()
+                && !crate::runner::fork::pi::is_fork_session(&session)
+                && !crate::runner::fork::claude_code::is_fork_session(&session)
+        });
+        let chat = match agent {
+            None => None,
+            Some(agent) => {
+                let known = self
+                    .sessions
+                    .get(reference)
+                    .and_then(|session| session.chat.as_ref())
+                    .filter(|_| !reread);
+                let turns = match known {
+                    Some(chat) => {
+                        let mut turns = chat.turns.clone();
+                        turns.advance(conn, reference, endings.iter().map(|(run, _)| *run))?;
+                        turns
+                    }
+                    None => Row::load(conn, reference)?,
+                };
+                Some(AgentChat { agent, turns })
+            }
         };
         if let Some(previous) = self.sessions.get(reference) {
             let mut next = previous.clone();
             next.harness = harness;
             next.native = native;
-            for ending in endings {
+            next.chat = chat;
+            for (_, ending) in endings {
                 next.end(&ending.state, ending.error.as_ref().unwrap_or(&Value::Null));
             }
             return Ok(Some(next));
@@ -124,6 +173,7 @@ impl Index {
             native,
             reason: None,
             streak: 0,
+            chat,
         };
         for (state, error) in recent.into_iter().rev() {
             next.end(&state, &error);
@@ -135,6 +185,9 @@ impl Index {
         if let Some(reason) = next.blocked_reason() {
             *self.reasons.entry(reason.to_owned()).or_default() += 1;
             self.blocked += 1;
+        }
+        if next.failing() {
+            self.failing.insert(reference.to_owned());
         }
         self.sessions.insert(reference.to_owned(), next);
     }
@@ -161,6 +214,7 @@ impl Index {
                     "session cannot take a model step");
             }
         }
+        self.failing.remove(reference);
         if let Some(old) = self.sessions.remove(reference) {
             if let Some(reason) = old.blocked_reason() {
                 self.blocked -= 1;
@@ -187,6 +241,18 @@ impl Index {
             .map(|(reason, _)| format!("{count} sessions cannot take a model step ({reason})"));
         (count, reason)
     }
+
+    /// The agents' chats whose two or more newest counted turns all failed.
+    fn failing_chats(&self) -> Vec<FailingChat> {
+        self.failing
+            .iter()
+            .filter_map(|reference| {
+                let session = self.sessions.get(reference)?;
+                let chat = session.chat.as_ref()?;
+                Some(chat.turns.chat(reference, &chat.agent, &session.harness))
+            })
+            .collect()
+    }
 }
 
 impl super::super::Runner {
@@ -196,5 +262,15 @@ impl super::super::Runner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .snapshot()
+    }
+
+    /// The agents' chats that are stuck: each one's two or more newest counted turns failed.
+    /// Answered from memory; no run is read.
+    pub fn failing_chats(&self) -> Vec<FailingChat> {
+        self.store
+            .refusal_health
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .failing_chats()
     }
 }

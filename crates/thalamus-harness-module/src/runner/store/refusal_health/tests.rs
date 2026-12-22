@@ -367,6 +367,7 @@ fn refusal_health_names_the_most_common_reason_with_a_deterministic_tie() {
                 native: reference.into(),
                 reason: Some(reason.into()),
                 streak: 3,
+                ..Session::default()
             },
         );
     }

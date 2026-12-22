@@ -1,0 +1,77 @@
+{
+  "result": {
+    "findings": [
+      {
+        "check": "turns_failing",
+        "count": 3,
+        "first_seen_ms": 1766397600000,
+        "hint": "Search the thalamus-harness log for the session reference 1a67526be6525e052dc4f24ada2a980a.",
+        "key": "1a67526be6525e052dc4f24ada2a980a",
+        "last_seen_ms": 1766400060000,
+        "samples": [
+          {
+            "cause": null,
+            "ended_at_ms": 1766400060000,
+            "provider_code": "compaction_unavailable",
+            "run_id": "run-3"
+          },
+          {
+            "cause": null,
+            "ended_at_ms": 1766398800000,
+            "provider_code": "compaction_unavailable",
+            "run_id": "run-2"
+          },
+          {
+            "cause": null,
+            "ended_at_ms": 1766397600000,
+            "provider_code": "compaction_unavailable",
+            "run_id": "run-1"
+          }
+        ],
+        "severity": "error",
+        "summary": "The chat of agent demo-agent on opencode2 has had 3 failed turns in a row since 2025-12-22 10:00:00 UTC, the newest with compaction_unavailable."
+      },
+      {
+        "check": "health_degraded",
+        "count": 1,
+        "first_seen_ms": 1766401620000,
+        "hint": "Read this module's health report: the component that isn't ready has the reason.",
+        "key": "health_degraded",
+        "last_seen_ms": 1766401620000,
+        "samples": [
+          {
+            "detail": "1 sessions cannot take a model step (compaction_unavailable)"
+          }
+        ],
+        "severity": "warn",
+        "summary": "Third-Party Harnesses reports its own health as degraded: Some sessions have repeatedly refused new steps."
+      },
+      {
+        "check": "turns_failing",
+        "count": 2,
+        "first_seen_ms": 1766401080000,
+        "hint": "Search the thalamus-harness log for the session reference f1c08d8c6f706531c29b649205c3fd95.",
+        "key": "f1c08d8c6f706531c29b649205c3fd95",
+        "last_seen_ms": 1766401500000,
+        "samples": [
+          {
+            "cause": null,
+            "ended_at_ms": 1766401500000,
+            "provider_code": "provider_error",
+            "run_id": "run-5"
+          },
+          {
+            "cause": "attachment_unreadable",
+            "ended_at_ms": 1766401080000,
+            "provider_code": "provider_error",
+            "run_id": "run-4"
+          }
+        ],
+        "severity": "warn",
+        "summary": "The chat of agent other-agent on opencode2 has had 2 failed turns in a row since 2025-12-22 10:58:00 UTC, the newest with provider_error."
+      }
+    ],
+    "generated_at_ms": 1766401620000,
+    "window_ms": 21600000
+  }
+}

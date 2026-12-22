@@ -567,10 +567,11 @@ impl Tx<'_> {
             .as_str()
             .is_some_and(|state| !matches!(state, "pending" | "active"))
         {
-            let previous: Option<String> = self.tx.query_row(
-                "SELECT json_extract(summary,'$.state') FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
-                params![self.session_ref, id], |row| row.get(0),
-            ).optional()?;
+            let (previous, ended_at, error) = self.tx.query_row(
+                "SELECT json_extract(summary,'$.state'),CAST(json_extract(summary,'$.ended_at') AS INTEGER),CAST(json_extract(summary,'$.error') AS TEXT) FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
+                params![self.session_ref, id],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, Option<String>>(2)?)),
+            ).optional()?.unwrap_or_default();
             // Rewriting an already ended run is not another ending. Keep the first
             // transition's order, but use its final error if this transaction rewrites it.
             if previous
@@ -581,6 +582,17 @@ impl Tx<'_> {
                 let mut endings = self.new_endings.borrow_mut();
                 if !endings.iter().any(|ended| ended == id) {
                     endings.push(id.to_owned());
+                }
+            } else {
+                // `json_extract` gives an object as its JSON and a string as its bare text.
+                let error = error
+                    .map(|text| decode(&text).unwrap_or(Value::String(text)))
+                    .unwrap_or_default();
+                if previous.as_deref() != value["state"].as_str()
+                    || ended_at.and_then(|at| u64::try_from(at).ok()) != value["ended_at"].as_u64()
+                    || error != value["error"]
+                {
+                    self.turns_reread.set(true);
                 }
             }
         }

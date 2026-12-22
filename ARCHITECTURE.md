@@ -41,7 +41,7 @@ The host-neutral code is in the `thalamus-harness-runner` crate; hosts and proce
 wiring are in `crates/thalamus-harness-module/`. `src/` paths below are in one of the two.
 
 - **Wire** (`src/wire.rs`, `src/wire/`): the daemon handshake and manifest, the frame loop,
-  `health.check`, `events_get`, the runner's routes, and the control connection's
+  `health.check`, `events_get`, `diagnostics.findings`, the runner's routes, and the control connection's
   reconnect across an in-place daemon upgrade (`live-upgrade/v1`).
 - **Runner** (`src/runner/`): the llm-runner role, shared by every host. It admits
   plans, records sessions, sends and runs, hands prompts to the host, indexes and reads
