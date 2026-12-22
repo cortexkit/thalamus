@@ -244,7 +244,7 @@ layer. A missing file means no host is installed. The format-2 file has only the
 | `opencode2.hosts.logins` | Unattended logins run before a fresh server first starts. |
 | `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
 | `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
-| `model_facts.enabled` | Off by default. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. |
+| `model_facts.enabled` | Off by default. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. The [catalog's trust state](model-facts.md#trust) is checked with the switch off too. |
 | `pi.plugins` | Ordered list of absolute sign-in package folders for hosted heads and on-demand Pi. An empty list loads none; an omitted list uses the legacy Anthropic fallback (§3.2). |
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
 | `pi.hosted_heads.cache_policy`, `pi.hosted_heads.env` | Cache policy providers and deployment variables for hosted heads. |
@@ -915,10 +915,10 @@ pointer (for example, `/pi/env/SHARED_DIR`). Warnings alone do not degrade healt
 `sessions_refusing_steps` counts live sessions whose three newest ended runs all
 ended because a model step could not be sent, with the same refusal reason. Two
 refusals do not count; any other ending clears the streak. The stored encodings counted are
-`error` / `step_refused` with `error.reason`, `error` / `compaction_unavailable`, and
-`error` / `host_relaunch_failed` (including Claude Code rejecting the first request's
+`error` / `step_refused` with `error.reason`, `error` / `compaction_unavailable`,
+`error` / `catalog_withdrawn`, and `error` / `host_relaunch_failed` (including Claude Code rejecting the first request's
 tool list because it differs from the tools the session is configured to expose).
-The latter two use their provider code as the reason. A positive count degrades
+All but the first use their provider code as the reason. A positive count degrades
 health with `N sessions cannot take a model step (reason)`, naming the most common
 reason (lexicographically first on a tie). Any other degraded component takes
 precedence for the aggregate detail; `components.refusing_steps` retains its `{ready, reason}` even when

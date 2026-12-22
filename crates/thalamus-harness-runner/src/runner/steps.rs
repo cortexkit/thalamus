@@ -6,6 +6,12 @@ use super::*;
 /// A step could not use a compaction view required by its plan.
 pub const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
 
+/// Whether `code` is a refusal that kept the run's model request from ever going out, so
+/// the run ends with it whatever the host made of the refused request.
+pub(crate) fn never_sent(code: &str) -> bool {
+    matches!(code, COMPACTION_UNAVAILABLE | errors::CATALOG_WITHDRAWN)
+}
+
 /// An internal result for a model step or tool call that needs a temporarily unavailable
 /// module. The held OpenCode 2 and Pi plugin endpoints can return HTTP 503 with it so
 /// the plugin can retry. It is not a runner contract refusal code.

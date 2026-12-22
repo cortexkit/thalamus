@@ -1192,6 +1192,44 @@ pub trait Host: std::any::Any + Send + Sync {
     fn unavailable_cause(&self, _key: &str, _session: &SessionId) -> Option<&'static str> {
         None
     }
+    /// Why the program that serves the session under `content` can't start a turn now
+    /// because of the model catalog's trust state, or why none could be launched for it.
+    /// Asked under the session's lock on every observation, so it reads local state only.
+    fn catalog_turn(
+        &self,
+        _key: &str,
+        _content: Option<&super::store::harness_content::ContentLocator>,
+    ) -> Option<super::catalog_trust::TrustRefusal> {
+        None
+    }
+    /// Whether the saved catalog data a program launched now would get is no longer the
+    /// trusted one, so it has to be read again first. Reads local state only.
+    fn catalog_stale(&self) -> bool {
+        false
+    }
+    /// Make sure that a program could be launched with trusted catalog data: ask Model
+    /// Catalog what this computer can't tell, and read the catalog again when the saved
+    /// data is stale. Called without the session's lock.
+    async fn prepare_catalog(&self) -> Result<(), super::catalog_trust::TrustRefusal> {
+        Ok(())
+    }
+    /// The catalog's trust period now, for work prepared now and used later.
+    fn catalog_now(&self) -> Option<super::catalog_trust::Held> {
+        None
+    }
+    /// Whether work built from `held` may still send. Called without the session's lock.
+    async fn check_catalog(
+        &self,
+        _held: &super::catalog_trust::Held,
+    ) -> Result<(), super::catalog_trust::TrustRefusal> {
+        Ok(())
+    }
+    /// The trust period a run admitted now belongs to, on a host whose model requests the
+    /// module checks one by one. A host whose program holds the catalog data itself is
+    /// checked as a whole ([`Host::catalog_turn`]) and answers `None`.
+    fn catalog_period(&self) -> Option<super::catalog_trust::Held> {
+        None
+    }
     /// The message and detail of a launch refused by the host. Read only to explain
     /// an undelivered run; it must not start or contact the host.
     fn launch_block(&self) -> Option<(String, Value)> {

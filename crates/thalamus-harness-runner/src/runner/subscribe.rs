@@ -692,8 +692,19 @@ impl Runner {
                             let run: Option<super::read::RunMeta> = self
                                 .store
                                 .snapshot(&subscription.session_ref, |tx| tx.run_summary(run_id))?;
-                            if let Some(wait) = run.and_then(|run| run.ending_awaits()) {
+                            if let Some((run, wait)) =
+                                run.and_then(|run| run.ending_awaits().map(|wait| (run, wait)))
+                            {
                                 finished["awaits"] = json!(wait);
+                                // The contract's frame for this code carries the wait beside
+                                // the run's state. The others keep the shape their readers
+                                // know.
+                                if run.error.is_some_and(|error| {
+                                    error["provider_code"]
+                                        == cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN
+                                }) {
+                                    event["awaits"] = json!(wait);
+                                }
                             }
                         }
                         finished

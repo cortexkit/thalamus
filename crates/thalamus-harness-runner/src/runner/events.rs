@@ -959,6 +959,9 @@ impl Runner {
         if waiting? {
             return Ok(host::HostState::Busy);
         }
+        // Before the host is asked anything: one that may not be launched can't answer.
+        self.end_sends_for_catalog(session_ref, guard, &session)
+            .await?;
         if session.expired_at.is_some() || session.parked {
             self.stalled_starters.lock().unwrap().remove(session_ref);
             self.dispatched_calls.forget(session_ref);
@@ -1556,6 +1559,7 @@ impl Runner {
                         effort_change_cache: None,
                         // Provisional like the stamp: landing fixes it as the run starts.
                         cache: super::cache_policy::of_frozen(&session.frozen),
+                        catalog: self.run_catalog_period(&session),
                     });
                     changed_runs.insert(send.run_id.clone());
                 }
@@ -2268,15 +2272,14 @@ impl Runner {
                 if receipt.state == ReceiptState::OutcomeUnknown {
                     // The host's turn is over (the host is idle or gone) for a run whose
                     // prompt it may or may not have taken. A run whose model step the
-                    // module refused for want of a compaction view ends now with that
+                    // module refused before it was sent ends now with that
                     // refusal, and one its caller cancelled ends `cancelled`: neither
                     // waits out the reconcile deadline, which only settles the send.
                     let turn_over = matches!(state, host::HostState::Idle | host::HostState::Ended);
-                    let compaction_refused = refusal_error
+                    let never_sent = refusal_error
                         .as_ref()
                         .filter(|(run_id, error)| {
-                            *run_id == send.run_id
-                                && error.provider_code == super::steps::COMPACTION_UNAVAILABLE
+                            *run_id == send.run_id && super::steps::never_sent(&error.provider_code)
                         })
                         .map(|(_, error)| error.clone());
                     if let Some(run) = runs.iter_mut().find(|r| {
@@ -2284,15 +2287,15 @@ impl Runner {
                             && r.run_id == send.run_id
                             && r.send_id == send.send_id
                             && r.state == "pending"
-                            && (r.cancel_requested || compaction_refused.is_some())
+                            && (r.cancel_requested || never_sent.is_some())
                     }) {
                         if run.cancel_requested {
                             run.state =
                                 cortexkit_role_llm_runner::run::states::CANCELLED.to_owned();
                         } else {
                             run.state = cortexkit_role_llm_runner::run::states::ERROR.to_owned();
-                            run.error = compaction_refused
-                                .map(crate::neutral::media_refusal::run_error_wire);
+                            run.error =
+                                never_sent.map(crate::neutral::media_refusal::run_error_wire);
                         }
                         refusal_reported |= refusal_error
                             .as_ref()
@@ -2986,14 +2989,13 @@ impl Runner {
             let Some((ending, proof)) = unsent_runs.remove(&run.run_id) else {
                 continue;
             };
-            // A run whose model step the module refused for want of a compaction view ends
+            // A run whose model step the module refused before it was sent ends
             // with that refusal, whatever the host made of the refused step, as a started
             // run does.
-            let compaction_refused = refusal_error
+            let never_sent = refusal_error
                 .as_ref()
                 .filter(|(run_id, error)| {
-                    *run_id == run.run_id
-                        && error.provider_code == super::steps::COMPACTION_UNAVAILABLE
+                    *run_id == run.run_id && super::steps::never_sent(&error.provider_code)
                 })
                 .map(|(_, error)| error.clone());
             if let Some((index, delivery)) = proof {
@@ -3003,8 +3005,7 @@ impl Runner {
                 );
                 changed_sends.push(index);
                 retire_refused.push(delivery);
-            } else if matches!(ending, host::TurnEnding::Failed(_)) && compaction_refused.is_none()
-            {
+            } else if matches!(ending, host::TurnEnding::Failed(_)) && never_sent.is_none() {
                 host_failed.insert(run.run_id.clone());
             }
             let interruption = if matches!(ending, host::TurnEnding::HostExited) {
@@ -3012,7 +3013,7 @@ impl Runner {
             } else {
                 HOST_INTERRUPTED
             };
-            let (terminal, error) = match compaction_refused {
+            let (terminal, error) = match never_sent {
                 Some(refused) => {
                     refusal_reported = true;
                     (cortexkit_role_llm_runner::run::states::ERROR, Some(refused))
@@ -3353,13 +3354,12 @@ impl Runner {
             } else {
                 None
             };
-            // A run whose step was refused for want of a compaction view ends with that
+            // A run whose step was refused before it was sent ends with that
             // refusal, whatever the host made of the refused step.
             let ended = match ended {
                 Some(_)
                     if refusal_error.as_ref().is_some_and(|(run_id, error)| {
-                        *run_id == run.run_id
-                            && error.provider_code == super::steps::COMPACTION_UNAVAILABLE
+                        *run_id == run.run_id && super::steps::never_sent(&error.provider_code)
                     }) =>
                 {
                     refusal_reported = true;
@@ -3692,6 +3692,7 @@ impl Runner {
                 model: send.model.clone(),
                 effort_change_cache: None,
                 cache: super::cache_policy::of_frozen(&session.frozen),
+                catalog: self.run_catalog_period(&session),
             });
             changed_runs.insert(send.run_id.clone());
             if !changed_sends.contains(&index) {
@@ -4798,7 +4799,11 @@ impl Runner {
 
 use std::collections::BTreeSet;
 
-pub(super) fn pending_ordered_run(session: &SessionRecord, send: &SendRecord) -> RunRecord {
+pub(super) fn pending_ordered_run(
+    session: &SessionRecord,
+    send: &SendRecord,
+    catalog: Option<super::catalog_trust::Held>,
+) -> RunRecord {
     RunRecord {
         held_calls: Vec::new(),
         restart: None,
@@ -4840,6 +4845,7 @@ pub(super) fn pending_ordered_run(session: &SessionRecord, send: &SendRecord) ->
         model: send.model.clone(),
         effort_change_cache: None,
         cache: super::cache_policy::of_frozen(&session.frozen),
+        catalog,
     }
 }
 

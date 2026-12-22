@@ -217,6 +217,7 @@ impl ForkHost for ClaudeCodeHost {
         let sent = lane.ask(&base, ask).await;
         let sent = match sent {
             Ok(sent) => sent,
+            Err(super::gateway::NotSent::Untrusted(refusal)) => return Err(refusal.refusal()),
             Err(why) => {
                 tracing::warn!(target: "runner", fork = %fork.fork_id, %why,
                     "a fork's request couldn't be sent; the question fails");

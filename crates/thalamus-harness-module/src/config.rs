@@ -540,9 +540,13 @@ impl LaunchConfig {
         applied
     }
 
-    pub(crate) fn cached_model_paths(&self, root: &Path) -> Option<crate::model_facts::Paths> {
+    pub(crate) fn cached_model_paths(
+        &self,
+        root: &Path,
+        trust: &crate::catalog_trust::Checker,
+    ) -> Option<crate::model_facts::Paths> {
         self.model_facts_enabled
-            .then(|| crate::model_facts::cached(root))
+            .then(|| crate::model_facts::cached(root, trust))
             .flatten()
     }
 }
@@ -560,7 +564,13 @@ fn join_env(at: &str, user: &Env, mut card: Env, warnings: &mut Vec<Problem>) ->
         }
     }
     card.retain(|name, _| !crate::vault_relay::is_vault_connection(name));
-    card.remove(crate::model_facts::MARKER);
+    for name in [
+        crate::model_facts::MARKER,
+        crate::catalog_trust::FILE_ENV,
+        crate::catalog_trust::ID_ENV,
+    ] {
+        card.remove(name);
+    }
     card
 }
 

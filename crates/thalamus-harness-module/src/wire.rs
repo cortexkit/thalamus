@@ -710,6 +710,7 @@ pub(crate) fn open_runner(
         .map(|config| crate::claude_code::host::ClaudeCodeHost::new(ledger.clone(), config, root));
     if let Some(host) = &claude_code {
         hosts.insert(crate::claude_code::HARNESS.into(), host.clone());
+        host.catalog_trust.set(compat.trust.clone());
         host.set_health(health.clone());
     }
     let antigravity = config
@@ -718,6 +719,7 @@ pub(crate) fn open_runner(
         .map(|config| crate::antigravity::host::AntigravityHost::new(ledger.clone(), config, root));
     if let Some(host) = &antigravity {
         hosts.insert(crate::antigravity::HARNESS.into(), host.clone());
+        host.catalog_trust.set(compat.trust.clone());
     }
     // Pi heads, when the configuration has a `pi` section. Each head attaches through the
     // Pi attach endpoint, which starts with the hosted-head supervisor in `start_pi`.
@@ -729,6 +731,7 @@ pub(crate) fn open_runner(
         None => None,
     };
     if let Some((host, _)) = &pi {
+        host.catalog_trust.set_launches(compat.clone());
         hosts.insert(
             crate::pi_head::HARNESS.into(),
             host.clone() as Arc<dyn crate::runner::host::Host>,
@@ -779,10 +782,13 @@ pub(crate) fn open_runner(
     let effort_catalog = crate::runner::effort_catalog::Catalog::new(
         routes.shared_tool_transport(crate::runner::effort_catalog::MODULE),
     );
+    compat.trust.attach(&effort_catalog);
+    effort_catalog.set_trust(compat.trust.clone());
     let refresh = crate::model_facts::Refresh::new(
         root.to_path_buf(),
         Arc::new(config.clone()),
-        compat.clone(),
+        compat,
+        &effort_catalog,
     );
     effort_catalog.start(refresh.map(|refresh| Box::new(refresh) as _));
     runner.set_effort_catalog(effort_catalog);
@@ -962,7 +968,8 @@ pub(crate) fn start_compat(
         return compat;
     }
     let mut compat = crate::holder_launch::compat::Compat::this_build();
-    if let Some(paths) = config.cached_model_paths(root) {
+    compat.trust = crate::catalog_trust::Checker::open(root);
+    if let Some(paths) = config.cached_model_paths(root, &compat.trust) {
         compat.update_model_paths(root, config.clone(), paths);
     }
     compat.opencode2_launch =
@@ -982,6 +989,9 @@ fn held_compat(
 ) -> crate::holder_launch::compat::Compat {
     let mut compat = start_compat(root, config);
     compat.silent = silent.clone();
+    // This process serves the folder, so what it sees of a withdrawal is kept for its next
+    // start.
+    compat.trust.own_marker();
     compat
 }
 

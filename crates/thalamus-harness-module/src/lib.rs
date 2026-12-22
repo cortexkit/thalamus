@@ -63,6 +63,7 @@ mod held_exit;
 pub use thalamus_harness_runner::high_water;
 pub mod holder_launch;
 pub(crate) use thalamus_harness_runner::host_db;
+mod catalog_trust;
 mod journal_hosts;
 pub mod model_facts;
 pub mod module_secrets;

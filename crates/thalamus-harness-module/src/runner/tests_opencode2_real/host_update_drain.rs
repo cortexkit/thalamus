@@ -52,6 +52,7 @@ async fn real_opencode2_model_facts_path_change_waits_for_the_next_launch() {
     let paths = crate::model_facts::Paths {
         facts,
         models: Some(models),
+        trust_id: None,
     };
     compat.update_model_paths(&rig.root, config, paths.clone());
 
@@ -102,7 +103,9 @@ async fn real_opencode2_adopts_carried_server_with_older_model_facts() {
     assert_eq!(first["state"], "completed", "{first}");
     let holders = thalamus_holder::holders_dir(&rig.root);
     let before = held_record(&rig);
-    let old = crate::model_facts::cached(&rig.root).unwrap();
+    let old =
+        crate::model_facts::cached(&rig.root, &crate::catalog_trust::Checker::open(&rig.root))
+            .unwrap();
     assert_eq!(held::read(&holders, &before), Some(old.clone()));
     let pid = before.host.as_ref().unwrap().identity.pid;
     let new = publish_test_version(&rig.root, 43, true);
@@ -149,6 +152,102 @@ async fn real_opencode2_adopts_carried_server_with_older_model_facts() {
     assert_eq!(held::read(&holders, &fresh), Some(new.clone()));
     #[cfg(target_os = "linux")]
     crate::model_facts::assert_process_paths(fresh.host.unwrap().identity.pid, &new);
+    rig.running.shutdown().await;
+}
+
+/// A withdrawal in the middle of a turn: the request that is out is answered and its turn
+/// ends as usual, no chat of the shared server starts another, and the server stops without
+/// a successor. After the recovery a new server starts with facts of the new trust period.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode in THALAMUS_OPENCODE2_BIN and THALAMUS_TEST_HOLDER_IMAGE; loopback stand-in model"]
+async fn real_opencode2_a_withdrawn_catalog_stops_the_server_until_it_is_trusted_again() {
+    use crate::catalog_trust::tests::{recover, verified, withdrawn, write_trust};
+    use crate::model_facts::{held, publish_trusted_version};
+
+    let (first_id, second_id) = ("a".repeat(32), "b".repeat(32));
+    let rig = Rig::start_configured_host(
+        "octrust",
+        None,
+        Default::default(),
+        false,
+        None,
+        (None, None),
+        |root, _| {
+            publish_trusted_version(root, 42, true, Some(&first_id));
+            write_trust(root, &verified(&first_id));
+        },
+    )
+    .await;
+    let config = Arc::new(crate::config::LaunchConfig {
+        model_facts_enabled: true,
+        opencode2: Some(rig.config.clone()),
+        ..Default::default()
+    });
+    // The rig built its own at the start; this one is the test's to change.
+    let compat = Arc::new(crate::wire::start_compat(&rig.root, config.clone()));
+    rig.running.host().set_compat(compat.clone());
+    let (running, waiting) = (rig.binding("ses_trust"), rig.binding("ses_trust_other"));
+    let turn = |id: &str| {
+        json!({"prompt":format!("Turn {id}"), "send_id":id,
+        "model":model(), "plan":plan(&["prefrontal-core"])})
+    };
+    for session in [&running, &waiting] {
+        let setup = rig.turn(session, turn("setup")).await;
+        assert_eq!(setup["state"], "completed", "{setup}");
+    }
+    let long = landed_while_pending(&rig, &running, "long-turn").await;
+    let old = held_record(&rig).host.unwrap().identity;
+
+    write_trust(&rig.root, &withdrawn());
+    compat.trust.expire();
+    let refused = async |id: &str| {
+        let before = rig.captures().len();
+        let body = json!({"method":"session.send", "params":turn(id)}).to_string();
+        let refusal = Box::pin(rig.runner.dispatch(&waiting, body.as_bytes()))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "catalog_withdrawn", "{refusal:?}");
+        assert_eq!(refusal.detail, Some(json!({})));
+        assert_eq!(rig.captures().len(), before);
+    };
+    refused("during").await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while rig.runner.host_drain_health()[crate::opencode2::held::HOST_ID].is_null() {
+        assert!(tokio::time::Instant::now() < deadline, "no drain began");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(rig.running.server_pid().await, Some(old.pid));
+    rig.runner
+        .hold_run_starts
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    rig.runner.observe(&running.session_ref().unwrap()).await;
+    model_control(&rig, "release");
+    let result = settle(&rig.runner, &running, &long, 90).await;
+    assert_eq!(result["state"], "completed", "{result}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !thalamus_harness::process_identity::proven_gone(&old) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the server with withdrawn facts still runs"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    assert!(!rig.running.reach_server().await);
+    assert_eq!(rig.running.server_pid().await, None);
+    refused("after").await;
+
+    let facts = recover(&rig.root, &compat, config, 43, &second_id);
+    let new = new_server(&rig, old.pid).await;
+    let holders = thalamus_holder::holders_dir(&rig.root);
+    assert_eq!(
+        held::read(&holders, &held_record(&rig)),
+        Some(facts.clone())
+    );
+    #[cfg(target_os = "linux")]
+    crate::model_facts::assert_process_paths(new, &facts);
+    let result = rig.turn(&waiting, turn("recovered")).await;
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(rig.running.server_pid().await, Some(new));
     rig.running.shutdown().await;
 }
 

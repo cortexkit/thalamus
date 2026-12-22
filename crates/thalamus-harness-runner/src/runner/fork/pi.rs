@@ -503,7 +503,14 @@ impl Runner {
                 .collect();
             tracing::info!(target: "runner", fork = %flight.fork_id, %code, refusal_message = %message,
                 "the extension couldn't make a fork's model request");
-            let refuse = || flight.refuse(Refusal::new(code, &message, None));
+            let refuse = || {
+                flight.refuse(
+                    crate::runner::catalog_trust::TrustRefusal::from_reason(code).map_or_else(
+                        || Refusal::new(code, &message, None),
+                        |refusal| refusal.refusal(),
+                    ),
+                )
+            };
             if let Some(run) = flight.tool_run.get() {
                 run.while_live(refuse);
             } else {

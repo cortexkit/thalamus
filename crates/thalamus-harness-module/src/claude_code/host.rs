@@ -999,6 +999,7 @@ pub struct ClaudeCodeHost {
     billing: super::billing::Billing,
     /// The module's health, which names a session Astrocyte is overdue to acknowledge.
     health: OnceLock<Arc<crate::health::Health>>,
+    pub(crate) catalog_trust: crate::catalog_trust::Gate,
     /// The time a test sets in the clock's place.
     #[cfg(test)]
     clock: Mutex<Option<u64>>,
@@ -1066,6 +1067,7 @@ impl ClaudeCodeHost {
             folder: root.join("claude-code"),
             billing: super::billing::Billing::new(&root.join("claude-code")),
             health: OnceLock::new(),
+            catalog_trust: Default::default(),
             #[cfg(test)]
             clock: Mutex::new(None),
             ledger,
@@ -3888,6 +3890,26 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     async fn compaction_refused(&self, session_ref: &str, code: &str, why: &str) {
         ClaudeCodeHost::compaction_refused(self, session_ref, code, why);
     }
+
+    fn run_catalog(&self, session_ref: &str) -> crate::catalog_trust::Held {
+        self.runner()
+            .map_or(crate::catalog_trust::Held::Data(None), |runner| {
+                runner.run_catalog(session_ref)
+            })
+    }
+
+    async fn check_catalog(
+        &self,
+        held: &crate::catalog_trust::Held,
+    ) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.catalog_trust.check(held).await
+    }
+
+    fn catalog_refused(&self, session_ref: &str, refusal: crate::catalog_trust::TrustRefusal) {
+        if let Some(runner) = self.runner() {
+            runner.refuse_step_for_catalog(session_ref, refusal);
+        }
+    }
 }
 
 fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
@@ -3928,6 +3950,33 @@ impl ClaudeCodeHost {
 
 #[async_trait]
 impl Host for ClaudeCodeHost {
+    fn catalog_turn(
+        &self,
+        _key: &str,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> Option<crate::catalog_trust::TrustRefusal> {
+        self.catalog_trust.turn()
+    }
+
+    async fn prepare_catalog(&self) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.catalog_trust.prepare().await
+    }
+
+    fn catalog_now(&self) -> Option<crate::catalog_trust::Held> {
+        self.catalog_trust.period()
+    }
+
+    async fn check_catalog(
+        &self,
+        held: &crate::catalog_trust::Held,
+    ) -> Result<(), crate::catalog_trust::TrustRefusal> {
+        self.catalog_trust.check(held).await
+    }
+
+    fn catalog_period(&self) -> Option<crate::catalog_trust::Held> {
+        self.catalog_trust.period()
+    }
+
     /// Claude Code shortens a failed result made only of text past its own limit
     /// (llm-runner §11.3.1), so the runner's cut fits such results to it first.
     fn failed_results(&self) -> Option<crate::native_tools::HostFailedResults> {

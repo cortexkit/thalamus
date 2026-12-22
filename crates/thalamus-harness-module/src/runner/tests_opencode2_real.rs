@@ -507,7 +507,7 @@ impl Rig {
         // lease epoch, and an Unknown or silent server is named on health.
         host.set_generation(generation);
         host.set_secrets(secrets.clone());
-        if crate::model_facts::cached(root).is_some() {
+        if crate::model_facts::cached(root, &crate::catalog_trust::Checker::open(root)).is_some() {
             let config = Arc::new(crate::config::LaunchConfig {
                 model_facts_enabled: true,
                 opencode2: Some(config.clone()),

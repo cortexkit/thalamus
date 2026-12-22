@@ -129,6 +129,10 @@ async fn uncovered_plane_counts_as_a_catalog_answer_not_an_outage() {
             _: Duration,
             code: Option<&str>,
         ) -> Result<Vec<u8>, Error> {
+            // An ordinary read names the withdrawal refusal instead.
+            if code == Some("catalog_withdrawn") {
+                return Err(Error::Unavailable);
+            }
             assert_eq!(code, Some("no_coverage"));
             Err(Error::Refused {
                 code: "no_coverage".into(),

@@ -4,6 +4,7 @@
 //! the session's own folder, only its owner can read it, and it is replaced whole or not
 //! at all.
 use super::Clock;
+use crate::catalog_trust::Held;
 use crate::claude_code::gateway::{
     credential::Account, fork::base_file::open_private, kept::KeptRequest,
 };
@@ -27,6 +28,9 @@ struct Metadata {
     model: String,
     sent_at_ms: u64,
     account: Account,
+    /// Absent in a file an older build saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog: Option<Held>,
     body_len: usize,
 }
 
@@ -49,6 +53,7 @@ pub(super) fn save(
         model: request.model.clone(),
         sent_at_ms: request.sent_at_ms,
         account: request.account.clone(),
+        catalog: Some(request.catalog.clone()),
         body_len: request.body.len(),
     };
     let mut file = crate::private_fs::temp_file_in(dir)?;
@@ -91,7 +96,8 @@ pub(super) fn load(path: &Path) -> io::Result<(String, KeptRequest, Clock)> {
         &metadata.model,
         metadata.sent_at_ms,
         metadata.account,
-    );
+    )
+    .with_catalog(metadata.catalog.unwrap_or(Held::Data(None)));
     Ok((metadata.session_ref, request, metadata.clock))
 }
 

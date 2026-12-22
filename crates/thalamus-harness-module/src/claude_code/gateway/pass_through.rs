@@ -62,6 +62,7 @@ pub(super) fn authenticate(
 /// Send a request that passed the gateway's checks, as `body` to `path`, with Claude
 /// Code's own credential, and log and report the provider's answer.
 pub(super) async fn send(
+    cleared: forward::Cleared,
     state: &State,
     hosted: &HostedSession,
     parts: &hyper::http::request::Parts,
@@ -72,7 +73,7 @@ pub(super) async fn send(
     state.sessions.provider_request_started(&hosted.session_ref);
     let response = state
         .sender
-        .send(&super::Upstream::Subscription, path, headers, body)
+        .send(cleared, &super::Upstream::Subscription, path, headers, body)
         .await?;
     let status = response.status().as_u16();
     let received_at = std::time::SystemTime::now();

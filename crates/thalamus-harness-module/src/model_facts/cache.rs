@@ -1,5 +1,5 @@
 use super::{FactsFile, Snapshot};
-use crate::{private_fs, Error};
+use crate::{catalog_trust::Checker, private_fs, runner::catalog_trust::TrustState, Error};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,6 +20,9 @@ const RETAIN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub(crate) struct Paths {
     pub(crate) facts: PathBuf,
     pub(crate) models: Option<PathBuf>,
+    /// The catalog trust id the facts were read under. Absent when Model Catalog gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trust_id: Option<String>,
 }
 
 impl Paths {
@@ -34,11 +37,11 @@ impl Paths {
     }
 }
 
-pub(super) fn folder(root: &Path) -> PathBuf {
+pub(crate) fn folder(root: &Path) -> PathBuf {
     root.join(FACTS)
 }
 
-pub(super) fn prepare(dir: &Path) -> io::Result<PathBuf> {
+pub(crate) fn prepare(dir: &Path) -> io::Result<PathBuf> {
     match private_fs::create_dir(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -150,33 +153,48 @@ fn files(dir: &Path, prefix: &str) -> Vec<File> {
     files
 }
 
-fn newest(dir: &Path) -> Option<Paths> {
+/// The newest saved facts whose trust id `permitted` accepts, or else the newest of all.
+fn newest(dir: &Path, permitted: impl Fn(Option<&str>) -> bool) -> Option<Paths> {
     let mut facts = files(dir, FACTS);
     let models = files(dir, MODELS);
+    let mut newest = None;
     while let Some(file) = facts.pop() {
-        if file
+        let Some(trust_id) = file
             .decode::<FactsFile>()
-            .is_some_and(|facts| facts.schema == 1 && facts.catalog_version == file.version)
-        {
-            let models = models.into_iter().rev().find(|model| {
-                model.version == file.version
-                    && model.decode::<Value>().is_some_and(|v| v.is_object())
-            });
-            return Some(Paths {
-                facts: file.path,
-                models: models.map(|model| model.path),
-            });
+            .filter(|facts| facts.schema == 1 && facts.catalog_version == file.version)
+            .map(|facts| facts.trust_id)
+        else {
+            continue;
+        };
+        let permitted = permitted(trust_id.as_deref());
+        if !permitted && newest.is_some() {
+            continue;
         }
+        let models = models.iter().rev().find(|model| {
+            model.version == file.version && model.decode::<Value>().is_some_and(|v| v.is_object())
+        });
+        let paths = Paths {
+            facts: file.path,
+            models: models.map(|model| model.path.clone()),
+            trust_id,
+        };
+        if permitted {
+            return Some(paths);
+        }
+        newest = Some(paths);
     }
-    None
+    newest
 }
 
-pub(crate) fn cached(root: &Path) -> Option<Paths> {
+/// The saved facts a program launched now should get. They can come from another trust
+/// period than the current one when no others are left: whoever launches with them checks
+/// ([`crate::holder_launch::compat::Compat::launch_catalog`]).
+pub(crate) fn cached(root: &Path, trust: &Checker) -> Option<Paths> {
     let dir = folder(root);
     if !private_fs::directory(&fs::symlink_metadata(&dir).ok()?) {
         return None;
     }
-    newest(&fs::canonicalize(dir).ok()?)
+    newest(&fs::canonicalize(dir).ok()?, |id| trust.permits(id))
 }
 
 pub(super) fn publish(
@@ -211,7 +229,11 @@ pub(super) fn publish(
         .map(|models| write(dir, MODELS, version, models))
         .transpose()?;
     let facts = write(dir, FACTS, version, &snapshot.facts)?;
-    Ok(Paths { facts, models })
+    Ok(Paths {
+        facts,
+        models,
+        trust_id: snapshot.facts.trust_id.clone(),
+    })
 }
 
 pub(super) fn prune(root: &Path, current: &Paths, now: SystemTime) -> io::Result<()> {

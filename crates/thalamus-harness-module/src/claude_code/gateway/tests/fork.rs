@@ -378,7 +378,10 @@ async fn a_stopped_request_fails_without_an_answer() {
             },
         )
         .await;
-    assert_eq!(sent.err().as_deref(), Some("the fork was stopped"));
+    assert_eq!(
+        sent.err().map(|why| why.to_string()).as_deref(),
+        Some("the fork was stopped")
+    );
     assert_eq!(rig.provider.received.lock().unwrap().len(), 1);
 }
 

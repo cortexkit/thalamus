@@ -183,7 +183,9 @@ impl Runner {
                 crate::runner::store::entry_codec::opencode2_protocol::message_id()
             ),
         });
-        let run = super::events::pending_ordered_run(session, &stored);
+        // Only Pi runs are promoted, and Pi checks the catalog for the whole program, so
+        // its runs record no trust period of their own.
+        let run = super::events::pending_ordered_run(session, &stored, None);
         let delivered = serde_json::to_string(&order::EntryDelivery::new(order::Mode::IdleStart))
             .expect("delivery JSON");
         tx.put_run_state(&run.run_id, &run)?;

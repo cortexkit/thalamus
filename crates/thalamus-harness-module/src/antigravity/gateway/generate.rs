@@ -157,6 +157,10 @@ pub(super) async fn serve(
                 user_agent,
                 retry: sent,
                 fresh: refreshed,
+                catalog: super::CatalogGate {
+                    check: &*deps.catalog,
+                    session,
+                },
             })
             .await;
         let response = match response {
@@ -171,6 +175,18 @@ pub(super) async fn serve(
                 receipt = self::receipt(state, &account, ReceiptRead::Fresh).await?;
                 reread_receipt = true;
                 continue;
+            }
+            Err(refusal) if refusal.code == super::services::CATALOG_WITHDRAWN => {
+                // The agent doesn't end a turn whose request was refused, and it may ask
+                // again: every later request of the run gets this answer.
+                attempt.not_sent();
+                run.terminal = Some(refusal.clone());
+                if let Some(error) = &refusal.run_error {
+                    registration
+                        .terminal
+                        .send_replace(Some(error.as_ref().clone()));
+                }
+                return Err(refusal);
             }
             response => response?,
         };

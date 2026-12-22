@@ -70,6 +70,15 @@ impl AdmittedRun {
         Some(response)
     }
 
+    /// Answer every later request of the run with `refusal`, which the gateway gave itself.
+    pub(super) fn refused(&self, refusal: &super::Refusal) {
+        let answer = Provider400 {
+            headers: refusal.response().headers().clone(),
+            body: refusal.body(),
+        };
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(answer);
+    }
+
     pub(super) fn answered(&self, status: StatusCode, refusal: Option<Provider400>) {
         if status.is_success() || refusal.is_some() {
             let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());

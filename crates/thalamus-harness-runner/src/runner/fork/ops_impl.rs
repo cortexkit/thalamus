@@ -108,6 +108,7 @@ impl Runner {
             model,
             base: FormerBase::default(),
             account,
+            catalog: self.host_for_harness(binding.harness())?.catalog_now(),
             prepared_at_ms: now,
             active_at_ms: now,
             ended_at_ms: None,
@@ -299,6 +300,7 @@ impl Runner {
         if fork.ended_at_ms.is_some() {
             return Err(Refusal::new(errors::FORK_ENDED, "the fork has ended", None));
         }
+        self.check_fork_catalog(binding.harness(), &fork).await?;
         let attempt = stored.as_ref().map_or(0, |ask| ask.attempts) + 1;
         let run_id = format!("fork_run_{}", uuid::Uuid::new_v4().simple());
         let question_mid = host.question_entry(&request.ask_id);
@@ -381,7 +383,12 @@ impl Runner {
                 outcome = host.turn(self, &fork, &flight, &request.question) => outcome,
             };
             if run.close(tools::RunClose::Finished) == tools::RunClose::Stopped
-                || (outcome.is_err() && flight.steps() != 0)
+                // A refusal for the model catalog names no step that went out: a flight
+                // takes none after its first.
+                || (outcome
+                    .as_ref()
+                    .is_err_and(|refusal| refusal.code != errors::CATALOG_WITHDRAWN)
+                    && flight.steps() != 0)
             {
                 Ok(ForkReply::failed(RunUsage::new()))
             } else {
@@ -407,8 +414,13 @@ impl Runner {
                     flight: None,
                     ..in_flight
                 };
+                let unasked = stored.is_none() && refusal.code == errors::CATALOG_WITHDRAWN;
                 self.store.write(&fork.session_ref, |tx| {
-                    tx.put_fork_ask(&fork.fork_id, &request.ask_id, &refused)
+                    if unasked {
+                        tx.remove_fork_ask(&fork.fork_id, &request.ask_id)
+                    } else {
+                        tx.put_fork_ask(&fork.fork_id, &request.ask_id, &refused)
+                    }
                 })?;
                 tracing::info!(target: "runner", fork = %fork.fork_id, ask = %request.ask_id,
                     attempt, code = %refusal.code, "a fork's question was refused");

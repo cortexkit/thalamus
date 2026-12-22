@@ -15,6 +15,7 @@ pub mod attachments;
 pub mod billing;
 pub mod cache_policy;
 pub use cache_policy::claude_code_marker_ttl_ms;
+pub mod catalog_trust;
 pub mod effort_catalog;
 pub use crate::neutral::rides::ThinkingMode;
 pub mod compaction;
@@ -2203,6 +2204,10 @@ pub struct RunRecord {
     /// next run and never this one. Absent when the run started without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<cortexkit_role_llm_runner::cache::Cache>,
+    /// The model-catalog trust period the run was admitted in, on a host whose requests
+    /// the module checks one by one. Its requests go out only while that period lasts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<catalog_trust::Held>,
 }
 impl RunRecord {
     pub fn terminal(&self) -> bool {
@@ -2421,6 +2426,10 @@ impl StepRefusal {
         (self.reason == steps::COMPACTION_UNAVAILABLE)
             .then(|| steps::compaction_step_refused(session, why))
             .flatten()
+            .or_else(|| {
+                catalog_trust::TrustRefusal::from_reason(&self.reason)
+                    .map(catalog_trust::TrustRefusal::run_error)
+            })
             .unwrap_or_else(|| {
                 cortexkit_role_llm_runner::run::RunError::new(
                     "runner",
@@ -2441,6 +2450,7 @@ impl StepRefusal {
         match error["provider_code"].as_str()? {
             "step_refused" => error["reason"].as_str(),
             steps::COMPACTION_UNAVAILABLE => Some(steps::COMPACTION_UNAVAILABLE),
+            errors::CATALOG_WITHDRAWN => Some(errors::CATALOG_WITHDRAWN),
             cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED => {
                 Some(cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED)
             }

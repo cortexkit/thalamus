@@ -89,7 +89,11 @@ impl Runner {
                     left_runs.push((send.run_id.clone(), send.send_id.clone()));
                     let left = send.run_id.clone();
                     super::super::send::start_untaken_steer(send, session_ref);
-                    runs.push(pending_ordered_run(session, send));
+                    runs.push(pending_ordered_run(
+                        session,
+                        send,
+                        self.run_catalog_period(session),
+                    ));
                     changed_runs.insert(send.run_id.clone());
                     changed_sends.push(first);
                     tracing::info!(target: "runner", session = session_ref, run = %left, send = %send.send_id,
