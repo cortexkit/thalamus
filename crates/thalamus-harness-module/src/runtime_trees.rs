@@ -412,6 +412,7 @@ mod tests {
                 r#"
 import hashlib, json, runpy, subprocess, sys
 
+sys.path.insert(0, 'scripts/release')  # assets.py imports a module beside it
 assets = runpy.run_path('scripts/release/assets.py')
 revision = sys.argv[1] or subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 print(json.dumps({
