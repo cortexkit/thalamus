@@ -73,10 +73,21 @@ pub trait SpendGate: Send + Sync {
     ) -> Result<Option<String>, Refusal>;
 }
 
+/// When an upstream request was sent, and when its answer had arrived in full.
+#[derive(Clone, Copy)]
+pub struct AttemptTimes {
+    pub started_at_ms: u64,
+    pub observed_at_ms: u64,
+}
+
 pub trait PayerSink: Send + Sync {
     /// Record a finished, refused or cut physical upstream attempt. The sink must be
     /// callable even when the response is dropped before its first event is read.
     fn record(&self, row: Row);
+
+    /// The upstream answered a planner request in full, before the agent sees the end of
+    /// the answer: `row` is the request's billing row, which names the response.
+    fn answered(&self, _row: &Row, _times: AttemptTimes) {}
 }
 
 /// The session's compaction step for one planner request ([`Compaction::step`]).

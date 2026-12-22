@@ -39,6 +39,24 @@ struct Forwarded {
     descriptions: std::collections::BTreeMap<String, String>,
 }
 
+/// `item` without what the agent writes anew for another model: the model's name in the
+/// note about it in an earlier prompt, and the signatures of the replies the other model
+/// gave.
+fn without_model(item: &str) -> String {
+    const NOTE: &str = "`Model Selection` from ";
+    let mut item: Value = serde_json::from_str(item).unwrap();
+    for part in item["parts"].as_array_mut().unwrap() {
+        part.as_object_mut().unwrap().remove("thoughtSignature");
+        let Some((before, note)) = part["text"].as_str().and_then(|text| text.split_once(NOTE))
+        else {
+            continue;
+        };
+        let (_, after) = note.split_once(". No need to comment").unwrap();
+        part["text"] = json!(format!("{before}{NOTE}{after}"));
+    }
+    item.to_string()
+}
+
 /// The planner requests (those declaring tools) the stand-in received, from position
 /// `from` of its log on.
 fn forwarded_from(rig: &Rig, from: usize) -> Vec<Forwarded> {
@@ -300,6 +318,108 @@ async fn real_antigravity_takes_added_changed_and_removed_tools_at_the_next_run(
             .0,
         live.gate.ready.get().unwrap().native
     );
+    module.stop().await;
+}
+
+/// The model name of each planner request in the stand-in's log from line `from` on.
+fn routes_from(rig: &Rig, from: usize) -> Vec<String> {
+    let log = std::fs::read_to_string(rig.out.join("requests.jsonl")).unwrap_or_default();
+    log.lines()
+        .skip(from)
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|envelope| envelope["request"]["tools"].is_array())
+        .map(|envelope| envelope["model"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// A plan's model and effort hold from the next run on, in the same conversation: every
+/// earlier contents item goes out again byte for byte, the model's calls run, and a
+/// module start in between keeps the choice. A model or effort the agent has no route for
+/// is refused before anything changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_changes_the_model_and_effort_from_the_next_run() {
+    let rig = rig_with_tools();
+    let mut module = rig.start().await;
+    let binding = rig.binding();
+    let planned = |model: &str, effort: &str| {
+        let mut plan = plan_with(&["echo", "extra"], "same");
+        plan["model"] = json!({"provider": "google", "model": model, "variant": effort});
+        plan
+    };
+    let first = module
+        .start_run_with(
+            &binding,
+            json!({"send_id": "first", "prompt": "ANTIGRAVITY_TOOL_CASE",
+                "plan": planned(AGENT_MODEL, "high")}),
+        )
+        .await;
+    let status = settle(&module.runner, &binding, &first, 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(routes_from(&rig, 0)
+        .iter()
+        .all(|route| route == "gemini-4-neon-high"));
+    let reference = binding.session_ref().unwrap();
+    let native = |module: &Module| {
+        let session = module.runner.session(&reference).unwrap().unwrap();
+        session.host.unwrap().native_id.0
+    };
+    let conversation = native(&module);
+
+    for (model, effort) in [(AGENT_MODEL, "max"), ("antigravity-gemini-4-argon", "high")] {
+        let refresh = json!({"method": "session.refresh", "params": {
+            "plan": planned(model, effort), "policy": "immediately", "generation": 1,
+            "required": false}})
+        .to_string();
+        let refused = Box::pin(module.runner.dispatch(&binding, refresh.as_bytes()))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "invalid_params", "{}", refused.message);
+    }
+
+    let changes = [
+        (AGENT_MODEL, "medium", "gemini-4-neon-medium"),
+        (
+            "antigravity-gemini-4-hydrogen",
+            "low",
+            "gemini-4-hydrogen-low",
+        ),
+        (AGENT_MODEL, "xhigh", "gemini-4-neon-xhigh"),
+    ];
+    for (at, (model, effort, route)) in changes.into_iter().enumerate() {
+        let before = forwarded_from(&rig, 0);
+        let last = before.last().unwrap();
+        refresh(&module, &binding, planned(model, effort), at as u64 + 1).await;
+        if at == 1 {
+            module.stop().await;
+            module = rig.start().await;
+        }
+        let from = logged(&rig);
+        run(
+            &module,
+            &binding,
+            &format!("run-{at}"),
+            "ANTIGRAVITY_CALL_EXTRA",
+        )
+        .await;
+        let routes = routes_from(&rig, from);
+        assert!(!routes.is_empty());
+        assert!(routes.iter().all(|used| used == route), "{routes:?}");
+        let after = forwarded_from(&rig, from);
+        assert!(after[0].contents.len() > last.contents.len());
+        for (now, then) in after[0].contents.iter().zip(&last.contents) {
+            assert_eq!(
+                without_model(now),
+                without_model(then),
+                "an earlier contents item changed on {route}"
+            );
+        }
+        assert_eq!(after[0].tools, last.tools);
+        assert_eq!(native(&module), conversation);
+        let calls = rig.provider.requests.lock().unwrap().clone();
+        let extra = calls.iter().filter(|(_, body)| body["name"] == "extra");
+        assert_eq!(extra.count(), at + 1, "the model's call ran on {route}");
+    }
     module.stop().await;
 }
 

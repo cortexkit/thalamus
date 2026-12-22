@@ -4,7 +4,7 @@
 
 use super::gateway::{
     native_forward::{AccessToken, NativeForward, TokenVault},
-    services::{Account, AccountReport, Receipt, ReceiptRead, VaultReport},
+    services::{Account, AccountReport, AttemptTimes, Receipt, ReceiptRead, VaultReport},
     Compaction, Forward, GatewayDeps, HistoryRender, HistoryStep, PayerSink, Refusal, Routing,
     Session, SpendGate, StepPlan, Vault,
 };
@@ -62,6 +62,7 @@ pub(crate) fn deps(
         host: Arc::downgrade(host),
     });
     let runner = Arc::downgrade(runner);
+    let host = Arc::downgrade(host);
     Ok(GatewayDeps {
         forward,
         render: Arc::new(HistoryRender::new(history)),
@@ -73,7 +74,7 @@ pub(crate) fn deps(
         }),
         vault,
         spend: Arc::new(RunnerPort(runner.clone())),
-        payer: Arc::new(RunnerPort(runner)),
+        payer: Arc::new(PayerPort { runner, host }),
     })
 }
 
@@ -105,6 +106,11 @@ fn vault_ports(
 }
 
 struct RunnerPort(Weak<Runner>);
+
+struct PayerPort {
+    runner: Weak<Runner>,
+    host: Weak<super::host::AntigravityHost>,
+}
 
 /// A token the stand-in upstream accepts; it never leaves the loopback rig.
 #[cfg(any(test, feature = "test-support"))]
@@ -292,9 +298,15 @@ impl SpendGate for RunnerPort {
     }
 }
 
-impl PayerSink for RunnerPort {
+impl PayerSink for PayerPort {
+    fn answered(&self, row: &crate::payer::report::Row, times: AttemptTimes) {
+        if let Some(host) = self.host.upgrade() {
+            host.record_answer(&row.session, row, times);
+        }
+    }
+
     fn record(&self, mut row: crate::payer::report::Row) {
-        let Some(runner) = self.0.upgrade() else {
+        let Some(runner) = self.runner.upgrade() else {
             return;
         };
         let Some(payer) = runner.payer() else { return };

@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import threading
 import time
+import uuid
 
 
 class StandIn(BaseHTTPRequestHandler):
@@ -86,7 +87,9 @@ class StandIn(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         # A nearly full context makes the agent write a checkpoint on a later long prompt.
-        self.prompt_tokens = 200_000 if 'ANTIGRAVITY_REPORTS_200K' in prompt else 23
+        self.response_id = f'stand-in-{uuid.uuid4().hex}'
+        self.prompt_tokens = (300_000 if 'ANTIGRAVITY_REPORTS_300K' in prompt else
+                              200_000 if 'ANTIGRAVITY_REPORTS_200K' in prompt else 23)
         submit = 'mcp_thalamus_submit_result'
         try:
             if is_title:
@@ -154,7 +157,8 @@ class StandIn(BaseHTTPRequestHandler):
     def send_models(self):
         """Every route a test session runs on, each with a placeholder model enum, as
         Cloud Code's model list names them."""
-        routes = ['gemini-4-neon-low', 'gemini-4-neon-high', 'gemini-2.5-pro']
+        routes = ['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high',
+                  'gemini-4-neon-xhigh', 'gemini-4-hydrogen-low', 'gemini-2.5-pro']
         body = json.dumps({'models': {route: {'model': 'MODEL_PLACEHOLDER_STAND_IN'} for route in routes}}).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
@@ -164,7 +168,7 @@ class StandIn(BaseHTTPRequestHandler):
 
     def send_part(self, part, finished):
         candidate = {'content': {'role': 'model', 'parts': [part]}, 'index': 0}
-        response = {'candidates': [candidate]}
+        response = {'candidates': [candidate], 'responseId': self.response_id}
         if finished:
             candidate['finishReason'] = 'STOP'
             response['usageMetadata'] = {'promptTokenCount': self.prompt_tokens, 'candidatesTokenCount': 5,

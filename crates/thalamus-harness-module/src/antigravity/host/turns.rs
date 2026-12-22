@@ -1,5 +1,5 @@
 use super::*;
-use crate::bridge::shim_v4::{Batch, EventBatch, Message, Step, StepFacts};
+use crate::bridge::shim_v4::{Batch, EventBatch, Message, Step};
 use cortexkit_role_llm_runner::live::tool_outcomes;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -527,6 +527,21 @@ impl AntigravityHost {
                         });
                     }
                 }
+                if body["kind"] == "model" && body["status"] == history::STEP_DONE {
+                    if let Some(facts) = session.answered_step(idx)? {
+                        let prompt = [facts.input_tokens, facts.cached_input_tokens];
+                        if prompt.iter().any(Option::is_some) {
+                            // Before the step is stored: the notice that tells the
+                            // compaction provider of it carries its prompt size.
+                            runner.request_answered(
+                                &session.reference,
+                                &facts.mid,
+                                prompt.into_iter().flatten().sum(),
+                            );
+                        }
+                        step_facts.push(facts);
+                    }
+                }
                 after = idx;
                 finished.push(body);
             }
@@ -655,6 +670,28 @@ async fn wait_for_refusal(refusal: &mut TerminalRefusal) {
         }
     }
     std::future::pending().await
+}
+
+impl Session {
+    /// What the gateway saw of the request that step `idx` stores the reply of, once.
+    /// `None` for a step whose request another module instance forwarded.
+    fn answered_step(&self, idx: i64) -> Result<Option<StepFacts>, crate::Error> {
+        if self.answers.lock().unwrap().is_empty() {
+            return Ok(None);
+        }
+        let Some(response) = self.journal.response_id(idx)? else {
+            return Ok(None);
+        };
+        let mut answers = self.answers.lock().unwrap();
+        Ok(answers
+            .iter()
+            .position(|(id, _)| *id == response)
+            .and_then(|at| answers.remove(at))
+            .map(|(_, facts)| StepFacts {
+                mid: history::mid(idx),
+                ..facts
+            }))
+    }
 }
 
 pub(super) fn digest(value: &Value) -> String {

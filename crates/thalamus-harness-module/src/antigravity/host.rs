@@ -8,6 +8,7 @@ mod tests_real;
 mod turns;
 
 use super::{acp, descriptor, gateway, history, process, route, tools, Config, HARNESS};
+use crate::bridge::shim_v4::{StepEnding, StepFacts, StepTiming};
 use crate::claude_code::mcp;
 use crate::management::{OpenModel, SharedLedger};
 use crate::native_tools::HostFailedResults;
@@ -19,7 +20,7 @@ use crate::runner::{
 use cortexkit_role_llm_runner::run::RunError;
 use cortexkit_role_llm_runner::tool_result_limit::{HostErrorLimit, HostUnit};
 use serde_json::{json, value::RawValue, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -66,7 +67,14 @@ struct Session {
     indexing: AsyncMutex<()>,
     turn: Mutex<Option<Arc<turns::Turn>>>,
     tool_order: Mutex<Option<(u64, Vec<String>)>>,
+    /// What the gateway saw of the newest answered requests, by the response's id, until
+    /// the agent's step of each reply is stored ([`AntigravityHost::record_answer`]).
+    answers: Mutex<VecDeque<(String, StepFacts)>>,
 }
+
+/// How many answered requests a session keeps waiting for their steps. The agent stores a
+/// reply within moments of its end and asks for the next only after that.
+const ANSWERS_KEPT: usize = 16;
 
 struct Surface {
     system: String,
@@ -274,6 +282,51 @@ impl AntigravityHost {
         let mut order = session.tool_order.lock().unwrap();
         if order.as_ref().is_none_or(|(seen, _)| *seen <= generation) {
             *order = Some((generation, names));
+        }
+    }
+
+    /// Keep what the request behind `row` cost and how long it took, for the step the
+    /// agent stores its reply as. The agent's own counts won't do: the gateway caps the
+    /// prompt size it reports to the agent ([`super::gateway::history::REPORTED_PROMPT_CAP`]).
+    pub(super) fn record_answer(
+        &self,
+        reference: &str,
+        row: &crate::payer::report::Row,
+        times: super::gateway::services::AttemptTimes,
+    ) {
+        let (Some(session), Some(response)) =
+            (self.open_session(reference), &row.provider_response_id)
+        else {
+            return;
+        };
+        let counts: Value = row
+            .usage_json
+            .as_deref()
+            .and_then(|usage| serde_json::from_str(usage).ok())
+            .unwrap_or_default();
+        let count = |name: &str| counts["usage"][name].as_u64();
+        let reasoning = count("reasoning_tokens");
+        let facts = StepFacts {
+            host_request_id: Some(row.attempt_id.clone()),
+            provider: row.provider.clone(),
+            model: row.model.clone(),
+            input_tokens: count("input_tokens"),
+            cached_input_tokens: count("cached_input_tokens"),
+            // A step's output includes its reasoning; Google counts them apart.
+            output_tokens: count("output_tokens")
+                .map(|output| output.saturating_add(reasoning.unwrap_or(0))),
+            reasoning_tokens: reasoning,
+            step_timing: Some(StepTiming {
+                started_at_ms: times.started_at_ms,
+                finished_at_ms: times.observed_at_ms,
+                ending: StepEnding::Completed,
+            }),
+            ..Default::default()
+        };
+        let mut answers = session.answers.lock().unwrap();
+        answers.push_back((response.clone(), facts));
+        while answers.len() > ANSWERS_KEPT {
+            answers.pop_front();
         }
     }
 
@@ -979,6 +1032,28 @@ impl Host for AntigravityHost {
     fn serves_provider(&self, provider: &str) -> bool {
         provider == "google"
     }
+    /// Whether this host routes the model on the agent release it runs
+    /// ([`super::route::served`]). The wire is Code Assist's, as for the same models on
+    /// OpenCode 2.
+    async fn model_route(
+        &self,
+        model: &crate::management::OpenModel,
+        _directory: &str,
+    ) -> Result<Option<String>, crate::runner::host::ModelsUnknown> {
+        Ok(super::route::served(&self.config.version)
+            .get(&model.provider)
+            .is_some_and(|models| models.contains(&model.id))
+            .then(|| "google.code_assist".to_owned()))
+    }
+    /// A variant is the effort, and each effort of a model is a route of its own.
+    fn selects_variant(&self, model: &crate::management::OpenModel, variant: &str) -> bool {
+        selected_route(&RunModel {
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            variant: Some(variant.to_owned()),
+        })
+        .is_ok()
+    }
 
     async fn launch(
         &self,
@@ -1086,6 +1161,7 @@ impl Host for AntigravityHost {
                 indexing: AsyncMutex::new(()),
                 turn: Mutex::default(),
                 tool_order: Mutex::default(),
+                answers: Mutex::default(),
             });
             self.sessions
                 .lock()

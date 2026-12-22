@@ -1,5 +1,5 @@
 //! Content-free step hints (`step.finished.v1`, llm-runner contract §14.3): one per
-//! finished model step of an OpenCode 2, Pi or Claude Code session, published on
+//! finished model step of an OpenCode 2, Pi, Claude Code or Antigravity session, published on
 //! `ck.{acct}.live.thalamus-harness.step.finished.v1`.
 //!
 //! A step's hint is built in the store write that first counts the step under its run
@@ -267,7 +267,8 @@ pub fn notice_with_switches(
 /// keyed by the request id Claude Code wrote beside it, or by the provider's message id
 /// when the upstream sent no request id, both through the usage feed's own function, so
 /// the live row joins the row the feed records from the session file. A priced stopped
-/// reply uses that same key to join its payer row. Other steps keep [`harness_step_ref`]'s key.
+/// reply uses that same key to join its payer row. An Antigravity reply is keyed by its
+/// billing row's `attempt_id`. Other steps keep [`harness_step_ref`]'s key.
 pub(super) fn step_key(
     harness: &str,
     step: &RecordedStep<'_>,
@@ -306,6 +307,11 @@ pub(super) fn step_key(
         if let Some(host_step_ref) = host_step_ref.filter(|_| priced_stop) {
             return Ok(host_step_ref);
         }
+    }
+    if harness == crate::runner::host::ANTIGRAVITY {
+        // The agent's step ids repeat across sessions, and no usage feed reads its
+        // journal: the step is recorded by its billing row, which this id names.
+        return step.facts.host_request_id.clone().ok_or("attempt_id");
     }
     harness_step_ref(harness, step.row, step.mid)
 }
@@ -402,7 +408,8 @@ pub fn host_step(
             finished_at_ms: super::read::pi_entry_time(row)?,
             terminal_status: ending(row["message"]["stopReason"] == "aborted"),
         }),
-        crate::runner::host::CLAUDE_CODE => {
+        // Neither host's row says when its request ran: their gateways do.
+        crate::runner::host::CLAUDE_CODE | crate::runner::host::ANTIGRAVITY => {
             use crate::bridge::shim_v4::StepEnding;
             let timing = facts.step_timing.as_ref()?;
             Some(HostStep {
@@ -438,8 +445,8 @@ fn host_counts(
     row: &Value,
     usage: cortexkit_role_llm_runner::run::StepUsage,
 ) -> cortexkit_role_llm_runner::run::StepUsage {
-    // The caller already obtained timing from `host_step`, which recognizes only
-    // OpenCode 2, Pi and Claude Code.
+    // The caller already obtained timing from `host_step`, so the harness is one it
+    // recognizes.
     if harness != crate::runner::host::OPENCODE2 {
         return usage;
     }

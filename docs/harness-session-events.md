@@ -270,9 +270,9 @@ move.
 ## Step hints (`step.finished.v1`)
 
 Alongside its two turn events, the module publishes a content-free hint for each finished
-model step of an OpenCode 2, Pi or Claude Code session, as llm-runner's `step_events` group defines
+model step of an OpenCode 2, Pi, Claude Code or Antigravity session, as llm-runner's `step_events` group defines
 it (llm-runner contract §14.3; the body is `cortexkit_role_llm_runner::step_events::StepFinished`).
-All three runners declare `step_events: {granularity: "per_completed_step", history_key: "harness"}`
+All four harnesses declare `step_events: {granularity: "per_completed_step", history_key: "harness"}`
 in `role.describe`.
 
 ```
@@ -307,21 +307,21 @@ ck.{acct}.live.thalamus-harness.step.finished.v1
 | Member | Value |
 |---|---|
 | `runner` | `thalamus-harness` |
-| `session_ref`, `harness`, `session` | the session as the runner was bound to it: the llm-runner session reference over `thalamus-harness`, the harness (`opencode2`, `pi` or `claude-code`) and the session id the caller named. This is the reference every llm-runner op uses, and the same one the session events' `session_ref` above carries. |
+| `session_ref`, `harness`, `session` | the session as the runner was bound to it: the llm-runner session reference over `thalamus-harness`, the harness (`opencode2`, `pi`, `claude-code` or `antigravity`) and the session id the caller named. This is the reference every llm-runner op uses, and the same one the session events' `session_ref` above carries. |
 | `log_incarnation`, `seq` | the session's history line and the step's message's position in it |
 | `run_id` | the run the step belongs to |
-| `step_id`, `harness_step_ref` | OpenCode 2's `msg_…`, Pi's journal entry id, or Claude Code's step reference derived from its request id (falling back to the provider message id). |
+| `step_id`, `harness_step_ref` | OpenCode 2's `msg_…`, Pi's journal entry id, or Claude Code's step reference derived from its request id (falling back to the provider message id). For Antigravity, `step_id` is the agent's step (`step-<n>`), which repeats across sessions, and `harness_step_ref` is the `attempt_id` of the request's billing row. |
 | `attempt` | `1`: a retry the host made inside one step is not visible |
-| `provider`, `model` | as the host recorded them on the message |
-| `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens` | the counts the host stored for the step: uncached input, cache reads, cache writes, output including reasoning, and reasoning. A reported zero stays when the host distinguishes it from absence. An all-zero placeholder is not a usage report. |
+| `provider`, `model` | as the host recorded them on the message; on Antigravity, the model the run's requests went to |
+| `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens` | the counts the host stored for the step: uncached input, cache reads, cache writes, output including reasoning, and reasoning. A reported zero stays when the host distinguishes it from absence. An all-zero placeholder is not a usage report. On Antigravity they are Google's counts as the gateway saw them, because the agent is told a capped prompt size. |
 | `reasoning_included_in_output` | `true` when `reasoning_tokens` is present |
 | `finish_reason` | the step's finish reason, normalized as `run.result`'s is |
-| `cache` | OpenCode 2 and Pi: the step's cache lifetime and warming, from the billing report matched to the row before the hint was built (`ttl_ms` or `implicit`, and `warming` when the plugin sent them). Left out if the report or its usable `cache` facts are missing. Claude Code never supplies this member. |
+| `cache` | OpenCode 2 and Pi: the step's cache lifetime and warming, from the billing report matched to the row before the hint was built (`ttl_ms` or `implicit`, and `warming` when the plugin sent them). Left out if the report or its usable `cache` facts are missing. Claude Code and Antigravity never supply this member. |
 | `account_ref` | the llm-runner `step_events::account_ref` hash of the account and credential ids routing admitted for this run and route. No admission means no field; raw ids are never sent. |
-| `view_version` | Every OpenCode 2 and Pi step: the applied view the request rendered with (`last_prompt_view`), zero when no view applied. Requests that did not ask the module use the session's applied view. Claude Code omits this until its gateway records request facts. |
+| `view_version` | Every OpenCode 2, Pi and Antigravity step: the applied view the request rendered with (`last_prompt_view`), zero when no view applied. Requests that did not ask the module use the session's applied view. Claude Code omits this until its gateway records request facts. |
 | `tools_digest`, `system_digest` | SHA-256 of the ordered plan tool definitions (`name`, `description`, `input_schema` as compact JSON), and of the plan system text's UTF-8 bytes. Cache markers and registration metadata are excluded; generation is not hashed. Compare only within one session. These identify the plan surface, not downstream provider serialization or additions. OpenCode 2 and Pi use the frozen surface when no matching request facts are recorded. Claude Code includes the digests only when its gateway recorded the surface of a matching request. |
 | `signed_floor` | Every OpenCode 2 and Pi step carries the signed floor in force, once one exists, as its stable entry id. Claude Code omits this until its gateway records request facts. |
-| `started_at_ms`, `finished_at_ms` | OpenCode 2: the message's `time.created` and `time.completed`. Pi: the reply's `timestamp`, stamped as its model call starts, and its journal entry's `timestamp`, written as the reply ends. Claude Code: the start and finish recorded for the step. |
+| `started_at_ms`, `finished_at_ms` | OpenCode 2: the message's `time.created` and `time.completed`. Pi: the reply's `timestamp`, stamped as its model call starts, and its journal entry's `timestamp`, written as the reply ends. Claude Code: the start and finish recorded for the step. Antigravity: when the gateway sent the request and saw the end of the answer. |
 
 Request-time view, digests and floor are kept in memory for the latest eight asked
 requests per session, correlated by run, history line and the transcript position before
@@ -329,7 +329,8 @@ the request. A matching recorded request takes precedence over session state, so
 reply keeps that request's facts. When no matching request was recorded, OpenCode 2 and
 Pi steps use the session's frozen system text and tools, applied view, and signed floor
 in force when the hint is built. This also covers a run made entirely of unasked
-requests: those hosts ask the module before any of these facts changes. Claude Code
+requests: those hosts ask the module before any of these facts changes. Every
+Antigravity request goes through the gateway, which records its facts. Claude Code
 never infers request facts from session state; only its gateway may record them. A
 routing admission lost on restart leaves `account_ref` absent.
 Synthetic exact bodies for each host are in

@@ -101,6 +101,9 @@ pub(crate) struct Requests {
     /// (OpenCode 2, Pi) or the gateway forwarded it (Claude Code). Lost at a restart, so
     /// it never names a request from before one.
     handed: Option<Handed>,
+    /// The session's newest reply on a host whose rows name no usage, and the prompt
+    /// tokens the provider counted for its request ([`Runner::request_answered`]).
+    answered: Option<(String, u64)>,
 }
 
 /// A model request the runner handed over: the plan generation the request was built
@@ -528,14 +531,14 @@ impl Runner {
 
     /// [`Self::compaction_entries`], with the size of each entry's parts when the
     /// entries come from the session's kept window ([`mapped::PartSizes`]), and the fill
-    /// of the steps among them whose usage isn't how full the window was ([`step_fills`]).
+    /// of the steps among them whose usage isn't how full the window was ([`Self::step_fills`]).
     async fn compaction_entries_sized(
         &self,
         session_ref: &str,
         session: &SessionRecord,
     ) -> Result<(Vec<Entry>, Option<WindowBase>, Option<PartSizes>, StepFills), Refusal> {
         let read = Box::pin(self.compaction_read(session_ref, session, Read::Render)).await?;
-        let fills = step_fills(&session.harness, &read.rows);
+        let fills = self.step_fills(session_ref, &session.harness, &read.rows);
         Ok((read.entries, read.window, read.sizes, fills))
     }
 
@@ -1595,7 +1598,7 @@ impl Runner {
             None
         };
         let (rows, entries, window) = self.compaction_transcript(session_ref, &session).await?;
-        facts.fills = step_fills(&session.harness, &rows);
+        facts.fills = self.step_fills(session_ref, &session.harness, &rows);
         // The notice reports what the session's newest request was handed besides its
         // messages.
         facts.surface = self.compaction().and_then(|compaction| {
@@ -2342,7 +2345,7 @@ impl Runner {
                         offered.is_some(),
                     )?;
                     let facts = Facts {
-                        fills: step_fills(&session.harness, &read.rows),
+                        fills: self.step_fills(session_ref, &session.harness, &read.rows),
                         ..facts.clone()
                     };
                     let before = crate::neutral::rides::Before {
@@ -2664,6 +2667,51 @@ impl Runner {
         }
     }
 
+    /// The provider answered the request behind the session's stored reply `mid` and
+    /// counted `prompt_tokens` for it, on a host whose rows name no usage. Memory only:
+    /// after a module start the session has no reading until its next reply.
+    pub fn request_answered(&self, session_ref: &str, mid: &str, prompt_tokens: u64) {
+        if let Some(compaction) = self.compaction() {
+            compaction
+                .last_requests
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(session_ref.to_owned())
+                .or_default()
+                .answered = Some((mid.to_owned(), prompt_tokens));
+        }
+    }
+
+    /// The fill of each step among `rows`, a session's host rows on `harness`, whose usage
+    /// isn't how full the window was ([`crate::neutral::session::fill`]): read by that
+    /// host's mapping. Pi keeps no step whose usage sums more than one run, so each of its
+    /// steps reads its usage. An Antigravity row has no usage, so its newest answered step
+    /// is the one with a fill ([`Self::request_answered`]).
+    fn step_fills(&self, session_ref: &str, harness: &str, rows: &[Row]) -> StepFills {
+        match harness {
+            crate::runner::host::OPENCODE2 => crate::neutral::opencode2::fills(rows),
+            crate::runner::host::ANTIGRAVITY => {
+                let mut fills = StepFills::default();
+                let answered = self.compaction().and_then(|compaction| {
+                    compaction
+                        .last_requests
+                        .0
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(session_ref)?
+                        .answered
+                        .clone()
+                });
+                if let Some((mid, tokens)) = answered {
+                    fills.insert(&mid, crate::neutral::session::fill::Fill::Reported(tokens));
+                }
+                fills
+            }
+            _ => StepFills::default(),
+        }
+    }
+
     /// The newest model request of the session this process handed over
     /// ([`Self::request_handed`]).
     pub(crate) fn handed_request(&self, session_ref: &str) -> Option<Handed> {
@@ -2900,7 +2948,7 @@ impl Runner {
         let route = self.compaction_route(&session, &facts)?;
         let route = self.ordered_ride_route(session_ref, route);
         let (rows, entries, _) = self.compaction_transcript(session_ref, &session).await?;
-        facts.fills = step_fills(&session.harness, &rows);
+        facts.fills = self.step_fills(session_ref, &session.harness, &rows);
         let outcome = compaction
             .sessions
             .ride_after_refusal(
@@ -2971,7 +3019,7 @@ impl Runner {
         }
         let route = self.compaction_route(session, &facts)?;
         let (rows, entries, _) = self.compaction_transcript(session_ref, session).await?;
-        facts.fills = step_fills(&session.harness, &rows);
+        facts.fills = self.step_fills(session_ref, &session.harness, &rows);
         let route = self.ordered_ride_route(session_ref, route);
         let deadline = if held_at_ms.is_some() {
             crate::neutral::rides::DEADLINE_MS
@@ -3405,17 +3453,6 @@ pub(super) fn length_refusal_of(error: Option<&Value>) -> Option<Option<u64>> {
                 .and_then(crate::neutral::length_refusal::parse)
                 .and_then(|refusal| refusal.request_tokens)
         })
-}
-
-/// The fill of each step among `rows`, a session's host rows on `harness`, whose usage
-/// isn't how full the window was ([`crate::neutral::session::fill`]): read by that
-/// host's mapping. Pi keeps no step whose usage sums more than one run, so each of its
-/// steps reads its usage.
-fn step_fills(harness: &str, rows: &[Row]) -> StepFills {
-    match harness {
-        crate::runner::host::OPENCODE2 => crate::neutral::opencode2::fills(rows),
-        _ => StepFills::default(),
-    }
 }
 
 /// The notice origin of each delivered message, from `(message id, sender, template,

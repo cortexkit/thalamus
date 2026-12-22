@@ -403,3 +403,66 @@ fn write_samples(dir: &Path, samples: [(&str, &Value, Value); 4]) {
     write("README.md", &readme);
     std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
 }
+
+/// An automatic message, sent as Code Tools sends a finished command, starts a turn on an
+/// idle session. The readers see that it is one, and not the person's words, while the
+/// agent got only its text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_takes_an_automatic_message_as_a_notice() {
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let binding = rig.binding();
+    let run = module
+        .start_run_planned(&binding, "first", "ANTIGRAVITY_FIRST", plan())
+        .await;
+    settle(&module.runner, &binding, &run, 45).await;
+    let from = rig.requests().len();
+    let text = "[BACKGROUND BASH COMPLETED] synthetic-task (exit 0)";
+    let run = module
+        .start_run_with(
+            &binding,
+            json!({"send_id": "aft:bash:synthetic-task", "prompt": text, "notice": true,
+                "delivery": ["tool_result", "steer", "idle_start"],
+                "dedupe_key": "aft:bash:synthetic-task",
+                "expires_at_ms": crate::now().0 + 600_000}),
+        )
+        .await;
+    let status = settle(&module.runner, &binding, &run, 45).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(
+        status["usage"]["output_tokens"].as_u64() > Some(0),
+        "{status}"
+    );
+    let sent = planners_from(&rig, from);
+    assert!(sent[0]["contents"].to_string().contains("synthetic-task"));
+    assert!(
+        !sent[0]["contents"].to_string().contains("notice"),
+        "{sent:?}"
+    );
+
+    let page = module
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 20, "include_display_facts": true}),
+        )
+        .await;
+    let rows = page["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    let prompts: Vec<(bool, bool)> = rows
+        .iter()
+        .filter(|row| row["message"]["kind"] == "prompt")
+        .map(|row| {
+            (
+                row.to_string().contains("synthetic-task"),
+                row["notice"] == true,
+            )
+        })
+        .collect();
+    assert_eq!(prompts, [(false, false), (true, true)], "{page}");
+    let head = module.call(&binding, "session.head", json!({})).await;
+    assert!(head["usage"]["output_tokens"].as_u64() > Some(0), "{head}");
+    module.stop().await;
+}

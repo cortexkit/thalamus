@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use cortexkit_role_llm_runner::step_events::StepFinished;
 use serde_json::Value;
 
+use super::super::store::entries;
 use super::super::{Runner, SessionRecord};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -175,12 +176,20 @@ impl Runner {
         view: Option<u64>,
         floor: impl FnOnce(&super::super::store::Tx<'_>) -> rusqlite::Result<Option<String>>,
     ) {
-        let Some(run) = self.active_run_id(reference) else {
+        // A run's first request can go out before the runner has seen its prompt land.
+        let Some(run) = self.active_run_id(reference).or_else(|| {
+            let run = self.admitted_run(reference).ok().flatten()?;
+            Some(run.run_id)
+        }) else {
             return;
         };
         let Ok((after, floor)) = self.store.snapshot(reference, |tx| {
-            let catalog = tx.entry_catalog(&session.lineage)?;
-            let after = catalog.last_mid.and_then(|_| catalog.end.checked_sub(1));
+            let after = match tx.entry_catalog(&session.lineage) {
+                Ok(catalog) => catalog.last_mid.and_then(|_| catalog.end.checked_sub(1)),
+                // A chat's first request can go out before its prompt is stored.
+                Err(error) if entries::unknown_lineage(&error) => None,
+                Err(error) => return Err(error),
+            };
             Ok((after, floor(tx)?))
         }) else {
             self.store.step_causes.forget(reference);

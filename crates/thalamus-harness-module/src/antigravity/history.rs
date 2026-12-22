@@ -115,6 +115,32 @@ impl Journal {
             .map(|(_, body)| body))
     }
 
+    /// The provider's id of the response step `idx` stores, read apart from its body: the
+    /// body's digest is the step's identity in the index, so it can't gain a member.
+    pub(super) fn response_id(&self, idx: i64) -> Result<Option<String>, String> {
+        let Some(connection) = self.open()? else {
+            return Ok(None);
+        };
+        let payload: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT step_payload FROM steps WHERE idx=?1 AND length(step_payload)<=?2",
+                [idx, MAX_STEP],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let step = self.decoder.step(&payload)?;
+        let id = step
+            .named("metadata")
+            .and_then(|metadata| metadata.named("model_usage"))
+            .and_then(|usage| usage.text("response_id"))
+            .map(str::to_owned);
+        Ok(id.filter(|id| !id.is_empty()))
+    }
+
     pub fn page(&self, after: i64) -> Result<Vec<(i64, Value)>, String> {
         self.select("WHERE idx > ?1 ORDER BY idx LIMIT ?2", [after, PAGE as i64])
     }
