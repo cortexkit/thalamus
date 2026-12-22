@@ -445,9 +445,14 @@ impl Compat {
     /// Whether the facts a launch would use now have to be read again first. Reads local
     /// state only.
     pub(crate) fn facts_stale(&self) -> bool {
-        self.model_paths().is_some_and(|paths| {
-            self.trust.local().check(&Held::Data(paths.trust_id)) == Err(TrustRefusal::Changed)
-        })
+        let Some(paths) = self.model_paths() else {
+            return false;
+        };
+        let state = self.trust.local();
+        // Before a first release a launch uses no facts, so there is nothing to read.
+        !matches!(&state, State::Known(trust)
+            if trust.state == fusiform_protocol::CatalogTrustState::FirstReleasePending)
+            && state.check(&Held::Data(paths.trust_id)) == Err(TrustRefusal::Changed)
     }
 
     /// What the program `record` names got from the catalog at its launch.

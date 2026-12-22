@@ -229,14 +229,8 @@ async fn a_queued_send_ends_undelivered_when_its_turn_is_due() {
             .unwrap();
         f.handover_finished(&reference).await;
         f.observe(&reference).await;
-        // One send has a run from the moment it is accepted, the other gets one when it
-        // starts.
         for id in ["second", "third"] {
-            let mut queued = send(id, id);
-            if id == "second" {
-                queued["delivery"] = json!("queue");
-            }
-            f.call(&owner, "session.send", queued).await.unwrap();
+            f.call(&owner, "session.send", send(id, id)).await.unwrap();
         }
         refuse_turns(&f, Some(refusal));
         f.observe(&reference).await;
@@ -285,6 +279,36 @@ async fn a_queued_send_ends_undelivered_when_its_turn_is_due() {
             "words that read as undelivered were sent"
         );
     }
+}
+
+/// A send whose run was recorded when it was accepted ends with that run.
+#[tokio::test]
+async fn a_send_held_with_its_run_ends_with_it() {
+    let f = fixture();
+    let owner = owner();
+    let reference = finished_first_turn(&f).await;
+    assert!(f.runner.begin_intake(&reference));
+    let accepted = f
+        .call(&owner, "session.send", send("wait", "second"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    refuse_turns(&f, Some(TrustRefusal::Withdrawn));
+    f.observe(&reference).await;
+    assert_eq!(
+        sends(&f, &reference).len(),
+        1,
+        "ended before its turn was due"
+    );
+    f.runner.end_intake(&reference).await;
+    f.observe(&reference).await;
+    let status = f
+        .call(&owner, "session.send_status", json!({"send_id":"second"}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "not_delivered", "{status}");
+    assert_eq!(status["run_id"], accepted["run_id"]);
+    assert_eq!(runs(&f, &reference).len(), 2);
 }
 
 /// A published case without its name, which only describes it.
@@ -554,19 +578,21 @@ async fn a_run_that_waited_out_a_withdrawal_belongs_to_the_period_it_starts_in()
     f.runner.set_effort_catalog(Catalog::new(facts.clone()));
     *f.host.catalog_period.lock().unwrap() = Some(Held::Data(Some(first)));
     let reference = finished_first_turn(&f).await;
-    *f.host.catalog_turn.lock().unwrap() = Some(TrustRefusal::Changed);
-    let mut queued = send("wait", "second");
-    queued["delivery"] = json!("queue");
-    f.call(&owner(), "session.send", queued).await.unwrap();
+    // A moved head's history intake holds a start whose run is already recorded.
+    assert!(f.runner.begin_intake(&reference));
+    f.call(&owner(), "session.send", send("wait", "second"))
+        .await
+        .unwrap();
     f.handover_finished(&reference).await;
+    assert_eq!(runs(&f, &reference).len(), 2);
 
     *facts.id.lock().unwrap() = second.clone();
     let period = Held::Data(Some(second));
     *f.host.catalog_period.lock().unwrap() = Some(period.clone());
-    *f.host.catalog_turn.lock().unwrap() = None;
-    f.observe(&reference).await;
+    f.runner.end_intake(&reference).await;
     f.observe(&reference).await;
     assert_eq!(runs(&f, &reference).len(), 2);
+    assert_eq!(f.host.session(|session| session.rows.len()), 3);
     assert_eq!(f.runner.run_catalog(&reference), period);
 }
 

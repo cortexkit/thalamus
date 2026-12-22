@@ -163,12 +163,22 @@ impl Runner {
             .catalog_turn(&session.key, session.content.as_ref())
     }
 
+    /// Whether no turn of `session` may start now. While the saved catalog data is stale, a
+    /// pass reads the catalog again before it starts one
+    /// ([`Self::end_sends_for_catalog`]).
+    pub(super) fn catalog_holds(&self, session: &SessionRecord) -> bool {
+        self.catalog_turn_refusal(session).is_some()
+            || self
+                .host_for(session)
+                .is_ok_and(|host| host.catalog_stale())
+    }
+
     /// Whether the catalog's trust state lets no program start a turn at all, whichever
     /// session it serves.
     pub(super) fn catalog_holds_starts(&self) -> bool {
         self.hosts
             .values()
-            .any(|host| host.catalog_turn("", None).is_some())
+            .any(|host| host.catalog_turn("", None).is_some() || host.catalog_stale())
     }
 
     /// Why no turn of a session `host` serves can start, after asking Model Catalog what
@@ -210,7 +220,7 @@ impl Runner {
         let Ok(host) = self.host_for(session) else {
             return Ok(());
         };
-        if self.catalog_turn_refusal(session).is_none() && !host.catalog_stale() {
+        if !self.catalog_holds(session) {
             return Ok(());
         }
         let waiting = self.store.snapshot(reference, |tx| {

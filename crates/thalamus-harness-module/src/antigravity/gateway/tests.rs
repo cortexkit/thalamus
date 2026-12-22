@@ -1039,6 +1039,8 @@ async fn a_withdrawn_catalog_stops_the_first_send_and_a_retry() {
             assert_eq!(status, StatusCode::BAD_REQUEST);
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["error"]["status"], "CATALOG_WITHDRAWN");
+            // The run keeps its answer, also when the catalog is trusted again.
+            *fixture.services.catalog_allows.lock().unwrap() = None;
         }
         assert_eq!(fixture.upstream.seen.lock().unwrap().len(), already_sent);
         assert_eq!(fixture.services.rows.lock().unwrap().len(), already_sent);

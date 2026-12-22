@@ -718,6 +718,18 @@ mod tests {
         started.write(&trust(FirstReleasePending, &id("c"), 0));
         let launch = started.compat.launch_catalog().await.unwrap();
         assert_eq!(launch.paths, None);
+        // Nor do facts that are saved with an id hold up a launch.
+        let config = started.compat.source.as_ref().unwrap().config.clone();
+        crate::catalog_trust::tests::recover(
+            started.root.path(),
+            &started.compat,
+            config,
+            44,
+            &id("a"),
+        );
+        started.write(&trust(FirstReleasePending, &id("c"), 0));
+        assert!(!started.compat.facts_stale());
+        assert_eq!(started.compat.launch_catalog().await.unwrap().paths, None);
         let mut env = chosen();
         launch.apply_trust(&mut env);
         assert_eq!(env.into_keys().collect::<Vec<_>>(), [FILE_ENV]);

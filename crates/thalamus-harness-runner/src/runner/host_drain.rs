@@ -122,7 +122,7 @@ impl Runner {
             .values()
             .find(|drain| drain.host.runs(session))
             .map(|drain| drain.phase)
-            .or_else(|| self.catalog_turn_refusal(session).map(|_| Phase::Draining))
+            .or_else(|| self.catalog_holds(session).then_some(Phase::Draining))
     }
 
     fn session_drain(&self, session: &SessionRecord) -> Option<Drain> {
