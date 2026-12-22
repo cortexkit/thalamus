@@ -1568,6 +1568,10 @@ impl Opencode2Host {
         directory: &str,
     ) -> Result<OpenModel, crate::runner::host::ModelsUnknown> {
         use crate::runner::provider_names;
+        let by_id = provider_names::native_by_id(model.clone());
+        if by_id != *model {
+            return Ok(by_id);
+        }
         let Some(local) = provider_names::local_alias(&model.provider) else {
             return Ok(model.clone());
         };
@@ -4374,13 +4378,14 @@ impl Host for Opencode2Host {
                 provider: model.provider.clone(),
                 id: model.model.clone(),
             };
-            // The session runs the model under the server's own provider name for it. A
-            // list that can't be read leaves the fleet name, as before the server had
-            // other names.
-            let native = match self.directory(key, &session) {
-                Some(directory) => self.native_model(&fleet, &directory).await.unwrap_or(fleet),
-                None => fleet,
+            // The session runs the model under the server's own provider name for it.
+            // Without the server's model list, only the model's id can tell that name.
+            let listed = match self.directory(key, &session) {
+                Some(directory) => self.native_model(&fleet, &directory).await.ok(),
+                None => None,
             };
+            let native =
+                listed.unwrap_or_else(|| crate::runner::provider_names::native_by_id(fleet));
             let reference =
                 model_ref(Some(&native), model.variant.as_deref()).expect("a model reference");
             let current = client
