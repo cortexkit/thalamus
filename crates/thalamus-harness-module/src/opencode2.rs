@@ -46,6 +46,7 @@ use thalamus_harness_opencode::http::ServerEndpoint;
 use thalamus_harness_opencode::{host as launcher, http::HolderEndpoint, v2::Client};
 
 mod attachments;
+mod catalog_compat;
 mod drain;
 pub mod driver;
 pub mod endpoint;
@@ -428,8 +429,12 @@ async fn read_catalog(
         .iter()
         .map(|id| id.as_str().ok_or("invalid launch provider id"))
         .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-    crate::runner::serves::wait_for_providers(&enabled, MODEL_POLL, || client.models(directory))
-        .await
+    let mut list = crate::runner::serves::wait_for_providers(&enabled, MODEL_POLL, || {
+        client.models(directory)
+    })
+    .await?;
+    catalog_compat::check(&mut list, client, directory, &settings).await;
+    Ok(list)
 }
 
 pub(crate) fn configure_fork_tools(runner: &crate::runner::Runner, config: &Config) {
@@ -1602,14 +1607,17 @@ impl Opencode2Host {
             let plugins = settings["plugin"]
                 .as_array()
                 .ok_or("no launch plugin list")?;
-            read_models(
+            let mut models = read_models(
                 &client,
                 directory,
                 plugins,
                 providers,
                 thalamus_harness_opencode::v2::MODEL_READ_BUDGET,
             )
-            .await
+            .await?;
+            // A saved plan can name a model the published list leaves out.
+            catalog_compat::check_rows(&mut models, &client, directory, &settings).await;
+            Ok::<_, String>(models)
         };
         let models = read.await.map_err(|error| {
             tracing::warn!(target: "opencode2", %directory, ?providers, %error,
@@ -2803,7 +2811,16 @@ impl Opencode2Host {
         client
     }
 
+    /// Read the model list again before the next answer: another server, or another
+    /// sign-in plugin on this one, can offer other models or limits.
+    fn forget_models(&self) {
+        self.limits.lock().unwrap().clear();
+        self.inputs.lock().unwrap().clear();
+        self.listed.lock().unwrap().clear();
+    }
+
     fn publish_catalog(&self, client: Option<Arc<Client>>) {
+        self.forget_models();
         if self.role == ServerRole::Heads {
             self.catalog_client.send_replace(client);
         }

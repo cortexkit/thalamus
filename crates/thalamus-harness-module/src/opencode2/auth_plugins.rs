@@ -412,6 +412,7 @@ impl Opencode2Host {
             )
             .map_err(|e| e.to_string())?;
             self.loader.reset();
+            self.forget_models();
             #[cfg(test)]
             if INTERRUPT_AFTER_CONFIG
                 .lock()

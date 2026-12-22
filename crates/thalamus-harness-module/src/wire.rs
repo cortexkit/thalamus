@@ -2063,11 +2063,15 @@ async fn start_claude_code(
     host.set_fork_lane(gateway.forks());
     tracing::info!(target: "lifecycle", gateway = %gateway.base_url(), tools = %tools.url,
         "Claude Code host ready");
+    let catalog_host = host.clone();
     Ok(ClaudeCode {
         host,
         _tools: tools,
         _gateway: gateway,
-        _serves: runner.serves.watch_vault(resolver),
+        _serves: runner.serves.watch_vault(resolver, move || {
+            let host = catalog_host.clone();
+            async move { host.excluded_models().await }
+        }),
     })
 }
 

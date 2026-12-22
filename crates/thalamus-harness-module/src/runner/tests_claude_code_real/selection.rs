@@ -5,6 +5,48 @@
 //! rig.
 use super::*;
 
+/// A pre-5.6 CLI can accept the model ID but substitute high for medium.
+/// Check the first request and the continuation after a real tool call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.354 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_preserves_medium_on_both_56_models() {
+    let rig = Rig::start("cc-medium-56").await;
+    let _gateway = rig.through_gateway().await;
+    let catalog = std::sync::Arc::new(crate::runner::effort_catalog::tests::Fusiform::default());
+    *catalog.fact.lock().unwrap() = Some(true);
+    rig.runner
+        .set_effort_catalog(crate::runner::effort_catalog::Catalog::new(catalog));
+    for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        let binding = rig.binding(&format!("cc-{model}"));
+        let before = rig.requests().len();
+        let status = rig
+            .turn(
+                &binding,
+                json!({
+                    "prompt":"[[script:cc-echo]] test medium", "send_id":"check",
+                    "model":selected(model, Some("medium")), "plan":plan()
+                }),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let requests = rig.requests();
+        assert_eq!(requests.len(), before + 2);
+        for request in &requests[before..] {
+            let control = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rfind(|row| row["role"] == "system")
+                .unwrap();
+            assert_eq!(request["model"], model);
+            assert_eq!(request["max_tokens"], 128_000);
+            assert_eq!(request["thinking"]["type"], "adaptive");
+            assert_eq!(request["output_config"]["effort"], "medium");
+            assert_eq!(control["output_config"]["effort"], "medium");
+        }
+    }
+}
+
 /// A send's `model` member: Anthropic's `model`, at `effort` when one is named.
 fn selected(model: &str, effort: Option<&str>) -> Value {
     let mut selected = json!({"provider": "anthropic", "model": model});

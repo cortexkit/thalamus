@@ -119,16 +119,20 @@ its run or transcript.
 
 Every host declares `serves`. A `role.describe` with `{"serves": true}` also answers the
 providers and models the module can run, by harness (llm-runner 0.10.0): OpenCode 2
-lists the models the shared server's catalog offers for each provider it drives. Hosted
-Pi lists the models from Pi's own inventory, with `anthropic` listed as all models when
-present. If Pi's inventory is unavailable or empty, it lists only `anthropic` with all
-models. A sign-in extension can signal that its first model discovery is pending; only
-then does Thalamus wait, within the inventory read's existing deadline. A ready notice
+lists the models the shared server's catalog offers for each provider it drives. For
+Claude subscriptions, Opus and Sonnet 5.6 require an active Anthropic sign-in plugin
+at version 2.27.0 or later. Hosted Pi lists only the IDs in its own inventory, including
+for Anthropic. Until the first successful read after startup or an installation change,
+Pi lists no models. A failed refresh keeps the last list for that installation. A
+successful empty read clears it. A sign-in extension can signal that its first model
+discovery is pending. Only then does Thalamus wait, within the inventory read's existing
+deadline. A ready notice
 invalidates the cache and refreshes the list when it comes from the attached head the
 catalog is using. Without a running Pi there is no such refresh signal; the catalog does
 not start a Pi periodically to check for changes. Claude Code lists `anthropic` plus each
-active vault gateway account that serves Anthropic models. A harness left out of the answer is
-not read yet; an empty list means it serves nothing. For OpenCode 2, after its plugins
+active vault gateway account that serves Anthropic models. It excludes Opus and Sonnet
+5.6 until the executable reports Claude Code 2.1.354 or later. A harness left out of
+the answer is not read yet; an empty list means it serves nothing. For OpenCode 2, after its plugins
 settle, the runner waits up to a minute for all enabled, supported providers to list
 models. It can publish a partial list at that point if a catalog read succeeded, or
 retry a failed read later. The answer's `generation` changes whenever a list does. A
@@ -1762,7 +1766,7 @@ may call it, and `session_ref` must be the route's own session.
 
 How a Claude Code session meets the parts of the runner contract where Claude Code
 does something of its own. With `KIT_HOST=claude-code`, the conformance kit runs on
-Claude Code 2.1.353 by default and also accepts 2.1.352 for rollback (see the
+Claude Code 2.1.354 by default and also accepts 2.1.353 for rollback (see the
 [conformance probe](../probes/harness-llm-runner-conformance/README.md#claude-code)).
 The observations below that explicitly name 2.1.318 were made on that earlier release.
 
