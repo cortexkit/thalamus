@@ -3,7 +3,8 @@
 mod operations;
 mod probes;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-mod tests;
+pub(crate) mod tests;
+mod wire_request;
 
 use std::{
     path::{Path, PathBuf},
@@ -20,10 +21,11 @@ use crate::{
         Selection, SelectionMode, SelectionRequest, Source,
     },
     harness_install::{ArtifactPlatform, DownloadProgress, InstallStore, JobState, VersionPin},
-    harness_versions::{Document, Harness, Label, ListClient, ListError},
+    harness_versions::{Document, Harness, Label, ListClient, ListError, ListState},
 };
 
 pub use operations::{decode_mutation, Reply};
+pub(crate) use wire_request::{WireRequest, INSTALL, REMOVE, STATUS};
 
 #[derive(Debug, Serialize)]
 pub struct StatusRows {
@@ -132,9 +134,13 @@ pub struct StatusReader {
     store: InstallStore,
     list: Arc<ListClient>,
     probes: probes::Probes,
+    #[cfg(test)]
+    search: Option<SearchEnvironment>,
 }
 
+#[derive(Clone)]
 struct SearchEnvironment {
+    platform: SearchPlatform,
     path_dirs: Vec<PathBuf>,
     home: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
@@ -144,6 +150,11 @@ impl SearchEnvironment {
     fn read() -> Self {
         let path = std::env::var_os("PATH");
         Self {
+            platform: if cfg!(windows) {
+                SearchPlatform::Windows
+            } else {
+                SearchPlatform::Unix
+            },
             path_dirs: path.iter().flat_map(std::env::split_paths).collect(),
             home: std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .map(PathBuf::from),
@@ -153,11 +164,7 @@ impl SearchEnvironment {
 
     fn paths(&self) -> SearchPaths<'_> {
         SearchPaths {
-            platform: if cfg!(windows) {
-                SearchPlatform::Windows
-            } else {
-                SearchPlatform::Unix
-            },
+            platform: self.platform,
             path_dirs: &self.path_dirs,
             home: self.home.as_deref(),
             local_app_data: self.local_app_data.as_deref(),
@@ -166,18 +173,35 @@ impl SearchEnvironment {
 }
 
 impl StatusReader {
+    /// Management starts without a trust source, bundled list, or refresh endpoint.
+    pub(crate) fn unconfigured(root: PathBuf) -> Self {
+        let list = ListState::open(&root, None, Timestamp::now(), None);
+        let list = Arc::new(ListClient::new(list, || (None, Timestamp::now())));
+        Self::new(root.clone(), InstallStore::new(root), list)
+    }
+
     pub fn new(root: PathBuf, store: InstallStore, list: Arc<ListClient>) -> Self {
         Self {
             root,
             store,
             list,
             probes: Default::default(),
+            #[cfg(test)]
+            search: None,
         }
     }
 
     pub async fn read(&self) -> Result<StatusRows, String> {
         let config = self.config_paths()?;
-        self.rows(&config, &SearchEnvironment::read().paths()).await
+        self.rows(&config, &self.search_environment().paths()).await
+    }
+
+    fn search_environment(&self) -> SearchEnvironment {
+        #[cfg(test)]
+        if let Some(search) = &self.search {
+            return search.clone();
+        }
+        SearchEnvironment::read()
     }
 
     fn config_paths(&self) -> Result<HarnessPaths, String> {
@@ -274,8 +298,11 @@ impl StatusReader {
                 mode: SelectionMode::Status,
             },
             selected_private,
-            async |path| self.probes.get(harness.into(), path, None).await,
-            |harness, version| list.label(harness, version),
+            |path| {
+                let path = path.to_owned();
+                async move { self.probes.get(harness.into(), &path, None).await }
+            },
+            move |harness, version| list.label(harness, version),
         )
         .await;
         let mut row = StatusRow::new(harness.into());

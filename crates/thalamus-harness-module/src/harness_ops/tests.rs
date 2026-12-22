@@ -21,10 +21,11 @@ use crate::{
 
 #[path = "decision_tests.rs"]
 mod decisions;
+pub(crate) use decisions::receive as receive_download;
 
-struct Rig {
+pub(crate) struct Rig {
     temp: tempfile::TempDir,
-    reader: StatusReader,
+    pub(crate) reader: Arc<StatusReader>,
     expired: Arc<AtomicBool>,
 }
 
@@ -51,9 +52,38 @@ impl Rig {
         let store = InstallStore::new(root.clone());
         Self {
             temp,
-            reader: StatusReader::new(root, store, list),
+            reader: Arc::new(StatusReader::new(root, store, list)),
             expired,
         }
+    }
+
+    pub(crate) fn for_wire(download: Option<&str>) -> Self {
+        let mut rig = match download {
+            Some(url) => {
+                let artifact = json!({"linux-x64":{"url": url, "entry":"package/claude",
+                    "kind":"tgz", "sha256":"1".repeat(64)}});
+                Self::with_bundle(&decisions::signed_bundle(decisions::listed(
+                    "2.1.10", 1, artifact,
+                )))
+            }
+            None => Self::new(),
+        };
+        Arc::get_mut(&mut rig.reader).unwrap().search = Some(SearchEnvironment {
+            platform: SearchPlatform::Windows, // Restrict discovery to the fixture PATH.
+            path_dirs: vec![rig.temp.path().join("bin")],
+            home: None,
+            local_app_data: None,
+        });
+        rig.config(json!({"format": 2}));
+        rig
+    }
+
+    pub(crate) fn store(&self) -> &InstallStore {
+        &self.reader.store
+    }
+
+    pub(crate) fn seed_for_wire(&self) -> PathBuf {
+        decisions::seed(self, "2.1.8", Some("2.1.7"))
     }
 
     fn path(&self, path: &str) -> PathBuf {

@@ -2,7 +2,9 @@
 
 use std::{
     collections::HashSet,
-    fs, io,
+    fs,
+    future::Future,
+    io,
     path::{Component, Path, PathBuf},
 };
 
@@ -161,43 +163,21 @@ impl<G> Selection<'_, G> {
 /// Probe candidate files in selection order with the caller's bounded probe and pass its
 /// version to the supplied label function. Read install state only after personal copies
 /// are exhausted and only if there is no explicit path. A supplier error describes an
-/// unusable Thalamus copy.
-pub async fn select<'list, G>(
+/// unusable Thalamus copy. The probe future owns any candidate path it needs across an await.
+pub async fn select<'list, G, P: Future<Output = Result<String, String>>>(
     request: SelectionRequest<'_>,
     selected_private: impl FnOnce() -> Result<Option<PrivateCandidate<G>>, String>,
-    mut probe: impl AsyncFnMut(&Path) -> Result<String, String>,
-    label: impl FnMut(Harness, &str) -> Label<'list>,
+    mut probe: impl FnMut(&Path) -> P,
+    mut label: impl FnMut(Harness, &str) -> Label<'list>,
 ) -> Selection<'list, G> {
     let harness = Harness::from(request.harness);
-    let mut label = label;
-    let mut probe_path = async |source, path: PathBuf, guard| {
-        let version = probe(&path).await.map_err(|reason| Failure {
-            source,
-            path: Some(path.clone()),
-            kind: FailureKind::Failed(reason),
-        })?;
-        let label = label(harness, &version);
-        if let Label::KnownBroken { reason } = label {
-            return Err(Failure {
-                source,
-                path: Some(path),
-                kind: FailureKind::KnownBroken { version, reason },
-            });
-        }
-        Ok(Selected {
-            source,
-            path,
-            version,
-            label,
-            guard,
-        })
-    };
-
     let managed = ManagedPaths::new(request.data_root);
     if let Some(path) = request.explicit {
         let source = Source::Config;
         let result = match external_file(&managed, source, path) {
-            Ok(true) => probe_path(source, path.into(), None).await,
+            Ok(true) => {
+                probe_path(source, path.into(), None, probe(path), harness, &mut label).await
+            }
             Ok(false) => unreachable!("an explicit path is never skipped"),
             Err(reason) => Err(failed(source, Some(path.into()), reason)),
         };
@@ -211,7 +191,10 @@ pub async fn select<'list, G>(
     for path in request.paths.candidates(request.harness) {
         let source = Source::Person;
         let result = match external_file(&managed, source, &path) {
-            Ok(true) => probe_path(source, path, None).await,
+            Ok(true) => {
+                let probing = probe(&path);
+                probe_path(source, path, None, probing, harness, &mut label).await
+            }
             Ok(false) => continue,
             Err(reason) => Err(failed(source, Some(path), reason)),
         };
@@ -246,7 +229,10 @@ pub async fn select<'list, G>(
                 ))
             } else {
                 match private_entry(request.data_root, harness, &version, &entry) {
-                    Ok(()) => probe_path(source, path, guard).await,
+                    Ok(()) => {
+                        let probing = probe(&path);
+                        probe_path(source, path, guard, probing, harness, &mut label).await
+                    }
                     Err(reason) => Err(failed(source, Some(path), reason)),
                 }
             }
@@ -256,6 +242,36 @@ pub async fn select<'list, G>(
         Ok(copy) => Selection::Ready(copy),
         Err(failure) => Selection::Broken(first_failure.unwrap_or(failure)),
     }
+}
+
+async fn probe_path<'list, G>(
+    source: Source,
+    path: PathBuf,
+    guard: Option<G>,
+    probing: impl Future<Output = Result<String, String>>,
+    harness: Harness,
+    label: &mut impl FnMut(Harness, &str) -> Label<'list>,
+) -> Result<Selected<'list, G>, Failure<'list>> {
+    let version = probing.await.map_err(|reason| Failure {
+        source,
+        path: Some(path.clone()),
+        kind: FailureKind::Failed(reason),
+    })?;
+    let label = label(harness, &version);
+    if let Label::KnownBroken { reason } = label {
+        return Err(Failure {
+            source,
+            path: Some(path),
+            kind: FailureKind::KnownBroken { version, reason },
+        });
+    }
+    Ok(Selected {
+        source,
+        path,
+        version,
+        label,
+        guard,
+    })
 }
 
 fn failed(source: Source, path: Option<PathBuf>, reason: String) -> Failure<'static> {
@@ -422,7 +438,7 @@ fn check_private_type(
 mod tests {
     use std::{
         cell::{Cell, RefCell},
-        future::{pending, poll_fn, Future},
+        future::{pending, poll_fn, ready, Future, Ready},
         os::unix::fs::symlink,
         task::Poll,
     };
@@ -456,6 +472,10 @@ mod tests {
 
     fn absent() -> Result<Option<PrivateCandidate<()>>, String> {
         Ok(None)
+    }
+
+    fn never(path: &Path) -> Ready<Result<String, String>> {
+        panic!("must never probe {}", path.display());
     }
 
     fn label(_: Harness, version: &str) -> Label<'static> {
@@ -554,13 +574,13 @@ mod tests {
             || -> Result<Option<PrivateCandidate<()>>, String> {
                 panic!("a usable PATH copy never reads private install state")
             },
-            async |path| {
+            |path| {
                 calls.borrow_mut().push(path.to_owned());
-                if path == first {
+                ready(if path == first {
                     Err("agy failed to start".into())
                 } else {
                     Ok("3.preview".into())
-                }
+                })
             },
             |harness, version| {
                 assert_eq!(harness, Harness::Antigravity);
@@ -605,13 +625,13 @@ mod tests {
                 || -> Result<Option<PrivateCandidate<()>>, String> {
                     panic!("an explicit path never reads install state")
                 },
-                async |path| {
+                |path| {
                     calls.borrow_mut().push(path.to_owned());
-                    if path == broken {
+                    ready(if path == broken {
                         Err("explicit probe deadline".into())
                     } else {
                         Ok("1".into())
-                    }
+                    })
                 },
                 label,
             )
@@ -647,9 +667,9 @@ mod tests {
             || -> Result<Option<PrivateCandidate<()>>, String> {
                 panic!("an explicit path never reads install state")
             },
-            async |path| {
+            |path| {
                 assert_eq!(path, explicit);
-                Ok(GOOD.into())
+                ready(Ok(GOOD.into()))
             },
             label,
         )
@@ -681,13 +701,13 @@ mod tests {
                 private_read.set(true);
                 Err("install_state_damaged: record is unreadable".into())
             },
-            async |path| {
+            |path| {
                 calls.borrow_mut().push(path.to_owned());
-                if path == first {
+                ready(if path == first {
                     Ok("1".into())
                 } else {
                     Err("second probe failed".into())
-                }
+                })
             },
             label,
         )
@@ -713,7 +733,6 @@ mod tests {
         let dirs = [temp.path().join("empty"), temp.path().join("missing")];
         let entry = dirs[0].join(CLAUDE);
         fs::create_dir_all(&entry).unwrap();
-        let never = async |_: &Path| panic!("no candidate should be probed");
         let found = select(request(temp.path(), &dirs), absent, never, label).await;
         assert_eq!(found.error_code(), Some("harness_not_installed"));
 
@@ -762,7 +781,6 @@ mod tests {
                 guard: None,
             }))
         };
-        let never = async |path: &Path| panic!("must never probe {}", path.display());
         let found = select(request(&root, &dirs), absent, never, label).await;
         assert_eq!(found, Selection::NotInstalled);
         let found = select(request(&root, &dirs), private_record, never, label).await;
@@ -807,7 +825,6 @@ mod tests {
         let outside_bin = file(&outside, CLAUDE);
         fs::create_dir(&root).unwrap();
         let full = root.join("harnesses/claude-code/3.4.5/package");
-        let never = async |path: &Path| panic!("unsafe path probed: {}", path.display());
 
         for dir in [
             root.join("harnesses"),
@@ -868,9 +885,9 @@ mod tests {
             || -> Result<Option<PrivateCandidate<()>>, String> {
                 panic!("the independent PATH winner must bypass private state")
             },
-            async |path| {
+            |path| {
                 assert_eq!(path, outside_bin);
-                Ok(GOOD.into())
+                ready(Ok(GOOD.into()))
             },
             label,
         )
@@ -920,8 +937,8 @@ mod tests {
                 ..request(root, &dirs)
             },
             || Ok(Some(private(Some(pin(&pinned))))),
-            async |path| {
-                if path == person {
+            |path| {
+                ready(if path == person {
                     assert!(
                         !pinned.get(),
                         "private pin should be taken only when reached"
@@ -931,7 +948,7 @@ mod tests {
                     assert_eq!(path, installed);
                     assert!(pinned.get(), "private probe requires the pin");
                     Ok(GOOD.into())
-                }
+                })
             },
             label,
         )
@@ -956,9 +973,9 @@ mod tests {
         let found = select(
             request(root, &[]),
             record,
-            async |path| {
+            |path| {
                 assert_eq!(path, installed);
-                Ok(GOOD.into())
+                ready(Ok(GOOD.into()))
             },
             label,
         )
@@ -978,7 +995,7 @@ mod tests {
                 ..request(root, &[])
             },
             record,
-            async |_| panic!("private launch probed without a pin"),
+            |_| async { panic!("private launch probed without a pin") },
             label,
         )
         .await;
@@ -999,14 +1016,14 @@ mod tests {
             ..request(root, &[])
         };
         let record = || Ok(Some(private(Some(pin(&pinned)))));
-        let found = select(launch(), record, async |_| Ok("1".into()), label).await;
+        let found = select(launch(), record, |_| ready(Ok("1".into())), label).await;
         let Selection::Broken(failure) = found else {
             panic!("known broken private copy: {found:?}")
         };
         assert_eq!(failure.reason(), "version 1 cannot resume");
         assert!(!pinned.get());
 
-        let mut selection = Box::pin(select(launch(), record, async |_| pending().await, label));
+        let mut selection = Box::pin(select(launch(), record, |_| pending(), label));
         poll_fn(|cx| {
             assert!(selection.as_mut().poll(cx).is_pending());
             assert!(pinned.get(), "the pin must be held during a pending probe");

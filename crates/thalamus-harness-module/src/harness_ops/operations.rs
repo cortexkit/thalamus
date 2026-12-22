@@ -2,7 +2,7 @@ use std::{cmp::Ordering, path::Path};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use super::{CurrentList, SearchEnvironment, State, StatusReader, StatusRow, StatusRows};
+use super::{CurrentList, State, StatusReader, StatusRow, StatusRows};
 use crate::{
     config::HarnessPaths,
     harness_discovery::{DiscoverableHarness, SearchPaths, SelectionMode},
@@ -54,7 +54,7 @@ impl StatusReader {
 
     /// Handle `harness.install` after admission and confirmation.
     pub async fn install(&self, params: &[u8]) -> Result<Reply<StatusRow>, Refusal> {
-        self.install_with(params, &SearchEnvironment::read().paths())
+        self.install_with(params, &self.search_environment().paths())
             .await
     }
 
@@ -165,15 +165,18 @@ impl StatusReader {
     }
 
     /// Fast, side-effect-free check before asking the operator to confirm a remove.
-    pub fn check_remove(&self, params: &[u8]) -> Result<(), Refusal> {
+    pub fn check_remove(&self, params: &[u8]) -> Result<DiscoverableHarness, Refusal> {
         let harness = decode_mutation(params)?;
-        self.store.check_remove_busy(harness).map_err(store_refusal)
+        self.store
+            .check_remove_busy(harness)
+            .map_err(store_refusal)?;
+        Ok(harness)
     }
 
     /// Handle `harness.remove` after admission and confirmation. The store checks job
     /// activity, pins and paths again before removing any recorded version.
     pub async fn remove(&self, params: &[u8]) -> Result<Reply<StatusRow>, Refusal> {
-        self.remove_with(params, &SearchEnvironment::read().paths())
+        self.remove_with(params, &self.search_environment().paths())
             .await
     }
 
