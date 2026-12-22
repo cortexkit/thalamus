@@ -166,9 +166,7 @@ impl Runner {
                     omit_abort: None,
                 });
                 tx.put_run_state(owner, &run)?;
-                Ok(Some(
-                    json!({"result":{"outcome":"completed","result":result},"run_over":true}),
-                ))
+                Ok(Some(super::submit_reply(&json!(result))))
             })
             .map_err(|_| "store_busy")?;
         Ok(answer.unwrap_or_else(|| json!({"accepted":false,"reason":"unmatched_call_key"})))
@@ -205,7 +203,7 @@ impl RunRecord {
             .structured_request
             .as_ref()?
             .result(Produced::Submit(accepted.value.clone()), Vec::new());
-        Some(json!({"result":{"outcome":"completed","result":result},"run_over":true}))
+        Some(super::submit_reply(&json!(result)))
     }
 
     /// Called at run end, when every observed attempt is final. The journal orders

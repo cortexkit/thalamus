@@ -271,9 +271,7 @@ impl Runner {
                     .as_ref()
                     .and_then(|r| r.calls.iter().find(|c| c.name == SUBMIT_RESULT_TOOL));
                 if counted.is_some_and(|c| c.call_key.as_deref() == Some(key)) {
-                    return Ok(Some(
-                        json!({"result":{"outcome":"completed","result":run.structured_output},"run_over":true}),
-                    ));
+                    return Ok(Some(super::submit_reply(&json!(run.structured_output))));
                 }
                 return Ok(Some(
                     json!({"accepted":false,"reason":SKIPPED,"run_over":true}),
@@ -294,7 +292,7 @@ impl Runner {
             return Ok(None);
         }
         let result = frozen.result(Produced::Submit(value["args"].clone()), vec![]);
-        let reply = json!({"result":{"outcome":"completed","result":result},"run_over":true});
+        let reply = super::submit_reply(&json!(result));
         submitted.insert(
             run_key,
             Submission {

@@ -147,6 +147,19 @@ pub(super) fn raw_final_text(frozen: &Map<String, Value>) -> bool {
     })
 }
 
+/// The answer to an accepted `submit_result`, which ends its run. It has the shape of a
+/// tool provider's reply, whose `content` is the only part a model is shown: a reply
+/// without it reads as a failed call, and a failed submit doesn't end the run.
+pub(super) fn submit_reply(result: &Value) -> Value {
+    json!({
+        "result": {
+            "outcome": "completed",
+            "result": {"content": [{"type": "text", "text": result.to_string()}]},
+        },
+        "run_over": true,
+    })
+}
+
 /// The `submit_result` definition the host registers for a `submit_tool` session: the
 /// native-tool catalog's shape, with the caller's schema as the input schema.
 pub(super) fn submit_tool(request: &StructuredOutput) -> Option<Value> {

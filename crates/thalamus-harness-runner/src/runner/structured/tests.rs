@@ -15,6 +15,15 @@ fn send(id: &str, member: Value) -> Value {
     json!({"prompt":"result please","send_id":id,"structured_output":member})
 }
 
+/// The result an accepted submit's answer shows the model. Read through the projection a
+/// host gets, so an answer that a model would see as a failed call fails here.
+fn shown(answer: &Value) -> Value {
+    let reply = crate::tool_result::for_host(answer.clone());
+    let reply = &reply["result"]["result"];
+    assert_ne!(reply["isError"], true, "{answer}");
+    serde_json::from_str(reply["content"][0]["text"].as_str().expect("text")).unwrap()
+}
+
 /// Both implemented hosts advertise their streamed submit lane in test builds.
 #[tokio::test]
 async fn implemented_hosts_declare_structured_output_and_streamed_siblings() {
@@ -131,7 +140,7 @@ async fn ordered_submit_gates_by_emission_order_even_when_calls_arrive_out_of_or
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(answer["result"]["result"]["value"], json!({"n":5}));
+    assert_eq!(shown(&answer)["value"], json!({"n":5}));
 
     let before = json!({"tool":"echo","call_key":"reply/before","args":{"text":"kept"}});
     assert!(f
@@ -406,7 +415,7 @@ async fn a_stored_submit_retry_resolves_to_its_original_run_after_the_next_run_s
         .unwrap()
         .unwrap();
     assert_eq!(reply["run_over"], true);
-    assert_eq!(reply["result"]["result"]["value"], json!({"n":3}));
+    assert_eq!(shown(&reply)["value"], json!({"n":3}));
     assert!(f.runner.is_committed_submit(&reference, mid, id));
     assert!(!f.runner.is_committed_submit(&reference, mid, "skipped"));
     assert!(!f.runner.is_committed_submit(&reference, "missing", id));
@@ -436,7 +445,7 @@ async fn counted_submit_skips_later_calls_and_restart_reconstructs_atomic_end() 
         .unwrap()
         .unwrap();
     assert_eq!(answer["run_over"], true);
-    assert_eq!(answer["result"]["result"]["validation"], "passed");
+    assert_eq!(shown(&answer)["validation"], "passed");
     assert_eq!(
         f.runner
             .structured_tool_call(&reference, &call)

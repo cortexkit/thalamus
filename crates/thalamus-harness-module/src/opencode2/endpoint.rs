@@ -3943,8 +3943,9 @@ mod tests {
         assert_eq!(early["reason"], NOT_EXECUTED_AT_STEP_LIMIT, "{early}");
         let (_, submit) = execute("submit", "submit_result").await;
         assert_eq!(submit["run_over"], true, "{submit}");
-        assert_eq!(
-            submit["result"]["result"]["validation"], "passed",
+        let shown = submit["result"]["result"]["content"][0]["text"].as_str();
+        assert!(
+            shown.is_some_and(|text| text.contains(r#""validation":"passed""#)),
             "{submit}"
         );
         let (_, later) = execute("later", "bash").await;
@@ -3987,8 +3988,9 @@ mod tests {
         let (status, submit) = execute("submit", "submit_result", first.clone()).await;
         assert_eq!(status, StatusCode::OK, "{submit}");
         assert_eq!(submit["run_over"], true, "{submit}");
-        assert_eq!(
-            submit["result"]["result"]["validation"], "passed",
+        let shown = submit["result"]["result"]["content"][0]["text"].as_str();
+        assert!(
+            shown.is_some_and(|text| text.contains(r#""validation":"passed""#)),
             "{submit}"
         );
 
