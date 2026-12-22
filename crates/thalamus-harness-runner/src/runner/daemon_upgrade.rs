@@ -34,7 +34,7 @@ pub struct Upgrade {
 }
 
 impl Upgrade {
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, test, feature = "test-support"))]
     pub fn raise(&self) {
         self.state.send_if_modified(|state| {
             if state.reconnecting {
@@ -46,7 +46,7 @@ impl Upgrade {
         });
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, test, feature = "test-support"))]
     pub fn clear(&self) {
         self.state.send_modify(|state| state.reconnecting = false);
     }
