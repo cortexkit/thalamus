@@ -699,6 +699,22 @@ async fn artifact_staging_header_deadline_keeps_progress_at_zero_and_cleans_up()
     let _clock = ClockGuard::new();
     let rig = Rig::new();
     rig.old_selection();
+
+    let (mut socket, mut progress, pending) = stalled(&rig).await;
+    time::advance(Duration::from_secs(29)).await;
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+        .await
+        .unwrap();
+    progress
+        .wait_for(|p| p.total_bytes == Some(100))
+        .await
+        .expect("headers at 29 seconds must still be accepted");
+    assert_eq!(progress.borrow().received_bytes, 0);
+    drop(socket);
+    fail(pending.await.unwrap(), "cannot read artifact body");
+    rig.assert_unchanged();
+
     let (_socket, progress, pending) = stalled(&rig).await;
     assert_eq!(*progress.borrow(), DownloadProgress::default());
     time::advance(Duration::from_secs(29)).await;
