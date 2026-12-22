@@ -205,6 +205,18 @@ impl Upstream {
     }
 }
 
+/// Proof that the model catalog's trust state was checked for one send. [`Sender::send`]
+/// takes it by value, so a retry has to be checked again.
+pub(super) struct Cleared(());
+
+/// Check that a model request built from `held` may go out now.
+pub(super) async fn clear(
+    sessions: &dyn super::GatewaySessions,
+    held: &crate::catalog_trust::Held,
+) -> Result<Cleared, crate::catalog_trust::TrustRefusal> {
+    sessions.check_catalog(held).await.map(|()| Cleared(()))
+}
+
 /// Sends requests to the [`Upstream`].
 pub(super) struct Sender {
     base: Uri,
@@ -263,6 +275,7 @@ impl Sender {
     /// Send one request and wait for the response headers.
     pub(super) async fn send(
         &self,
+        _cleared: Cleared,
         upstream: &Upstream,
         path_and_query: &str,
         headers: HeaderMap,

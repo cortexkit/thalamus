@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog_trust::{Held, TrustRefusal};
 use crate::claude_code::gateway::{
     credential::Account,
     tests::{provider, FakeVault, Reply, ONE},
@@ -78,10 +79,21 @@ struct Sessions {
     reports: Mutex<Vec<Value>>,
     billed: Mutex<Vec<Value>>,
     billed_runs: Mutex<Vec<Option<String>>>,
+    /// The trust id the model catalog is read under now; without one, nothing is checked.
+    catalog: Mutex<Option<String>>,
 }
 
 #[async_trait]
 impl GatewaySessions for Sessions {
+    async fn check_catalog(&self, held: &Held) -> Result<(), TrustRefusal> {
+        let current = self.catalog.lock().unwrap().clone();
+        if current.is_none() || *held == Held::Data(current) {
+            Ok(())
+        } else {
+            Err(TrustRefusal::Changed)
+        }
+    }
+
     fn session(&self, _claude_session_id: &str) -> Option<HostedSession> {
         None
     }
@@ -585,4 +597,29 @@ fn a_saved_state_others_can_read_is_refused() {
     assert!(record::load(&file).is_ok());
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(record::load(&file).is_err());
+}
+
+/// A warm resends a request of the session, so it goes out only in the trust period that
+/// request's run was in, also for a warming a restart resumed from its saved state.
+#[tokio::test]
+async fn a_warm_from_another_trust_period_is_not_sent() {
+    let rig = rig(KeepWarm::Auto).await;
+    let request = Arc::try_unwrap(request())
+        .ok()
+        .unwrap()
+        .with_catalog(Held::Data(Some("before".into())));
+    rig.warmer.real(SESSION, Arc::new(request), &read_cache());
+    let armed = rig.clock_of().unwrap();
+    let dir = rig.folder.path().join(SESSION);
+    let kept = rig.warmer.targets.lock().unwrap()[SESSION].request.clone();
+    record::save(&dir, SESSION, &kept, &armed).unwrap();
+    let (_, saved, _) = record::load(&dir.join(record::FILE)).unwrap();
+    assert_eq!(saved.catalog, Held::Data(Some("before".into())));
+
+    rig.clock.store(armed.due(), Ordering::SeqCst);
+    *rig.sessions.catalog.lock().unwrap() = Some("after".into());
+    rig.fire().await;
+    assert!(rig.provider.received.lock().unwrap().is_empty());
+    assert!(rig.sessions.billed.lock().unwrap().is_empty());
+    assert!(rig.clock_of().is_none(), "the warming goes on");
 }

@@ -26,6 +26,28 @@ struct Services {
     /// What routing answers instead of an account, when set.
     routing_refusal: Mutex<Option<Refusal>>,
     rows: Mutex<Vec<Row>>,
+    /// How many more sends the catalog's trust state allows; without one, every send.
+    catalog_allows: Mutex<Option<usize>>,
+}
+
+#[async_trait]
+impl CatalogCheck for Services {
+    async fn check(&self, _session: &Session) -> Result<(), Refusal> {
+        use crate::catalog_trust::TrustRefusal::Withdrawn;
+        match self.catalog_allows.lock().unwrap().as_mut() {
+            None => Ok(()),
+            Some(0) => Err(Refusal::new(
+                StatusCode::BAD_REQUEST,
+                services::CATALOG_WITHDRAWN,
+                Withdrawn.message(),
+            )
+            .ending_run(Withdrawn.run_error())),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -307,7 +329,8 @@ fn deps(
         routing: services.clone(),
         vault: services.clone(),
         spend: services.clone(),
-        payer: services,
+        payer: services.clone(),
+        catalog: services,
     }
 }
 
@@ -997,4 +1020,34 @@ async fn render_sees_all_classes_and_a_spend_pause_stops_only_planner_attempts()
     assert!(rows
         .iter()
         .all(|row| row.admission_id.as_deref() == Some("run-spend-admission")));
+}
+
+/// A run whose model catalog is withdrawn sends nothing more: not its first request, and
+/// not a retry the gateway makes itself. The run ends with that code, no request of it is
+/// billed for what wasn't sent, and the agent asking again gets the same answer.
+#[tokio::test]
+async fn a_withdrawn_catalog_stops_the_first_send_and_a_retry() {
+    for already_sent in [0, 1] {
+        let replies = vec![
+            error(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMIT_EXCEEDED"),
+            success(),
+        ];
+        let fixture = Fixture::new(replies, IdentityRender).await;
+        *fixture.services.catalog_allows.lock().unwrap() = Some(already_sent);
+        for _ in 0..2 {
+            let (status, body) = fixture.generate(planner()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["status"], "CATALOG_WITHDRAWN");
+        }
+        assert_eq!(fixture.upstream.seen.lock().unwrap().len(), already_sent);
+        assert_eq!(fixture.services.rows.lock().unwrap().len(), already_sent);
+        let terminal = fixture.terminal.borrow();
+        let terminal = terminal.as_ref().expect("the run's turn was not ended");
+        assert_eq!(terminal.provider_code, "catalog_withdrawn");
+        assert_eq!(
+            terminal.message,
+            "The model list this agent was started with is no longer trusted, so nothing was sent."
+        );
+    }
 }

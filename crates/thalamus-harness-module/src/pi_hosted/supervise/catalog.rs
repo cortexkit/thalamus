@@ -135,7 +135,10 @@ pub(super) async fn watch(
         if refresh && selected.is_none() && *stop.borrow() == Halt::Run {
             let result = match &inputs.0 {
                 Err(error) => Err(error.clone()),
-                Ok(_) => one_shot(&settings, &hosted, paths.clone(), &mut stop).await,
+                Ok(_) => match settings.compat.launch_catalog().await {
+                    Err(why) => Err(why.to_string()),
+                    Ok(_) => one_shot(&settings, &hosted, paths.clone(), &mut stop).await,
+                },
             };
             if settings.compat.model_paths() != paths {
                 continue;
@@ -461,6 +464,7 @@ mod tests {
         let facts = Paths {
             facts: layout.data.join("facts.json"),
             models: Some(layout.data.join("models.json")),
+            trust_id: None,
         };
         settings.compat.update_model_paths(
             &layout.data,

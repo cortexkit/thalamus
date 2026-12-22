@@ -643,6 +643,28 @@ fn hosted_launch(settings: &Settings) -> (HostedHeadsConfig, Option<crate::model
     (hosted, paths)
 }
 
+/// What a Pi started now runs with, checked against the model catalog's trust state.
+async fn launch_config(
+    settings: &Settings,
+) -> Result<
+    (
+        HostedHeadsConfig,
+        crate::holder_launch::compat::LaunchCatalog,
+    ),
+    String,
+> {
+    let catalog = settings
+        .compat
+        .launch_catalog()
+        .await
+        .map_err(|why| format!("{}: {why}", why.code()))?;
+    let mut hosted = settings.hosted.clone();
+    if let Some(paths) = &catalog.paths {
+        paths.apply(&mut hosted.env);
+    }
+    Ok((hosted, catalog))
+}
+
 pub(super) fn program_revision(hosted: &HostedHeadsConfig, home: &Path) -> Result<String, String> {
     let mut facts = program_facts(hosted, home)?;
     for key in [crate::model_facts::MARKER, crate::model_facts::MODELS_PATH] {
@@ -1166,7 +1188,7 @@ async fn watch_run(
             && *stop.borrow() == Halt::Run
             && (ready || !nudge.update.launched)
         {
-            if let Some(outcome) = nudge.update.outcome(nudge.rpc) {
+            if let Some(outcome) = nudge.update.outcome(nudge.rpc, &attached.record) {
                 return outcome;
             }
         }
@@ -1318,7 +1340,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         hook(HookPoint::Launch(record.name.clone()))?;
     }
     let token = launch_token();
-    let (hosted, model_paths) = hosted_launch(settings);
+    let (hosted, catalog) = launch_config(settings).await?;
     let launch = launch_with(record, settings, &hosted, &token)?;
     let held = host::prepare_held_head(launch)
         .await
@@ -1333,12 +1355,14 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         &settings.data,
         settings.commit.as_deref(),
     )?;
+    let mut env: std::collections::BTreeMap<_, _> = held.env.into_iter().collect();
+    catalog.apply_trust(&mut env);
     let spec = thalamus_holder::LaunchSpec {
         host_id: host_id(&record.name),
         kind: "pi".into(),
         program: held.executable,
         args: held.arguments,
-        env: held.env.into_iter().collect(),
+        env,
         env_clear: true,
         cwd: Some(held.working_dir),
         launch_digest: digests.launch,
@@ -1370,7 +1394,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
             limit: held.stderr_limit,
         }),
     };
-    let found = spawn_holder(settings, &hosted, &spec, model_paths).await?;
+    let found = spawn_holder(settings, &hosted, &spec, catalog.paths).await?;
     settings
         .host
         .recovering_pi(&hash, held.session_file.clone());

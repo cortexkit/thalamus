@@ -170,14 +170,16 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
     }
 
     /// One request to each host in turn until one answers below 500. Returns the last
-    /// answer, or `None` when no host could be reached.
+    /// answer, or `None` when no host could be reached. `catalog` is asked before each host
+    /// when the request is one to the model; a read of the login's model list has none.
     async fn post(
         &self,
         path: &str,
         user_agent: &HeaderValue,
         token: &HeaderValue,
         body: &Bytes,
-    ) -> Option<Response<Incoming>> {
+        catalog: Option<&super::CatalogGate<'_>>,
+    ) -> Result<Option<Response<Incoming>>, Refusal> {
         let mut answer = None;
         for host in &self.hosts {
             let authority = host.authority().expect("hosts have an authority").as_str();
@@ -196,15 +198,18 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
                 .header(ACCEPT_ENCODING, "gzip")
                 .body(Full::new(body.clone()))
                 .expect("a valid upstream request");
+            if let Some(catalog) = catalog {
+                catalog.clear().await?;
+            }
             match tokio::time::timeout(generate::UPSTREAM_TIMEOUT, self.client.request(request))
                 .await
             {
                 Ok(Ok(response)) if response.status().is_server_error() => answer = Some(response),
-                Ok(Ok(response)) => return Some(response),
+                Ok(Ok(response)) => return Ok(Some(response)),
                 Ok(Err(_)) | Err(_) => {}
             }
         }
-        answer
+        Ok(answer)
     }
 
     /// The model enum Google names `route_id` by for this login, read from the login's
@@ -229,15 +234,31 @@ impl<C: Connect + Clone + Send + Sync + 'static> NativeForward<C> {
         }
         let with_project = json!({"project": call.project}).to_string();
         let mut response = self
-            .post(MODELS_PATH, user_agent, token, &Bytes::from(with_project))
+            .post(
+                MODELS_PATH,
+                user_agent,
+                token,
+                &Bytes::from(with_project),
+                None,
+            )
             .await
+            .ok()
+            .flatten()
             .ok_or_else(|| Box::new(unavailable()))?;
         // The agent's client asks once more without the project when Google refuses the
         // read with one.
         if response.status() == StatusCode::FORBIDDEN && !call.project.is_empty() {
             response = self
-                .post(MODELS_PATH, user_agent, token, &Bytes::from_static(b"{}"))
+                .post(
+                    MODELS_PATH,
+                    user_agent,
+                    token,
+                    &Bytes::from_static(b"{}"),
+                    None,
+                )
                 .await
+                .ok()
+                .flatten()
                 .ok_or_else(|| Box::new(unavailable()))?;
         }
         if !response.status().is_success() {
@@ -293,8 +314,14 @@ impl<C: Connect + Clone + Send + Sync + 'static> Forward for NativeForward<C> {
             self.step(&call),
         )?;
         let response = self
-            .post(GENERATE_PATH, &user_agent, &token, &Bytes::from(body))
-            .await
+            .post(
+                GENERATE_PATH,
+                &user_agent,
+                &token,
+                &Bytes::from(body),
+                Some(&call.catalog),
+            )
+            .await?
             .ok_or_else(generate::upstream_unavailable)?;
         Ok(decoded(response))
     }

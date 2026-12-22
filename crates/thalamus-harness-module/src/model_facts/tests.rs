@@ -401,7 +401,8 @@ fn cache_keeps_the_newest_pair_and_grants_seven_days_after_supersession() {
     snapshot.facts.catalog_version += 1;
     snapshot.facts.sign_ins.clear();
     let newest = cache::publish(&dir, &snapshot, Some(&models), Some(&old)).unwrap();
-    assert_eq!(cached(scratch.path()), Some(newest.clone()));
+    let trust = crate::catalog_trust::Checker::open(scratch.path());
+    assert_eq!(cached(scratch.path(), &trust), Some(newest.clone()));
     let then = SystemTime::now();
     cache::prune(
         scratch.path(),
@@ -441,9 +442,19 @@ fn cache_keeps_the_newest_pair_and_grants_seven_days_after_supersession() {
 }
 
 pub(crate) fn publish_test_version(root: &Path, version: i64, with_models: bool) -> Paths {
+    publish_trusted_version(root, version, with_models, None)
+}
+
+pub(crate) fn publish_trusted_version(
+    root: &Path,
+    version: i64,
+    with_models: bool,
+    trust_id: Option<&str>,
+) -> Paths {
     let dir = cache::prepare(&cache::folder(root)).unwrap();
     let mut snapshot = fixture();
     snapshot.facts.catalog_version = version;
+    snapshot.facts.trust_id = trust_id.map(str::to_owned);
     let models = with_models.then(base);
     cache::publish(&dir, &snapshot, models.as_ref(), None).unwrap()
 }
@@ -455,6 +466,13 @@ pub(crate) fn assert_process_paths(pid: u32, paths: &Paths) {
         env.split(|byte| *byte == 0)
             .find_map(|entry| entry.strip_prefix(format!("{key}=").as_bytes()))
     };
+    assert_eq!(
+        get(crate::catalog_trust::ID_ENV),
+        paths.trust_id.as_ref().map(String::as_bytes)
+    );
+    if paths.trust_id.is_some() {
+        assert!(get(crate::catalog_trust::FILE_ENV).is_some());
+    }
     assert_eq!(
         get(MARKER),
         Some(paths.facts.as_os_str().as_encoded_bytes())
@@ -602,4 +620,22 @@ fn an_alias_routes_own_default_wins_over_the_vendor_default() {
         .as_array()
         .unwrap()
         .contains(&json!("route.reasoning_default")));
+}
+
+/// Facts of the trusted catalog are chosen over newer ones from another period. Without
+/// any, the newest of all is named, for its launch to be refused or read again.
+#[test]
+fn saved_facts_are_chosen_by_trust_before_version() {
+    use crate::catalog_trust::tests::{verified, write_trust};
+    let (current, other) = ("b".repeat(32), "a".repeat(32));
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let older = publish_trusted_version(root, 42, true, Some(&current));
+    let newer = publish_trusted_version(root, 43, true, Some(&other));
+    let chosen = || cached(root, &crate::catalog_trust::Checker::open(root));
+    assert_eq!(chosen(), Some(newer.clone()));
+    write_trust(root, &verified(&current));
+    assert_eq!(chosen(), Some(older));
+    write_trust(root, &verified(&"c".repeat(32)));
+    assert_eq!(chosen(), Some(newer));
 }

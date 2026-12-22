@@ -1187,6 +1187,25 @@ pub trait Host: std::any::Any + Send + Sync {
     fn unavailable_cause(&self, _key: &str, _session: &SessionId) -> Option<&'static str> {
         None
     }
+    /// Why the program that serves the session under `content` can't start a turn now
+    /// because of the model catalog's trust state, or why none could be launched for it.
+    /// Asked under the session's lock on every observation, so it reads local state only.
+    fn catalog_turn(
+        &self,
+        _key: &str,
+        _content: Option<&super::store::harness_content::ContentLocator>,
+    ) -> Option<super::catalog_trust::TrustRefusal> {
+        None
+    }
+    /// Ask Model Catalog for its trust state when nothing on this computer tells it.
+    /// Called without the session's lock.
+    async fn ask_catalog(&self) {}
+    /// The trust period a run admitted now belongs to, on a host whose model requests the
+    /// module checks one by one. A host whose program holds the catalog data itself is
+    /// checked as a whole ([`Host::catalog_turn`]) and answers `None`.
+    fn catalog_period(&self) -> Option<super::catalog_trust::Held> {
+        None
+    }
     /// The message and detail of a launch refused by the host. Read only to explain
     /// an undelivered run; it must not start or contact the host.
     fn launch_block(&self) -> Option<(String, Value)> {

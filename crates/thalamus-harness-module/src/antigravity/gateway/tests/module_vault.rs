@@ -125,7 +125,8 @@ async fn fixture(resolver: Arc<FakeResolver>, replies: Vec<Reply>) -> Fixture {
             render: Arc::new(IdentityRender),
             routing: services.clone(),
             spend: services.clone(),
-            payer: services,
+            payer: services.clone(),
+            catalog: services,
         }
     })
     .await

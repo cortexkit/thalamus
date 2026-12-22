@@ -230,6 +230,62 @@ async fn real_hosted_pi_adopts_carried_head_with_older_model_facts() {
     hosted.shutdown().await;
 }
 
+/// A listed Pi whose model catalog is withdrawn is stopped and not started again until the
+/// catalog is trusted under a new id, and then holds the facts read under that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi 1.10.0 in PI_BIN, THALAMUS_TEST_HOLDER_IMAGE, Node and python3"]
+async fn real_hosted_pi_stays_stopped_while_its_model_catalog_is_withdrawn() {
+    use crate::catalog_trust::tests::{recover, verified, withdrawn, write_trust};
+    use crate::model_facts::{held, publish_trusted_version};
+
+    let rig = rig_with_commit("123456789".into()).await;
+    let (first_id, second_id) = ("a".repeat(32), "b".repeat(32));
+    let old = publish_trusted_version(&rig.data, 42, true, Some(&first_id));
+    write_trust(&rig.data, &verified(&first_id));
+    let settings = model_facts_settings(&rig);
+    let (compat, config) = (
+        settings.compat.clone(),
+        settings.compat.source.as_ref().unwrap().config.clone(),
+    );
+    let hosted = start_with(settings);
+    until("the head to attach", 60, &rig.stderr, || {
+        open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    let holders = thalamus_holder::holders_dir(&rig.data);
+    let before = head_holder(&rig.data);
+    let first = before.host.as_ref().unwrap().identity.clone();
+    assert_eq!(held::read(&holders, &before), Some(old.clone()));
+    #[cfg(target_os = "linux")]
+    crate::model_facts::assert_process_paths(first.pid, &old);
+
+    write_trust(&rig.data, &withdrawn());
+    until(
+        "the Pi with withdrawn facts to stop",
+        60,
+        &rig.stderr,
+        || proven_gone(&first),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        identity(&rig, "demo").is_none_or(|pi| proven_gone(&pi)),
+        "a Pi was started while the catalog was withdrawn"
+    );
+
+    let new = recover(&rig.data, &compat, config, 43, &second_id);
+    until("a new Pi to attach", 120, &rig.stderr, || {
+        identity(&rig, "demo").is_some_and(|pi| pi != first && !proven_gone(&pi))
+            && open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    let fresh = head_holder(&rig.data);
+    assert_eq!(held::read(&holders, &fresh), Some(new.clone()));
+    #[cfg(target_os = "linux")]
+    crate::model_facts::assert_process_paths(fresh.host.unwrap().identity.pid, &new);
+    hosted.shutdown().await;
+}
+
 fn model_facts_settings(rig: &Rig) -> Settings {
     use crate::{
         config::{LaunchConfig, PiConfig},
@@ -251,10 +307,11 @@ fn model_facts_settings(rig: &Rig) -> Settings {
         }),
     };
     let mut compat = Compat::this_build();
+    compat.trust = crate::catalog_trust::Checker::open(&settings.data);
     compat.digests = crate::holder_launch::digest::expectations(&source);
     compat.install_model_paths(
         source.clone(),
-        crate::model_facts::cached(&settings.data).unwrap(),
+        crate::model_facts::cached(&settings.data, &compat.trust).unwrap(),
     );
     compat.source = Some(source);
     settings.compat = Arc::new(compat);

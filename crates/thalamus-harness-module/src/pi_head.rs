@@ -468,6 +468,7 @@ pub struct PiHeadHost {
     /// each Pi's holder recorded in its record file.
     held_identities: Mutex<BTreeMap<PathBuf, thalamus_harness::process_identity::ProcessIdentity>>,
     held_keys: Mutex<BTreeMap<String, thalamus_harness::process_identity::ProcessIdentity>>,
+    pub(crate) catalog_trust: crate::catalog_trust::Gate,
     /// Runner key to journal file; adoption verdicts remain on the hosted Pi.
     session_files: Mutex<BTreeMap<String, PathBuf>>,
     intake: Arc<open::intake::Intake>,
@@ -622,6 +623,7 @@ impl PiHeadHost {
             session_generations: Mutex::default(),
             held_identities: Mutex::new(BTreeMap::new()),
             held_keys: Mutex::new(BTreeMap::new()),
+            catalog_trust: Default::default(),
             session_files: Mutex::new(BTreeMap::new()),
             intake: Arc::default(),
             signals: Mutex::new(BTreeMap::new()),
@@ -2723,6 +2725,20 @@ impl Host for PiHeadHost {
     fn steer_joins_only_a_running_turn(&self) -> bool {
         true
     }
+    /// Only what would refuse any Pi. One that runs with catalog data from another trust
+    /// period is drained by its supervisor, which holds its sends as for any other update.
+    fn catalog_turn(
+        &self,
+        _key: &str,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> Option<crate::catalog_trust::TrustRefusal> {
+        self.catalog_trust.turn()
+    }
+
+    async fn ask_catalog(&self) {
+        self.catalog_trust.ask().await;
+    }
+
     fn held_identity(
         &self,
         content: Option<&crate::runner::store::harness_content::ContentLocator>,

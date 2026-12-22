@@ -39,8 +39,8 @@ pub use forward::{Forward, ForwardCall, SyntheticForward};
 pub use history::{HistoryRender, Step as HistoryStep};
 pub use request::{IdentityRender, ModelRequest, Render, RequestClass};
 pub use services::{
-    Account, AccountReport, Compaction, PayerSink, Receipt, ReceiptRead, Routing, SpendGate,
-    StepPlan, Vault, VaultReport,
+    Account, AccountReport, CatalogCheck, CatalogGate, Compaction, PayerSink, Receipt, ReceiptRead,
+    Routing, SpendGate, StepPlan, Vault, VaultReport,
 };
 
 use crate::Error;
@@ -82,6 +82,7 @@ pub struct GatewayDeps {
     pub vault: Arc<dyn Vault>,
     pub spend: Arc<dyn SpendGate>,
     pub payer: Arc<dyn PayerSink>,
+    pub catalog: Arc<dyn CatalogCheck>,
 }
 
 pub struct GatewayHandle {

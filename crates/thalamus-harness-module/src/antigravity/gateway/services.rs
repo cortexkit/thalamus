@@ -73,6 +73,30 @@ pub trait SpendGate: Send + Sync {
     ) -> Result<Option<String>, Refusal>;
 }
 
+/// The code a request is refused with when the model catalog its run started with is no
+/// longer trusted, and when that can't be told. Neither is worth another try.
+pub const CATALOG_WITHDRAWN: &str = "CATALOG_WITHDRAWN";
+pub const CATALOG_UNCHECKED: &str = "CATALOG_UNCHECKED";
+
+#[async_trait]
+pub trait CatalogCheck: Send + Sync {
+    /// Whether a model request of the session's run may go out now. A refusal is recorded
+    /// against the run and carries the error it ends with.
+    async fn check(&self, session: &Session) -> Result<(), Refusal>;
+}
+
+/// [`CatalogCheck`] for the session one request belongs to, asked again before each send.
+pub struct CatalogGate<'a> {
+    pub check: &'a dyn CatalogCheck,
+    pub session: &'a Session,
+}
+
+impl CatalogGate<'_> {
+    pub async fn clear(&self) -> Result<(), Refusal> {
+        self.check.check(self.session).await
+    }
+}
+
 pub trait PayerSink: Send + Sync {
     /// Record a finished, refused or cut physical upstream attempt. The sink must be
     /// callable even when the response is dropped before its first event is read.

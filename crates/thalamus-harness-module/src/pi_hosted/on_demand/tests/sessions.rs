@@ -316,6 +316,10 @@ async fn pi_session_billing_accepts_only_the_staged_import_path() {
 
 impl SessionRig {
     fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(configure: impl FnOnce(&mut Settings)) -> Self {
         crate::holder_launch::image().expect("holder image");
         let layout = Layout::new("demo");
         let (home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
@@ -336,6 +340,7 @@ impl SessionRig {
         let host = open_tests::host(&fixture);
         settings.host = host.clone();
         settings.endpoint = Some(Arc::downgrade(&fixture.endpoint));
+        configure(&mut settings);
         let (halt, halted) = watch::channel(Halt::Run);
         let supervisor = Arc::new(Supervisor::new(
             Arc::new(settings),
@@ -1395,4 +1400,84 @@ async fn refuse_start(model: Value, thinking_response: Option<&str>) -> Refusal 
     assert!(!rig.rpc(&generation, pid).contains("\"type\":\"prompt\""));
     rig.close().await;
     refusal
+}
+
+/// A withdrawn model catalog replaces a Pi without cutting its turn: the turn finishes, no
+/// other starts, and the Pi stops. Nothing is launched until the catalog is trusted again,
+/// and the Pi launched then holds facts of the new trust period.
+#[tokio::test]
+async fn pi_session_is_replaced_after_its_turn_when_its_catalog_is_withdrawn() {
+    use crate::catalog_trust::tests::{recover, verified, withdrawn, write_trust};
+    use crate::{
+        config::LaunchConfig,
+        holder_launch::{compat::Compat, digest},
+        model_facts::{held, publish_trusted_version},
+    };
+
+    let (first_id, second_id) = ("a".repeat(32), "b".repeat(32));
+    let config = Arc::new(LaunchConfig {
+        model_facts_enabled: true,
+        ..Default::default()
+    });
+    let rig = SessionRig::with(|settings| {
+        let root = &settings.data;
+        publish_trusted_version(root, 42, true, Some(&first_id));
+        write_trust(root, &verified(&first_id));
+        let mut compat: Compat = crate::wire::start_compat(root, config.clone());
+        compat.source = Some(digest::source(root, config.clone()));
+        settings.host.catalog_trust.set(compat.trust.clone());
+        settings.compat = Arc::new(compat);
+    });
+    let root = &rig.layout.data;
+    let compat = rig.supervisor.settings.compat.clone();
+    let (first, pid, _) = rig.first_prompt().await;
+    rig.journal_prompt(&first, false).await;
+    rig.supervisor.replace_untrusted().await;
+    let host = &first.request.paths.host_id;
+    assert!(rig.runner.host_drain_deadline(host).is_none());
+
+    write_trust(root, &withdrawn());
+    compat.trust.expire();
+    rig.supervisor.replace_untrusted().await;
+    rig.supervisor.replace_untrusted().await;
+    assert!(rig.runner.host_drain_deadline(host).is_some());
+    assert!(alive(pid), "the withdrawal cut the turn in progress");
+    let refused = async |send_id: &str| {
+        let refusal = rig
+            .send(json!({"send_id":send_id, "prompt":"not now"}), None)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, "host_unavailable", "{refusal:?}");
+        assert_eq!(refusal.detail.unwrap()["host_error"], "catalog_withdrawn");
+    };
+    refused("during").await;
+
+    let run = rig.status("first").await["run_id"].clone();
+    rig.journal_prompt(&first, true).await;
+    let end = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    rig.supervisor.replace_untrusted().await;
+    assert!(!alive(pid), "the Pi with withdrawn facts still runs");
+    assert!(rig.runner.host_drain_deadline(host).is_none());
+    refused("after").await;
+    assert!(rig.supervisor.room.lock().unwrap().slots.is_empty());
+
+    let facts = recover(root, &compat, config, 43, &second_id);
+    let (second, pid, _) = rig
+        .attach_send(
+            rig.send(json!({"send_id":"next", "prompt":"wake"}), None),
+            Some(first.id()),
+        )
+        .await;
+    let holders = thalamus_holder::holders_dir(root);
+    assert_eq!(
+        held::read(&holders, second.holder.get().unwrap()),
+        Some(facts.clone())
+    );
+    #[cfg(target_os = "linux")]
+    crate::model_facts::assert_process_paths(pid, &facts);
+    rig.supervisor.replace_untrusted().await;
+    assert!(alive(pid));
+    rig.close().await;
 }

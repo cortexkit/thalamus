@@ -1,11 +1,13 @@
 //! Cache facts from Fusiform, the model catalog service, and invalidate them together.
 
 use super::{
-    plan_notes::RunStart, Refusal, RunRecord, Runner, SendRecord, SendState, SessionRecord,
+    catalog_trust::{TrustState, CATALOG_WITHDRAWN},
+    plan_notes::RunStart,
+    Refusal, RunRecord, Runner, SendRecord, SendState, SessionRecord,
 };
 use crate::compaction::client::{Error, Transport};
 use cortexkit_role_compaction::media::{MediaCount, MediaKind, MediaLimits, MediaLongEdge};
-use fusiform_protocol::{CatalogGetResponse, StatusResponse};
+use fusiform_protocol::{CatalogGetResponse, CatalogTrust, StatusResponse};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::{
@@ -28,7 +30,8 @@ const REQUEST_BYTES: &str = "limit.request_bytes";
 const IMAGE_BYTES: &str = "limit.image_bytes";
 const IMAGE_FORMATS: &str = "capability.image_formats";
 pub const MODULE: &str = "fusiform";
-const POLL: Duration = Duration::from_secs(15 * 60);
+/// How often the catalog's version and trust state are asked for.
+pub const POLL: Duration = Duration::from_secs(15 * 60);
 const READ_BUDGET: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
 const NO_COVERAGE: &str = "no_coverage";
@@ -37,6 +40,14 @@ pub struct Catalog {
     transport: Arc<dyn Transport>,
     state: Mutex<State>,
     outage: crate::remote_outage::Outage,
+    trust: std::sync::OnceLock<Arc<dyn TrustState>>,
+}
+
+/// What a status answer said that readers of the catalog act on.
+pub struct Status {
+    pub version: i64,
+    /// Absent from a Model Catalog that can't withdraw a catalog.
+    pub trust: Option<CatalogTrust>,
 }
 
 pub enum PlaneRead {
@@ -46,8 +57,9 @@ pub enum PlaneRead {
 
 #[async_trait::async_trait]
 pub trait VersionObserver: Send {
-    /// Called once at startup without a version, then after each successful status poll.
-    async fn check(&mut self, catalog: &Catalog, version: Option<i64>);
+    /// Called at startup and after each status poll, with what it answered. Without an
+    /// answer it is called only at startup.
+    async fn check(&mut self, catalog: &Catalog, status: Option<Status>);
 }
 
 #[derive(Clone, Default)]
@@ -263,6 +275,9 @@ struct ModelRow {
 #[derive(Default)]
 struct State {
     version: Option<i64>,
+    /// The trust id the cached answers were read under. Nothing is cached yet when none
+    /// was recorded.
+    read_under: Option<Option<String>>,
     revision: u64,
     rows: HashMap<String, HashMap<String, ModelRow>>,
     rates: HashMap<String, HashMap<String, Arc<rates::Rates>>>,
@@ -302,6 +317,17 @@ impl State {
     fn clear(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.rates.clear();
+    }
+
+    /// Forget every answer, also the last ones an outage could still serve: they came from
+    /// a catalog that isn't the trusted one any more.
+    fn forget(&mut self) {
+        self.clear();
+        self.read_under = None;
+        for row in self.rows.values_mut().flat_map(HashMap::values_mut) {
+            row.current = None;
+            row.facts = ModelFacts::default();
+        }
     }
 
     fn invalidate(&mut self, version: Option<i64>) {
@@ -348,7 +374,44 @@ impl Catalog {
             transport,
             state: Mutex::new(State::default()),
             outage: Default::default(),
+            trust: Default::default(),
         })
+    }
+
+    /// Serve cached answers, and accept new ones, only while `trust` permits the trust id
+    /// they were read under. Without it, answers are used as they come.
+    pub fn set_trust(&self, trust: Arc<dyn TrustState>) {
+        let _ = self.trust.set(trust);
+    }
+
+    /// The cache, emptied first when the catalog its answers came from is not the trusted
+    /// one any more.
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        let mut state = self.state.lock().unwrap();
+        if let (Some(trust), Some(id)) = (self.trust.get(), &state.read_under) {
+            if !trust.permits(id.as_deref()) {
+                state.forget();
+            }
+        }
+        state
+    }
+
+    /// Take an answer read under `id` into account: `false` when the catalog it came from
+    /// isn't the trusted one, so nothing of it may be used. An answer from another trust
+    /// period than the cached ones replaces them all.
+    fn read_under(&self, state: &mut State, id: Option<&str>) -> bool {
+        if !self.trust.get().is_none_or(|trust| trust.permits(id)) {
+            return false;
+        }
+        if state
+            .read_under
+            .as_ref()
+            .is_some_and(|seen| seen.as_deref() != id)
+        {
+            state.forget();
+        }
+        state.read_under = Some(id.map(str::to_owned));
+        true
     }
 
     pub async fn get(&self, arguments: Value) -> Option<CatalogGetResponse> {
@@ -372,7 +435,47 @@ impl Catalog {
 
     async fn call<T: DeserializeOwned>(&self, name: &str, arguments: Value) -> Option<T> {
         let body = tool_call_body(name, arguments);
-        self.catalog_answer(self.transport.request(body, READ_BUDGET).await.ok())
+        let reply = self
+            .transport
+            .request_with_refusal(body, READ_BUDGET, Some(CATALOG_WITHDRAWN))
+            .await;
+        if matches!(&reply, Err(Error::Refused { code, .. }) if code == CATALOG_WITHDRAWN) {
+            self.outage.observe("Fusiform", true);
+            self.withdrawn().await;
+            return None;
+        }
+        self.catalog_answer(reply.ok())
+    }
+
+    /// A read was refused because the catalog is withdrawn. The refusal reaches this
+    /// client without its trust object, so ask for that; the refusal alone counts when
+    /// there is no answer.
+    async fn withdrawn(&self) {
+        let Some(trust) = self.trust.get() else {
+            return;
+        };
+        if self.status().await.is_none() {
+            trust.refused_as_withdrawn();
+        }
+    }
+
+    /// Ask for the catalog's version and trust state, and pass the trust state on.
+    pub async fn status(&self) -> Option<Status> {
+        let asked = Instant::now();
+        let body = tool_call_body("catalog.status", json!({"polls":1}));
+        let status: Option<StatusResponse> =
+            self.catalog_answer(self.transport.request(body, READ_BUDGET).await.ok());
+        let status = status.map(|status| Status {
+            version: status.catalog_version,
+            trust: status.trust.map(|status| status.trust),
+        });
+        if let Some(trust) = self.trust.get() {
+            match &status {
+                Some(status) => trust.status_answered(asked, status.trust.as_ref()),
+                None => trust.status_unanswered(),
+            }
+        }
+        status
     }
 
     fn catalog_answer<T: DeserializeOwned>(&self, reply: Option<Vec<u8>>) -> Option<T> {
@@ -382,13 +485,13 @@ impl Catalog {
     }
 
     pub(super) fn cached(&self, provider: &str, model: &str) -> Option<bool> {
-        let state = self.state.lock().unwrap();
+        let state = self.state();
         let row = state.row(catalog_provider(provider, model), model)?;
         (row.current == Some(state.revision)).then_some(row.facts.effort_change_cache)
     }
 
     fn cached_facts(&self, provider: &str, model: &str) -> Option<ModelFacts> {
-        let state = self.state.lock().unwrap();
+        let state = self.state();
         let row = state.row(catalog_provider(provider, model), model)?;
         (row.current == Some(state.revision)).then(|| row.facts.clone())
     }
@@ -399,18 +502,21 @@ impl Catalog {
     }
 
     fn preserved(&self, provider: &str, model: &str) -> Option<bool> {
-        self.state
-            .lock()
-            .unwrap()
+        self.state()
             .row(catalog_provider(provider, model), model)?
             .facts
             .preserved_reasoning
     }
 
+    #[cfg(test)]
+    pub(super) fn preserved_for_test(&self, provider: &str, model: &str) -> Option<bool> {
+        self.preserved(provider, model)
+    }
+
     async fn model_facts(&self, provider: &str, model: &str, retry_if_away: bool) -> ModelRead {
         let provider = catalog_provider(provider, model);
         let reader = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state();
             if let Some(facts) = state
                 .row(provider, model)
                 .and_then(|row| state.reusable(row, retry_if_away))
@@ -421,7 +527,7 @@ impl Catalog {
         };
         let _read = reader.lock().await;
         let revision = {
-            let state = self.state.lock().unwrap();
+            let state = self.state();
             if let Some(facts) = state
                 .row(provider, model)
                 .and_then(|row| state.reusable(row, retry_if_away))
@@ -442,7 +548,7 @@ impl Catalog {
             )
             .await
         else {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state();
             let row = state.row_mut(provider, model);
             row.retry = Some((revision, Instant::now() + RETRY));
             return ModelRead::Unanswered {
@@ -460,7 +566,12 @@ impl Catalog {
             preserved_reasoning: fact(PRESERVED_REASONING),
             media: MediaFacts::from_catalog(facts),
         };
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
+        if !self.read_under(&mut state, reply.trust_id.as_deref()) {
+            return ModelRead::Unanswered {
+                preserved_reasoning: None,
+            };
+        }
         // A poll or event can invalidate an in-flight read. Never give a run a true
         // answer from before the latest known catalog version.
         if !state.is_current_reply(revision, reply.catalog_version) {
@@ -479,15 +590,12 @@ impl Catalog {
         ModelRead::Answered(facts)
     }
 
-    async fn poll(&self) -> Option<i64> {
-        let status = self
-            .call::<StatusResponse>("catalog.status", json!({"polls":1}))
-            .await;
-        let mut state = self.state.lock().unwrap();
+    async fn poll(&self) -> Option<Status> {
+        let status = self.status().await;
+        let mut state = self.state();
         // Without current status, new runs must try a fresh read rather than reuse true.
-        let version = status.map(|status| status.catalog_version);
-        state.invalidate(version);
-        version
+        state.invalidate(status.as_ref().map(|status| status.version));
+        status
     }
 
     pub fn start(self: &Arc<Self>, mut observer: Option<Box<dyn VersionObserver>>) {
@@ -496,17 +604,21 @@ impl Catalog {
         // Until then, status is the only way to learn that a cached answer changed.
         let catalog = Arc::downgrade(self);
         tokio::spawn(async move {
-            if let (Some(observer), Some(catalog)) = (&mut observer, catalog.upgrade()) {
-                observer.check(&catalog, None).await;
+            if let Some(catalog) = catalog.upgrade() {
+                // A withdrawal can have happened while this module was stopped.
+                let status = catalog.status().await;
+                if let Some(observer) = &mut observer {
+                    observer.check(&catalog, status).await;
+                }
             }
             loop {
                 tokio::time::sleep(POLL).await;
                 let Some(catalog) = catalog.upgrade() else {
                     break;
                 };
-                let version = catalog.poll().await;
-                if let (Some(observer), Some(version)) = (&mut observer, version) {
-                    observer.check(&catalog, Some(version)).await;
+                let status = catalog.poll().await;
+                if let (Some(observer), true) = (&mut observer, status.is_some()) {
+                    observer.check(&catalog, status).await;
                 }
             }
         });
@@ -748,13 +860,16 @@ impl Runner {
         let Some(catalog) = self.effort_catalog.get() else {
             return Ok(true);
         };
+        let period = self.run_catalog_period(session);
         let Some(run) = self
             .store
             .snapshot(session_ref, |tx| tx.run::<RunRecord>(&send.run_id))?
             .filter(|run| {
+                // A run held back while the catalog was withdrawn starts in the trust period
+                // that lets it start, with facts read in it.
                 run.state == "pending"
                     && run.send_id == send.send_id
-                    && run.effort_change_cache.is_none()
+                    && (run.effort_change_cache.is_none() || run.catalog != period)
             })
         else {
             return Ok(true);
@@ -790,7 +905,8 @@ impl Runner {
             else {
                 return Ok((false, false));
             };
-            if current.effort_change_cache.is_none() {
+            if current.effort_change_cache.is_none() || current.catalog != period {
+                current.catalog = period.clone();
                 current.effort_change_cache = Some(read.as_ref().is_some_and(ModelRead::effort));
                 tx.put_run(&current.run_id, &current)?;
             }

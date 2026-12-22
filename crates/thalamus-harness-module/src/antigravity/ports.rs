@@ -4,10 +4,14 @@
 
 use super::gateway::{
     native_forward::{AccessToken, NativeForward, TokenVault},
-    services::{Account, AccountReport, Receipt, ReceiptRead, VaultReport},
-    Compaction, Forward, GatewayDeps, HistoryRender, HistoryStep, PayerSink, Refusal, Routing,
-    Session, SpendGate, StepPlan, Vault,
+    services::{
+        Account, AccountReport, Receipt, ReceiptRead, VaultReport, CATALOG_UNCHECKED,
+        CATALOG_WITHDRAWN,
+    },
+    CatalogCheck, Compaction, Forward, GatewayDeps, HistoryRender, HistoryStep, PayerSink, Refusal,
+    Routing, Session, SpendGate, StepPlan, Vault,
 };
+use crate::catalog_trust::TrustRefusal;
 use crate::runner::Runner;
 use crate::Error;
 use cortexkit_claustrum_client::CredentialResolver;
@@ -73,7 +77,11 @@ pub(crate) fn deps(
         }),
         vault,
         spend: Arc::new(RunnerPort(runner.clone())),
-        payer: Arc::new(RunnerPort(runner)),
+        payer: Arc::new(RunnerPort(runner.clone())),
+        catalog: Arc::new(CatalogPort {
+            runner,
+            host: Arc::downgrade(host),
+        }),
     })
 }
 
@@ -105,6 +113,40 @@ fn vault_ports(
 }
 
 struct RunnerPort(Weak<Runner>);
+
+/// Checks each model request against the catalog trust period its run was admitted in.
+struct CatalogPort {
+    runner: Weak<Runner>,
+    host: Weak<super::host::AntigravityHost>,
+}
+
+#[async_trait::async_trait]
+impl CatalogCheck for CatalogPort {
+    async fn check(&self, session: &Session) -> Result<(), Refusal> {
+        let (Some(runner), Some(host)) = (self.runner.upgrade(), self.host.upgrade()) else {
+            return Err(Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "the module is stopping",
+            ));
+        };
+        let held = runner.run_catalog(&session.session_ref);
+        let Err(refusal) = host.catalog_trust.check(&held).await else {
+            return Ok(());
+        };
+        tracing::warn!(target: "antigravity", session = %session.session_ref, code = refusal.code(),
+            "a model request was not sent: the model catalog it was built from is not trusted");
+        runner.refuse_step_for_catalog(&session.session_ref, refusal);
+        let code = match refusal {
+            TrustRefusal::Withdrawn | TrustRefusal::Changed => CATALOG_WITHDRAWN,
+            TrustRefusal::Unchecked => CATALOG_UNCHECKED,
+        };
+        Err(
+            Refusal::new(StatusCode::BAD_REQUEST, code, refusal.message())
+                .ending_run(refusal.run_error()),
+        )
+    }
+}
 
 /// A token the stand-in upstream accepts; it never leaves the loopback rig.
 #[cfg(any(test, feature = "test-support"))]

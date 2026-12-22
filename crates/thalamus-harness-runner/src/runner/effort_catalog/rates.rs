@@ -127,7 +127,7 @@ fn token_counts(usage: StepUsage) -> Option<[u64; 4]> {
 impl Catalog {
     async fn rates(&self, provider: &str, model: &str, budget: Duration) -> Option<Arc<Rates>> {
         let revision = {
-            let state = self.state.lock().unwrap();
+            let state = self.state();
             if let Some(rates) = state.rates.get(provider).and_then(|rows| rows.get(model)) {
                 return Some(Arc::clone(rates));
             }
@@ -145,8 +145,10 @@ impl Catalog {
         let rates = Arc::new(Rates::from_facts(
             reply.models.get(&format!("{provider}/{model}")),
         ));
-        let mut state = self.state.lock().unwrap();
-        if !state.is_current_reply(revision, reply.catalog_version) {
+        let mut state = self.state();
+        if !self.read_under(&mut state, reply.trust_id.as_deref())
+            || !state.is_current_reply(revision, reply.catalog_version)
+        {
             return None;
         }
         state.invalidate(Some(reply.catalog_version));

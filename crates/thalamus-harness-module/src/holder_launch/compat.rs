@@ -11,8 +11,10 @@
 //! measured). A holder found skewed at `hello` stays Unknown and unattached
 //! ([`thalamus_holder::client::hello`]).
 
+use crate::catalog_trust::{Checker, Held, State, TrustRefusal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use thalamus_harness::process_identity::ProcessIdentity;
 use thalamus_holder::record::HolderRecord;
 
 /// The holders that didn't answer the start's preflight `describe` within its wait
@@ -231,6 +233,13 @@ pub struct Compat {
     /// The shared OpenCode server's current launch facts and module-owned sidecar folder.
     pub opencode2_launch: Option<(std::path::PathBuf, serde_json::Value)>,
     model_launch: Arc<std::sync::RwLock<Option<Arc<ModelLaunch>>>>,
+    /// Whether the model catalog is still trusted, for everything this module launches or
+    /// sends itself.
+    pub(crate) trust: Arc<Checker>,
+    /// Reads the catalog for a launch that has no saved facts it may use.
+    facts: Arc<std::sync::OnceLock<std::sync::Weak<crate::model_facts::Source>>>,
+    /// Per host id, what the catalog gave the process with this identity at its launch.
+    held_catalog: Arc<Mutex<BTreeMap<String, (ProcessIdentity, Held)>>>,
     /// The holders the start's preflight found silent, shared with that preflight.
     pub silent: SilentHolders,
     /// The verdicts the start's preflight reached, shared with that preflight.
@@ -239,6 +248,68 @@ pub struct Compat {
     relay_missing: Arc<Mutex<BTreeSet<String>>>,
     /// Set when this start's vault relay didn't open ([`Self::relay_unavailable`]).
     relay_unavailable: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What a program launched now gets from the model catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchCatalog {
+    pub(crate) paths: Option<crate::model_facts::Paths>,
+    /// The file the program checks before each model request. `None` when Model Catalog
+    /// has no trust object to check.
+    trust_file: Option<std::path::PathBuf>,
+}
+
+impl LaunchCatalog {
+    pub(crate) fn held(&self) -> Held {
+        self.paths.as_ref().map_or(Held::NoCatalogData, |paths| {
+            Held::Data(paths.trust_id.clone())
+        })
+    }
+
+    /// Tell the program where to check and what it holds. These variables are left out of
+    /// the launch digest: a program with another id is replaced for that alone, and one
+    /// that lacks them, or has them where another launch wouldn't, runs on.
+    pub(crate) fn apply_trust(&self, env: &mut BTreeMap<String, String>) {
+        use crate::catalog_trust::{FILE_ENV, ID_ENV};
+        env.remove(FILE_ENV);
+        env.remove(ID_ENV);
+        let Some(file) = self.trust_file.as_deref().and_then(std::path::Path::to_str) else {
+            return;
+        };
+        env.insert(FILE_ENV.into(), file.into());
+        if let Some(id) = self.paths.as_ref().and_then(|paths| paths.trust_id.clone()) {
+            env.insert(ID_ENV.into(), id);
+        }
+    }
+}
+
+/// Why no program can be launched with what the model catalog gives now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchRefusal {
+    Trust(TrustRefusal),
+    /// The saved facts are from before the catalog was trusted again, and the current ones
+    /// couldn't be read.
+    FactsUnavailable,
+}
+
+impl LaunchRefusal {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Trust(refusal) => refusal.code(),
+            Self::FactsUnavailable => "model_facts_unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for LaunchRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Trust(refusal) => refusal.message(),
+            Self::FactsUnavailable => {
+                "the current model list couldn't be read, and the saved one is no longer trusted"
+            }
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -329,6 +400,9 @@ impl Compat {
             source: None,
             opencode2_launch: None,
             model_launch: Arc::default(),
+            trust: Checker::untracked(),
+            facts: Arc::default(),
+            held_catalog: Arc::default(),
             silent: SilentHolders::default(),
             judged: JudgedHosts::default(),
             relay_missing: Arc::default(),
@@ -346,6 +420,131 @@ impl Compat {
             .unwrap()
             .as_ref()
             .map(|launch| launch.paths.clone())
+    }
+
+    pub(crate) fn read_facts_from(&self, source: &Arc<crate::model_facts::Source>) {
+        let _ = self.facts.set(Arc::downgrade(source));
+    }
+
+    /// The facts for a program about to be launched, all read under the current trust id.
+    /// Refuses rather than launch a program on facts that are no longer trusted: it could
+    /// send nothing.
+    pub(crate) async fn launch_catalog(&self) -> Result<LaunchCatalog, LaunchRefusal> {
+        let state = self.trust.state().await;
+        state
+            .check(&Held::NoCatalogData)
+            .map_err(LaunchRefusal::Trust)?;
+        let trust = match state {
+            // An older Model Catalog can't withdraw anything: launch as before.
+            State::NoTrustObject => {
+                return Ok(LaunchCatalog {
+                    paths: self.model_paths(),
+                    trust_file: None,
+                })
+            }
+            State::Known(trust) => trust,
+            State::Withdrawn | State::Unchecked => unreachable!("refused above"),
+        };
+        // A program that couldn't read the file would refuse every request.
+        let trust_file = self
+            .trust
+            .file()
+            .ok_or(LaunchRefusal::Trust(TrustRefusal::Unchecked))?
+            .to_owned();
+        let launch = |paths| LaunchCatalog {
+            paths,
+            trust_file: Some(trust_file.clone()),
+        };
+        if trust.state == fusiform_protocol::CatalogTrustState::FirstReleasePending {
+            return Ok(launch(None));
+        }
+        let current = || {
+            self.model_paths().filter(|paths| {
+                trust.permits(paths.trust_id.as_deref()) == fusiform_protocol::CatalogUse::Current
+            })
+        };
+        if let Some(paths) = current() {
+            return Ok(launch(Some(paths)));
+        }
+        if self.model_paths().is_none() {
+            // No facts were ever saved here, as on a first start.
+            return Ok(launch(None));
+        }
+        let source = self
+            .facts
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(LaunchRefusal::FactsUnavailable)?;
+        if source.install_saved().await.is_none() {
+            source.read_for_launch().await;
+        }
+        current()
+            .map(|paths| launch(Some(paths)))
+            .ok_or(LaunchRefusal::FactsUnavailable)
+    }
+
+    /// What the program `record` names got from the catalog at its launch.
+    fn held_catalog(&self, record: &HolderRecord, holders: Option<&std::path::Path>) -> Held {
+        let identity = &record.holder.identity;
+        let mut cache = self.held_catalog.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, held)) = cache
+            .get(&record.host_id)
+            .filter(|(process, _)| process == identity)
+        {
+            return held.clone();
+        }
+        let default;
+        let holders = match (holders, &self.source) {
+            (Some(holders), _) => holders,
+            (None, Some(source)) => {
+                default = thalamus_holder::holders_dir(&source.root);
+                &default
+            }
+            (None, None) => return Held::NoCatalogData,
+        };
+        // No note of any files: it was launched without them.
+        let Some(paths) = crate::model_facts::held::read(holders, record) else {
+            return Held::NoCatalogData;
+        };
+        let held = Held::Data(paths.trust_id);
+        cache.insert(record.host_id.clone(), (identity.clone(), held.clone()));
+        held
+    }
+
+    /// Why the held program `record` names, or a program launched now when there is none,
+    /// can't start a turn. Reads local state only.
+    pub(crate) fn catalog_turn(&self, record: Option<&HolderRecord>) -> Option<TrustRefusal> {
+        let held = record.map_or(Held::NoCatalogData, |record| {
+            self.held_catalog(record, None)
+        });
+        self.trust.local().check(&held).err()
+    }
+
+    /// Why the running program `record` names has to be replaced for what the catalog gave
+    /// it, if it has to be.
+    pub(crate) fn untrusted(&self, record: &HolderRecord) -> Option<String> {
+        self.untrusted_at(record, None)
+    }
+
+    /// A program whose catalog data is no longer trusted is replaced. One whose trust state
+    /// can't be read stays: that is a fault of this computer, not of the program.
+    fn untrusted_at(
+        &self,
+        record: &HolderRecord,
+        holders: Option<&std::path::Path>,
+    ) -> Option<String> {
+        let why = match self
+            .trust
+            .local()
+            .check(&self.held_catalog(record, holders))
+        {
+            Err(TrustRefusal::Withdrawn) => "the model catalog it was launched with was withdrawn",
+            Err(TrustRefusal::Changed) => {
+                "it was launched with a model catalog that is no longer the trusted one"
+            }
+            Ok(()) | Err(TrustRefusal::Unchecked) => return None,
+        };
+        Some(format!("{}: {why}", record.host_id))
     }
 
     pub(crate) fn model_facts_enabled(&self) -> bool {
@@ -502,7 +701,10 @@ impl Compat {
                 )
             });
         let Some(expected) = digests.get(host) else {
-            return self.relay_drain(record).unwrap_or(Verdict::NotConfigured);
+            return self
+                .relay_drain(record)
+                .or_else(|| self.untrusted_at(record, holders).map(Verdict::Drain))
+                .unwrap_or(Verdict::NotConfigured);
         };
         let algorithm = record.digest_algorithm.clone().unwrap_or_default();
         if algorithm != expected.algorithm {
@@ -525,7 +727,10 @@ impl Compat {
             }
             Ok(_) => {}
         }
-        if let Some(drain) = self.relay_drain(record) {
+        if let Some(drain) = self
+            .relay_drain(record)
+            .or_else(|| self.untrusted_at(record, holders).map(Verdict::Drain))
+        {
             return drain;
         }
         let sidecar = opencode2_launch
@@ -691,7 +896,6 @@ pub(crate) fn relay_drain_reason(record: &HolderRecord) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use thalamus_harness::process_identity::ProcessIdentity;
     use thalamus_holder::record::{HolderEntry, KeeperEntry, PluginEntry, RECORD_VERSION};
 
     pub(crate) fn record() -> HolderRecord {
@@ -1004,5 +1208,125 @@ pub(crate) mod tests {
         change.write_sidecar();
         change.record.holder.identity.start = "boot:a-different-holder".into();
         assert!(matches!(change.verdict(), Verdict::Drain(_)));
+    }
+
+    use crate::catalog_trust::tests::{trust, verified, withdrawn, write_file, write_trust};
+
+    /// A server launched before Model Catalog had a trust object holds facts without an id.
+    /// The first object says `since_ms: 0`, and the server runs on: it is adopted like on
+    /// any other start, and a launch now has the same digest as before.
+    #[tokio::test]
+    async fn a_server_launched_before_trust_ids_is_adopted_after_the_upgrade() {
+        let mut change = FactsChange::new();
+        change.write_sidecar();
+        let before = change.verdict();
+        write_trust(
+            change.root.path(),
+            &trust(
+                fusiform_protocol::CatalogTrustState::Verified,
+                &"a".repeat(32),
+                0,
+            ),
+        );
+        assert_eq!(change.verdict(), before);
+        assert!(matches!(before, Verdict::AdoptFlagged(_)), "{before:?}");
+
+        // The same server with the newest facts matches a launch made now exactly, though
+        // that launch would also be told where the trust file is.
+        change.old = change.newest.clone();
+        let config = change.config.with_model_paths(&change.newest);
+        change.record.launch_digest =
+            crate::opencode2::launch_digests(config.opencode2.as_ref().unwrap(), true)
+                .unwrap()
+                .launch;
+        std::fs::remove_dir_all(thalamus_holder::holders_dir(change.root.path())).unwrap();
+        change.write_sidecar();
+        let compat = crate::wire::start_compat(change.root.path(), change.config.clone());
+        assert_eq!(compat.verdict(&change.record), Verdict::Adopt);
+        assert_eq!(compat.catalog_turn(Some(&change.record)), None);
+        let mut env = BTreeMap::new();
+        compat.launch_catalog().await.unwrap().apply_trust(&mut env);
+        assert_eq!(
+            env.into_keys().collect::<Vec<_>>(),
+            [crate::catalog_trust::FILE_ENV]
+        );
+    }
+
+    /// A held program whose facts are from another trust period is replaced, whichever
+    /// period that was. Newer facts of the same period only flag it, and a trust file that
+    /// can't be read says nothing against the program.
+    #[test]
+    fn only_a_lost_trust_drains_a_held_program() {
+        type Change = fn(&std::path::Path);
+        let cases: [(&str, Change, Option<&str>); 5] = [
+            (
+                "same period",
+                |root| write_trust(root, &verified(&"a".repeat(32))),
+                None,
+            ),
+            (
+                "another period",
+                |root| write_trust(root, &verified(&"b".repeat(32))),
+                Some("no longer the trusted one"),
+            ),
+            (
+                "withdrawn",
+                |root| write_trust(root, &withdrawn()),
+                Some("was withdrawn"),
+            ),
+            ("damaged", |root| write_file(root, b"{"), None),
+            ("no trust object", |_| {}, None),
+        ];
+        for (name, change_trust, drains) in cases {
+            let mut change = FactsChange::new();
+            change.old = crate::model_facts::publish_trusted_version(
+                change.root.path(),
+                44,
+                true,
+                Some(&"a".repeat(32)),
+            );
+            let newer = crate::model_facts::publish_trusted_version(
+                change.root.path(),
+                45,
+                true,
+                Some(&"a".repeat(32)),
+            );
+            assert_ne!(change.old, newer);
+            let config = change.config.with_model_paths(&change.old);
+            change.record.launch_digest =
+                crate::opencode2::launch_digests(config.opencode2.as_ref().unwrap(), true)
+                    .unwrap()
+                    .launch;
+            change.write_sidecar();
+            change_trust(change.root.path());
+            match (change.verdict(), drains) {
+                (Verdict::Drain(why), Some(expected)) => {
+                    assert!(why.contains(expected), "{name}: {why}")
+                }
+                (Verdict::AdoptFlagged(why), None) => {
+                    assert!(why.contains("next launch"), "{name}: {why}")
+                }
+                (verdict, _) => panic!("{name}: {verdict:?}"),
+            }
+        }
+    }
+
+    /// A program launched without facts holds nothing that could lose its trust. Only a
+    /// withdrawal stops it.
+    #[test]
+    fn a_program_without_catalog_data_is_drained_only_by_a_withdrawal() {
+        let root = tempfile::tempdir().unwrap();
+        let compat = || {
+            crate::wire::start_compat(
+                root.path(),
+                Arc::new(crate::config::LaunchConfig::default()),
+            )
+        };
+        let mut unconfigured = record();
+        unconfigured.host_id = "pi-elsewhere".into();
+        write_trust(root.path(), &verified(&"a".repeat(32)));
+        assert_eq!(compat().verdict(&unconfigured), Verdict::NotConfigured);
+        write_trust(root.path(), &withdrawn());
+        assert!(matches!(compat().verdict(&unconfigured), Verdict::Drain(_)));
     }
 }

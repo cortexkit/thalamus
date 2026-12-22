@@ -110,6 +110,10 @@ impl Runner {
     }
 
     /// Draining holds new turns; stopping also fences deliveries that would join a turn.
+    ///
+    /// A session whose program may start no turn because of the model catalog's trust state
+    /// holds its accepted sends the same way, drain or not: they go out once the catalog is
+    /// trusted again and the program holds its data.
     pub(super) fn host_drain_phase(&self, session: &SessionRecord) -> Option<Phase> {
         self.host_drains
             .0
@@ -118,6 +122,7 @@ impl Runner {
             .values()
             .find(|drain| drain.host.runs(session))
             .map(|drain| drain.phase)
+            .or_else(|| self.catalog_turn_refusal(session).map(|_| Phase::Draining))
     }
 
     fn session_drain(&self, session: &SessionRecord) -> Option<Drain> {

@@ -47,8 +47,7 @@ pub(crate) struct ForkLane {
     prepared: Mutex<HashMap<String, Prepared>>,
     sender: Arc<Sender>,
     vault: Arc<credential::Vault>,
-    /// The module's sessions, which a test's kept requests are kept against.
-    #[cfg(test)]
+    /// The module's sessions, asked before each send whether it may still go out.
     sessions: Arc<dyn super::GatewaySessions>,
     #[cfg(test)]
     before_publication: Mutex<Option<PublicationHold>>,
@@ -143,7 +142,6 @@ impl ForkLane {
             prepared: Mutex::default(),
             sender: state.sender.clone(),
             vault: state.vault.clone(),
-            #[cfg(test)]
             sessions: state.sessions.clone(),
             #[cfg(test)]
             before_publication: Mutex::default(),
@@ -430,6 +428,9 @@ impl ForkLane {
             message_id: None,
             outcome: names::FAILED,
         };
+        let cleared = forward::clear(&*self.sessions, &base.request.catalog)
+            .await
+            .map_err(|refusal| refusal.message().to_owned())?;
         let response = tokio::select! {
             biased;
             _ = stop.wait_for(|stopped| *stopped) => return Ok(sent),
@@ -437,7 +438,7 @@ impl ForkLane {
                 tracing::warn!(target: "claude_code", "a fork's request had no answer within its limit; it is dropped");
                 return Ok(sent);
             }
-            response = self.sender.send(&lease.upstream, &base.request.path, headers, Bytes::from(body)) => response,
+            response = self.sender.send(cleared, &lease.upstream, &base.request.path, headers, Bytes::from(body)) => response,
         };
         let response = match response {
             Ok(response) => response,

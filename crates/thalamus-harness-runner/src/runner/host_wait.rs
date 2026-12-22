@@ -111,7 +111,9 @@ impl Runner {
         if self.intake_running(reference) {
             return Ok(());
         }
-        let draining = self.has_host_drains()
+        // A withdrawn or unreadable model catalog holds every session's starts for as long
+        // as it lasts, so their waiting sends must not run out of time meanwhile.
+        let draining = (self.has_host_drains() || self.catalog_holds_starts())
             && self
                 .store
                 .snapshot(reference, |tx| tx.session::<SessionRecord>())?

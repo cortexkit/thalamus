@@ -179,6 +179,10 @@ struct Sessions {
     spend_pauses: Mutex<Vec<String>>,
     /// The run rendering a request starts, as landing a queued send's request does.
     run_after_render: Mutex<Option<u64>>,
+    /// How many more sends the model catalog's trust state allows; without one, every send.
+    catalog_allows: Mutex<Option<usize>>,
+    /// Every refusal the gateway told the host a run ends with.
+    catalog_refusals: Mutex<Vec<(String, TrustRefusal)>>,
 }
 
 impl Sessions {
@@ -482,6 +486,24 @@ impl GatewaySessions for Sessions {
             }
             None => false,
         }
+    }
+
+    async fn check_catalog(&self, _held: &Held) -> Result<(), TrustRefusal> {
+        match self.catalog_allows.lock().unwrap().as_mut() {
+            None => Ok(()),
+            Some(0) => Err(TrustRefusal::Withdrawn),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+        }
+    }
+
+    fn catalog_refused(&self, session_ref: &str, refusal: TrustRefusal) {
+        self.catalog_refusals
+            .lock()
+            .unwrap()
+            .push((session_ref.to_owned(), refusal));
     }
 
     async fn compaction_refused(&self, _session_ref: &str, code: &str, why: &str) {
@@ -2790,6 +2812,7 @@ fn the_pass_through_mode_is_built_only_with_test_support() {
     );
 }
 
+mod catalog_trust;
 mod fork;
 #[cfg(feature = "test-support")]
 mod pass_through;

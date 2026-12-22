@@ -833,6 +833,7 @@ fn hosted_pi_model_facts_paths_change_the_launch_and_idle_parking_revision() {
     let paths = crate::model_facts::Paths {
         facts: layout.data.join("model-facts-42-sample.json"),
         models: Some(layout.data.join("models-dev-42-sample.json")),
+        trust_id: None,
     };
     settings
         .compat

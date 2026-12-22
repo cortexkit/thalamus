@@ -48,11 +48,28 @@ impl Opencode2Host {
         }
     }
 
+    /// Drain the attached server when the model catalog it was launched with is no longer
+    /// trusted. The trust file can change at any time, so the watcher asks on every pass.
+    fn drain_if_untrusted(&self) {
+        let why = self
+            .program
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|record| self.compat().untrusted(record));
+        if let Some(why) = why {
+            self.begin_drain_with_reason(why);
+        }
+    }
+
     pub(super) async fn maybe_replace_drained(&self) -> bool {
         let Some(runner) = self.runner.get().and_then(Weak::upgrade) else {
             return false;
         };
         let holder_id = self.role.holder_id();
+        if runner.host_drain_deadline(holder_id).is_none() {
+            self.drain_if_untrusted();
+        }
         let Some(deadline) = runner.host_drain_deadline(holder_id) else {
             return false;
         };
