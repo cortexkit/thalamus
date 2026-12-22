@@ -2230,6 +2230,9 @@ pub struct Runner {
     tracker_catalog: std::sync::OnceLock<billing::TrackerCatalog>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
     sweep_skips: Mutex<BTreeMap<String, SweepSkip>>,
+    /// The cleanup tasks sweeps started, for tests that wait for them between ticks.
+    #[cfg(test)]
+    sweep_cleanups: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Which sessions the watcher's sweep visits on a tick ([`SweepSets`]).
     sweep_sets: Mutex<SweepSets>,
     spend_reasks: spend_resume::Reasks,
@@ -2695,6 +2698,8 @@ impl Runner {
             tracker_catalog: std::sync::OnceLock::new(),
             locks: Mutex::new(BTreeMap::new()),
             sweep_skips: Default::default(),
+            #[cfg(test)]
+            sweep_cleanups: Default::default(),
             sweep_sets: Default::default(),
             spend_reasks: Default::default(),
             fork_base_reconciliation: Default::default(),

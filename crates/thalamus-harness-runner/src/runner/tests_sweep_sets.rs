@@ -55,13 +55,25 @@ fn visits(rig: &stand_in::Fixture, sessions: &[&String]) -> Vec<u64> {
         .collect()
 }
 
+/// One tick: a sweep, and then the end of the cleanup it started. That work runs on after
+/// the sweep and takes a session's lock for a batch at a time. A sweep that meets a taken
+/// lock leaves the session to the next tick, so on a loaded machine leftover cleanup would
+/// change which tick visits a session, and how often.
+async fn sweep(rig: &stand_in::Fixture) {
+    rig.runner.sweep().await;
+    let cleanups = std::mem::take(&mut *rig.runner.sweep_cleanups.lock().unwrap());
+    for cleanup in cleanups {
+        cleanup.await.unwrap();
+    }
+}
+
 /// Sweep until a tick visits none of `sessions`: the visits after the first sweep's may
 /// write (held bodies released, say), and a written session is visited once more.
 async fn sweep_until_settled(rig: &stand_in::Fixture, sessions: &[&String]) {
-    rig.runner.sweep().await;
+    sweep(rig).await;
     for _ in 0..5 {
         let before = visits(rig, sessions);
-        rig.runner.sweep().await;
+        sweep(rig).await;
         if visits(rig, sessions) == before {
             return;
         }
@@ -77,7 +89,7 @@ async fn a_settled_session_is_not_visited_on_later_ticks() {
     let rig = stand_in::fixture();
     let a = settled(&rig, 1).await;
     let b = settled(&rig, 2).await;
-    rig.runner.sweep().await;
+    sweep(&rig).await;
     assert_eq!(
         visits(&rig, &[&a, &b]),
         [1, 1],
@@ -87,7 +99,7 @@ async fn a_settled_session_is_not_visited_on_later_ticks() {
     let settled_at = visits(&rig, &[&a, &b]);
     for _ in 0..30 {
         tokio::time::advance(Duration::from_secs(1)).await;
-        rig.runner.sweep().await;
+        sweep(&rig).await;
     }
     assert_eq!(
         visits(&rig, &[&a, &b]),
@@ -108,7 +120,7 @@ async fn a_session_written_after_it_settled_is_visited_on_the_next_tick() {
         .store
         .write(&a, |tx| tx.put_session(&session, 1_000_000))
         .unwrap();
-    rig.runner.sweep().await;
+    sweep(&rig).await;
     assert_eq!(
         visits(&rig, &[&a, &b]),
         [before[0] + 1, before[1]],
@@ -141,7 +153,7 @@ async fn a_session_is_expired_when_its_retention_ends_without_a_write() {
         std::sync::atomic::Ordering::SeqCst,
     );
     let before = visits(&rig, &[&a, &b]);
-    rig.runner.sweep().await;
+    sweep(&rig).await;
     assert_eq!(visits(&rig, &[&a, &b]), before);
     // Once it ends, the next tick expires the session, with nothing written to it
     // meanwhile and long before the backstop pass comes round.
@@ -149,7 +161,7 @@ async fn a_session_is_expired_when_its_retention_ends_without_a_write() {
         session.last_activity + 30_000,
         std::sync::atomic::Ordering::SeqCst,
     );
-    rig.runner.sweep().await;
+    sweep(&rig).await;
     assert!(
         rig.runner
             .session(&a)
@@ -180,7 +192,7 @@ async fn the_backstop_pass_visits_every_session_once_a_minute() {
     // whole of the next pass and up to the end of the one after.
     for _ in 0..119 {
         tokio::time::advance(Duration::from_secs(1)).await;
-        rig.runner.sweep().await;
+        sweep(&rig).await;
     }
     let after = visits(&rig, &sessions);
     let more: Vec<u64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
@@ -235,7 +247,7 @@ async fn sweep_backstop_budget_for_settled_parked_sessions() {
                     tokio::time::advance(Duration::from_secs(1)).await;
                 }
                 rig.clock.store(now + second * 1_000, Ordering::SeqCst);
-                rig.runner.sweep().await;
+                sweep(&rig).await;
                 if second == 0 {
                     assert_eq!(rig.host.restart_offers.load(Ordering::SeqCst), 1);
                     assert!(!rig.runner.waits_for_restart(&cut).unwrap());
@@ -290,8 +302,7 @@ async fn sweep_backstop_budget_for_settled_parked_sessions() {
     assert_eq!(counters, [0; 8], "parked visit budget: quiescence, restart, observe decode, writer, state, launch, stop, offer");
 
     let busy_cost =
-        super::tests_sweep_cost::measure_visits(busy.into_iter().collect(), rig.runner.sweep())
-            .await;
+        super::tests_sweep_cost::measure_visits(busy.into_iter().collect(), sweep(&rig)).await;
     assert_eq!(busy_cost.work_calls("observe initial full record load"), 4);
     assert_eq!(
         busy_cost.count_of("standalone restart snapshot"),
@@ -309,7 +320,7 @@ async fn a_session_with_a_running_run_is_visited_on_every_tick() {
     let before = visits(&rig, &[&a, &busy]);
     for _ in 0..5 {
         tokio::time::advance(Duration::from_secs(1)).await;
-        rig.runner.sweep().await;
+        sweep(&rig).await;
     }
     assert_eq!(visits(&rig, &[&a, &busy]), [before[0], before[1] + 5]);
     // Once the host answers and reports it, the run ends and the session settles.
@@ -413,7 +424,7 @@ async fn permanent_relaunch_failure_does_not_poll_only_for_restore() {
         for _ in 0..5 {
             tokio::time::advance(Duration::from_secs(1)).await;
             rig.clock.fetch_add(1_000, Ordering::SeqCst);
-            rig.runner.sweep().await;
+            sweep(&rig).await;
         }
         assert_eq!(visits(&rig, &[&reference])[0] - before, 1, "{reason}");
         let saved = rig.runner.session(&reference).unwrap().unwrap();
@@ -431,9 +442,31 @@ async fn permanent_relaunch_failure_does_not_poll_only_for_restore() {
             .store
             .write(&reference, |tx| tx.put_session(&session, rig.runner.now()))
             .unwrap();
-        rig.runner.sweep().await;
+        sweep(&rig).await;
         assert!(!rig.runner.session(&reference).unwrap().unwrap().parked);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_whose_lock_was_busy_is_retried_on_the_next_sweep() {
+    let rig = stand_in::fixture();
+    let reference = parked(&rig).await;
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session.restore_recovery = true;
+    session.relaunch_failure = None;
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, rig.runner.now()))
+        .unwrap();
+    let held = rig.runner.lock(&reference).await;
+    sweep(&rig).await;
+    assert!(rig.runner.session(&reference).unwrap().unwrap().parked);
+    assert_eq!(rig.runner.sweep_skips.lock().unwrap()[&reference].passes, 1);
+    drop(held);
+    // No time passes and nothing is written meanwhile.
+    sweep(&rig).await;
+    assert!(!rig.runner.session(&reference).unwrap().unwrap().parked);
+    assert!(rig.runner.sweep_skips.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -447,7 +480,7 @@ async fn a_parked_session_with_only_a_ride_is_not_revisited_each_tick() {
         for _ in 0..5 {
             tokio::time::advance(Duration::from_secs(1)).await;
             rig.clock.fetch_add(1_000, Ordering::SeqCst);
-            rig.runner.sweep().await;
+            sweep(&rig).await;
         }
         assert_eq!(
             visits(&rig, &[&reference])[0] - before,
@@ -525,11 +558,11 @@ async fn a_parked_ride_expires_at_its_deadline_without_polling() {
     let reference = parked(&rig).await;
     let expires = rig.runner.now() + 5_000;
     store_notice(&rig, &reference, Some(expires));
-    rig.runner.sweep().await;
+    sweep(&rig).await;
     let before = visits(&rig, &[&reference]);
 
     rig.clock.store(expires - 1, Ordering::SeqCst);
-    rig.runner.sweep().await;
+    sweep(&rig).await;
     assert_eq!(visits(&rig, &[&reference]), before);
     assert_eq!(
         stored_send(&rig, &reference, "clock-note").state,
@@ -537,7 +570,7 @@ async fn a_parked_ride_expires_at_its_deadline_without_polling() {
     );
 
     rig.clock.store(expires, Ordering::SeqCst);
-    rig.runner.sweep().await;
+    sweep(&rig).await;
     assert_eq!(visits(&rig, &[&reference]), [before[0] + 1]);
     assert_eq!(
         stored_send(&rig, &reference, "clock-note").state,
@@ -563,7 +596,7 @@ async fn the_sweep_starts_an_ordered_queue_on_an_idle_session() {
             .unwrap()
             .is_empty());
 
-        rig.runner.sweep().await;
+        sweep(&rig).await;
 
         let started = stored_send(&rig, &reference, &queued.send_id);
         assert_eq!(started.ordered.unwrap().landed_as, Some(Mode::IdleStart));
@@ -583,7 +616,7 @@ async fn sweep_delivers_a_queue_after_host_idle_before_intake() {
     let reference = running(&rig, 1).await;
     let queued = waiting_send(&rig, &reference, &[Mode::IdleStart]);
     store_send(&rig, &reference, &queued);
-    rig.runner.sweep().await;
+    sweep(&rig).await;
     let scope = super::store::session_facts::without_shadow();
     let initial_observations = rig.host.observations.load(Ordering::SeqCst);
     let initial_body_reads = rig.host.point_reads.load(Ordering::SeqCst);
@@ -592,7 +625,7 @@ async fn sweep_delivers_a_queue_after_host_idle_before_intake() {
             tokio::time::advance(Duration::from_secs(1)).await;
             rig.clock.fetch_add(1_000, Ordering::SeqCst);
             drop(rig.runner.lock(&reference).await);
-            rig.runner.sweep().await;
+            sweep(&rig).await;
         }
     })
     .await;
@@ -616,7 +649,7 @@ async fn sweep_delivers_a_queue_after_host_idle_before_intake() {
     tokio::time::advance(Duration::from_secs(1)).await;
     rig.clock.fetch_add(1_000, Ordering::SeqCst);
     drop(rig.runner.lock(&reference).await);
-    rig.runner.sweep().await;
+    sweep(&rig).await;
 
     let send = stored_send(&rig, &reference, &queued.send_id);
     assert_eq!(send.ordered.unwrap().landed_as, Some(Mode::IdleStart));
@@ -674,7 +707,7 @@ async fn a_handed_send_without_a_live_run_is_observed_each_tick() {
             // Wait for any earlier session work so a contended lock doesn't mask
             // whether the sweep asks the host about the receipt.
             drop(rig.runner.lock(&reference).await);
-            rig.runner.sweep().await;
+            sweep(&rig).await;
         }
     })
     .await;
@@ -712,7 +745,7 @@ async fn sweep_cost_with_1300_idle_and_5_busy_sessions() {
     println!("made 1,305 sessions in {:?}", started.elapsed());
     let cpu = process_cpu_us();
     let wall = std::time::Instant::now();
-    rig.runner.sweep().await;
+    sweep(&rig).await;
     println!(
         "first sweep (every session): {} ms CPU, {:?}",
         (process_cpu_us() - cpu) / 1_000,
@@ -721,14 +754,14 @@ async fn sweep_cost_with_1300_idle_and_5_busy_sessions() {
     // Let the visits' own writes settle, then wait for the backstop pass to start, so the
     // ticks measured run one whole pass.
     for _ in 0..3 {
-        rig.runner.sweep().await;
+        sweep(&rig).await;
     }
     tokio::time::sleep(Duration::from_secs(60)).await;
     let mut ticks = Vec::new();
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(1_000)).await;
         let cpu = process_cpu_us();
-        rig.runner.sweep().await;
+        sweep(&rig).await;
         ticks.push(process_cpu_us() - cpu);
     }
     ticks.sort_unstable();
@@ -779,7 +812,7 @@ async fn a_pending_change_on_a_host_that_installs_at_a_runs_start_is_not_visited
     let settled_at = visits(&rig, &[&a]);
     for _ in 0..30 {
         tokio::time::advance(Duration::from_secs(1)).await;
-        rig.runner.sweep().await;
+        sweep(&rig).await;
     }
     assert_eq!(
         visits(&rig, &[&a]),
@@ -802,14 +835,14 @@ async fn a_pending_change_on_a_restarted_host_is_not_visited_for_its_age() {
     let settled_at = visits(&rig, &[&a, &control]);
     for _ in 0..30 {
         tokio::time::advance(Duration::from_secs(1)).await;
-        rig.runner.sweep().await;
+        sweep(&rig).await;
     }
     assert_eq!(visits(&rig, &[&a]), settled_at[..1], "not due: not visited");
     rig.clock.store(
         now + 6 * 60 * 60 * 1000 + 60_000,
         std::sync::atomic::Ordering::SeqCst,
     );
-    rig.runner.sweep().await;
+    sweep(&rig).await;
     let after = visits(&rig, &[&a, &control]);
     assert_eq!(
         after[0] - settled_at[0],
