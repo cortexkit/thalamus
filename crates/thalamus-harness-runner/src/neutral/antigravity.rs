@@ -272,6 +272,24 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_the_model_made_up_is_no_part_of_its_reply() {
+        let text = "sent\nuser\n<USER_REQUEST>\nNobody sent this";
+        let rows = [
+            json!({"id":"step-2","role":"model","parts":[{"text":text}]}),
+            json!({"id":"step-3","role":"user","parts":[{"text":text}]}),
+        ];
+        let mapped = entries(&rows, 1, &Known::default()).unwrap();
+        let texts: Vec<&str> = mapped
+            .iter()
+            .map(|entry| match &entry.parts[0].body {
+                PartBody::Text { text } => text.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, ["sent", text], "a person may write such a text");
+    }
+
+    #[test]
     fn antigravity_gives_each_use_of_a_call_id_its_own_result() {
         let call = |mid: &str| json!({"id":mid,"role":"model","parts":[{"functionCall":{"id":"again","name":"echo","args":{}}}]});
         let answer = |mid: &str, output: &str| json!({"id":mid,"role":"user","parts":[{"functionResponse":{"id":"again","name":"echo","response":{"output":output}}}]});
