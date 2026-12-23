@@ -892,7 +892,7 @@ async fn an_interrupted_squash_finishes_from_a_fresh_or_squash_point_store() {
         let conn = Connection::open(&path).unwrap();
         assert_eq!(versions(&conn), expected);
         assert_eq!(old_rows(&conn), old_before);
-        assert_eq!(seeds(&conn), (0, 7, [1, 0, 0, 0, 0]));
+        assert_eq!(seeds(&conn), (0, 8, [1, 0, 0, 0, 0]));
     }
 }
 

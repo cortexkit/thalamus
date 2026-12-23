@@ -325,11 +325,12 @@ async fn the_served_models_follow_the_program_at_once() {
             .remove(br#"{"harness":"claude-code"}"#)
             .await
             .unwrap();
-        tokio::time::timeout(SOON, changes.changed())
+        // The folder goes before the record of it, so a look in between finds a broken copy.
+        let gone = |found: &_| *found == Some(Err(NoProgram::NotInstalled));
+        tokio::time::timeout(SOON, changes.wait_for(gone))
             .await
             .expect("a removal wakes the follower")
             .unwrap();
-        assert_eq!(*changes.borrow(), Some(Err(NoProgram::NotInstalled)));
     }
 
     // The person installs their own copy, and someone looks at the settings page.
