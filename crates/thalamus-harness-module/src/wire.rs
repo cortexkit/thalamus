@@ -49,7 +49,10 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// about 63 KB, so the 64 KiB cap above, meant for management requests, does not
 /// apply to runner operations.
 pub(crate) const RUNNER_FRAME_LIMIT: usize = cortexkit_role_llm_runner::TRANSPORT_FRAME_LIMIT;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the daemon may take for one frame before its connection counts as lost, which stops
+/// every host. On an overloaded computer a large frame can take many seconds, and a daemon that is
+/// gone closes the connection, which the reader sees at once.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 // Matches subc-protocol 0.39.6's DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY.
 const DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY: &str = "drain-daemon-shutdown/v2";
 // The config requests use 2–4 and consumer claims start at 1 << 63.

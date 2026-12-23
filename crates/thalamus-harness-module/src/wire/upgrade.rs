@@ -94,7 +94,7 @@ impl Connection {
                      ) => result,
                     result = async {
                         while let Some(frame) = rx.recv().await {
-                            tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &frame)).await??;
+                            write_out(&mut writer, &frame).await?;
                         }
                         Ok(())
                     } => result,
@@ -121,6 +121,16 @@ impl Connection {
     pub(super) fn reconnect_by(&self) -> Option<Instant> {
         self.notice.deadline()
     }
+}
+
+async fn write_out(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    frame: &Frame,
+) -> Result<(), Error> {
+    tokio::time::timeout(WRITE_TIMEOUT, write_frame(writer, frame))
+        .await
+        .map_err(|_| "the daemon took no frame for too long")??;
+    Ok(())
 }
 
 impl Drop for Connection {
@@ -497,5 +507,37 @@ impl<'a> Control<'a> {
         }
         self.serving.send_replace(saved);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod slow_daemon {
+    use super::*;
+    use tokio::io::{AsyncReadExt, DuplexStream};
+
+    /// Write one large frame to a daemon that takes 8 KiB every `pause`.
+    async fn written(pause: Duration) -> Result<(), Error> {
+        let frame = Frame::build(FrameType::Response, flags(), 7, 1, 1, vec![b' '; 512 << 10]);
+        let (mut writer, mut daemon): (DuplexStream, _) = tokio::io::duplex(8192);
+        let reading = tokio::spawn(async move {
+            let mut part = [0; 8192];
+            while daemon.read(&mut part).await.is_ok_and(|read| read > 0) {
+                tokio::time::sleep(pause).await;
+            }
+        });
+        let result = write_out(&mut writer, &frame.unwrap()).await;
+        reading.abort();
+        result
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_on_an_overloaded_computer_keeps_its_connection() {
+        written(Duration::from_millis(500)).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_that_takes_nothing_for_minutes_is_lost() {
+        let lost = written(Duration::from_secs(600)).await.unwrap_err();
+        assert!(lost.to_string().contains("took no frame"), "{lost}");
     }
 }
