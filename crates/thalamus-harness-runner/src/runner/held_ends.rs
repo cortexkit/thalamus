@@ -401,6 +401,9 @@ impl Runner {
                         }
                     }
                     if self.resume_after_restart() && restartable {
+                        // Its prompt has landed, so the run has started, also when no
+                        // observation has said so yet.
+                        run.state = "active".into();
                         self.seal_restart_cut(tx, run, now, reason)?;
                         if run.terminal() {
                             ended.push(run.run_id.clone());
