@@ -43,10 +43,9 @@ configured loader path. No `node_modules` or test data ships in the ZIP.
 To rehearse without publishing, manually dispatch the workflow. To publish,
 use a `v<crate version>` tag on a commit that landed on the default branch (`main`) and passed push
 CI. The workflow uploads a draft, checks the uploaded bytes against its assets,
-then publishes. Both Windows targets are withheld from
-releases, and `ck setup` reports `release-incomplete` there. A run started by hand
-publishes nothing; with its `windows` choice on, it also builds and tests both Windows
-targets. When they pass, let the tag set `THALAMUS_PUBLISH_WINDOWS` too.
+then publishes. A tag builds and publishes all five targets. A run started by hand
+publishes nothing, and builds and tests both Windows targets only with its `windows`
+choice on.
 
 ## 1. Build
 

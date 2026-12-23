@@ -19,9 +19,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # A tag publishes no Windows packages until both targets have passed the native suite in
-  # a rehearsal.
-  THALAMUS_PUBLISH_WINDOWS: ${{ inputs.windows == true }}
+  # A tag publishes all five targets. A rehearsal can leave out Windows, whose native test
+  # suite takes the longest.
+  THALAMUS_PUBLISH_WINDOWS: ${{ github.event_name == 'push' || inputs.windows == true }}
   # The oldest CortexKit core whose settings and update steps this module works with.
   THALAMUS_REQUIRES_CORE: '0.25.12'
 
