@@ -1757,6 +1757,36 @@ impl crate::test_tracing::Capture for NoChoice {
     }
 }
 
+/// The lines about reports that don't say which request they are about.
+#[derive(Clone, Default)]
+struct Unnumbered(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+impl crate::test_tracing::Capture for Unnumbered {
+    fn event(&self, event: &tracing::Event<'_>) {
+        let fields = fields_of(event);
+        if fields["message"].contains("which request it is about") {
+            self.0.lock().unwrap().push(fields);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_report_without_its_request_is_logged_once() {
+    let log = Unnumbered::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let relay = Relay::new(Fake::new());
+    let numbered = json!({"account_id":"a","outcome":"served","request_id":"q","started_at_ms":5});
+    relay.report("s", 1, &numbered);
+    assert!(log.0.lock().unwrap().is_empty());
+    let undated = json!({"account_id":"a","outcome":"served","request_id":"q"});
+    relay.report("s", 2, &undated);
+    relay.report("s", 3, &json!({"account_id":"a","outcome":"served"}));
+    let lines = log.0.lock().unwrap().clone();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["request_id"], "true");
+    assert_eq!(lines[0]["started_at_ms"], "false");
+}
+
 #[tokio::test(start_paused = true)]
 async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     let log = NoChoice::default();

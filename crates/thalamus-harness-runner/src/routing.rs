@@ -643,6 +643,8 @@ struct ReportCounters {
     ignored_account_mismatch: AtomicU64,
     ignored_run_ended: AtomicU64,
     ignored_auth_failed: AtomicU64,
+    /// Reports that don't say which request they are about.
+    unnumbered: AtomicU64,
 }
 
 #[derive(Default)]
@@ -2785,6 +2787,18 @@ impl Relay {
         } else {
             report["outcome"].as_str().unwrap_or("unknown")
         };
+        // Without both, a late report can be taken for the newest request's. One line per start
+        // shows whether every plugin sends them.
+        let numbered = id.is_some() && report["started_at_ms"].is_u64();
+        if !numbered
+            && !owned_gateway
+            && proof_run.is_none()
+            && counters.unnumbered.fetch_add(1, Ordering::Relaxed) == 0
+        {
+            tracing::info!(target: "routing", session_ref = session, outcome,
+                request_id = id.is_some(), started_at_ms = report["started_at_ms"].is_u64(),
+                "an auth plugin's report doesn't say which request it is about");
+        }
         let unheard = |why: &str, admitted: Option<&Admitted>| {
             tracing::info!(target: "routing", session_ref = session, outcome, why,
                 reported_credential = report["credential_id"].as_str(),
