@@ -657,7 +657,8 @@ impl Tx<'_> {
     ) -> rusqlite::Result<Option<String>> {
         self.tx
             .query_row(
-                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+                "SELECT mid FROM harness_runner_entry INDEXED BY harness_runner_entry_role
+                 WHERE session_ref=?1 AND lineage=?2
                  AND role='assistant' AND ordinal<?3 ORDER BY ordinal DESC LIMIT 1",
                 params![self.session_ref, lineage, sql_i64(ordinal)?],
                 |row| row.get(0),

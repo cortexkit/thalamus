@@ -1,5 +1,4 @@
 use super::*;
-use crate::runner::harness_move::sealed_list::Read;
 use crate::runner::store::Tx;
 use cortexkit_role_compaction::view::{AppliedView, Edit, EditOp, View};
 use cortexkit_role_llm_runner::output_refs::{Descriptor, Resolution, Target};
@@ -127,72 +126,53 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
         params![reference, serde_json::to_string(&views).unwrap()],
     )
     .unwrap();
+    tx.execute(
+        "INSERT INTO harness_runner_moved_message VALUES (?1,'reply',5,'module','sent','typed',?2)",
+        params![
+            reference,
+            json!({"facts":{"sender":"module","send_id":"sent","client_message_id":"typed"}})
+                .to_string()
+        ],
+    )
+    .unwrap();
     tx.execute("INSERT INTO harness_runner_run VALUES (?1,'old-run',1,?2,'{\"state\":\"completed\"}')",
         params![reference,json!({"rich_ui":{"dialect":"1.0","catalog_digest":"c".repeat(64)},"unportable":"RUN_EXECUTION_SECRET"}).to_string()]).unwrap();
     reference
 }
 
-/// A move that leaves older messages behind looks each fact up by message. It must find what
-/// the visit of the whole chat finds, at the source and in a chat that was moved before.
+/// A move that leaves older messages behind looks each message's sends up on their own. It must
+/// find what the visit of the whole chat finds, at the source and in a chat that was moved
+/// before.
 #[test]
-fn the_facts_of_the_moved_messages_are_those_of_the_whole_visit() {
-    fn kept(
-        visit: impl FnOnce(
-            &mut dyn FnMut(&str, &str, String, bool, bool) -> rusqlite::Result<()>,
-        ) -> rusqlite::Result<()>,
-    ) -> BTreeMap<(String, String), Vec<(String, bool)>> {
-        let mut facts = BTreeMap::<_, Vec<_>>::new();
-        visit(&mut |kind, id, value, replace, element| {
-            let kept = facts.entry((kind.to_owned(), id.to_owned())).or_default();
-            if replace {
-                kept.clear();
+fn the_sends_of_the_moved_messages_are_those_of_the_whole_visit() {
+    let compare = |tx: &Connection, reference: &str| {
+        let mut whole = BTreeMap::<String, Vec<(String, bool)>>::new();
+        display::visit_translation(tx, reference, true, |kind, id, value, replace, element| {
+            if kind == "message" {
+                let kept = whole.entry(id.to_owned()).or_default();
+                if replace {
+                    kept.clear();
+                }
+                kept.push((value, element));
             }
-            kept.push((value, element));
             Ok(())
         })
         .unwrap();
-        facts
-    }
-    let compare = |tx: &Connection, reference: &str| {
-        let whole = kept(|add| display::visit_translation(tx, reference, true, add));
         let moved = |mids: &[&str]| {
-            let moved: Vec<Read> = mids
-                .iter()
-                .map(|mid| {
-                    tx.query_row(
-                        "SELECT i.ordinal,e.run_id,ifnull(e.origin='host' AND e.role='assistant',0)
-                         FROM harness_runner_message_index i
-                         LEFT JOIN harness_runner_entry e USING(session_ref,mid)
-                         WHERE i.session_ref=?1 AND i.mid=?2",
-                        [reference, mid],
-                        |row| {
-                            Ok(Read {
-                                mid: (*mid).to_owned(),
-                                ordinal: crate::sqlite_integer::read_u64(row, 0)?,
-                                run: row.get(1)?,
-                                reply: row.get(2)?,
-                            })
-                        },
-                    )
-                    .unwrap()
-                })
-                .collect();
-            kept(|add| {
-                display::visit_moved(
-                    tx,
-                    reference,
-                    moved.iter(),
-                    true,
-                    |kind, id, value, element| add(kind, id, value, false, element),
-                )
+            let mut found = BTreeMap::<String, Vec<(String, bool)>>::new();
+            display::visit_moved(tx, reference, mids.iter().copied(), |id, value, element| {
+                found
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push((value, element));
+                Ok(())
             })
+            .unwrap();
+            found
         };
+        assert!(!whole.is_empty());
         assert_eq!(moved(&["before-cut", "reply", "user"]), whole);
-        let kinds: Vec<&str> = whole.keys().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds, ["cut_calls", "message", "reply_method", "rich_ui"]);
-        let one = moved(&["user"]);
-        let kinds: Vec<&str> = one.keys().map(|(kind, _)| kind.as_str()).collect();
-        assert_eq!(kinds, ["message", "rich_ui"], "nothing of another message");
+        assert_eq!(moved(&["reply"]), BTreeMap::new(), "nothing of another");
     };
     let mut source = store();
     let source = source.transaction().unwrap();
@@ -425,6 +405,7 @@ fn round_trip(harness: &str) {
         "runner_compaction_progress",
         "harness_runner_signed_floor",
         "harness_runner_imported_display",
+        "harness_runner_moved_message",
     ] {
         assert!(document.tables.contains_key(required), "missing {required}");
     }

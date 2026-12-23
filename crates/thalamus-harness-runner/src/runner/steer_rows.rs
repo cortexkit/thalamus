@@ -108,6 +108,14 @@ impl SteerRow {
     }
 }
 
+/// The marks of the host's own words before and after a person's in `frame`, as a projection of
+/// the framed message names them ([`SteerRow::host_parts`]).
+pub(super) fn edge_marks(frame: &HostFrame) -> [HostPart; 2] {
+    ["head", "tail"].map(|edge| {
+        HostPart::new(format!("{}#host_frame:{edge}", frame.part)).with_host_code(&frame.code)
+    })
+}
+
 impl Runner {
     pub(super) fn serve_host_frame_lists(&self) -> bool {
         #[cfg(any(test, feature = "test-seams"))]

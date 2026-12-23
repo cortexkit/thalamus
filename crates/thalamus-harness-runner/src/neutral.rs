@@ -78,6 +78,16 @@ pub struct Known {
     /// Pi assistant messages whose API supplies encrypted reasoning and whose stored
     /// ordinal is at or after the session's seal boundary.
     pub pi_encrypted: HashSet<String>,
+    /// When messages that came from another harness were written, by message id. The file
+    /// that the change of harness wrote can date them otherwise.
+    pub written_at: HashMap<String, u64>,
+}
+
+impl Known {
+    /// When message `mid` was written, which its harness's file dates `stored`.
+    pub(crate) fn written_at(&self, mid: &str, stored: u64) -> u64 {
+        self.written_at.get(mid).copied().unwrap_or(stored)
+    }
 }
 
 /// A host message that can't be mapped: the session's transcript can't be read as

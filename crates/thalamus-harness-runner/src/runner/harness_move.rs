@@ -2,6 +2,7 @@
 
 pub mod agy;
 pub mod app;
+mod beside;
 pub mod border;
 pub mod broca;
 pub mod calls;
@@ -1011,7 +1012,6 @@ impl Runner {
                         &setup,
                         border,
                         &mut translated,
-                        &staged,
                     )
                     .await?;
                 change(&mut list);
@@ -1258,24 +1258,12 @@ impl Runner {
         files::parents(&list)?;
         let messages = spool::Spool::temporary(list.parent().expect("preview has a folder"))
             .map_err(unavailable)?;
-        // The list of a move after a border is made with the written messages at hand.
-        let written = match &border {
-            Some(_) => {
-                let folder = list.parent().expect("preview has a folder");
-                Some(crate::private_fs::temp_file_in(folder).map_err(unavailable)?)
-            }
-            None => None,
-        };
-        let out: Box<dyn Write + Send> = match &written {
-            Some(file) => Box::new(BufWriter::new(file.reopen().map_err(unavailable)?)),
-            None => Box::new(io::sink()),
-        };
         let mut translated = self
             .map_translation(
                 reference,
                 &head,
                 Destination::new(
-                    out,
+                    io::sink(),
                     reference,
                     &head.session,
                     &target,
@@ -1333,10 +1321,6 @@ impl Runner {
         let route_name = request.session_name.unwrap_or_else(|| direction.native(id));
         if let Some(border) = &border {
             self.collect_facts(reference, &head, &translated.list)?;
-            let staged = match &written {
-                Some(file) => self.staged_rows(direction, file.path())?,
-                None => Vec::new(),
-            };
             let (sealed, _) = self
                 .sealed_list(
                     reference,
@@ -1346,7 +1330,6 @@ impl Runner {
                     &setup,
                     border,
                     &mut translated,
-                    &staged,
                 )
                 .await?;
             files::write(&list, &sealed)?;
@@ -1518,7 +1501,6 @@ impl Runner {
                     &intent.setup,
                     border,
                     &mut translated,
-                    &staged,
                 )
                 .await?;
             #[cfg(any(test, feature = "test-seams"))]
@@ -1788,6 +1770,7 @@ impl Runner {
             }
             for (entry, body) in rows {
                 next = entry.ordinal + 1;
+                let body = body.map(Arc::new);
                 let source = mapping::Source {
                     mid: entry.mid,
                     ordinal: line.mapped(entry.ordinal),
@@ -1796,26 +1779,21 @@ impl Runner {
                     while let Some((_, ordinal, row)) =
                         left.next_if(|(before, ..)| *before <= entry.ordinal)
                     {
-                        detail.source(ordinal, row)?;
+                        detail.source(ordinal, Arc::new(row))?;
                     }
                     if let (Some(ordinal), Some(body)) = (source.ordinal, &body) {
                         detail.source(ordinal, body.clone())?;
                     }
-                    detail.moved.push(sealed_list::Read {
-                        mid: source.mid.clone(),
-                        ordinal: entry.ordinal,
-                        run: entry.run_id,
-                        reply: entry.origin == "host" && entry.role == "assistant",
-                    });
+                    detail.moved.push(source.mid.clone());
                 }
                 let suffixes = rides.remove(&source.mid).unwrap_or_default();
                 let cuts = bound.remove(&source.mid).unwrap_or_default();
-                destination.push(source, body.as_ref(), suffixes, cuts)?;
+                destination.push(source, body.as_deref(), suffixes, cuts)?;
             }
         }
         if let Some(detail) = destination.detail() {
             for (_, ordinal, row) in left {
-                detail.source(ordinal, row)?;
+                detail.source(ordinal, Arc::new(row))?;
             }
         }
         whole(destination.finish(numbers)?)
@@ -1851,18 +1829,58 @@ impl Runner {
             .collect()
     }
 
-    /// Put the source's display facts of what moves into the translation's spool.
+    /// Put the source's display facts of what moves into the translation's spool. A move after a
+    /// border has them from [`Self::told_sources`] and takes only the sends here, which the
+    /// runner reads itself.
     fn collect_facts(&self, reference: &str, head: &Head, list: &MoveList) -> Result<(), Refusal> {
         let methods = super::reply_method::enabled(&head.session.harness);
         self.store
             .read(reference, |tx| match &list.detail {
-                Some(detail) => {
-                    list.messages
-                        .collect_facts_of(tx.tx, reference, &detail.moved, methods)
-                }
+                Some(detail) => list
+                    .messages
+                    .collect_sends_of(tx.tx, reference, &detail.moved),
                 None => list.messages.collect_facts(tx.tx, reference, methods),
             })
             .map_err(Into::into)
+    }
+
+    /// What `session.read` serves beside the source's messages after `border`, by their numbers.
+    async fn told_sources(
+        &self,
+        reference: &str,
+        border: &Border,
+        bodies: &super::closed::Bodies,
+    ) -> Result<beside::Sources, Refusal> {
+        let history = self.closed_history(reference).await?;
+        let mut sources = beside::Sources::new();
+        let mut base = Some(super::closed::ClosedBase {
+            ordinal: border.ordinal,
+            tag: border.tag_checkpoint,
+        });
+        while let Some(from) = base {
+            let (messages, next) = self
+                .facts_page(&history, from.ordinal + 1, base, bodies)
+                .await?;
+            let mids: Vec<&str> = messages.iter().map(|m| m.entry.mid.as_str()).collect();
+            let moved = self.store.read(reference, |tx| tx.moved_messages(&mids))?;
+            for message in messages {
+                // The index's time, which a read serves. The harness's own can differ from it.
+                let written_at = message.facts.get("written_at").and_then(Value::as_u64);
+                let written_at = written_at.unwrap_or(message.entry.written_at);
+                let told = package::facts::told(&message)?;
+                let moved = moved
+                    .get(&message.entry.mid)
+                    .and_then(|m| m.beside.as_ref());
+                let source = beside::Source {
+                    written_at,
+                    results_at: moved.and_then(|beside| beside.results_at),
+                    told,
+                };
+                sources.insert(message.entry.ordinal, source);
+            }
+            base = next;
+        }
+        Ok(sources)
     }
 
     /// The version 2 list of a move after `border`, from what `translated` collected, and what
@@ -1877,26 +1895,24 @@ impl Runner {
         setup: &Setup,
         border: &Border,
         translated: &mut Finished,
-        staged: &[Value],
     ) -> Result<(move_list::MoveList, sealed_list::Rows), Refusal> {
         use cortexkit_role_compaction::{read, setup::ModelRef};
 
         let list = &mut translated.list;
-        let mut detail = list
+        let detail = list
             .detail
             .take()
             .ok_or_else(|| unavailable("the translation collected no origins"))?;
-        if target.direction == Direction::ToClaude {
-            detail.take_times(staged);
-        }
         let compaction = self
             .compaction()
             .ok_or_else(|| unavailable("this module holds no compaction state"))?;
         let (context_window, output_limit) = target
             .limits
             .ok_or_else(|| disabled_target(target.direction))?;
+        let sources = self.told_sources(reference, border, &detail.bodies).await?;
         let rows = detail.finish(
             &list.messages,
+            &sources,
             sealed_list::Numbering {
                 first: border.ordinal + 1,
                 tag: border.tag_checkpoint,
@@ -2104,6 +2120,10 @@ impl Runner {
                 .await?;
         }
         files.publish(&ready.journal, &ready.list)?;
+        let messages = match &ready.after_border {
+            Some(_) => spool.beside().map_err(unavailable)?,
+            None => Vec::new(),
+        };
         let newest = &ready.tail;
         self.store
             .cuts
@@ -2129,6 +2149,7 @@ impl Runner {
                         ordinal: newest.ordinal,
                         numbers: ready.numbers,
                         border: ready.after_border.clone(),
+                        messages: &messages,
                     },
                 )
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;

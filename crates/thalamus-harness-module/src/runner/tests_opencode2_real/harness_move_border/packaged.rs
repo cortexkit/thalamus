@@ -35,7 +35,7 @@ async fn real_harness_move_after_a_border_from_antigravity() {
         binding: source,
         mut plan,
         covered,
-    } = source_chat("move-from-agy", false).await;
+    } = source_chat("move-from-agy", false, false).await;
     plan.as_object_mut().unwrap().remove("model");
     rig.provider.tool_replies.lock().unwrap().insert(
         ("prefrontal-core".into(), "knowhow".into()),

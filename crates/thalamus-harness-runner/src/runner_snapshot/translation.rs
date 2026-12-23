@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     neutral::views::{Marker, Moved, TranslatedSeed, Views},
-    runner::harness_move::AfterBorder,
+    runner::{harness_move::AfterBorder, store::moved_messages::MovedMessage},
     sqlite_integer::sql_i64,
 };
 
@@ -18,6 +18,8 @@ pub struct Translation<'a> {
     pub numbers: crate::runner::store::message_numbers::Numbers,
     /// Set when only the messages after a border moved.
     pub border: Option<AfterBorder>,
+    /// What stands beside the moved messages, for a move after a border.
+    pub messages: &'a [MovedMessage],
 }
 
 /// Stage the destination's empty line and immutable move seed, in the same pending
@@ -211,7 +213,12 @@ fn seed_tables(
         serde_json::to_string(&crate::neutral::store::SetupState::default())?,
     ])?;
     let ordinal = sql_i64(seed.ordinal)?;
-    tx.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4)", params![out, seed.newest, ordinal, sql_i64(seed.last_activity)?])?;
+    for message in seed.messages {
+        message.insert(tx, out)?;
+    }
+    let newest = (seed.messages.iter()).find(|message| message.mid == seed.newest);
+    let written_at = newest.map_or(seed.last_activity, |message| message.written_at);
+    tx.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4)", params![out, seed.newest, ordinal, sql_i64(written_at)?])?;
     let (low, high) = seed
         .numbers
         .map(|(l, h)| Ok::<_, rusqlite::Error>((Some(sql_i64(l)?), Some(sql_i64(h)?))))
@@ -224,10 +231,13 @@ fn seed_tables(
         "runner_compaction_session",
         "harness_runner_message_index",
         "harness_runner_message_numbers",
+        "harness_runner_moved_message",
     ] {
-        snapshot
-            .tables
-            .insert(table.into(), rows::read(tx, out, table)?);
+        let data = rows::read(tx, out, table)?;
+        // A move without a border has none, and its seed stays as it always was.
+        if !data.rows.is_empty() {
+            snapshot.tables.insert(table.into(), data);
+        }
     }
     Ok(())
 }

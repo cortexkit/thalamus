@@ -9,8 +9,9 @@
 //! can be committed, [`compare`] maps the staged messages once more, from the bytes the
 //! destination will read, and holds them against the list.
 
-use super::{mapping::Source, spool::Spool, unavailable, Refusal, CLAUDE_CODE};
+use super::{beside, mapping::Source, spool::Spool, unavailable, Refusal, CLAUDE_CODE};
 use crate::neutral::{self, mapping::map_numbered_rows, Known};
+use crate::runner::closed::Bodies;
 use crate::runner_snapshot::display::Delivery;
 use cortexkit_role_compaction::move_list::{
     EntryRef, MoveList, MoveRow, SourceAttachment, SourceEntry, SourcePart,
@@ -21,6 +22,7 @@ use cortexkit_role_llm_runner::harness_move as package;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 use thalamus_harness::ledger::delivery_text_sha256;
 
 /// The blocks of a mapped message that come from one source message.
@@ -279,7 +281,7 @@ fn finished(status: &ToolStatus) -> bool {
 /// the next one on every harness, so no more rows than those have to be held.
 struct Mapper {
     harness: &'static str,
-    rows: Vec<(u64, Value)>,
+    rows: Vec<(u64, Arc<Value>)>,
 }
 
 impl Mapper {
@@ -290,7 +292,7 @@ impl Mapper {
         }
     }
 
-    fn push(&mut self, ordinal: u64, row: Value) -> Result<Vec<Mapped>, Refusal> {
+    fn push(&mut self, ordinal: u64, row: Arc<Value>) -> Result<Vec<Mapped>, Refusal> {
         let reply = row["type"] == "assistant"
             || matches!(row["role"].as_str(), Some("assistant" | "model"));
         let done = if reply { self.take()? } else { Vec::new() };
@@ -303,7 +305,7 @@ impl Mapper {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let bodies: Vec<&Value> = rows.iter().map(|(_, row)| row).collect();
+        let bodies: Vec<&Value> = rows.iter().map(|(_, row)| &**row).collect();
         let mut entries: HashMap<String, Entry> =
             map_rows(self.harness, &bodies, &Known::default(), 1)?
                 .into_iter()
@@ -346,16 +348,6 @@ fn map_rows<R: std::borrow::Borrow<Value>>(
         .map_err(|error| unavailable(format!("a moved message can't be read back: {error:?}")))
 }
 
-/// One source entry the move reads, as far as its display facts are looked up by it.
-pub struct Read {
-    pub mid: String,
-    /// Its place in the runner's index.
-    pub ordinal: u64,
-    pub run: Option<String>,
-    /// Whether a model wrote it.
-    pub reply: bool,
-}
-
 /// What a translation collects for its list while it walks the source.
 pub struct Detail {
     harness: &'static str,
@@ -364,8 +356,10 @@ pub struct Detail {
     shares: Vec<Vec<Share>>,
     read: Mapper,
     origins: Vec<Origin>,
-    /// The source's entries after the border, in order.
-    pub(super) moved: Vec<Read>,
+    /// The ids of the source's entries after the border, in order.
+    pub(super) moved: Vec<String>,
+    /// The harness's own messages of these entries. What stands beside them is read with them.
+    pub(super) bodies: Bodies,
     /// The digests a send's text can have in each text of a user message with several, by
     /// message and part: the text's own, and that of the words inside Claude Code's wrapper
     /// around a message sent during a turn.
@@ -401,12 +395,13 @@ impl Detail {
             read: Mapper::new(source.unwrap_or_default()),
             origins: Vec::new(),
             moved: Vec::new(),
+            bodies: Bodies::new(),
             texts: HashMap::new(),
         }
     }
 
     /// The source's entry `ordinal`, as its harness serves the row.
-    pub(super) fn source(&mut self, ordinal: u64, row: Value) -> Result<(), Refusal> {
+    pub(super) fn source(&mut self, ordinal: u64, row: Arc<Value>) -> Result<(), Refusal> {
         if row["message"]["role"] == "user" {
             let mut texts: HashMap<String, Vec<String>> = HashMap::new();
             for (index, block) in row["message"]["content"]
@@ -431,6 +426,9 @@ impl Detail {
                 let mid = row["id"].as_str().unwrap_or_default();
                 self.texts.insert(mid.to_owned(), texts);
             }
+        }
+        if let Some(mid) = row["id"].as_str() {
+            self.bodies.insert(mid.to_owned(), row.clone());
         }
         let done = self.read.push(ordinal, row)?;
         self.read_entries(done);
@@ -554,19 +552,6 @@ impl Detail {
         self.rows[at]["id"].as_str().unwrap_or_default()
     }
 
-    /// Take the time of each row from the staged ones. Claude Code's file has a time for
-    /// each reply, but dates every other message by the request that first carried it, and
-    /// messages of the same content alike. The destination's reads give the times they find in
-    /// that file, so the list takes them from there too.
-    pub(super) fn take_times(&mut self, staged: &[Value]) {
-        let staged = staged.iter().filter(|row| row["type"] != "compaction");
-        for (row, staged) in self.rows.iter_mut().zip(staged) {
-            if row["id"] == staged["id"] {
-                row["time"]["created"] = staged["time"]["created"].clone();
-            }
-        }
-    }
-
     /// Give each row of a user message that became several the marks of the sends its text
     /// came from. A row without its message's marks would show a module's words as the
     /// person's own. The message's facts are in `spool` by its own id, which only its first
@@ -630,16 +615,30 @@ impl Detail {
     }
 
     /// The list's rows and the source's entries behind them, once everything is translated
-    /// and the source's display facts are in `spool`.
-    pub(super) fn finish(mut self, spool: &Spool, numbering: Numbering) -> Result<Rows, Refusal> {
+    /// and the sends of the source's messages are in `spool`. `sources` tell what stands beside
+    /// each of these messages; what the rows get of it goes into the spool, too.
+    pub(super) fn finish(
+        mut self,
+        spool: &Spool,
+        sources: &beside::Sources,
+        numbering: Numbering,
+    ) -> Result<Rows, Refusal> {
         let read = self.read.take()?;
         self.read_entries(read);
         self.split_marks(spool)?;
-        let known = known(
-            &self.rows,
-            spool.message_facts().map_err(unavailable)?,
-            numbering.owner.as_deref(),
-        );
+        let sends = spool.message_facts().map_err(unavailable)?;
+        let rows = beside::Rows {
+            harness: self.harness,
+            rows: &self.rows,
+            shares: &self.shares,
+        };
+        let beside = beside::of(&rows, sources, &sends);
+        spool.keep_beside(&beside).map_err(unavailable)?;
+        let mut known = known(&self.rows, sends, numbering.owner.as_deref());
+        known.written_at = beside
+            .into_iter()
+            .map(|message| (message.mid, message.written_at))
+            .collect();
         let entries = numbering.number(self.harness, &self.rows, &known)?;
         if entries.len() != self.rows.len() {
             return Err(unavailable("a moved message isn't an entry of its harness"));

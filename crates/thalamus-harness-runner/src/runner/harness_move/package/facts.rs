@@ -8,7 +8,7 @@
 //! isn't. The archive's own normal form gives the closed row's positions, and
 //! [`Places`] leads back from them.
 
-use crate::runner::closed::message_refusal;
+use crate::runner::closed::{message_refusal, name_by_position};
 use crate::runner::Refusal;
 use cortexkit_role_compaction::part::PartBody;
 use cortexkit_role_compaction::read::Entry as NeutralEntry;
@@ -26,6 +26,34 @@ const FILE_NAME_BYTES: usize = 1024;
 /// The message's facts, or `None` for a message that `session.read` doesn't list and for one
 /// without any.
 pub(super) fn of(source: &ClosedMessage) -> Result<Option<EntryFacts>, Refusal> {
+    Ok(told(source)?.map(|told| told.facts))
+}
+
+/// A message's facts, and what is needed to give its parts other names.
+#[derive(Clone, Debug, Default)]
+pub(in crate::runner::harness_move) struct Told {
+    pub facts: EntryFacts,
+    /// The calls whose arguments arrived incomplete, by call id. A read says so beside the
+    /// call's times, and the contract's facts have no member for it.
+    pub incomplete_calls: Vec<String>,
+    /// What stands at each position that a number in the facts names.
+    pub slots: Vec<Slot>,
+    /// The part and the call id of each call, in order: the order of the facts about calls.
+    pub calls: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::runner::harness_move) enum Slot {
+    /// The part with this id.
+    Part(String),
+    /// The result of a call in an earlier message: that message's number and the call's id.
+    Result(u64, String),
+}
+
+/// [`of`], for a message that goes to a harness of this runner.
+pub(in crate::runner::harness_move) fn told(
+    source: &ClosedMessage,
+) -> Result<Option<Told>, Refusal> {
     if !source.listed {
         return Ok(None);
     }
@@ -39,7 +67,7 @@ pub(super) fn of(source: &ClosedMessage) -> Result<Option<EntryFacts>, Refusal> 
         .iter()
         .any(|name| light.facts.contains_key(*name));
     let marks = framed.then(|| light.facts.remove("host_parts")).flatten();
-    let whole: Vec<_> = marks
+    let mut whole: Vec<_> = marks
         .as_ref()
         .and_then(Value::as_array)
         .into_iter()
@@ -51,8 +79,17 @@ pub(super) fn of(source: &ClosedMessage) -> Result<Option<EntryFacts>, Refusal> 
         })
         .cloned()
         .collect();
+    let incomplete_calls = incomplete(&mut light.facts);
+    name_by_position(&mut light);
+    let slots = slots(source, &light);
+    let named: Vec<String> = light
+        .entry
+        .parts
+        .iter()
+        .map(|part| part.id.clone())
+        .collect();
     let closed = normalize(light).map_err(|error| refuse(&error.to_string()))?;
-    let places = Places::new(&source.entry, &closed);
+    let places = Places::new(&source.entry, named, &closed);
     let mut facts = closed.facts;
     // The entry's own part ids.
     facts.remove("part_keys");
@@ -66,15 +103,12 @@ pub(super) fn of(source: &ClosedMessage) -> Result<Option<EntryFacts>, Refusal> 
         }
     }
     if framed {
-        let own = |mark: &Value| {
-            source
-                .entry
+        for mark in &mut whole {
+            let own = places
                 .parts
                 .iter()
-                .any(|part| mark["part"] == part.id)
-        };
-        if !whole.iter().all(own) {
-            return Err(wrong());
+                .position(|(name, _)| mark["part"] == **name);
+            mark["part"] = json!(source.entry.parts[own.ok_or_else(wrong)?].id);
         }
         facts.insert("host_parts".into(), Value::Array(whole));
     }
@@ -122,13 +156,54 @@ pub(super) fn of(source: &ClosedMessage) -> Result<Option<EntryFacts>, Refusal> 
         return Ok(None);
     }
     // The contract's type refuses a member it doesn't know, so none is lost in silence.
-    serde_json::from_value(Value::Object(facts))
-        .map(Some)
-        .map_err(|error| {
-            refuse(&format!(
-                "the move package can't express the message's facts: {error}"
-            ))
-        })
+    let facts = serde_json::from_value(Value::Object(facts)).map_err(|error| {
+        refuse(&format!(
+            "the move package can't express the message's facts: {error}"
+        ))
+    })?;
+    let calls = source
+        .entry
+        .parts
+        .iter()
+        .filter_map(|part| match &part.body {
+            PartBody::Tool(tool) => Some((part.id.clone(), tool.call_id.clone())),
+            _ => None,
+        });
+    Ok(Some(Told {
+        facts,
+        incomplete_calls,
+        slots,
+        calls: calls.collect(),
+    }))
+}
+
+/// Take the reason of calls that arrived incomplete out of their times, and answer their ids.
+fn incomplete(facts: &mut Map<String, Value>) -> Vec<String> {
+    let mut calls = Vec::new();
+    for time in items(facts, "tool_times") {
+        let reason = time.as_object_mut().and_then(|time| time.remove("reason"));
+        if reason.is_some_and(|reason| reason == crate::runner::cut_steps::INCOMPLETE) {
+            calls.extend(time["tool_call_id"].as_str().map(str::to_owned));
+        }
+    }
+    calls
+}
+
+/// What stands at each position of the message as the package counts it: the results it stores
+/// at their places in `light`, and its own parts, in order, at the others.
+fn slots(source: &ClosedMessage, light: &ClosedMessage) -> Vec<Slot> {
+    let mut parts = source.entry.parts.iter();
+    let mut results = light.results.iter().peekable();
+    let mut slots = Vec::with_capacity(parts.len() + results.len());
+    loop {
+        if let Some(result) = results.next_if(|result| result.index == slots.len()) {
+            slots.push(Slot::Result(result.call, result.call_id.clone()));
+        } else if let Some(part) = parts.next() {
+            slots.push(Slot::Part(part.id.clone()));
+        } else {
+            return slots;
+        }
+    }
 }
 
 /// The message without the bytes of its files and without what was cut from its results, which
@@ -194,8 +269,8 @@ fn name_carrier(call: &mut Value) {
 
 /// Where the blocks of a closed row stand in the package's message.
 struct Places<'a> {
-    /// The entry's part id and the block, for each part in order.
-    parts: Vec<(&'a str, u64)>,
+    /// The name of each part in the facts that count parts, and its block, in order.
+    parts: Vec<(String, u64)>,
     by_block: HashMap<String, &'a str>,
     /// The blocks of results that stand right after their call, which the package doesn't
     /// count.
@@ -203,13 +278,15 @@ struct Places<'a> {
 }
 
 impl<'a> Places<'a> {
-    fn new(source: &'a NeutralEntry, closed: &NeutralMessage) -> Self {
+    /// `named` are the parts' names in the facts that count parts.
+    fn new(source: &'a NeutralEntry, named: Vec<String>, closed: &NeutralMessage) -> Self {
         let mut parts = Vec::with_capacity(source.parts.len());
         let mut by_block = HashMap::new();
         let mut inline = Vec::new();
-        for (own, sealed) in source.parts.iter().zip(&closed.entry.parts) {
+        let own = source.parts.iter().zip(named);
+        for ((own, name), sealed) in own.zip(&closed.entry.parts) {
             let block = sealed.id.parse().expect("a closed part's id is its block");
-            parts.push((own.id.as_str(), block));
+            parts.push((name, block));
             by_block.insert(sealed.id.clone(), own.id.as_str());
             if let PartBody::Tool(tool) = &sealed.body {
                 if closed.results_inline && tool.output.is_some() {

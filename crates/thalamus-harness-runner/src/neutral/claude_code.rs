@@ -182,7 +182,13 @@ pub fn entry(
         Value::Null => Vec::new(),
         _ => return Err(unreadable("message content is malformed")),
     };
-    let mut entry = Entry::new(ordinal, mid, role.clone(), written_at, parts);
+    let mut entry = Entry::new(
+        ordinal,
+        mid,
+        role.clone(),
+        known.written_at(mid, written_at),
+        parts,
+    );
     if let Some(facts) = known.host_frames.get(mid) {
         let verified = |fact: &cortexkit_role_llm_runner::attribution::HostFrame| {
             let frame = HostFrame::new(
@@ -255,6 +261,7 @@ pub fn inputs<'a>(
     results: &HashMap<String, &'a Value>,
 ) -> InputsRef<'a> {
     InputsRef {
+        written_at: known.written_at.get(mid).copied(),
         media_sizes: known.media_sizes.contains(mid),
         pi_encrypted: false,
         omitted: None,

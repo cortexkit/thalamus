@@ -697,6 +697,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                 || name.starts_with("harness_runner_stopped_step")
                 || name.starts_with("harness_runner_closed_")
                 || name.starts_with("harness_runner_sealed_")
+                || name.starts_with("harness_runner_moved_message")
                 || name.starts_with("harness_runner_tool_result")
                 || name.starts_with("runner_move_")
                 || name.starts_with("thalamus_import_")
@@ -741,6 +742,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_held_step_number",
             "harness_runner_held_step_ref",
             "harness_runner_legacy_discard_attempted",
+            "harness_runner_moved_message_client",
+            "harness_runner_moved_message_send",
             "harness_runner_routing_admissions_session",
             "harness_runner_run_by_id",
             "harness_runner_sealed_move_id",
@@ -774,6 +777,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_media_boundary",
             "harness_runner_move_stream",
             "harness_runner_move_stream_id",
+            "harness_runner_moved_message",
             "harness_runner_payer_pending_run",
             "harness_runner_pending_import",
             "harness_runner_retirement_erase",

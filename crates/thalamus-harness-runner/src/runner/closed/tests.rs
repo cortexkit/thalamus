@@ -1148,6 +1148,9 @@ fn the_read_entry_shape_has_an_explicit_facts_policy() {
         display_reasoning: vec![super::super::thinking::DisplayReasoning::thinking(
             "Thought.".into(),
         )],
+        attribution: None,
+        reasoning_summaries: Vec::new(),
+        file_names: Vec::new(),
         message: &raw,
         digest: Some("fixture-digest"),
         part_digests: Some(Vec::new()),

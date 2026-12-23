@@ -266,6 +266,7 @@ pub(crate) mod media;
 pub mod media_backfill;
 pub mod message_numbers;
 pub(crate) mod model_digest;
+pub mod moved_messages;
 mod native_sessions;
 pub(crate) mod number_fill;
 pub mod number_unknown;
@@ -568,6 +569,9 @@ pub struct Tx<'a> {
     /// Host message bodies this transaction stored, so its own later reads of them
     /// don't go back to the harness.
     fresh: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    /// Rows of messages from another harness that this transaction removed with their
+    /// messages, for one it stores again.
+    cut_moved: moved_messages::CutMoved,
     block_order_mismatches: std::cell::RefCell<std::collections::BTreeMap<String, &'static str>>,
     /// Set when this transaction ended or retired the session's lifetime. The writer
     /// signals the session's watchers after the commit even when no event was appended,
@@ -663,6 +667,7 @@ impl<'a> Tx<'a> {
             session_record_changes: Default::default(),
             content: None,
             fresh: Default::default(),
+            cut_moved: Default::default(),
             block_order_mismatches: Default::default(),
             payer: None,
         }
@@ -1789,6 +1794,7 @@ impl Store {
                     session_record_changes: Default::default(),
                     content: Some(&content),
                     fresh: Default::default(),
+                    cut_moved: Default::default(),
                     block_order_mismatches: Default::default(),
                     payer: None,
                 }
@@ -2104,6 +2110,7 @@ impl Store {
                     session_record_changes: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
+                    cut_moved: Default::default(),
                     block_order_mismatches: Default::default(),
                     payer: payer.as_deref(),
                 };
@@ -2323,6 +2330,7 @@ impl Store {
                     session_record_changes: Default::default(),
                     content: Some(&self.content),
                     fresh: Default::default(),
+                    cut_moved: Default::default(),
                     block_order_mismatches: Default::default(),
                     payer: payer.as_deref(),
                 };
@@ -2695,6 +2703,7 @@ impl Store {
             session_record_changes: Default::default(),
             content: Some(&self.content),
             fresh: Default::default(),
+            cut_moved: Default::default(),
             block_order_mismatches: Default::default(),
             payer: None,
         }

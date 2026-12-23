@@ -20,6 +20,7 @@ use cortexkit_role_llm_runner::{
 use serde_json::value::RawValue;
 use thalamus_harness::contract::DeliveryId;
 
+mod moved;
 pub(super) mod sealed;
 
 /// The transport frame limit a complete reply must fit, header included.
@@ -1074,6 +1075,14 @@ pub(super) struct Entry<'a> {
     /// left out of an entry that fits a frame only without it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub display_reasoning: Vec<super::thinking::DisplayReasoning>,
+    /// Kept beside a message that came from another harness or runner. No harness here records
+    /// the first two on its own messages, and its own messages hold their files' names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<cortexkit_role_llm_runner::attribution::Attribution>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_summaries: Vec<cortexkit_role_llm_runner::read::ReasoningSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file_names: Vec<cortexkit_role_llm_runner::read::FileName>,
     pub message: &'a RawValue,
     /// Content digests of the inline message and its parts: sent on descriptors reads,
     /// absent on inline ones, which therefore stay exactly as before.
@@ -1780,7 +1789,9 @@ impl Runner {
             MediaMode::Inline,
             ReadOptions {
                 rich_ui: true,
-                reply_method: super::reply_method::enabled(&session.harness),
+                // A harness that records none answers none, except for a message that came from
+                // another one.
+                reply_method: true,
                 display_facts: true,
                 // These switches change session.history or the body, not the read facts.
                 senders: false,
@@ -1962,6 +1973,12 @@ impl Runner {
             &ordinals[..ordinals.len().min(limit)],
             options.display_facts,
         );
+        // What stands beside the page's messages that came from another harness, read at once.
+        let moved = self.store.snapshot(session_ref, |tx| match checked {
+            Some(checked) => tx.moved_messages(&[&checked.mid]),
+            None => tx.moved_messages_at(&session.lineage, &ordinals[..ordinals.len().min(limit)]),
+        })?;
+        let lists = self.serve_host_frame_lists();
         type Stored = super::store::entries::Entry;
         let mut encode = |stored: &Stored, reasoning: bool| -> Result<String, Refusal> {
             let index = stored.ordinal as usize;
@@ -2056,7 +2073,9 @@ impl Runner {
                         .map_err(|_| unreadable(index, "not_json"))
                 })
                 .transpose()?;
-            let run = match &stored.run_id {
+            let moved = moved.get(&stored.mid).and_then(|row| row.beside.as_ref());
+            let run_id = stored.run_id.as_ref().filter(|_| moved.is_none());
+            let run = match run_id {
                 Some(run_id) => Some(RunAttribution {
                     run_id: run_id.clone(),
                     episode: "1".into(),
@@ -2064,22 +2083,26 @@ impl Runner {
                 }),
                 None => None,
             };
-            let rich_ui = entry_stamp(stored.run_id.as_ref(), &row.role, stored.ordinal)?;
-            let beside = self.beside(
-                session_ref,
-                session,
-                stored.ordinal,
-                &row.id,
-                &row.role,
-                &message,
-                stored.run_id.as_deref(),
-                options,
-            )?;
+            let rich_ui = entry_stamp(run_id, &row.role, stored.ordinal)?;
+            let beside = match moved {
+                Some(_) => Beside::default(),
+                None => self.beside(
+                    session_ref,
+                    session,
+                    stored.ordinal,
+                    &row.id,
+                    &row.role,
+                    &message,
+                    stored.run_id.as_deref(),
+                    options,
+                )?,
+            };
             let reply_method = self.read_reply_method(
                 session_ref,
                 stored,
                 &reply_methods,
-                (options.reply_method || options.display_rows)
+                moved.is_none()
+                    && (options.reply_method || options.display_rows)
                     && super::reply_method::enabled(&session.harness)
                     && beside.role.unwrap_or(&row.role) == "assistant",
             )?;
@@ -2111,15 +2134,18 @@ impl Runner {
                 time: &row.time,
                 written_at: stored.written_at,
                 delivered_as,
-                tool_calls: self.store.snapshot(session_ref, |tx| {
-                    super::call_identity::attribution_for_entry(
-                        tx,
-                        &super::call_identity::CallKeys::of(session),
-                        &serde_json::from_str(row.raw.get())
-                            .map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        &row.id,
-                    )
-                })?,
+                tool_calls: match moved {
+                    Some(_) => Vec::new(),
+                    None => self.store.snapshot(session_ref, |tx| {
+                        super::call_identity::attribution_for_entry(
+                            tx,
+                            &super::call_identity::CallKeys::of(session),
+                            &serde_json::from_str(row.raw.get())
+                                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                            &row.id,
+                        )
+                    })?,
+                },
                 run,
                 rich_ui,
                 reply_method,
@@ -2139,7 +2165,7 @@ impl Runner {
                     &row.id,
                     &row.role,
                     &message,
-                    block_orders.as_ref(),
+                    block_orders.as_ref().filter(|_| moved.is_none()),
                 ),
                 host_frame: beside.host_frame,
                 host_frames: beside.host_frames,
@@ -2156,6 +2182,9 @@ impl Runner {
                 } else {
                     Vec::new()
                 },
+                attribution: None,
+                reasoning_summaries: Vec::new(),
+                file_names: Vec::new(),
                 message: exposed.as_deref().unwrap_or(&row.raw),
                 digest: found.as_ref().map(|found| found.digest.as_str()),
                 part_digests: found.as_ref().map(|found| {
@@ -2169,9 +2198,13 @@ impl Runner {
                         .collect()
                 }),
             };
+            if let Some(moved) = moved {
+                moved::answer(&mut entry, moved, options, lists);
+            }
             sealed::bind_read(session_ref, &mut entry)?;
             if let Some(display) = display.as_deref_mut() {
-                display.project(self, session_ref, session, &entry, message);
+                let facts = moved.map(|moved| &moved.facts);
+                display.project(self, session_ref, session, &entry, message, facts);
             }
             serde_json::to_string(&entry).map_err(|_| unreadable(index, "entry_not_json"))
         };
@@ -2261,6 +2294,7 @@ impl Runner {
                             &reply_methods,
                             options,
                             block_orders.as_ref(),
+                            moved.get(&stored.mid).and_then(|row| row.beside.as_ref()),
                         ),
                         None => Err(unreadable(index, "entry_missing")),
                     }
@@ -2908,6 +2942,7 @@ impl Runner {
         reply_methods: &ReadReplyMethods,
         options: ReadOptions,
         block_orders: Option<&super::block_order::ReadOrders>,
+        moved: Option<&store::moved_messages::Beside>,
     ) -> Result<String, Refusal> {
         let ordinal = stored.ordinal;
         let display_facts = options.display_facts;
@@ -2930,7 +2965,8 @@ impl Runner {
         }
         .filter(|id| !id.is_empty())
         .ok_or_else(|| unreadable("message_id_missing"))?;
-        let run = match &found.run_id {
+        let run_id = found.run_id.as_ref().filter(|_| moved.is_none());
+        let run = match run_id {
             Some(run_id) => Some(RunAttribution {
                 run_id: run_id.clone(),
                 episode: "1".into(),
@@ -2956,24 +2992,28 @@ impl Runner {
             _ => None,
         }
         .unwrap_or_default();
-        let rich_ui = entry_stamp(found.run_id.as_ref(), role, found.ordinal)?;
+        let rich_ui = entry_stamp(run_id, role, found.ordinal)?;
         // The described message keeps each tool part's times and call ids: intake
         // replaces only media and large strings.
-        let beside = self.beside(
-            session_ref,
-            session,
-            found.ordinal,
-            mid,
-            role,
-            base,
-            found.run_id.as_deref(),
-            options,
-        )?;
+        let beside = match moved {
+            Some(_) => Beside::default(),
+            None => self.beside(
+                session_ref,
+                session,
+                found.ordinal,
+                mid,
+                role,
+                base,
+                found.run_id.as_deref(),
+                options,
+            )?,
+        };
         let reply_method = self.read_reply_method(
             session_ref,
             stored,
             reply_methods,
-            options.reply_method
+            moved.is_none()
+                && options.reply_method
                 && super::reply_method::enabled(&session.harness)
                 && beside.role.unwrap_or(role) == "assistant",
         )?;
@@ -3000,14 +3040,17 @@ impl Runner {
             time,
             written_at: found.written_at,
             delivered_as,
-            tool_calls: self.store.snapshot(session_ref, |tx| {
-                super::call_identity::attribution_for_entry(
-                    tx,
-                    &super::call_identity::CallKeys::of(session),
-                    base,
-                    mid,
-                )
-            })?,
+            tool_calls: match moved {
+                Some(_) => Vec::new(),
+                None => self.store.snapshot(session_ref, |tx| {
+                    super::call_identity::attribution_for_entry(
+                        tx,
+                        &super::call_identity::CallKeys::of(session),
+                        base,
+                        mid,
+                    )
+                })?,
+            },
             run,
             rich_ui,
             reply_method,
@@ -3021,7 +3064,14 @@ impl Runner {
             tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
             host_parts: beside.host_parts,
             model_fallback: beside.model_fallback,
-            part_orders: self.read_part_orders(session_ref, session, mid, role, base, block_orders),
+            part_orders: self.read_part_orders(
+                session_ref,
+                session,
+                mid,
+                role,
+                base,
+                block_orders.filter(|_| moved.is_none()),
+            ),
             host_frame: beside.host_frame,
             host_frames: beside.host_frames,
             runner_entry: (display_facts || options.display_rows)
@@ -3030,6 +3080,9 @@ impl Runner {
             completed_at: completed_at.or(beside.completed_at),
             created_at,
             display_reasoning: Vec::new(),
+            attribution: None,
+            reasoning_summaries: Vec::new(),
+            file_names: Vec::new(),
             message: &placeholder,
             digest: Some(&found.digest),
             part_digests: Some(
@@ -3043,6 +3096,9 @@ impl Runner {
                     .collect(),
             ),
         };
+        if let Some(moved) = moved {
+            moved::answer(&mut entry, moved, options, self.serve_host_frame_lists());
+        }
         sealed::bind_read(session_ref, &mut entry)?;
         let encoded = |entry: &Entry<'_>| {
             serde_json::to_string(entry).map_err(|_| unreadable("entry_not_json"))
@@ -3056,13 +3112,17 @@ impl Runner {
                 Some(json!({"limit": DESCRIPTOR_MESSAGE_MAX, "subject": {"kind": "message", "session": session.session, "ordinal": ordinal}})),
             )
         })?;
-        if entry.host_frame.is_some() && served["content"] != base["content"] {
+        // OpenCode keeps a person's words in `text`, every other harness in `content`.
+        let shortened = ["content", "text"]
+            .iter()
+            .any(|name| served[*name] != base[*name]);
+        if entry.host_frame.is_some() && shortened {
             // A descriptor can replace an oversized text part. Its bytes no longer
             // prove the wrapper, so don't publish a frame or its derived host keys.
             entry.host_frame = None;
             entry.host_parts.clear();
         }
-        if !entry.host_frames.is_empty() && served["content"] != base["content"] {
+        if !entry.host_frames.is_empty() && shortened {
             // A descriptor can replace one oversized text without replacing its
             // neighbors. Reproject against the served bytes to keep only valid frames.
             let codec = super::store::entry_codec::for_session(session)

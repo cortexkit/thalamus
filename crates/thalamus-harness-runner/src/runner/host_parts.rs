@@ -148,7 +148,7 @@ pub(super) fn mark_fallback_row(row: &mut DisplayRow, facts: ServerFallbackFacts
     }
 }
 
-fn mark_parts(row: &mut DisplayRow, facts: &[HostPart]) {
+pub(super) fn mark_parts(row: &mut DisplayRow, facts: &[HostPart]) {
     if facts.is_empty() {
         return;
     }

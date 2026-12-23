@@ -223,7 +223,7 @@ pub fn entry(
         ),
         _ => (None, None),
     };
-    let mut entry = Entry::new(ordinal, mid, role, written_at, parts);
+    let mut entry = Entry::new(ordinal, mid, role, known.written_at(mid, written_at), parts);
     if let Some(notice) = notice {
         entry = entry.with_notice(notice);
     }
@@ -249,6 +249,7 @@ pub fn inputs<'a>(
     results: &Results<'a>,
 ) -> InputsRef<'a> {
     InputsRef {
+        written_at: known.written_at.get(mid).copied(),
         media_sizes: known.media_sizes.contains(mid),
         omitted: known.omitted.get(mid),
         host_parts: None,

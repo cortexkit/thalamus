@@ -221,7 +221,7 @@ pub(crate) fn entry(
         ),
         _ => (None, None),
     };
-    let mut entry = Entry::new(ordinal, mid, role, written_at, parts);
+    let mut entry = Entry::new(ordinal, mid, role, known.written_at(mid, written_at), parts);
     if let Some(notice) = notice {
         entry = entry.with_notice(notice);
     }

@@ -1,7 +1,8 @@
 //! The contract's move calls over chats whose closed messages stay in sealed files: whole
 //! moves with a restart of the runner between every two calls, and each refusal.
 use super::border::{
-    answer, chat, counted_store, journal_rows, owner_of, per_turn, source_of, COUNTING, STEPS,
+    answer, called, chat, counted_store, journal_rows, owner_of, per_turn, source_of, undo,
+    COUNTING, STEPS,
 };
 use super::*;
 use crate::runner::closed::files::{ClosedFiles, ClosedKeys};
@@ -589,7 +590,7 @@ fn end_turn(runner: &Arc<Runner>, reference: &str) {
             )?;
             tx.tx.execute(
                 "UPDATE harness_runner_send SET record=json_set(record,'$.state','expired')
-                 WHERE session_ref=?1",
+                 WHERE session_ref=?1 AND json_extract(record,'$.delivered') IS NULL",
                 [reference],
             )?;
             Ok(())
@@ -2125,6 +2126,9 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
         assert_eq!(deleted, [format!("running:{native}")], "{to}");
     }
 }
+
+#[path = "sealed_beside.rs"]
+mod beside;
 
 #[path = "packaged.rs"]
 mod packaged;

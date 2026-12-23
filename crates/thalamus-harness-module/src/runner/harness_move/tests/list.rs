@@ -551,7 +551,7 @@ async fn harness_move_split_rows_keep_their_senders() {
     }
 }
 
-/// The published samples (`test-vectors/thalamus-move-list-v2.1`) are the lists of the chats
+/// The published samples (`test-vectors/thalamus-move-list-v2.2`) are the lists of the chats
 /// above, as staging writes them. With `THALAMUS_PRINT_MOVE_LISTS` set the test prints them
 /// instead, one line each, for a new version of the set.
 #[tokio::test]
@@ -560,25 +560,25 @@ async fn harness_move_lists_match_the_published_samples() {
         (
             "opencode2-to-claude-code.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.1/opencode2-to-claude-code.json"
+                "../../../../test-vectors/thalamus-move-list-v2.2/opencode2-to-claude-code.json"
             ),
         ),
         (
             "claude-code-to-opencode2.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.1/claude-code-to-opencode2.json"
+                "../../../../test-vectors/thalamus-move-list-v2.2/claude-code-to-opencode2.json"
             ),
         ),
         (
             "opencode2-to-antigravity.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.1/opencode2-to-antigravity.json"
+                "../../../../test-vectors/thalamus-move-list-v2.2/opencode2-to-antigravity.json"
             ),
         ),
         (
             "claude-code-to-antigravity.json",
             include_str!(
-                "../../../../test-vectors/thalamus-move-list-v2.1/claude-code-to-antigravity.json"
+                "../../../../test-vectors/thalamus-move-list-v2.2/claude-code-to-antigravity.json"
             ),
         ),
     ];
@@ -917,11 +917,11 @@ async fn harness_move_destination_never_reuses_a_number_the_chat_gave() {
     }
 }
 
-/// Claude Code's session file has one time for all messages of the same content. The move
-/// list gives each row the time that file is read with, also for a reply and tool results
-/// that occur both before and after the compaction marker.
+/// Claude Code's session file has one time for all messages of the same content, and one for the
+/// prompts of a request. The move list gives each row the time its source message was written, as
+/// the source's index has it: a chat's messages keep their times whatever harness holds them.
 #[tokio::test]
-async fn harness_move_lists_the_times_of_repeated_messages_as_they_are_served() {
+async fn harness_move_lists_every_message_with_the_time_it_was_written() {
     let shape = Shape::Opencode2;
     let turn = per_turn(shape);
     let mut rows = chat(shape, turns(shape));
@@ -932,19 +932,24 @@ async fn harness_move_lists_the_times_of_repeated_messages_as_they_are_served() 
     for at in (turn + 1..rows.len()).step_by(turn) {
         rows[at]["content"] = repeated.clone();
     }
-    let rig = source_of(shape, rows, 2 * turn).await;
+    let rig = source_of(shape, rows.clone(), 2 * turn).await;
     let border = border(&rig, 4 * turn as u64);
     let output = moved(&rig, Direction::ToClaude, Some(&border))
         .await
         .unwrap();
     let list = output.sealed.unwrap();
     assert_eq!(list.messages.len(), output.rows.len());
+    let mut redated = 0;
     for (row, written) in list.messages.iter().zip(&output.rows) {
-        assert_eq!(
-            row.entry.written_at, written["time"]["created"],
-            "{written}"
-        );
+        let source = &row.source.as_ref().unwrap()[0];
+        let own = &rows[source.ordinal as usize - 1];
+        assert_eq!(row.entry.written_at, own["time"]["created"], "{written}");
+        redated += usize::from(row.entry.written_at != written["time"]["created"]);
     }
+    assert!(
+        redated > 0,
+        "the file dates every message as the source did"
+    );
 }
 
 /// Every entry after number `after`, as `session.entries` serves the chat to its provider.

@@ -19,7 +19,7 @@ use crate::runner::{
     },
 };
 use cortexkit_role_compaction::{
-    part::{body_digest, PartBody, ToolPart, ToolStatus},
+    part::{body_digest, Delivered, PartBody, ToolPart, ToolStatus},
     read::{entry_digest, Entry},
 };
 use cortexkit_role_llm_runner::{live::tool_outcomes::CANCELLED, tool_result_limit::ResultCut};
@@ -41,6 +41,9 @@ pub(super) struct Beside {
     pub cuts: HashMap<String, ResultCut>,
 }
 
+/// The harness's own messages, by id.
+pub(in crate::runner) type Bodies = HashMap<String, Arc<Value>>;
+
 struct Row {
     raw: Arc<Value>,
     indexed: Option<Indexed>,
@@ -56,6 +59,17 @@ enum Numbered {
     Lost(u64),
 }
 
+/// What the messages are read for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Purpose {
+    /// To seal them: what is left out here is gone with the harness's copy.
+    Sealed,
+    /// To carry them to another harness, with everything it needs to go on.
+    InUse,
+    /// To carry what stands beside them. No bytes of a photo or file are read.
+    Facts,
+}
+
 pub(super) struct Rows<'a> {
     runner: &'a Runner,
     history: &'a ClosedHistory,
@@ -63,9 +77,11 @@ pub(super) struct Rows<'a> {
     cached: HashMap<u64, Arc<Row>>,
     /// Messages read together with an earlier one of the page, until their turn comes.
     ahead: HashMap<String, Value>,
+    /// Messages that the caller has read already.
+    given: &'a Bodies,
     /// The last message that the page can hold.
     last: u64,
-    in_use: bool,
+    purpose: Purpose,
     pub(super) work: ClosedWork,
 }
 
@@ -75,7 +91,8 @@ impl<'a> Rows<'a> {
         history: &'a ClosedHistory,
         session: &'a SessionRecord,
         last: u64,
-        in_use: bool,
+        purpose: Purpose,
+        given: &'a Bodies,
     ) -> Self {
         Self {
             runner,
@@ -83,8 +100,9 @@ impl<'a> Rows<'a> {
             session,
             cached: HashMap::new(),
             ahead: HashMap::new(),
+            given,
             last,
-            in_use,
+            purpose,
             work: ClosedWork::default(),
         }
     }
@@ -116,12 +134,14 @@ impl<'a> Rows<'a> {
             self.work.native_points += 1;
         }
         let refuse = |why: &str| message_refusal(ordinal, &mid, why);
-        let raw = match self.ahead.remove(&mid) {
-            Some(raw) => Some(raw),
-            None => self
+        let raw = match (self.given.get(&mid), self.ahead.remove(&mid)) {
+            (Some(raw), _) => Some(raw.clone()),
+            (None, Some(raw)) => Some(Arc::new(raw)),
+            (None, None) => self
                 .original(ordinal, &mid)
                 .await
-                .map_err(|why| refuse(&why))?,
+                .map_err(|why| refuse(&why))?
+                .map(Arc::new),
         };
         let raw =
             raw.ok_or_else(|| refuse("the harness does not hold the message the index names"))?;
@@ -134,7 +154,7 @@ impl<'a> Rows<'a> {
             let body = if harness == CLAUDE_CODE {
                 &raw["message"]
             } else {
-                &raw
+                &*raw
             };
             let served = served_if_unchanged(
                 profile,
@@ -148,7 +168,12 @@ impl<'a> Rows<'a> {
                 indexed.raw = served.to_string();
             }
             let at = indexed.ordinal;
+            // What stands beside a message doesn't say its parts' numbers.
+            let wanted = self.purpose != Purpose::Facts;
             let (checked, lost, row) = self.runner.store.read(reference, |tx| {
+                if !wanted {
+                    return Ok((true, None, Some((mid.clone(), None))));
+                }
                 if !numbering_checked(tx, &session.lineage, at)? {
                     return Ok((false, None, None));
                 }
@@ -174,7 +199,7 @@ impl<'a> Rows<'a> {
             Numbered::Known(None)
         };
         let row = Arc::new(Row {
-            raw: Arc::new(raw),
+            raw,
             indexed,
             numbers,
         });
@@ -246,17 +271,23 @@ impl<'a> Rows<'a> {
         let refuse = |why: &str| message_refusal(ordinal, mid, why);
         let (order, ordered) = self.tool_context(ordinal, mid, raw).await?;
         let results = before::Results::of(harness, &order, &ordered);
-        let known = self
-            .runner
-            .compaction_known(reference, self.session, &ordered)
-            .await
-            .map_err(|error| refuse(&error.message))?;
+        // Only the entry itself needs what the runner knows of its message. Looking up the view
+        // under which a reply was written can store that view, and a chat about to move refuses
+        // every write.
+        let known = match self.purpose {
+            Purpose::Facts => crate::neutral::Known::default(),
+            _ => self
+                .runner
+                .compaction_known(reference, self.session, &ordered)
+                .await
+                .map_err(|error| refuse(&error.message))?,
+        };
         let entry = before::map_one(harness, raw, ordinal, &known, &results)
             .map_err(refuse)?
             .ok_or_else(|| refuse("the index names a message that is not a neutral entry"))?;
         // A sealed message is all that is left once the harness's copy is gone, so it can't lack
         // a block. In a move the destination decides about a block that only a provider reads.
-        if harness == CLAUDE_CODE && !self.in_use {
+        if harness == CLAUDE_CODE && self.purpose == Purpose::Sealed {
             for part in &entry.parts {
                 if let PartBody::Opaque(opaque) = &part.body {
                     return Err(message_refusal(
@@ -271,12 +302,14 @@ impl<'a> Rows<'a> {
             }
         }
         // A message in use can still get the answer that a closed one never will.
-        let entry = if self.in_use {
-            entry
-        } else {
+        let entry = if self.purpose == Purpose::Sealed {
             without_filler(harness, entry, &ordered, &results)
+        } else {
+            entry
         };
-        let entry = if row.indexed.is_some() {
+        let entry = if self.purpose == Purpose::Facts {
+            entry
+        } else if row.indexed.is_some() {
             match row.numbers {
                 Numbered::Lost(_) => before::marked(entry),
                 Numbered::Known(numbers) => {
@@ -289,7 +322,8 @@ impl<'a> Rows<'a> {
             before::left_behind_numbered(entry).map_err(refuse)?
         };
         let runner = self.runner;
-        let entry = match runner.compaction() {
+        let compaction = runner.compaction();
+        let mut entry = match compaction.filter(|_| self.purpose != Purpose::Facts) {
             Some(compaction) => compaction
                 .sessions
                 .full_read_entry(reference, &entry, self.history.model.as_ref())
@@ -312,17 +346,34 @@ impl<'a> Rows<'a> {
             }
             None => Default::default(),
         };
-        if !self.in_use && row.indexed.is_some() {
-            if harness == CLAUDE_CODE {
-                add_unreported_calls(runner, reference, mid, &mut facts)
-                    .map_err(|error| refuse(&error.message))?;
-            }
+        told_by_facts(&mut entry, &mut facts);
+        if self.purpose != Purpose::InUse && row.indexed.is_some() && harness == CLAUDE_CODE {
+            add_unreported_calls(runner, reference, mid, &mut facts)
+                .map_err(|error| refuse(&error.message))?;
+        }
+        if self.purpose == Purpose::Sealed && row.indexed.is_some() {
             name_carriers(&entry, &mut facts);
+            name_carried_notes(runner, reference, &order, &mut entry, &facts)
+                .map_err(|error| refuse(&error.message))?;
+        }
+        let places = result_places(harness, ordinal, &entry, &order, &ordered, &results)?;
+        if self.purpose == Purpose::Facts {
+            let message = NeutralMessage {
+                entry,
+                tag_base: Some(tag_base),
+                facts,
+                results: places,
+                results_inline: harness == OPENCODE2,
+                result_forms: Vec::new(),
+                media: Vec::new(),
+                signatures: Vec::new(),
+                listed: row.indexed.is_some(),
+            };
+            return Ok((message, None));
         }
         let media = media::collect(runner, reference, self.session, &entry, raw, &results).await?;
-        let places = result_places(harness, ordinal, &entry, &order, &ordered, &results)?;
         let cuts = result_cuts(runner, reference, self.session, raw, &entry)?;
-        let beside = if self.in_use {
+        let beside = if self.purpose == Purpose::InUse {
             Some(Beside {
                 native: row.raw.clone(),
                 later: later_results(harness, &entry, &order, &ordered, &results)?,
@@ -332,7 +383,7 @@ impl<'a> Rows<'a> {
             None
         };
         let forms = result_forms(&entry, &cuts);
-        let message = NeutralMessage {
+        let mut message = NeutralMessage {
             entry,
             tag_base: Some(tag_base),
             facts,
@@ -343,6 +394,9 @@ impl<'a> Rows<'a> {
             signatures: Vec::new(),
             listed: row.indexed.is_some(),
         };
+        if self.purpose == Purpose::Sealed {
+            super::name_by_position(&mut message);
+        }
         Ok((message, beside))
     }
 
@@ -408,6 +462,89 @@ impl<'a> Rows<'a> {
             .collect();
         Ok((order, ordered))
     }
+}
+
+/// Move onto the message what only its facts can say after a change of harness: the names of its
+/// files, for which the new harness's file can have no place, and which calls the model provider
+/// ran itself. The sealed form keeps both on the parts.
+fn told_by_facts(entry: &mut Entry, facts: &mut Map<String, Value>) {
+    let positions = super::part_positions(entry);
+    for named in facts
+        .remove("file_names")
+        .iter()
+        .flat_map(Value::as_array)
+        .flatten()
+    {
+        let mut parts = entry.parts.iter_mut().zip(&positions);
+        let part = parts.find(|(_, at)| at.is_some_and(|at| named["part"] == at));
+        if let Some((part, _)) = part {
+            if let (PartBody::File(file), Some(name)) = (&mut part.body, named["name"].as_str()) {
+                file.name.get_or_insert_with(|| name.to_owned());
+            }
+        }
+    }
+    let times = facts.get("tool_times").and_then(Value::as_array);
+    let mut by_provider: Vec<&Value> = times
+        .into_iter()
+        .flatten()
+        .filter(|time| time["provider_executed"] == true)
+        .map(|time| &time["tool_call_id"])
+        .collect();
+    for part in &mut entry.parts {
+        if let PartBody::Tool(tool) = &mut part.body {
+            if let Some(at) = by_provider.iter().position(|id| **id == tool.call_id) {
+                by_provider.remove(at);
+                tool.provider_executed = true;
+            }
+        }
+    }
+}
+
+/// List the notes on the calls of a message that a change of harness brought here. The change
+/// wrote each note into the result's own text, so while the message is in use its entry must not
+/// name it: a request adds every note that an entry names, and the model would see it twice. The
+/// sealed form always names the notices beside a result on its call, and no request is made from
+/// it.
+fn name_carried_notes(
+    runner: &Runner,
+    reference: &str,
+    order: &BTreeMap<u64, String>,
+    entry: &mut Entry,
+    facts: &Map<String, Value>,
+) -> Result<(), Refusal> {
+    let mids: Vec<&str> = order.values().map(String::as_str).collect();
+    let moved = runner
+        .store
+        .read(reference, |tx| tx.moved_messages(&mids))?;
+    let beside = moved.values().filter_map(|message| message.beside.as_ref());
+    let notices: Vec<_> = beside.flat_map(|beside| &beside.facts.notices).collect();
+    if notices.is_empty() {
+        return Ok(());
+    }
+    let calls = facts.get("tool_calls").and_then(Value::as_array);
+    let mut calls: Vec<&Value> = calls.into_iter().flatten().collect();
+    for part in &mut entry.parts {
+        let PartBody::Tool(tool) = &mut part.body else {
+            continue;
+        };
+        let Some(at) = calls
+            .iter()
+            .position(|call| call["tool_call_id"] == tool.call_id)
+        else {
+            continue;
+        };
+        let call = calls.remove(at);
+        let own = notices
+            .iter()
+            .filter(|notice| call["call_key"] == notice.call_key);
+        let own: Vec<_> = own
+            .map(|notice| Delivered::new(&notice.sender, notice.text.as_str()))
+            .collect();
+        if tool.delivered().is_none() && !own.is_empty() {
+            tool.set_delivered(own);
+        }
+    }
+    Ok(())
 }
 
 /// Add the calls of a Claude Code message whose start Claude Code never reported. `session.read`

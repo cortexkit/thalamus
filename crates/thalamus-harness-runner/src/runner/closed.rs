@@ -8,6 +8,9 @@ pub mod seal;
 #[cfg(test)]
 pub(in crate::runner) mod tests;
 
+pub(in crate::runner) use native::Bodies;
+use native::Purpose;
+
 use super::{compaction::before, Refusal, Runner, SessionRecord};
 use cortexkit_role_compaction::{read::Entry, setup::ModelRef};
 use cortexkit_role_llm_runner::{content_digest::sha256_hex, tool_result_limit::ResultCut};
@@ -254,7 +257,16 @@ impl Runner {
     ) -> Result<ClosedPage, Refusal> {
         let session = history.current(self)?;
         let page = history
-            .page(self, &session, first, limit, max_bytes, base, false)
+            .page(
+                self,
+                &session,
+                first,
+                limit,
+                max_bytes,
+                base,
+                Purpose::Sealed,
+                &Bodies::new(),
+            )
             .await;
         // Check even if the body read errored: a rewritten page has no stable message
         // to report a per-message refusal against.
@@ -276,7 +288,16 @@ impl Runner {
     ) -> Result<InUsePage, Refusal> {
         let session = history.current(self)?;
         let page = history
-            .page(self, &session, first, limit, max_bytes, base, true)
+            .page(
+                self,
+                &session,
+                first,
+                limit,
+                max_bytes,
+                base,
+                Purpose::InUse,
+                &Bodies::new(),
+            )
             .await;
         history.current(self)?;
         let (page, beside) = page?;
@@ -297,6 +318,90 @@ impl Runner {
             next: page.next,
         })
     }
+
+    /// The same page for a change of harness that needs only what stands beside the messages:
+    /// each one with its facts, without the bytes of its photos and files. A file whose bytes
+    /// are gone therefore refuses nothing here. `given` are messages that the caller has read
+    /// already, so that the harness isn't asked for them again.
+    pub(in crate::runner) async fn facts_page(
+        &self,
+        history: &ClosedHistory,
+        first: u64,
+        base: Option<ClosedBase>,
+        given: &Bodies,
+    ) -> Result<(Vec<ClosedMessage>, Option<ClosedBase>), Refusal> {
+        let session = history.current(self)?;
+        let page = history
+            .page(
+                self,
+                &session,
+                first,
+                64,
+                64 << 20,
+                base,
+                Purpose::Facts,
+                given,
+            )
+            .await;
+        history.current(self)?;
+        page.map(|(page, _)| (page.messages, page.next))
+    }
+}
+
+/// The position of each part among the blocks that a read of the message counts: what a fact
+/// with a number names. OpenCode names the parts of a user message by kind (`text`, `file:0`)
+/// and counts its skills, its text and its files in that order. Every other harness counts by
+/// the names themselves; `None` for a call, which is named by its own id.
+pub(in crate::runner) fn part_positions(entry: &Entry) -> Vec<Option<u64>> {
+    let ids = || entry.parts.iter().map(|part| part.id.as_str());
+    let skills = ids().filter(|id| id.starts_with("skill:")).count() as u64;
+    let files = skills + u64::from(ids().any(|id| id == "text"));
+    ids()
+        .enumerate()
+        .map(|(at, id)| match id.split_once(':') {
+            Some(("skill", _)) => Some(at as u64),
+            Some(("file", nth)) => Some(files + nth.parse::<u64>().ok()?),
+            _ if id == "text" => Some(skills),
+            _ => id.parse().ok(),
+        })
+        .collect()
+}
+
+/// Name the parts of an OpenCode user message by their positions, as its facts do. The sealed
+/// form finds a fact's part by that name.
+pub(in crate::runner) fn name_by_position(message: &mut NeutralMessage) {
+    let by_kind = |id: &str| id == "text" || id.starts_with("file:") || id.starts_with("skill:");
+    let marked = ["host_frame", "host_frames", "host_parts", "attribution"]
+        .iter()
+        .any(|name| message.facts.contains_key(*name));
+    if !marked || !message.entry.parts.iter().any(|part| by_kind(&part.id)) {
+        return;
+    }
+    let positions = part_positions(&message.entry);
+    let mut names = HashMap::new();
+    for (part, at) in message.entry.parts.iter_mut().zip(positions) {
+        if let Some(at) = at.filter(|_| by_kind(&part.id)) {
+            let own = std::mem::replace(&mut part.id, at.to_string());
+            names.insert(own, part.id.clone());
+        }
+    }
+    let rename = |name: &mut String| {
+        if let Some(position) = names.get(name) {
+            name.clone_from(position);
+        }
+    };
+    let entry = &mut message.entry;
+    entry
+        .host_parts
+        .iter_mut()
+        .for_each(|mark| rename(&mut mark.part));
+    let frames = entry.host_frame.iter_mut();
+    let frames = frames.chain(entry.host_frames.iter_mut().flatten());
+    frames.for_each(|frame| rename(&mut frame.part));
+    message
+        .media
+        .iter_mut()
+        .for_each(|medium| rename(&mut medium.part));
 }
 
 impl ClosedHistory {
@@ -370,7 +475,6 @@ impl ClosedHistory {
         Ok(())
     }
 
-    /// `in_use` adds what a change of harness needs beside each message.
     #[allow(clippy::too_many_arguments)]
     async fn page(
         &self,
@@ -380,7 +484,8 @@ impl ClosedHistory {
         limit: usize,
         max_bytes: usize,
         base: Option<ClosedBase>,
-        in_use: bool,
+        purpose: Purpose,
+        given: &Bodies,
     ) -> Result<(ClosedPage, Vec<native::Beside>), Refusal> {
         if first == 0
             || limit == 0
@@ -412,7 +517,8 @@ impl ClosedHistory {
             self,
             session,
             self.last.min(first + limit.min(512) as u64 - 1),
-            in_use,
+            purpose,
+            given,
         );
         let mut beside = Vec::new();
         for at in (first..=self.last).take(limit.min(512)) {

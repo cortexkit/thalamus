@@ -15,7 +15,7 @@ use super::{
     mapping::{attachment, Mapping, Reply, Row, Source},
     package,
     result_cuts::MappedCut,
-    sealed_list::{self, BlockPart},
+    sealed_list::BlockPart,
     spool::Spool,
     unavailable, Destination, Direction, Finished, Head, Refusal, Runner, SOURCE_PAGE,
     SOURCE_PAGE_BYTES,
@@ -572,11 +572,10 @@ impl Runner {
             if page.is_empty() {
                 break;
             }
-            let read = self.packaged_reads(reference, head, &page)?;
-            for (message, read) in page.iter().zip(read) {
+            for message in &page {
                 if let Some(detail) = destination.detail() {
                     detail.message(&message.entry, &message.slots);
-                    detail.moved.extend(read);
+                    detail.moved.push(message.entry.source_mid.clone());
                 }
                 let ready = rows.push(message, destination.spool());
                 for row in ready.map_err(unavailable)? {
@@ -588,34 +587,6 @@ impl Runner {
             destination.row(row)?;
         }
         super::whole(destination.finish(None)?)
-    }
-
-    /// The messages of `page` as this runner's index knows them, by which the display facts of
-    /// a moved message are looked up. `None` for one that the index doesn't have.
-    fn packaged_reads(
-        &self,
-        reference: &str,
-        head: &Head,
-        page: &[Message],
-    ) -> Result<Vec<Option<sealed_list::Read>>, Refusal> {
-        let lineage = &head.session.lineage;
-        Ok(self.store.snapshot(reference, |tx| {
-            page.iter()
-                .map(|message| {
-                    let mid = &message.entry.source_mid;
-                    let Some(ordinal) = tx.entry_ordinal(lineage, mid)? else {
-                        return Ok(None);
-                    };
-                    let run = tx.entry_index_at(lineage, ordinal)?;
-                    Ok(Some(sealed_list::Read {
-                        mid: mid.clone(),
-                        ordinal,
-                        run: run.and_then(|entry| entry.run_id),
-                        reply: message.entry.role == Role::Assistant,
-                    }))
-                })
-                .collect()
-        })?)
     }
 }
 

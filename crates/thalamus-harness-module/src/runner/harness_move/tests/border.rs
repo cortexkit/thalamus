@@ -1,7 +1,7 @@
 //! A move that leaves the chat's closed messages behind: it translates only the messages
 //! after a border, and the destination counts on from there.
 use super::*;
-use crate::runner::compaction::rig::{surface, Rig, Shape};
+use crate::runner::compaction::rig::{surface, NoJournalHostFacts, Rig, Shape};
 use crate::runner::harness_move::{AfterBorder, Border};
 use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
 use crate::runner::{Undo, UndoWitness};
@@ -560,7 +560,7 @@ impl UndoWitness for Listed {
 }
 
 /// A person's undo of the host's newest `n` messages.
-async fn undo(rig: &Rig, n: usize) {
+pub(super) async fn undo(rig: &Rig, n: usize) {
     let ids: Vec<String> = {
         let mut rows = rig.host.rows.lock().unwrap();
         let keep = rows.len() - n;
@@ -704,6 +704,7 @@ async fn destination_with(
                     ordinal: newest.ordinal,
                     numbers: settled.numbers,
                     border: Some(after.clone()),
+                    messages: &moved.finished.list.messages.beside().unwrap(),
                 },
             )
             .unwrap();
@@ -786,7 +787,7 @@ fn assert_sealed(case: &str, border: &Border, answer: Result<Value, Refusal>) {
 }
 
 /// Record a call of the model as its lane does before the tool runs.
-fn called(rig: &Rig, key: &str, at: u64) {
+pub(super) fn called(rig: &Rig, key: &str, at: u64) {
     let record = ToolCallRecord {
         tool_route: None,
         call_key: key.into(),
@@ -1325,6 +1326,10 @@ async fn cost(closed: u64) -> (u64, usize, Value) {
         &store,
         &Arc::new(crate::runner::test_providers::Mc::default()),
     );
+    // What Claude Code notes beside its messages comes from its journal, which this chat lacks.
+    runner
+        .store
+        .install_test_reader(&rig.key, Arc::new(NoJournalHostFacts));
     let border = Border::new(closed, format!("closed_{closed:08}"), closed);
     // A kept statement counts its steps over its whole life, also those of the runner's start.
     runner

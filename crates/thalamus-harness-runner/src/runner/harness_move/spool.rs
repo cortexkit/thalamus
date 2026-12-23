@@ -5,6 +5,7 @@ use super::{
     result_cuts::CarriedCut,
     transcript::{MoveRow, Position},
 };
+use crate::runner::store::moved_messages::MovedMessage;
 use crate::runner_snapshot::display::Delivery;
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
@@ -106,6 +107,7 @@ impl Spool {
             CREATE TABLE result_cuts(call_key TEXT PRIMARY KEY, result_mid TEXT, result_part TEXT,
                 lines INTEGER NOT NULL, bytes INTEGER NOT NULL,
                 CHECK((result_mid IS NULL) = (result_part IS NULL))) WITHOUT ROWID;
+            CREATE TABLE beside(seq INTEGER PRIMARY KEY, mid TEXT NOT NULL, written_at INTEGER NOT NULL, facts TEXT);
             BEGIN;").map_err(io_error)?;
         Ok(Self {
             db,
@@ -534,29 +536,26 @@ impl Spool {
         self.db.execute_batch("COMMIT")
     }
 
-    /// [`Self::collect_facts`] for the source messages `moved` alone. The facts of a chat's
-    /// closed messages stay with their sealed files, and reading them would make a move
-    /// slower with every message the chat ever had.
-    pub(super) fn collect_facts_of(
+    /// The sends that wrote the source messages `moved`. Reading those of the chat's closed
+    /// messages too would make a move slower with every message the chat ever had.
+    pub(super) fn collect_sends_of(
         &self,
         tx: &Connection,
         reference: &str,
-        moved: &[super::sealed_list::Read],
-        reply_method_enabled: bool,
+        moved: &[String],
     ) -> rusqlite::Result<()> {
         self.db.execute_batch("BEGIN")?;
-        let mut insert = self
-            .db
-            .prepare_cached("INSERT INTO facts(kind,source,value,element) VALUES (?,?,?,?)")?;
+        let mut insert = self.db.prepare_cached(
+            "INSERT INTO facts(kind,source,value,element) VALUES ('message',?1,?2,?3)",
+        )?;
         crate::runner_snapshot::display::visit_moved(
             tx,
             reference,
-            moved.iter(),
-            reply_method_enabled,
-            |kind, id, value, element| {
+            moved.iter().map(String::as_str),
+            |mid, value, element| {
                 self.check_deadline()
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                insert.execute(params![kind, id, value, element])?;
+                insert.execute(params![mid, value, element])?;
                 Ok(())
             },
         )?;
@@ -612,6 +611,42 @@ impl Spool {
             )
             .map_err(io_error)?;
         Ok(())
+    }
+
+    /// Keep what stands beside each destination message, in order.
+    pub(super) fn keep_beside(&self, messages: &[MovedMessage]) -> io::Result<()> {
+        self.db.execute_batch("BEGIN").map_err(io_error)?;
+        let mut insert = self
+            .db
+            .prepare_cached("INSERT INTO beside(mid,written_at,facts) VALUES (?1,?2,?3)")
+            .map_err(io_error)?;
+        for message in messages {
+            let facts = message.beside.as_ref().map(serde_json::to_string);
+            let at = sql_i64(message.written_at).map_err(io_error)?;
+            insert
+                .execute(params![message.mid, at, facts.transpose()?])
+                .map_err(io_error)?;
+        }
+        self.db.execute_batch("COMMIT").map_err(io_error)
+    }
+
+    /// What [`Self::keep_beside`] kept.
+    pub fn beside(&self) -> io::Result<Vec<MovedMessage>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT mid,written_at,facts FROM beside ORDER BY seq")
+            .map_err(io_error)?;
+        let mut rows = statement.query([]).map_err(io_error)?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next().map_err(io_error)? {
+            let facts: Option<String> = row.get(2).map_err(io_error)?;
+            messages.push(MovedMessage {
+                mid: row.get(0).map_err(io_error)?,
+                written_at: read_u64(row, 1).map_err(io_error)?,
+                beside: facts.map(|text| serde_json::from_str(&text)).transpose()?,
+            });
+        }
+        Ok(messages)
     }
 
     /// The sends each destination message will have been written by, as

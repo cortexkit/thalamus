@@ -19,6 +19,7 @@ use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, V
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod beside;
 #[cfg(unix)]
 mod packaged;
 
@@ -638,8 +639,9 @@ struct Source {
 
 /// A chat of imported turns and two of its own, under a view that keeps the last two turns
 /// before the newest one. The first of them starts with two prompts in a row, which Claude Code
-/// sends as one message. With `between` the view cuts between the two.
-async fn source_chat(label: &str, between: bool) -> Source {
+/// sends as one message. With `between` the view cuts between the two. With `recorded` the
+/// newest turns have everything that can stand beside a message.
+async fn source_chat(label: &str, between: bool, recorded: bool) -> Source {
     let mc = Arc::new(super::super::test_providers::Mc::default());
     mc.provides
         .lock()
@@ -670,7 +672,11 @@ async fn source_chat(label: &str, between: bool) -> Source {
     let cwd = source.project_root().unwrap().canonicalize().unwrap();
     source.set_folder(cwd.to_str().unwrap());
     moved_rows::import(&rig, ID, &cwd, &rows);
-    let mut plan = plan(&["prefrontal-core"]);
+    let mut plan = if recorded {
+        beside::with_records(&rig, plan(&["aft", "prefrontal-core"]))
+    } else {
+        plan(&["prefrontal-core"])
+    };
     plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
     rig.call(
         &source,
@@ -698,6 +704,9 @@ async fn source_chat(label: &str, between: bool) -> Source {
     let through = through["mid"].as_str().unwrap().to_owned();
     apply(&rig.runner, &source, view(1, &through)).await;
     turn(&rig.runner, &source, "SOURCE-TURN-2").await;
+    if recorded {
+        beside::turns(&rig, &source).await;
+    }
     let source_ref = source.session_ref().unwrap();
     let covered = number_of(&rig.runner, &source_ref, &through);
 
@@ -813,12 +822,17 @@ async fn there_and_back(label: &str, between: bool) {
         binding: source,
         plan,
         covered,
-    } = source_chat(label, between).await;
+    } = source_chat(label, between, !between).await;
     let hosts = hosts(&mut rig, &mc, &json!({})).await;
     let (runner, capture) = (hosts.runner.clone(), hosts.capture.clone());
     let claude_model = claude_model();
     let (shape, mut native) = read_through(&runner, &source, covered).await;
     assert_ne!(shape.as_deref(), Some("broca"), "it hasn't switched yet");
+    // The messages after the cut are in use at every border that this chat can get.
+    let before = beside::reading(&runner, &source, covered).await;
+    if !between {
+        beside::assert_recorded(&before);
+    }
     let there = switch(
         &runner,
         &source,
@@ -835,6 +849,11 @@ async fn there_and_back(label: &str, between: bool) {
         there.list.messages.iter().all(|row| texts(row) <= 1),
         "two of the chat's messages became one"
     );
+    let border = there.list.sealed_through.ordinal;
+    if !between {
+        let now = beside::reading(&runner, &there.binding, border).await;
+        beside::assert_same("on Claude Code", &before, &now);
+    }
     goes_on(&runner, &there, "CLAUDE", &|| claude_requests(&capture)).await;
     let closed = there.list.sealed_through.ordinal;
     let (shape, old) = read_through(&runner, &there.binding, closed).await;
@@ -875,6 +894,11 @@ async fn there_and_back(label: &str, between: bool) {
         covered,
     )
     .await;
+    // Some of them closed on Claude Code, and the others are in use here.
+    if !between {
+        let now = beside::reading(&runner, &back.binding, border).await;
+        beside::assert_same("back on OpenCode 2", &before, &now);
+    }
     goes_on(&runner, &back, "OPENCODE", &|| {
         rig.captures()
             .into_iter()
@@ -970,7 +994,7 @@ async fn real_harness_move_after_a_border_from_claude_code() {
         call(&runner, &source, method, params).await.unwrap();
     }
 
-    let photo = upload(&runner, &source).await;
+    let photo = upload_small(&runner, &source).await;
     let with_photo = json!({"send_id": "PHOTO", "prompt": "PHOTO-PROMPT",
         "content": [{"type": "upload", "upload_id": photo}]});
     finish(&runner, &source, with_photo).await;
@@ -1057,7 +1081,7 @@ async fn real_harness_move_after_a_border_from_claude_code() {
 }
 
 /// Upload a small photo for the chat of `binding`.
-async fn upload(runner: &Runner, binding: &Binding) -> String {
+async fn upload_small(runner: &Runner, binding: &Binding) -> String {
     use base64::{engine::general_purpose::STANDARD, Engine};
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGM8ISfHwMDAxAAGAA0EAQijE05aAAAAAElFTkSuQmCC";
     let bytes = STANDARD.decode(PNG).unwrap();
@@ -1088,7 +1112,7 @@ async fn real_harness_move_after_a_border_to_antigravity() {
         binding: source,
         plan,
         covered,
-    } = source_chat("move-after-a-border-agy", false).await;
+    } = source_chat("move-after-a-border-agy", false, false).await;
     let out = rig.root.join("agy-upstream");
     let (_upstream, addr) = upstream(&out);
     let agy = antigravity_host(

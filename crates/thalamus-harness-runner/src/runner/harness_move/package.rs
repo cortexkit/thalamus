@@ -18,7 +18,7 @@
 //! out silently, except what [`entry`] lists.
 
 mod entry;
-mod facts;
+pub(super) mod facts;
 mod pages;
 mod signatures;
 #[cfg(test)]
@@ -139,9 +139,10 @@ async fn write_from(
     });
     let mut from = after.map_or(1, |border| border.ordinal + 1);
     while from <= newest.0 {
-        let page = runner
+        let mut page = runner
             .in_use_page(history, from, PAGE, PAGE_BYTES, base)
             .await?;
+        leave_out_carried_notes(runner, reference, &mut page.messages)?;
         base = page.next;
         from = page
             .next
@@ -183,6 +184,29 @@ async fn write_from(
     history.still_newest(runner)?;
     blocking(move || draft.publish()).await?;
     Ok(written)
+}
+
+/// Leave out the notices of the messages that an earlier change of harness brought here. That
+/// change wrote each note into the result's own text. A reader takes a notice for a note beside
+/// the result, and would show it to the model a second time.
+fn leave_out_carried_notes(
+    runner: &Runner,
+    reference: &str,
+    messages: &mut [InUse],
+) -> Result<(), Refusal> {
+    let mids: Vec<&str> = messages
+        .iter()
+        .map(|message| message.message.entry.mid.as_str())
+        .collect();
+    let moved = runner
+        .store
+        .read(reference, |tx| tx.moved_messages(&mids))?;
+    for message in messages {
+        if moved.contains_key(&message.message.entry.mid) {
+            message.message.facts.remove("notices");
+        }
+    }
+    Ok(())
 }
 
 /// Check that `after` is the border the caller's parts end at and a message of this chat.

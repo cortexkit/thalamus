@@ -243,6 +243,9 @@ fn check_json(table: &str, column: &str, text: &str) -> Result<(), Error> {
         }
         ("runner_compaction_progress", "requests") => decode::<Vec<Rendered>>(text),
         ("runner_reply_view", "view") => decode::<AppliedView>(text),
+        ("harness_runner_moved_message", "beside") => {
+            decode::<crate::runner::store::moved_messages::Beside>(text)
+        }
         _ => return Ok(()),
     }
     .map_err(|_| invalid(format!("{table}.{column} has an invalid JSON value")))

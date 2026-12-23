@@ -921,6 +921,14 @@ A closed message is served as Model Runner serves its own. `session.read` and ra
 of it says `m7#0`: the message's number minus one, then the block's position. That name stays
 when the chat changes its runner again. `session.entries` says `0`, the position alone.
 
+A message in use keeps what stood beside it before the move, whatever the new harness's file
+says: `written_at` and the other times, its `run`, how and by whom it was sent, its calls with
+their keys and times, its notices, `rich_ui` and `reply_method`. Every read answers these alike
+on both sides, also after further moves. Members that name a part name the one of the new row,
+and one whose part didn't move is absent. Where one message became several rows, each has
+its sender and time, only the first has `send_id` and `client_message_id`, and only a run's
+last row has `final: true`.
+
 The sealed files have Model Runner's storage format. Its crate `broca-neutral` turns a closed
 message into stored rows and back, for this module and for Model Runner alike, so a message
 doesn't depend on which of them stored it. This module leaves each result where the harness has

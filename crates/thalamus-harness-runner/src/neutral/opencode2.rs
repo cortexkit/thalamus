@@ -127,7 +127,7 @@ pub fn entry(
     let written_at = row["time"]["created"]
         .as_u64()
         .ok_or_else(|| unreadable("message has no creation time"))?;
-    let mut entry = Entry::new(ordinal, id, role, written_at, parts);
+    let mut entry = Entry::new(ordinal, id, role, known.written_at(id, written_at), parts);
     match kind {
         "user" | "synthetic" => {
             if let Some(notice) = known.notices.get(id) {
@@ -168,6 +168,7 @@ pub fn entry(
 /// each tool call's result, by the key [`tool`] reads them under.
 pub fn inputs<'a>(mid: &str, entry: Option<&Entry>, known: &'a Known) -> InputsRef<'a> {
     InputsRef {
+        written_at: known.written_at.get(mid).copied(),
         media_sizes: known.media_sizes.contains(mid),
         pi_encrypted: false,
         omitted: known.omitted.get(mid),

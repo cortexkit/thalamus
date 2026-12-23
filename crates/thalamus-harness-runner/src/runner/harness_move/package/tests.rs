@@ -2,6 +2,7 @@ use super::*;
 use crate::runner::closed::tests::{Chat, PNG};
 use crate::runner::compaction::rig::{mid, pi_row};
 use crate::runner::host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2, PI};
+use crate::runner::store::moved_messages::{Beside, MovedMessage};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use cortexkit_role_llm_runner::content_digest::sha256_hex;
 use cortexkit_role_llm_runner::harness_move::{DecodedEntry, OriginalSlot, Part};
@@ -1041,6 +1042,7 @@ async fn a_send_delivered_with_a_result_keeps_all_its_members() {
     for harness in [OPENCODE2, PI, CLAUDE_CODE] {
         let rows = sample(harness);
         let last = rows.last().unwrap()["id"].as_str().unwrap().to_owned();
+        let after_a_move = facts(None, rows.len() as u64, &last);
         let facts = facts(None, rows.len() as u64, &last);
         let chat = Chat::new(harness, rows).await;
         let lineage = chat
@@ -1115,6 +1117,44 @@ async fn a_send_delivered_with_a_result_keeps_all_its_members() {
             }
             _ => assert_ne!(harness, OPENCODE2),
         }
+
+        // After a change of harness the note is part of the result's own text. A reader that
+        // found the notice, too, would show the note to the model twice.
+        let mid = found.entry.source_mid.clone();
+        let facts = json!({"notices":[{"part":0,"call_key":call_key,"send_id":"sample-ride",
+            "sender":"sample-module","text":"A riding note","delivered_as":"tool_result"}]});
+        let beside = Beside {
+            facts: serde_json::from_value(facts).unwrap(),
+            ..Beside::default()
+        };
+        let moved = MovedMessage {
+            mid,
+            written_at: 1005,
+            beside: Some(beside),
+        };
+        chat.runner
+            .store
+            .write(&chat.reference, |tx| moved.insert(tx.tx, &chat.reference))
+            .unwrap();
+        let folder = Folder::new();
+        write(
+            &chat.runner,
+            &chat.reference,
+            None,
+            after_a_move,
+            &folder.path(),
+        )
+        .await
+        .unwrap();
+        let (_, entries) = decode(&joined(|at| page(&folder.path(), at, PAGE_MAX)));
+        let facts = entries
+            .iter()
+            .filter_map(|found| found.entry.facts.as_ref());
+        assert_eq!(
+            facts.flat_map(|facts| &facts.notices).count(),
+            0,
+            "{harness}"
+        );
     }
 }
 

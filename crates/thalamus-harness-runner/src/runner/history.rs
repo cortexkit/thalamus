@@ -12,6 +12,7 @@ use crate::sqlite_integer::sql_i64;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_role_llm_runner::{
     display::{self, DisplayPage},
+    harness_move::EntryFacts,
     history::{HistoryEntry, HistoryForm, HistoryMode, HistoryPage, HistoryRequest},
     read::{MediaMode, ReadMessage, ReadMode},
 };
@@ -135,24 +136,35 @@ impl DisplayRows<'_> {
         session: &SessionRecord,
         read: &super::read::Entry<'_>,
         message: Value,
+        moved: Option<&EntryFacts>,
     ) {
         let mut entry = HistoryEntry::new(read.ordinal, read.mid, read.written_at, message);
         entry.run.clone_from(&read.run);
-        let row = runner
-            .display_row(
+        let row = match moved {
+            Some(facts) => runner.moved_display_row(
                 reference,
                 session,
                 self.profile,
                 read.role,
                 &entry,
                 self.limits,
-            )
-            .and_then(|mut row| {
-                super::read::sealed::bind_display(reference, read, &mut row)?;
-                row.runner_entry.clone_from(&read.runner_entry);
-                row.reply_method = read.reply_method;
-                Ok(row)
-            });
+                facts,
+            ),
+            None => runner.display_row(
+                reference,
+                session,
+                self.profile,
+                read.role,
+                &entry,
+                self.limits,
+            ),
+        };
+        let row = row.and_then(|mut row| {
+            super::read::sealed::bind_display(reference, read, &mut row)?;
+            row.runner_entry.clone_from(&read.runner_entry);
+            row.reply_method = read.reply_method;
+            Ok(row)
+        });
         self.projected.insert(read.ordinal, row);
     }
 }
@@ -800,25 +812,128 @@ impl Runner {
                 Ok(())
             })?;
         }
-        // What the runner's cut left out of a result held apart from its call, bound
-        // to this message's part when the host's intake stored it.
-        if row
-            .parts
-            .iter()
-            .any(|part| matches!(part, display::DisplayPart::ToolResult(_)))
-        {
-            self.store.snapshot(reference, |tx| {
-                let codec = store::entry_codec::for_session(session)?;
-                super::call_records::show_bound_cuts(
-                    tx,
-                    &entry.mid,
-                    codec,
-                    &entry.message,
-                    &mut row,
-                )
-            })?;
-        }
+        self.store.snapshot(reference, |tx| {
+            self.show_result_cuts(tx, session, entry, &mut row)
+        })?;
         Ok(row)
+    }
+
+    /// [`Self::display_row`] of a message that a change of harness brought into this session:
+    /// the projection of the body as this harness stores it, with `facts` for what the runner
+    /// fills in.
+    #[allow(clippy::too_many_arguments)]
+    fn moved_display_row(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        profile: &str,
+        role: &str,
+        entry: &HistoryEntry,
+        limits: Option<&display::Limits>,
+        facts: &EntryFacts,
+    ) -> Result<display::DisplayRow, Refusal> {
+        #[cfg(any(test, feature = "test-seams"))]
+        PROBE.with(|probe| probe.borrow_mut().rows += 1);
+        let mut row = match &facts.host_frames {
+            Some(frames) => {
+                let frames = if self.serve_host_frame_lists() {
+                    crate::neutral::FrameFacts::List(frames.clone())
+                } else {
+                    let first = frames.first().cloned();
+                    first.map_or_else(
+                        || crate::neutral::FrameFacts::List(Vec::new()),
+                        crate::neutral::FrameFacts::Single,
+                    )
+                };
+                let facts = Default::default();
+                super::steer_rows::SteerRow { frames, facts }.project(
+                    profile,
+                    &entry.message,
+                    limits,
+                )?
+            }
+            None => match &facts.attribution {
+                Some(sender) => {
+                    let facts = display::ProjectionFacts::default().with_attribution(sender);
+                    display::project_with_facts(profile, &entry.message, limits, &facts)
+                }
+                None => super::block_order::project(profile, &entry.message, limits),
+            }
+            .map_err(|_| Refusal::transient("host display projection unavailable"))?,
+        };
+        super::host_parts::mark_parts(&mut row, &facts.host_parts);
+        row.sender.clone_from(&facts.sender);
+        row.client_message_id.clone_from(&facts.client_message_id);
+        row.speaks_for.clone_from(&facts.speaks_for);
+        row.notice = facts.notice;
+        row.keep = facts.keep;
+        row.notices.clone_from(&facts.notices);
+        row.rich_ui.clone_from(&facts.rich_ui);
+        row.model_fallback.clone_from(&facts.model_fallback);
+        // The facts have one item for each call, in the calls' order.
+        for (call, time) in row.tool_calls_mut().zip(&facts.tool_times) {
+            if let Some(name) = &time.name {
+                call.name.clone_from(name);
+            }
+            call.call_key.clone_from(&time.call_key);
+            call.call_carrier.clone_from(&time.call_carrier);
+            call.schema_pin.clone_from(&time.schema_pin);
+            call.started_at = time.started_at;
+            call.finished_at = time.finished_at;
+            call.outcome.clone_from(&time.outcome);
+            call.output_bytes = time.output_bytes;
+            call.unanswered.clone_from(&time.unanswered);
+            call.provider_executed = time.provider_executed;
+        }
+        for part in &mut row.parts {
+            match part {
+                display::DisplayPart::ToolResult(result) => {
+                    result.provider_executed = facts.tool_times.iter().any(|time| {
+                        time.provider_executed && time.tool_call_id == result.tool_call_id
+                    });
+                }
+                display::DisplayPart::File(file) => {
+                    let mut names = facts.file_names.iter();
+                    let named = names.find(|named| named.part.to_string() == file.part);
+                    if let Some(named) = named.filter(|_| file.filename.is_none()) {
+                        file.filename = Some(named.name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if row.model.is_none()
+            && role == "assistant"
+            && profile == crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
+        {
+            let model = self.claude_display_facts(reference, &entry.mid)?.model;
+            row.model = Some(model).filter(|m| m != "<synthetic>" && !m.is_empty());
+        }
+        self.store.snapshot(reference, |tx| {
+            if profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE {
+                super::output_refs::display(tx, &entry.mid, Some(&entry.message), &mut row)?;
+            }
+            self.show_result_cuts(tx, session, entry, &mut row)
+        })?;
+        Ok(row)
+    }
+
+    /// Say on each result of `row` that is held apart from its call what the runner's cut left
+    /// out of it, bound to this message's part when the host's intake stored it.
+    fn show_result_cuts(
+        &self,
+        tx: &store::Tx<'_>,
+        session: &SessionRecord,
+        entry: &HistoryEntry,
+        row: &mut display::DisplayRow,
+    ) -> rusqlite::Result<()> {
+        let apart =
+            |part: &display::DisplayPart| matches!(part, display::DisplayPart::ToolResult(_));
+        if !row.parts.iter().any(apart) {
+            return Ok(());
+        }
+        let codec = store::entry_codec::for_session(session)?;
+        super::call_records::show_bound_cuts(tx, &entry.mid, codec, &entry.message, row)
     }
 
     /// The anchor of the entry at `ordinal`, if the line still holds it.

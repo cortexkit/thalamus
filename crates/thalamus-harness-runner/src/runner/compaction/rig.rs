@@ -1093,7 +1093,7 @@ pub struct WindowHost {
 
 /// This fake host has no journal and writes no host parts. Bodies still come from
 /// WindowHost, so a facts lookup must not change the fixture's body-read cost.
-struct NoJournalHostFacts;
+pub struct NoJournalHostFacts;
 
 impl crate::runner::store::harness_content::HarnessContent for NoJournalHostFacts {
     fn profile(&self) -> &'static str {

@@ -1390,6 +1390,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
                         checkpoint: 19,
                     },
                     border: None,
+                    messages: &[],
                     move_in_tag_floor: None,
                     newest: tail,
                     ordinal: 2,

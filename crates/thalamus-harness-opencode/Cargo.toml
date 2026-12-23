@@ -25,7 +25,7 @@ tokio = { workspace = true, features = ["process"] }
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "9a1b4f3d900a76249fa4984ab555cabf23963f1b" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "d3045fd4859a53ed8dade9d3ec09b2486cba9c1e" }
 
 [dev-dependencies]
 thalamus-harness = { path = "../thalamus-harness", features = ["test-support"] }

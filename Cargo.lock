@@ -378,7 +378,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 [[package]]
 name = "broca-neutral"
 version = "0.4.280"
-source = "git+https://github.com/cortexkit/broca.git?rev=9a1b4f3d900a76249fa4984ab555cabf23963f1b#9a1b4f3d900a76249fa4984ab555cabf23963f1b"
+source = "git+https://github.com/cortexkit/broca.git?rev=d3045fd4859a53ed8dade9d3ec09b2486cba9c1e#d3045fd4859a53ed8dade9d3ec09b2486cba9c1e"
 dependencies = [
  "base64",
  "broca-protocol",
@@ -396,7 +396,7 @@ dependencies = [
 [[package]]
 name = "broca-owner-only"
 version = "0.4.280"
-source = "git+https://github.com/cortexkit/broca.git?rev=9a1b4f3d900a76249fa4984ab555cabf23963f1b#9a1b4f3d900a76249fa4984ab555cabf23963f1b"
+source = "git+https://github.com/cortexkit/broca.git?rev=d3045fd4859a53ed8dade9d3ec09b2486cba9c1e#d3045fd4859a53ed8dade9d3ec09b2486cba9c1e"
 dependencies = [
  "subc-os",
  "windows-sys 0.61.2",
@@ -405,7 +405,7 @@ dependencies = [
 [[package]]
 name = "broca-protocol"
 version = "0.4.280"
-source = "git+https://github.com/cortexkit/broca.git?rev=9a1b4f3d900a76249fa4984ab555cabf23963f1b#9a1b4f3d900a76249fa4984ab555cabf23963f1b"
+source = "git+https://github.com/cortexkit/broca.git?rev=d3045fd4859a53ed8dade9d3ec09b2486cba9c1e#d3045fd4859a53ed8dade9d3ec09b2486cba9c1e"
 dependencies = [
  "cortexkit-anthropic-policy",
  "cortexkit-bus-naming",
@@ -425,7 +425,7 @@ dependencies = [
 [[package]]
 name = "broca-records"
 version = "0.4.280"
-source = "git+https://github.com/cortexkit/broca.git?rev=9a1b4f3d900a76249fa4984ab555cabf23963f1b#9a1b4f3d900a76249fa4984ab555cabf23963f1b"
+source = "git+https://github.com/cortexkit/broca.git?rev=d3045fd4859a53ed8dade9d3ec09b2486cba9c1e#d3045fd4859a53ed8dade9d3ec09b2486cba9c1e"
 dependencies = [
  "broca-owner-only",
  "broca-protocol",
@@ -437,7 +437,7 @@ dependencies = [
 [[package]]
 name = "broca-session-store"
 version = "0.4.280"
-source = "git+https://github.com/cortexkit/broca.git?rev=9a1b4f3d900a76249fa4984ab555cabf23963f1b#9a1b4f3d900a76249fa4984ab555cabf23963f1b"
+source = "git+https://github.com/cortexkit/broca.git?rev=d3045fd4859a53ed8dade9d3ec09b2486cba9c1e#d3045fd4859a53ed8dade9d3ec09b2486cba9c1e"
 dependencies = [
  "broca-owner-only",
  "broca-protocol",

@@ -1380,6 +1380,10 @@ impl Runner {
             .store
             .read(session_ref, |tx| tx.delivered_messages(&mids))
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        known.written_at = self
+            .store
+            .read(session_ref, |tx| tx.moved_times(&mids))
+            .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
         // Every stored mark counts, a send's from before entries carried it included: the
         // mark is in no checksum, so serving it moves no digest, history version or view.
         let (delivered, speakers): (Vec<_>, Vec<_>) = delivered.into_iter().unzip();

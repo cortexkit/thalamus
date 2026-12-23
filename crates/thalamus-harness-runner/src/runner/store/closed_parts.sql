@@ -47,3 +47,15 @@ CREATE TABLE IF NOT EXISTS harness_runner_sealed_reply (
     answered_at INTEGER NOT NULL,
     PRIMARY KEY (route, request_key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS harness_runner_moved_message (
+    session_ref TEXT NOT NULL,
+    mid TEXT NOT NULL,
+    written_at INTEGER NOT NULL,
+    sender TEXT,
+    send_id TEXT,
+    client_message_id TEXT,
+    beside TEXT,
+    PRIMARY KEY (session_ref, mid)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS harness_runner_moved_message_send ON harness_runner_moved_message(session_ref, sender, send_id) WHERE send_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS harness_runner_moved_message_client ON harness_runner_moved_message(session_ref, sender, client_message_id) WHERE client_message_id IS NOT NULL;

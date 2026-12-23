@@ -130,7 +130,7 @@ jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "9a1b4f3d900a76249fa4984ab555cabf23963f1b" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "d3045fd4859a53ed8dade9d3ec09b2486cba9c1e" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
 [dev-dependencies]

@@ -181,6 +181,9 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
             Refused("its closed messages are in the source module's sealed files"),
             Local,
         ),
+        // What stood beside messages that came from another harness. A read of them answers
+        // from here wherever the session goes.
+        ("harness_runner_moved_message", SessionRef, Keep),
         (
             "harness_runner_sealed_move",
             NotMoved("harness moves with sealed parts at the source module"),

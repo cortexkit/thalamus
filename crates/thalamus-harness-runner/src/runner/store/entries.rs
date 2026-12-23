@@ -1449,7 +1449,13 @@ impl Tx<'_> {
                 };
             }
         }
+        // A message from another harness keeps the time it was first written. The files that a
+        // change of harness writes can't always say it.
+        let mids: Vec<&str> = inputs.iter().map(|input| input.mid).collect();
+        self.return_moved_messages(&mids)?;
+        let moved_at = self.moved_times(&mids)?;
         for (offset, input) in inputs.iter().enumerate() {
+            let written_at = moved_at.get(input.mid).copied().unwrap_or(input.written_at);
             if input.raw.len() > MAX_ENTRY_BYTES {
                 return Err(refusal(EntryError::StorageTooLarge {
                     bytes: input.raw.len(),
@@ -1513,7 +1519,7 @@ impl Tx<'_> {
                     sql_i64(ordinal)?,
                     input.mid,
                     stored_raw,
-                    sql_i64(input.written_at)?,
+                    sql_i64(written_at)?,
                     input.role,
                     input.parent_mid,
                     input.origin,
@@ -1539,16 +1545,11 @@ impl Tx<'_> {
                 self.set_media_size_boundary(ordinal)?;
                 needs_media_boundary = false;
             }
-            self.tx.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET ordinal=excluded.ordinal,written_at=excluded.written_at WHERE ordinal<>excluded.ordinal", params![self.session_ref,input.mid,sql_i64(ordinal)?,sql_i64(input.written_at)?])?;
+            self.tx.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET ordinal=excluded.ordinal,written_at=excluded.written_at WHERE ordinal<>excluded.ordinal", params![self.session_ref,input.mid,sql_i64(ordinal)?,sql_i64(written_at)?])?;
             // An entry the runner wrote itself is no message of the host's transcript, so
             // none of its parts is numbered.
             let counted = if input.origin == "host" {
-                self.count_numbered_parts(
-                    codec,
-                    decoded[offset].value,
-                    input.mid,
-                    input.written_at,
-                )?
+                self.count_numbered_parts(codec, decoded[offset].value, input.mid, written_at)?
             } else {
                 Some(0)
             };
