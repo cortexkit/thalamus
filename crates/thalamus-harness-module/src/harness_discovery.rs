@@ -1,5 +1,6 @@
 //! Find Claude Code and Antigravity copies without reading config or launching hosts.
 
+use cortexkit_role_llm_runner::errors;
 use std::{
     collections::HashSet,
     fs,
@@ -177,8 +178,8 @@ impl<G> Selection<'_, G> {
     pub fn error_code(&self) -> Option<&'static str> {
         match self {
             Self::Ready(_) => None,
-            Self::Broken(_) => Some("harness_broken"),
-            Self::NotInstalled => Some("harness_not_installed"),
+            Self::Broken(_) => Some(errors::HARNESS_BROKEN),
+            Self::NotInstalled => Some(errors::HARNESS_NOT_INSTALLED),
         }
     }
 }

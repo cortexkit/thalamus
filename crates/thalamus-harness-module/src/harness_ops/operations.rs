@@ -120,7 +120,7 @@ impl StatusReader {
 
             if explicit.is_some() && row.state != State::Ready {
                 return Err(refusal(
-                    "harness_broken",
+                    cortexkit_role_llm_runner::errors::HARNESS_BROKEN,
                     row.reason
                         .as_deref()
                         .expect("broken explicit path has a reason"),

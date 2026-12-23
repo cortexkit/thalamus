@@ -2,6 +2,7 @@
 //! can run. It is given at admission, before anything is recorded, so the same request can
 //! be made again once the program is installed.
 use super::{host, session_lock::SessionGuard, Refusal, Runner, SessionRecord};
+use cortexkit_role_llm_runner::errors::{HARNESS_BROKEN, HARNESS_NOT_INSTALLED};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
@@ -17,14 +18,11 @@ pub enum NoProgram {
 /// [`host::Host::program_refusal`]'s answer, once its search finished.
 pub type ProgramCheck<'a> = Pin<Box<dyn Future<Output = Option<NoProgram>> + Send + 'a>>;
 
-const NOT_INSTALLED: &str = "harness_not_installed";
-const BROKEN: &str = "harness_broken";
-
 impl NoProgram {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::NotInstalled => NOT_INSTALLED,
-            Self::Broken(_) => BROKEN,
+            Self::NotInstalled => HARNESS_NOT_INSTALLED,
+            Self::Broken(_) => HARNESS_BROKEN,
         }
     }
 
@@ -54,7 +52,7 @@ impl NoProgram {
 
     pub(super) fn from_launch(reply: &Value) -> Option<Refusal> {
         let code = reply["error"].as_str()?;
-        matches!(code, NOT_INSTALLED | BROKEN).then(|| {
+        matches!(code, HARNESS_NOT_INSTALLED | HARNESS_BROKEN).then(|| {
             Refusal::new(
                 code,
                 reply["message"].as_str().unwrap_or_default(),
