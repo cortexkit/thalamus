@@ -81,10 +81,11 @@ impl AnswerText {
     /// Let through what `response` holds of the answer. Answers whether anything is left of
     /// it to send, and whether the answer was cut there.
     fn pass(&mut self, response: &mut Value, finish: bool) -> (bool, bool) {
-        let Some(candidate) = response["candidates"].get_mut(0) else {
+        let Some(candidate) = response.pointer_mut("/candidates/0") else {
             return (true, false);
         };
-        let before = match candidate["content"]["parts"].as_array_mut() {
+        let parts = candidate.pointer_mut("/content/parts");
+        let before = match parts.and_then(Value::as_array_mut) {
             Some(parts) => std::mem::take(parts),
             None if finish && !self.held.is_empty() => {
                 candidate["content"] = serde_json::json!({"role": "model", "parts": []});
@@ -355,6 +356,30 @@ mod answer_tests {
                 "split at {at}: a call the model made for a message nobody sent went on"
             );
             assert_eq!((reason, cuts), (json!("STOP"), 1), "split at {at}");
+        }
+        // The same when the message and the call for it come in one event.
+        let together = json!([
+            {"text": whole},
+            {"functionCall": {"id": "a", "name": "bash", "args": {}}},
+        ]);
+        let (parts, reason, cuts) = read(&[event(together, Some("STOP"))]).await;
+        assert_eq!(parts, [json!({"text": "§45833§ sent"})]);
+        assert_eq!((reason, cuts), (json!("STOP"), 1));
+    }
+
+    #[test]
+    fn an_event_without_text_goes_on_as_it_came() {
+        for event in [
+            json!({"usageMetadata": {"promptTokenCount": 1}}),
+            json!({"candidates": []}),
+            json!({"candidates": [{}]}),
+            json!({"candidates": [{"content": {"role": "model"}, "finishReason": "STOP"}]}),
+        ] {
+            for finish in [false, true] {
+                let mut passed = event.clone();
+                assert_eq!(AnswerText::new().pass(&mut passed, finish), (true, false));
+                assert_eq!(passed, event);
+            }
         }
     }
 
