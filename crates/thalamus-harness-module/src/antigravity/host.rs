@@ -79,6 +79,9 @@ struct Session {
     live: AsyncMutex<Option<Arc<Live>>>,
     indexing: AsyncMutex<()>,
     turn: Mutex<Option<Arc<turns::Turn>>>,
+    /// The turn before `turn`. An interrupting message starts its turn as soon as the one it
+    /// stops is over, perhaps before the runner has asked how that one ended.
+    previous: Mutex<Option<Arc<turns::Turn>>>,
     tool_order: Mutex<Option<(u64, Vec<String>)>>,
     /// What the gateway saw of the newest answered requests, by the response's id, until
     /// the agent's step of each reply is stored ([`AntigravityHost::record_answer`]).
@@ -316,6 +319,7 @@ impl AntigravityHost {
         reference: &str,
         row: &crate::payer::report::Row,
         times: super::gateway::services::AttemptTimes,
+        finish: Option<&'static str>,
     ) {
         let (Some(session), Some(response)) =
             (self.open_session(reference), &row.provider_response_id)
@@ -339,6 +343,7 @@ impl AntigravityHost {
             output_tokens: count("output_tokens")
                 .map(|output| output.saturating_add(reasoning.unwrap_or(0))),
             reasoning_tokens: reasoning,
+            finish_reason: finish.map(str::to_owned),
             step_timing: Some(StepTiming {
                 started_at_ms: times.started_at_ms,
                 finished_at_ms: times.observed_at_ms,
@@ -802,6 +807,13 @@ impl Session {
         }
     }
 
+    /// The current turn, or the one before it, for which `wanted` holds.
+    fn turn_where(&self, wanted: impl Fn(&turns::Turn) -> bool) -> Option<Arc<turns::Turn>> {
+        [&self.turn, &self.previous]
+            .into_iter()
+            .find_map(|turn| turn.lock().unwrap().clone().filter(|turn| wanted(turn)))
+    }
+
     fn handle(&self) -> SessionHandle {
         let native = self.native.to_string();
         SessionHandle {
@@ -1101,6 +1113,11 @@ impl Host for AntigravityHost {
     ) -> Vec<UntakenSteers> {
         self.steers_left(key, session, steers)
     }
+    /// The agent takes no prompt while a turn runs, so the turn an interrupting message stops
+    /// has to be asked to stop first. The message's delivery then waits until it is over.
+    fn interrupts_before_delivery(&self) -> bool {
+        true
+    }
     fn runner_holds_queued_sends(&self) -> bool {
         true
     }
@@ -1112,6 +1129,21 @@ impl Host for AntigravityHost {
     }
     fn serves_provider(&self, provider: &str) -> bool {
         provider == "google"
+    }
+    /// The model steps of a run are counted here, from the steps the agent stores: the
+    /// module's tool server refuses the calls of the run's last allowed step unrun
+    /// ([`tools::Keys::step_of`]), and the gateway keeps the request that would follow them
+    /// ([`AntigravityHost::hold_at_step_limit`]).
+    fn run_limit_support(&self) -> crate::runner::host::RunLimitSupport {
+        crate::runner::host::RunLimitSupport {
+            max_steps: true,
+            ..Default::default()
+        }
+    }
+    /// The agent stores the refusals of the last allowed step's calls after the reply and
+    /// then asks for one more step.
+    fn waits_for_limit_stop_record(&self) -> bool {
+        true
     }
     /// Whether this host routes the model on the agent release it runs
     /// ([`super::route::served`]). The wire is Code Assist's, as for the same models on
@@ -1254,6 +1286,7 @@ impl Host for AntigravityHost {
                 live: AsyncMutex::new(Some(live)),
                 indexing: AsyncMutex::new(()),
                 turn: Mutex::default(),
+                previous: Mutex::default(),
                 tool_order: Mutex::default(),
                 answers: Mutex::default(),
                 streaming: AtomicI64::new(-1),
@@ -1345,12 +1378,9 @@ impl Host for AntigravityHost {
         _latest_user: Option<&str>,
     ) -> Option<TurnEnding> {
         let session = self.session(key, session)?;
-        let turn = session.turn.lock().unwrap().clone()?;
-        deliveries
-            .iter()
-            .any(|delivery| turn.carries(delivery))
-            .then(|| turn.ending())
-            .flatten()
+        session
+            .turn_where(|turn| deliveries.iter().any(|delivery| turn.carries(delivery)))?
+            .ending()
     }
 
     fn refused_unsent(
@@ -1360,8 +1390,9 @@ impl Host for AntigravityHost {
         delivery: &DeliveryId,
     ) -> Option<RunError> {
         let session = self.session(key, session)?;
-        let turn = session.turn.lock().unwrap().clone()?;
-        (turn.id == *delivery).then(|| turn.refusal(true)).flatten()
+        session
+            .turn_where(|turn| turn.id == *delivery)?
+            .refusal(true)
     }
 
     async fn ended_unsent(
@@ -1372,13 +1403,10 @@ impl Host for AntigravityHost {
         _text: &str,
     ) -> Option<TurnEnding> {
         let session = self.session(key, session)?;
-        let turn = session.turn.lock().unwrap().clone()?;
-        (turn.id == *delivery)
-            .then(|| {
-                turn.refusal(false)
-                    .map(|error| TurnEnding::Failed(Box::new(error)))
-            })
-            .flatten()
+        session
+            .turn_where(|turn| turn.id == *delivery)?
+            .refusal(false)
+            .map(|error| TurnEnding::Failed(Box::new(error)))
     }
 
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
@@ -1485,6 +1513,18 @@ impl Host for AntigravityHost {
     async fn delete_recorded(&self, key: &str, session: &SessionId, launch: &Launch) -> bool {
         if self.stop(key, session).await.is_err() {
             return false;
+        }
+        // A chat moved here lives in a folder named by its conversation's id instead of the
+        // launch's.
+        let moved = session
+            .0
+            .parse()
+            .ok()
+            .and_then(|native| self.moved_launch(native));
+        if let Some(moved) = moved {
+            if !remove(&self.root.join(moved.to_string())).await {
+                return false;
+            }
         }
         remove(&self.root.join(launch.open_id.to_string())).await
     }

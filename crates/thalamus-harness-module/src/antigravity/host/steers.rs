@@ -352,7 +352,7 @@ impl AntigravityHost {
     }
 
     #[cfg(test)]
-    fn gated(&self, flag: impl Fn(&Gate) -> &AtomicBool) -> bool {
+    pub(super) fn gated(&self, flag: impl Fn(&Gate) -> &AtomicBool) -> bool {
         let gate = self.steer_gate.lock().unwrap();
         gate.as_ref()
             .is_some_and(|gate| flag(gate).load(Ordering::SeqCst))
@@ -740,6 +740,8 @@ pub(super) struct Gate {
     pub polls_nothing: AtomicBool,
     /// Close the gate before a turn's first prompt is written instead.
     pub holds_prompt: AtomicBool,
+    /// Leave the stored step of the prompt that starts a turn unread.
+    pub hides_start: AtomicBool,
 }
 
 #[cfg(test)]

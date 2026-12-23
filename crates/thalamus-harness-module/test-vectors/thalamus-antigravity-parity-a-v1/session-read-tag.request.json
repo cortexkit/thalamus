@@ -1,0 +1,7 @@
+{
+  "method": "session.read",
+  "params": {
+    "call_key": "g:efcefe06-1ebf-4c53-b8b1-1d8d48a9e06f/step-1/1bee7fbf-5ca9-4103-bedc-098e181e4275",
+    "tag": 1
+  }
+}

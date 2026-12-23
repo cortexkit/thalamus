@@ -65,6 +65,12 @@ pub trait Render: Send + Sync {
         false
     }
 
+    /// Whether the planner request stays in the gateway because its run has made its last
+    /// allowed model step. Answers `true` only once the agent's turn is over.
+    async fn hold_at_step_limit(&self, _session: &Session) -> bool {
+        false
+    }
+
     /// What a restart left behind in the session, by the ids of its triggers: the prompts
     /// that made the agent go on with a cut turn, which no request may carry.
     async fn left_out(

@@ -20,6 +20,7 @@ mod compaction_resume;
 mod early_checkpoint;
 mod kept_steps;
 mod neighbouring_steps;
+mod parity;
 mod plain_feed;
 mod plan_changes;
 mod release_change;
@@ -1022,7 +1023,7 @@ async fn real_antigravity_records_chat_reader_pages() {
     assert!(checked.declares("history_display"));
     assert!(checked.declares("read_display_facts"));
     assert!(checked.declares("call_identity"));
-    assert!(!checked.declares("send_ids"));
+    assert!(checked.declares("send_ids"));
 
     let head = module.call(&binding, "session.head", json!({})).await;
     let read = module.call(&binding, "session.read", json!({})).await;

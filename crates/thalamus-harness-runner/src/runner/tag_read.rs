@@ -79,13 +79,16 @@ fn numbers_unknown_tag() -> Refusal {
 
 /// The id of the message holding a call this module keyed `key` in `session`: OpenCode
 /// 2 and Claude Code key a call `<message id>/<call id>`, and Pi
-/// `<Pi session id>/<entry id>/<call id>`
-/// (`call_identity`). `None` for a key of any other shape, which this module never
+/// `<Pi session id>/<entry id>/<call id>`, and Antigravity
+/// `g:<conversation id>/<step id>/<call id>`, where a call id that can't stand in a key is
+/// replaced by its digest (`call_identity`). `None` for a key of any other shape, which this module never
 /// gave one of the session's calls.
 fn call_message<'a>(session: &SessionRecord, key: &'a str) -> Option<(&'a str, &'a str)> {
     let rest = if session.harness == crate::runner::host::PI {
         key.strip_prefix(session.session.as_str())?
             .strip_prefix('/')?
+    } else if let Some(scoped) = step_scoped(session, key) {
+        scoped?
     } else {
         key
     };
@@ -93,12 +96,41 @@ fn call_message<'a>(session: &SessionRecord, key: &'a str) -> Option<(&'a str, &
         .filter(|(mid, call)| !mid.is_empty() && !call.is_empty())
 }
 
+/// An Antigravity key of this module after its conversation id, `Some(None)` when it names
+/// another conversation. `None` for a key of any other form, or on another harness.
+fn step_scoped<'a>(session: &SessionRecord, key: &'a str) -> Option<Option<&'a str>> {
+    if session.harness != crate::runner::host::ANTIGRAVITY {
+        return None;
+    }
+    let scoped = key.strip_prefix("g:")?;
+    let Some(store::harness_content::ContentLocator::Antigravity { session: own, .. }) =
+        &session.content
+    else {
+        return Some(None);
+    };
+    Some(
+        scoped
+            .strip_prefix(own.as_str())
+            .and_then(|rest| rest.strip_prefix('/')),
+    )
+}
+
 /// The zero-based position of part `part` in the entry's stored parts, as a read's
 /// part digests list them (`stored`). Pi and Claude Code tool calls are numbered under
 /// their call ids but stored under their content blocks' positions, so a part not found
-/// by its id is looked up as the content block carrying that id.
+/// by its id is looked up as the content block carrying that id. So are the calls of an
+/// Antigravity step, whose parts are named by position too; there the call is looked up
+/// first, as a model can name a call by a number.
 fn part_index(stored: &[String], part: &str, message: &Value) -> Option<u32> {
     let position = |key: &str| stored.iter().position(|stored| stored == key);
+    if super::read::gemini_body(message) {
+        let call = message["parts"]
+            .as_array()?
+            .iter()
+            .position(|held| held["functionCall"]["id"] == part)
+            .and_then(|at| position(&at.to_string()));
+        return u32::try_from(call.or_else(|| position(part))?).ok();
+    }
     let found = position(part).or_else(|| {
         let content = message["message"]["content"]
             .as_array()
@@ -170,6 +202,13 @@ impl Runner {
             let index = super::call_identity::index_of(tx);
             let keyed = if session.harness == crate::runner::host::PI {
                 keys.pi_named(&index, call_mid, call_id)?
+            } else if step_scoped(&session, key).is_some() {
+                // The key may hold the call id's digest, so the id itself comes from the
+                // call's record.
+                let Some(record) = tx.tool_call_record(key)? else {
+                    return Ok(None);
+                };
+                keys.step_call(tx, call_mid, &record.tool_call_id)?
             } else {
                 keys.derived(&index, call_mid, key.to_owned())?
             };
@@ -258,10 +297,15 @@ impl Runner {
             .map_err(|error| Refusal::transient(&error))?;
         let (mid, part) = match recorded {
             Some(named) => named,
-            // Claude Code forwards unnumbered requests until a compaction provider is
-            // attached. Its numbered requests record every assignment before forwarding,
-            // so numbering the file later would invent a citation the call never saw.
-            None if session.harness == crate::runner::host::CLAUDE_CODE => {
+            // The gateways of Claude Code and Antigravity forward unnumbered requests until
+            // a compaction provider is attached. Their numbered requests record every
+            // assignment before forwarding, so numbering the file later would invent a
+            // citation the call never saw.
+            None if matches!(
+                session.harness.as_str(),
+                crate::runner::host::CLAUDE_CODE | crate::runner::host::ANTIGRAVITY
+            ) =>
+            {
                 let stretches = self
                     .store
                     .snapshot(&session_ref, |tx| tx.numbers_unknown(&session.lineage))?;
@@ -673,5 +717,24 @@ impl Runner {
         request
             .check_owner(owner, attested, kind)
             .map_err(|_| Refusal::not_owner(None))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_numbered_part_of_an_antigravity_step_is_found_by_its_place_or_its_call() {
+    let step = json!({"id": "step-1", "stepDigest": "digest", "role": "model", "parts": [
+        {"text": "I will echo it."},
+        {"functionCall": {"id": "arrow", "name": "echo", "args": {}}},
+        {"functionCall": {"id": "1", "name": "echo", "args": {}}},
+    ]});
+    let stored: Vec<String> = (0..3).map(|at| at.to_string()).collect();
+    for (part, index) in [
+        ("0", Some(0)),
+        ("arrow", Some(1)),
+        ("1", Some(2)),
+        ("gone", None),
+    ] {
+        assert_eq!(part_index(&stored, part, &step), index, "{part}");
     }
 }

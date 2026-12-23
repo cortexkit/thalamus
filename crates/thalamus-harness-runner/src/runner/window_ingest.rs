@@ -721,13 +721,17 @@ impl Runner {
         // with the live text the session's replies streamed, so a reader sees a reply's
         // words before the message finishes (`subscribe::record_stored_opencode2`). So do
         // Claude Code's, whose answers stream through the module's gateway
-        // (`subscribe::record_anthropic`).
+        // (`subscribe::record_anthropic`), and Antigravity's steps
+        // (`subscribe::record_stored_step`).
         let claude_code = session.harness == crate::runner::host::CLAUDE_CODE;
         let block_order_at = self
             .block_order_on(&session.harness)
             .then(|| self.next_display_order(session_ref));
-        let stored_order =
-            (session.harness == crate::runner::host::OPENCODE2 || claude_code).then(|| {
+        let antigravity = session.harness == crate::runner::host::ANTIGRAVITY;
+        let stored_order = (session.harness == crate::runner::host::OPENCODE2
+            || claude_code
+            || antigravity)
+            .then(|| {
                 self.live_events
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -922,6 +926,13 @@ impl Runner {
                                     .find(|facts| facts.mid == message.mid),
                             };
                             super::subscribe::record_anthropic(tx, &message.message, &entry)?;
+                        } else if antigravity {
+                            super::subscribe::record_stored_step(
+                                tx,
+                                &message.message,
+                                owner.as_deref(),
+                                stored_order.expect("an Antigravity batch has an order"),
+                            )?;
                         } else if session.harness == crate::runner::host::PI {
                             super::subscribe::call_times::pi_result(
                                 tx,

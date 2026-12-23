@@ -127,14 +127,18 @@ pub(super) fn result_text(block: &Value) -> Option<&str> {
 /// with these same constants, so the two can't drift. `None` for any other result, a
 /// tool's own error included, which says nothing about whether it ran.
 pub fn gate_refusal(block: &Value) -> Option<&'static str> {
+    if block["is_error"] != true {
+        return None;
+    }
+    refusal_of(result_text(block)?)
+}
+
+/// [`gate_refusal`], for the error text alone.
+fn refusal_of(text: &str) -> Option<&'static str> {
     use store::entry_codec::{
         anthropic_formats::{AMBIGUOUS, NOT_FOUND},
         TOOL_NOT_SELECTED,
     };
-    if block["is_error"] != true {
-        return None;
-    }
-    let text = result_text(block)?;
     if matches!(
         text,
         crate::runner::store::entry_codec::NOT_EXECUTED_AT_STEP_LIMIT
@@ -279,6 +283,53 @@ pub(super) fn pi_outcome(keyed: bool, dispatched: bool, result: Option<&Value>) 
         Some(result) if result["isError"] == true => outcomes::FAILED,
         Some(_) => outcomes::SUCCEEDED,
         None => outcomes::INDETERMINATE,
+    }
+}
+
+/// What Antigravity's agent puts before a tool's error when it answers the model.
+const STEP_EXECUTION_ERROR: &str = "Encountered error in tool execution: ";
+/// What it answers a call it never sent anywhere, because the call names no tool or its
+/// arguments don't fit one.
+const STEP_VALIDATION_ERROR: &str = "Encountered error in tool validation: ";
+/// How it says that the hook, which keeps the agent's own tools off, refused a call.
+const STEP_HOOK_REFUSAL: &str = "tool call denied by pre-tool hook";
+
+/// The answer step `step` of Antigravity's agent holds for call `id`; `Some(None)` for a
+/// call that ended without one.
+fn step_answer<'a>(step: &'a Value, id: &str) -> Option<Option<&'a Value>> {
+    (step["kind"] == "tool" && step["toolCallId"] == id).then(|| {
+        step["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|part| part["functionResponse"].get("response"))
+    })
+}
+
+/// What became of an Antigravity call, by the rules of [`anthropic_outcome`]: what its
+/// record says, unless there is none or it is a tombstone; then the answer the agent stored.
+fn step_outcome(record: Option<&ToolCallRecord>, answer: Option<&Value>) -> &'static str {
+    use super::store::tool_call_records::CallState as Recorded;
+    if record.is_some_and(|record| record.state != Recorded::Tombstone) {
+        return anthropic_outcome(record, None, None);
+    }
+    let Some(answer) = answer else {
+        return outcomes::INDETERMINATE;
+    };
+    let Some(error) = answer["error"].as_str() else {
+        return outcomes::SUCCEEDED;
+    };
+    let ran = error.strip_prefix(STEP_EXECUTION_ERROR);
+    // Without a record the module never sent the call to a tool.
+    let refused = record.is_none()
+        && (error.starts_with(STEP_VALIDATION_ERROR)
+            || ran.is_some_and(|text| {
+                refusal_of(text).is_some() || text.starts_with(STEP_HOOK_REFUSAL)
+            }));
+    if refused {
+        outcomes::NOT_EXECUTED
+    } else {
+        outcomes::FAILED
     }
 }
 
@@ -597,6 +648,100 @@ impl Runner {
         calls.extend(out.into_iter().map(|(_, _, call)| call));
         Ok(calls)
     }
+
+    /// An Antigravity run's calls, rebuilt at each read from the agent's stored steps and
+    /// the module's records: every `functionCall` the run's stored replies hold, once each,
+    /// in stored order, with the key `session.read` serves for it and what became of it
+    /// ([`step_outcome`]). The agent stores each result as a step of its own after the
+    /// reply. While the run goes on, a call without a stored result is `indeterminate`. The
+    /// agent stores a reply before it runs the reply's calls, so no call is ever out from a
+    /// reply that isn't stored.
+    async fn step_calls(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        run: &RunRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<Vec<RunToolCall>, Refusal> {
+        let held = self.run_window(session_ref, session, run, guard).await?;
+        let keys = super::call_identity::CallKeys::of(session);
+        let running = !run.terminal();
+        Ok(self.store.snapshot(session_ref, |tx| {
+            let mut calls = Vec::new();
+            for (index, entry) in held.iter().enumerate() {
+                let Some(message) = entry
+                    .message
+                    .as_ref()
+                    .filter(|_| entry.ours && entry.role == "assistant")
+                else {
+                    continue;
+                };
+                let made = message["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part.get("functionCall"));
+                for (position, made) in made.enumerate() {
+                    let id = made["id"].as_str().unwrap_or_default();
+                    let stored_name = made["name"].as_str().unwrap_or_default();
+                    let name = crate::neutral::antigravity::reader_tool_name(stored_name);
+                    let keyed = keys.step_call(tx, &entry.mid, id)?;
+                    let record = keyed.recorded(|key| tx.tool_call_record(key))?;
+                    // Model ids can repeat, so only a step before the next reply counts.
+                    let stored = held[index + 1..]
+                        .iter()
+                        .take_while(|later| later.role != "assistant")
+                        .find_map(|later| {
+                            let answer = step_answer(later.message.as_ref()?, id)?;
+                            Some((later.ordinal, answer))
+                        });
+                    let answer = stored.and_then(|(_, answer)| answer);
+                    let outcome = if running && stored.is_none() {
+                        outcomes::INDETERMINATE
+                    } else if record.is_none()
+                        && answer
+                            .and_then(|answer| answer["error"].as_str())
+                            .and_then(|error| error.strip_prefix(STEP_EXECUTION_ERROR))
+                            .is_some_and(|text| plan_removal_refusal(name, Some(text)))
+                    {
+                        outcomes::REFUSED
+                    } else {
+                        step_outcome(record.as_ref(), answer)
+                    };
+                    let mut call = RunToolCall::new(
+                        id,
+                        name,
+                        made.get("args").cloned().unwrap_or_else(|| json!({})),
+                        outcome,
+                        entry.ordinal,
+                    )
+                    .with_position(position as u32);
+                    if outcome != outcomes::INDETERMINATE {
+                        call.result_bytes = answer
+                            .map(|answer| answer.get("output").unwrap_or(&answer["error"]))
+                            .map(|text| text.to_string().len() as u64);
+                        call.result_ordinal = stored
+                            .filter(|(_, answer)| answer.is_some())
+                            .map(|(ordinal, _)| ordinal);
+                    }
+                    call.dispatched_to = match &record {
+                        Some(record) => Some(record.provider.clone()),
+                        None if crate::neutral::antigravity::plan_tool_name(stored_name)
+                            .is_some()
+                            && matches!(outcome, outcomes::SUCCEEDED | outcomes::FAILED) =>
+                        {
+                            dispatched_to(name, &session.registrations)
+                        }
+                        None => None,
+                    };
+                    call.call_key = Some(keyed.key);
+                    calls.push(call);
+                }
+            }
+            Ok(calls)
+        })?)
+    }
+
     /// A Pi run's calls, rebuilt at each read from what Pi's journal and the runner hold,
     /// never copied: Pi keeps a call's result in a `toolResult` entry of its own, stored
     /// after the reply making the call, so the reply alone can't say what became of it.
@@ -854,8 +999,8 @@ impl Runner {
             .unwrap_or(super::read::DEFAULT_LIMIT)
             .min(super::read::MAX_LIMIT) as usize;
         // A Pi run's calls are rebuilt from what Pi's journal and the runner hold at each
-        // read, and a Claude Code run's from what Claude Code and the runner hold, never
-        // kept with the run; only the cursors handed out are kept.
+        // read, and a Claude Code or Antigravity run's from what that agent and the runner
+        // hold, never kept with the run; only the cursors handed out are kept.
         let rebuilt = if session.harness == crate::runner::host::PI {
             run.calls = self.pi_calls(&session_ref, &session, &run, guard).await?;
             true
@@ -863,6 +1008,9 @@ impl Runner {
             run.calls = self
                 .anthropic_calls(&session_ref, &session, &run, guard)
                 .await?;
+            true
+        } else if session.harness == crate::runner::host::ANTIGRAVITY {
+            run.calls = self.step_calls(&session_ref, &session, &run, guard).await?;
             true
         } else {
             false

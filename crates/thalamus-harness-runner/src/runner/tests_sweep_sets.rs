@@ -685,6 +685,72 @@ async fn a_queued_refusal_cannot_end_the_previous_just_finished_turn() {
     assert_eq!(state(&first), "completed");
 }
 
+/// A host whose turns settle one by one is idle again before the runner has ended the run
+/// of its last turn. A send with a run of its own goes to it only after that, whether the
+/// host has seen the send before (a steer its turn left behind) or not: its requests would
+/// otherwise count for the run before it.
+#[tokio::test(start_paused = true)]
+async fn a_new_run_waits_until_the_run_before_it_has_ended() {
+    for seen in [false, true] {
+        let rig = stand_in::fixture();
+        rig.host.settle_before_start.store(true, Ordering::SeqCst);
+        let reference = running(&rig, 1).await;
+        let first = rig.runner.admitted_run(&reference).unwrap().unwrap().run_id;
+        let session = rig.runner.session(&reference).unwrap().unwrap();
+        let mut next = waiting_send(&rig, &reference, &[Mode::IdleStart]);
+        next.ordered = None;
+        next.delivery = "queue".into();
+        let run = crate::runner::events::pending_ordered_run(&session, &next, None);
+        rig.runner
+            .store
+            .write(&reference, |tx| {
+                tx.put_run(&run.run_id, &run)?;
+                tx.put_send(&next.send_id, &next)
+            })
+            .unwrap();
+        if seen {
+            let request = rig
+                .runner
+                .delivery_request(&session, &next, "Time to check the clock.")
+                .unwrap();
+            rig.runner
+                .ledger
+                .lock()
+                .unwrap()
+                .accept(
+                    request,
+                    thalamus_harness::ledger::Timestamp(rig.runner.now()),
+                )
+                .unwrap();
+        }
+        rig.host.answer(&rig.host.only(), "done");
+        let (entered, at_delivery) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        *rig.host.pause_next_delivery.lock().unwrap() = Some((entered, wait));
+        let observe = async {
+            for _ in 0..4 {
+                rig.observe(&reference).await;
+            }
+        };
+        let boundary = async {
+            tokio::time::timeout(Duration::from_secs(5), at_delivery)
+                .await
+                .unwrap()
+                .unwrap();
+            let state = rig
+                .runner
+                .store
+                .read(&reference, |tx| tx.run_state::<RunRecord>(&first))
+                .unwrap()
+                .unwrap()
+                .state;
+            release.send(()).unwrap();
+            assert_eq!(state, "completed", "seen by the host: {seen}");
+        };
+        tokio::join!(observe, boundary);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn sweep_delivers_a_queue_after_host_idle_before_intake() {
     let rig = stand_in::fixture();

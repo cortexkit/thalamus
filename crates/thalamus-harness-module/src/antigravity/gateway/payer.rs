@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use cortexkit_role_llm_runner::finish::{normalize, Finish};
 use hyper::HeaderMap;
 use serde_json::{json, Map, Value};
 use thalamus_harness_runner::payer::report::{kinds, names, Row, NO_COUNTS};
@@ -14,6 +15,24 @@ pub(super) struct Attempt {
     planner: bool,
     started_at_ms: u64,
     finished_at_ms: Option<u64>,
+    /// Google's reason for the end of the answer, as it names it.
+    finish_reason: Option<String>,
+    /// The answer made a tool call.
+    called: bool,
+}
+
+/// Google's `reason` for the end of an answer in the AI SDK's words, which the runner reads a
+/// step's finish in. Google says `STOP` whether or not the answer `called` a tool.
+fn finish_word(reason: Option<&str>, called: bool) -> Option<&'static str> {
+    let finish = normalize("google.code_assist", reason, called).ok()??;
+    Some(match finish {
+        Finish::Stop => "stop",
+        Finish::Length => "length",
+        Finish::ContentFilter => "content-filter",
+        Finish::ToolCalls => "tool-calls",
+        Finish::Error => "error",
+        _ => "other",
+    })
 }
 
 impl Attempt {
@@ -37,6 +56,8 @@ impl Attempt {
             planner: class == RequestClass::Planner,
             started_at_ms: crate::now().0,
             finished_at_ms: None,
+            finish_reason: None,
+            called: false,
             row: Row {
                 attempt_id: uuid::Uuid::new_v4().to_string(),
                 harness: "antigravity".into(),
@@ -87,6 +108,14 @@ impl Attempt {
                 self.usage.insert(to.into(), count.into());
             }
         }
+        for candidate in value["candidates"].as_array().into_iter().flatten() {
+            if let Some(reason) = candidate["finishReason"].as_str() {
+                self.finish_reason = Some(reason.to_owned());
+            }
+            self.called |= candidate["content"]["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["functionCall"].is_object()));
+        }
         if finish {
             self.row.outcome = Some(names::COMPLETED.into());
             self.finished_at_ms = Some(crate::now().0);
@@ -128,8 +157,26 @@ impl Drop for Attempt {
                 started_at_ms: self.started_at_ms,
                 observed_at_ms,
             };
-            self.payer.answered(&self.row, times);
+            let finish = finish_word(self.finish_reason.as_deref(), self.called);
+            self.payer.answered(&self.row, times, finish);
         }
         self.payer.record(self.row.clone());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_finish_says_why_the_answer_ended_and_whether_it_called_a_tool() {
+    for (reason, called, word) in [
+        (Some("STOP"), false, Some("stop")),
+        (Some("STOP"), true, Some("tool-calls")),
+        (Some("MAX_TOKENS"), false, Some("length")),
+        (Some("MAX_TOKENS"), true, Some("length")),
+        (Some("SAFETY"), false, Some("content-filter")),
+        (Some("MALFORMED_FUNCTION_CALL"), false, Some("error")),
+        (Some("SOMETHING_NEW"), false, Some("other")),
+        (None, true, None),
+    ] {
+        assert_eq!(finish_word(reason, called), word, "{reason:?} {called}");
     }
 }

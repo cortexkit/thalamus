@@ -16,6 +16,7 @@ use thalamus_harness::{
 
 mod carry;
 mod dead_lines;
+mod event_order;
 mod pi_promotion;
 mod recovery_pick;
 mod relaunch;
@@ -249,53 +250,6 @@ pub(super) fn observation_record_changed(
     changed
 }
 
-fn ends_before_starts(events: &mut Vec<Value>, superseded: &[(String, String, String)]) {
-    // Two sends can land in one pass. Each needs its own start before its end,
-    // and a turn that ended before the next start must not finish after it.
-    for (earlier, successor, _) in superseded {
-        let Some(end) = events
-            .iter()
-            .position(|event| event["event"] == "run_ended" && event["run_id"] == earlier.as_str())
-        else {
-            continue;
-        };
-        let Some(start) = events[..end].iter().position(|event| {
-            event["run_id"] == successor.as_str() || event["ref"] == successor.as_str()
-        }) else {
-            continue;
-        };
-        if events[start..end]
-            .iter()
-            .any(|event| event["event"] == "run_started" && event["run_id"] == earlier.as_str())
-        {
-            continue;
-        }
-        let ending = events.remove(end);
-        events.insert(start, ending);
-    }
-    let started: BTreeSet<String> = events
-        .iter()
-        .filter(|event| event["event"] == "run_started")
-        .filter_map(|event| event["run_id"].as_str().map(str::to_owned))
-        .collect();
-    let about_started = |event: &Value| {
-        [&event["run_id"], &event["ref"]]
-            .into_iter()
-            .any(|id| id.as_str().is_some_and(|id| started.contains(id)))
-    };
-    let Some(first) = events.iter().position(about_started) else {
-        return;
-    };
-    let earlier_end = |event: &Value| event["event"] == "run_ended" && !about_started(event);
-    if !events[first..].iter().any(earlier_end) {
-        return;
-    }
-    let tail = events.split_off(first);
-    let (ends, rest): (Vec<Value>, Vec<Value>) = tail.into_iter().partition(earlier_end);
-    events.extend(ends);
-    events.extend(rest);
-}
-
 #[derive(Default)]
 pub struct Recovery {
     scan: RecoveryScan,
@@ -335,6 +289,21 @@ impl Drop for RecoveryPass<'_> {
         drop(state);
         self.0.recovery_changed.notify_waiters();
     }
+}
+
+/// Whether run `run_id` must not start yet on a host that settles one turn before the next
+/// (`Host::needs_settled_predecessor`): another run is still active, though its turn may be
+/// over on the host, or a run that was created earlier hasn't started. `runs` are the
+/// session's live runs, oldest first.
+fn waits_for_earlier_run(runs: &[RunRecord], lineage: &str, run_id: &str) -> bool {
+    let mut earlier = true;
+    runs.iter().filter(|run| run.lineage == lineage).any(|run| {
+        if run.run_id == run_id {
+            earlier = false;
+            return false;
+        }
+        run.state == "active" || (earlier && run.state == "pending")
+    })
 }
 
 impl Runner {
@@ -1134,6 +1103,7 @@ impl Runner {
                 .as_ref()
                 .is_none_or(|head| head == &send.send_id)
         };
+        let settles_first = self.host_for(&session)?.needs_settled_predecessor();
         let pi_promotions = pending_pi_promotions(&session, &sends);
         let has_pi_promotion = session.harness == crate::runner::host::PI
             && sends
@@ -1883,7 +1853,11 @@ impl Runner {
                             && run.send_id == send.send_id
                             && run.state == "pending"
                     });
-                    if starts_pending && !starter_turn(send) {
+                    if starts_pending
+                        && (!starter_turn(send)
+                            || (settles_first
+                                && waits_for_earlier_run(&runs, &session.lineage, &send.run_id)))
+                    {
                         continue;
                     }
                     // Such a send whose host is not there now (a relaunched host that
@@ -2044,7 +2018,9 @@ impl Runner {
                     || (send.delivery == "steer"
                         && send.ordered.as_ref().is_some_and(|order| order.staged)))
             {
-                if !starter_turn(send)
+                if (!starter_turn(send)
+                    || (settles_first
+                        && waits_for_earlier_run(&runs, &session.lineage, &send.run_id)))
                     && runs
                         .iter()
                         .any(|run| run.run_id == send.run_id && run.send_id == send.send_id)
@@ -3736,7 +3712,7 @@ impl Runner {
                 json!({"event": "send_requeued", "send_id": send.send_id, "run_id": aborted}),
             );
         }
-        ends_before_starts(&mut events, &superseded);
+        event_order::ends_before_starts(&mut events, &superseded);
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
         // Outside relaunch, observation changes only activity, parking, and the two
@@ -3914,8 +3890,13 @@ impl Runner {
                 for run in &cut_at_limit {
                     super::subscribe::finish_calls_cut_at_step_limit(tx, run, &refusals)?;
                 }
+                let antigravity = session.harness == crate::runner::host::ANTIGRAVITY;
                 for event in events {
+                    let started = antigravity && event["event"] == "run_started";
                     tx.event(event);
+                    if started {
+                        super::subscribe::release_held_starts(tx)?;
+                    }
                 }
                 if let Some((index, mid)) = &pi_reservation {
                     let send = &sends[*index];

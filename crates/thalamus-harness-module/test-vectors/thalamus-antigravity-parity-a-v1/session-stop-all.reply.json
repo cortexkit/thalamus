@@ -1,0 +1,14 @@
+{
+  "result": {
+    "providers": [
+      {
+        "items": [],
+        "outcome": "answered",
+        "provider": "prefrontal-core"
+      }
+    ],
+    "runner": {
+      "items": []
+    }
+  }
+}

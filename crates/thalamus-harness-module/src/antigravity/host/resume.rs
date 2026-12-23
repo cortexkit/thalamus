@@ -29,8 +29,8 @@ const MODEL_UNAVAILABLE: &str = "restart_model_unavailable";
 
 /// What the agent's journal says about a cut turn.
 enum Cut {
-    /// It goes on: whether the agent has stored the run's own prompt.
-    GoesOn { prompt_stored: bool },
+    /// It goes on: the stored step of the run's own prompt, if the agent has stored it.
+    GoesOn { prompt: Option<i64> },
     /// The run needs no turn any more.
     Over,
 }
@@ -110,8 +110,8 @@ impl AntigravityHost {
             Ok(live) => live,
             Err(error) => return failed("agent", &error),
         };
-        let prompt_stored = match self.settle_cut(&session, &runner, &original, trigger).await {
-            Ok(Cut::GoesOn { prompt_stored }) => prompt_stored,
+        let prompt = match self.settle_cut(&session, &runner, &original, trigger).await {
+            Ok(Cut::GoesOn { prompt }) => prompt,
             Ok(Cut::Over) => return Ok(false),
             Err(error) => return failed("journal", &error.to_string()),
         };
@@ -142,17 +142,19 @@ impl AntigravityHost {
             Err(error) => return failed("steers", &error.to_string()),
         };
         tracing::info!(target: "antigravity", session = %session.reference, run = %run.run_id,
-            prompt_stored, steers = steers.len(), "a turn cut by a restart goes on");
+            prompt_stored = prompt.is_some(), steers = steers.len(), "a turn cut by a restart goes on");
         host.begin(
             &session,
             &mut current,
             Begin {
                 id: original,
                 text: receipt.request.text,
-                trigger: prompt_stored.then(|| trigger.to_owned()),
+                trigger: prompt.is_some().then(|| trigger.to_owned()),
                 run: Some(run),
                 model,
                 floor,
+                // The run's step limit holds for all of it, before and after the restart.
+                counts_from: prompt.unwrap_or(floor),
                 live,
                 steers,
             },
@@ -190,16 +192,12 @@ impl AntigravityHost {
         // The stored steps decide whether the agent has the prompt.
         let start = match landed {
             Some(idx) if journal.point(idx)?.is_some() => idx,
-            _ => {
-                return Ok(Cut::GoesOn {
-                    prompt_stored: false,
-                })
-            }
+            _ => return Ok(Cut::GoesOn { prompt: None }),
         };
         let unanswered = journal.unanswered_calls(start)?;
         if unanswered.is_empty() {
             return Ok(Cut::GoesOn {
-                prompt_stored: true,
+                prompt: Some(start),
             });
         }
         tracing::warn!(target: "antigravity", session = %session.reference, calls = ?unanswered,

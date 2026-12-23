@@ -1068,6 +1068,12 @@ pub(super) struct Entry<'a> {
     /// for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
+    /// The model's reasoning the message itself leaves out ([`super::thinking`]). Served only
+    /// when the read asks for display facts, and not on a descriptors read, where it would
+    /// take from the message's own bounded size. It counts towards the page's bytes, and is
+    /// left out of an entry that fits a frame only without it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub display_reasoning: Vec<super::thinking::DisplayReasoning>,
     pub message: &'a RawValue,
     /// Content digests of the inline message and its parts: sent on descriptors reads,
     /// absent on inline ones, which therefore stay exactly as before.
@@ -1956,7 +1962,8 @@ impl Runner {
             &ordinals[..ordinals.len().min(limit)],
             options.display_facts,
         );
-        let mut encode = |stored: &super::store::entries::Entry| -> Result<String, Refusal> {
+        type Stored = super::store::entries::Entry;
+        let mut encode = |stored: &Stored, reasoning: bool| -> Result<String, Refusal> {
             let index = stored.ordinal as usize;
             let mut parsed = parse_indexed(vec![(
                 stored.mid.clone(),
@@ -2141,6 +2148,14 @@ impl Runner {
                     .flatten(),
                 completed_at: completed_at.or(beside.completed_at),
                 created_at,
+                display_reasoning: if options.display_facts && reasoning {
+                    self.thinking_of(session_ref, &message)?
+                        .map(super::thinking::DisplayReasoning::thinking)
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 message: exposed.as_deref().unwrap_or(&row.raw),
                 digest: found.as_ref().map(|found| found.digest.as_str()),
                 part_digests: found.as_ref().map(|found| {
@@ -2161,7 +2176,7 @@ impl Runner {
             serde_json::to_string(&entry).map_err(|_| unreadable(index, "entry_not_json"))
         };
         if let Some(checked) = checked {
-            return encode(checked);
+            return encode(checked, true);
         }
         let mut picked: Vec<(usize, String)> = Vec::new();
         let mut bytes = 0;
@@ -2254,7 +2269,7 @@ impl Runner {
                     .fetch(session_ref, session, media, index, &mut prefetched)
                     .await
                 {
-                    Ok(stored) => encode(&stored),
+                    Ok(stored) => encode(&stored, true),
                     Err(error) => Err(error),
                 },
             };
@@ -2284,7 +2299,9 @@ impl Runner {
         // The page is measured as the frame carries it: wrapped in the reply envelope,
         // encoded again, with the frame header. A page over the frame drops its entry
         // farthest from where the read started (a tail read keeps its newest entries)
-        // until it fits; a single entry that still does not fit is refused.
+        // until it fits; a single entry that still does not fit is refused, unless it fits
+        // without the reasoning beside its message.
+        let mut with_reasoning = options.display_facts && media != MediaMode::Descriptors;
         loop {
             let next = picked
                 .last()
@@ -2322,6 +2339,14 @@ impl Runner {
                         "a page of session messages was slow to build");
                 }
                 return Ok(page);
+            }
+            if picked.len() == 1 && std::mem::take(&mut with_reasoning) {
+                let (index, entry) = &mut picked[0];
+                let stored = self
+                    .fetch(session_ref, session, media, *index, &mut prefetched)
+                    .await?;
+                *entry = encode(&stored, false)?;
+                continue;
             }
             if picked.len() <= 1 {
                 let ordinal = picked.first().map_or(0, |(i, _)| *i as u64);
@@ -3003,6 +3028,7 @@ impl Runner {
                 .flatten(),
             completed_at: completed_at.or(beside.completed_at),
             created_at,
+            display_reasoning: Vec::new(),
             message: &placeholder,
             digest: Some(&found.digest),
             part_digests: Some(

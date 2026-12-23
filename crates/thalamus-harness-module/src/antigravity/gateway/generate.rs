@@ -22,8 +22,16 @@ const PLANE: &str = "antigravity";
 /// The code a request held for a person's message is refused with, once the agent's turn is
 /// over. The agent doesn't ask again after a 400; normally it closed the request already.
 pub(super) const RUN_STEERED: &str = "RUN_STEERED";
+/// The code the request after a run's last allowed model step (`stop_when.max_steps`) is
+/// refused with, once the agent's turn is over.
+const MAX_STEPS_REACHED: &str = "RUN_STEPS_REACHED";
 const MAX_TRANSIENT_RETRIES: u8 = 2;
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(5);
+/// How long this gateway waits before it asks again when a rate limit names no time.
+const RETRY_UNNAMED: Duration = Duration::from_secs(1);
+/// How long routing is told to leave an account alone whose rate limit names no time, from
+/// when the refusal came.
+const BACKOFF_UNNAMED: Duration = Duration::from_secs(5);
 pub(super) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 
@@ -91,6 +99,13 @@ pub(super) async fn serve(
             StatusCode::BAD_REQUEST,
             "RUN_COMPLETED",
             "the run ended with submit_result",
+        ));
+    }
+    if class == RequestClass::Planner && deps.render.hold_at_step_limit(session).await {
+        return Err(Refusal::new(
+            StatusCode::BAD_REQUEST,
+            MAX_STEPS_REACHED,
+            "the run made its last allowed model step",
         ));
     }
     // Before anything counts the request: no step, no account, no spend and no billing row.
@@ -256,7 +271,8 @@ pub(super) async fn serve(
                 .expect("valid stream response"));
         }
 
-        let retry = retry_wait(&response);
+        let named = retry_after(&response);
+        let retry = named.unwrap_or(RETRY_UNNAMED);
         drop(attempt);
         let body = super::native_forward::collect(response, MAX_ERROR_BYTES)
             .await
@@ -283,9 +299,12 @@ pub(super) async fn serve(
                 return Err(refusal);
             }
             Outcome::TransientBackoff => {
-                let retry_at_ms = crate::now()
-                    .0
-                    .saturating_add(retry.as_millis().try_into().unwrap_or(u64::MAX));
+                let gives_up = backed_off >= MAX_TRANSIENT_RETRIES || retry > MAX_RETRY_WAIT;
+                // While this gateway keeps retrying, routing is told when it tries again.
+                let blocked = named.unwrap_or(if gives_up { BACKOFF_UNNAMED } else { retry });
+                let retry_at_ms = times
+                    .observed_at_ms
+                    .saturating_add(blocked.as_millis().try_into().unwrap_or(u64::MAX));
                 deps.routing
                     .report(
                         session,
@@ -294,7 +313,7 @@ pub(super) async fn serve(
                         times,
                     )
                     .await;
-                if backed_off >= MAX_TRANSIENT_RETRIES || retry > MAX_RETRY_WAIT {
+                if gives_up {
                     return Err(Refusal::new(
                         status,
                         "RESOURCE_EXHAUSTED",
@@ -398,13 +417,14 @@ fn check_live(registration: &Registration) -> Result<(), Refusal> {
     }
 }
 
-fn retry_wait<B>(response: &Response<B>) -> Duration {
+/// The wait the upstream names, if it names one.
+fn retry_after<B>(response: &Response<B>) -> Option<Duration> {
     response
         .headers()
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
-        .map_or(Duration::from_secs(1), Duration::from_secs)
+        .map(Duration::from_secs)
 }
 
 pub(super) fn upstream_unavailable() -> Refusal {

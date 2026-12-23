@@ -18,9 +18,13 @@ use std::sync::{Arc, RwLock};
 
 pub(super) const PAGE: usize = 32;
 const MAX_STEP: i64 = 16 * 1024 * 1024;
+/// The agent's type of a step holding a model's reply.
+const MODEL_STEP: i64 = 15;
 const CONVERSATIONS: &str = ".gemini/antigravity-cli/conversations";
 
 mod kept;
+#[cfg(test)]
+mod thinking_tests;
 
 pub(super) fn path(home: &Path, id: uuid::Uuid) -> PathBuf {
     home.join(CONVERSATIONS).join(format!("{id}.db"))
@@ -383,6 +387,54 @@ impl Journal {
         Ok(id.filter(|id| !id.is_empty()))
     }
 
+    /// The thinking stored in step `idx`, whose exact bytes `digest` seals, from its saved
+    /// payload if the agent emptied it. Read apart from the body, which can't gain a member
+    /// ([`Self::response_id`]).
+    fn thinking_of(&self, idx: i64, digest: &str) -> Result<Option<String>, String> {
+        let Some(connection) = self.open()? else {
+            return Ok(None);
+        };
+        let stored: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT step_payload FROM steps WHERE idx=?1 AND length(step_payload)<=?2",
+                [idx, MAX_STEP],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let sealed = |payload: &Vec<u8>| format!("{:x}", Sha256::digest(payload)) == digest;
+        let payload = match stored {
+            Some(payload) if sealed(&payload) => payload,
+            Some(_) => match kept::Saved::new(&self.kept).payload(idx)?.filter(sealed) {
+                Some(payload) => payload,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
+        };
+        let step = self.decoder.step(&payload)?;
+        Ok(step
+            .named("planner_response")
+            .and_then(|reply| reply.text("thinking"))
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned))
+    }
+
+    /// How many model steps the agent finished after step `after` and before step `before`.
+    /// One it emptied later was finished before that.
+    pub(super) fn model_steps(&self, after: i64, before: i64) -> Result<u64, String> {
+        let Some(connection) = self.open()? else {
+            return Ok(0);
+        };
+        connection
+            .query_row(
+                "SELECT count(*) FROM steps WHERE idx>?1 AND idx<?2 AND step_type=?3 AND status IN (?4,?5)",
+                [after, before, MODEL_STEP, STEP_DONE as i64, STEP_CLEARED as i64],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(i64::unsigned_abs)
+            .map_err(|error| error.to_string())
+    }
+
     pub fn page(&self, after: i64) -> Result<Vec<(i64, Value)>, String> {
         self.bodies(
             "WHERE idx > ?1 AND idx < ?2 ORDER BY idx LIMIT ?3",
@@ -506,6 +558,10 @@ impl HarnessContent for Reader {
         self.journal.profile()
     }
 
+    fn thinking(&self, message: &Value) -> Result<Option<String>, String> {
+        self.journal.thinking(message)
+    }
+
     fn transcript_after(
         &self,
         after: Option<&str>,
@@ -539,6 +595,14 @@ impl HarnessContent for Journal {
 
     fn profile(&self) -> &'static str {
         crate::compaction::GEMINI_SERIALIZER_PROFILE
+    }
+
+    fn thinking(&self, message: &Value) -> Result<Option<String>, String> {
+        let step = message["id"].as_str().and_then(index);
+        match (step, message["stepDigest"].as_str()) {
+            (Some(idx), Some(digest)) => self.thinking_of(idx, digest),
+            _ => Ok(None),
+        }
     }
 
     /// The stored steps after `after` (all of them when `None`), read a page at a time.
@@ -644,7 +708,7 @@ fn body(idx: i64, payload: &[u8], decoder: &Decoder) -> Result<Value, String> {
             }
             ("prompt", "user")
         }
-        Some(15) => {
+        Some(kind) if kind == MODEL_STEP as u64 => {
             if let Some(reply) = step.named("planner_response") {
                 if let Some(text) = reply.text("response").filter(|text| !text.is_empty()) {
                     parts.push(signed(

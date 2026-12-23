@@ -79,24 +79,75 @@ A send that lists `idle_start` holds the chat while it is queued. So does one wh
 to the harness has begun, until its outcome is known, and one that a `session.promote`
 moved into a turn. A freeze without a `move_id` waits for every queued send.
 
-Antigravity sessions declare much less. Their ops are `role.describe`,
+Antigravity sessions declare less. Their ops are `role.describe`,
 `session.baseline`, `session.send`, `session.send_status`, `send.status`,
 `session.read`, `session.plan_view`, `session.history`, `session.head`,
 `session.subscribe`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`,
-`run.result`, `run.status`, `run.cancel` and `session.adopt`. Their capabilities are `tool_routes`, `plans`,
-`structured_output`, `submit_streamed_siblings`, `queue`, `steer`, `send_status`, `run_status`,
+`run.result`, `run.status`, `run.cancel`, `session.adopt`, `session.retract`,
+`session.promote`, `session.stop_all`, `session.release` and `run.tool_calls`. Their
+capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
+`submit_streamed_siblings`, `queue`, `steer`, `send_status`, `run_status`,
 `run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
 `transcript_reads`, `host_history`, `history_display`, `read_display_facts`,
-`call_identity`, `app_readers`, `session_change`, `plan_view`, `head_selection`,
-`step_events`, `run_usage`, `session_usage`, `message_marks`, `notice_with_speaks_for`,
-`notice_keep`, `client_message_id`, `reply_method`, `serves`, `agent-data/v1` and
-`harness_move`. With `app_readers`, the modules a plan names in `readers` (Chat Views,
-say) may read the session's head, its raw and display pages, a run's status and its
-subscription; any other module is refused `scope_owner_mismatch`, and a reader may not
-send. The delivery modes are `steer` and `idle_start`. `max_bytes` and
-`session_capabilities_from` are as above. Its `extensions` are `["harness.host_start"]`,
-which with `session.adopt` starts a head moved here. Its `step_events` are as above.
-Antigravity declares no `retention`, `fork_idle_s` or `step_hooks`.
+`call_identity`, `app_readers`, `session_change`, `plan_view`, `turn_end_word`,
+`head_selection`, `step_events`, `run_usage`, `session_usage`, `message_marks`,
+`notice_with_speaks_for`, `notice_keep`, `client_message_id`, `retract`,
+`retract_own_send`, `send_promote`, `interrupt`, `interrupt_reason`, `stop_all`,
+`send_ids`, `head_sender`, `sender_succession`, `template_datetime`,
+`system_text_default`, `rich_ui_stamp`, `streaming`, `live_events`, `message_senders`,
+`run_tool_calls`, `finish_reason`, `max_steps`, `tag_read`, `tag_read_history`,
+`admission_reports`, `retention`, `session_retention`, `reply_method`, `serves`,
+`agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan names in
+`readers` (Chat Views, say) may read the session's head, its raw and display pages, a
+run's status and its subscription; any other module is refused `scope_owner_mismatch`,
+and a reader may not send. The delivery modes are `steer` and `idle_start`. `max_bytes`,
+`session_capabilities_from`, `retention` and `session_retention` are as above. Its
+`extensions` are `["harness.host_start"]`, which with `session.adopt` starts a head moved
+here. Its `step_events` are as above. Antigravity declares no `fork_idle_s` or `step_hooks`.
+
+These work as on the other hosts, with what is particular to Antigravity:
+
+- **Withdrawing and "Send now".** A waiting message can be withdrawn until the agent has it.
+  For one that goes into the running turn, that is when the model request it goes in front
+  of is held: from then on `session.retract` answers `already_started`, since the agent's
+  turn is being stopped for it. `session.promote` makes a queued message such a one.
+- **Part numbers** (`tag_read`). The gateway numbers a request only in a chat whose plan names
+  a compaction provider, and records each number before the request goes out, so any other
+  number is `unknown_tag`. A message the agent has emptied since is served with its original
+  words, from the module's saved copy.
+- **A run's calls** (`run.tool_calls`) are rebuilt at each read from the agent's stored steps
+  and the tool server's records. A call the module never sent to a tool is `not_executed`.
+- **An interrupting message** stops the turn with the agent's own cancel and starts its own
+  turn once the agent says the stopped one is over. A message that was waiting to go into the
+  stopped turn starts a run of its own after the interrupting one.
+- **Live events.** A run's `run_started` comes before anything else of the run. The host holds
+  the first words until the runner has stored that start, and drops them, with a log line, if
+  the turn ends without one. Each stored step of a running turn is announced with
+  `message_started` and then `message_finished`, tool results as steps of their own; a call's
+  `tool_started` follows its step.
+- **The model's thinking** isn't served yet: neither live nor in the stored pages
+  (`runner::thinking::SERVED` is off until the llm-runner contract allows the two additions
+  named here). Turned on, it streams as `reasoning_delta` under part `thought`, comes first in
+  the step's display row as a reasoning part of that name, and is beside the message of a
+  `session.read` with `include_display_facts`, as
+  `display_reasoning: [{part: "thought", before: 0, text}]`. There it counts towards
+  `max_bytes`; an entry that fits one frame only without it goes without. The message itself,
+  `session.entries` and the model's requests stay as they are.
+- **`finish`** is Google's reason, which the gateway reads from the response each step stores.
+  A step whose request another module instance forwarded has none. When Google cuts a reply at
+  its output limit, the agent asks again up to four times; if every reply is cut, the run ends
+  `error` with `finish: "length"`.
+- **`stop_when.max_steps`** counts the model steps the agent stored for the run, before and
+  after a restart that cut it. The tool
+  server refuses the calls of the last allowed step unrun, and the gateway keeps the request
+  that would follow them.
+- **Expiry and `session.release`** erase the chat's folder: the agent's own files and the
+  saved copy of its steps. Such a chat is billed by payer rows alone, which stay until
+  Astrocyte has read them, so the folder waits for no reader. The messages of an Antigravity
+  chat are not backed up yet, so a `retention_policy` with `backup: true` is refused
+  `backup_unsupported`.
+
+Samples: [`thalamus-antigravity-parity-a-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-parity-a-v1/).
 
 A steer reaches an Antigravity run after the tool calls that are running. Google's agent
 takes no message during a turn, so the module's gateway keeps back the model request that
@@ -163,7 +214,7 @@ OpenCode 2 and Pi declare Fast and Ultrafast for models that use
 Claude Code and Antigravity do not declare speed choices. A `role.describe` request
 without a harness gets the union of speed levels across the hosted harnesses.
 
-On all three harnesses, `retract_own_send` lets a submission's recorded sender
+On every harness, `retract_own_send` lets a submission's recorded sender
 withdraw it before it starts, using the caller's daemon-attested identity and
 the pending reply's `submission_id`. Session owners can still retract any
 pending submission, including older ones that have no recorded sender.
@@ -173,7 +224,7 @@ in the runner as `["idle_start"]`, answering `pending` with a `submission_id` an
 run yet, and starts its own turn once the active turn ends. On OpenCode 2 and Claude Code,
 idle and first legacy sends keep their immediate start and run identity; Pi also uses the
 internal ordered queue for idle legacy sends. `send_promote` (`session.promote`, "Send
-now") is built on this queue and declared on all three hosts. It moves a queued send into
+now") is built on this queue and declared on every host. It moves a queued send into
 the active turn at its next step; if that turn ends before the step, the send starts the
 next turn instead, and a send already delivered is answered `delivered` without advancing
 its run or transcript.
@@ -1443,12 +1494,13 @@ from a failure on the head alone.
 A tool call is named by its `call_key` wherever it is served: display rows, display
 facts, notices, send receipts and live events. On OpenCode 2 it is
 `<message id>/<tool item id>`; on Pi it is `<Pi session id>/<assistant entry id>/<call
-id>`, which the Pi extension sends too when it runs the call in the module. A session
+id>`, which the Pi extension sends too when it runs the call in the module; on
+Antigravity it is `g:<conversation id>/<step id>/<call id>`. A session
 moved here from another runner with `move-sessions` keeps that runner's keys for the
 calls it held, and each such call is served with `call_carrier` naming that runner (`call_identity`, `imported_call_carrier`). A call made after the move has this
 module's key and no carrier.
 
-`run.tool_calls` (`run_tool_calls`, all three hosts) lists a run's calls in the order the
+`run.tool_calls` (`run_tool_calls`, every host) lists a run's calls in the order the
 model made them, each at its reply's ordinal and its position among that reply's calls,
 with its `call_key`, its outcome, the module it was dispatched to and, once its result
 is stored, that result's size and ordinal. On OpenCode 2 the list is the run's call
@@ -1534,9 +1586,8 @@ asks no host or provider.
   At admission (`plan::PlanSpec::decode_with`, before anything is fetched or written) a
   word is refused `invalid_params {field: "plan.turn_end_word"}` unless it is a string
   of 1 to 32 bytes with no leading or trailing whitespace, control character or line
-  break, and on Antigravity, which doesn't declare the group yet, and the fallback list,
-  which serves no `session.plan_view` and so can't declare it, any word is refused the
-  same way. A build from
+  break, and on the fallback list, which serves no `session.plan_view` and so can't
+  declare it, any word is refused the same way. A build from
   before the group ignores the stored member and drops it when it rewrites the record,
   so after a rollback and a return the view leaves the word out until the next plan
   applies.
@@ -1686,13 +1737,13 @@ transcript instead; only a `tags` read whose numbers no request recorded still d
 
 ## Retention
 
-A send starting an OpenCode 2, Claude Code or on-demand Pi session may set `retention`
+A send starting an OpenCode 2, Claude Code, Antigravity or on-demand Pi session may set `retention`
 in seconds, at most one year. Listed Pi heads refuse this field. An idle session expires
 at its last activity plus its retention; the removal is journaled outside the store and
 the session's records are erased within five minutes. Reads of an expired session are
 refused `expired`.
 
-OpenCode 2 and Claude Code also serve `session_retention`. A send can set a
+OpenCode 2, Claude Code and Antigravity also serve `session_retention`. A send can set a
 `retention_policy` instead of `retention`, and the session's owner can end it
 with `session.release`. A released session stays readable while it drains or
 waits on Astrocyte. When the daemon catalog confirms Astrocyte is not installed,
@@ -1701,7 +1752,7 @@ that can't be read does not waive the wait. After the runner commits the removal
 answer `absent`. The host's copy is removed by retried cleanup and can briefly
 outlive the release if the host can't be reached.
 
-Only OpenCode 2 and Claude Code serve `session.release`. Check `role.describe`
+Only OpenCode 2, Claude Code and Antigravity serve `session.release`. Check `role.describe`
 on the session's harness, not the module's default.
 
 When `role.describe` advertises `session_retention.release_expect: true`, copy

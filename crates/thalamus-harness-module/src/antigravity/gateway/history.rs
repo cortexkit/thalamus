@@ -1019,6 +1019,10 @@ impl super::Render for HistoryRender {
         self.compaction.hold_for_steer(session, body).await
     }
 
+    async fn hold_at_step_limit(&self, session: &super::Session) -> bool {
+        self.compaction.hold_at_step_limit(session).await
+    }
+
     async fn left_out(
         &self,
         session: &super::Session,

@@ -170,6 +170,13 @@ pub trait HarnessContent: Send + Sync {
     ) -> Result<HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>, String> {
         Ok(HashMap::new())
     }
+    /// The model's thinking the harness stored with the reply whose body is `message`, read
+    /// apart from that body, which doesn't carry it (`runner::thinking`). `None` when there is
+    /// none, or when the stored reply is no longer the one `message` was read from. Only
+    /// Antigravity's store has any to give; other harnesses' bodies hold their thinking.
+    fn thinking(&self, _message: &Value) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     /// [`Self::messages`], awaited instead of blocking the calling thread. A harness read
     /// over HTTP (OpenCode 2's) runs on its own runtime and is awaited here. By default
     /// the read happens before the answer is returned, which suits a local file read.

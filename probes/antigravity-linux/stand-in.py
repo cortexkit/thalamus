@@ -37,6 +37,8 @@ class StandIn(BaseHTTPRequestHandler):
         content = request['contents']
         prompt = ''
         answers = set()
+        # Tool results since the newest prompt.
+        results = 0
         for entry in content:
             for part in entry.get('parts', []):
                 text = part.get('text', '')
@@ -45,7 +47,9 @@ class StandIn(BaseHTTPRequestHandler):
                 if '<USER_REQUEST>' in text or re.match(r'(§\d+§ )?ANTIGRAVITY_SILENT', text):
                     prompt = text
                     answers.clear()
+                    results = 0
                 if 'functionResponse' in part:
+                    results += 1
                     answers.add(part['functionResponse']['name'])
         is_title = system.startswith('You are a conversation title generator.')
         echo = 'mcp_thalamus_echo'
@@ -58,6 +62,14 @@ class StandIn(BaseHTTPRequestHandler):
                 'reason': 'QUOTA_EXHAUSTED',
                 'metadata': {'quotaResetTimeStamp': '2030-01-01T00:00:00Z'},
             })
+        elif not is_title and 'ANTIGRAVITY_RATE_LIMITED' in prompt:
+            # The first three requests hit a limit that says nothing about its length.
+            with self.lock:
+                limited = self.out / 'limited'
+                seen = int(limited.read_text()) if limited.exists() else 0
+                limited.write_text(str(seen + 1))
+            if seen < 3:
+                refusal = (429, 'RESOURCE_EXHAUSTED', {'reason': 'RATE_LIMIT_EXCEEDED'})
         elif (not is_title and 'ANTIGRAVITY_UNAVAILABLE_ONCE' in prompt and echo in answers
               and not (self.out / 'refused').exists()):
             # The agent asks again a few seconds later, with the same request.
@@ -139,6 +151,17 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'text': 'The streamed echo'}, False)
                 time.sleep(.6)
                 self.send_part({'text': ' is complete.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
+            elif 'ANTIGRAVITY_THINKING_TOOL' in prompt and echo not in answers:
+                self.send_part({'text': 'The person wants an echo. ', 'thought': True}, False)
+                self.send_part({'text': 'One call is enough.', 'thought': True}, False)
+                self.send_part({'text': 'I will echo '}, False)
+                time.sleep(.6)
+                self.send_part({'text': 'the third text.'}, False)
+                self.send_part({'functionCall': {'name': echo, 'args': {'text': 'third text', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
+            elif 'ANTIGRAVITY_THINKING_TOOL' in prompt:
+                self.send_part({'text': 'The third echo'}, False)
+                time.sleep(.6)
+                self.send_part({'text': ' is complete.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
             elif 'ANTIGRAVITY_PAUSED_TOOL' in prompt and echo not in answers:
                 # Hold the run's first reply until the test releases it, then call a tool,
                 # so the run asks for another model step after the test has acted.
@@ -151,6 +174,16 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'functionCall': {'name': 'mcp_thalamus_extra', 'args': {'text': 'added tool', 'toolSummary': 'Call the added tool'}}, 'thoughtSignature': 'YWd5U2lnRXh0cmE='}, True)
             elif 'ANTIGRAVITY_CALL_EXTRA' in prompt:
                 self.send_part({'text': 'The added tool answered.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
+            elif 'ANTIGRAVITY_ROUNDS' in prompt and results < 3:
+                self.send_part({'functionCall': {'name': echo, 'args': {'text': f'round {results + 1}', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
+            elif 'ANTIGRAVITY_CUT_ANSWER' in prompt:
+                self.send_part({'text': 'An answer cut at its lim'}, True, 'MAX_TOKENS')
+            elif 'ANTIGRAVITY_MANY_WORDS' in prompt:
+                # Far more pieces than any queue between the agent and its readers holds.
+                self.send_part({'text': 'Counting comes first.', 'thought': True}, False)
+                for n in range(1, 1500):
+                    self.send_part({'text': f'word {n}, '}, False)
+                self.send_part({'text': 'word 1500.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
             elif 'ANTIGRAVITY_TOO_LONG' in prompt and self.first_time('too-long'):
                 # The agent throws this reply away and asks again. Its first words reach
                 # readers before it ends.
@@ -158,6 +191,8 @@ class StandIn(BaseHTTPRequestHandler):
                 time.sleep(.5)
                 self.send_part({'text': 'said again and again.'}, True, 'MAX_TOKENS')
             elif 'ANTIGRAVITY_HOLD' in prompt:
+                if 'ANTIGRAVITY_HOLD_THOUGHT' in prompt:
+                    self.send_part({'text': 'Holding comes later.', 'thought': True}, False)
                 self.send_part({'text': 'Held partial response.'}, False)
                 self.hold()
                 self.send_part({'text': 'Released final response.'}, True)

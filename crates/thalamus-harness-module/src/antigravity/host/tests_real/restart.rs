@@ -396,6 +396,42 @@ async fn real_antigravity_a_cut_during_a_tool_call_ends_the_run() {
     }
 }
 
+/// A run of at most two model steps is cut after its first. The second step is its last after
+/// the restart too: its call never reaches the tool, and the run ends `max_steps`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_a_resumed_run_keeps_its_step_limit() {
+    for how in [How::Crash, How::Agent] {
+        let rig = Rig::new();
+        let binding = rig.binding();
+        let life = Life::start(&rig, None).await;
+        let run = life
+            .module
+            .start_run_with(
+                &binding,
+                json!({"send_id": "start", "plan": plan(), "stop_when": {"max_steps": 2},
+                    "prompt": "ANTIGRAVITY_ROUNDS ANTIGRAVITY_SILENT_AFTER_TOOL",
+                    "model": {"provider": "google", "model": AGENT_MODEL}}),
+            )
+            .await;
+        rig.held().await;
+        let life = life.cut(&rig, &binding, how, None).await;
+        rig.held().await;
+        release(&rig);
+        let status = settle(&life.module.runner, &binding, &run, 60).await;
+        assert_eq!(status["state"], "max_steps", "{how:?}: {status}");
+        let calls = {
+            let requests = rig.provider.requests.lock().unwrap();
+            requests
+                .iter()
+                .filter(|(_, request)| request["name"] == "echo")
+                .count()
+        };
+        assert_eq!(calls, 1, "{how:?}: a call past the limit reached its tool");
+        life.stop().await;
+    }
+}
+
 /// The module goes away between the agent's cancelled turn and a waiting message's prompt.
 /// The message joins the resumed run, and the model gets what it would have got without
 /// the restart: the finished results, then the message.

@@ -114,8 +114,9 @@ pub trait PayerSink: Send + Sync {
     fn record(&self, row: Row);
 
     /// The upstream answered a planner request in full, before the agent sees the end of
-    /// the answer: `row` is the request's billing row, which names the response.
-    fn answered(&self, _row: &Row, _times: AttemptTimes) {}
+    /// the answer: `row` is the request's billing row, which names the response. `finish` is
+    /// why the answer ended, in the AI SDK's words; `None` when Google gave no reason.
+    fn answered(&self, _row: &Row, _times: AttemptTimes, _finish: Option<&'static str>) {}
 }
 
 /// The session's compaction step for one planner request ([`Compaction::step`]).
@@ -140,6 +141,11 @@ pub trait Compaction: Send + Sync {
 
     /// See [`super::Render::hold_for_steer`].
     async fn hold_for_steer(&self, _session: &Session, _body: &serde_json::Value) -> bool {
+        false
+    }
+
+    /// See [`super::Render::hold_at_step_limit`].
+    async fn hold_at_step_limit(&self, _session: &Session) -> bool {
         false
     }
 

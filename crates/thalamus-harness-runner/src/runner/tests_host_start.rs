@@ -72,7 +72,7 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         ("claude-code", describe_claude_code().to_string()),
         (
             "antigravity",
-            serde_json::to_value(describe_antigravity_contract())
+            serde_json::to_value(describe_antigravity_contract(true))
                 .unwrap()
                 .to_string(),
         ),
@@ -87,14 +87,27 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
 
 #[test]
 fn antigravity_describe_declares_its_reader_groups() {
-    let value = serde_json::to_value(describe_antigravity_contract()).unwrap();
+    let value = serde_json::to_value(describe_antigravity_contract(true)).unwrap();
     let describe = check_describe(&value).expect("Antigravity describe is valid");
     assert!(describe.declares(groups::HISTORY_DISPLAY));
     assert!(describe.declares(groups::READ_DISPLAY_FACTS));
     assert!(describe.declares(groups::APP_READERS));
     assert!(describe.declares(groups::CALL_IDENTITY));
     assert!(describe.declares(groups::ADOPT));
-    assert!(!describe.declares(groups::SEND_IDS));
+    for group in [
+        groups::SEND_IDS,
+        groups::TAG_READ_HISTORY,
+        groups::SEND_PROMOTE,
+        groups::STOP_ALL,
+        groups::MAX_STEPS,
+        groups::SESSION_RETENTION,
+    ] {
+        assert!(describe.declares(group), "{group}");
+    }
+    // Nothing on this host serves these yet.
+    for group in [groups::ATTACHMENTS, groups::PLAN_NOTES, groups::CALL_YIELD] {
+        assert!(!describe.declares(group), "{group}");
+    }
     // A head moved here is started with `harness.host_start` and adopted under its plan.
     let text = value.to_string();
     assert!(
@@ -118,7 +131,7 @@ fn every_describe_names_the_moves_between_this_runners_harnesses() {
         describe_opencode2(),
         describe_pi(),
         describe_claude_code(),
-        serde_json::to_value(describe_antigravity_contract()).unwrap(),
+        serde_json::to_value(describe_antigravity_contract(true)).unwrap(),
         describe(),
     ] {
         let describe = check_describe(&description).expect("the describe is valid");

@@ -141,7 +141,7 @@ impl FrozenPolicy {
             policy: RetentionPolicy::new(
                 Keep::forever(),
                 0,
-                crate::agent_streams::is_agent_head(session),
+                crate::agent_streams::backs_up(session),
                 false,
             ),
             source: RetentionSource::Runner,
@@ -226,9 +226,10 @@ pub(super) fn admit_start_policy(
         project_id: stamp.project_id.clone(),
     });
     let agent = crate::session_events::session_agent(scope.as_ref(), binding.stamp.as_ref());
-    let backed_up = binding
-        .attested()
-        .is_some_and(|caller| crate::agent_streams::agent_head_identity(caller, agent.as_deref()));
+    let backed_up = crate::agent_streams::streams_harness(binding.harness())
+        && binding.attested().is_some_and(|caller| {
+            crate::agent_streams::agent_head_identity(caller, agent.as_deref())
+        });
     admit_policy(policy, None, binding.attested(), backed_up)
 }
 

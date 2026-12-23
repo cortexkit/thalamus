@@ -367,6 +367,19 @@ impl Tx<'_> {
             .optional()
     }
 
+    /// A reply of run `run_id` that the session never shows ended with `finish`. It is the
+    /// run's last reason until a reply that is stored gives its own.
+    pub(crate) fn note_left_out_finish(
+        &self,
+        lineage: &str,
+        run_id: &str,
+        finish: &str,
+    ) -> rusqlite::Result<()> {
+        let mut facts = self.run_facts(lineage, run_id)?.unwrap_or_default();
+        facts.final_finish = Some(finish.to_owned());
+        self.put_run_facts(lineage, run_id, &facts)
+    }
+
     fn put_run_facts(&self, lineage: &str, run_id: &str, facts: &RunFacts) -> rusqlite::Result<()> {
         super::records::encoded(super::records::Kind::Run);
         #[cfg(any(test, feature = "test-seams"))]

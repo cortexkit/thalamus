@@ -148,6 +148,14 @@ impl EntryCodec for Gemini {
         Ok((described, stored, Vec::new()))
     }
 
+    /// A step's body holds the agent's own number for why it ended, not Google's reason.
+    /// The gateway reads Google's from the response and reports it for the step
+    /// ([`crate::bridge::shim_v4::StepFacts::finish_reason`]), already normalized with the
+    /// calls the response made, in the AI SDK's words.
+    fn finish_source(&self) -> Option<&'static str> {
+        Some("ai-sdk")
+    }
+
     fn tool_output_pointers(&self, value: &Value) -> Vec<String> {
         parts(value)
             .enumerate()

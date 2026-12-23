@@ -152,6 +152,7 @@ mod tests_runner_costs;
 pub mod tests_sweep_cost;
 #[cfg(test)]
 mod tests_sweep_sets;
+pub mod thinking;
 mod turn_events;
 #[cfg(any(test, feature = "test-seams"))]
 pub use tests::fakes as test_fakes;
@@ -1181,6 +1182,55 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::NOTICE_WITH_SPEAKS_FOR,
     groups::NOTICE_KEEP,
     groups::CLIENT_MESSAGE_ID,
+    // The shared runner serves these on every host; each is proven on the real agent
+    // (`antigravity::host::tests_real::parity`).
+    //
+    // A waiting message can be withdrawn until the agent has it: a steer from when a model
+    // request is held for it, any other send from when its prompt goes to the agent. A
+    // person's queued message joins the running turn on `session.promote`, as a steer does.
+    // An interrupting send stops the turn with the agent's own cancel.
+    groups::RETRACT,
+    groups::RETRACT_OWN_SEND,
+    groups::SEND_PROMOTE,
+    groups::INTERRUPT,
+    groups::INTERRUPT_REASON,
+    // `session.stop_all` stops the turn, which cancels its tool calls in the module's tool
+    // server, and then asks each tool provider of the plan to stop its work for the session.
+    groups::STOP_ALL,
+    groups::SEND_IDS,
+    groups::HEAD_SENDER,
+    groups::SENDER_SUCCESSION,
+    groups::TEMPLATE_DATETIME,
+    groups::SYSTEM_TEXT_DEFAULT,
+    groups::RICH_UI_STAMP,
+    // Words reach readers as the agent streams them, under the id of the step that will
+    // store them. A prompt lands on its step before that step is indexed, so its row names
+    // its sender when `message_started` arrives.
+    groups::STREAMING,
+    groups::LIVE_EVENTS,
+    groups::MESSAGE_SENDERS,
+    // A run's calls are rebuilt at each read from the agent's stored steps, joined to the
+    // tool server's records (`runner::tool_calls`).
+    groups::RUN_TOOL_CALLS,
+    // Google's reason, read by the gateway from the response each step stores.
+    groups::FINISH_REASON,
+    // The tool server refuses the calls of the run's last allowed step unrun, and the
+    // gateway keeps the request that would follow them, so the run ends `max_steps`.
+    groups::MAX_STEPS,
+    // The gateway numbers a request only for a session with a compaction provider, and
+    // records every number before the request goes out. A step the agent has emptied since
+    // is read from the module's saved copy.
+    groups::TAG_READ,
+    groups::TAG_READ_HISTORY,
+    // The gateway's account comes from routing through the runner, which reports an account's
+    // limits and backoffs itself.
+    groups::ADMISSION_REPORTS,
+    // A session that expires or is released is erased with its folder: the agent's own
+    // files and the saved copy of its steps. It is billed by payer rows alone, which stay
+    // until Astrocyte has read them, so the folder waits for no reader. Its messages aren't
+    // backed up, so a policy asking for that is refused `backup_unsupported`.
+    groups::RETENTION,
+    groups::SESSION_RETENTION,
 ];
 
 pub const OPS_ANTIGRAVITY: &[&str] = &[
@@ -1203,6 +1253,11 @@ pub const OPS_ANTIGRAVITY: &[&str] = &[
     // A head moved here from OpenCode 2 or Claude Code is started with
     // `harness.host_start` and adopted under its plan, as on those hosts.
     ops::SESSION_ADOPT,
+    ops::SESSION_RETRACT,
+    ops::SESSION_PROMOTE,
+    ops::SESSION_STOP_ALL,
+    ops::SESSION_RELEASE,
+    ops::RUN_TOOL_CALLS,
 ];
 
 /// The capability groups a session on `harness` is checked against: Pi's for Pi heads,
@@ -1445,7 +1500,9 @@ fn describe_claude_code_contract(
     description.with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
-fn describe_antigravity_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
+fn describe_antigravity_contract(
+    release_expect: bool,
+) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
@@ -1460,6 +1517,8 @@ fn describe_antigravity_contract() -> cortexkit_role_llm_runner::describe::RoleD
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_step_events(step_events::policy())
     .with_delivery_order_modes(vec!["steer".to_owned(), "idle_start".to_owned()])
+    .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
+    .with_session_retention(retention::describe_limits(release_expect))
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
 }
 
@@ -1489,7 +1548,7 @@ fn base_delivery_describe(
     } else if harness == crate::runner::host::CLAUDE_CODE {
         describe_claude_code_contract(release_expect)
     } else if harness == crate::runner::host::ANTIGRAVITY {
-        describe_antigravity_contract()
+        describe_antigravity_contract(release_expect)
     } else {
         describe_contract(host::RunLimitSupport::default())
     }
@@ -2339,6 +2398,8 @@ pub struct Runner {
     pub live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     #[cfg(any(test, feature = "test-seams"))]
     block_order_for_test: Mutex<Option<bool>>,
+    #[cfg(any(test, feature = "test-seams"))]
+    thinking_for_test: Mutex<Option<bool>>,
     run_waits: Mutex<host_retry::RunWaits>,
     /// The reason given for each session's newest recorded step refusal, with the run and
     /// code it was recorded under ([`Runner::step_refusal_why`]). Memory only: the stored
@@ -2784,6 +2845,8 @@ impl Runner {
             live_events: Mutex::new(BTreeMap::new()),
             #[cfg(any(test, feature = "test-seams"))]
             block_order_for_test: Mutex::new(None),
+            #[cfg(any(test, feature = "test-seams"))]
+            thinking_for_test: Mutex::new(None),
             run_waits: Mutex::new(BTreeMap::new()),
             step_refusal_whys: Mutex::new(BTreeMap::new()),
             reattach_evidence: Default::default(),
@@ -3736,7 +3799,7 @@ impl Runner {
                         ));
                     }
                     return describe(
-                        serde_json::to_value(describe_antigravity_contract())
+                        serde_json::to_value(self.delivery_describe(host::ANTIGRAVITY))
                             .expect("role.describe is JSON"),
                     );
                 }

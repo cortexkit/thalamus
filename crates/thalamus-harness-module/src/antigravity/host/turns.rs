@@ -1,8 +1,10 @@
 use super::*;
 use crate::bridge::shim_v4::{Batch, EventBatch, Message, Step};
+use crate::runner::store::harness_content::HarnessContent as _;
+use crate::runner::{subscribe::RunStart, thinking};
 use cortexkit_role_llm_runner::live::tool_outcomes;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
 const JOURNAL_WAIT: Duration = Duration::from_secs(30);
@@ -11,11 +13,71 @@ const REFUSAL_CANCEL_WAIT: Duration = Duration::from_secs(2);
 /// How long the agent may take to end its turn for a steer. It answers a cancel within
 /// milliseconds when its model request is held (measured offline).
 const STEER_CANCEL_WAIT: Duration = Duration::from_secs(10);
+/// How long a turn that is over waits for its run's start, while its words are held back.
+const RUN_START_WAIT: Duration = Duration::from_secs(5);
+/// How long a stored step waits for the last of its live words. The agent can store a reply
+/// that calls a tool a moment before it sends the reply's last piece.
+const LAST_WORDS_WAIT: Duration = Duration::from_secs(1);
 /// The reason a run ends with when its prompt was kept from the agent because the agent
 /// didn't list the tools of the plan change due at the run's start.
 const PLAN_TOOLS_UNLISTED: &str = "plan_tools_unlisted";
 
 type TerminalRefusal = Option<watch::Receiver<Option<RunError>>>;
+
+/// The live words of a turn. Readers take words between two runs for late ones of the run
+/// before and drop them, so none goes out before the turn's own `run_started` is stored. The
+/// runner writes that once it has indexed the prompt's stored step.
+enum Words {
+    /// The run hasn't started: its words so far, in order.
+    Held(Vec<Value>),
+    /// The run has started, and words go out as they come.
+    Flow,
+    /// The run never started; how many of its words were dropped.
+    Dropped(usize),
+}
+
+/// What readers were shown live of the replies whose steps aren't indexed yet. Once a step is
+/// indexed its words count as late and reach no reader live.
+#[derive(Default)]
+struct Shown {
+    /// The text and the thinking of each step.
+    steps: HashMap<i64, (String, String)>,
+    /// The stored step whose words are still missing, and since when.
+    waiting: Option<(i64, Instant)>,
+}
+
+impl Shown {
+    fn add(&mut self, event: &Value) {
+        let step = event["mid"].as_str().and_then(history::index);
+        if let (Some(step), Some(delta)) = (step, event["delta"].as_str()) {
+            let (text, thinking) = self.steps.entry(step).or_default();
+            if event["part"] == thinking::PART {
+                thinking.push_str(delta);
+            } else {
+                text.push_str(delta);
+            }
+        }
+    }
+
+    /// Whether step `idx`, stored with `text` and `thinking`, still waits for some of them.
+    /// Lengths tell: what is shown is what the agent stores, but for blank space around it.
+    fn missing(&mut self, idx: i64, text: &str, thinking: &str, now: Instant) -> bool {
+        self.steps.retain(|step, _| *step >= idx);
+        let none = Default::default();
+        let (shown, thought) = self.steps.get(&idx).unwrap_or(&none);
+        let whole = |shown: &str, stored: &str| shown.trim().len() >= stored.trim().len();
+        if whole(shown, text) && whole(thought, thinking) {
+            return false;
+        }
+        match self.waiting {
+            Some((step, since)) if step == idx => now.duration_since(since) < LAST_WORDS_WAIT,
+            _ => {
+                self.waiting = Some((idx, now));
+                true
+            }
+        }
+    }
+}
 
 struct TurnOutcome {
     ending: TurnEnding,
@@ -40,6 +102,7 @@ pub(super) struct Turn {
     /// then nobody knows whether that reply is left out.
     shows_half_reply: AtomicBool,
     floor: i64,
+    counts_from: i64,
     live: Arc<Live>,
     sent: Notify,
     interrupting: AtomicBool,
@@ -54,6 +117,12 @@ pub(super) struct Turn {
     pub steers: steers::Steers,
     /// The stored prompt steps of the turn whose deliveries have landed.
     landed_rows: Mutex<Vec<i64>>,
+    words: Mutex<Words>,
+    shown: Mutex<Shown>,
+    /// Whether the runner is being told that the prompt is stored.
+    reporting: AtomicBool,
+    /// Woken when the runner has been told.
+    reported: Notify,
 }
 
 /// What a turn starts from.
@@ -64,12 +133,30 @@ pub(super) struct Begin {
     pub run: Option<crate::runner::RunRecord>,
     pub model: RunModel,
     pub floor: i64,
+    /// The stored step after which the run's model steps are counted. Only a turn that goes
+    /// on with a cut one has an earlier one than `floor`.
+    pub counts_from: i64,
     pub live: Arc<Live>,
     /// Messages that waited for this turn before it started.
     pub steers: Vec<steers::Kept>,
 }
 
 impl Turn {
+    /// Whether the run's start is still to come, which its words and every step after the
+    /// prompt wait for.
+    fn before_start(&self) -> bool {
+        matches!(*self.words.lock().unwrap(), Words::Held(_))
+    }
+
+    /// A restart cut the turn, and its model request is sent again: the words still held come
+    /// again with it.
+    fn drop_held_words(&self) {
+        let mut words = self.words.lock().unwrap();
+        if matches!(*words, Words::Held(_)) {
+            *words = Words::Dropped(0);
+        }
+    }
+
     /// Whether this turn goes on with a cut one, started by `trigger`.
     pub fn resumes(&self, trigger: &str) -> bool {
         self.trigger.as_deref() == Some(trigger)
@@ -93,6 +180,27 @@ impl Turn {
             .unwrap()
             .as_ref()
             .and_then(|outcome| outcome.usage.clone())
+    }
+
+    /// Whether the stored reply `body` of step `idx`, with the `thinking` readers get, waits
+    /// for live words the agent has still to send. It has sent them all once its last prompt
+    /// is answered.
+    fn awaits_words(&self, idx: i64, body: &Value, thinking: Option<&str>) -> bool {
+        if !self.hold_final_row.load(Ordering::Acquire)
+            || matches!(*self.words.lock().unwrap(), Words::Dropped(_))
+        {
+            return false;
+        }
+        let text: String = body["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        self.shown
+            .lock()
+            .unwrap()
+            .missing(idx, &text, thinking.unwrap_or_default(), Instant::now())
     }
 
     /// Whether this turn is the one of run `run_id`.
@@ -181,10 +289,44 @@ impl AntigravityHost {
         // The agent asks for another model step only after receiving its tool results.
         // Cancel now, when it can keep those results in its journal, and never forward
         // this request. The recorded tool results complete the run, not the cancellation.
-        let _ = turn.interrupt().await;
-        while turn.ending().is_none() {
-            tokio::time::sleep(JOURNAL_POLL).await;
+        end_turn(&turn).await;
+        true
+    }
+
+    /// Whether this planner request of `run_id` stays in the gateway because the run has
+    /// made its last allowed model step (`stop_when.max_steps`). The agent asks for it after
+    /// that step's calls were refused unrun and it has stored their refusals, so its turn
+    /// ends here, and the runner ends the run `max_steps`.
+    pub(in crate::antigravity) async fn hold_at_step_limit(
+        &self,
+        reference: &str,
+        run_id: &str,
+    ) -> bool {
+        let limits = self
+            .runner()
+            .and_then(|runner| runner.run_limits(reference).ok());
+        let Some(max) = limits.and_then(|limits| limits.max_steps) else {
+            return false;
+        };
+        let Some(session) = self.open_session(reference) else {
+            return false;
+        };
+        let turn = session.turn.lock().unwrap().clone();
+        let Some(turn) = turn.filter(|turn| turn.runs(run_id) && turn.ending().is_none()) else {
+            return false;
+        };
+        match session.journal.model_steps(turn.counts_from, i64::MAX) {
+            Ok(steps) if steps < max => return false,
+            Ok(_) => (),
+            Err(error) => {
+                tracing::warn!(target: "antigravity", session = %reference, %error,
+                    "the run's model steps can't be counted, so its step limit isn't checked");
+                return false;
+            }
         }
+        tracing::info!(target: "antigravity", session = %reference, run = %run_id, max,
+            "the run made its last allowed model step; its next request is not sent");
+        end_turn(&turn).await;
         true
     }
 
@@ -196,6 +338,9 @@ impl AntigravityHost {
         if request.origin != DeliveryOrigin::Person {
             return Err(DeliverError::SystemNoticeUnsupported);
         }
+        let runner = self.runner().ok_or(DeliverError::TransportUnavailable)?;
+        self.await_stopping(&runner, &session, &request.delivery_id)
+            .await;
         if let Some(turn) = session
             .turn
             .lock()
@@ -219,7 +364,6 @@ impl AntigravityHost {
             .me
             .upgrade()
             .ok_or(DeliverError::TransportUnavailable)?;
-        let runner = self.runner().ok_or(DeliverError::TransportUnavailable)?;
         let model = session
             .model_of(&request)
             .await
@@ -245,7 +389,11 @@ impl AntigravityHost {
             .last()
             .map_or(-1, |(idx, _)| *idx);
         let mut current = session.turn.lock().unwrap();
-        if current.as_ref().is_some_and(|turn| turn.ending().is_none()) {
+        // The same delivery offered twice at once gets the receipt of the first below.
+        if current
+            .as_ref()
+            .is_some_and(|turn| turn.ending().is_none() && turn.id != request.delivery_id)
+        {
             return Err(DeliverError::HostBusy);
         }
         let id = request.delivery_id.clone();
@@ -283,6 +431,7 @@ impl AntigravityHost {
                 run,
                 model,
                 floor,
+                counts_from: floor,
                 live,
                 steers: Vec::new(),
             },
@@ -304,6 +453,7 @@ impl AntigravityHost {
             run,
             model,
             floor,
+            counts_from,
             live,
             steers,
         } = begin;
@@ -318,6 +468,7 @@ impl AntigravityHost {
             cut: AtomicBool::new(false),
             shows_half_reply: AtomicBool::new(false),
             floor,
+            counts_from,
             live,
             sent: Notify::new(),
             interrupting: AtomicBool::new(false),
@@ -327,11 +478,24 @@ impl AntigravityHost {
             outcome: Mutex::new(None),
             steers: Default::default(),
             landed_rows: Mutex::default(),
+            // A turn whose run isn't known has no start to wait for, and neither has one that
+            // goes on with a run a restart cut after its start.
+            words: Mutex::new(if run.as_ref().is_some_and(|run| run.state == "pending") {
+                Words::Held(Vec::new())
+            } else {
+                Words::Flow
+            }),
+            shown: Mutex::default(),
+            reporting: AtomicBool::new(false),
+            reported: Notify::new(),
         });
         for steer in steers {
             turn.steers.keep(steer);
         }
-        *current = Some(turn.clone());
+        // The runner goes on with a cut turn's run, so nobody asks how that turn ended.
+        *session.previous.lock().unwrap() = current
+            .replace(turn.clone())
+            .filter(|earlier| !earlier.cut());
         let refusal = turn.live.gateway.lock().unwrap().as_ref().map(|gateway| {
             let hold = run
                 .as_ref()
@@ -339,8 +503,33 @@ impl AntigravityHost {
                 .map(|hold| hold.admission_id.clone());
             gateway.bind(turn.run_id.as_deref().unwrap_or_default(), &model, hold)
         });
-        turn.live.gate.start(floor);
+        turn.live.gate.start(floor, counts_from);
         tokio::spawn(self.drive(session.clone(), turn, refusal));
+    }
+
+    /// Wait until a turn that was asked to stop is over and the runner has ended its run, so
+    /// that the message it was stopped for can start: a new turn takes the run the runner
+    /// has active. A turn nobody stopped isn't waited for.
+    async fn await_stopping(&self, runner: &Runner, session: &Session, delivery: &DeliveryId) {
+        let Some(turn) = session
+            .turn
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|turn| turn.stopping() && turn.id != *delivery)
+        else {
+            return;
+        };
+        let run_active = || {
+            let run = runner.admitted_run(&session.reference).ok().flatten();
+            run.is_some_and(|run| turn.runs(&run.run_id))
+        };
+        let _ = tokio::time::timeout(JOURNAL_WAIT, async {
+            while turn.ending().is_none() || run_active() {
+                tokio::time::sleep(JOURNAL_POLL).await;
+            }
+        })
+        .await;
     }
 
     async fn drive(
@@ -401,6 +590,11 @@ impl AntigravityHost {
                 }
             })
         };
+        if cut || sealed {
+            turn.drop_held_words();
+        } else {
+            self.settle_words(&session, &turn).await;
+        }
         if let Err(error) = self.sync(&session).await {
             tracing::warn!(target:"antigravity", %error, "Antigravity could not index the end of a turn");
         }
@@ -439,7 +633,7 @@ impl AntigravityHost {
     async fn watch_turn(
         &self,
         session: &Arc<Session>,
-        turn: &Turn,
+        turn: &Arc<Turn>,
         refusal: &mut TerminalRefusal,
     ) -> Result<Value, String> {
         // Resume can rewrite the recorded tip before the next prompt. Reconcile it
@@ -528,11 +722,13 @@ impl AntigravityHost {
     async fn run_prompt(
         &self,
         session: &Arc<Session>,
-        turn: &Turn,
+        turn: &Arc<Turn>,
         steer: Option<&steers::Kept>,
         refusal: &mut TerminalRefusal,
     ) -> Result<(Value, bool), String> {
-        let (send, mut updates) = mpsc::channel(128);
+        // Never drop one: the words shown live have to be the stored ones. What waits here is
+        // no longer than the model's reply.
+        let (send, mut updates) = mpsc::unbounded_channel();
         let written = Notify::new();
         let resume = turn
             .trigger
@@ -546,7 +742,7 @@ impl AntigravityHost {
             .live
             .acp
             .prompt(turn.native, text, sent, move |update| {
-                let _ = send.try_send(update);
+                let _ = send.send(update);
             });
         tokio::pin!(prompt);
         let poll = tokio::time::interval(JOURNAL_POLL);
@@ -574,7 +770,10 @@ impl AntigravityHost {
                     turn.live.acp.cancel(turn.native).await?;
                 }
                 result = &mut prompt => break result?,
-                Some(update) = updates.recv() => self.publish_update(session, update).await,
+                Some(update) = updates.recv() => self.take_update(session, turn, update).await,
+                _ = turn.reported.notified(), if turn.before_start() => {
+                    self.release_words(session, turn).await;
+                }
                 _ = poll.tick() => {
                     if steered_by.is_some_and(|by| tokio::time::Instant::now() >= by) {
                         return Err("Antigravity did not end its turn for a message".into());
@@ -582,11 +781,12 @@ impl AntigravityHost {
                     if let Err(error) = self.sync(session).await {
                         tracing::debug!(target:"antigravity", %error, "Antigravity step journal is not ready");
                     }
+                    self.release_words(session, turn).await;
                 }
             }
         };
         while let Ok(update) = updates.try_recv() {
-            self.publish_update(session, update).await;
+            self.take_update(session, turn, update).await;
         }
         turn.steers.part_ended(reply_usage(&reply));
         Ok((reply, steered_by.is_some()))
@@ -677,7 +877,10 @@ impl AntigravityHost {
             }
             // Every step here is one the runner doesn't have yet, so leaving a reply out
             // moves no message that readers have.
-            if self.leave_out_discarded(session, &runner, &page).await? {
+            if self
+                .leave_out_discarded(session, &runner, turn.as_deref(), &page)
+                .await?
+            {
                 continue;
             }
             let count = page.len();
@@ -721,6 +924,23 @@ impl AntigravityHost {
                     {
                         break;
                     }
+                    // Only the prompt until the run has started: a step stored after it
+                    // would end its live words before they went out, and its calls' events
+                    // would come before the run's start.
+                    let prompt = turn.landed_rows.lock().unwrap().first().copied();
+                    if turn.before_start() && prompt.is_some_and(|prompt| idx > prompt) {
+                        break;
+                    }
+                    if body["kind"] == "model" {
+                        let thinking = if runner.serves_thinking() {
+                            session.journal.thinking(&body)?
+                        } else {
+                            None
+                        };
+                        if turn.awaits_words(idx, &body, thinking.as_deref()) {
+                            break;
+                        }
+                    }
                     tool_steps.extend(stored_tools(&body));
                 }
                 if submit_active && body["kind"] == "tool" {
@@ -734,7 +954,11 @@ impl AntigravityHost {
                         });
                     }
                 }
-                if body["kind"] == "model" && body["status"] == history::STEP_DONE {
+                // The agent marks a reply Google cut at its output limit as failed and asks again.
+                // Its request was answered all the same, and says why the reply ended.
+                let answered =
+                    [history::STEP_DONE, history::STEP_ERROR].map(|status| json!(status));
+                if body["kind"] == "model" && answered.contains(&body["status"]) {
                     if let Some(facts) = session.answered_step(idx)? {
                         let prompt = [facts.input_tokens, facts.cached_input_tokens];
                         if prompt.iter().any(Option::is_some) {
@@ -800,6 +1024,10 @@ impl AntigravityHost {
     }
 
     fn prove_delivery(&self, journal: &history::Journal, turn: &Turn) -> Result<(), crate::Error> {
+        #[cfg(test)]
+        if self.gated(|gate| &gate.hides_start) {
+            return Ok(());
+        }
         let page = journal.page(turn.floor)?;
         let Some((idx, row)) = page.first() else {
             return Ok(());
@@ -820,6 +1048,10 @@ impl AntigravityHost {
         journal: &history::Journal,
         turn: &Turn,
     ) -> Result<(), crate::Error> {
+        #[cfg(test)]
+        if self.gated(|gate| &gate.hides_start) {
+            return Ok(());
+        }
         match journal.page(turn.floor)?.first() {
             Some((idx, row)) if !turn.landed() && matches_prompt(row, &turn.text) => {
                 self.land_start(turn, *idx)
@@ -858,12 +1090,120 @@ impl AntigravityHost {
         Ok(())
     }
 
+    /// Publish an update of the turn, or hold it until the run has started.
+    async fn take_update(&self, session: &Arc<Session>, turn: &Arc<Turn>, update: Value) {
+        let thinking = self.runner().is_some_and(|runner| runner.serves_thinking());
+        let Some(event) = live_event(&update, thinking) else {
+            return;
+        };
+        let first = match &mut *turn.words.lock().unwrap() {
+            Words::Flow => None,
+            Words::Dropped(count) => {
+                *count += 1;
+                return;
+            }
+            Words::Held(held) => {
+                held.push(event.clone());
+                Some(held.len() == 1)
+            }
+        };
+        match first {
+            None => {
+                self.publish(session, vec![event.clone()]).await;
+                turn.shown.lock().unwrap().add(&event);
+            }
+            // The journal tells of the prompt by now. Don't wait for the next poll.
+            Some(true) => {
+                if let Err(error) = self.sync(session).await {
+                    tracing::debug!(target:"antigravity", %error, "Antigravity step journal is not ready");
+                }
+                self.release_words(session, turn).await;
+            }
+            Some(false) => {}
+        }
+    }
+
+    /// Publish the words held for the run's start once it is stored. Until then have the
+    /// runner look at the session as soon as the prompt has landed.
+    async fn release_words(&self, session: &Arc<Session>, turn: &Arc<Turn>) {
+        let Some(runner) = self.runner().filter(|_| turn.before_start()) else {
+            return;
+        };
+        match runner.run_start(
+            &session.reference,
+            turn.run_id.as_deref().unwrap_or_default(),
+        ) {
+            Ok(RunStart::Started) => {
+                let held = match &mut *turn.words.lock().unwrap() {
+                    Words::Held(held) => std::mem::take(held),
+                    _ => Vec::new(),
+                };
+                self.publish(session, held.clone()).await;
+                let mut shown = turn.shown.lock().unwrap();
+                held.iter().for_each(|event| shown.add(event));
+                // Only now may the steps they belong to be indexed.
+                *turn.words.lock().unwrap() = Words::Flow;
+            }
+            Ok(RunStart::Pending) => {
+                if turn.landed.load(Ordering::Acquire)
+                    && !turn.reporting.swap(true, Ordering::AcqRel)
+                {
+                    // Not awaited here: the runner's pass can wait on this turn, when it
+                    // hands over the message that stops it.
+                    let (reference, turn) = (session.reference.clone(), turn.clone());
+                    tokio::spawn(async move {
+                        runner.host_reported(&reference).await;
+                        turn.reporting.store(false, Ordering::Release);
+                        turn.reported.notify_one();
+                    });
+                }
+            }
+            Ok(RunStart::Never) => {
+                let mut words = turn.words.lock().unwrap();
+                if let Words::Held(held) = &*words {
+                    *words = Words::Dropped(held.len());
+                }
+            }
+            Err(error) => {
+                tracing::debug!(target:"antigravity", %error, "the run's start can't be read yet");
+            }
+        }
+    }
+
+    /// The turn is over: publish the words still held if the run has started, and drop them
+    /// if it hasn't. A run whose prompt landed gets a moment to start.
+    async fn settle_words(&self, session: &Arc<Session>, turn: &Arc<Turn>) {
+        let deadline = tokio::time::Instant::now() + RUN_START_WAIT;
+        while turn.before_start() {
+            if let Err(error) = self.sync(session).await {
+                tracing::debug!(target:"antigravity", %error, "Antigravity step journal is not ready");
+            }
+            self.release_words(session, turn).await;
+            if !turn.before_start() {
+                break;
+            }
+            if !turn.landed.load(Ordering::Acquire) || tokio::time::Instant::now() >= deadline {
+                let mut words = turn.words.lock().unwrap();
+                if let Words::Held(held) = &*words {
+                    *words = Words::Dropped(held.len());
+                }
+                break;
+            }
+            let _ = tokio::time::timeout(JOURNAL_POLL, turn.reported.notified()).await;
+        }
+        if let Words::Dropped(count @ 1..) = *turn.words.lock().unwrap() {
+            tracing::info!(target: "antigravity", session = %session.reference, delivery = %turn.id.0, count,
+                "live words of a turn whose run never started were dropped");
+        }
+    }
+
     /// Leave out for good the replies of `page` that the agent threw away, and take their
     /// words back from live readers. Answers whether there were any.
     async fn leave_out_discarded(
         &self,
         session: &Session,
         runner: &Runner,
+        turn: Option<&Turn>,
         page: &[(i64, Value)],
     ) -> Result<bool, crate::Error> {
         let discarded: Vec<_> = page
@@ -881,6 +1221,18 @@ impl AntigravityHost {
             .exclude_host_messages(&session.reference, &keys)
             .await?;
         session.discarded.fetch_max(*newest, Ordering::AcqRel);
+        // Its request was answered all the same. Should the agent give up, the run still says
+        // why its last reply ended.
+        let run = turn.and_then(|turn| Some((turn.floor, turn.run_id.as_deref()?)));
+        for (idx, _) in &discarded {
+            let Some((_, run)) = run.filter(|(floor, _)| idx > floor) else {
+                continue;
+            };
+            let facts = session.answered_step(*idx)?;
+            if let Some(finish) = facts.and_then(|facts| facts.finish_reason) {
+                runner.record_left_out_finish(&session.reference, run, &finish)?;
+            }
+        }
         tracing::info!(target: "antigravity", session = %session.reference, step = *newest,
             "a reply the agent threw away is left out of the chat");
         let _ = runner
@@ -895,31 +1247,40 @@ impl AntigravityHost {
         Ok(true)
     }
 
-    async fn publish_update(&self, session: &Session, update: Value) {
+    /// Publish live words in their order.
+    async fn publish(&self, session: &Session, events: Vec<Value>) {
         let Some(runner) = self.runner() else { return };
-        let Some(event) = live_event(&update) else {
-            return;
-        };
-        let idx = event["mid"].as_str().and_then(history::index).unwrap_or(-1);
-        // The agent may start over after a reply it threw away. That reply's words are taken
-        // back before the first words of the next one.
-        if session.streaming.swap(idx, Ordering::AcqRel) != idx {
-            if let Err(error) = self.sync(session).await {
-                tracing::debug!(target:"antigravity", %error, "Antigravity step journal is not ready");
+        for step in events.chunk_by(|a, b| a["mid"] == b["mid"]) {
+            let idx = step[0]["mid"]
+                .as_str()
+                .and_then(history::index)
+                .unwrap_or(-1);
+            // The agent may start over after a reply it threw away. That reply's words are
+            // taken back before the first words of the next one.
+            if session.streaming.swap(idx, Ordering::AcqRel) != idx {
+                if let Err(error) = self.sync(session).await {
+                    tracing::debug!(target:"antigravity", %error, "Antigravity step journal is not ready");
+                }
             }
+            if idx <= session.discarded.load(Ordering::Acquire) {
+                continue;
+            }
+            let batch = step
+                .iter()
+                .map(|event| json!({"kind":"display","event":event}))
+                .collect();
+            let _ = runner
+                .ingest_events(&session.reference, EventBatch { batch, gap: false })
+                .await;
         }
-        if idx <= session.discarded.load(Ordering::Acquire) {
-            return;
-        }
-        let _ = runner
-            .ingest_events(
-                &session.reference,
-                EventBatch {
-                    batch: vec![json!({"kind":"display","event":event})],
-                    gap: false,
-                },
-            )
-            .await;
+    }
+}
+
+/// Stop the agent's turn from inside one of its model requests, and wait until it is over.
+async fn end_turn(turn: &Turn) {
+    let _ = turn.interrupt().await;
+    while turn.ending().is_none() {
+        tokio::time::sleep(JOURNAL_POLL).await;
     }
 }
 
@@ -1003,20 +1364,26 @@ fn failed(reason: &str) -> TurnEnding {
     )))
 }
 
-fn live_event(update: &Value) -> Option<Value> {
+/// The live event of an update of the agent. Its thinking has a part of its own, as on the
+/// stored step: under the answer's part a reader that joins late would get it as the start of
+/// the answer. It is left out unless readers get it there too (`thinking`).
+fn live_event(update: &Value, thinking: bool) -> Option<Value> {
     // ACP tool updates have no assistant message ID. Leave tool controls to the
     // journal poll so a tool update does not index past text ACP already queued.
     match update["sessionUpdate"].as_str()? {
         kind @ ("agent_message_chunk" | "agent_thought_chunk") => {
             let mid = update["messageId"].as_str()?;
             history::index(mid)?;
-            let event_type = if kind == "agent_thought_chunk" {
-                "reasoning_delta"
+            let (event_type, part) = if kind == "agent_thought_chunk" {
+                if !thinking {
+                    return None;
+                }
+                ("reasoning_delta", thinking::PART)
             } else {
-                "text_delta"
+                ("text_delta", "0")
             };
             Some(
-                json!({"type":event_type,"mid":mid,"part":"0","delta":update["content"]["text"].as_str()?}),
+                json!({"type":event_type,"mid":mid,"part":part,"delta":update["content"]["text"].as_str()?}),
             )
         }
         _ => None,
@@ -1056,7 +1423,15 @@ fn stored_tools(row: &Value) -> impl Iterator<Item = StoredTool> + '_ {
             let result = part.get("functionResponse")?;
             let response = &result["response"];
             let (outcome, content) = if let Some(error) = response["error"].as_str() {
-                (tool_outcomes::ERROR, error)
+                // The module's tool server refused the call before its tool saw it.
+                let refused =
+                    error.ends_with(crate::runner::store::entry_codec::NOT_EXECUTED_AT_STEP_LIMIT);
+                let outcome = if refused {
+                    tool_outcomes::DENIED
+                } else {
+                    tool_outcomes::ERROR
+                };
+                (outcome, error)
             } else {
                 (tool_outcomes::OK, response["output"].as_str()?)
             };
@@ -1101,6 +1476,28 @@ fn tool_frames(mids: &mut HashMap<String, String>, tools: Vec<StoredTool>) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reply is stored before its last piece is sent. It waits for that piece, but not for
+    /// one that never comes, and blank space at its ends doesn't count.
+    #[test]
+    fn antigravity_a_stored_reply_waits_for_its_last_live_words() {
+        let mut shown = Shown::default();
+        let piece = |part: &str, delta: &str| json!({"mid":"step-3","part":part,"delta":delta});
+        let start = Instant::now();
+        shown.add(&piece(thinking::PART, "First "));
+        shown.add(&piece("0", "\n\nOne "));
+        assert!(shown.missing(3, "One two.", "", start));
+        shown.add(&piece("0", "two."));
+        assert!(!shown.missing(3, "One two.", "", start));
+        assert!(shown.missing(3, "One two.", "First this.", start));
+        shown.add(&piece(thinking::PART, "this."));
+        assert!(!shown.missing(3, "One two.", "First this.", start));
+        // A call alone has no words to wait for.
+        assert!(!shown.missing(5, "", "", start));
+        assert!(shown.steps.is_empty());
+        assert!(shown.missing(7, "Never sent.", "", start));
+        assert!(!shown.missing(7, "Never sent.", "", start + LAST_WORDS_WAIT));
+    }
 
     #[test]
     fn antigravity_tool_frames_join_stored_calls_and_measure_result_content() {

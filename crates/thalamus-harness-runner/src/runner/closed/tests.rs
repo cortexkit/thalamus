@@ -1145,6 +1145,9 @@ fn the_read_entry_shape_has_an_explicit_facts_policy() {
         runner_entry: None,
         completed_at: Some(2),
         created_at: Some(1),
+        display_reasoning: vec![super::super::thinking::DisplayReasoning::thinking(
+            "Thought.".into(),
+        )],
         message: &raw,
         digest: Some("fixture-digest"),
         part_digests: Some(Vec::new()),

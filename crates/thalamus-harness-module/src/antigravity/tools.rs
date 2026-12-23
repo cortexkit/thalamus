@@ -32,6 +32,8 @@ pub(super) struct Gate {
     listing: Mutex<Vec<Value>>,
     pub ready: OnceLock<Ready>,
     pub floor: AtomicI64,
+    /// The stored step after which the run's model steps are counted.
+    counts_from: AtomicI64,
     calls: Mutex<HashMap<String, Call>>,
     submitted: AtomicBool,
     offers_submit: AtomicBool,
@@ -39,6 +41,8 @@ pub(super) struct Gate {
 
 struct Call {
     key: String,
+    /// The stored step of the reply that made the call.
+    reply: i64,
     result: i64,
     order: SubmitOrder,
 }
@@ -63,6 +67,7 @@ impl Gate {
             listing: Mutex::new(listing),
             ready: OnceLock::new(),
             floor: AtomicI64::new(i64::MAX),
+            counts_from: AtomicI64::new(i64::MAX),
             calls: Mutex::default(),
             submitted: AtomicBool::new(false),
         }
@@ -82,9 +87,11 @@ impl Gate {
         std::mem::replace(&mut *self.listing.lock().unwrap(), listing)
     }
 
-    pub fn start(&self, after: i64) {
+    /// A turn starts after stored step `after`, and its run after step `counts_from`.
+    pub fn start(&self, after: i64, counts_from: i64) {
         self.calls.lock().unwrap().clear();
         self.submitted.store(false, Ordering::Release);
+        self.counts_from.store(counts_from, Ordering::Release);
         self.floor.store(after, Ordering::Release);
     }
 
@@ -162,6 +169,7 @@ impl Gate {
                         call_segment(id).into_owned(),
                         Call {
                             key: call_key(&ready.native, &history::mid(at), id),
+                            reply: at,
                             result: idx,
                             order: structured::order(&row, id)?,
                         },
@@ -221,6 +229,24 @@ impl CallKeys for Keys {
         })
     }
 
+    /// Counted from the steps the agent stored since the run started, which holds
+    /// after a model request was sent again, as a count of requests would not.
+    fn step_of(&self, key: &str) -> Option<u64> {
+        let gate = self.0.upgrade()?;
+        let reply = gate.with_call(key, |call| call.reply)?;
+        let before = gate
+            .ready
+            .get()?
+            .journal
+            .model_steps(gate.counts_from.load(Ordering::Acquire), reply)
+            .map_err(|error| {
+                tracing::warn!(target: "antigravity", key, %error,
+                    "a call's model step can't be counted, so the run's step limit isn't checked for it");
+            })
+            .ok()?;
+        Some(before + 1)
+    }
+
     fn submit_order(&self, key: &str) -> Option<SubmitOrder> {
         let gate = self.0.upgrade()?;
         if !gate.offers_submit.load(Ordering::Acquire) {
@@ -270,6 +296,14 @@ impl PlanTools for Gate {
             .await
     }
 
+    fn check_new_dispatch(&self, key: &str) -> Result<(), &'static str> {
+        self.ready
+            .get()
+            .ok_or("session_missing")?
+            .lane
+            .check_new_dispatch(key)
+    }
+
     async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str> {
         self.ready
             .get()
@@ -302,6 +336,7 @@ fn a_reserved_result_matches_both_parts_of_the_dispatch_key() {
         call_segment("c/1").into_owned(),
         Call {
             key: key.clone(),
+            reply: 4,
             result: 7,
             order: SubmitOrder::Before,
         },
@@ -318,6 +353,6 @@ fn a_reserved_result_matches_both_parts_of_the_dispatch_key() {
     assert_eq!(slot.call_key, key);
     assert_eq!(slot.mid, "step-7");
     assert_eq!(slot.part, "0");
-    gate.start(8);
+    gate.start(8, 8);
     assert!(keys.result_slot(&key).is_none());
 }

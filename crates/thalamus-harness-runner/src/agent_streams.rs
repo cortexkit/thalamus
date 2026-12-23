@@ -124,6 +124,19 @@ pub fn is_agent_head(record: &crate::runner::SessionRecord) -> bool {
         && agent_head_identity(&record.owner.principal, record.launch.agent.as_deref())
 }
 
+/// Whether sessions on `harness` can be streamed, and so backed up, message by message.
+/// Antigravity keeps a chat in a database of its own that no stream source reads yet
+/// ([`sources::Source::of`]).
+pub(crate) fn streams_harness(harness: &str) -> bool {
+    harness != crate::runner::host::ANTIGRAVITY
+}
+
+/// Whether the messages of the session in `record` are backed up: it is an agent's head on a
+/// harness whose sessions are streamed.
+pub(crate) fn backs_up(record: &crate::runner::SessionRecord) -> bool {
+    streams_harness(&record.harness) && is_agent_head(record)
+}
+
 /// The same coverage check for a candidate whose record has not been written yet.
 pub(crate) fn agent_head_identity(owner: &subc_protocol::Principal, agent: Option<&str>) -> bool {
     crate::module_identity::is_prefrontal(owner) && agent.is_some_and(|agent| !agent.is_empty())

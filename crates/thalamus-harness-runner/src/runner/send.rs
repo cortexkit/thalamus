@@ -1311,7 +1311,7 @@ impl Runner {
                 policy.as_ref(),
                 Some(session),
                 binding.attested(),
-                crate::agent_streams::is_agent_head(session),
+                crate::agent_streams::backs_up(session),
             )?;
         } else {
             super::retention::admit_start_policy(binding, policy.as_ref())?;
@@ -4352,7 +4352,7 @@ impl Runner {
             adoption.request.retention_policy.as_ref(),
             Some(&record),
             binding.attested(),
-            crate::agent_streams::is_agent_head(&record),
+            crate::agent_streams::backs_up(&record),
         )?;
         if let Some(policy) = adoption.request.retention_policy.clone() {
             record.retention_policy = Some(super::retention::FrozenPolicy::starter(policy));

@@ -10,6 +10,8 @@ pub(super) mod call_times;
 mod ordered;
 #[cfg(test)]
 mod ordered_tests;
+#[cfg(test)]
+mod run_start_tests;
 use ordered::{Ordered, PartKey};
 
 /// Emit the two measured controls from a real-host test, without run-specific IDs or arguments.
@@ -1919,16 +1921,26 @@ fn record_canonical(
             //   reply. Sent at once, the finish would name no ordinal, and a reader reading
             //   history from the message would find no row yet: hold both until the write
             //   that stores the message.
+            // - A message whose event names the run it must follow (`after_run`) waits until
+            //   that run has started.
+            let after_run = match event["after_run"].as_str() {
+                Some(run) if run_start_in(tx, run)? != RunStart::Started => Some(run),
+                _ => None,
+            };
             let hold = if matches!(role, Some("user" | "custom")) {
-                (!sender_settled(tx, mid)?).then_some(false)
+                (after_run.is_some() || !sender_settled(tx, mid)?).then_some(false)
             } else {
-                (harness == "pi" && tx.message_assignment(mid)?.is_none()).then_some(true)
+                (after_run.is_some() || harness == "pi" && tx.message_assignment(mid)?.is_none())
+                    .then_some(true)
             };
             match hold {
                 Some(stored_only) => {
                     recorded["held"] = json!({"event": started, "order": order});
                     if stored_only {
                         recorded["held"]["stored_only"] = json!(true);
+                    }
+                    if let Some(run) = after_run {
+                        recorded["held"]["after_run"] = json!(run);
                     }
                 }
                 None => control(tx, started),
@@ -2173,8 +2185,10 @@ fn sender_settled(tx: &mut store::Tx<'_>, mid: &str) -> rusqlite::Result<bool> {
 
 /// Send each held message start that may go out now, with its finish if that arrived
 /// meanwhile: a user message's once its sender is known ([`sender_settled`]), any other
-/// message's once it is stored. Runs after the runner stores entries and after a delivery
-/// is bound to its message. A user message's start stays held while a delivery handed to
+/// message's once it is stored, and one that must follow its run's start (`after_run`) once
+/// that is stored too; it is dropped if the run ended without starting. Runs after the
+/// runner stores entries, after a delivery is bound to its message, and, on Antigravity,
+/// right after a run's start. A user message's start stays held while a delivery handed to
 /// the host is still waiting to be matched to the message it wrote.
 pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bool> {
     let (_, mut state) = tx.transport()?;
@@ -2190,6 +2204,22 @@ pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bo
         .unwrap_or_default();
     let mut changed = false;
     for mid in held {
+        let after_run = state["canonical_controls"][&mid]["held"]["after_run"]
+            .as_str()
+            .map(str::to_owned);
+        if let Some(run) = after_run {
+            match run_start_in(tx, &run)? {
+                RunStart::Pending => continue,
+                RunStart::Started => (),
+                RunStart::Never => {
+                    if let Some(recorded) = state["canonical_controls"][&mid].as_object_mut() {
+                        recorded.remove("held");
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+        }
         let ready = if state["canonical_controls"][&mid]["held"]["stored_only"] == true {
             tx.message_assignment(&mid)?.is_some()
         } else {
@@ -2381,6 +2411,60 @@ pub(super) fn record_anthropic(
     }
     if changed {
         tx.put_transport(&state)?;
+    }
+    Ok(())
+}
+
+/// Where a run stands as to its start ([`Runner::run_start`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStart {
+    /// Its `run_started` is still to come.
+    Pending,
+    /// Its `run_started` is stored.
+    Started,
+    /// It ended without one, or the runner doesn't know it.
+    Never,
+}
+
+fn run_start_in(tx: &store::Tx<'_>, run_id: &str) -> rusqlite::Result<RunStart> {
+    Ok(match tx.run_state::<RunRecord>(run_id)? {
+        Some(run) if run.state == "active" || run.started_at.is_some() => RunStart::Started,
+        Some(run) if run.state == "pending" => RunStart::Pending,
+        _ => RunStart::Never,
+    })
+}
+
+/// Record that an Antigravity step the runner just stored started and finished. Its calls'
+/// starts and ends are the host's own frames, which come after the step is stored. Only a
+/// step of a run that is still going is announced: steps a chat brought along from another
+/// harness, and rows taken in after a run's end, are served on reads alone. The prompt that
+/// starts a run is stored before the run starts, so its announcement waits for `run_started`.
+pub(super) fn record_stored_step(
+    tx: &mut store::Tx<'_>,
+    step: &Value,
+    owner: Option<&str>,
+    order: u64,
+) -> rusqlite::Result<()> {
+    let Some(run) = owner
+        .map(|owner| tx.run_state::<RunRecord>(owner))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(());
+    };
+    if run.terminal() {
+        return Ok(());
+    }
+    // A prompt's start waits until its row names its sender.
+    let role = (step["kind"] == "prompt").then_some("user");
+    for kind in ["message_started", "message_finished"] {
+        record_canonical(
+            tx,
+            crate::runner::host::ANTIGRAVITY,
+            &json!({"type": kind, "mid": step["id"], "after_run": run.run_id}),
+            role,
+            order,
+        )?;
     }
     Ok(())
 }
@@ -2691,6 +2775,27 @@ impl Runner {
             .entry(session.to_owned())
             .or_default()
             .next_order()
+    }
+
+    /// Whether run `run_id` has started, for a host that keeps a run's live words back until
+    /// its `run_started` is stored. Once it answers [`RunStart::Started`], words ingested from
+    /// then on reach every subscriber after that event: a subscriber that read its page of
+    /// stored events before the start was written gets the words with its next page.
+    pub fn run_start(&self, session: &str, run_id: &str) -> Result<RunStart, Error> {
+        let start = self
+            .store
+            .snapshot(session, |tx| run_start_in(tx, run_id))?;
+        if start == RunStart::Started {
+            if let Some(cursor) = self.store.last_cursor(session)? {
+                self.live_events
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(session.to_owned())
+                    .or_default()
+                    .stamp_fence = Some(cursor);
+            }
+        }
+        Ok(start)
     }
 
     pub(super) fn fence_display_on_stamp_change(

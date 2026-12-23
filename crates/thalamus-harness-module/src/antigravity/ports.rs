@@ -355,9 +355,14 @@ impl SpendGate for RunnerPort {
 }
 
 impl PayerSink for PayerPort {
-    fn answered(&self, row: &crate::payer::report::Row, times: AttemptTimes) {
+    fn answered(
+        &self,
+        row: &crate::payer::report::Row,
+        times: AttemptTimes,
+        finish: Option<&'static str>,
+    ) {
         if let Some(host) = self.host.upgrade() {
-            host.record_answer(&row.session, row, times);
+            host.record_answer(&row.session, row, times, finish);
         }
     }
 
@@ -421,6 +426,14 @@ impl Compaction for HistoryPort {
             return false;
         };
         host.hold_for_steer(&session.session_ref, &session.run.run_id, body)
+            .await
+    }
+
+    async fn hold_at_step_limit(&self, session: &Session) -> bool {
+        let Some(host) = self.host.upgrade() else {
+            return false;
+        };
+        host.hold_at_step_limit(&session.session_ref, &session.run.run_id)
             .await
     }
 

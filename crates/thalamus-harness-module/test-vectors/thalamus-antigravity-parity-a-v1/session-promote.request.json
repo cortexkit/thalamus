@@ -1,0 +1,7 @@
+{
+  "method": "session.promote",
+  "params": {
+    "request_id": "promote-1",
+    "send_id": "promoted"
+  }
+}

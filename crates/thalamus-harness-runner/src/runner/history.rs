@@ -666,6 +666,9 @@ impl Runner {
                 self.host_parts_of(reference, session, &entry.mid, role, &entry.message, sent)?;
             super::host_parts::mark_row(&mut row, &host);
         }
+        if let Some(thinking) = self.thinking_of(reference, &entry.message)? {
+            super::thinking::show(&mut row, thinking);
+        }
         if role == "assistant" {
             let facts =
                 self.stored_server_fallback_facts(reference, session, role, &entry.message)?;
@@ -1244,6 +1247,115 @@ mod tests {
                 seal
             );
         }
+    }
+
+    /// Gives every reply the same thinking.
+    struct Thinks(String);
+    impl store::harness_content::HarnessContent for Thinks {
+        fn messages(&self, _: &[&str]) -> Result<std::collections::HashMap<String, Value>, String> {
+            Err("the runner holds these messages".into())
+        }
+        fn profile(&self) -> &'static str {
+            crate::compaction::GEMINI_SERIALIZER_PROFILE
+        }
+        fn thinking(&self, _: &Value) -> Result<Option<String>, String> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    /// The reasoning beside a message counts towards a page's bytes. An entry that fits a
+    /// frame only without it is served without it, and the read isn't refused.
+    #[tokio::test]
+    async fn antigravity_reasoning_beside_a_message_never_refuses_the_read() {
+        use super::super::read::ReadOptions;
+        let rig = seeded(2).await;
+        let reference = owner().session_ref().unwrap();
+        let mut session = rig.runner.session(&reference).unwrap().unwrap();
+        session.harness = super::super::host::ANTIGRAVITY.into();
+        rig.runner
+            .store
+            .write(&reference, |tx| {
+                tx.put_session(&session, 1)?;
+                for n in [3, 4] {
+                    let mid = format!("step-{}", n - 1);
+                    let body = json!({"id":mid,"kind":"model","role":"model","status":3,
+                        "stepDigest":"seal","createdAt":1,"finishedAt":2,"parts":[{"text":"answer"}]});
+                    let raw = body.to_string();
+                    let seal = store::harness_content::entry_digest(&body);
+                    tx.append_entries_as(
+                        crate::compaction::GEMINI_SERIALIZER_PROFILE,
+                        &session.lineage,
+                        &[EntryInput {
+                            mid: &mid,
+                            raw: &raw,
+                            written_at: n,
+                            role: "assistant",
+                            parent_mid: None,
+                            origin: "host",
+                            host_semantic_digest: &seal,
+                            entry_digest: &seal,
+                            run_id: None,
+                            delivered_as: None,
+                            anchor_mid: None,
+                            tag_rendered: false,
+                        }],
+                        SourceCheckpoint::default(),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let read = async |facts: bool, max_bytes: usize| -> Vec<Value> {
+            let options = ReadOptions {
+                display_facts: facts,
+                ..ReadOptions::default()
+            };
+            let mode = ReadMode::Range { from_ordinal: 3 };
+            let page = rig
+                .runner
+                .page(
+                    &reference,
+                    &session,
+                    mode,
+                    2,
+                    max_bytes,
+                    MediaMode::Inline,
+                    options,
+                )
+                .await
+                .unwrap();
+            let page: Value = serde_json::from_str(&page).unwrap();
+            page["messages"].as_array().unwrap().clone()
+        };
+        let whole = MAX_BYTES_MAXIMUM as usize;
+        let member = super::super::thinking::FIELD;
+        let think = |size: usize| {
+            let reader = std::sync::Arc::new(Thinks("t".repeat(size)));
+            rig.runner.store.install_test_reader(&reference, reader);
+        };
+
+        think(5000);
+        assert!(read(true, whole).await[0].get(member).is_none(), "off");
+        rig.runner.serve_thinking_for_test(true);
+        let rows = read(true, whole).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0][member],
+            json!([{"part": "thought", "before": 0, "text": "t".repeat(5000)}])
+        );
+        assert!(read(false, whole)
+            .await
+            .iter()
+            .all(|row| row.get(member).is_none()));
+        assert_eq!(read(false, 6000).await.len(), 2);
+        assert_eq!(read(true, 6000).await.len(), 1, "it counts");
+
+        think(FRAME_LIMIT as usize);
+        let rows = read(true, whole).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["mid"], "step-2");
+        assert_eq!(rows[0]["message"]["parts"][0]["text"], "answer");
+        assert!(rows[0].get(member).is_none());
     }
 
     fn antigravity_projection(body: &Value) -> Value {

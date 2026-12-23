@@ -1,0 +1,45 @@
+{
+  "result": {
+    "entry": {
+      "created_at": 1797992074380,
+      "delivered_as": {
+        "mode": "idle_start"
+      },
+      "message": {
+        "createdAt": 1797992074380,
+        "finishedAt": null,
+        "id": "step-0",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text."
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "58b9d32b0ac267e3a08dce0658cc82560d7733465ec26d175d4fb8fccbbfb650",
+        "stopReason": null,
+        "toolCallId": "",
+        "toolName": "",
+        "trajectoryId": ""
+      },
+      "mid": "step-0",
+      "ordinal": 1,
+      "role": "user",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "run_dfb81798adf8db66907f7255"
+      },
+      "send_id": "first",
+      "sender": "prefrontal-core",
+      "time": {
+        "completed": null,
+        "created": 1797992074380
+      },
+      "tool_calls": [],
+      "written_at": 1797992074380
+    },
+    "part": 0
+  }
+}

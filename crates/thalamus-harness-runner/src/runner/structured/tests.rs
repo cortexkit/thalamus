@@ -50,7 +50,7 @@ async fn implemented_hosts_declare_structured_output_and_streamed_siblings() {
     assert!(pi.iter().any(|v| v == groups::STRUCTURED_OUTPUT));
     assert!(pi.iter().any(|v| v == groups::SUBMIT_STREAMED_SIBLINGS));
     let antigravity =
-        names(serde_json::to_value(crate::runner::describe_antigravity_contract()).unwrap());
+        names(serde_json::to_value(crate::runner::describe_antigravity_contract(true)).unwrap());
     assert!(antigravity.iter().any(|v| v == groups::STRUCTURED_OUTPUT));
     assert!(antigravity
         .iter()

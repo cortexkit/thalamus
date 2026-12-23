@@ -1171,6 +1171,22 @@ impl Runner {
         })
     }
 
+    /// Keep why a reply of run `run_id` ended that is left out of the session
+    /// ([`Self::exclude_host_messages`]).
+    pub fn record_left_out_finish(
+        &self,
+        reference: &str,
+        run_id: &str,
+        finish: &str,
+    ) -> Result<(), Error> {
+        self.store.write(reference, |tx| {
+            let session = tx
+                .session::<SessionRecord>()?
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            tx.note_left_out_finish(&session.lineage, run_id, finish)
+        })
+    }
+
     pub fn answer_message_exclusions(
         &self,
         session_ref: &str,
