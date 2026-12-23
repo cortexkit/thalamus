@@ -127,8 +127,8 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
         return Ok(None);
     };
     // Between the cut and the first item only steps may stand that the agent never sends.
-    // Those a restart left behind aren't in `steps`: once it reaches back to the cut, a gap
-    // can only be such steps.
+    // The ones a restart left behind aren't in `steps`: when `steps` reach back to the cut,
+    // a gap can only be such steps.
     let between = steps[..start].iter().filter(|s| s.idx > cut);
     let reaches_cut = steps[0].idx <= cut;
     let gap = usize::try_from(steps[start].idx - cut - 1).unwrap_or(0);
