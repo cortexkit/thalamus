@@ -314,9 +314,14 @@ fn assert_facts_name_their_parts(case: &str, rows: &[Value]) {
 
 /// The model sees a module's note once: in the result's own text, and not also as a note that
 /// the entry names, which a request would add to it.
-fn assert_one_note(case: &str, rig: &Rig, reading: &Reading) {
-    let rows = json!(*rig.host.rows.lock().unwrap()).to_string();
-    assert_eq!(rows.matches("A note.").count(), 1, "{case}");
+fn assert_one_note(case: &str, reading: &Reading) {
+    let messages: Vec<&Value> = reading.rows.iter().map(|row| &row["message"]).collect();
+    let answered: Vec<_> = messages
+        .iter()
+        .filter(|message| message.to_string().contains("call_again"))
+        .collect();
+    let count = json!(messages).to_string().matches("A note.").count();
+    assert_eq!(count, 1, "{case}: {}", json!(answered));
     let entries = json!(reading.entries).to_string();
     assert!(!entries.contains("\"delivered\""), "{case}: {entries}");
 }
@@ -413,7 +418,7 @@ async fn the_messages_in_use_keep_what_stands_beside_them_there_and_back() {
         assert_same_there(&case, &before, &there);
         // Claude Code stores a note with its result itself, and this chat's stand-in doesn't.
         if from == Shape::Opencode2 {
-            assert_one_note(&case, &second, &there);
+            assert_one_note(&format!("{case}, there"), &there);
         }
         assert_eq!(moved_rows(&world, &second.key), there.rows.len() as i64);
 
@@ -425,7 +430,7 @@ async fn the_messages_in_use_keep_what_stands_beside_them_there_and_back() {
         third.step(&system, &tools).await;
         let again = reading(&third, used).await;
         if from == Shape::Opencode2 {
-            assert_one_note(&case, &third, &again);
+            assert_one_note(&format!("{case}, back"), &again);
         }
         // Reasoning without a signature isn't carried, so a fact can name another part now.
         assert_facts_name_their_parts(&case, &again.rows);
@@ -537,7 +542,7 @@ async fn what_stands_beside_moved_messages_goes_with_an_abort_and_an_undo() {
     assert_eq!(moved_rows(&world, &second.key), all - 1);
 }
 
-/// Claude Code's messages as its journal's reader serves them.
+/// Claude Code's messages, given out as the reader of its session file does.
 struct Served(Arc<WindowHost>);
 
 impl HarnessContent for Served {
