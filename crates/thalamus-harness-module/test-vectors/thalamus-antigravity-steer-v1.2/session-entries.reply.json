@@ -18,10 +18,10 @@
           }
         ],
         "role": "user",
-        "written_at": 1797981988484
+        "written_at": 1797989308976
       },
       {
-        "digest": "a4d68b77fec2a425a5ca244429e446e62b65775d891b0af56b778edac4e49bcf",
+        "digest": "5139eb549cbb8c3d5648d68312c59fa7c4293c1a7b34a9403b979b166eada53c",
         "mid": "step-1",
         "ordinal": 2,
         "parts": [
@@ -36,9 +36,9 @@
             }
           },
           {
-            "call_id": "1486fd25-e696-4b06-98ed-9503d227e845",
-            "digest": "e4a94130e503f4a1517ac13e296b226ecddacebab3dd77955035bc6da6281a85",
-            "id": "1486fd25-e696-4b06-98ed-9503d227e845",
+            "call_id": "a7b4378f-1102-40a3-864b-668089f50189",
+            "digest": "c5c86079599d177eb9df5e06586006a95578c01101fee757cace75aac86f57c5",
+            "id": "a7b4378f-1102-40a3-864b-668089f50189",
             "input": {
               "text": "sample text",
               "toolSummary": "Echo text"
@@ -56,7 +56,7 @@
           }
         ],
         "role": "assistant",
-        "written_at": 1797981988500
+        "written_at": 1797989309007
       },
       {
         "digest": "4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363",
@@ -64,14 +64,11 @@
         "ordinal": 3,
         "parts": [],
         "role": "user",
-        "written_at": 1797981988787
+        "written_at": 1797989309254
       },
       {
-        "digest": "63a2d2f3464ea09361c2a59d1c58887f15e631da799c5f44470ee7aa00055eee",
+        "digest": "67de9ea94b106622b4ee51b5e1a39fae6b442e37cf040aecdaf13b16d632e753",
         "mid": "step-3",
-        "notice": {
-          "sender": "occipital"
-        },
         "ordinal": 4,
         "parts": [
           {
@@ -86,7 +83,7 @@
           }
         ],
         "role": "user",
-        "written_at": 1797981989454
+        "written_at": 1797989309888
       },
       {
         "digest": "533d9512f8dad5b6deeb5b6abec6e16e83180bd48e8553b435c7387b4f3321c9",
@@ -109,7 +106,7 @@
           }
         ],
         "role": "user",
-        "written_at": 1797981989480
+        "written_at": 1797989309915
       },
       {
         "digest": "6cc093920e1c248ceab112832285aef86ee644b58cb58e8fb367e2b7fd91849e",
@@ -128,7 +125,7 @@
           }
         ],
         "role": "assistant",
-        "written_at": 1797981989510
+        "written_at": 1797989309931
       }
     ],
     "head": {

@@ -6,7 +6,7 @@
       "wal_seq": 1
     },
     "kind": "control",
-    "lineage_id": "lin_099f2d5e8215b3b723e7aa29",
+    "lineage_id": "lin_42062c6bfbb4a92be7458916",
     "runner_event": "admitted",
     "seq": 1
   },
@@ -18,7 +18,7 @@
     },
     "delivery": "queue",
     "kind": "control",
-    "run_id": "run_db416f5181a11132a49ab3be",
+    "run_id": "run_7d367343a8db4948ab7a5e08",
     "runner_event": "send_accepted",
     "send_id": "[\"prefrontal-core\",\"start\"]",
     "seq": 2
@@ -42,7 +42,7 @@
       "wal_seq": 2
     },
     "kind": "control",
-    "ref": "run_db416f5181a11132a49ab3be",
+    "ref": "run_7d367343a8db4948ab7a5e08",
     "runner_event": "delivered",
     "send_id": "[\"prefrontal-core\",\"start\"]",
     "seq": 4
@@ -54,11 +54,11 @@
       "wal_seq": 2
     },
     "event": {
-      "run_id": "run_db416f5181a11132a49ab3be",
+      "run_id": "run_7d367343a8db4948ab7a5e08",
       "type": "run_started"
     },
     "kind": "control",
-    "run_id": "run_db416f5181a11132a49ab3be",
+    "run_id": "run_7d367343a8db4948ab7a5e08",
     "runner_event": "run_started",
     "seq": 5
   },
@@ -71,12 +71,12 @@
     "event": {
       "arguments": "{\"text\":\"sample text\",\"toolSummary\":\"Echo text\"}",
       "arguments_truncated": false,
-      "call_key": "g:89f9e5b4-65dd-4950-ac32-56bfe2a6cbcd/step-1/1486fd25-e696-4b06-98ed-9503d227e845",
+      "call_key": "g:e95b0387-5520-4dbb-928e-86cb2c0ff9e5/step-1/a7b4378f-1102-40a3-864b-668089f50189",
       "mid": "step-1",
       "name": "echo",
       "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
-      "started_at": 1797981988807,
-      "tool_call_id": "1486fd25-e696-4b06-98ed-9503d227e845",
+      "started_at": 1797989309276,
+      "tool_call_id": "a7b4378f-1102-40a3-864b-668089f50189",
       "type": "tool_started"
     },
     "kind": "control",
@@ -90,7 +90,7 @@
     },
     "delivery": "steer",
     "kind": "control",
-    "run_id": "run_db416f5181a11132a49ab3be",
+    "run_id": "run_7d367343a8db4948ab7a5e08",
     "runner_event": "send_accepted",
     "send_id": "[\"occipital\",\"steer\"]",
     "seq": 7
@@ -103,7 +103,7 @@
     },
     "delivery": "",
     "kind": "control",
-    "run_id": "run_44f9bbe29867f6132f44c0c1",
+    "run_id": "run_cf5348d8e63baa97a3d3b60d",
     "runner_event": "send_accepted",
     "send_id": "[\"magic-context\",\"reminder\"]",
     "seq": 8
@@ -115,13 +115,13 @@
       "wal_seq": 6
     },
     "event": {
-      "call_key": "g:89f9e5b4-65dd-4950-ac32-56bfe2a6cbcd/step-1/1486fd25-e696-4b06-98ed-9503d227e845",
-      "finished_at": 1797981989426,
+      "call_key": "g:e95b0387-5520-4dbb-928e-86cb2c0ff9e5/step-1/a7b4378f-1102-40a3-864b-668089f50189",
+      "finished_at": 1797989309862,
       "mid": "step-1",
       "outcome": "ok",
       "output_bytes": 14,
       "schema_pin": "tp1:echo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1",
-      "tool_call_id": "1486fd25-e696-4b06-98ed-9503d227e845",
+      "tool_call_id": "a7b4378f-1102-40a3-864b-668089f50189",
       "type": "tool_finished"
     },
     "kind": "control",
@@ -172,11 +172,11 @@
     },
     "event": {
       "reason": "completed",
-      "run_id": "run_db416f5181a11132a49ab3be",
+      "run_id": "run_7d367343a8db4948ab7a5e08",
       "type": "run_finished"
     },
     "kind": "control",
-    "run_id": "run_db416f5181a11132a49ab3be",
+    "run_id": "run_7d367343a8db4948ab7a5e08",
     "runner_event": "run_ended",
     "seq": 13,
     "state": "completed"

@@ -91,7 +91,7 @@ steer as a user message of its own.
 - A steer that expires while the tool call runs isn't given to the agent and reads
   `expired`.
 
-Samples: [`thalamus-antigravity-steer-v1.1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-steer-v1.1/),
+Samples: [`thalamus-antigravity-steer-v1.2`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-steer-v1.2/),
 with an app's reads; [`v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-steer-v1/)
 holds the first recording.
 

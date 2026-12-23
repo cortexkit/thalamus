@@ -17,7 +17,7 @@ const READER: &str = "occipital";
 const CLIENT_MESSAGE: &str = "app-message-1";
 const REMINDER: &str = "Reminder 3: the list is still open.";
 const README: &str =
-    include_str!("../../../../test-vectors/thalamus-antigravity-steer-v1.1/README.md");
+    include_str!("../../../../test-vectors/thalamus-antigravity-steer-v1.2/README.md");
 
 /// Hold the plan's `echo` calls until permits are added.
 fn hold_tools(rig: &Rig) -> Arc<Semaphore> {
@@ -402,7 +402,8 @@ async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
         .await;
     for (mid, notice) in [
         ("step-0", Value::Null),
-        (&steered, json!({"sender": READER})),
+        // A person typed it in an app, so it's no notice of the module behind the app.
+        (&steered, Value::Null),
         (
             &reminded,
             json!({"sender": "magic-context", "template": "reminder"}),

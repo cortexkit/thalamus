@@ -7,13 +7,13 @@
       "wal_seq": 9
     },
     "history_version": 0,
-    "incarnation": "inc_58afc2fd1477497c98bb2b956463a875",
+    "incarnation": "inc_10d42d556f05400caa200854576261bc",
     "input": {
       "attachments": "unknown"
     },
     "last_ordinal": 6,
     "last_run_state": {
-      "run_id": "run_db416f5181a11132a49ab3be",
+      "run_id": "run_7d367343a8db4948ab7a5e08",
       "state": "completed"
     },
     "model": {
@@ -27,7 +27,7 @@
         "idle_start"
       ]
     },
-    "updated_at": 1797981989585,
+    "updated_at": 1797989309986,
     "usage": {
       "by_model": [
         {
@@ -43,7 +43,7 @@
       "cached_input_tokens": 6,
       "input_tokens": 40,
       "output_tokens": 10,
-      "since": "run_db416f5181a11132a49ab3be",
+      "since": "run_7d367343a8db4948ab7a5e08",
       "steps": 2,
       "unreported_steps": 0
     }

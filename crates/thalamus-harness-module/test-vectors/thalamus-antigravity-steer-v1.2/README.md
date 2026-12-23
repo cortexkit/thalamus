@@ -1,4 +1,4 @@
-# Antigravity: a message sent while the agent works, v1.1
+# Antigravity: a message sent while the agent works, v1.2
 
 This set holds everything the [v1 set](../thalamus-antigravity-steer-v1/) shows, recorded
 again, and adds the pages an app builds the chat from, `session.read` and `session.head`, and
@@ -26,10 +26,11 @@ What the apps and Agent Coordination can read from it:
   run's last reply has `run.final: true`; the reply before the tool call has `false`.
 - The reminder's row in `session.read` and its display row carry `sender: "magic-context"`
   and `notice: true`, so an app doesn't show it as the person's words.
-- In `session.entries`, the entry of a message the session's owner didn't send names its
-  sender in `notice`, with the template of the reminder:
-  `{"sender": "magic-context", "template": "reminder"}`. The person's message sent by the app
-  has `{"sender": "occipital"}`. The owner's own prompt has no `notice`.
+- In `session.entries`, only the reminder's entry has a `notice`,
+  `{"sender": "magic-context", "template": "reminder"}`. A person typed the other message in an
+  app, so it has none, as the owner's own prompt has none. Version 1.1 of this set marked it
+  `{"sender": "occipital"}`, which was wrong: a compaction provider leaves notices out of its
+  summaries as the person's words.
 
 Each pair holds the request and response JSON bodies. The pairs in the first table are `occipital`'s, except
 `session-entries`, which is `magic-context`'s; the session's owner started the run. `role-describe`, `session-subscribe`,
