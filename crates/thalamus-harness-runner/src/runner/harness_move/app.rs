@@ -399,6 +399,15 @@ impl Runner {
                 None,
             ));
         }
+        // The provider may ask on the route of either session: the chat's old one, or the new
+        // one that waits for its first view. The old one holds the list and names the provider.
+        let staged = match self.session(reference)? {
+            Some(_) => None,
+            None => self
+                .store
+                .read(reference, |tx| state::at_destination(tx.tx, reference))?,
+        };
+        let reference = staged.as_ref().map_or(reference, |move_| &move_.source);
         let _source = self.send_gate(reference).await;
         let session = self.session(reference)?;
         let not_permitted = crate::runner::compaction::not_permitted;

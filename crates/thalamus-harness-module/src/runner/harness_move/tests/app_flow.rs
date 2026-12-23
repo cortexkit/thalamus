@@ -1202,6 +1202,17 @@ async fn app_harness_move_list_and_first_view_survive_restart() {
     let page = call(&f, &mc, LIST_PAGE, first.clone(), "list-page")
         .await
         .unwrap();
+    // The new chat, which waits for its first view, answers with the same page.
+    let mut new_chat = mc.clone();
+    new_chat.identity.session = answer["session_id_new"].as_str().unwrap().into();
+    new_chat.identity.harness = CLAUDE_CODE.into();
+    assert_eq!(new_chat.session_ref().unwrap(), intent.destination);
+    assert_eq!(
+        page,
+        call(&f, &new_chat, LIST_PAGE, first.clone(), "")
+            .await
+            .unwrap()
+    );
     assert_eq!(page, call(&f, &mc, LIST_PAGE, first, "").await.unwrap());
     assert_eq!(page["offset"], 0);
     assert_eq!(page["list_id"], *list_id);
@@ -1414,6 +1425,14 @@ async fn app_harness_move_list_and_first_view_survive_restart() {
         Some(&ready.cut)
     );
     let consumed = json!({"list_id": list_id, "offset": 0, "limit": 80});
+    // Once it has started, neither chat has the list any more.
+    assert_eq!(
+        call(&f, &new_chat, LIST_PAGE, consumed.clone(), "")
+            .await
+            .unwrap_err()
+            .code,
+        "harness_move_list_gone"
+    );
     assert_eq!(
         call(&f, &mc, LIST_PAGE, consumed, "list-consumed")
             .await
