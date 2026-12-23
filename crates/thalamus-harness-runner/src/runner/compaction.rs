@@ -1327,6 +1327,12 @@ impl Runner {
             match codec.host_parts(row) {
                 None => journal_mids.push(mid),
                 Some(parts) if !parts.is_empty() => candidates.push(mid),
+                Some(_)
+                    if session.harness == super::host::OPENCODE2
+                        && super::store::entry_codec::opencode2::is_resume_prompt(row) =>
+                {
+                    candidates.push(mid);
+                }
                 Some(_) => {}
             }
             let found = codec.steer_frames(&row["message"], list);

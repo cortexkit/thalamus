@@ -471,3 +471,50 @@ async fn a_resend_whose_agent_name_differs_is_another_send() {
         assert_eq!(replayed["run_id"], answer["run_id"], "{first}");
     }
 }
+
+/// The prompt this module posts so that OpenCode goes on with a turn a restart cut is the
+/// module's own message, on a read and for the compaction provider. A person who types the
+/// same words keeps them.
+#[tokio::test]
+async fn the_resume_prompt_is_the_modules_own_notice() {
+    use crate::neutral::opencode2::entry;
+    let words = crate::runner::store::entry_codec::opencode2::RESUME_PROMPT;
+    for typed in [false, true] {
+        let f = fixture();
+        let prompt = if typed { words } else { "ordinary" };
+        f.call(&owner(), "session.send", marked(prompt, "a", json!({})))
+            .await
+            .unwrap();
+        let reference = owner().session_ref().unwrap();
+        f.handover_finished(&reference).await;
+        f.host.answer(&f.host.only(), "done");
+        if !typed {
+            f.host
+                .push(json!({"id": "msg_resume", "type": "user", "text": words,
+                "time": {"created": 5}}));
+        }
+        f.observe(&reference).await;
+        let (facts, plain, history, row) = served(&f, words).await;
+        for surface in [&facts, &history, &row] {
+            assert_eq!(surface["notice"] == true, !typed, "{surface}");
+        }
+        let sender = if typed {
+            "prefrontal-core"
+        } else {
+            "thalamus-harness"
+        };
+        assert_eq!(facts["sender"], sender, "{facts}");
+        assert!(plain.get("sender").is_none(), "{plain}");
+        let session = f.runner.session(&reference).unwrap().unwrap();
+        let known = f
+            .runner
+            .compaction_known(&reference, &session, &[&facts["message"]])
+            .await
+            .unwrap();
+        let mapped = entry(0, &facts["message"], 1, &known).unwrap().unwrap();
+        assert_eq!(
+            mapped.notice.map(|notice| notice.sender),
+            (!typed).then(|| "thalamus-harness".to_owned())
+        );
+    }
+}

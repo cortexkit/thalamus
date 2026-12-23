@@ -140,7 +140,7 @@ pub const MESSAGE_ENCODING: &str = "host-message-v1";
 /// The text of the hidden prompt the runner posts to resume a step a restart interrupted. The
 /// plugin recognises the prompt by this exact text (`restartTriggersOf` in index.ts), and
 /// reports it so the runner can end the run's restart wait.
-pub(crate) const RESTART_PROMPT: &str = "[Thalamus resumes the interrupted turn]";
+pub(crate) const RESTART_PROMPT: &str = crate::runner::store::entry_codec::opencode2::RESUME_PROMPT;
 
 /// The OpenCode 2 section of the module's configuration file.
 #[derive(Clone, PartialEq, Eq, Deserialize)]

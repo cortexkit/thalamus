@@ -30,6 +30,16 @@ pub const CONTINUED_AFTER_INTERRUPTION_TEXT: &str = "The previous response was i
 pub const CONTINUED_AFTER_OUTPUT_LIMIT_TEXT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 pub const CONTINUED_AFTER_RESTART_TEXT: &str = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
 
+/// The whole text of the prompt this module posts to make OpenCode go on with a turn a
+/// restart cut. The plugin takes it out of every model request.
+pub const RESUME_PROMPT: &str = "[Thalamus resumes the interrupted turn]";
+
+/// Whether a row reads like [`RESUME_PROMPT`]. The caller must also exclude messages
+/// written by a runner send: a person can type these words.
+pub fn is_resume_prompt(row: &Value) -> bool {
+    row["type"] == "user" && row["text"] == RESUME_PROMPT
+}
+
 /// Recognize only OpenCode's fixed continuation rows. The caller must also exclude
 /// messages written by a runner send: a sender can deliver these same words.
 pub fn host_code(row: &Value) -> Option<&'static str> {

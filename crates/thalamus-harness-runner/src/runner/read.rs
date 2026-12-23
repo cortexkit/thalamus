@@ -2627,7 +2627,8 @@ impl Runner {
                 Some(steer) => steer.facts,
                 None => self
                     .store
-                    .snapshot(session_ref, |tx| tx.message_send_facts(mid))?,
+                    .snapshot(session_ref, |tx| tx.message_send_facts(mid))?
+                    .or_own_prompt(&session.harness, message),
             };
             sent = facts.wrote_message;
             if options.display_facts {

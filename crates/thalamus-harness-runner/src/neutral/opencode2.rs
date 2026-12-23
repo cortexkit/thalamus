@@ -135,6 +135,14 @@ pub fn entry(
             }
             entry.speaks_for = known.speaks_for.get(id).cloned();
             if !known.sent.contains(id) {
+                // The module's own prompt after a restart is nobody's words.
+                if entry.notice.is_none()
+                    && crate::runner::store::entry_codec::opencode2::is_resume_prompt(row)
+                {
+                    entry = entry.with_notice(cortexkit_role_compaction::read::NoticeOrigin::new(
+                        crate::MODULE_ID,
+                    ));
+                }
                 if let Some(code) = crate::runner::store::entry_codec::opencode2::host_code(row) {
                     entry.host_parts =
                         vec![cortexkit_role_compaction::read::HostPart::new("text")

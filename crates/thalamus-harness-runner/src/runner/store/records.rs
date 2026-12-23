@@ -302,6 +302,19 @@ pub struct SendFacts {
 }
 
 impl SendFacts {
+    /// These facts of `message`, or, for a message no send wrote that is this module's own
+    /// prompt after a restart, the marks of a notice of this module: it is nobody's words.
+    pub(crate) fn or_own_prompt(mut self, harness: &str, message: &Value) -> Self {
+        if !self.wrote_message
+            && harness == crate::runner::host::OPENCODE2
+            && super::entry_codec::opencode2::is_resume_prompt(message)
+        {
+            self.sender = Some(crate::MODULE_ID.to_owned());
+            self.marks.notice = true;
+        }
+        self
+    }
+
     pub(crate) fn from_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let sender: Option<String> = row.get(0)?;
         let marks: Option<String> = row.get(2)?;

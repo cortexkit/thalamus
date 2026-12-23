@@ -652,7 +652,8 @@ impl Runner {
                 Some(steer) => steer.facts,
                 None => self
                     .store
-                    .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?,
+                    .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?
+                    .or_own_prompt(&session.harness, &entry.message),
             };
             let sent = facts.wrote_message;
             row.sender = facts.sender;
