@@ -465,8 +465,9 @@ pub(crate) const DELIVERY_AWAITING_BINDING: &str = "SELECT EXISTS(SELECT 1 \
 /// and reads every send of the session for each delivery. The fifth column is the send's
 /// `notice` mark, counted only on a record that says it counts (`notice_maps`): a record
 /// written before that field existed reads as unmarked, so its message maps as it did.
-/// The last is the send's `speaks_for` mark as stored (JSON), on every record that has
-/// one, however old: the mark has been kept since sends could carry it.
+/// The sixth is the send's `speaks_for` mark as stored (JSON), on every record that has
+/// one, however old: the mark has been kept since sends could carry it. The last says
+/// whether an app sent the message for a person.
 pub(crate) const DELIVERED_MESSAGE: &str =
     "SELECT json_extract(d.receipt,'$.host_metadata.message_id'), \
      COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
@@ -474,7 +475,8 @@ pub(crate) const DELIVERED_MESSAGE: &str =
      COALESCE(json_extract(s.record,'$.marks.keep'),0), \
      COALESCE(json_extract(s.record,'$.marks.notice'),0) \
      AND COALESCE(json_extract(s.record,'$.notice_maps'),0), \
-     json_extract(s.record,'$.marks.speaks_for') \
+     json_extract(s.record,'$.marks.speaks_for'), \
+     json_extract(s.record,'$.client_message_id') IS NOT NULL \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -1620,13 +1622,14 @@ impl Tx<'_> {
         for mid in mids {
             let rows = statement.query_map(params![self.session_ref, mid], |row| {
                 Ok((
-                    (
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ),
+                    super::DeliveredMessage {
+                        mid: row.get(0)?,
+                        sender: row.get(1)?,
+                        template: row.get(2)?,
+                        keep: row.get(3)?,
+                        notice: row.get(4)?,
+                        from_app: row.get(6)?,
+                    },
                     row.get::<_, Option<String>>(5)?,
                 ))
             })?;
@@ -1637,13 +1640,14 @@ impl Tx<'_> {
             }
             for delivery in self.imported_deliveries(mid)? {
                 out.push((
-                    (
-                        (*mid).to_owned(),
-                        delivery.sender,
-                        delivery.template,
-                        delivery.marks.keep,
-                        delivery.marks.notice && delivery.notice_maps,
-                    ),
+                    super::DeliveredMessage {
+                        mid: (*mid).to_owned(),
+                        sender: delivery.sender,
+                        template: delivery.template,
+                        keep: delivery.marks.keep,
+                        notice: delivery.marks.notice && delivery.notice_maps,
+                        from_app: delivery.client_message_id.is_some(),
+                    },
                     delivery.marks.speaks_for,
                 ));
             }

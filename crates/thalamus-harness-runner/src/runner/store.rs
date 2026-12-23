@@ -280,13 +280,22 @@ pub mod refusal_health;
 pub mod scenario_copies;
 mod stopped_steps;
 
-/// A message a send delivered: `(message id, the send's sender, its template, whether the
-/// send kept its notice, whether its notice mark counts)`. The keep mark is llm-runner
-/// `notice_keep`'s: the scope owner marked the notice as carrying the person's own words.
-/// The last is the send's `notice` mark (llm-runner `message_marks`), true only on a send
-/// record whose `notice_maps` says the mark counts, which no record written before that
-/// field existed does.
-pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>, bool, bool);
+/// A message a send delivered, with what its send says about who wrote it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DeliveredMessage {
+    pub mid: String,
+    pub sender: Option<String>,
+    pub template: Option<String>,
+    /// llm-runner `notice_keep`: the scope owner marked the notice as carrying the person's
+    /// own words.
+    pub keep: bool,
+    /// The send's `notice` mark (llm-runner `message_marks`), counted only on a send record
+    /// whose `notice_maps` says so, which no record written before that field existed does.
+    pub notice: bool,
+    /// An app sent it for a person: the send has a `client_message_id`, the id an app gives
+    /// the message a person typed.
+    pub from_app: bool,
+}
 pub mod deferred_interrupts;
 pub mod failing_turns;
 pub(crate) mod report_acks;

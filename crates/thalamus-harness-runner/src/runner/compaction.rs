@@ -1340,7 +1340,7 @@ impl Runner {
         known.speaks_for = delivered
             .iter()
             .zip(speakers)
-            .filter_map(|((mid, ..), speaks_for)| Some((mid.clone(), speaks_for?)))
+            .filter_map(|(message, speaks_for)| Some((message.mid.clone(), speaks_for?)))
             .collect();
         known.notices = notice_origins(owner, delivered);
         // Sends delivered with a tool result (llm-runner's `tool_result` delivery): the
@@ -3455,35 +3455,38 @@ pub(super) fn length_refusal_of(error: Option<&Value>) -> Option<Option<u64>> {
         })
 }
 
-/// The notice origin of each delivered message, from `(message id, sender, template,
-/// keep, notice)` of the sends that delivered them: every send but the session owner's
-/// own plain prompts, which are the session's turns. An owner's send is a notice too when
-/// it marked itself one: `keep` (llm-runner `notice_keep`: a notice carrying the person's
-/// own words, which a compaction provider must never drop on its own, so its origin has
-/// `keep`), or `notice` (llm-runner `message_marks`: the owner's own automatic message,
-/// such as an inbox bundle, which is no turn of the person's). The `notice` mark counts
-/// only on a send whose record says so (`SendRecord::notice_maps`), set when this build
-/// accepted it: a message an older send wrote keeps no origin, as it was mapped before,
-/// so no entry already served changes its digest.
+/// The notice origin of each delivered message, from the sends that delivered them. A send
+/// with a template, `keep` or a counted `notice` mark is a notice, whoever sent it: `keep`
+/// (llm-runner `notice_keep`) carries the person's own words, which a compaction provider must
+/// never drop on its own, so its origin has `keep`; `notice` (llm-runner `message_marks`) is
+/// the owner's own automatic message, such as an inbox bundle. The `notice` mark counts only
+/// on a send whose record says so (`SendRecord::notice_maps`).
+///
+/// Without any of them a message is a turn of the person's when the session's owner sent it
+/// or an app did for the person, and otherwise a notice of the module that sent it. A
+/// provider leaves notices out of its summaries as the person's words, so a person's message
+/// must never become one.
 fn notice_origins(
     owner: Option<&str>,
     delivered: Vec<super::store::DeliveredMessage>,
 ) -> HashMap<String, cortexkit_role_compaction::read::NoticeOrigin> {
     let mut notices = HashMap::new();
-    for (mid, sender, template, keep, notice) in delivered {
-        let Some(sender) = sender else { continue };
-        if template.is_none()
-            && owner.is_some_and(|owner| crate::module_identity::same_module(owner, &sender))
-            && !keep
-            && !notice
-        {
+    for message in delivered {
+        let Some(sender) = message.sender else {
+            continue;
+        };
+        let marked = message.template.is_some() || message.keep || message.notice;
+        let persons = message.from_app
+            || owner.is_some_and(|owner| crate::module_identity::same_module(owner, &sender));
+        if persons && !marked {
             continue;
         }
-        let mut origin = cortexkit_role_compaction::read::NoticeOrigin::new(sender).with_keep(keep);
-        if let Some(template) = template {
+        let mut origin =
+            cortexkit_role_compaction::read::NoticeOrigin::new(sender).with_keep(message.keep);
+        if let Some(template) = message.template {
             origin = origin.with_template(template);
         }
-        notices.insert(mid, origin);
+        notices.insert(message.mid, origin);
     }
     notices
 }
@@ -3516,7 +3519,7 @@ mod reserve_tests {
 mod notice_tests {
     use cortexkit_role_compaction::read::NoticeOrigin;
 
-    /// One delivered message's `(mid, sender, template, keep, notice)`.
+    /// One message a module's send delivered.
     fn delivered(
         mid: &str,
         sender: Option<&str>,
@@ -3524,13 +3527,14 @@ mod notice_tests {
         keep: bool,
         notice: bool,
     ) -> super::super::store::DeliveredMessage {
-        (
-            mid.to_owned(),
-            sender.map(str::to_owned),
-            template.map(str::to_owned),
+        super::super::store::DeliveredMessage {
+            mid: mid.to_owned(),
+            sender: sender.map(str::to_owned),
+            template: template.map(str::to_owned),
             keep,
             notice,
-        )
+            from_app: false,
+        }
     }
 
     /// The owner's plain prompts are turns; a module's send, or any template send, is
@@ -3558,6 +3562,29 @@ mod notice_tests {
         let kept = NoticeOrigin::new("prefrontal-core").with_keep(true);
         assert_eq!(notices["kept"], kept);
         assert_eq!(notices["kept_since"], kept);
+    }
+
+    /// What a person typed in an app stays the person's turn, although the module behind the
+    /// apps sent it. A mark still makes it a notice.
+    #[test]
+    fn a_message_an_app_sent_for_a_person_is_no_notice() {
+        let app = |mid, template, keep, notice| super::super::store::DeliveredMessage {
+            from_app: true,
+            ..delivered(mid, Some("occipital"), template, keep, notice)
+        };
+        let notices = super::notice_origins(
+            Some("prefrontal-core"),
+            vec![
+                app("typed", None, false, false),
+                app("template", Some("wake"), false, false),
+                app("kept", None, true, false),
+                app("marked", None, false, true),
+                delivered("module", Some("occipital"), None, false, false),
+            ],
+        );
+        let mut found: Vec<_> = notices.keys().map(String::as_str).collect();
+        found.sort_unstable();
+        assert_eq!(found, ["kept", "marked", "module", "template"]);
     }
 
     /// An owner's send marked `notice` whose mark counts, such as core's inbox bundle,
@@ -3890,30 +3917,28 @@ struct TranscriptRead {
 mod prefrontal_alias_tests {
     use super::*;
 
+    fn plain(mid: &str, sender: &str, notice: bool) -> super::super::store::DeliveredMessage {
+        super::super::store::DeliveredMessage {
+            mid: mid.into(),
+            sender: Some(sender.into()),
+            notice,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn prefrontal_plain_owner_prompts_are_not_notices_after_the_rename() {
         for (owner, sender) in [
             ("prefrontal-core", "prefrontal"),
             ("prefrontal", "prefrontal-core"),
         ] {
-            assert!(notice_origins(
-                Some(owner),
-                vec![("plain".into(), Some(sender.into()), None, false, false)]
-            )
-            .is_empty());
-            let notices = notice_origins(
-                Some(owner),
-                vec![("marked".into(), Some(sender.into()), None, false, true)],
-            );
+            assert!(notice_origins(Some(owner), vec![plain("plain", sender, false)]).is_empty());
+            let notices = notice_origins(Some(owner), vec![plain("marked", sender, true)]);
             assert_eq!(
                 notices.get("marked"),
                 Some(&cortexkit_role_compaction::read::NoticeOrigin::new(sender))
             );
-            assert!(!notice_origins(
-                Some("other"),
-                vec![("plain".into(), Some(sender.into()), None, false, false)]
-            )
-            .is_empty());
+            assert!(!notice_origins(Some("other"), vec![plain("plain", sender, false)]).is_empty());
         }
     }
 }
