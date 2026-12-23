@@ -20,7 +20,9 @@ fn second_name(folder: &Path) -> PathBuf {
     } else {
         "ck-harness"
     });
-    std::fs::copy(super::staged_harness(), &program).unwrap();
+    // Tests beside this one start processes, and a plain copy could still be open in one.
+    let staged = std::fs::File::open(super::staged_harness()).unwrap();
+    thalamus_harness::test_support::write_executable(&program, staged).unwrap();
     program
 }
 
