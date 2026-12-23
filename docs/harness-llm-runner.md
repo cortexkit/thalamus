@@ -873,6 +873,11 @@ agent never stored the run's own prompt, that prompt is sent again instead, foll
 agent's notice, as after any message that follows a restart. A tool call the agent has no
 result for ends the run `interrupted`, and `indeterminate_tool_calls` names it.
 
+An Antigravity agent can also throw a reply away by itself, for example one past the output
+limit, and ask again. Its words reach a live reader as they stream and are taken back with a
+`display_reset`. The reply is in no message read and takes no ordinal. A reply that a
+person's Stop ended keeps the words it had.
+
 ### Runs paused at a spending limit
 
 A pay-per-use account can come with a budget hold when the person set a spending limit.

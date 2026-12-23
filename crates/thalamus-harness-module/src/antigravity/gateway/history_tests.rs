@@ -660,7 +660,7 @@ fn a_reply_the_agent_threw_away_is_passed_over() {
         Some("step-8"),
     );
     let unsent = paired.unsent.into_iter().collect();
-    let out = render(&later, &paired.known, &unsent, &kept).unwrap();
+    let out = render(&later, &paired.known, &unsent, &kept, EPOCH).unwrap();
     assert_eq!(out.len(), 3, "{out:#?}");
     assert_eq!(out[1]["parts"][0]["text"], "§10§ done");
 
@@ -693,7 +693,7 @@ fn two_replies_a_view_leaves_next_to_each_other_go_as_one() {
         json!({"step-3": ["c2", "c3"]}),
         Some("step-6"),
     );
-    let out = render(&items, &known, &HashSet::new(), &view).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &view, EPOCH).unwrap();
     assert_eq!(
         out,
         vec![

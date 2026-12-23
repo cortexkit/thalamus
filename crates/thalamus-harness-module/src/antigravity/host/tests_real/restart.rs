@@ -384,11 +384,13 @@ async fn real_antigravity_a_cut_during_a_tool_call_ends_the_run() {
             .await;
         let status = settle(&life.module.runner, &binding, &next, 60).await;
         assert_eq!(status["state"], "completed", "{how:?}: {status}");
-        let calls = rig.provider.requests.lock().unwrap();
-        let calls = calls
-            .iter()
-            .filter(|(_, request)| request["name"] == "echo")
-            .count();
+        let calls = {
+            let requests = rig.provider.requests.lock().unwrap();
+            requests
+                .iter()
+                .filter(|(_, request)| request["name"] == "echo")
+                .count()
+        };
         assert_eq!(calls, 1, "{how:?}: the tool ran twice");
         life.stop().await;
     }

@@ -17,12 +17,8 @@ const CHECKPOINT: u8 = 23;
 const NOTICE: u8 = 101;
 const TOOL: u8 = 132;
 
-/// A prompt step in the synthetic descriptor's fields.
-fn step(status: u8, text: &str) -> Vec<u8> {
-    typed(PROMPT, status, text)
-}
-
-/// A step of type `kind`. Only a prompt's text is read back.
+/// A step of type `kind` in the synthetic descriptor's fields. Only a prompt's text is
+/// read back.
 fn typed(kind: u8, status: u8, text: &str) -> Vec<u8> {
     let kind = if kind < 128 {
         vec![kind]

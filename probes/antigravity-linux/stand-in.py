@@ -5,6 +5,7 @@ import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -39,8 +40,9 @@ class StandIn(BaseHTTPRequestHandler):
         for entry in content:
             for part in entry.get('parts', []):
                 text = part.get('text', '')
-                # A history the gateway put back holds each prompt without the agent's wrapper.
-                if '<USER_REQUEST>' in text or text.startswith('ANTIGRAVITY_SILENT'):
+                # A history the gateway put back holds each prompt without the agent's
+                # wrapper, and a compaction view puts its number in front.
+                if '<USER_REQUEST>' in text or re.match(r'(§\d+§ )?ANTIGRAVITY_SILENT', text):
                     prompt = text
                     answers.clear()
                 if 'functionResponse' in part:
@@ -146,8 +148,11 @@ class StandIn(BaseHTTPRequestHandler):
             elif 'ANTIGRAVITY_CALL_EXTRA' in prompt:
                 self.send_part({'text': 'The added tool answered.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
             elif 'ANTIGRAVITY_TOO_LONG' in prompt and self.first_time('too-long'):
-                # The agent throws this reply away and asks again.
-                self.send_part({'text': 'An endless answer, said again and again.'}, True, 'MAX_TOKENS')
+                # The agent throws this reply away and asks again. Its first words reach
+                # readers before it ends.
+                self.send_part({'text': 'An endless answer, '}, False)
+                time.sleep(.5)
+                self.send_part({'text': 'said again and again.'}, True, 'MAX_TOKENS')
             elif 'ANTIGRAVITY_HOLD' in prompt:
                 self.send_part({'text': 'Held partial response.'}, False)
                 self.hold()
