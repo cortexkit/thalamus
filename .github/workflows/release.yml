@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]*']
   # Rehearse the build, signing and verification without writing a release.
   workflow_dispatch:
     inputs:
