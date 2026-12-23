@@ -103,6 +103,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::parity::words::real_antigravity_a_call_stored_before_the_runs_start_is_announced_after_it",
     "thalamus-harness-module antigravity::host::tests_real::parity::words::real_antigravity_words_of_a_run_that_never_starts_are_dropped",
     "thalamus-harness-module antigravity::host::tests_real::thrown_away_reply::real_antigravity_takes_back_a_reply_it_threw_away",
+    "thalamus-harness-module antigravity::host::tests_real::made_up_turn::real_antigravity_stores_no_message_that_the_model_made_up",
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_goes_on_after_a_cut_in_a_reply",
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_goes_on_after_a_cut_before_the_first_answer",
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_goes_on_after_a_cut_between_two_steps",

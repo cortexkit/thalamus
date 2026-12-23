@@ -262,9 +262,19 @@ pub(super) async fn serve(
             deps.routing
                 .report(session, &account, AccountReport::Served, times)
                 .await;
-            let body = stream::relay(response.into_body(), prompt_cap, move |value, finish| {
-                attempt.observe(value, finish)
-            });
+            let cut = {
+                let session = session.session_ref.clone();
+                move || {
+                    tracing::warn!(target: "antigravity", %session,
+                        "a reply went on with a made-up message from the other side; it ends before that")
+                }
+            };
+            let body = stream::relay(
+                response.into_body(),
+                prompt_cap,
+                move |value, finish| attempt.observe(value, finish),
+                cut,
+            );
             return Ok(Response::builder()
                 .header(CONTENT_TYPE, "text/event-stream")
                 .body(body)

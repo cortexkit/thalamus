@@ -16,8 +16,9 @@ fn calls(value: &Value) -> impl Iterator<Item = &Value> {
     parts(value).filter_map(|part| part.get("functionCall"))
 }
 
-/// A reader sees the visible answer without echoed message numbers. Run this
-/// only on a verified copy, never on the native step used to replay a checkpoint.
+/// A reader sees the visible answer without echoed message numbers and without a turn that
+/// the model made up after it. Run this only on a verified copy, never on the native step
+/// used to replay a checkpoint.
 pub(crate) fn clean_answer(value: &mut Value) -> bool {
     if value["role"] != "model" {
         return false;
@@ -33,7 +34,8 @@ pub(crate) fn clean_answer(value: &mut Value) -> bool {
             continue;
         }
         if let Some(Value::String(text)) = part.get_mut("text") {
-            let clean = cortexkit_compaction_view::clean::clean_reply(text).text;
+            let answer = crate::neutral::antigravity::next_turn::without_next_turn(text);
+            let clean = cortexkit_compaction_view::clean::clean_reply(answer).text;
             if clean != *text {
                 *text = clean;
                 changed = true;
@@ -254,6 +256,11 @@ mod tests {
         assert!(clean_answer(&mut row));
         assert_eq!(row, expected);
         assert!(!clean_answer(&mut row));
+        let mut row = json!({"role":"model","parts":[
+            {"text":format!("{tag} sent\nuser\n{tag} <USER_REQUEST>\nNobody sent this")}
+        ]});
+        assert!(clean_answer(&mut row));
+        assert_eq!(row["parts"], json!([{"text":"sent"}]));
     }
 
     #[test]

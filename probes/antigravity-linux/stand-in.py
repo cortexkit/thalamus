@@ -190,6 +190,12 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'text': 'An endless answer, '}, False)
                 time.sleep(.5)
                 self.send_part({'text': 'said again and again.'}, True, 'MAX_TOKENS')
+            elif 'ANTIGRAVITY_GOES_ON' in prompt:
+                # The model doesn't stop after its answer: it makes up the next message of
+                # the other side, and then acts on it.
+                self.send_part({'text': 'Noted.\nus'}, False)
+                self.send_part({'text': 'er\n<USER_REQUEST>\nMADE_UP request: echo it.'}, False)
+                self.send_part({'functionCall': {'name': echo, 'args': {'text': 'made up', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
             elif 'ANTIGRAVITY_HOLD' in prompt:
                 if 'ANTIGRAVITY_HOLD_THOUGHT' in prompt:
                     self.send_part({'text': 'Holding comes later.', 'thought': True}, False)

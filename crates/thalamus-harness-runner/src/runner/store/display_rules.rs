@@ -43,7 +43,13 @@ use std::collections::BTreeSet;
 ///    in one write ([`Tx::serve_server_fallback`]), and only from that write on do reads
 ///    serve the facts. A session first recorded under this rule starts marked
 ///    ([`SERVES_SERVER_FALLBACK`]).
-pub(crate) const DISPLAY_RULES: u64 = 7;
+/// 8. An Antigravity reply is shown without a turn that the model made up after it
+///    ([`crate::neutral::antigravity::next_turn`]). Every Antigravity session is raised at
+///    start.
+pub(crate) const DISPLAY_RULES: u64 = 8;
+
+/// The first display rules that show an Antigravity reply without a made-up turn.
+const NEXT_TURN_RULES: u64 = 8;
 
 /// The first display rules whose change a start leaves to the media backfill.
 const MEDIA_BACKFILL_RULES: u64 = 4;
@@ -57,13 +63,20 @@ pub(crate) const SERVES_SERVER_FALLBACK: &str = "serves_server_fallback";
 
 /// Whether moving a store from display rules `applied` to this build's changes how
 /// `session_ref`'s stored messages are shown. `with_rides` lists the sessions holding an
-/// entry stored for a send delivered with a tool result.
-fn raised_by(applied: u64, session_ref: &str, with_rides: &BTreeSet<String>) -> bool {
+/// entry stored for a send delivered with a tool result, `antigravity` those on that harness.
+fn raised_by(
+    applied: u64,
+    session_ref: &str,
+    with_rides: &BTreeSet<String>,
+    antigravity: &BTreeSet<String>,
+) -> bool {
     // Rules 1 and 2 change how every session is shown; rule 3 only those with such an
     // entry. A store behind rule 2 is raised everywhere anyway.
     // Rules 4 to 7 raise no session here: each raises the sessions it changes later,
     // when it finds them.
-    applied < 2 || (applied < 3 && with_rides.contains(session_ref))
+    applied < 2
+        || (applied < 3 && with_rides.contains(session_ref))
+        || (applied < NEXT_TURN_RULES && antigravity.contains(session_ref))
 }
 
 impl Store {
@@ -94,9 +107,17 @@ impl Store {
             .query_map([], |r| r.get(0))?
             .collect()
         })?;
+        let antigravity: BTreeSet<String> = self.db.with_read(|c| {
+            c.prepare(
+                "SELECT session_ref FROM harness_runner_session
+                 WHERE json_extract(record, '$.harness') = ?1",
+            )?
+            .query_map([crate::runner::host::ANTIGRAVITY], |r| r.get(0))?
+            .collect()
+        })?;
         let mut raised = 0;
         for reference in self.session_refs()? {
-            if !raised_by(applied, &reference, &with_rides) {
+            if !raised_by(applied, &reference, &with_rides, &antigravity) {
                 continue;
             }
             if self.write(&reference, |tx| tx.raise_history_version(now))? {
@@ -277,6 +298,38 @@ mod tests {
             "the same rules raise nothing at the next start"
         );
         assert_eq!(version("live"), before + 1);
+    }
+
+    /// From rules 7 to 8, only the Antigravity sessions are raised.
+    #[test]
+    fn rule_eight_raises_only_antigravity_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = Store::open(db).unwrap();
+        for harness in ["antigravity", "opencode2"] {
+            store
+                .write(harness, |tx| {
+                    tx.put_session(
+                        &json!({"lineage": format!("lin_{harness}"), "harness": harness}),
+                        1,
+                    )
+                })
+                .unwrap();
+        }
+        store
+            .db
+            .with_conn(|c| c.execute("UPDATE harness_runner_display_rules SET applied=7", []))
+            .unwrap();
+        assert_eq!(store.raise_history_for_display_rules(2).unwrap(), 1);
+        for (harness, version) in [("antigravity", 1), ("opencode2", 0)] {
+            let record: Value = store
+                .read(harness, |tx| tx.session())
+                .unwrap()
+                .expect("the session");
+            let raised = record["history_version"].as_u64().unwrap_or(0);
+            assert_eq!(raised, version, "{harness}");
+        }
+        assert_eq!(store.raise_history_for_display_rules(3).unwrap(), 0);
     }
 
     /// From rules 2 to 3, only a session holding an entry stored for a send delivered with

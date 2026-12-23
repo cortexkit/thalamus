@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use super::{Known, Unreadable};
 
+pub mod next_turn;
+
 /// The prefix before the name of each plan tool, as the Antigravity agent and its model see
 /// it. The pinned agent names each tool of an MCP server `mcp_<server>_<tool>`, and the
 /// module serves the plan's tools from its own server named `thalamus`. The agent's stored
@@ -153,6 +155,10 @@ pub(crate) fn entry(
                             text_bytes: Some(text.len() as u64),
                         }
                     } else {
+                        let text = match role {
+                            Role::Assistant => next_turn::without_next_turn(text),
+                            _ => text,
+                        };
                         PartBody::Text { text: text.into() }
                     };
                     (position.as_str(), body)

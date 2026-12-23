@@ -21,6 +21,7 @@ mod early_checkpoint;
 #[cfg(target_arch = "x86_64")]
 mod installed;
 mod kept_steps;
+mod made_up_turn;
 mod neighbouring_steps;
 mod parity;
 mod plain_feed;

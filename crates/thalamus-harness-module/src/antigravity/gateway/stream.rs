@@ -7,6 +7,7 @@ use hyper::body::Frame;
 use serde_json::Value;
 
 use super::{Body, BoxError};
+use crate::neutral::antigravity::next_turn::{answer_in, Answer};
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -44,40 +45,149 @@ impl Lines {
     }
 }
 
+/// The text of one reply as it comes in. When the model goes on with a made-up message from
+/// the other side ([`answer_in`]), the reply ends before it, so the agent never stores or
+/// runs anything of it.
+struct AnswerText {
+    /// Text that could still turn out to open a made-up turn.
+    held: String,
+    /// Whether nothing of the reply's text was let through yet.
+    from_start: bool,
+}
+
+impl AnswerText {
+    fn new() -> Self {
+        Self {
+            held: String::new(),
+            from_start: true,
+        }
+    }
+
+    /// The text that can go on after `text` came, and whether the answer ends with it. With
+    /// `last`, no text follows, so none is held.
+    fn take(&mut self, text: &str, last: bool) -> (String, bool) {
+        self.held.push_str(text);
+        let (end, over) = match answer_in(&self.held, self.from_start) {
+            Answer::To(end) => (end, true),
+            Answer::MaybeTo(end) if !last => (end, false),
+            Answer::Whole | Answer::MaybeTo(_) => (self.held.len(), false),
+        };
+        let rest = self.held.split_off(end);
+        let answer = std::mem::replace(&mut self.held, rest);
+        self.from_start &= answer.is_empty();
+        (answer, over)
+    }
+
+    /// Let through what `response` holds of the answer. Answers whether anything is left of
+    /// it to send, and whether the answer was cut there.
+    fn pass(&mut self, response: &mut Value, finish: bool) -> (bool, bool) {
+        let Some(candidate) = response["candidates"].get_mut(0) else {
+            return (true, false);
+        };
+        let before = match candidate["content"]["parts"].as_array_mut() {
+            Some(parts) => std::mem::take(parts),
+            None if finish && !self.held.is_empty() => {
+                candidate["content"] = serde_json::json!({"role": "model", "parts": []});
+                Vec::new()
+            }
+            None => return (true, false),
+        };
+        let had = before.len();
+        let last_text = before.iter().rposition(is_answer_text);
+        let mut parts = Vec::with_capacity(had + 1);
+        let mut cut = false;
+        for (at, mut part) in before.into_iter().enumerate() {
+            if is_answer_text(&part) {
+                let text = part["text"].as_str().unwrap_or_default();
+                let (answer, over) = self.take(text, finish && Some(at) == last_text);
+                cut = over;
+                // A part can be there only for its signature.
+                let kept = !answer.is_empty() || (!cut && part["thoughtSignature"].is_string());
+                part["text"] = answer.into();
+                if cut {
+                    if let Some(part) = part.as_object_mut() {
+                        part.remove("thoughtSignature");
+                    }
+                }
+                if kept {
+                    parts.push(part);
+                }
+                if cut {
+                    break;
+                }
+            } else {
+                // A call or a thought after text: the text was the answer.
+                if !self.held.is_empty() {
+                    parts.push(serde_json::json!({"text": self.take("", true).0}));
+                }
+                parts.push(part);
+            }
+        }
+        if finish && !cut && !self.held.is_empty() {
+            parts.push(serde_json::json!({"text": self.take("", true).0}));
+        }
+        if cut {
+            if parts.is_empty() {
+                parts.push(serde_json::json!({"text": ""}));
+            }
+            candidate["finishReason"] = "STOP".into();
+        }
+        let sends = finish || cut || had == 0 || !parts.is_empty();
+        candidate["content"]["parts"] = parts.into();
+        (sends, cut)
+    }
+}
+
+/// Whether `part` is text of the answer, not a thought.
+fn is_answer_text(part: &Value) -> bool {
+    part["text"].is_string() && part["thought"] != true
+}
+
 /// Observe usage before emitting each event. The observer is dropped on EOF, stream
 /// error, or reader cancellation, even if the agent never polls the response body. With
 /// `prompt_cap`, the usage the agent reads reports at most that many prompt tokens; the
-/// observer sees the upstream's own counts.
+/// observer sees the upstream's own counts. A reply ends where the model makes up the next
+/// message ([`AnswerText`]), and `cut` is told so.
 pub(super) fn relay(
     body: Body,
     prompt_cap: Option<u64>,
     observe: impl FnMut(&Value, bool) + Send + 'static,
+    on_cut: impl Fn() + Send + 'static,
 ) -> Body {
     let lines = Lines {
         body,
         chunk: Bytes::new(),
         line: Vec::new(),
     };
-    let frames = futures_util::stream::unfold(Some((lines, observe)), move |state| async move {
-        let (mut lines, mut observe) = state?;
-        match next_response(&mut lines).await {
-            Ok(mut response) => {
-                let finish = response["candidates"].as_array().is_some_and(|candidates| {
-                    candidates
-                        .iter()
-                        .any(|candidate| candidate["finishReason"].is_string())
-                });
-                observe(&response, finish);
-                if let Some(cap) = prompt_cap {
-                    capped(&mut response, cap);
-                }
-                let mut event = b"data: ".to_vec();
-                serde_json::to_writer(&mut event, &response).expect("a JSON value writes to Vec");
-                event.extend_from_slice(b"\n\n");
-                let next = if finish { None } else { Some((lines, observe)) };
-                Some((Ok(Frame::data(Bytes::from(event))), next))
+    let state = Some((lines, observe, on_cut, AnswerText::new()));
+    let frames = futures_util::stream::unfold(state, move |state| async move {
+        let (mut lines, mut observe, on_cut, mut text) = state?;
+        loop {
+            let mut response = match next_response(&mut lines).await {
+                Ok(response) => response,
+                Err(error) => return Some((Err(error), None)),
+            };
+            let finish = response["candidates"].as_array().is_some_and(|candidates| {
+                candidates
+                    .iter()
+                    .any(|candidate| candidate["finishReason"].is_string())
+            });
+            let (sends, cut) = text.pass(&mut response, finish);
+            observe(&response, finish || cut);
+            if cut {
+                on_cut();
             }
-            Err(error) => Some((Err(error), None)),
+            if !sends {
+                continue;
+            }
+            if let Some(cap) = prompt_cap {
+                capped(&mut response, cap);
+            }
+            let mut event = b"data: ".to_vec();
+            serde_json::to_writer(&mut event, &response).expect("a JSON value writes to Vec");
+            event.extend_from_slice(b"\n\n");
+            let next = (!finish && !cut).then_some((lines, observe, on_cut, text));
+            return Some((Ok(Frame::data(Bytes::from(event))), next));
         }
     });
     StreamBody::new(frames).boxed_unsync()
@@ -152,6 +262,122 @@ pub(super) fn answer(text: &str) -> hyper::Response<Body> {
         .header(hyper::header::CONTENT_TYPE, "text/event-stream")
         .body(body)
         .expect("valid stream response")
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    /// What the agent reads of a reply that Google sent as `events`: its parts with the text
+    /// of neighbouring ones joined, its finish reason, and how often a cut was told.
+    async fn read(events: &[Value]) -> (Vec<Value>, Value, usize) {
+        let upstream: String = events
+            .iter()
+            .map(|event| format!("data: {}\n\n", json!({ "response": event })))
+            .collect();
+        let body = http_body_util::Full::new(Bytes::from(upstream))
+            .map_err(|never| match never {})
+            .boxed_unsync();
+        let cuts = Arc::new(Mutex::new(0));
+        let told = cuts.clone();
+        let finished = Arc::new(Mutex::new(false));
+        let done = finished.clone();
+        let body = relay(
+            body,
+            None,
+            move |_, finish| *done.lock().unwrap() |= finish,
+            move || *told.lock().unwrap() += 1,
+        );
+        let read = body.collect().await.unwrap().to_bytes();
+        let (mut parts, mut reason) = (Vec::<Value>::new(), Value::Null);
+        for line in std::str::from_utf8(&read).unwrap().split("\n\n") {
+            let Some(event) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(event).unwrap();
+            let candidate = &event["candidates"][0];
+            for part in candidate["content"]["parts"].as_array().unwrap() {
+                match parts.last_mut() {
+                    Some(last) if is_answer_text(last) && is_answer_text(part) => {
+                        let text = [last, part].map(|p| p["text"].as_str().unwrap().to_owned());
+                        last["text"] = text.concat().into();
+                    }
+                    _ => parts.push(part.clone()),
+                }
+            }
+            if candidate["finishReason"].is_string() {
+                reason = candidate["finishReason"].clone();
+            }
+        }
+        assert!(*finished.lock().unwrap(), "the observer saw no end");
+        let cuts = *cuts.lock().unwrap();
+        (parts, reason, cuts)
+    }
+
+    fn event(parts: Value, reason: Option<&str>) -> Value {
+        let mut event = json!({"candidates": [{"content": {"role": "model", "parts": parts}}]});
+        if let Some(reason) = reason {
+            event["candidates"][0]["finishReason"] = reason.into();
+        }
+        event
+    }
+
+    #[tokio::test]
+    async fn a_reply_ends_where_the_model_makes_up_the_next_message() {
+        let whole = "§45833§ sent\nuser\n§45834§ <USER_REQUEST>\nInbox: 1 notice\n";
+        let ends: Vec<usize> = (1..whole.len())
+            .filter(|at| whole.is_char_boundary(*at))
+            .collect();
+        for at in ends {
+            let (one, two) = whole.split_at(at);
+            let (parts, reason, cuts) = read(&[
+                event(
+                    json!([{"thought": true, "text": "user\n<USER_REQUEST>"}]),
+                    None,
+                ),
+                event(json!([{ "text": one }]), None),
+                event(json!([{ "text": two }]), None),
+                event(
+                    json!([{"functionCall": {"id": "a", "name": "bash", "args": {}}}]),
+                    None,
+                ),
+                event(
+                    json!([{"text": "", "thoughtSignature": "s"}]),
+                    Some("MAX_TOKENS"),
+                ),
+            ])
+            .await;
+            assert_eq!(
+                parts[1..],
+                [json!({"text": "§45833§ sent"})],
+                "split at {at}: a call the model made for a message nobody sent went on"
+            );
+            assert_eq!((reason, cuts), (json!("STOP"), 1), "split at {at}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_goes_on_whole_with_its_calls_and_signature() {
+        let call = json!({"functionCall": {"id": "a", "name": "bash", "args": {}}});
+        let (parts, reason, cuts) = read(&[
+            event(json!([{"text": "For the\n"}]), None),
+            event(json!([{"text": "user"}]), None),
+            event(json!([call]), None),
+            event(json!([{"text": "Done.\nuser\n"}]), None),
+            event(json!([{"text": "", "thoughtSignature": "s"}]), Some("STOP")),
+        ])
+        .await;
+        assert_eq!(parts[0], json!({"text": "For the\nuser"}));
+        assert_eq!(parts[1], call);
+        assert_eq!(parts[2]["text"], "Done.\nuser\n");
+        assert_eq!((reason, cuts), (json!("STOP"), 0));
+        // Text held to the end goes out also when the last event has no part.
+        let end = json!({"candidates": [{"finishReason": "STOP"}]});
+        let (parts, _, _) = read(&[event(json!([{"text": "sent\n"}]), None), end]).await;
+        assert_eq!(parts, [json!({"text": "sent\n"})]);
+    }
 }
 
 #[cfg(test)]
