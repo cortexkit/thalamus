@@ -244,7 +244,7 @@ async fn real_claude_code_spend_limit_pauses_then_resumes_or_cancels() {
     assert!(
         matches!(
             version,
-            crate::claude_code::process::PINNED_VERSION | "2.1.355"
+            crate::claude_code::process::PINNED_VERSION | "2.1.356"
         ),
         "needs the default or rollback Claude Code, got {version}"
     );
