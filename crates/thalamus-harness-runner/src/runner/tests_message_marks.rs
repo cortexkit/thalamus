@@ -518,3 +518,34 @@ async fn the_resume_prompt_is_the_modules_own_notice() {
         );
     }
 }
+
+/// What OpenCode writes after an empty reply is the host's text for the compaction provider,
+/// unless a sender delivered these words.
+#[tokio::test]
+async fn opencodes_prompt_after_an_empty_reply_is_the_hosts_text() {
+    use crate::neutral::opencode2::entry;
+    let words = crate::runner::store::entry_codec::opencode2::NO_VISIBLE_OUTPUT_TEXT;
+    let f = fixture();
+    f.call(&owner(), "session.send", marked(words, "a", json!({})))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    let sent = f
+        .host
+        .session(|session| session.rows.last().cloned().unwrap());
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    let row =
+        |id: &str| json!({"id": id, "type": "synthetic", "text": words, "time": {"created": 5}});
+    let rows = [row("msg_hosts"), row(sent["id"].as_str().unwrap())];
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let known = f
+        .runner
+        .compaction_known(&reference, &session, &rows[..])
+        .await
+        .unwrap();
+    let marks = rows.map(|row| entry(0, &row, 1, &known).unwrap().unwrap().host_parts);
+    let hosts = cortexkit_role_compaction::read::HostPart::new("text");
+    assert_eq!(marks, [vec![hosts], Vec::new()]);
+}

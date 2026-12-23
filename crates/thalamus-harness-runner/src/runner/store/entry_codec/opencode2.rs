@@ -30,6 +30,11 @@ pub const CONTINUED_AFTER_INTERRUPTION_TEXT: &str = "The previous response was i
 pub const CONTINUED_AFTER_OUTPUT_LIMIT_TEXT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
 pub const CONTINUED_AFTER_RESTART_TEXT: &str = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
 
+/// What OpenCode writes from 2.6 on after a reply without text and without a tool call, before
+/// it asks the model again. The contract has no code for it.
+pub const NO_VISIBLE_OUTPUT_TEXT: &str =
+    "Your previous response had no visible output. Continue and produce a visible response.";
+
 /// The whole text of the prompt this module posts to make OpenCode go on with a turn a
 /// restart cut. The plugin takes it out of every model request.
 pub const RESUME_PROMPT: &str = "[Thalamus resumes the interrupted turn]";
@@ -52,6 +57,15 @@ pub fn host_code(row: &Value) -> Option<&'static str> {
         CONTINUED_AFTER_RESTART_TEXT => Some(CONTINUED_AFTER_RESTART),
         _ => None,
     }
+}
+
+/// Whether OpenCode wrote a row's text itself, and the code the contract has for it. The same
+/// exclusion as for [`host_code`] applies.
+pub fn host_text(row: &Value) -> Option<Option<&'static str>> {
+    let no_output = || row["type"] == "synthetic" && row["text"] == NO_VISIBLE_OUTPUT_TEXT;
+    host_code(row)
+        .map(Some)
+        .or_else(|| no_output().then_some(None))
 }
 
 /// The role the model sees a row in, or `None` for a row OpenCode never sends: its
@@ -115,10 +129,14 @@ impl EntryCodec for OpenCode2 {
     }
     fn host_parts(&self, value: &Value) -> Option<Vec<cortexkit_role_llm_runner::read::HostPart>> {
         Some(
-            host_code(value)
+            host_text(value)
                 .into_iter()
                 .map(|code| {
-                    cortexkit_role_llm_runner::read::HostPart::new("text").with_host_code(code)
+                    let part = cortexkit_role_llm_runner::read::HostPart::new("text");
+                    match code {
+                        Some(code) => part.with_host_code(code),
+                        None => part,
+                    }
                 })
                 .collect(),
         )

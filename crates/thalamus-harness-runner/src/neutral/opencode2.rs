@@ -143,10 +143,12 @@ pub fn entry(
                         crate::MODULE_ID,
                     ));
                 }
-                if let Some(code) = crate::runner::store::entry_codec::opencode2::host_code(row) {
-                    entry.host_parts =
-                        vec![cortexkit_role_compaction::read::HostPart::new("text")
-                            .with_host_code(code)];
+                if let Some(code) = crate::runner::store::entry_codec::opencode2::host_text(row) {
+                    let part = cortexkit_role_compaction::read::HostPart::new("text");
+                    entry.host_parts = vec![match code {
+                        Some(code) => part.with_host_code(code),
+                        None => part,
+                    }];
                 }
             }
         }
