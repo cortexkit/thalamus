@@ -8,7 +8,7 @@ use std::sync::Mutex;
 enum HaltAt {
     BeforeAdmit(u64),
     AfterAdmit(u64),
-    BeforeCover(u64),
+    BeforeCheck(u64),
 }
 
 struct CrashDoor {
@@ -28,7 +28,7 @@ impl Transport for CrashDoor {
             Some(HaltAt::AfterAdmit(at)) if method == "session.admit" && from == Some(at) => {
                 Some(true)
             }
-            Some(HaltAt::BeforeCover(at)) if method == "session.cover" => {
+            Some(HaltAt::BeforeCheck(at)) if method == "session.offsets" => {
                 let container = params["sessionRef"].as_str().unwrap();
                 (self.inner.records(container).last().map(|(_, end)| *end) == Some(at))
                     .then_some(false)
@@ -79,7 +79,7 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
     let producer = start_stream(&f, transport.clone());
     wait_for_first_fill(&f, &producer, &reference).await;
     let container = producer::move_container(&reference.r#ref);
-    // The session is idle, so prepare's harness cover adds nothing and its runner-state
+    // The session is idle, so prepare adds nothing to its harness history and its runner-state
     // frame starts where the first fill ended.
     let start = door.records(&container).last().unwrap().1;
     let expected = f.runner.move_snapshot_for_test(&reference.r#ref);
@@ -90,7 +90,7 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
     let (halt, stored, admitted) = match crash {
         Crash::First => (HaltAt::BeforeAdmit(first), first, first),
         Crash::Middle => (HaltAt::BeforeAdmit(middle), middle, middle),
-        Crash::Last => (HaltAt::BeforeCover(end), end, end),
+        Crash::Last => (HaltAt::BeforeCheck(end), end, end),
         Crash::Ahead => (HaltAt::AfterAdmit(first), first, middle),
     };
     *transport.halt.lock().unwrap() = Some(halt);
@@ -140,7 +140,7 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
             .offsets(&container)
             .await
             .unwrap()
-            .covered(),
+            .durable_offset,
         end
     );
     assert_eq!(

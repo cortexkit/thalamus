@@ -90,7 +90,6 @@ impl<T: Transport + ?Sized> Writer<T> {
         cursor: &mut Cursor,
         frame: &RunnerFrame,
         prefix: &Prefix,
-        cover_window: u64,
     ) -> Result<Digest, DoorError> {
         frame.check(prefix)?;
         self.reconcile_runner_state(cursor, frame, prefix).await?;
@@ -101,9 +100,6 @@ impl<T: Transport + ?Sized> Writer<T> {
             sha256: prefix.frame_digest.clone(),
         };
         while cursor.end < end {
-            if cursor.end.saturating_sub(cursor.cloud) >= cover_window.max(PAYLOAD_CAP as u64) {
-                self.cover_runner_state(cursor).await?;
-            }
             let chunk = frame.chunk(cursor.end - prefix.start);
             let last = cursor.end + chunk.len() as u64 == end;
             self.admit(
@@ -116,7 +112,7 @@ impl<T: Transport + ?Sized> Writer<T> {
             .await
             .map_err(export_error)?;
         }
-        self.cover_runner_state(cursor).await?;
+        self.check_admitted(cursor).await?;
         let digest = self
             .door
             .digest(&cursor.container, Some(end))
@@ -129,16 +125,16 @@ impl<T: Transport + ?Sized> Writer<T> {
         Ok(digest)
     }
 
-    async fn cover_runner_state(&self, cursor: &mut Cursor) -> Result<(), DoorError> {
+    async fn check_admitted(&self, cursor: &mut Cursor) -> Result<(), DoorError> {
         let offsets = self
             .door
-            .cover(&cursor.container)
+            .offsets(&cursor.container)
             .await
-            .map_err(|error| export_error(Outcome::refused("session.cover", error)))?;
-        if offsets.durable_offset != cursor.end || offsets.covered() < cursor.end {
+            .map_err(|error| export_error(Outcome::refused("session.offsets", error)))?;
+        if offsets.durable_offset != cursor.end {
             return Err(DoorError::new(
                 "unavailable",
-                "Engram did not cover the acknowledged snapshot prefix",
+                "Engram doesn't hold the snapshot bytes that it acknowledged",
             ));
         }
         match self.observed(cursor, offsets).await {
@@ -160,7 +156,7 @@ impl<T: Transport + ?Sized> Writer<T> {
             .map_err(|error| export_error(Outcome::refused("session.offsets", error)))?;
         let end = prefix.start + prefix.len;
         let at = offsets.durable_offset;
-        if !(prefix.start..=end).contains(&at) || offsets.covered() < prefix.start {
+        if !(prefix.start..=end).contains(&at) {
             return Err(prefix_mismatch(at));
         }
         let base = hash::load(&prefix.hash).map_err(invalid_hash)?;
@@ -181,7 +177,7 @@ impl<T: Transport + ?Sized> Writer<T> {
             return Ok(());
         }
         // Engram may have admitted the last chunk before the cursor transaction ran.
-        // A cover loss can also put it behind. The preceding digest check verifies
+        // It can also have lost the last bytes. The preceding digest check verifies
         // exactly the bytes to which we move, not merely the length of the prefix.
         let mut next = cursor.clone();
         next.end = at;
@@ -277,24 +273,19 @@ pub(crate) async fn measure_runner_state_append(payload: Vec<u8>) {
     let frame = RunnerFrame::new(payload).unwrap();
     let prefix = frame.journal_entry(&cursor);
     let end = writer
-        .write_runner_state(
-            &mut cursor,
-            &frame,
-            &prefix,
-            Pacing::default().steady_window,
-        )
+        .write_runner_state(&mut cursor, &frame, &prefix)
         .await
         .unwrap();
     assert_eq!(end.end, frame.len());
     assert_eq!(end.digest, prefix.frame_digest);
-    assert_eq!(cursor.cloud, end.end);
+    assert_eq!(stand_in.calls("session.cover"), 0);
     let records = stand_in.records(session);
     assert_eq!(records.len(), (end.end as usize).div_ceil(PAYLOAD_CAP));
     assert!(records
         .iter()
         .all(|(from, to)| to - from <= PAYLOAD_CAP as u64));
     println!(
-        "runner_state append: {} framed bytes, {} admits, {} ms including cover and digest",
+        "runner_state append: {} framed bytes, {} admits, {} ms including the digest",
         end.end,
         records.len(),
         start.elapsed().as_millis()

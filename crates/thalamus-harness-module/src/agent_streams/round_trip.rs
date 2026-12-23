@@ -1110,7 +1110,8 @@ pub(crate) async fn check_move_cut(
         host_version: hosts.version(&head).await.unwrap(),
     });
 
-    let door = Arc::new(StandInDoor::new());
+    // As on a computer that nobody set up cloud backup for.
+    let door = Arc::new(StandInDoor::without_backup());
     let producer = super::producer::spawn(Parts {
         store: runner.move_store_for_test(),
         door: door.clone(),
@@ -1169,7 +1170,7 @@ pub(crate) async fn check_move_cut(
         (digest.end, &digest.digest)
     );
     assert_eq!(
-        door.offsets(container).await.unwrap().cloud_offset,
+        door.offsets(container).await.unwrap().durable_offset,
         item.end_offset
     );
 

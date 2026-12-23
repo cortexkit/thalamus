@@ -200,7 +200,7 @@ impl Cover {
         self.request(head, None, version).await
     }
 
-    /// Append and cover one frozen runner snapshot during prepare. A retry uses the
+    /// Append one frozen runner snapshot during prepare. A retry uses the
     /// journaled stream prefix and the cursor to resume or confirm the same frame
     /// instead of asking the harness producer to derive another one.
     pub(crate) async fn runner_state(
@@ -279,7 +279,6 @@ async fn append_runner_state(
     cursor: &mut Cursor,
     journal: Journal,
     export: Export,
-    cover_window: u64,
 ) -> Result<Digest, DoorError> {
     let session = cursor.session_ref.clone();
     let frame = RunnerFrame::new(export.snapshot)?;
@@ -288,14 +287,13 @@ async fn append_runner_state(
         Some(prefix) => prefix,
         None => {
             let Some(base) = export.base else {
-                // Only prepare starts a frame, and it always passes the end it covered.
+                // Only prepare starts a frame, and it always passes the end it reached.
                 return Err(DoorError::new(
                     "unavailable",
                     "prepare did not write this cut's runner state; abort the cut and prepare again",
                 ));
             };
             if cursor.end != base.end
-                || cursor.cloud < base.end
                 || cursor.partial.is_some()
                 || super::hash::load(&cursor.hash).map_err(store_error)?.hex() != base.digest
             {
@@ -317,9 +315,7 @@ async fn append_runner_state(
             prefix
         }
     };
-    let digest = writer
-        .write_runner_state(cursor, &frame, &prefix, cover_window)
-        .await?;
+    let digest = writer.write_runner_state(cursor, &frame, &prefix).await?;
     journal
         .covered(&export.cut, &session, &digest)
         .map_err(store_error)?;
@@ -733,7 +729,6 @@ impl Task {
             door: self.writer.door.clone(),
             cursors,
         };
-        let cover_window = self.pacing.steady_window;
         self.covers.spawn(async move {
             let started = Instant::now();
             let mut cursor = cursor;
@@ -742,7 +737,7 @@ impl Task {
             let result = tokio::select! {
                 biased;
                 _ = waiter.closed() => None,
-                result = append_runner_state(&writer, &mut cursor, journal, export, cover_window) => Some(result),
+                result = append_runner_state(&writer, &mut cursor, journal, export) => Some(result),
             };
             if let Some(result) = result {
                 let _ = waiter.send(result);
@@ -1030,6 +1025,10 @@ impl Task {
     /// The bytes this stream may admit now: its own window less what it is ahead of the
     /// cloud, and the total window less what every stream of its kind is ahead.
     fn room(&self, key: &str) -> u64 {
+        // A move waits for the end of the stream, not for its upload.
+        if self.move_covers.contains_key(key) {
+            return u64::MAX;
+        }
         let stream = &self.streams[key];
         let covered = stream.covered();
         let (window, total) = if covered {
@@ -1249,7 +1248,7 @@ impl Task {
             if !matches!(outcome, Outcome::Done | Outcome::Waiting) {
                 return self.settle(key, outcome);
             }
-            retention_waiting = outcome == Outcome::Waiting;
+            retention_waiting = outcome == Outcome::Waiting && !self.move_covers.contains_key(key);
         }
         let mut room = self.room(key);
         if room == 0 || retention_waiting {
@@ -1272,9 +1271,6 @@ impl Task {
             }
             room = self.room(key);
             if room == 0 {
-                if self.move_covers.contains_key(key) && cursor.cloud < cursor.end {
-                    self.start_cover(key, false, false);
-                }
                 return false;
             }
         }
@@ -1328,8 +1324,8 @@ impl Task {
         let finish_fill = self.first_fill_pending(&cursor) && caught_up && cursor.partial.is_none();
         let should_cover = final_cover
             || finish_fill
-            || (!stream.covered() && caught_up)
-            || ((!stream.covered() || moving) && self.room(key) == 0 && cursor.cloud < cursor.end);
+            || (!stream.covered()
+                && (caught_up || (self.room(key) == 0 && cursor.cloud < cursor.end)));
         if stream.stopped.is_none() && !stream.covering && should_cover {
             self.start_cover(key, final_cover, finish_fill);
         }
@@ -1442,10 +1438,7 @@ impl Task {
             cursors: self.cursors.clone(),
         };
         let key = key.to_owned();
-        let container = self
-            .move_covers
-            .contains_key(&key)
-            .then(|| move_container(&key));
+        let container = final_cover.then(|| move_container(&key));
         let waiters = if final_cover {
             self.move_covers.remove(&key).unwrap_or_default()
         } else {
@@ -1456,7 +1449,11 @@ impl Task {
         } else {
             None
         };
-        let bytes = cursor.end.saturating_sub(cursor.cloud);
+        // Only an upload tells anything about its rate.
+        let bytes = match final_cover {
+            true => 0,
+            false => cursor.end.saturating_sub(cursor.cloud),
+        };
         self.covers.spawn(async move {
             let started = Instant::now();
             let mut cursor = cursor;
@@ -1466,7 +1463,10 @@ impl Task {
                     "the stream cursor names a different Engram container",
                 ))
             } else {
-                writer.cover(&mut cursor, container.is_some()).await
+                match &container {
+                    Some(_) => writer.poll(&mut cursor).await,
+                    None => writer.cover(&mut cursor).await,
+                }
             };
             let outcome = if finish_fill && outcome == Outcome::Done {
                 if cursor.cloud < cursor.end {
@@ -1488,7 +1488,7 @@ impl Task {
             };
             if !waiters.is_empty() {
                 let mut covered = match &outcome {
-                    Outcome::Done if cursor.cloud >= cursor.end => {
+                    Outcome::Done => {
                         writer
                             .door
                             .digest(
@@ -1503,7 +1503,7 @@ impl Task {
                     Outcome::Stop { code, message } => Err(DoorError::new(code, message.clone())),
                     _ => Err(DoorError::new(
                         "unavailable",
-                        "Engram did not cover the requested stream end",
+                        "Engram doesn't hold the requested stream end",
                     )),
                 };
                 if let Some(version) =

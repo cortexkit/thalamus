@@ -406,23 +406,13 @@ impl<T: Transport + ?Sized> Writer<T> {
     }
 
     /// Wait for Engram's cloud to hold everything admitted, once, at the end of a first
-    /// fill: the stream then paces with the steady window.
-    pub(crate) async fn cover(&self, cursor: &mut Cursor, for_move: bool) -> Outcome {
+    /// fill: the stream then paces with the steady window. A move never waits here. Engram
+    /// hands a sealed stream to the other computer itself, with or without a cloud copy, so
+    /// [`Self::poll`] is all a move needs.
+    pub(crate) async fn cover(&self, cursor: &mut Cursor) -> Outcome {
         match self.door.cover(&cursor.container).await {
             Ok(offsets) => {
-                if for_move && !offsets.cloud_backup {
-                    return Outcome::Retry(DoorError::new(
-                        "unavailable",
-                        "Engram is not backing up this stream to the cloud",
-                    ));
-                }
                 let outcome = self.observed(cursor, offsets).await;
-                if outcome == Outcome::Done && for_move && offsets.cloud_offset < cursor.end {
-                    return Outcome::Retry(DoorError::new(
-                        "unavailable",
-                        "Engram did not cover the requested stream end in the cloud",
-                    ));
-                }
                 if outcome == Outcome::Done && !cursor.covered {
                     let mut next = cursor.clone();
                     next.covered = true;

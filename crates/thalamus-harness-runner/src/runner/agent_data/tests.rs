@@ -1667,11 +1667,11 @@ async fn prepare_refuses_active_run_and_queued_send_without_freezing() {
 }
 
 #[tokio::test]
-async fn refused_cover_reopens_but_a_lost_reply_keeps_the_pending_freeze() {
+async fn a_refused_end_check_reopens_but_a_lost_reply_keeps_the_pending_freeze() {
     let (mut f, binding, reference) = idle_export().await;
     let door = Arc::new(StandInDoor::new());
     let producer = stream(&f, &door, &reference).await;
-    door.refuse_next("session.cover", "unavailable", json!({}));
+    door.refuse_next("session.offsets", "unavailable", json!({}));
     let refusal = cut(&f.runner, "prepare", &reference).await.unwrap_err();
     assert_eq!(refusal.code.as_str(), "unavailable");
     assert!(!f.runner.store.cuts.gate.has_freezes());
@@ -1680,7 +1680,7 @@ async fn refused_cover_reopens_but_a_lost_reply_keeps_the_pending_freeze() {
         json!({"step":"none"})
     );
 
-    door.stall("session.cover");
+    door.stall("session.offsets");
     let runner = f.runner.clone();
     let req = request("prepare", std::slice::from_ref(&reference));
     let work = tokio::spawn(async move { runner.agent_data(req).await });
@@ -1700,10 +1700,41 @@ async fn refused_cover_reopens_but_a_lost_reply_keeps_the_pending_freeze() {
         cut(&f.runner, "status", &reference).await.unwrap(),
         json!({"step":"none"})
     );
-    door.release("session.cover");
+    door.release("session.offsets");
     let _producer = stream(&f, &door, &reference).await;
     assert_eq!(
         cut(&f.runner, "prepare", &reference).await.unwrap()["items"][0]["frozen"],
         true
     );
+}
+
+/// Engram hands a sealed stream to the other computer itself. So a move waits neither for a
+/// cloud copy that lags behind nor, on a computer without cloud backup, for one that never
+/// comes: not the first time, and not when the agent leaves again later.
+#[tokio::test]
+async fn a_move_waits_for_no_cloud_copy() {
+    for backup in [true, false] {
+        let (f, _, reference) = idle_export().await;
+        let door = Arc::new(match backup {
+            true => StandInDoor::new(),
+            false => StandInDoor::without_backup(),
+        });
+        let _producer = stream(&f, &door, &reference).await;
+        let covers = door.calls("session.cover");
+        for turn in 0..3 {
+            let params = json!({"cutId": format!("{:032x}", turn + 1), "refs": [reference]});
+            let ask = |op| f.runner.agent_data(Request::decode(op, &params).unwrap());
+            let prepared = ask("agent_data.prepare").await;
+            let prepared: PrepareReply = serde_json::from_value(prepared.unwrap()).unwrap();
+            let end = prepared.items[0].end_offset;
+            let engram = Door::new(door.clone() as Arc<dyn agent_streams::door::Transport>);
+            let offsets = engram.offsets(&reference.r#ref).await.unwrap();
+            assert_eq!(offsets.durable_offset, end, "backup {backup}, move {turn}");
+            assert!(offsets.cloud_offset < end, "backup {backup}, move {turn}");
+            let exported = ask("agent_data.export").await.unwrap();
+            assert_eq!(exported["items"][0]["endOffset"], end);
+            ask("agent_data.abort").await.unwrap();
+        }
+        assert_eq!(door.calls("session.cover"), covers, "backup {backup}");
+    }
 }

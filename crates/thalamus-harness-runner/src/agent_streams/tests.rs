@@ -416,6 +416,45 @@ async fn prepare_refuses_to_seal_a_missing_file_for_pi_and_claude_code() {
     }
 }
 
+/// Bytes waiting for their upload hold back a backup, never a move.
+#[tokio::test]
+async fn a_move_takes_the_whole_tail_while_the_cloud_copy_stands_still() {
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head(MOVE_HEAD, "head.jsonl", 1);
+    append(&path, &[r#"{"already_streamed":1}"#]);
+    let windows = Pacing {
+        steady_window: 1_000,
+        steady_total: 1_500,
+        pass_budget: 300,
+        ..pacing()
+    };
+    let window = windows.steady_window;
+    let naming = ContainerNaming::SessionRef;
+    let mut driver = rig.driver_with_naming(rig.door.clone(), windows, false, naming);
+    driver.settle().await;
+    let covers = rig.door.calls("session.cover");
+
+    let line = "x".repeat(99);
+    for _ in 0..100 {
+        append(&path, &[&line]);
+    }
+    driver.settle().await;
+    let held = driver.cursor(MOVE_HEAD).unwrap();
+    assert!(
+        held.end < 100 * 100,
+        "the backup didn't wait for its upload"
+    );
+
+    let head = rig.heads.0.lock().unwrap()[0].clone();
+    let proof = driver.request_cover(head);
+    driver.settle().await;
+    let proof = proof.await.unwrap().unwrap();
+    let cursor = driver.cursor(MOVE_HEAD).unwrap();
+    assert_eq!(proof.end, cursor.end);
+    assert!(cursor.end - cursor.cloud > 5 * window);
+    assert_eq!(rig.door.calls("session.cover"), covers);
+}
+
 enum WatchEvent {
     Notices(Vec<Offsets>),
     End(&'static str),

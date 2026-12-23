@@ -643,8 +643,8 @@ impl Runner {
         })?
     }
 
-    /// Append the frozen runner snapshot after `base`, the stream end the harness cover
-    /// just reached. Without `base`, only resume or confirm a frame this cut already
+    /// Append the frozen runner snapshot after `base`, the stream end that the
+    /// harness history just reached. Without `base`, only resume or confirm a frame this cut already
     /// journaled: the cursor and Engram's digest show how much of it is written, so a
     /// retry never appends it twice.
     async fn write_move_state(
@@ -713,7 +713,8 @@ impl Runner {
         })
     }
 
-    /// Cover each frozen head's harness history, then append its frozen runner state.
+    /// Bring each frozen head's stream to the end of its harness history, then append its
+    /// frozen runner state.
     /// The returned end and digest include that state, so a cut Entorhinal seals at
     /// prepare's values carries it to the receiver.
     async fn seal_move_sessions(
@@ -732,7 +733,7 @@ impl Runner {
                         data::unavailable("the agent-stream producer is not running")
                     })?;
                     // An earlier attempt at this prepare already started the frame. The
-                    // stream stays suspended behind it, so no harness cover can run; the
+                    // stream stays suspended behind it, so no harness history can follow; the
                     // frame itself is resumed or confirmed from the journal.
                     let started = journal
                         .prefix(cut, &key)
