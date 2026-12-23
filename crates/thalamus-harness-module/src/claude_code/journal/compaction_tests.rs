@@ -293,6 +293,36 @@ fn the_history_is_named_alike_read_whole_or_line_by_line_and_after_a_resume() {
     assert_eq!(mids(&resumed.entries(false).unwrap()), expected);
 }
 
+/// A repeat of an earlier message has the time of the request that first carried it, not the
+/// time of the message it repeats, on both sides of a marker.
+#[test]
+fn a_repeated_message_has_its_own_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut file = SessionFile::default();
+    let (go, done) = (user(json!("go on")), assistant(&[text("Done.")]));
+    let next = user(json!("and now?"));
+    for message in [&go, &done, &next] {
+        file.blob(message);
+    }
+    file.request("r1", None, 0, &[&go]); // second 1
+    file.request("r2", Some("r1"), 1, &[&done, &next]); // second 2
+    file.request("r3", Some("r2"), 3, &[&done, &go]); // second 3
+                                                      // The same history, sent again as a whole, keeps its times.
+    file.request("r4", None, 0, &[&go, &done, &next, &done, &go]); // second 4
+    let times = |journal: &Journal| -> Vec<u64> {
+        let rows = journal.transcript(true, None).unwrap().unwrap();
+        rows.iter()
+            .filter(|row| row["type"] == "message")
+            .map(|row| row["time"]["created"].as_u64().unwrap() / 1_000 % 60)
+            .collect()
+    };
+    assert_eq!(times(&file.journal(&dir)), [1, 2, 2, 3, 3]);
+
+    file.compact("b1", MARKER); // seconds 5 to 9
+    file.request("r5", None, 0, &[&go, &done]); // second 10
+    assert_eq!(times(&file.journal(&dir)), [1, 2, 2, 3, 3, 10, 10]);
+}
+
 /// The compaction's transcript: one row per message, with its served body and time (and
 /// an answer's usage), and the marker's row where the marker stands, which names the
 /// marker Claude Code wrote. A read after a message starts after it.

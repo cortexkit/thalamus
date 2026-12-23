@@ -245,6 +245,11 @@ impl Journal {
                 self.moved_pieces.len(),
             ),
             ("carried_at", table(&self.carried_at), self.carried_at.len()),
+            (
+                "repeat_carried_at",
+                table(&self.repeat_carried_at),
+                self.repeat_carried_at.len(),
+            ),
             ("part_ids", table(&self.part_ids), self.part_ids.len()),
             ("unhanded", self.unhanded.owned(), self.unhanded.len()),
         ];

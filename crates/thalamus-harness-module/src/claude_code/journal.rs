@@ -589,6 +589,9 @@ pub struct Journal {
     moved_pieces: HashMap<Hash, Vec<Piece>>,
     /// When a request first carried each message, in Unix milliseconds.
     carried_at: HashMap<Hash, u64>,
+    /// When a request first carried each repeat of an identical earlier message, by the
+    /// repeat's own id ([`repeat_id`]): [`Self::carried_at`] has only the first one's time.
+    repeat_carried_at: HashMap<String, u64>,
     /// The part id of each block of a message as served, by the message's hash, kept once
     /// read ([`Self::known`]).
     part_ids: HashMap<Hash, Vec<Option<String>>>,
@@ -980,6 +983,7 @@ impl Journal {
             moved_after_border: false,
             moved_pieces: HashMap::new(),
             carried_at: HashMap::new(),
+            repeat_carried_at: HashMap::new(),
             part_ids: HashMap::new(),
             marker_read: Default::default(),
             #[cfg(test)]
@@ -1348,6 +1352,13 @@ impl Journal {
                     self.segment_mids(&shown, self.reply_ids.get(id).map(String::as_str));
                 let kept = self.shown_before(path, self.boundaries.len(), kept);
                 self.latest_mids[..kept].clone_from_slice(&previous[..kept]);
+                let carried = self.requests.last().and_then(|last| last.started_at_ms);
+                for at in kept..shown.len() {
+                    let hash_mid = self.history_mid(self.boundaries.len(), &shown, at);
+                    if let (true, Some(at)) = (hash_mid.contains('.'), carried) {
+                        self.repeat_carried_at.entry(hash_mid).or_insert(at);
+                    }
+                }
             }
             return;
         }
@@ -1401,12 +1412,16 @@ impl Journal {
             *remaining.entry(hash).or_default() += 1;
         }
         let exclude = self.reply_ids.get(id).map(String::as_str);
+        let carried = self.requests.last().and_then(|last| last.started_at_ms);
         for hash in suffix() {
             let occurrence = self.settled_count(&hash) + self.open_index.count(&hash);
             let unseen = remaining.get_mut(&hash).unwrap();
             let total = occurrence + *unseen;
             *unseen -= 1;
             let hash_mid = repeat_id(&hash, occurrence);
+            if let (true, Some(at)) = (occurrence > 0, carried) {
+                self.repeat_carried_at.entry(hash_mid.clone()).or_insert(at);
+            }
             let mid = self
                 .assistant_mid(&hash, occurrence, total, exclude)
                 .unwrap_or(&hash_mid)
@@ -1878,7 +1893,14 @@ impl Journal {
             return;
         };
         let index = &mut self.settled_index;
+        let newest = self.requests.last().and_then(|last| last.started_at_ms);
         for entry in segment {
+            // A reply that no request carried before the boundary answered the newest one.
+            if let (true, Some(at)) = (entry.hash_mid.contains('.'), newest) {
+                self.repeat_carried_at
+                    .entry(entry.hash_mid.clone())
+                    .or_insert(at);
+            }
             let at = settled.len();
             let repeated = match index.at.entry(entry.mid.clone()) {
                 std::collections::hash_map::Entry::Occupied(_) => true,
@@ -2822,7 +2844,16 @@ impl Journal {
                 }
             }
         }
-        let created = created.or_else(|| self.carried(&hash));
+        let created = created.or_else(|| {
+            if entry.hash_mid.contains('.') {
+                // A repeat that no request carried yet answers the newest request.
+                let newest = || self.requests.last()?.started_at_ms;
+                let own = self.repeat_carried_at.get(&entry.hash_mid).copied();
+                own.or_else(newest)
+            } else {
+                self.carried(&hash)
+            }
+        });
         let mut row = transcript_message(&entry.mid, &entry.role, &message, created);
         if let Some((model, usage)) = assistant {
             row["model"] = model;

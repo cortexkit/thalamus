@@ -1,6 +1,6 @@
 # Third-Party Harnesses
 
-Third-Party Harnesses lets CortexKit run agent sessions inside coding harnesses that CortexKit does not own: OpenCode 2, Pi, Claude Code and Antigravity. CortexKit decides what each session sees (its system text, tools, model and context management), and the harness runs the model loop. The module itself is a program called Thalamus, which runs under the CortexKit daemon as the module `thalamus-harness`.
+Third-Party Harnesses lets CortexKit run agent sessions inside coding harnesses that CortexKit does not own: OpenCode 2, Pi, Claude Code and Antigravity. CortexKit decides what each session sees (its system text, tools, model and context management), and the harness runs the model loop. The module itself is a program called Thalamus, which runs under the CortexKit service as the module `thalamus-harness`.
 
 ## What it does
 
@@ -61,7 +61,7 @@ Remove the setting to go back to automatic selection.
 
 ### Keep hosts running across restarts
 
-With `carry_containment` on (the default), a module restart can leave the OpenCode 2 servers and hosted Pi processes running, with their turns in flight, for the next instance to take over. The daemon must also be configured to keep them, in its own settings for the module in `subc.jsonc`, and the next build must be able to take over every running host. Claude Code sessions always stop on a restart; a run cut that way resumes its cut step when the module is back.
+With `carry_containment` on (the default), a module restart can leave the OpenCode 2 servers and hosted Pi processes running, with their turns in flight, for the next instance to take over. The CortexKit service must also be configured to keep them, in its own settings for the module in `subc.jsonc`, and the next build must be able to take over every running host. Claude Code sessions always stop on a restart; a run cut that way resumes its cut step when the module is back.
 
 ### List a Pi head
 
@@ -124,15 +124,15 @@ When running the offline agent tests with a build other than 1.6.1, set `THALAMU
 
 ### Linux, macOS and Windows
 
-All four harnesses run on Linux, macOS and Windows, but the published releases don't include Windows builds yet: on Windows, `ck setup` reports the release as incomplete. On Linux and macOS the module can also reconnect to an upgraded daemon in place, keeping its hosts and sessions, unless its settings changed.
+All four harnesses run on Linux, macOS and Windows. On Linux and macOS the module can also reconnect to an upgraded CortexKit service in place, keeping its hosts and sessions, unless its settings changed.
 
 On Windows, the module keeps each harness process and everything it starts in a Windows Job Object, so closing the job ends them even if the module exits. Claude Code runs as its native Windows executable, and OpenCode 2 as its Windows build. Pi runs through `node.exe` and Pi's npm package (`dist\bundle\cli.js`), and needs Node 22.19 or newer for Pi 1.11.0. The vault connection the harnesses use is a named pipe on Windows instead of a socket.
 
 ## Security
 
-The module runs on one computer, as the user who runs the CortexKit daemon, and handles that user's conversations. It is not a sandbox against a compromised account: protect the daemon, the module, its data folders and your user account as one trust boundary.
+The module runs on one computer, as the user who runs the CortexKit service, and handles that user's conversations. It is not a sandbox against a compromised account: protect the CortexKit service, the module, its data folders and your user account as one trust boundary.
 
-**What it can reach.** The module reads provider credentials from the Credential Vault under its own identity. OpenCode 2 and Pi auth plugins get their accounts through a relay in the module, over a socket only your user can open, and each server or Pi process gets its own token limited to the plugins configured for it. The Claude Code gateway leases a credential just before each request, keeps it in memory for at most 60 seconds, and sends it upstream in place of Claude Code's own key. Every endpoint the module and its hosts open listens only on `127.0.0.1` and needs a token of its own, because any local process can connect to a loopback address. The module calls tool providers, routing and the compaction provider under the identity the daemon vouches for, so another program can't call them in its name.
+**What it can reach.** The module reads provider credentials from the Credential Vault under its own identity. OpenCode 2 and Pi auth plugins get their accounts through a relay in the module, over a socket only your user can open, and each server or Pi process gets its own token limited to the plugins configured for it. The Claude Code gateway leases a credential just before each request, keeps it in memory for at most 60 seconds, and sends it upstream in place of Claude Code's own key. Every endpoint the module and its hosts open listens only on `127.0.0.1` and needs a token of its own, because any local process can connect to a loopback address. The module calls tool providers, routing and the compaction provider under the identity the CortexKit service vouches for, so another program can't call them in its name.
 
 **What it stores, and where.** Settings are in `<config home>/cortexkit/thalamus-harness.jsonc`. Everything else is in the module's data folder, by default `<data home>/cortexkit/thalamus-harness/`, where `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share` when that is unset. The stores are owner-only. Conversation content lives in the harnesses' own stores: the OpenCode 2 databases under `opencode2-server/` and `opencode2-worker-server/`, each Pi head's session journal, each Claude Code session's journal under `claude-code/sessions/`, and each Antigravity chat's folder under `antigravity/`, which holds the agent's database and the module's copy of the steps the agent later empties. The module's own store keeps message indexes and digests, uploads, compaction views (which include summaries of the conversation), published event bodies, and message bodies Pi reported before its journal held them. A separate payer store records who paid for each model request. Keep all of these out of diagnostic bundles, along with OpenCode's private data folder, where its own sign-in methods can save login state.
 
@@ -142,7 +142,7 @@ Host logs in `holders/` have the module's launch secrets masked, but other crede
 
 **Known limits.**
 
-- Any process running as your user can read the module's owner-only files and, where the system allows, the memory of the module, its harnesses and Claude Code, including tokens and any credential held at that moment. It cannot act as the module towards the daemon just by claiming its name.
+- Any process running as your user can read the module's owner-only files and, where the system allows, the memory of the module, its harnesses and Claude Code, including tokens and any credential held at that moment. It cannot act as the module towards the CortexKit service just by claiming its name.
 - An auth plugin can act for every session on its own OpenCode 2 server, and can read the credentials the vault allows any other plugin on the same launch's list to read.
 - On Windows, a plugin can't check who owns the vault relay's pipe before sending its token, so a local user who learns the pipe name may be able to impersonate the relay while it is down.
 - A company gateway reached over plain HTTP gets its credential in clear text. The module allows plain HTTP only to a loopback address; run such a proxy as the same user.
@@ -162,7 +162,7 @@ Keep hosts across restarts. Lets OpenCode 2 servers and hosted Pi processes keep
 
 Default: `true`. Valid values: `true` or `false`.
 
-Hosts are kept only when the daemon's own setting for the module in `subc.jsonc` also allows it and the next build can take over every running host. Claude Code sessions always stop on a restart. Set it to `false` when a restart should stop every host; a run cut that way can still resume its cut step on the next start. The module's health report shows the value it read at start. Takes effect at module restart.
+Hosts are kept only when the CortexKit service's own setting for the module in `subc.jsonc` also allows it and the next build can take over every running host. Claude Code sessions always stop on a restart. Set it to `false` when a restart should stop every host; a run cut that way can still resume its cut step on the next start. The module's health report shows the value it read at start. Takes effect at module restart.
 
 ### `/payer`
 
@@ -354,7 +354,7 @@ The module has no `ck doctor` checks of its own. `ck doctor` still checks that i
 
 ### What the health report checks
 
-The module reports its health as `Ok` or `Degraded`, and keeps answering either way. The report has a component for each part it checks: among them its store and the store's writer lease, its settings, migrations, the daemon features it needs, the message bus, host readiness, the vault relay, OpenCode 2 sign-ins, sessions that keep failing to take a model step, and moved sessions. A degraded report names the reason; for a settings problem it names the file, the setting's JSON pointer and the problem, never the value.
+The module reports its health as `Ok` or `Degraded`, and keeps answering either way. The report has a component for each part it checks: among them its store and the store's writer lease, its settings, migrations, the CortexKit service features it needs, the message bus, host readiness, the vault relay, OpenCode 2 sign-ins, sessions that keep failing to take a model step, and moved sessions. A degraded report names the reason; for a settings problem it names the file, the setting's JSON pointer and the problem, never the value.
 
 ### The module starts no harness
 
