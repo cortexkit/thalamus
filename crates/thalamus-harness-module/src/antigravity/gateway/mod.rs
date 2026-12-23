@@ -19,9 +19,11 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
+pub(crate) mod fork;
 mod forward;
 mod generate;
 pub mod history;
+mod kept;
 mod native;
 pub mod native_forward;
 mod payer;
@@ -35,7 +37,7 @@ pub mod tools;
 #[cfg(test)]
 pub(super) mod tests;
 
-pub use forward::{Forward, ForwardCall, SyntheticForward};
+pub use forward::{ForkCall, Forward, ForwardCall, SyntheticForward};
 pub use history::{HistoryRender, Step as HistoryStep};
 pub use request::{IdentityRender, ModelRequest, Render, RequestClass};
 pub use services::{
@@ -89,6 +91,7 @@ pub struct GatewayHandle {
     address: SocketAddr,
     sessions: SessionTable,
     listener: JoinHandle<()>,
+    forks: Arc<fork::ForkLane>,
 }
 
 struct Registration {
@@ -101,6 +104,11 @@ struct Registration {
 }
 
 impl GatewayHandle {
+    /// What the gateway keeps for forks, and how it sends a fork's request.
+    pub(crate) fn forks(&self) -> &Arc<fork::ForkLane> {
+        &self.forks
+    }
+
     pub fn url(&self) -> String {
         format!("http://{}", self.address)
     }
@@ -162,18 +170,22 @@ pub async fn start(deps: GatewayDeps) -> Result<GatewayHandle, Error> {
     let state = Arc::new(State {
         deps,
         sessions: sessions.clone(),
+        kept: kept::Kept::default(),
     });
+    let forks = Arc::new(fork::ForkLane::new(state.clone()));
     let listener = tokio::spawn(accept(tcp, state));
     Ok(GatewayHandle {
         address,
         sessions,
         listener,
+        forks,
     })
 }
 
 struct State {
     deps: GatewayDeps,
     sessions: SessionTable,
+    kept: kept::Kept,
 }
 
 async fn accept(tcp: TcpListener, state: Arc<State>) {

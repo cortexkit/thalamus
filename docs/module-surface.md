@@ -175,7 +175,7 @@ settings are approved.
 | `carry_containment` | Keep eligible held hosts across a module restart. | `true` |
 | `payer.declare` | Session declarations, from `claude_code`, `opencode`, `pi`, without repeats. | `["claude_code", "opencode", "pi"]` |
 | `opencode2.enabled`, `pi.enabled`, `claude_code.enabled` | Allow the module to run the host when it is installed. | `true` |
-| `opencode2.fork_tools`, `pi.fork_tools`, `claude_code.fork_tools` | Expose the host's fork tools. | `true` |
+| `opencode2.fork_tools`, `pi.fork_tools`, `claude_code.fork_tools`, `antigravity.fork_tools` | Expose the host's fork tools. | `true` |
 | `opencode2.worker_server` | Place eligible new worker sessions on a separate OpenCode 2 server. | `false` |
 | `opencode2.drain_max_minutes`, `pi.drain_max_minutes` | Minutes to drain a host before replacing it (integer from 0 through 60). | `10` |
 | `pi.sessions_max` | Maximum number of on-demand Pi processes (positive integer). Listed heads do not count. At the limit the supervisor parks the longest-idle eligible process, or refuses the new start as retryable when none can be parked. | `6` |

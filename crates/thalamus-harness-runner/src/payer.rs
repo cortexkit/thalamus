@@ -255,8 +255,8 @@ impl Payer {
     }
 
     /// A fork keeps its parent's owner, but has its own transcript identity. Only a
-    /// declared parent can opt its child into Astrocyte's wait for payer rows. A Pi or
-    /// Claude Code fork's session has no transcript at all, only the payer rows of its
+    /// declared parent can opt its child into Astrocyte's wait for payer rows. A Pi, Claude
+    /// Code or Antigravity fork's session has no transcript at all, only the payer rows of its
     /// answers. Astrocyte learns whose work those rows are (the head's owner) only from the
     /// session's declaration, so it is declared whenever its head is known here.
     pub fn observe_fork(&self, fork: &crate::runner::fork::ForkRecord) {
@@ -265,6 +265,8 @@ impl Payer {
             "pi"
         } else if crate::runner::fork::claude_code::is_fork_session(&fork.child) {
             CLAUDE_CODE
+        } else if crate::runner::fork::antigravity::is_fork_session(&fork.child) {
+            ANTIGRAVITY
         } else {
             "opencode"
         };

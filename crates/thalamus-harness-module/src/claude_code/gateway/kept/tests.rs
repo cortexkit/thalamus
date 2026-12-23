@@ -1,4 +1,5 @@
 use super::*;
+use crate::claude_code::gateway::GatewaySessions;
 use crate::claude_code::gateway::{AdmittedRun, HostedSession, RenderPlan};
 use crate::routing::Admission;
 use serde_json::json;
@@ -100,7 +101,7 @@ fn a_session_keeps_its_last_eight_requests_and_a_base_is_the_newest_by_then() {
     let kept = Kept::default();
     let sessions = hosting(&["s"]);
     for at in 1..=10 {
-        kept.keep(&sessions, "s", request(at * 100));
+        kept.keep(|kept| sessions.hosts(kept), "s", request(at * 100));
     }
     assert_eq!(
         kept.sent_at("s"),
@@ -133,10 +134,10 @@ fn a_kept_request_holds_no_credential() {
 fn a_session_no_longer_hosted_loses_its_requests() {
     let kept = Kept::default();
     let sessions = hosting(&["a", "b"]);
-    kept.keep(&sessions, "a", request(1));
-    kept.keep(&sessions, "b", request(2));
+    kept.keep(|kept| sessions.hosts(kept), "a", request(1));
+    kept.keep(|kept| sessions.hosts(kept), "b", request(2));
     sessions.0.lock().unwrap().retain(|s| s != "a");
-    kept.keep(&sessions, "b", request(3));
+    kept.keep(|kept| sessions.hosts(kept), "b", request(3));
     assert!(kept.sent_at("a").is_empty());
     assert_eq!(kept.sent_at("b"), [2, 3]);
     kept.forget("b");
@@ -151,10 +152,10 @@ fn an_idle_session_keeps_only_its_newest_request() {
     let kept = Kept::default();
     let sessions = hosting(&["idle", "recent", "busy"]);
     for at in 1..=3 {
-        kept.keep(&sessions, "idle", request(at));
-        kept.keep(&sessions, "recent", request(hour + at));
+        kept.keep(|kept| sessions.hosts(kept), "idle", request(at));
+        kept.keep(|kept| sessions.hosts(kept), "recent", request(hour + at));
     }
-    kept.keep(&sessions, "busy", request(hour + 10));
+    kept.keep(|kept| sessions.hosts(kept), "busy", request(hour + 10));
     assert_eq!(kept.sent_at("idle"), [3]);
     assert_eq!(kept.sent_at("recent"), [hour + 1, hour + 2, hour + 3]);
     assert_eq!(kept.base("idle", 2 * hour).unwrap().sent_at_ms, 3);

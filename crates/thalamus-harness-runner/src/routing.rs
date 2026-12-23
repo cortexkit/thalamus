@@ -4178,36 +4178,128 @@ impl Relay {
         self.finish_fork_admission(module, admission_id, run_id, true);
     }
 
+    /// The provider's word on the account a fork attempt was sent on, under that attempt's
+    /// own admission. It is never a report of the head's session: such a report is dropped
+    /// once the head's run has ended, and would otherwise change what the head's run is
+    /// waiting for or how it ends.
+    pub(crate) fn fork_observe(
+        &self,
+        module: &str,
+        admission_id: &str,
+        run_id: &str,
+        step: u64,
+        event: ForkAccountEvent,
+    ) {
+        let _order = self.order();
+        let (kind, fields, answered) = match event {
+            ForkAccountEvent::Exhausted {
+                limit_window,
+                pool,
+                resets_at_ms,
+            } => {
+                let mut fields = json!({});
+                if let Some(window) = limit_window {
+                    fields["limit_window"] = json!(window);
+                }
+                if let Some(pool) = pool {
+                    fields["pool"] = json!(pool);
+                }
+                if let Some(at_ms) = resets_at_ms {
+                    fields["resets_at_ms"] = json!(at_ms);
+                    fields["resets_at_source"] = json!(ResetSource::Body.as_str());
+                }
+                ("account_limit_exhausted", fields, false)
+            }
+            ForkAccountEvent::Backoff {
+                account_id,
+                credential_id,
+                retry_at_ms,
+            } => {
+                let understood = self.provider.capabilities(module).is_some_and(|names| {
+                    names.contains(cortexkit_role_routing::capabilities::OBSERVE_BACKOFF)
+                });
+                if !understood {
+                    return;
+                }
+                (
+                    "transient_backoff",
+                    json!({"run_id": run_id, "served_account_id": account_id,
+                        "credential_id": credential_id, "retry_at_ms": retry_at_ms}),
+                    true,
+                )
+            }
+            ForkAccountEvent::SignedOut => ("signed_out", json!({}), true),
+        };
+        tracing::info!(target: "routing", admission_id, kind,
+            "a fork's request says something of its account; routing is told");
+        self.store_starts();
+        self.persist_observation(
+            &fork_admission(module, admission_id, run_id),
+            &step.to_string(),
+            kind,
+            fields,
+            answered,
+            admissions::Change::None,
+        );
+        // Only a run's own release reads these marks.
+        self.limited
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(admission_id);
+    }
+
     fn finish_fork_admission(&self, module: &str, admission_id: &str, run_id: &str, unused: bool) {
         let _order = self.order();
-        let admitted = Admitted {
-            gateway_attempt: None,
-            id: admission_id.to_owned(),
-            chosen_at: 0,
-            used: false,
-            model_retirement: Default::default(),
-            side: false,
-            head_turn: false,
-            account: Choice {
-                account_id: String::new(),
-                credential_id: String::new(),
-                method: None,
-                provider: None,
-            },
-            decision_id: None,
-            run: run_id.to_owned(),
-            session: None,
-            provider: String::new(),
-            model: String::new(),
-            module: module.to_owned(),
-            origin: None,
-        };
+        let admitted = fork_admission(module, admission_id, run_id);
         self.store_starts();
         if unused {
             self.observe_unused(&admitted);
         } else {
             self.observe(&admitted, "end", "run_finished", json!({"run_id": run_id}));
         }
+    }
+}
+
+/// What a provider's answer to a fork's request says of the account it went out on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForkAccountEvent {
+    Exhausted {
+        limit_window: Option<&'static str>,
+        pool: Option<String>,
+        resets_at_ms: Option<u64>,
+    },
+    Backoff {
+        account_id: String,
+        credential_id: String,
+        retry_at_ms: u64,
+    },
+    /// The provider suspended the login or wants it verified.
+    SignedOut,
+}
+
+/// A fork attempt's admission as an observation names it: nothing of it is kept here.
+fn fork_admission(module: &str, admission_id: &str, run_id: &str) -> Admitted {
+    Admitted {
+        gateway_attempt: None,
+        id: admission_id.to_owned(),
+        chosen_at: 0,
+        used: false,
+        model_retirement: Default::default(),
+        side: false,
+        head_turn: false,
+        account: Choice {
+            account_id: String::new(),
+            credential_id: String::new(),
+            method: None,
+            provider: None,
+        },
+        decision_id: None,
+        run: run_id.to_owned(),
+        session: None,
+        provider: String::new(),
+        model: String::new(),
+        module: module.to_owned(),
+        origin: None,
     }
 }
 

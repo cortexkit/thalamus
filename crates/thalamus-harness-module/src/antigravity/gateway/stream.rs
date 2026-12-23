@@ -168,11 +168,7 @@ pub(super) fn relay(
                 Ok(response) => response,
                 Err(error) => return Some((Err(error), None)),
             };
-            let finish = response["candidates"].as_array().is_some_and(|candidates| {
-                candidates
-                    .iter()
-                    .any(|candidate| candidate["finishReason"].is_string())
-            });
+            let finish = finishes(&response);
             let (sends, cut) = text.pass(&mut response, finish);
             observe(&response, finish || cut);
             if cut {
@@ -192,6 +188,30 @@ pub(super) fn relay(
         }
     });
     StreamBody::new(frames).boxed_unsync()
+}
+
+fn finishes(response: &Value) -> bool {
+    response["candidates"].as_array().is_some_and(|candidates| {
+        candidates
+            .iter()
+            .any(|candidate| candidate["finishReason"].is_string())
+    })
+}
+
+/// Read a reply to its end here instead of relaying it, showing `observe` each event.
+pub(super) async fn read(body: Body, mut observe: impl FnMut(&Value)) -> Result<(), BoxError> {
+    let mut lines = Lines {
+        body,
+        chunk: Bytes::new(),
+        line: Vec::new(),
+    };
+    loop {
+        let response = next_response(&mut lines).await?;
+        observe(&response);
+        if finishes(&response) {
+            return Ok(());
+        }
+    }
 }
 
 async fn next_response(lines: &mut Lines) -> Result<Value, BoxError> {

@@ -52,6 +52,9 @@ class StandIn(BaseHTTPRequestHandler):
                     results += 1
                     answers.add(part['functionResponse']['name'])
         is_title = system.startswith('You are a conversation title generator.')
+        # A fork's question comes without the agent's wrapper, after everything else.
+        last = content[-1].get('parts', [{}])[-1].get('text', '')
+        is_side = last.startswith('SIDE_QUESTION')
         echo = 'mcp_thalamus_echo'
         refusal = None
         if not is_title and 'ANTIGRAVITY_TOS_VIOLATION' in prompt:
@@ -120,6 +123,33 @@ class StandIn(BaseHTTPRequestHandler):
                 self.hold()
             if is_title:
                 self.send_part({'text': 'Synthetic title'}, True)
+            elif is_side:
+                self.send_part({'text': 'A side '}, False)
+                self.send_part({'text': 'answer.', 'thoughtSignature': 'YWd5U2lnU2lkZQ=='}, True)
+            elif 'ANTIGRAVITY_PIECES_PLAIN' in prompt:
+                self.send_part({'text': 'One '}, False)
+                self.send_part({'text': 'two.'}, True)
+            elif 'ANTIGRAVITY_PIECES_SIGNED' in prompt:
+                self.send_part({'text': 'Two words will do.', 'thought': True}, False)
+                self.send_part({'text': 'Three '}, False)
+                self.send_part({'text': 'four.'}, False)
+                self.send_part({'text': '', 'thoughtSignature': 'YWd5U2lnUGllY2U='}, True)
+            elif 'ANTIGRAVITY_PIECES_UNSIGNED' in prompt:
+                self.send_part({'text': 'Nobody signs this.', 'thought': True}, False)
+                self.send_part({'text': 'Five '}, False)
+                self.send_part({'text': 'six.'}, True)
+            elif 'ANTIGRAVITY_PIECES_BOTH' in prompt and echo not in answers:
+                self.send_part({'text': 'Words and a call.', 'thought': True}, False)
+                self.send_part({'text': 'Both '}, False)
+                self.send_part({'text': 'signed.', 'thoughtSignature': 'YWd5U2lnV29yZHM='}, False)
+                self.send_part({'functionCall': {'name': echo, 'args': {'text': 'pieces', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
+            elif 'ANTIGRAVITY_PIECES_CALL' in prompt and echo not in answers:
+                self.send_part({'text': 'A call will tell.', 'thought': True}, False)
+                self.send_part({'text': 'Before '}, False)
+                self.send_part({'text': 'the call. '}, False)
+                self.send_part({'functionCall': {'name': echo, 'args': {'text': 'pieces', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, False)
+                self.send_part({'text': 'After '}, False)
+                self.send_part({'text': 'the call.'}, True)
             elif 'ANTIGRAVITY-AFTER-MOVE' in prompt and 'NEWEST-SYNTHETIC-ANSWER' in str(content) and 'mcp_thalamus_knowhow' not in answers:
                 self.send_part({'functionCall': {'name': 'mcp_thalamus_knowhow', 'args': {'toolSummary': 'Read help'}}, 'thoughtSignature': 'YWd5U2lnRWNobw=='}, True)
             elif 'ANTIGRAVITY_SUBMIT' in prompt and submit not in answers:

@@ -9,27 +9,17 @@
 //! stamped with the time it was sent, and the reply streamed back for it is kept beside it,
 //! as its assembled content blocks and its `stop_reason`, once the stream ends.
 //!
-//! A session keeps its last [`KEPT`] requests, and only its newest once it has sent
-//! nothing for an hour. They stay while the session's process
-//! stops between turns, since the newest of them is still the head's newest request, and
-//! go once the module no longer hosts the session. This ring doesn't survive a module
-//! restart; a prepared fork saves its own base separately.
-use super::{credential::Account, GatewaySessions};
+//! A session keeps its last few requests in memory ([`crate::kept_requests`]). They stay
+//! while the session's process stops between turns, since the newest of them is still the
+//! head's newest request, and go once the module no longer hosts the session. They don't
+//! survive a module restart; a prepared fork saves its own base separately.
+use super::credential::Account;
 use crate::catalog_trust::Held;
+use crate::kept_requests::{Keepable, Ring};
 use bytes::Bytes;
 use hyper::HeaderMap;
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, Mutex},
-};
-
-/// How many requests a session keeps. A request is roughly 0.3 to 1 MB, so this bounds a
-/// head's kept requests at about 8 MB.
-pub(super) const KEPT: usize = 8;
-
-/// How long a session sends nothing before it keeps only its newest request.
-const IDLE_KEEPS_ONE_MS: u64 = 60 * 60 * 1_000;
+use std::{collections::BTreeMap, sync::Mutex};
 
 /// The headers of a kept request that are never kept: the launch secret Claude Code sends
 /// as its key. The fork's request goes out with its own credential in their place.
@@ -151,179 +141,18 @@ impl KeptRequest {
     }
 }
 
-/// Every hosted session's kept requests, oldest first.
-#[derive(Default)]
-pub(super) struct Kept {
-    sessions: Mutex<HashMap<String, VecDeque<Arc<Sent>>>>,
-}
-
-pub(super) struct Sent {
-    at_ms: u64,
-    headers: tokio::sync::watch::Sender<Headers>,
-}
-
-#[derive(Clone)]
-enum Headers {
-    Pending,
-    Kept(Arc<KeptRequest>),
-    Unavailable,
-}
-
-impl Sent {
-    pub(super) fn request(&self) -> Option<Arc<KeptRequest>> {
-        match &*self.headers.borrow() {
-            Headers::Kept(request) => Some(request.clone()),
-            _ => None,
-        }
+impl Keepable for KeptRequest {
+    fn sent_at_ms(&self) -> u64 {
+        self.sent_at_ms
     }
 
-    pub(super) async fn wait(&self) -> Option<Arc<KeptRequest>> {
-        let mut headers = self.headers.subscribe();
-        let ready = headers
-            .wait_for(|state| !matches!(state, Headers::Pending))
-            .await
-            .ok()?;
-        match &*ready {
-            Headers::Kept(request) => Some(request.clone()),
-            _ => None,
-        }
+    fn model(&self) -> &str {
+        &self.model
     }
 }
 
-pub(super) struct Sending(Arc<Sent>);
-
-impl Sending {
-    pub(super) fn keep(self, request: KeptRequest) -> Arc<KeptRequest> {
-        debug_assert_eq!(self.0.at_ms, request.sent_at_ms);
-        let request = Arc::new(request);
-        self.0.headers.send_replace(Headers::Kept(request.clone()));
-        request
-    }
-}
-
-impl Drop for Sending {
-    fn drop(&mut self) {
-        self.0.headers.send_if_modified(|state| {
-            if matches!(state, Headers::Pending) {
-                *state = Headers::Unavailable;
-                true
-            } else {
-                false
-            }
-        });
-    }
-}
-
-impl Kept {
-    /// Make the send visible before waiting for headers. A fork must wait for this send
-    /// rather than use an older request, even if this send eventually fails.
-    pub(super) fn sending(
-        &self,
-        sessions: &dyn GatewaySessions,
-        session_ref: &str,
-        at_ms: u64,
-    ) -> Sending {
-        let sent = Arc::new(Sent {
-            at_ms,
-            headers: tokio::sync::watch::Sender::new(Headers::Pending),
-        });
-        let mut kept = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        kept.retain(|kept, _| kept == session_ref || sessions.hosts(kept));
-        // A session that has sent nothing for an hour keeps only its newest request: a
-        // fork prepared from now on is based on that one, and an older one's prompt cache
-        // has expired anyway (an hour is the longest lifetime Anthropic offers).
-        for (other, ring) in kept.iter_mut() {
-            let idle = ring
-                .back()
-                .is_some_and(|newest| at_ms.saturating_sub(newest.at_ms) > IDLE_KEEPS_ONE_MS);
-            if other != session_ref && idle {
-                ring.drain(..ring.len() - 1);
-            }
-        }
-        let ring = kept.entry(session_ref.to_owned()).or_default();
-        ring.push_back(sent.clone());
-        while ring.len() > KEPT {
-            ring.pop_front();
-        }
-        Sending(sent)
-    }
-
-    #[cfg(test)]
-    pub(super) fn keep(
-        &self,
-        sessions: &dyn GatewaySessions,
-        session_ref: &str,
-        request: KeptRequest,
-    ) -> Arc<KeptRequest> {
-        self.sending(sessions, session_ref, request.sent_at_ms)
-            .keep(request)
-    }
-
-    /// The newest request session `session_ref` sent at or before `at_ms`, if it is still
-    /// kept. A session that has sent more than [`KEPT`] requests since then keeps none of
-    /// that moment, and never answers a newer one in its place.
-    pub(super) fn sent(&self, session_ref: &str, at_ms: u64) -> Option<Arc<Sent>> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(session_ref)?
-            .iter()
-            .rev()
-            .find(|request| request.at_ms <= at_ms)
-            .cloned()
-    }
-
-    /// Whether the newest request session `session_ref` sent is still waiting for the
-    /// provider's answer.
-    pub(super) fn in_flight(&self, session_ref: &str) -> bool {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(session_ref)
-            .and_then(VecDeque::back)
-            .is_some_and(|sent| matches!(&*sent.headers.borrow(), Headers::Pending))
-    }
-
-    #[cfg(test)]
-    pub(super) fn base(&self, session_ref: &str, at_ms: u64) -> Option<Arc<KeptRequest>> {
-        self.sent(session_ref, at_ms)?.request()
-    }
-
-    /// The model the newest kept request of session `session_ref` named.
-    pub(super) fn newest_model(&self, session_ref: &str) -> Option<String> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(session_ref)?
-            .iter()
-            .rev()
-            .find_map(|sent| sent.request())
-            .map(|request| request.model.clone())
-    }
-
-    /// Drop every request session `session_ref` sent.
-    pub(super) fn forget(&self, session_ref: &str) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(session_ref);
-    }
-
-    /// The send times of session `session_ref`'s kept requests, oldest first, for a test.
-    #[cfg(test)]
-    pub(super) fn sent_at(&self, session_ref: &str) -> Vec<u64> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(session_ref)
-            .map(|ring| {
-                ring.iter()
-                    .filter_map(|sent| sent.request().map(|request| request.sent_at_ms))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-}
+/// Every hosted session's kept requests.
+pub(super) type Kept = Ring<KeptRequest>;
 
 /// The token counts a reply reported in its `message_start` and `message_delta` usage.
 /// A count the provider didn't report is `None`, never 0.

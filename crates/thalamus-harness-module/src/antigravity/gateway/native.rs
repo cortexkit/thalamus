@@ -41,6 +41,14 @@ impl Conversation {
             cascade,
         }
     }
+
+    /// A fork of the session: in the session's conversation, on a trajectory of its own.
+    pub(super) fn for_fork(session_ref: &str, fork: &str) -> Self {
+        Self {
+            trajectory: derived_uuid("trajectory", fork),
+            ..Self::for_session(session_ref)
+        }
+    }
 }
 
 /// A version-4-shaped uuid from a hash of `purpose` and `session_ref`.
@@ -87,11 +95,11 @@ impl Step {
 }
 
 #[derive(Serialize)]
-struct Envelope<'a> {
+struct Envelope<'a, J: ?Sized> {
     project: &'a str,
     #[serde(rename = "requestId")]
     request_id: String,
-    request: Inner<'a>,
+    request: Inner<'a, J>,
     model: &'a str,
     #[serde(rename = "userAgent")]
     user_agent: &'static str,
@@ -100,15 +108,15 @@ struct Envelope<'a> {
 }
 
 #[derive(Serialize)]
-struct Inner<'a> {
-    contents: &'a Value,
+struct Inner<'a, J: ?Sized> {
+    contents: &'a J,
     #[serde(rename = "systemInstruction", skip_serializing_if = "Option::is_none")]
-    system_instruction: Option<&'a Value>,
+    system_instruction: Option<&'a J>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tools: Option<&'a Value>,
+    tools: Option<&'a J>,
     labels: Labels<'a>,
     #[serde(rename = "generationConfig", skip_serializing_if = "Option::is_none")]
-    generation_config: Option<&'a Value>,
+    generation_config: Option<&'a J>,
     #[serde(rename = "sessionId")]
     session_id: &'a str,
 }
@@ -141,6 +149,28 @@ pub(super) fn envelope(
         .get("contents")
         .filter(|contents| contents.is_array())
         .ok_or_else(|| Refusal::invalid("the request has no contents"))?;
+    enveloped(
+        project,
+        route_id,
+        model_enum,
+        contents,
+        |name| body.get(name),
+        conversation,
+        step,
+    )
+}
+
+/// The native request body around `contents` and the other members of a rendered request,
+/// read by name. A fork's request has them as text, a chat's as values.
+pub(super) fn enveloped<'a, J: Serialize + ?Sized + 'a>(
+    project: &str,
+    route_id: &str,
+    model_enum: &str,
+    contents: &'a J,
+    member: impl Fn(&str) -> Option<&'a J>,
+    conversation: &Conversation,
+    step: Step,
+) -> Result<Vec<u8>, Refusal> {
     let (claude, non_gemini) = family(route_id);
     let envelope = Envelope {
         project,
@@ -153,8 +183,8 @@ pub(super) fn envelope(
         ),
         request: Inner {
             contents,
-            system_instruction: body.get("systemInstruction"),
-            tools: body.get("tools"),
+            system_instruction: member("systemInstruction"),
+            tools: member("tools"),
             labels: Labels {
                 cascade_id: &conversation.cascade,
                 last_step_index: step.index.to_string(),
@@ -167,7 +197,7 @@ pub(super) fn envelope(
                 used_claude_conservative: "false",
                 used_non_gemini_model: non_gemini,
             },
-            generation_config: body.get("generationConfig"),
+            generation_config: member("generationConfig"),
             session_id: &conversation.session_number,
         },
         model: route_id,

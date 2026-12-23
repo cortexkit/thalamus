@@ -119,9 +119,12 @@ impl Runner {
             finished_at_ms: None,
             child_deleted: false,
         };
-        // A Claude base can still be published while prepare is waiting for its file
+        // A gateway's base can still be published while prepare is waiting for its file
         // writer. Publish the claim before making the row visible to retirement.
-        let publishing = if binding.harness() == crate::runner::host::CLAUDE_CODE {
+        let publishing = if matches!(
+            binding.harness(),
+            crate::runner::host::CLAUDE_CODE | crate::runner::host::ANTIGRAVITY
+        ) {
             let runner = self
                 .self_ref
                 .upgrade()
@@ -400,7 +403,9 @@ impl Runner {
             }
         } else if matches!(
             binding.harness(),
-            crate::runner::host::CLAUDE_CODE | crate::runner::host::PI
+            crate::runner::host::CLAUDE_CODE
+                | crate::runner::host::PI
+                | crate::runner::host::ANTIGRAVITY
         ) && self.fork_of_caller(binding, &fork.fork_id).is_err()
         {
             // A revocation before the flight was published had no stop handle to signal.
@@ -694,8 +699,8 @@ impl Runner {
 
     /// [`Self::fork_retention`] for a fork whose host this module no longer serves (its
     /// harness was disabled, say). With no question in flight, a fork billed for the
-    /// model usage the module recorded can finish without its host. A Pi or Claude Code
-    /// fork's saved base has to go before the fork's records can be removed. A fork whose
+    /// model usage the module recorded can finish without its host. A Pi, Claude Code or
+    /// Antigravity fork's saved base has to go before the fork's records can be removed. A fork whose
     /// child session is on the OpenCode 2 server, or with a question in flight, stays as
     /// it is: only its host can carry the question on, or delete the child. Astrocyte, the
     /// billing module, reads that child's spend from the server only while the host's
@@ -721,13 +726,14 @@ impl Runner {
             }
             fork.finished_at_ms = Some(now);
         }
-        // A Pi or Claude Code fork keeps its base in a private file beside the head's
-        // session files; it goes before the fork's records can be removed.
-        let removing_base = !fork.child_deleted
-            && (pi::is_fork_session(&fork.child) || claude_code::is_fork_session(&fork.child));
+        // Such a fork keeps its base in a private file beside the head's session files; it
+        // goes before the fork's records can be removed.
+        let removing_base = !fork.child_deleted;
         let removed = !removing_base
             || if pi::is_fork_session(&fork.child) {
                 pi::remove_base(self, &fork)
+            } else if antigravity::is_fork_session(&fork.child) {
+                antigravity::erase_base(self, &fork)
             } else {
                 claude_code::erase_base(self, &fork)
             };

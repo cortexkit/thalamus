@@ -789,9 +789,10 @@ impl Runner {
             .as_ref()
             .map(|host| host.native_id.0.as_str())
             .unwrap_or(&session.session);
-        if [session.session.as_str(), native].iter().any(|id| {
-            super::fork::pi::is_fork_session(id) || super::fork::claude_code::is_fork_session(id)
-        }) || (session.harness == host::OPENCODE2 && self.fork_child(native))
+        if [session.session.as_str(), native]
+            .iter()
+            .any(|id| super::fork::billed_by_rows(id))
+            || (session.harness == host::OPENCODE2 && self.fork_child(native))
         {
             return skip("fork_session");
         }

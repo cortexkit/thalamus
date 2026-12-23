@@ -24,7 +24,7 @@ struct BillingFork {
 
 /// Every fork child session still on the shared OpenCode 2 server, as the billing roots
 /// file declares it. A child is listed from before it is created until it is deleted. A
-/// Pi or Claude Code fork's session is on no server: its answers are billed by payer rows
+/// Pi, Claude Code or Antigravity fork's session is on no server: its answers are billed by payer rows
 /// alone.
 pub(crate) fn billing_forks(
     conn: &rusqlite::Connection,

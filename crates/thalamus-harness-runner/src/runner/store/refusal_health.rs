@@ -118,11 +118,8 @@ impl Index {
         };
         // A worker's scope can name the agent it works for, so the agent alone doesn't make
         // the chat that agent's own: its scope must be a head's. A fork is no chat either.
-        let agent = agent.filter(|agent| {
-            !agent.is_empty()
-                && !crate::runner::fork::pi::is_fork_session(&session)
-                && !crate::runner::fork::claude_code::is_fork_session(&session)
-        });
+        let agent = agent
+            .filter(|agent| !agent.is_empty() && !crate::runner::fork::billed_by_rows(&session));
         let chat = match agent {
             None => None,
             Some(agent) => {

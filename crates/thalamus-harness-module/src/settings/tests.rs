@@ -36,6 +36,7 @@ fn host_settings_visibility_has_exact_conditions() {
         ("pi", "idle_stop_minutes"),
         ("pi", "env"),
         ("claude_code", "fork_tools"),
+        ("antigravity", "fork_tools"),
     ]
     .into_iter()
     .map(|(host, field)| {
@@ -91,11 +92,11 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:ccec4961beb5540cfd2ae97ed135ff0f08d18a6af4459d01f7c9ff0ce281885f"
+        "sha256:efcfcfa3fe3257a017869869ea21f448fad01ba6a4a740b418dff20b9e2e1d0a"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:de4f1fdee786c860ec0cdc8e5aa99b9060cacde6944afc4a48369ad5d9767e36"
+        "sha256:99706fe010b9029d7d5afd5d7c723d6dedb40abd3765e0661c6d0e4732bb6c8c"
     );
 }
 
@@ -157,6 +158,7 @@ fn settings_levels_match_the_desktop_switch_map() {
         ("/claude_code/fork_tools", "advanced"),
         ("/antigravity", "simple"),
         ("/antigravity/enabled", "simple"),
+        ("/antigravity/fork_tools", "advanced"),
     ]
     .into_iter()
     .map(|(path, level)| (path.to_owned(), level.to_owned()))

@@ -185,6 +185,8 @@ it keeps no request of (idle that long, or not run since the server was replaced
 its base rendered in full from its stored messages and the plan its last request went
 out under, as that head's own next request is. Tools are refused unless `fork_tools` is
 enabled and the ask allows read-only head tools, and nothing is written to the head.
+For Claude Code and Antigravity the module's own gateway keeps the last few requests and
+sends the fork's request itself, without an agent process.
 
 ## A Pi head
 

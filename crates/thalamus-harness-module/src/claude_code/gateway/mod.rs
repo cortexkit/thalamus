@@ -1747,11 +1747,11 @@ async fn serve(
             state.sessions.provider_request_started(&hosted.session_ref);
         }
         if sending.is_none() {
-            sending = Some(
-                state
-                    .kept
-                    .sending(&*state.sessions, &hosted.session_ref, sent_at_ms),
-            );
+            sending = Some(state.kept.sending(
+                |kept| state.sessions.hosts(kept),
+                &hosted.session_ref,
+                sent_at_ms,
+            ));
         }
         let model_started_at_ms = step_now_ms();
         let mut response = state

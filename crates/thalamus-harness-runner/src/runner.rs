@@ -1245,6 +1245,9 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // backed up, so a policy asking for that is refused `backup_unsupported`.
     groups::RETENTION,
     groups::SESSION_RETENTION,
+    // Forks are answered by the gateway from the head's kept requests, never by the agent
+    // itself (`runner::fork::antigravity`).
+    groups::FORK_ANSWER,
 ];
 
 /// The delivery modes Antigravity sessions take. The agent has no place for a system text in
@@ -1276,6 +1279,9 @@ pub const OPS_ANTIGRAVITY: &[&str] = &[
     ops::SESSION_STOP_ALL,
     ops::SESSION_RELEASE,
     ops::RUN_TOOL_CALLS,
+    ops::SESSION_FORK_PREPARE,
+    ops::SESSION_FORK_ASK,
+    ops::SESSION_FORK_END,
 ];
 
 /// The capability groups a session on `harness` is checked against: Pi's for Pi heads,
@@ -1526,6 +1532,8 @@ fn describe_claude_code_contract(
     description.with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
+const ANTIGRAVITY_FORK_PROVIDERS: &[&str] = &[fork::antigravity::PROVIDER];
+
 fn describe_antigravity_contract(
     release_expect: bool,
 ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
@@ -1545,6 +1553,7 @@ fn describe_antigravity_contract(
     .with_delivery_order_modes(as_declared(ANTIGRAVITY_DELIVERY_MODES))
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_session_retention(retention::describe_limits(release_expect))
+    .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
 }
 
@@ -3831,10 +3840,19 @@ impl Runner {
                             None,
                         ));
                     }
-                    return describe(
+                    let mut description =
                         serde_json::to_value(self.delivery_describe(host::ANTIGRAVITY))
-                            .expect("role.describe is JSON"),
-                    );
+                            .expect("role.describe is JSON");
+                    if let Some(framing) =
+                        self.fork_tools_description(host::ANTIGRAVITY, ANTIGRAVITY_FORK_PROVIDERS)
+                    {
+                        description["capabilities"]
+                            .as_array_mut()
+                            .expect("describe capabilities")
+                            .push(json!(groups::FORK_TOOLS));
+                        description["fork_tools"] = framing;
+                    }
+                    return describe(description);
                 }
                 // A Pi head's caller is told what Pi heads get, whatever other harness this
                 // module also hosts.

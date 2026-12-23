@@ -320,7 +320,9 @@ Set it to `false` to stop Claude Code quick questions from using tools. Takes ef
 
 Antigravity. Groups the settings for how CortexKit runs Antigravity sessions.
 
-Default: Antigravity is enabled. Takes effect at module restart.
+The Settings screen shows the quick-question tools setting only while `/antigravity/enabled` is true. Hiding it does not remove its saved value.
+
+Default: Antigravity is enabled and quick-question tools are on. Takes effect at module restart.
 
 ### `/antigravity/enabled`
 
@@ -329,6 +331,14 @@ Run Antigravity. Allows CortexKit to run Antigravity when it is installed on thi
 Default: `true`. Valid values: `true` or `false`.
 
 Set it to `false` if you don't want CortexKit to start Antigravity sessions. Takes effect at module restart.
+
+### `/antigravity/fork_tools`
+
+Quick-question tools. Lets a quick question that explicitly asks for it make read-only tool calls in an isolated branch of its Antigravity session. It never allows write tools.
+
+Default: `true`. Valid values: `true` or `false`.
+
+Set it to `false` to stop Antigravity quick questions from using tools. Takes effect at module restart.
 
 ## Commands
 

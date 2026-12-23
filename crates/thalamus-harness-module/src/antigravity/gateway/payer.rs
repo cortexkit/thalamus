@@ -23,7 +23,7 @@ pub(super) struct Attempt {
 
 /// Google's `reason` for the end of an answer in the AI SDK's words, which the runner reads a
 /// step's finish in. Google says `STOP` whether or not the answer `called` a tool.
-fn finish_word(reason: Option<&str>, called: bool) -> Option<&'static str> {
+pub(super) fn finish_word(reason: Option<&str>, called: bool) -> Option<&'static str> {
     let finish = normalize("google.code_assist", reason, called).ok()??;
     Some(match finish {
         Finish::Stop => "stop",

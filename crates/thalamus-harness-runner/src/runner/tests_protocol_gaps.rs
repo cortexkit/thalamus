@@ -34,7 +34,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
     ("temperature", "OPCA", TO_BUILD),
     ("attachments", "A", TO_BUILD),
     ("block_order", "A", TO_BUILD),
-    ("fork_answer", "A", TO_BUILD),
     ("fork_effort", "A", TO_BUILD),
     ("max_output_tokens", "A", TO_BUILD),
     ("media_only_send", "PA", TO_BUILD),

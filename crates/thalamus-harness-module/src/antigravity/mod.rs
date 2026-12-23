@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 mod acp;
 mod descriptor;
+mod fork;
 pub mod gateway;
 pub(crate) mod history;
 pub mod hook;

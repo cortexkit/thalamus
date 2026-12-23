@@ -405,7 +405,7 @@ async fn the_plugin_is_written_from_the_program_and_other_builds_plugins_are_rem
     assert!(foreign.is_dir() && current.is_dir());
 }
 
-const VECTORS: &str = "test-vectors/thalamus-harness-not-installed-v1";
+const VECTORS: &str = "test-vectors/thalamus-harness-not-installed-v1.1";
 const OUTPUT: &str = "THALAMUS_HARNESS_NOT_INSTALLED_VECTOR_OUTPUT";
 
 /// The bodies the apps see, compared with the recorded set, or written when `OUTPUT` names

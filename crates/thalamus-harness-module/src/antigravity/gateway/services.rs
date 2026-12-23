@@ -110,6 +110,12 @@ pub trait CatalogCheck: Send + Sync {
     /// Whether a model request of the session's run may go out now. A refusal is recorded
     /// against the run and carries the error it ends with.
     async fn check(&self, session: &Session) -> Result<(), Refusal>;
+
+    /// What the session's run holds from the model catalog, for what is built from one of
+    /// its requests later.
+    fn held(&self, _session: &Session) -> crate::catalog_trust::Held {
+        crate::catalog_trust::Held::Data(None)
+    }
 }
 
 /// [`CatalogCheck`] for the session one request belongs to, asked again before each send.

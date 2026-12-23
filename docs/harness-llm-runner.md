@@ -85,7 +85,8 @@ Antigravity sessions declare less. Their ops are `role.describe`,
 `session.read`, `session.plan_view`, `session.history`, `session.head`,
 `session.subscribe`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`,
 `run.result`, `run.status`, `run.cancel`, `session.adopt`, `session.retract`,
-`session.promote`, `session.stop_all`, `session.release` and `run.tool_calls`. Their
+`session.promote`, `session.stop_all`, `session.release`, `run.tool_calls`,
+`session.fork_prepare`, `session.fork_ask` and `session.fork_end`. Their
 capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `submit_streamed_siblings`, `queue`, `steer`, `send_status`, `run_status`,
 `run_ops`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`,
@@ -97,15 +98,16 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `send_ids`, `head_sender`, `sender_succession`, `template_datetime`,
 `system_text_default`, `rich_ui_stamp`, `streaming`, `live_events`, `message_senders`,
 `run_tool_calls`, `finish_reason`, `max_steps`, `tag_read`, `tag_read_history`,
-`admission_reports`, `retention`, `session_retention`, `reply_method`, `serves`,
-`agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan names in
-`readers` (Chat Views, say) may read the session's head, its raw and display pages, a
+`admission_reports`, `retention`, `session_retention`, `fork_answer`, `reply_method`,
+`serves`, `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan
+names in `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
 run's status and its subscription; any other module is refused `scope_owner_mismatch`,
 and a reader may not send. The delivery modes are `tool_result`, `steer` and
 `idle_start`. `max_bytes`,
 `session_capabilities_from`, `retention` and `session_retention` are as above. Its
 `extensions` are `["harness.host_start"]`, which with `session.adopt` starts a head moved
-here. Its `step_events` are as above. Antigravity declares no `fork_idle_s` or `step_hooks`.
+here. Its `step_events` and `fork_idle_s` are as above. Antigravity declares no
+`step_hooks`.
 
 These work as on the other hosts, with what is particular to Antigravity:
 
@@ -1882,9 +1884,9 @@ or delay removal of the local session.
 
 ## Forks (`fork_answer`)
 
-On OpenCode 2, Pi and Claude Code a fork answers side questions against a head's newest
-model request, without writing to the head's history. It reuses the head's request
-prefix so a provider can serve that prefix from its prompt cache.
+On OpenCode 2, Pi, Claude Code and Antigravity a fork answers side questions against a
+head's newest model request, without writing to the head's history. It reuses the head's
+request prefix so a provider can serve that prefix from its prompt cache.
 
 - **Callers.** A plan's `fork_callers` lists the modules, each by its bare module id as
   in `readers` (never `reserved:<module id>`), that may prepare forks on the session; the owner is admitted only when
@@ -1951,9 +1953,9 @@ prefix so a provider can serve that prefix from its prompt cache.
   one per-message change right before it, and the request keeps the head's top-level
   effort. On OpenCode 2 the module also switches the fork's session to the lowered
   variant. On Pi the extension asks the sign-in plugin for it. On Claude Code the gateway
-  places it, when the head's request went with a per-message effort beta. The answer
-  names `effort_applied` only when the request carried the lowered effort; an answer
-  without it ran at the head's effort. `effort` is part of the ask's identity: the same
+  places it, when the head's request went with a per-message effort beta. Antigravity
+  doesn't declare `fork_effort`. The answer names `effort_applied` only when the request
+  carried the lowered effort; an answer without it ran at the head's effort. `effort` is part of the ask's identity: the same
   `ask_id` with another effort is `ask_id_reuse`.
 - **On Pi.** Prepare does not create a Pi process or a journal. The head's extension
   keeps its recent requests and sends the fork's request outside Pi's agent loop. The
@@ -1983,8 +1985,30 @@ prefix so a provider can serve that prefix from its prompt cache.
   return a fork id, but its asks are refused `fork_base_unavailable`: the gateway cannot
   rebuild Claude Code's request from its journal. Each fork request is billed as one
   `fork_answer` payer row under the fork's own session, which no billing roots file lists.
-- **Saved-base cleanup.** Thalamus retention removes the Pi and Claude Code base files
-  when the fork ends, expires or is revoked and has no ask in flight.
+- **On Antigravity.** Every model request of a chat passes through the module's gateway,
+  which keeps each chat's last eight planner requests in memory as it does Claude Code's
+  (never a title or a checkpoint the agent asks for itself). The gateway sends a fork's
+  request itself, and no agent and no step journal sees it. It is the kept request with
+  items after its `contents`: the chat's answer, when it had ended a turn by the prepare
+  without asking for a tool, the fork's earlier questions and answers, and the question.
+  An answer goes back in the form the agent sends its own: the model's thinking as one
+  part when Google signed the words after it, then the words as one part with that
+  signature. For a chat that has a
+  compaction provider the gateway leaves earlier thinking out of every request, so its
+  forks leave it out too. A fork keeps the rule of its base for all its questions. The
+  chat's own next request can still differ there by the part number a compaction view puts
+  before that answer. Every other member
+  is the same bytes, except `maxOutputTokens`, which is lowered to the session's own cap.
+  Google's `sessionId` and conversation are the chat's, while the fork has a trajectory
+  and request ids of its own, so the chat's step count never moves. Prepare saves the
+  base in the chat's folder, and every ask reads it from there. A chat with no kept
+  request (nothing sent since the module started) is refused `fork_base_unavailable` at
+  the prepare, before it gets a fork id. Each request is billed as one `fork_answer` payer
+  row under the fork's own session. When Google reports the account full or suspended,
+  routing hears it under the fork's own admission.
+- **Saved-base cleanup.** Thalamus retention removes the files of a Pi, Claude Code or
+  Antigravity fork when it ends, expires or is revoked and has no ask in flight, also
+  while its host is switched off.
 - **The head never sees it.** A fork writes nothing of the head's transcript, events,
   notices, conditions or usage and never reaches its compaction provider. Apart from
   waking a parked Pi, the fork does not take a head lock. Its spend is returned in the

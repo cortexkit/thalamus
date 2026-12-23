@@ -16,6 +16,11 @@ pub trait Forward: Send + Sync {
     /// streaming response with its body decoded. Any provider token stays inside the
     /// implementation.
     async fn send(&self, call: ForwardCall<'_>) -> Result<Response<Body>, Refusal>;
+
+    /// Send a fork's request, as [`Self::send`] does a chat's.
+    async fn send_fork(&self, _call: ForkCall<'_>) -> Result<Response<Body>, Refusal> {
+        Err(generate::upstream_unavailable())
+    }
 }
 
 pub struct ForwardCall<'a> {
@@ -33,6 +38,17 @@ pub struct ForwardCall<'a> {
     pub fresh: bool,
     /// Asked before every request to the model, once per host that is tried.
     pub catalog: super::CatalogGate<'a>,
+}
+
+/// A fork's request: sent on the chat's conversation, but no step of the chat.
+pub struct ForkCall<'a> {
+    /// As for the chat's requests, except that `body` is unused.
+    pub call: ForwardCall<'a>,
+    pub(crate) body: &'a super::fork::ForkBody,
+    /// What the fork's own trajectory in the chat's conversation is named by.
+    pub trajectory: &'a str,
+    /// When the request was built; a repeated send keeps it.
+    pub at_ms: u64,
 }
 
 /// Send to a synthetic upstream at a loopback socket address without following redirects.

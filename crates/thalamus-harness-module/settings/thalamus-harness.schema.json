@@ -15,6 +15,21 @@
             "user"
           ],
           "x-ck-level": "simple"
+        },
+        "fork_tools": {
+          "default": true,
+          "description": "Let quick questions that opt in use read-only tools.",
+          "title": "Quick-question tools",
+          "type": "boolean",
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-level": "advanced",
+          "x-ck-shown-when": {
+            "equals": true,
+            "setting": "/antigravity/enabled"
+          }
         }
       },
       "title": "Antigravity",

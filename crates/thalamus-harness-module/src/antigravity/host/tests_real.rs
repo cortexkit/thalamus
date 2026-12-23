@@ -30,6 +30,7 @@ mod plain_feed;
 mod plan_changes;
 mod release_change;
 mod restart;
+mod side_questions;
 mod steers;
 mod step_events;
 mod thrown_away_reply;

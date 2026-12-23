@@ -67,6 +67,7 @@ pub(crate) struct AntigravityHost {
     runner: OnceLock<Weak<Runner>>,
     pub(crate) catalog_trust: crate::catalog_trust::Gate,
     services: Mutex<Option<Arc<Services>>>,
+    forks: Arc<crate::runner::fork::Forks>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     launching: AsyncMutex<()>,
     closing: AtomicBool,
@@ -247,6 +248,7 @@ impl AntigravityHost {
             runner: OnceLock::new(),
             catalog_trust: Default::default(),
             services: Mutex::default(),
+            forks: Arc::default(),
             sessions: Mutex::default(),
             launching: AsyncMutex::new(()),
             closing: AtomicBool::new(false),
@@ -266,6 +268,23 @@ impl AntigravityHost {
             gateway: Some(gateway),
             tools,
         }));
+    }
+
+    /// The gateway's part for forks, while the gateway runs.
+    pub(super) fn fork_lane(&self) -> Option<Arc<gateway::fork::ForkLane>> {
+        let services = self.services.lock().unwrap().clone()?;
+        Some(services.gateway.as_ref()?.forks().clone())
+    }
+
+    /// A chat gone for good leaves no request a fork could be based on.
+    fn forget_requests(&self, reference: &str) {
+        if let Some(lane) = self.fork_lane() {
+            lane.forget(reference);
+        }
+    }
+
+    pub(super) fn fork_flights(&self) -> &Arc<crate::runner::fork::Forks> {
+        &self.forks
     }
 
     fn runner(&self) -> Option<Arc<Runner>> {
@@ -954,6 +973,10 @@ fn selected_route(model: &RunModel) -> Result<&'static str, route::RouteError> {
 
 #[async_trait::async_trait]
 impl Host for AntigravityHost {
+    fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
+        Some(self)
+    }
+
     fn program_refusal<'a>(
         &'a self,
         key: Option<&'a str>,
@@ -1546,6 +1569,7 @@ impl Host for AntigravityHost {
         if self.stop(key, session).await.is_err() {
             return false;
         }
+        self.forget_requests(&held.reference);
         remove(&held.folder).await
     }
 
@@ -1553,6 +1577,7 @@ impl Host for AntigravityHost {
         if self.stop(key, session).await.is_err() {
             return false;
         }
+        self.forget_requests(&launch.session_ref);
         // A chat moved here lives in a folder named by its conversation's id instead of the
         // launch's.
         let moved = session

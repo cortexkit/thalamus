@@ -806,6 +806,10 @@ pub(crate) fn open_runner(
         upgrade,
     )?;
     runner.set_fork_tools_on(crate::claude_code::HARNESS, claude_code_fork_tools);
+    runner.set_fork_tools_on(
+        crate::antigravity::HARNESS,
+        config.hosts_antigravity() && config.settings.antigravity.fork_tools,
+    );
     runner.set_harness_move_root(root.to_path_buf());
     if let Some(config) = opencode2_config {
         crate::opencode2::configure_fork_tools(&runner, config);

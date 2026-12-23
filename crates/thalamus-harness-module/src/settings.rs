@@ -180,6 +180,7 @@ settings_object!(ClaudeCode {
 
 settings_object!(Antigravity {
     enabled: bool = true => |value| level(boolean(value, "Run Antigravity", "Run Antigravity when it is installed."), "simple"),
+    fork_tools: bool = true => |value| level(fork_tools(value), "advanced"),
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +337,7 @@ pub(crate) fn schema() -> Value {
             ][..],
         ),
         ("claude_code", &["fork_tools"][..]),
+        ("antigravity", &["fork_tools"][..]),
     ] {
         for field in fields {
             schema["properties"][host]["properties"][field]["x-ck-shown-when"] =
@@ -397,8 +399,14 @@ pub(crate) fn from_effective(value: &Value) -> Result<Settings, Problem> {
     }
     if let Some(view) = view.as_object_mut() {
         // An older approved view cannot enable a host it did not describe.
-        view.entry("antigravity")
-            .or_insert_with(|| json!(Antigravity { enabled: false }));
+        let antigravity = view
+            .entry("antigravity")
+            .or_insert_with(|| json!({"enabled": false}));
+        if let Some(antigravity) = antigravity.as_object_mut() {
+            antigravity
+                .entry("fork_tools")
+                .or_insert_with(|| json!(Antigravity::default().fork_tools));
+        }
     }
     let settings = serde_json::from_value(view.clone())
         .map_err(|_| Problem::new("", "invalid effective settings"))?;

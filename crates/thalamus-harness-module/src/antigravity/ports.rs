@@ -148,6 +148,14 @@ impl CatalogCheck for CatalogPort {
         )
         .ending_run(refusal.run_error()))
     }
+
+    fn held(&self, session: &Session) -> crate::catalog_trust::Held {
+        self.runner
+            .upgrade()
+            .map_or(crate::catalog_trust::Held::Data(None), |runner| {
+                runner.run_catalog(&session.session_ref)
+            })
+    }
 }
 
 /// A token the stand-in upstream accepts; it never leaves the loopback rig.

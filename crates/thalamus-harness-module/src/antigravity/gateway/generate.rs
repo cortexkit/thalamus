@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -6,9 +7,11 @@ use hyper::header::{CONTENT_TYPE, RETRY_AFTER};
 use hyper::{Response, StatusCode};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::super::resume;
+use super::kept::Keeping;
 use super::payer::Attempt;
 use super::provider_error::{self, Outcome};
 use super::services::{AttemptTimes, CREDENTIAL_ROTATED};
@@ -31,7 +34,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(5);
 const RETRY_UNNAMED: Duration = Duration::from_secs(1);
 /// How long routing is told to leave an account alone whose rate limit names no time, from
 /// when the refusal came.
-const BACKOFF_UNNAMED: Duration = Duration::from_secs(5);
+pub(super) const BACKOFF_UNNAMED: Duration = Duration::from_secs(5);
 pub(super) const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 
@@ -174,6 +177,8 @@ pub(super) async fn serve(
         ));
     }
     let prompt_cap = rendered.reported_prompt_cap;
+    // Shared, not copied: the request is kept for forks as it is sent.
+    let body = Arc::new(rendered.body);
     let generation = if class == RequestClass::Planner {
         deps.render.forwarding(session).await
     } else {
@@ -193,6 +198,8 @@ pub(super) async fn serve(
     let mut backed_off = 0;
     let mut sent = false;
     let mut reread_receipt = false;
+    // The renderer caps what it reports exactly when the chat has a compaction provider.
+    let mut keeping = Keeping::new(prompt_cap.is_some());
     loop {
         check_live(registration)?;
         let admission_id = if class == RequestClass::Planner {
@@ -203,13 +210,16 @@ pub(super) async fn serve(
         check_live(registration)?;
         let mut attempt = Attempt::new(deps.payer.clone(), session, &account, class, admission_id);
         let started_at_ms = crate::now().0;
+        if class == RequestClass::Planner {
+            keeping.sending(state, session, started_at_ms);
+        }
         let response = deps
             .forward
             .send(ForwardCall {
                 session_ref: &session.session_ref,
                 project: &receipt.project,
                 route_id: &rendered.model,
-                body: &rendered.body,
+                body: &body,
                 account: &account,
                 record_version: receipt.record_version,
                 user_agent,
@@ -253,10 +263,9 @@ pub(super) async fn serve(
             response => response?,
         };
         if let Some(generation) = generation.filter(|_| !sent) {
-            deps.render
-                .forwarded(session, generation, &rendered.body)
-                .await;
+            deps.render.forwarded(session, generation, &body).await;
         }
+        keeping.answered(state, session, &body, user_agent, &account, generation);
         sent = true;
         reread_receipt = false;
         let status = response.status();
@@ -292,12 +301,14 @@ pub(super) async fn serve(
                         "a reply went on with a made-up message from the other side; it ends before that")
                 }
             };
-            let body = stream::relay(
-                response.into_body(),
-                prompt_cap,
-                move |value, finish| attempt.observe(value, finish),
-                cut,
-            );
+            let mut kept = keeping.answering();
+            let observe = move |value: &Value, finish| {
+                attempt.observe(value, finish);
+                if let Some(kept) = &mut kept {
+                    kept.observe(value, finish);
+                }
+            };
+            let body = stream::relay(response.into_body(), prompt_cap, observe, cut);
             return Ok(Response::builder()
                 .header(CONTENT_TYPE, "text/event-stream")
                 .body(body)
@@ -485,14 +496,18 @@ async fn choose(
     }
 }
 
-async fn report_terminal_vault(state: &State, receipt: Receipt, report: VaultReport) {
+pub(super) async fn report_terminal_vault(state: &State, receipt: Receipt, report: VaultReport) {
     let vault = state.deps.vault.clone();
     // ACP cancel can close the HTTP request before the vault answers. The report
     // still belongs to the credential version that Google refused.
     let _ = tokio::spawn(async move { vault.report(&receipt, report).await }).await;
 }
 
-async fn receipt(state: &State, account: &Account, read: ReceiptRead) -> Result<Receipt, Refusal> {
+pub(super) async fn receipt(
+    state: &State,
+    account: &Account,
+    read: ReceiptRead,
+) -> Result<Receipt, Refusal> {
     let receipt = state.deps.vault.receipt(account, read).await?;
     if receipt.account != *account || receipt.project.trim().is_empty() {
         return Err(Refusal::new(
@@ -517,7 +532,7 @@ fn check_live(registration: &Registration) -> Result<(), Refusal> {
 }
 
 /// The wait the upstream names, if it names one.
-fn retry_after<B>(response: &Response<B>) -> Option<Duration> {
+pub(super) fn retry_after<B>(response: &Response<B>) -> Option<Duration> {
     response
         .headers()
         .get(RETRY_AFTER)

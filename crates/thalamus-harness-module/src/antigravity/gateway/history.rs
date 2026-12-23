@@ -550,7 +550,7 @@ pub fn render(
 
 /// A resumed agent may prepend private thinking to a signed answer. Its journal
 /// indexes the answer, not the thinking. Preserve the signed answer unchanged.
-fn omit_thinking(items: &mut [Value]) {
+pub(super) fn omit_thinking(items: &mut [Value]) {
     for item in items {
         if item["role"] == "model" {
             if let Some(parts) = item["parts"].as_array_mut() {

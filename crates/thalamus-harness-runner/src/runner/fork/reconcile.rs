@@ -1,4 +1,4 @@
-use super::{claude_code, pi, ForkRecord, Runner};
+use super::{antigravity, claude_code, pi, ForkRecord, Runner};
 use crate::runner::store::harness_content::ContentLocator;
 use std::{fs, io, path::Path};
 
@@ -15,6 +15,7 @@ pub(in crate::runner) struct BaseReconciliation {
 enum Kind {
     Pi,
     Claude,
+    Antigravity,
 }
 
 impl Kind {
@@ -26,6 +27,9 @@ impl Kind {
                     .or_else(|| name.strip_suffix(".json.tmp"))?
             }
             Self::Claude => name.strip_suffix(".base-v1")?,
+            Self::Antigravity => antigravity::FILE_ENDINGS
+                .iter()
+                .find_map(|ending| name.strip_suffix(ending))?,
         };
         let nonce = id.strip_prefix("fork_")?;
         (nonce.len() == 32
@@ -40,6 +44,7 @@ impl Kind {
             && match self {
                 Self::Pi => pi::is_fork_session(&fork.child),
                 Self::Claude => claude_code::is_fork_session(&fork.child),
+                Self::Antigravity => antigravity::is_fork_session(&fork.child),
             }
     }
 }
@@ -89,6 +94,9 @@ impl Runner {
                         .and_then(|path| read_folder(&path))
                         .map(|dir| (Kind::Claude, dir))
                 }
+                Some(ContentLocator::Antigravity { file, .. }) => antigravity::chat_folder(&file)
+                    .and_then(read_folder)
+                    .map(|dir| (Kind::Antigravity, dir)),
                 _ => None,
             };
         }

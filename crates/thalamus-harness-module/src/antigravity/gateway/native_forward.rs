@@ -32,7 +32,9 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::native::{self, Conversation, Step};
-use super::{generate, Account, Body, BoxError, Forward, ForwardCall, Refusal};
+use super::{generate, Account, Body, BoxError, ForkCall, Forward, ForwardCall, Refusal};
+
+mod fork;
 
 /// The Cloud Code hosts the agent's client tries, in order.
 const HOSTS: [&str; 2] = [
@@ -324,6 +326,10 @@ impl<C: Connect + Clone + Send + Sync + 'static> Forward for NativeForward<C> {
             .await?
             .ok_or_else(generate::upstream_unavailable)?;
         Ok(decoded(response))
+    }
+
+    async fn send_fork(&self, call: ForkCall<'_>) -> Result<Response<Body>, Refusal> {
+        self.fork(call).await
     }
 }
 

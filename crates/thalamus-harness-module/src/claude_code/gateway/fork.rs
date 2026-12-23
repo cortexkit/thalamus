@@ -580,7 +580,7 @@ impl ForkLane {
             hyper::header::HeaderValue::from_static("application/json"),
         );
         let request = self.kept.keep(
-            &*self.sessions,
+            |kept| self.sessions.hosts(kept),
             session_ref,
             KeptRequest::new(
                 Bytes::copy_from_slice(body),

@@ -1,8 +1,9 @@
 //! Fork answers (llm-runner `fork_answer`: a side question answered from a head's request
-//! as of the fork's preparation, never written to the head) on OpenCode 2, Pi and Claude
-//! Code heads. The records, admission, claims and rules below are the same on all three;
-//! what a host does for a fork is behind [`ForkHost`], and Pi's and Claude Code's are
-//! described in [`pi`] and [`claude_code`]. What follows is how OpenCode 2 serves them.
+//! as of the fork's preparation, never written to the head) on OpenCode 2, Pi, Claude
+//! Code and Antigravity heads. The records, admission, claims and rules below are the same
+//! on all of them; what a host does for a fork is behind [`ForkHost`], and the others' ways
+//! are described in [`pi`], [`claude_code`] and [`antigravity`]. What follows is how
+//! OpenCode 2 serves them.
 //!
 //! A fork answers side questions against a head's model request without touching the
 //! head: the newest request the head had sent when the fork was prepared. That request
@@ -666,6 +667,8 @@ impl Runner {
             crate::runner::host::PI
         } else if claude_code::is_fork_session(&fork.child) {
             crate::runner::host::CLAUDE_CODE
+        } else if antigravity::is_fork_session(&fork.child) {
+            crate::runner::host::ANTIGRAVITY
         } else {
             crate::runner::host::OPENCODE2
         };
@@ -725,10 +728,13 @@ impl Runner {
 }
 
 /// Whether a fork's own session `session` is billed by the payer rows its host writes
-/// alone, with no session on any server for Astrocyte to read: a Pi or Claude Code fork's.
+/// alone, with no session on any server for Astrocyte to read: a Pi, Claude Code or
+/// Antigravity fork's.
 /// The billing roots file never lists one.
 pub fn billed_by_rows(session: &str) -> bool {
-    pi::is_fork_session(session) || claude_code::is_fork_session(session)
+    pi::is_fork_session(session)
+        || claude_code::is_fork_session(session)
+        || antigravity::is_fork_session(session)
 }
 
 /// One fork model request its host bills itself, as its `fork_answer` payer row states it.
@@ -786,6 +792,7 @@ pub fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::payer::r
     Row::row_less(&report, bill.harness, &fork.child, kinds::FORK_ANSWER)
 }
 
+pub mod antigravity;
 pub mod claude_code;
 pub mod opencode2;
 mod ops_impl;
