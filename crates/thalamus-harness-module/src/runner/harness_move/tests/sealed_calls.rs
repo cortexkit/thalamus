@@ -2232,8 +2232,8 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
         assert_eq!(read.len() as u64, border, "{to}");
 
         let released = dispatch(&rig.runner, &route, "session.release", json!({})).await;
-        if to == ANTIGRAVITY || to == PI {
-            // No session on these two is released by a call, moved or not.
+        if to == PI {
+            // This runner deletes no session on Pi yet, moved or not.
             assert_eq!(released.unwrap_err().code, "invalid_params");
             continue;
         }
