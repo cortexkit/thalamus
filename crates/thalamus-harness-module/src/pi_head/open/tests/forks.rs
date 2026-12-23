@@ -197,7 +197,13 @@ async fn a_fork_ask_ends_when_pis_stdout_closes_after_the_command_reply() {
     let f = fixture();
     let (_, core) = head(&f, true).await;
     let fork = prepare(&f, &core).await.unwrap();
-    let waiting = ask(&f, &core, &fork, "ask", "What is the plan?");
+    // Asked once, not through `ask`: that repeats a `transient` refusal twenty times, which
+    // is this ask's expected answer, and the repeats would be timed as part of the ask.
+    let runner = f.endpoint.runner.clone();
+    let request = json!({"method": ops::SESSION_FORK_ASK,
+        "params": {"fork_id": fork, "ask_id": "ask", "question": "What is the plan?"}});
+    let waiting =
+        tokio::spawn(async move { runner.dispatch(&core, request.to_string().as_bytes()).await });
     until_commands(&f, 1).await;
     // The stand-in answers commands in order. This response proves the fork command's
     // response has already arrived, so EOF cannot be reported by the command call.

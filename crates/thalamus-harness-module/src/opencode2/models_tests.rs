@@ -12,7 +12,12 @@ fn host_for_catalog(root: &std::path::Path, server: &Server) -> Opencode2Host {
     std::fs::create_dir_all(&host.state_dir).unwrap();
     std::fs::write(
         host.state_dir.join("opencode.json"),
-        json!({"plugin":["file:///bridge", "file:///auth%20plugin"]}).to_string(),
+        json!({"plugin": if cfg!(windows) {
+            ["file:///C:/bridge", "file:///C:/auth%20plugin"]
+        } else {
+            ["file:///bridge", "file:///auth%20plugin"]
+        }})
+        .to_string(),
     )
     .unwrap();
     let client = server.client.clone();
@@ -32,13 +37,13 @@ fn model() -> OpenModel {
 }
 
 fn bridge() -> Value {
-    json!({"id":"thalamus", "source":{"type":"local","path":"/bridge"},
+    json!({"id":"thalamus", "source":{"type":"local","path":crate::tests::absolute_path("/bridge")},
         "state":{"status":"active"}})
 }
 
 fn settled_plugins() -> Value {
     // A plugin that failed before declaring an id is still accounted for by its path.
-    json!({"data":[bridge(), {"source":{"type":"local","path":"/auth plugin"},
+    json!({"data":[bridge(), {"source":{"type":"local","path":crate::tests::absolute_path("/auth plugin")},
         "state":{"status":"failed", "error":"disabled", "ref":"err_test"}}]})
 }
 

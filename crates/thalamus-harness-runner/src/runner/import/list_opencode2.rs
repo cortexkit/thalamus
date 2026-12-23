@@ -9,7 +9,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 pub(in crate::runner::import) fn location() -> Option<PathBuf> {
-    Some(source_root("XDG_DATA_HOME", Path::new(".local/share"))?.join("opencode/opencode.db"))
+    Some(
+        source_root("XDG_DATA_HOME", Path::new(".local/share"))?
+            .join("opencode")
+            .join("opencode.db"),
+    )
 }
 
 /// List candidates by writer version. Install checks the full storage shape of
@@ -57,9 +61,14 @@ fn same_inode(path: &Path, own: &Path) -> bool {
     }
 }
 
-#[cfg(not(unix))]
-fn same_inode(_: &Path, _: &Path) -> bool {
-    false
+#[cfg(windows)]
+fn same_inode(path: &Path, own: &Path) -> bool {
+    let identity =
+        |path: &Path| thalamus_harness::files::volume_identity(&std::fs::File::open(path)?);
+    match (identity(path), identity(own)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 // Select the page before counting messages, and use only the covering index for the counts.

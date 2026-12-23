@@ -64,7 +64,10 @@ fn help_wins_before_usage_validation_and_usage_errors_only_use_stderr() {
 fn check_and_full_check_do_not_change_bytes_mtime_or_sqlite_sidecars() {
     let program = super::staged_harness();
     let temp = tempfile::tempdir().unwrap();
-    let data = temp.path().join("data #?%");
+    // Characters that a SQLite URI must escape. Windows allows no `?` in a file name.
+    let data = temp
+        .path()
+        .join(if cfg!(windows) { "data #%" } else { "data #?%" });
     let config = temp.path().join("config");
     seed(&data, &config).unwrap();
     let before = snapshot(temp.path());

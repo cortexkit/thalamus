@@ -45,22 +45,26 @@ mod tests {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "$line = [Console]::ReadLine(); if ($null -eq $line) { exit 1 }; [Console]::WriteLine($line); [Console]::Out.Flush(); if ($null -ne [Console]::ReadLine()) { exit 2 }",
+                "[Console]::WriteLine('ready'); [Console]::Out.Flush(); $line = [Console]::ReadLine(); if ($null -eq $line) { exit 1 }; [Console]::WriteLine($line); [Console]::Out.Flush(); if ($null -ne [Console]::ReadLine()) { exit 2 }",
             ],
             dir.path(),
             env,
             |_| Ok(()),
         )
         .unwrap();
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        // PowerShell takes several seconds to start on a busy machine. Only the exchange
+        // over the pipes is under test, so its bound starts once the script runs.
+        let ready = tokio::time::timeout(Duration::from_secs(60), lines.next_line()).await;
         stdin
             .write_all(b"THALAMUS_TEST_PIPE=from-thalamus\r\n")
             .await
             .unwrap();
         stdin.flush().await.unwrap();
-        let mut lines = tokio::io::BufReader::new(stdout).lines();
         let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
         // Stop even if the child didn't echo, so no pipe reader is left blocked.
         child.stop(move || drop(stdin)).await.unwrap();
+        assert_eq!(ready.unwrap().unwrap().as_deref(), Some("ready"));
         assert_eq!(
             line.unwrap().unwrap().as_deref(),
             Some("THALAMUS_TEST_PIPE=from-thalamus")
