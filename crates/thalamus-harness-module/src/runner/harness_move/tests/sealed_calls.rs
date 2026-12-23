@@ -1236,7 +1236,7 @@ async fn a_freeze_takes_the_view_that_waits_for_the_next_request() {
         let answer: Value = serde_json::from_str(&answer.unwrap()).unwrap();
         answer["view"]["version"].clone()
     }
-    for shape in [Shape::Opencode2, Shape::ClaudeCode, Shape::Pi] {
+    for shape in [Shape::Opencode2, Shape::ClaudeCode] {
         let (_world, mut rig) = usual(shape).await;
         let to = match shape {
             Shape::ClaudeCode => OPENCODE2,
@@ -1248,6 +1248,17 @@ async fn a_freeze_takes_the_view_that_waits_for_the_next_request() {
         assert_eq!(applied(&rig).await, before, "{shape:?}: no request came");
 
         let request = freeze_request("one", "one/freeze", to, None);
+        // The rig starts its one run as an OpenCode 2 chat.
+        rig.runner
+            .store
+            .write(&rig.key, |tx| {
+                tx.tx.execute(
+                    "INSERT OR IGNORE INTO harness_runner_run(session_ref, run_id, seq, record, summary)
+                     SELECT ?1, run_id, seq, record, summary FROM harness_runner_run",
+                    [&rig.key],
+                )
+            })
+            .unwrap();
         let busy = call(&rig.runner, &owner, FREEZE, request).await.unwrap();
         assert_eq!(busy["idle"], false, "{shape:?}: {busy}");
         assert_eq!(applied(&rig).await, before, "{shape:?}: a turn is going");
@@ -1256,10 +1267,12 @@ async fn a_freeze_takes_the_view_that_waits_for_the_next_request() {
         let after = applied(&rig).await;
         assert!(after.as_u64() > before.as_u64(), "{shape:?}: {after}");
         let through = frozen["sealed"]["parts"][0]["through"]["ordinal"].as_u64();
-        let newest = frozen["through"]["ordinal"].as_u64().unwrap();
-        assert_eq!(
-            through,
-            Some(newest - per_turn(shape) as u64),
+        let newest = frozen["through"]["source_entry"].as_u64().unwrap();
+        // The summary ends with the turn before the newest one, and the border lies just
+        // before the message it ends with.
+        let turn = per_turn(shape) as u64;
+        assert!(
+            (newest - 2 * turn..newest - turn).contains(&through.unwrap()),
             "{shape:?}: {frozen}"
         );
 

@@ -239,7 +239,7 @@ pub(crate) async fn measure_runner_state_append(payload: Vec<u8>) {
         cursor::{Cursors, Position},
         door::Door,
         stand_in::StandInDoor,
-        ContainerNaming, Pacing,
+        ContainerNaming,
     };
     use std::{sync::Arc, time::Instant};
 
