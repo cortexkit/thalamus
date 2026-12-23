@@ -159,7 +159,7 @@ fn seed(data: &Path, config: &Path) -> io::Result<()> {
     fs::create_dir_all(&root)?;
     fs::write(
         config.join("cortexkit/thalamus-harness.jsonc"),
-        r#"{"opencode2":{"enabled":false},"claude_code":{"enabled":false}}"#,
+        r#"{"opencode2":{"enabled":false},"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
     )?;
     fs::write(root.join("config.json"), br#"{"format":2}"#)?;
     let path = root.join("store.db");

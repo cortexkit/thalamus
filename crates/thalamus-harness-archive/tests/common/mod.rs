@@ -106,7 +106,15 @@ pub fn snapshot(root: &Path) -> BTreeMap<PathBuf, (SystemTime, Vec<u8>)> {
                 walk(root, &path, out);
             } else {
                 let stamp = item.metadata().unwrap().modified().unwrap();
-                let digest = Sha256::digest(fs::read(&path).unwrap()).to_vec();
+                // On Windows nobody can read the file that a writer holds its lock on.
+                const LOCK_VIOLATION: i32 = 33;
+                let bytes = match fs::read(&path) {
+                    Err(error) if cfg!(windows) && error.raw_os_error() == Some(LOCK_VIOLATION) => {
+                        Vec::new()
+                    }
+                    read => read.unwrap(),
+                };
+                let digest = Sha256::digest(bytes).to_vec();
                 out.insert(path.strip_prefix(root).unwrap().to_owned(), (stamp, digest));
             }
         }
