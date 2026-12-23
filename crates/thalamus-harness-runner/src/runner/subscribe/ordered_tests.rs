@@ -2055,6 +2055,7 @@ async fn held_lines(run: impl std::future::Future<Output = ()>) -> Vec<String> {
     }
     let logs = Logs::default();
     let capture = logs.clone();
+    crate::tests::no_log_line_is_lost();
     let guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .without_time()

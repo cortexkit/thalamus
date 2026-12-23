@@ -438,6 +438,7 @@ fn converter_logs_only_pointers_and_preserves_user_edits_after_rollback() {
 
     let capture = Arc::new(Mutex::new(Vec::new()));
     let output = capture.clone();
+    thalamus_harness_runner::tests::no_log_line_is_lost();
     let _logging = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_writer(move || Logs(output.clone()))

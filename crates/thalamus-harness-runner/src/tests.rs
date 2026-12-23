@@ -22,6 +22,16 @@ pub fn module_data_dir() -> tempfile::TempDir {
     tempfile::tempdir_in(temp).unwrap()
 }
 
+/// Call this before a test captures its own thread's log lines. While only one subscriber
+/// exists, tracing asks the thread that reaches a log line first whether anybody wants it,
+/// and keeps the answer: when that is another test's thread, the capturing test misses the
+/// line. A second subscriber that stays makes tracing ask all of them.
+pub fn no_log_line_is_lost() {
+    static SECOND: std::sync::LazyLock<tracing::Dispatch> =
+        std::sync::LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    std::sync::LazyLock::force(&SECOND);
+}
+
 // Reads the payer store through a runner test seam, so only a test-seams build has it.
 #[cfg(any(test, feature = "test-seams"))]
 pub mod payer_refusal;

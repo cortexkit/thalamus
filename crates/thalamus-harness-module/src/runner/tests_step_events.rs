@@ -640,6 +640,7 @@ async fn a_pi_step_whose_key_cant_be_derived_gets_no_hint() {
         .with_ansi(false)
         .finish();
     let queued = {
+        thalamus_harness_runner::tests::no_log_line_is_lost();
         let _logging = tracing::subscriber::set_default(subscriber);
         store_row(&f, &publisher, &key, pi, (&run, "p_no_id", &row), None).await
     };
@@ -1125,6 +1126,7 @@ async fn a_malformed_cache_chain_warns_and_preserves_the_other_step_cache_facts(
             .with_ansi(false)
             .finish();
         {
+            thalamus_harness_runner::tests::no_log_line_is_lost();
             let _logging = tracing::subscriber::set_default(subscriber);
             assert!(f.runner.take_billing_report(&key, &report));
         }
@@ -1262,6 +1264,7 @@ async fn an_unusable_cache_keeps_the_payer_row_and_leaves_the_event_without_cach
             .with_ansi(false)
             .finish();
         {
+            thalamus_harness_runner::tests::no_log_line_is_lost();
             let _logging = tracing::subscriber::set_default(subscriber);
             assert!(f.runner.take_billing_report(&key, &report));
         }
@@ -1976,6 +1979,7 @@ async fn claude_code_step_key_on_uses_request_then_message_and_never_invents_one
         .finish();
     facts.host_message_id = None;
     {
+        thalamus_harness_runner::tests::no_log_line_is_lost();
         let _logging = tracing::subscriber::set_default(subscriber);
         assert!(claude_key_notice(&session, &row, &facts, true).is_none());
     }
