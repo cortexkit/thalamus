@@ -87,7 +87,7 @@ cortexkit-role-llm-runner = "=0.10.54"
 cortexkit-role-budget = "=0.1.10"
 fusiform-protocol = "=0.110.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
-cortexkit-paths = "=0.1.2"
+cortexkit-paths = "=0.1.3"
 # The host step keys Astrocyte records (`pi_step_ref`, `claude_code_step_ref`). Step
 # hints carry these as `harness_step_ref`, so live and recorded rows join; both sides
 # must derive the keys with the same release.
@@ -123,13 +123,13 @@ cortexkit-compaction-view = "=0.7.0"
 # changes nothing in the store.
 # From 0.5.0 the bundled SQLite includes the WAL-reset fix.
 cortexkit-store = "=0.5.4"
-cortexkit-store-types = "0.2.3"
+cortexkit-store-types = "0.2.4"
 
 # Fleet log format from crates.io. Disabling default features drops the optional
 # cortexkit-store-types dependency and its data-directory helper; the module
 # already resolves its own data directory from the daemon's descriptor.
 # 0.3.5 makes log directories and files owner-only on Windows as well as Unix.
-cortexkit-log = { version = "0.3.7", default-features = false }
+cortexkit-log = { version = "0.3.8", default-features = false }
 # The emission API. cortexkit-log installs the subscriber; call sites use `tracing`
 # directly, so it is a direct dependency here rather than a re-export.
 tracing = "0.1"

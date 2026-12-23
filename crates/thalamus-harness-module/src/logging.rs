@@ -2,19 +2,20 @@
 use crate::MODULE_ID;
 use std::path::PathBuf;
 
-/// Follow the daemon's data home, just as the gateway does. No path is resolved
-/// until the CLI has accepted a run command. Each module identity this binary runs
-/// as keeps its logs under its own data folder.
+/// The folder of the module's log, beside its store: under the data home that every CortexKit
+/// program resolves alike, on Windows the local application folder. No path is resolved until
+/// the CLI has accepted a run command. Each module identity this binary runs as keeps its logs
+/// under its own data folder.
 fn logs_dir(module_id: &str) -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/share"))
-        })
-        .map(|home| home.join("cortexkit").join(module_id).join("logs"))
+    logs_dir_in(cortexkit_store_types::resolve_data_home().into(), module_id)
+}
+
+/// `None` for a relative data home: the log would land in whatever folder the module was
+/// started from.
+fn logs_dir_in(data_home: PathBuf, module_id: &str) -> Option<PathBuf> {
+    data_home
+        .is_absolute()
+        .then(|| data_home.join("cortexkit").join(module_id).join("logs"))
 }
 
 /// Logging failure must not take the harness offline. Stderr is the only

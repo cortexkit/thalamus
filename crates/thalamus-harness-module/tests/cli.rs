@@ -104,6 +104,39 @@ fn unknown_flag_is_refused_before_any_io() {
     }
 }
 
+/// The log lies beside the store, wherever the system keeps a program's data. Windows sets no
+/// `HOME`, and there the module once wrote no log at all.
+#[test]
+fn the_log_lies_in_the_systems_own_data_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = Command::new(staged_harness());
+    command.env_clear();
+    let data = if cfg!(windows) {
+        let local = home.path().join("AppData").join("Local");
+        std::fs::create_dir_all(&local).unwrap();
+        command
+            .env("USERPROFILE", home.path())
+            .env("LOCALAPPDATA", &local)
+            .env("APPDATA", home.path().join("AppData").join("Roaming"))
+            .envs(std::env::var_os("SystemRoot").map(|root| ("SystemRoot", root)));
+        local
+    } else {
+        command.env("HOME", home.path());
+        home.path().join(".local/share")
+    };
+    // The module stops at the missing connection file, after it has opened its log.
+    let output = command
+        .arg("--subc")
+        .arg(home.path().join("connection.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let logs = data.join("cortexkit").join("thalamus-harness").join("logs");
+    let mut files = std::fs::read_dir(&logs).unwrap_or_else(|error| panic!("{error}: {output:?}"));
+    assert!(files.next().is_some(), "{output:?}");
+}
+
 /// The module runs as one identity, whatever its environment says: there is no flag or
 /// variable that selects a second one, and `--pi-heads`, which once selected
 /// thalamus-pi, is refused by name.
