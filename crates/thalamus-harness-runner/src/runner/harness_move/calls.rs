@@ -30,7 +30,9 @@ use cortexkit_role_compaction::read::Role;
 use cortexkit_role_llm_runner::{
     errors::{self, SealedHistoryRefusal},
     harness_move::{Encoder, Header, MediaTotals, Model, Source, Through},
+    live::run_reasons::SPEND_LIMIT,
     ops,
+    run::RunReason,
     sealed::{
         check_parts, check_successor, ExportAnswer, ExportMedia, ExportRequest, FreezeAnswer,
         FreezeRequest, FreezeSealedAnswer, FreezeThrough, ImportAnswer, ImportRequest,
@@ -538,19 +540,19 @@ impl Runner {
             .snapshot(reference, |tx| queued_in(tx, session))?)
     }
 
-    /// Why the open run waits, when it does and can't go on by itself while the chat is held.
+    /// Why the open run waits, when only a person can let it go on: a spending limit. A run
+    /// that waits for a free account or for its restart goes on by itself while the chat is
+    /// held, so the coordinator only has to ask again.
     fn paused(&self, reference: &str, session: &SessionRecord) -> Result<Option<String>, Refusal> {
         let runs = self
             .store
             .snapshot(reference, |tx| tx.live_runs_on::<RunMeta>(&session.lineage))?;
-        Ok(runs.iter().rev().find_map(|run| {
-            let waits = run.pause_wait().or_else(|| {
-                let (paused, waits) = self.run_wait(reference, &run.run_id);
-                waits.filter(|_| paused)
-            })?;
-            let reason = serde_json::to_value(waits.reason).ok()?;
-            Some(reason.as_str().unwrap_or("paused").to_owned())
-        }))
+        let limit = RunReason::from(SPEND_LIMIT.to_owned());
+        let paused = runs.iter().any(|run| {
+            run.pause_wait()
+                .is_some_and(|waits| waits.reason.as_ref() == Some(&limit))
+        });
+        Ok(paused.then(|| SPEND_LIMIT.to_owned()))
     }
 
     /// The newest message, with the number `session.entries` gives it.

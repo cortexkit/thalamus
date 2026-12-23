@@ -416,3 +416,29 @@ async fn a_note_expires_in_a_frozen_chat() {
     assert_eq!(status(&rig, "late").await, json!({"state": "expired"}));
     assert_eq!(told(&rig, "late"), ["pending", "expired"]);
 }
+
+/// The coordinator ends the switch when it reads `paused`, so only a wait that needs a person
+/// is named. A run that a restart cut goes on by itself, also while the chat is held.
+#[tokio::test]
+async fn only_a_wait_for_a_person_is_named_to_the_coordinator() {
+    let (world, rig) = at_rest().await;
+    turn(&world, &rig, true);
+    for (kind, paused) in [("restart", None), ("spend", Some("spend_limit"))] {
+        rig.runner
+            .store
+            .write(&rig.key, |tx| {
+                let mut run = tx.runs::<RunRecord>()?.remove(0);
+                let waits = json!({"through": null, "cuts": 0, "kind": kind, "since_ms": 1});
+                run.restart = Some(serde_json::from_value(waits).unwrap());
+                tx.put_run(&run.run_id.clone(), &run)
+            })
+            .unwrap();
+        let answer = ask(&rig, kind).await;
+        assert_eq!(answer["idle"], false, "{kind}");
+        assert_eq!(
+            answer.get("paused").and_then(Value::as_str),
+            paused,
+            "{kind}"
+        );
+    }
+}
