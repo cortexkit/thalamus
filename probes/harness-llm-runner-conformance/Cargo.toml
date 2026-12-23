@@ -40,8 +40,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 
 [dev-dependencies]
 cortexkit-role-compaction = "=0.5.5"
-cortexkit-role-llm-runner-conformance = "=0.19.64"
-cortexkit-role-llm-runner = "=0.10.60"
+cortexkit-role-llm-runner-conformance = "=0.19.66"
+cortexkit-role-llm-runner = "=0.10.62"
 cortexkit-role-budget = "=0.1.10"
 cortexkit-role-harness = "=0.1.0"
 cortexkit-usage-steps = "=0.2.11"
