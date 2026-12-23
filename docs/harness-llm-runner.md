@@ -88,8 +88,12 @@ steer as a user message of its own.
   sent with a delivery list goes back to the queue instead, where `idle_start` can start it.
 - A module restart ends the running run, as before. A steer the agent had stored isn't sent
   again, and one it hadn't starts a run of its own.
+- A steer that expires while the tool call runs isn't given to the agent and reads
+  `expired`.
 
-Samples: [`thalamus-antigravity-steer-v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-steer-v1/).
+Samples: [`thalamus-antigravity-steer-v1.1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-steer-v1.1/),
+with an app's reads; [`v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-steer-v1/)
+holds the first recording.
 
 An Antigravity session takes a plan change (`session_change`) under the `immediately`
 rung only. Its `session.baseline` lists just that rung for tools and system text, and a

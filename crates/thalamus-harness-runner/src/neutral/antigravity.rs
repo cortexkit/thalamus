@@ -197,7 +197,22 @@ pub(crate) fn entry(
             Some(Part::new(id, body).with_seal(seal))
         })
         .collect();
-    Ok(Entry::new(ordinal, mid, role, written_at, parts))
+    // The agent stores every prompt alike, so these two facts, which the runner keeps beside
+    // the send, are all that tells a module's reminder or another agent's words from the
+    // person's own.
+    let (notice, speaks_for) = match role {
+        Role::User => (
+            known.notices.get(mid).cloned(),
+            known.speaks_for.get(mid).cloned(),
+        ),
+        _ => (None, None),
+    };
+    let mut entry = Entry::new(ordinal, mid, role, written_at, parts);
+    if let Some(notice) = notice {
+        entry = entry.with_notice(notice);
+    }
+    entry.speaks_for = speaks_for;
+    Ok(entry)
 }
 
 #[cfg(test)]
@@ -234,6 +249,30 @@ mod tests {
         assert!(
             matches!(&mapped[2].parts[0].body, PartBody::Text { text } if text == "checkpoint summary")
         );
+    }
+
+    #[test]
+    fn a_sent_prompt_keeps_who_sent_it_and_whose_words_it_carries() {
+        use cortexkit_role_compaction::read::NoticeOrigin;
+        let rows = [
+            json!({"id":"step-0","role":"user","parts":[{"text":"my own words"}]}),
+            json!({"id":"step-1","role":"user","parts":[{"text":"a reminder"}]}),
+        ];
+        let origin = NoticeOrigin::new("magic-context").with_template("reminder");
+        let mut known = Known::default();
+        known.notices.insert("step-1".into(), origin.clone());
+        known.speaks_for.insert(
+            "step-1".into(),
+            serde_json::from_value(json!({"agent_id": "agent-a"})).unwrap(),
+        );
+        let mapped = entries(&rows, 1, &known).unwrap();
+        assert!(mapped[0].notice.is_none() && mapped[0].speaks_for.is_none());
+        assert_eq!(mapped[1].notice, Some(origin));
+        assert!(mapped[1].speaks_for.is_some());
+        let plain = entries(&rows, 1, &Known::default()).unwrap();
+        assert_eq!(mapped[0].digest, plain[0].digest);
+        assert_ne!(mapped[1].digest, plain[1].digest);
+        assert_eq!(mapped[1].parts[0].digest, plain[1].parts[0].digest);
     }
 
     #[test]

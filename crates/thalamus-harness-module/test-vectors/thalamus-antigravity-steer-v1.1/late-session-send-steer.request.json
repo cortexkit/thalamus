@@ -1,0 +1,9 @@
+{
+  "method": "session.send",
+  "params": {
+    "client_message_id": "app-message-2",
+    "delivery": "steer",
+    "prompt": "And say when you are done.",
+    "send_id": "late"
+  }
+}

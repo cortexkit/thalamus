@@ -1715,7 +1715,7 @@ impl Runner {
                     let stopped = !run_live
                         || (matches!(state, host::HostState::Idle | host::HostState::Ended)
                             && !reserved);
-                    if stopped {
+                    if stopped || self.kept_steer_expired(&session, send, now)? {
                         self.requeue_unlanded_steer(
                             session_ref,
                             send,

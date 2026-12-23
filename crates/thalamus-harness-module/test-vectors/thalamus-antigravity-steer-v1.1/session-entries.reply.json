@@ -1,0 +1,144 @@
+{
+  "result": {
+    "entries": [
+      {
+        "digest": "6c13f41f1b1c8988869fef77d129b019f33e9b9e34d581174c5a1b4a35d9dbb6",
+        "mid": "step-0",
+        "ordinal": 1,
+        "parts": [
+          {
+            "digest": "4b5745e7595b8df55868317faeafc6d5a115bab967231f28395c1f65e031662e",
+            "id": "0",
+            "kind": "text",
+            "tag": 1,
+            "text": "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.",
+            "tokens": {
+              "count": 18
+            }
+          }
+        ],
+        "role": "user",
+        "written_at": 1797981988484
+      },
+      {
+        "digest": "a4d68b77fec2a425a5ca244429e446e62b65775d891b0af56b778edac4e49bcf",
+        "mid": "step-1",
+        "ordinal": 2,
+        "parts": [
+          {
+            "digest": "385cfa852b23f44220a6f9f63ad6de8bc25ef17dff8028f4d4b3b57a3c76f204",
+            "id": "0",
+            "kind": "text",
+            "tag": 2,
+            "text": "I will echo the sample text.",
+            "tokens": {
+              "count": 10
+            }
+          },
+          {
+            "call_id": "1486fd25-e696-4b06-98ed-9503d227e845",
+            "digest": "e4a94130e503f4a1517ac13e296b226ecddacebab3dd77955035bc6da6281a85",
+            "id": "1486fd25-e696-4b06-98ed-9503d227e845",
+            "input": {
+              "text": "sample text",
+              "toolSummary": "Echo text"
+            },
+            "kind": "tool",
+            "name": "mcp_thalamus_echo",
+            "output": "ECHO_RECOVERED",
+            "output_bytes": 14,
+            "status": "completed",
+            "tag": 3,
+            "tokens": {
+              "input": 20,
+              "output": 8
+            }
+          }
+        ],
+        "role": "assistant",
+        "written_at": 1797981988500
+      },
+      {
+        "digest": "4da7716e04117af964049e583e4fa86ae872c38bfb148feca1d39a2b5180a363",
+        "mid": "step-2",
+        "ordinal": 3,
+        "parts": [],
+        "role": "user",
+        "written_at": 1797981988787
+      },
+      {
+        "digest": "63a2d2f3464ea09361c2a59d1c58887f15e631da799c5f44470ee7aa00055eee",
+        "mid": "step-3",
+        "notice": {
+          "sender": "occipital"
+        },
+        "ordinal": 4,
+        "parts": [
+          {
+            "digest": "810ee68a93d8493ff9c1b88a8a93bfe912226411e0775c76ecc77a21db29c0fa",
+            "id": "0",
+            "kind": "text",
+            "tag": 4,
+            "text": "Please also count the words.",
+            "tokens": {
+              "count": 9
+            }
+          }
+        ],
+        "role": "user",
+        "written_at": 1797981989454
+      },
+      {
+        "digest": "533d9512f8dad5b6deeb5b6abec6e16e83180bd48e8553b435c7387b4f3321c9",
+        "mid": "step-4",
+        "notice": {
+          "sender": "magic-context",
+          "template": "reminder"
+        },
+        "ordinal": 5,
+        "parts": [
+          {
+            "digest": "74f4a1298c241dfdf69bacdc42b6b1206b0449658aadeb3302ce438a68543837",
+            "id": "0",
+            "kind": "text",
+            "tag": 5,
+            "text": "Reminder 3: the list is still open.",
+            "tokens": {
+              "count": 13
+            }
+          }
+        ],
+        "role": "user",
+        "written_at": 1797981989480
+      },
+      {
+        "digest": "6cc093920e1c248ceab112832285aef86ee644b58cb58e8fb367e2b7fd91849e",
+        "mid": "step-5",
+        "ordinal": 6,
+        "parts": [
+          {
+            "digest": "1386a88cd235f8a64695fb413d8fbc4b6507af5faf0635a07f7a060aa84c112d",
+            "id": "0",
+            "kind": "text",
+            "tag": 6,
+            "text": "Stand-in final response.",
+            "tokens": {
+              "count": 9
+            }
+          }
+        ],
+        "role": "assistant",
+        "written_at": 1797981989510
+      }
+    ],
+    "head": {
+      "newest": {
+        "digest": "6cc093920e1c248ceab112832285aef86ee644b58cb58e8fb367e2b7fd91849e",
+        "mid": "step-5",
+        "ordinal": 6
+      }
+    },
+    "token_family": "gemini/1",
+    "token_family_exact": true
+  }
+}

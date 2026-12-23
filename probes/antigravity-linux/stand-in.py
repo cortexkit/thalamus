@@ -55,6 +55,10 @@ class StandIn(BaseHTTPRequestHandler):
                 'reason': 'QUOTA_EXHAUSTED',
                 'metadata': {'quotaResetTimeStamp': '2030-01-01T00:00:00Z'},
             })
+        elif (not is_title and 'ANTIGRAVITY_UNAVAILABLE_ONCE' in prompt and echo in answers
+              and not (self.out / 'refused').exists()):
+            # The agent asks again a few seconds later, with the same request.
+            refusal = (503, 'UNAVAILABLE', {'reason': 'TEMPORARILY_UNAVAILABLE'})
         with self.lock:
             requests = self.out / 'requests.jsonl'
             # The gateway emits compact JSON. Keep the exact tool-declaration bytes.

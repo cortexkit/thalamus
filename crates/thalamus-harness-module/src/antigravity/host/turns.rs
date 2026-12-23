@@ -521,7 +521,7 @@ impl AntigravityHost {
             if !turn.landed.load(Ordering::Acquire) {
                 self.prove_delivery(&session.journal, turn)?;
             }
-            self.prove_steers(&session.journal, turn)?;
+            self.poll_steers(&session.journal, turn)?;
         }
         if let Some(tip) = tip {
             let point = session

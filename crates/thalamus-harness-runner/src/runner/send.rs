@@ -1812,6 +1812,21 @@ impl Runner {
         })
     }
 
+    /// When the send of `delivery` expires, if it does.
+    pub fn delivery_expiry(
+        &self,
+        session_ref: &str,
+        delivery: &DeliveryId,
+    ) -> Result<Option<u64>, Error> {
+        self.store.snapshot(session_ref, |tx| {
+            Ok(tx
+                .live_sends::<SendRecord>()?
+                .into_iter()
+                .find(|send| send.delivery_id == delivery.0)
+                .and_then(|send| send.ordered?.expires_at_ms))
+        })
+    }
+
     /// Boxed here so unoptimised callers keep pointers, not stack copies of the awaited future.
     #[allow(clippy::too_many_arguments)]
     fn admit_boxed<'a>(
