@@ -8,11 +8,14 @@ set -euo pipefail
 # THALAMUS_CLAUDE_CODE_BIN to <destination-directory>/claude.exe for the tests.
 mode=${1:-}
 case "$mode:$#" in
-    download:2|download:3) version=${3:-2.1.356} ;;
-    stage:3|stage:4) version=${4:-2.1.356} ;;
+    download:2|download:3) version=${3:-2.1.357} ;;
+    stage:3|stage:4) version=${4:-2.1.357} ;;
     *) echo "Usage: $0 download <bundle> [version] | stage <bundle> <destination> [version]" >&2; exit 2 ;;
 esac
 case "$version" in
+    2.1.357)
+        integrity='sha512-/Jf+46Z2miDNGQZzYuGNApikSv7ZmhOxAzMw2z102vpl7Sy7EyIG0AbV2ClhqY6zKRvdR5IbABqTHfih5ifYAg=='
+        ;;
     2.1.356)
         integrity='sha512-8zNgZhyt54ncy7yQpqnK7f5ZNBACpmLijnEohBpgChobrZbwhKlZDGkpU5P7Ymp35HmX23hrC1hP8rYJbaz+TA=='
         ;;
