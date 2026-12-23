@@ -10,8 +10,8 @@ pub struct Account {
     pub credential_id: String,
 }
 
-/// Account observations made by the gateway. A terminal refusal is not an invitation to
-/// choose a replacement account for the same run.
+/// Account observations made by the gateway. Only a usage limit lets routing name an account
+/// for the same run again ([`Routing::account_after_limit`]); a sign-out ends the run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountReport {
     Served,
@@ -33,12 +33,28 @@ pub trait Routing: Send + Sync {
         session: &Session,
         provider: &str,
         plane: &str,
+        request_id: &str,
     ) -> Result<Account, Refusal>;
 
+    /// The account the run goes on with after its own reached its usage limit, once that
+    /// limit is reported. Held while routing says to wait. `refused` names the accounts
+    /// whose limit stopped the request. None ends the run on its limit.
+    async fn account_after_limit(
+        &self,
+        _session: &Session,
+        _provider: &str,
+        _request_id: &str,
+        _refused: &[Account],
+    ) -> Option<Account> {
+        None
+    }
+
+    /// `request_id` is the one the account was asked for under.
     async fn report(
         &self,
         session: &Session,
         account: &Account,
+        request_id: &str,
         observation: AccountReport,
         times: AttemptTimes,
     );

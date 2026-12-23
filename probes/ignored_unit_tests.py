@@ -59,6 +59,8 @@ LOCAL_ROLLBACK_PROBES = {
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    "thalamus-harness-module antigravity::host::tests_real::account_wait::real_antigravity_waits_for_an_account_before_and_in_the_middle_of_a_turn",
+    "thalamus-harness-module antigravity::host::tests_real::account_wait::real_antigravity_a_stop_ends_the_wait_for_an_account_at_once",
     "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_records_plain_feed",
     # The host looks for its program: refused, installed from a loopback archive of the real
     # program, then replaced by the person's own copy and removed.
@@ -1108,6 +1110,8 @@ LOCAL_HOST_BINARY = {
     # forwards nothing and each run ends with routing's answer as its error.
     "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_runs_refused_an_account_end_with_routings_answer",
     "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_run_with_routing_unreachable_waits_until_cancelled",
+    "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_waits_for_an_account_before_and_in_the_middle_of_a_turn",
+    "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_a_stop_ends_the_wait_for_an_account_at_once",
     # The same gateway rig: after a turn that ended on the provider's 429, which Claude Code
     # drops, the history keeps every message of each later turn's request (one Claude Code
     # sends again under an id the runner numbered before the drop included), and the

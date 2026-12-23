@@ -129,6 +129,10 @@ struct Sessions {
     /// others are used.
     admissions: Mutex<VecDeque<Admission>>,
     account_request_ids: Mutex<Vec<String>>,
+    /// The accounts named as refusing, for each question after a usage limit.
+    after_limit: Mutex<Vec<Vec<crate::routing::Choice>>>,
+    /// What routing answers those questions, in turn; no account once they are used.
+    continued: Mutex<VecDeque<crate::routing::Choice>>,
     calls: Mutex<Vec<(String, Value)>>,
     billed_runs: Mutex<Vec<Option<String>>>,
     outcomes: Mutex<Vec<(String, ResponseOutcome)>>,
@@ -253,6 +257,24 @@ impl GatewaySessions for Sessions {
             self.account_for(session_ref, provider, model, hold_wait_max_s)
                 .await
         }
+    }
+
+    async fn account_after_limit(
+        &self,
+        _session_ref: &str,
+        _provider: &str,
+        _model: &str,
+        request: crate::runner::routing::LimitedRequest<'_>,
+    ) -> Option<crate::routing::Choice> {
+        self.account_request_ids
+            .lock()
+            .unwrap()
+            .push(request.request_id.to_owned());
+        self.after_limit
+            .lock()
+            .unwrap()
+            .push(request.refused.to_vec());
+        self.continued.lock().unwrap().pop_front()
     }
 
     async fn gateway_credential_refused(
@@ -2053,6 +2075,153 @@ async fn media_400_repairs_replay_the_same_refusal_without_reaching_the_provider
     }
     assert_eq!(rig.received(), 1);
     assert!(rig.sessions.too_long.lock().unwrap().is_empty());
+}
+
+fn usage_limit() -> Reply {
+    Reply {
+        status: 429,
+        headers: vec![
+            ("content-type", "application/json".to_owned()),
+            ("x-should-retry", "false".to_owned()),
+            ("anthropic-ratelimit-unified-status", "rejected".to_owned()),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "five_hour".to_owned(),
+            ),
+            ("anthropic-ratelimit-unified-reset", "1900000000".to_owned()),
+        ],
+        body: br#"{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}"#.to_vec(),
+    }
+}
+
+fn login(account_id: &str, credential_id: &str) -> crate::routing::Choice {
+    let Admission::Chosen(choice) = chosen(account_id, credential_id) else {
+        unreachable!()
+    };
+    choice
+}
+
+/// A request that met its account's usage limit goes out again, the same bytes, on the
+/// account routing names: another one, and then the first one again. Claude Code sees only
+/// the answer. Every attempt has its own billing row and its own report id.
+#[tokio::test]
+async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_names() {
+    let rig = rig().await;
+    rig.sessions.answer([chosen("acct-1", ONE)]);
+    rig.sessions
+        .continued
+        .lock()
+        .unwrap()
+        .extend([login("acct-2", TWO), login("acct-1", ONE)]);
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .extend([usage_limit(), usage_limit(), default_reply()]);
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    {
+        let received = rig.provider.received.lock().unwrap();
+        assert_eq!(
+            received
+                .iter()
+                .map(|got| got.headers["authorization"].to_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+            ["Bearer token-one", "Bearer token-two", "Bearer token-one"]
+        );
+        assert!(received.iter().all(|got| got.body == received[0].body));
+    }
+    assert_eq!(
+        *rig.sessions.after_limit.lock().unwrap(),
+        [
+            vec![login("acct-1", ONE)],
+            vec![login("acct-1", ONE), login("acct-2", TWO)]
+        ]
+    );
+    let ids: std::collections::BTreeSet<_> = rig
+        .sessions
+        .account_request_ids
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(ids.len(), 3, "each attempt is asked for under its own id");
+    let limited: Vec<_> = rig
+        .sessions
+        .limits
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, limit)| limit.account.credential_id.clone())
+        .collect();
+    assert_eq!(limited, [ONE, TWO]);
+    let last = rig.sessions.account_request_ids.lock().unwrap()[2].clone();
+    let served = eventually(|| rig.sessions.routing_reports().pop()).await;
+    assert_eq!(served["report"]["request_id"], last);
+    assert_eq!(served["report"]["credential_id"], ONE);
+    let billed = eventually(|| {
+        let billed = rig.sessions.billing_reports();
+        (billed.len() == 3).then_some(billed)
+    })
+    .await;
+    let mut billed: Vec<_> = billed
+        .iter()
+        .map(|row| {
+            (
+                row["credential_id"].as_str().unwrap().to_owned(),
+                row["outcome"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    billed.sort_unstable();
+    assert_eq!(
+        billed,
+        [(ONE, "completed"), (ONE, "failed"), (TWO, "failed")]
+            .map(|(login, outcome)| (login.to_owned(), outcome.to_owned()))
+    );
+    // Only the answer Claude Code got is told as the provider's answer.
+    assert_eq!(rig.sessions.answered.lock().unwrap().len(), 1);
+}
+
+/// Without an account to go on with, Claude Code gets the provider's own refusal, reported
+/// and billed once. A rate limit that proves no usage limit, an overload and a refused
+/// permission never lead to a second question.
+#[tokio::test]
+async fn only_a_proved_usage_limit_asks_for_another_account() {
+    let plain = |status: u16| Reply {
+        status,
+        headers: vec![("content-type", "application/json".to_owned())],
+        body: br#"{"type":"error","error":{"type":"other","message":"no"}}"#.to_vec(),
+    };
+    for (reply, status, asked) in [
+        (usage_limit(), 429, 1),
+        (plain(429), 429, 0),
+        (plain(529), 529, 0),
+        (plain(500), 500, 0),
+        (plain(403), 403, 0),
+    ] {
+        let body = reply.body.clone();
+        let rig = rig().await;
+        rig.sessions.answer([chosen("acct-1", ONE)]);
+        rig.provider.replies.lock().unwrap().push_back(reply);
+        let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+        assert_eq!(answer.status.as_u16(), status);
+        assert_eq!(answer.body, body, "{status}");
+        assert_eq!(rig.received(), 1, "{status}");
+        assert_eq!(
+            rig.sessions.after_limit.lock().unwrap().len(),
+            asked,
+            "{status}"
+        );
+        assert_eq!(rig.sessions.limits.lock().unwrap().len(), asked, "{status}");
+        let billed = eventually(|| {
+            let billed = rig.sessions.billing_reports();
+            (!billed.is_empty()).then_some(billed)
+        })
+        .await;
+        assert_eq!(billed.len(), 1, "{billed:?}");
+    }
 }
 
 /// The account the gateway chose itself, in the absence of a router, was never

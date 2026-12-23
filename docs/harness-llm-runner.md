@@ -931,7 +931,7 @@ there is one, and otherwise places the note according to the provider's message-
   | Routing couldn't be reached, didn't answer in time or answered something unreadable, and the module sent nothing | `account_selection_refused` | `transient` | absent | absent |
   | The same, on a run that held no account yet, while the module held the request to ask again (see "When routing doesn't answer" below) | `account_selection_refused` | `transient` | `account_selection_unavailable` | absent |
   | Routing answered `auth_required` (the only usable account needs a new sign-in) and the module sent nothing | `auth_required` | `auth_required` | `auth_required` | absent |
-  | The account the run was admitted on reached its usage limit: an accepted auth-plugin `exhausted` report for that admission, or a Claude Code gateway 429 with evidence of a usage limit | `account_limit_exhausted` | `transient` | absent | the provider's reset the report or the gateway carried, as `resets_at_ms` |
+  | The account the run was admitted on reached its usage limit: an accepted auth-plugin `exhausted` report for that admission, or a Claude Code gateway 429 with evidence of a usage limit, after which routing named no account to go on with | `account_limit_exhausted` | `transient` | absent | the provider's reset the report or the gateway carried, as `resets_at_ms` |
 
   An ordinary Claude Code gateway 429 is not reported as account exhaustion. If the run
   ends on that attempt, the runner reports a timed backoff for its routed account.
@@ -1202,13 +1202,14 @@ routing module at all.
 - **A run that already holds an account** keeps it: the plugin is answered `null` as
   before and goes on with the login it is using, and the Claude Code gateway answers
   503, so Claude Code retries the request.
-- **A run with no account yet, on Claude Code**: the gateway holds the request and asks
-  routing again after 1 s, doubling the wait each time routing stays silent, up to 30 s.
+- **A run with no account yet, on Claude Code or Antigravity**: the gateway holds the
+  request and asks routing again after 1 s, doubling the wait each time routing stays silent, up to 30 s.
   Meanwhile `run.status` and the head show the run `active` with
   `awaits {party: "runner", reason: "account_selection_unavailable", since_ms, next_ms}`.
-  The wait ends when routing answers, the request is abandoned (Claude Code gives up on a
-  request without response headers after a few minutes and sends it again, which waits
-  the same way), the run is cancelled or ends, or the module stops.
+  The wait ends when routing answers, the request is abandoned (an agent can give up on a
+  request without response headers after some minutes and send it again, which waits the
+  same way), the run is cancelled or ends, or the module stops. Claude Code gives up after
+  about six minutes, Google's agent 1.6.1 after five.
 - **A run with no account yet, on OpenCode 2 or Pi**, for a plugin that asks with
   `refusals: true` and `waits_for_selection: true`: the plugin is told
   `{refused: {code: "account_selection_refused", routing_code:
@@ -1221,6 +1222,38 @@ routing module at all.
 
 If the run ends while it waits, its error is `account_selection_refused` with
 `routing_code: "account_selection_unavailable"`.
+
+### Waiting for capacity or a saved reset
+
+Routing can answer "ask again at this time" instead of an account:
+`no_route {reason: "concurrency_full", reset_at_ms}`. A place on an account may be taken,
+or, with `waiting_for: "saved_reset"`, every account the run may use is at its limit and
+a saved reset (a credit that sets a limit back early) is being used. Routing repeats that
+answer for at most about a minute and then names an account or gives its normal refusal,
+so nothing here counts the time. The run reads `paused` with
+`awaits {party: "runner", reason: "concurrency_full", since_ms, next_ms}` meanwhile.
+
+- **OpenCode 2 and Pi**: the plugin waits. One that asks with `refusals: true` and
+  `waits_for_capacity: true` is told
+  `{refused: {code: "concurrency_full", routing_code, resets_at_ms}}`, and
+  `reason: "saved_reset"` too when that is what routing waits for. Any other or missing
+  `waiting_for` leaves the answer without a `reason`. A question with `mode: "continue"`
+  is answered the same way. A continuation `hold` with `waiting_for: "saved_reset"` is
+  told as `concurrency_full` as well, with the hold's `until_ms` as `resets_at_ms`. Every
+  other hold, and a plugin that doesn't set the flag, gets the refusal it always got.
+- **Claude Code and Antigravity**: the module's gateway holds the agent's request and asks
+  again at routing's time. That covers the first request of a run and a later one that has
+  to ask for an account. It also covers a request the provider refuses with a proved usage
+  limit before any reply was streamed. The gateway reports that limit, asks routing to
+  continue the run, and sends the same request again on the account routing names. That can
+  be another account, which writes the conversation to the prompt cache once more. An
+  account that already refused the request is used again only when routing first said to
+  wait. When routing names no account, the run ends on the provider's limit: Claude Code
+  gets the provider's own 429. An overload, a plain 429, a 5xx, a 401 and a 403 never start
+  such a question.
+
+The wait ends at once when the agent closes the request, as it does when a person stops the
+run, and nothing is sent then.
 
 ### A plugin naming the run's error
 
@@ -1310,6 +1343,13 @@ used to report the run's eventual end, not to answer a new account request. A no
 (including a hold, refusal, capacity pause, or unavailable answer) ends reuse until
 routing chooses an account again. If the plugin supplies candidates, the held
 credential must still be among them.
+
+A continuation can offer the run's own account again, when a later reading shows that its
+limit was set back. The offer must name both the account and the credential of the run; one
+that equals only one of them is malformed. The run keeps its admission, and the account
+counts as open from the time of the offer: a report of a limit met by a request sent before
+then is dropped, however late it comes. A report without `started_at_ms` counts as sent
+before when the question it names was answered before the offer.
 
 `mode: "continue"` bypasses per-run reuse. If a matching
 exhausted-account report and routing's `account_continue` capability are available, the

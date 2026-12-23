@@ -185,7 +185,7 @@ impl Attempt {
     }
 
     /// The provider refused the request, and the gateway sends it again on a renewed
-    /// token: the refused request's row goes to the runner now.
+    /// token or, after a usage limit, on the account routing names: the refused request's row goes to the runner now.
     pub(super) fn refused(&self) {
         self.send(names::FAILED, None);
     }

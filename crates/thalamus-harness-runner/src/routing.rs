@@ -320,6 +320,13 @@ pub struct Choice {
     pub provider: Option<String>,
 }
 
+impl Choice {
+    /// Whether both name the same account, signed in with the same credential.
+    pub fn same_login(&self, other: &Self) -> bool {
+        self.account_id == other.account_id && self.credential_id == other.credential_id
+    }
+}
+
 /// Must be present in `cortexkit-role-routing`'s auth-method table. A company
 /// gateway matches a harness's provider limit by what it serves, so its own provider
 /// id is never listed in that limit.
@@ -619,6 +626,14 @@ struct Admitted {
     origin: Option<String>,
 }
 
+impl Admitted {
+    /// When this choice was made, if a continuation has renewed it in `held` since then: a
+    /// request that went out on it was sent before the renewal.
+    fn chosen_before(&self, held: &Self) -> Option<u64> {
+        (self.chosen_at < held.chosen_at).then_some(self.chosen_at)
+    }
+}
+
 #[derive(Default)]
 struct AccountForCounters {
     total: AtomicU64,
@@ -697,6 +712,11 @@ pub struct Selection {
     pub refused: Option<String>,
     refusal_reason: Option<String>,
     capacity: Option<CapacityRefusal>,
+    /// The capacity wait is for a saved reset that is setting an account's usage limit
+    /// back (`detail.waiting_for`). It only informs: the wait is the same as for a place.
+    saved_reset: bool,
+    /// Whether the request was held at least once before this answer came.
+    pub(crate) waited: bool,
     /// Routing answered with an admission it had committed under this admission id
     /// earlier, which expired before it started ([`admission_id`]).
     pub expired: bool,
@@ -785,6 +805,32 @@ impl PlacedHold {
 enum CapacityRefusal {
     Full(CapacityPause),
     MissingReset,
+}
+
+impl CapacityRefusal {
+    fn until(resets_at_ms: Option<u64>, now_ms: u64) -> Self {
+        resets_at_ms.map_or(Self::MissingReset, |resets_at_ms| {
+            Self::Full(CapacityPause {
+                since_ms: now_ms,
+                resets_at_ms,
+            })
+        })
+    }
+
+    /// Routing's refusal `code` with `detail` as a wait for capacity, when it is one: the
+    /// answer to a first account question and to a continuation alike.
+    fn of(code: &str, detail: &Value, now_ms: u64) -> Option<Self> {
+        (code == "no_route" && detail["reason"] == "concurrency_full")
+            .then(|| Self::until(detail["reset_at_ms"].as_u64(), now_ms))
+    }
+}
+
+/// The one `detail.waiting_for` a caller is told of. Routing may name others later, and a
+/// name this module doesn't know changes nothing.
+const SAVED_RESET: &str = "saved_reset";
+
+fn waits_for_saved_reset(detail: &Value) -> bool {
+    detail["waiting_for"] == SAVED_RESET
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -900,6 +946,8 @@ impl Selection {
             refused: None,
             refusal_reason: None,
             capacity: None,
+            saved_reset: false,
+            waited: false,
             retry_after_secs: None,
             resets_at_ms: None,
             limit_window: None,
@@ -979,10 +1027,14 @@ impl Selection {
         }
         if waits_for_capacity {
             if let Some(pause) = self.capacity_pause() {
-                return Some(json!({
+                let mut refused = json!({
                     "code": cortexkit_role_llm_runner::errors::CONCURRENCY_FULL,
                     "routing_code": code, "resets_at_ms": pause.resets_at_ms,
-                }));
+                });
+                if self.saved_reset {
+                    refused["reason"] = json!(SAVED_RESET);
+                }
+                return Some(refused);
             }
         }
         let mut refused =
@@ -1505,7 +1557,7 @@ impl Relay {
             if !still_active() {
                 return ended(paused);
             }
-            let selection = tokio::select! {
+            let mut selection = tokio::select! {
                 biased;
                 _ = &mut abort => return ended(paused),
                 _ = &mut stopped => return ended(paused),
@@ -1535,6 +1587,7 @@ impl Relay {
                 self.set_account_event(session, run, Some(AccountEvent::Selection(wait)));
                 wait.delay_ms
             } else {
+                selection.waited = paused;
                 return selection;
             };
             paused = true;
@@ -1812,6 +1865,12 @@ impl Relay {
                 Some(event)
             }
         }
+    }
+
+    /// Lets `run` end on `limit`, the provider's word on its account, after a further
+    /// question gave it no account to go on with.
+    pub(crate) fn keep_limit(&self, session: &str, run: &str, limit: AccountEvent) {
+        self.set_account_event(session, run, Some(limit));
     }
 
     #[cfg(any(test, feature = "test-seams"))]
@@ -2185,20 +2244,15 @@ impl Relay {
                 "routing doesn't know the provider id it was asked about; no account was weighed, and the plugin is told no refusal");
         }
         let mut capacity = None;
+        let mut saved_reset = false;
         let (retry_after_secs, resets_at_ms) = match &result {
             Ok(Err(AccountForError::Refused(error))) if refused.is_some() => {
                 let now_ms = now();
                 let detail = &error["detail"];
-                if refused.as_deref() == Some("no_route") && detail["reason"] == "concurrency_full"
-                {
-                    capacity = Some(match detail["reset_at_ms"].as_u64() {
-                        Some(resets_at_ms) => CapacityRefusal::Full(CapacityPause {
-                            since_ms: now_ms,
-                            resets_at_ms,
-                        }),
-                        None => CapacityRefusal::MissingReset,
-                    });
-                }
+                capacity = refused
+                    .as_deref()
+                    .and_then(|code| CapacityRefusal::of(code, detail, now_ms));
+                saved_reset = capacity.is_some() && waits_for_saved_reset(detail);
                 refusal_timing(detail, now_ms)
             }
             _ => (None, None),
@@ -2474,6 +2528,8 @@ impl Relay {
             refused,
             refusal_reason,
             capacity,
+            saved_reset,
+            waited: false,
             retry_after_secs,
             resets_at_ms,
             limit_window,
@@ -2873,6 +2929,7 @@ impl Relay {
         if outcome == "served" && recorded.account == admission.account {
             recorded.used = true;
         }
+        let chosen_before = admission.chosen_before(recorded);
         drop(admissions);
         let served = if outcome != "served" || another_account {
             request_reports::Served::NoLimit
@@ -3030,11 +3087,13 @@ impl Relay {
                     .request_reports
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
+                let started = request_reports::report_time(&report["started_at_ms"], now);
                 if !reports.take_limit(
                     route.clone(),
                     request_reports::LimitReport {
                         session,
                         id,
+                        sent: started.or(chosen_before),
                         observed,
                         now,
                         pooled: fields["pool"].is_string(),
@@ -3212,13 +3271,15 @@ impl Relay {
         sequence: u64,
         limit: &RateLimited,
         id: Option<&str>,
+        started: Option<u64>,
         observed: Option<u64>,
     ) {
         let now = self.outbox.now_ms();
         let _order = self.order();
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
-        let Some(admission) = self.match_report(session, id).0 else {
+        let (admission, known) = self.match_report(session, id);
+        let Some(admission) = admission else {
             counters
                 .ignored_no_admission
                 .fetch_add(1, Ordering::Relaxed);
@@ -3240,25 +3301,48 @@ impl Relay {
             counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let chosen_before = record
+            .held
+            .iter()
+            .find_map(|held| (held.id == admission.id).then(|| admission.chosen_before(held))?);
+        let started = started.and_then(|at| request_reports::report_time(&json!(at), now));
         counters.exhausted.fetch_add(1, Ordering::Relaxed);
         let route = request_reports::Route::from(&admission);
-        if !self
+        let observed = observed.filter(|t| *t > 0 && *t <= now.saturating_add(5_000));
+        let mut reports = self
             .request_reports
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take_limit(
-                route.clone(),
-                request_reports::LimitReport {
-                    session,
-                    id,
-                    observed: observed.filter(|t| *t > 0 && *t <= now.saturating_add(5_000)),
-                    now,
-                    pooled: limit.pool.is_some(),
-                },
-            )
-        {
+            .unwrap_or_else(|p| p.into_inner());
+        if !reports.take_limit(
+            route.clone(),
+            request_reports::LimitReport {
+                session,
+                id,
+                sent: started.or(chosen_before),
+                observed,
+                now,
+                pooled: limit.pool.is_some(),
+            },
+        ) {
             return;
         }
+        // The evidence a continuation names. Routing takes only these two windows there; a
+        // limit without one is followed by an ordinary account question.
+        if let Some(window @ ("five_hour" | "seven_day")) = limit.limit_window {
+            let mut exhausted = continuation::ExhaustedAccount::new(
+                &admission.account.credential_id,
+                &admission.account.account_id,
+                window,
+                observed.unwrap_or(now),
+            );
+            exhausted.pool = limit.pool.clone();
+            exhausted.resets_at_ms = limit.resets_at.map(|(at_ms, _)| at_ms);
+            if let Some(id) = id.filter(|_| known) {
+                reports.note_evidence(session, id, exhausted.clone());
+            }
+            record.exhausted = Some((admission.id.clone(), exhausted));
+        }
+        drop(reports);
         record.limit_event = Some(route);
         if self.account_reuse_enabled() && limit.limit_window.is_some() {
             record.forget_credential(&admission.account.credential_id);
@@ -3302,7 +3386,7 @@ impl Relay {
 
     #[cfg(test)]
     fn rate_limited(&self, session: &str, sequence: u64, limit: &RateLimited) {
-        self.rate_limited_for(session, sequence, limit, None, None);
+        self.rate_limited_for(session, sequence, limit, None, None, None);
     }
 
     /// A company gateway refused the credential of the current, still-held admission.

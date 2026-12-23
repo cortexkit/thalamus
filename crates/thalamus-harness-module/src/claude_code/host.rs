@@ -3005,6 +3005,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         sequence: u64,
         limit: crate::routing::RateLimited,
         request_id: &str,
+        started_at_ms: u64,
         observed_at_ms: u64,
     ) {
         if let Some(runner) = self.runner() {
@@ -3013,9 +3014,29 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 sequence,
                 &limit,
                 Some(request_id),
+                Some(started_at_ms),
                 Some(observed_at_ms),
             );
         }
+    }
+
+    async fn account_after_limit(
+        &self,
+        session_ref: &str,
+        provider: &str,
+        model: &str,
+        request: crate::runner::routing::LimitedRequest<'_>,
+    ) -> Option<crate::routing::Choice> {
+        // As for a first question, Claude Code giving up on the request ends the wait.
+        self.runner()?
+            .admit_after_limit(
+                session_ref,
+                provider,
+                model,
+                request,
+                std::future::pending::<()>(),
+            )
+            .await
     }
 
     fn provider_request_started(&self, session_ref: &str) {

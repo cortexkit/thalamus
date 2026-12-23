@@ -1113,7 +1113,15 @@ async fn a_gateway_refusal_builds_the_runs_error_from_routings_answer() {
         "detail": {"retry_after_s": 120, "limit_window": "seven_day"}}));
     let admission = f
         .runner
-        .admit_gateway_account(&session, "anthropic", "opus")
+        .admit_gateway_request(
+            &session,
+            "anthropic",
+            "opus",
+            None,
+            None,
+            None,
+            std::future::pending::<()>(),
+        )
         .await;
     assert!(matches!(admission, Admission::Refused(_)), "{admission:?}");
     let error = f

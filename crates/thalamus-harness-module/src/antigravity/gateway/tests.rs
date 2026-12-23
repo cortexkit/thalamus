@@ -1,5 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use futures_util::stream::StreamExt;
@@ -19,6 +20,17 @@ const GENERATE: &str = "/v1beta/models/test-route:streamGenerateContent?alt=sse"
 struct Services {
     choices: Mutex<Vec<(String, String, String)>>,
     route_reports: Mutex<Vec<(Account, AccountReport)>>,
+    /// The request id of each report, in order.
+    report_ids: Mutex<Vec<String>>,
+    /// The accounts named as refusing, for each question after a limit.
+    after_limit: Mutex<Vec<Vec<Account>>>,
+    /// What routing answers those questions, in turn; no account once they are used.
+    continued: Mutex<VecDeque<Account>>,
+    /// Routing says "wait" to every question while set, until the notification.
+    waits: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    waiting: tokio::sync::Notify,
+    /// Dropped waits: a question that ended before routing answered it.
+    abandoned: Arc<std::sync::atomic::AtomicUsize>,
     reads: Mutex<Vec<(Account, ReceiptRead)>>,
     vault_reports: Mutex<Vec<(u64, VaultReport)>>,
     spend_checks: Mutex<Vec<(String, String, String)>>,
@@ -50,6 +62,26 @@ impl CatalogCheck for Services {
     }
 }
 
+struct Waiting(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Services {
+    async fn wait(&self) {
+        let release = self.waits.lock().unwrap().clone();
+        if let Some(release) = release {
+            let waiting = Waiting(self.abandoned.clone());
+            self.waiting.notify_one();
+            release.notified().await;
+            std::mem::forget(waiting);
+        }
+    }
+}
+
 #[async_trait]
 impl Routing for Services {
     async fn account_for(
@@ -57,7 +89,9 @@ impl Routing for Services {
         session: &Session,
         provider: &str,
         plane: &str,
+        _request_id: &str,
     ) -> Result<Account, Refusal> {
+        self.wait().await;
         let mut choices = self.choices.lock().unwrap();
         choices.push((session.run.run_id.clone(), provider.into(), plane.into()));
         if let Some(refusal) = self.routing_refusal.lock().unwrap().clone() {
@@ -69,10 +103,23 @@ impl Routing for Services {
         })
     }
 
+    async fn account_after_limit(
+        &self,
+        _session: &Session,
+        _provider: &str,
+        _request_id: &str,
+        refused: &[Account],
+    ) -> Option<Account> {
+        self.after_limit.lock().unwrap().push(refused.to_vec());
+        self.wait().await;
+        self.continued.lock().unwrap().pop_front()
+    }
+
     async fn report(
         &self,
         _session: &Session,
         account: &Account,
+        request_id: &str,
         observation: AccountReport,
         _times: services::AttemptTimes,
     ) {
@@ -80,6 +127,7 @@ impl Routing for Services {
             .lock()
             .unwrap()
             .push((account.clone(), observation));
+        self.report_ids.lock().unwrap().push(request_id.to_owned());
     }
 }
 
@@ -768,6 +816,8 @@ fn antigravity_payer_declares_and_records_a_neon_step() {
 
 #[tokio::test]
 async fn terminal_account_errors_report_once_and_never_lease_or_send_again_for_that_run() {
+    // After a usage limit the gateway asks routing once which account the run goes on with.
+    // Here routing names none, so the limit ends the run as the sign-outs do.
     for (status, reason, code, routing, vault) in [
         (
             StatusCode::TOO_MANY_REQUESTS,
@@ -837,6 +887,141 @@ async fn terminal_account_errors_report_once_and_never_lease_or_send_again_for_t
         let rows = fixture.services.rows.lock().unwrap();
         assert_eq!(rows.len(), 1, "{reason}");
         assert_eq!(rows[0].outcome.as_deref(), Some("failed"));
+        assert_eq!(
+            fixture.services.after_limit.lock().unwrap().len(),
+            usize::from(code == "ACCOUNT_LIMIT_EXHAUSTED"),
+            "{reason}"
+        );
+    }
+}
+
+fn named(account: &str) -> Account {
+    Account {
+        account_id: account.into(),
+        credential_id: format!("{account}-key"),
+    }
+}
+
+/// The request that met the limit goes out again on the account routing continues the run
+/// with, first another one and then the run's first account again. Each attempt has a
+/// billing row of its own and is reported under an id of its own, and the run's later
+/// requests stay on the last account.
+#[tokio::test]
+async fn a_request_that_met_a_usage_limit_goes_out_again_on_the_account_routing_names() {
+    let quota = || error(StatusCode::TOO_MANY_REQUESTS, "QUOTA_EXHAUSTED");
+    let fixture = Fixture::new(vec![quota(), quota(), success(), success()], IdentityRender).await;
+    let first = Account {
+        account_id: "account-1".into(),
+        credential_id: "credential-1".into(),
+    };
+    fixture
+        .services
+        .continued
+        .lock()
+        .unwrap()
+        .extend([named("other"), first.clone()]);
+    for _ in 0..2 {
+        assert_eq!(fixture.generate(planner()).await.0, StatusCode::OK);
+    }
+    assert_eq!(
+        *fixture.services.after_limit.lock().unwrap(),
+        [vec![first.clone()], vec![first.clone(), named("other")]]
+    );
+    let limit = AccountReport::Exhausted {
+        resets_at_ms: Some(1_893_456_000_000),
+    };
+    assert_eq!(
+        *fixture.services.route_reports.lock().unwrap(),
+        [
+            (first.clone(), limit),
+            (named("other"), limit),
+            (first.clone(), AccountReport::Served),
+            (first, AccountReport::Served),
+        ]
+    );
+    assert_eq!(
+        *fixture.services.report_ids.lock().unwrap(),
+        ["run", "run:limit-1", "run:limit-2", "run:limit-2"]
+    );
+    let seen = fixture.upstream.seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[0].1["request"], seen[2].1["request"]);
+    let rows = fixture.services.rows.lock().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.auth_selection.as_str(), row.outcome.as_deref().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            ("credential-1", "failed"),
+            ("other-key", "failed"),
+            ("credential-1", "completed"),
+            ("credential-1", "completed"),
+        ]
+    );
+    assert!(fixture.terminal.borrow().is_none());
+}
+
+/// The wait holds the agent's request at the start of a turn and in the middle of one, and
+/// ends at once when the agent closes the request, as it does when a person stops the turn,
+/// or when the session is gone. Nothing is sent then, and a request the agent sends again
+/// is asked for as the one that met the limit.
+#[tokio::test]
+async fn a_wait_for_an_account_ends_with_the_agents_request() {
+    for middle in [false, true] {
+        for forgotten in [false, true] {
+            let mut replies = vec![success()];
+            if middle {
+                replies.insert(0, error(StatusCode::TOO_MANY_REQUESTS, "QUOTA_EXHAUSTED"));
+            }
+            let fixture = Fixture::new(replies, IdentityRender).await;
+            let services = fixture.services.clone();
+            services.continued.lock().unwrap().push_back(named("other"));
+            *services.waits.lock().unwrap() = Some(Arc::default());
+            if middle {
+                // The first question of the run is answered at once.
+                let release = services.waits.lock().unwrap().clone().unwrap();
+                release.notify_one();
+            }
+            let sent = usize::from(middle);
+            {
+                let request = fixture.generate(planner());
+                tokio::pin!(request);
+                let waiting = async {
+                    for _ in 0..=sent {
+                        services.waiting.notified().await;
+                    }
+                };
+                tokio::select! {
+                    answer = &mut request => panic!("the request didn't wait: {answer:?}"),
+                    _ = waiting => (),
+                }
+                if forgotten {
+                    fixture.gateway.forget_session("session");
+                    let (status, _) = tokio::time::timeout(Duration::from_secs(5), request)
+                        .await
+                        .expect("the wait went on after its session was forgotten");
+                    assert_eq!(status, StatusCode::UNAUTHORIZED);
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while services.abandoned.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the wait went on after its request ended");
+            assert_eq!(fixture.upstream.seen.lock().unwrap().len(), sent);
+            assert!(fixture.terminal.borrow().is_none());
+            if forgotten {
+                continue;
+            }
+            *services.waits.lock().unwrap() = None;
+            assert_eq!(fixture.generate(planner()).await.0, StatusCode::OK);
+            assert_eq!(fixture.upstream.seen.lock().unwrap().len(), sent + 1);
+            let after = services.after_limit.lock().unwrap();
+            assert_eq!(after.len(), 2 * sent);
+            assert!(after.iter().all(|refused| refused.len() == 1), "{after:?}");
+        }
     }
 }
 

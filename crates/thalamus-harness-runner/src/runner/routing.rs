@@ -30,6 +30,18 @@ impl From<bool> for ReportQuestion<'_> {
     }
 }
 
+/// A gateway's request that the provider refused at its account's usage limit
+/// ([`Runner::admit_after_limit`]).
+#[derive(Clone, Copy)]
+pub struct LimitedRequest<'a> {
+    /// The id the next attempt is reported under, never one of an earlier attempt.
+    pub request_id: &'a str,
+    /// The accounts that refused this request at their limit.
+    pub refused: &'a [crate::routing::Choice],
+    /// The run and messages digest of a Claude Code main-thread step.
+    pub main: Option<(&'a str, &'a str)>,
+}
+
 fn stopped(stop: super::spend_check::Stop) -> crate::routing::Selection {
     let mut selection = crate::routing::Selection::of(Admission::NoRun);
     selection.spend_stop = Some(stop.refusal());
@@ -252,7 +264,7 @@ impl Runner {
     /// account routing chose, with a rate limit: routing hears it for the session's latest
     /// admission (`Relay::rate_limited`). Without a relay there is no one to tell.
     pub fn rate_limited(&self, session: &str, sequence: u64, limit: &crate::routing::RateLimited) {
-        self.rate_limited_for(session, sequence, limit, None, None);
+        self.rate_limited_for(session, sequence, limit, None, None, None);
     }
 
     pub fn rate_limited_for(
@@ -261,6 +273,7 @@ impl Runner {
         sequence: u64,
         limit: &crate::routing::RateLimited,
         id: Option<&str>,
+        started: Option<u64>,
         observed: Option<u64>,
     ) {
         let relay = self
@@ -270,7 +283,7 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(relay) = relay {
-            relay.rate_limited_for(session, sequence, limit, id, observed);
+            relay.rate_limited_for(session, sequence, limit, id, started, observed);
         }
     }
 
@@ -366,7 +379,7 @@ impl Runner {
         .admission
     }
 
-    /// The Claude Code gateway's account question for one model request. A capacity
+    /// A module gateway's account question for one model request. A capacity
     /// refusal holds that request on its original run until routing's reset time, then
     /// asks the same question again, unless the gateway client disconnects or the module
     /// stops first. With no reusable choice and no `request_id`, each attempt asks
@@ -427,50 +440,82 @@ impl Runner {
         .admission
     }
 
-    /// A gateway using a separate spend port asks routing for the run's account
-    /// first. The spend port checks the rendered request once its digest is known.
-    pub async fn admit_gateway_account(
+    /// The account that a gateway sends a request on once more, after the provider refused
+    /// it at the usage limit of its account and before the agent saw anything of a reply.
+    /// The gateway has reported that limit already. Routing is asked to continue the run,
+    /// and the request is held while routing says to wait, as in
+    /// [`Self::admit_account_until_capacity`]. Routing may answer another account, or the
+    /// run's own one when its limit was set back.
+    ///
+    /// None when the request can't be sent again: routing refused or didn't answer, the
+    /// run ended, or routing named an account in `refused` without a wait, which can only
+    /// lead to the same refusal. The run then ends on the limit the provider reported.
+    pub async fn admit_after_limit(
         &self,
         session: &str,
         provider: &str,
         model: &str,
-    ) -> Admission {
-        self.admit_gateway_account_for(session, provider, model, None)
-            .await
-    }
-
-    pub async fn admit_gateway_account_for(
-        &self,
-        session: &str,
-        provider: &str,
-        model: &str,
-        request_id: Option<&str>,
-    ) -> Admission {
-        self.admit_selection(
-            session,
-            provider,
-            model,
-            None,
-            None,
-            None,
-            None,
-            ReportQuestion {
-                id: request_id,
-                continuation: Some(Continuation::default()),
-            },
-            true,
-            false,
-            SpendAsk::Legacy,
-            crate::routing::TIMEOUT,
-            None::<std::future::Pending<()>>,
-            |_| true,
-        )
-        .await
-        .admission
+        request: LimitedRequest<'_>,
+        abort: impl Future<Output = ()> + Send,
+    ) -> Option<crate::routing::Choice> {
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        let run = self.admitted_run(session).ok()??.run_id;
+        let limit = relay
+            .account_wait(session, &run)
+            .filter(|event| matches!(event, crate::routing::AccountEvent::Limit { .. }));
+        let selection = self
+            .admit_selection(
+                session,
+                provider,
+                model,
+                // The request already waits for the answer, so a hold on the account that
+                // just refused it is no use.
+                Some(0),
+                None,
+                None,
+                None,
+                ReportQuestion {
+                    id: Some(request.request_id),
+                    continuation: Some(Continuation::default()),
+                },
+                true,
+                false,
+                match request.main {
+                    Some((run_id, messages_digest)) => SpendAsk::Claude {
+                        run_id,
+                        messages_digest,
+                    },
+                    None => SpendAsk::Legacy,
+                },
+                crate::routing::TIMEOUT,
+                Some(abort),
+                |_| true,
+            )
+            .await;
+        if let Admission::Chosen(choice) = selection.admission {
+            if selection.waited || !request.refused.iter().any(|own| own.same_login(&choice)) {
+                return Some(choice);
+            }
+            // Nothing goes out on it, so routing frees a place it reserved for the answer.
+            if let Some(ask) = &selection.admission_id {
+                relay.unused(session, ask);
+            }
+        }
+        if let Some(limit) = limit {
+            if matches!(self.admitted_run(session), Ok(Some(current)) if current.run_id == run) {
+                relay.keep_limit(session, &run, limit);
+            }
+        }
+        None
     }
 
     /// The run error routing's answer gives `run` after routing refused its model request
-    /// an account and the caller sent nothing ([`Self::admit_gateway_account`] withholds
+    /// an account and the caller sent nothing ([`Self::admit_gateway_request`] withholds
     /// such a request): the llm-runner contract's mapping of the refusal
     /// (`account_limit_exhausted` for an exhausted pool, say, with routing's code and
     /// wait). A gateway that ends the run's turn itself ends it with this error. `None`

@@ -126,7 +126,9 @@ async fn budget_hold_continues_keeps_replaces_and_clears_the_durable_hold() {
     for (index, account, key, hold) in [
         (1, "b", "b-key", Some(("hold-a", EXPIRES + 100))),
         (2, "c", "c-key", Some(("hold-c", EXPIRES + 200))),
-        (3, "d", "d-key", None),
+        // The run's own account again, after its limit was set back.
+        (3, "c", "c-key", Some(("hold-c", EXPIRES + 300))),
+        (4, "d", "d-key", None),
     ] {
         f.runner
             .route_account_reply(
@@ -164,6 +166,10 @@ async fn budget_hold_continues_keeps_replaces_and_clears_the_durable_hold() {
                     .store
                     .settle_budget_release(&owed, true, f.runner.now())
                     .unwrap();
+            }
+            3 => {
+                assert_eq!(recorded.unwrap().hold_id, "hold-c");
+                assert!(queue().is_none(), "the hold the run keeps is not released");
             }
             _ => {
                 assert!(recorded.is_none());

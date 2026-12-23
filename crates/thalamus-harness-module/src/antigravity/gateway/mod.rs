@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -95,7 +94,8 @@ pub struct GatewayHandle {
 struct Registration {
     session: Session,
     secret_digest: [u8; 32],
-    live: AtomicBool,
+    /// False once the session is registered again or forgotten.
+    live: watch::Sender<bool>,
     account: Arc<tokio::sync::Mutex<generate::RunAccount>>,
     terminal: watch::Sender<Option<RunError>>,
 }
@@ -115,7 +115,7 @@ impl GatewayHandle {
         let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let previous = sessions.remove(&session_ref);
         let (account, terminal) = if let Some(previous) = previous.filter(|previous| {
-            previous.live.store(false, Ordering::Release);
+            previous.live.send_replace(false);
             previous.session.run.run_id == run.run_id
         }) {
             (previous.account.clone(), previous.terminal.clone())
@@ -132,7 +132,7 @@ impl GatewayHandle {
             Arc::new(Registration {
                 session: Session { session_ref, run },
                 secret_digest: Sha256::digest(secret.as_bytes()).into(),
-                live: AtomicBool::new(true),
+                live: watch::Sender::new(true),
                 account,
                 terminal,
             }),
@@ -143,7 +143,7 @@ impl GatewayHandle {
     pub fn forget_session(&self, session_ref: &str) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(previous) = sessions.remove(session_ref) {
-            previous.live.store(false, Ordering::Release);
+            previous.live.send_replace(false);
         }
     }
 }

@@ -64,6 +64,9 @@ impl Relay {
                 .flatten();
         }
         let capabilities = capabilities.filter(|caps| caps.contains(ACCOUNT_CONTINUE))?;
+        // The selection id is new for every question, also when a plugin repeats its own
+        // word for word: routing answers an id it has seen with its first answer again,
+        // and a wait would then never end.
         let mut question = ContinueRequest::new(
             run,
             &previous.id,
@@ -151,7 +154,15 @@ impl Relay {
                         selection
                     }
                     Ok(ContinueAnswer::Hold(hold)) => {
+                        let saved_reset = waits_for_saved_reset(&hold.detail);
                         let mut selection = denied(hold.routing_code, &hold.detail);
+                        // The auth plugins read a hold as another thing, a wait on the
+                        // account they are on. A saved reset is told as the capacity wait
+                        // that a first question gets for it.
+                        if saved_reset {
+                            selection.capacity = Some(CapacityRefusal::until(hold.until_ms, now()));
+                            selection.saved_reset = true;
+                        }
                         if selection.retry_after_secs.is_none() {
                             selection.retry_after_secs = hold
                                 .until_ms
@@ -280,6 +291,11 @@ impl Relay {
         fence: Option<SelectionFence>,
         after: Option<&str>,
     ) -> Selection {
+        // Routing leaves out the login that reached its limit until a later reading shows the
+        // limit set back. It then offers the run's own account again, with one account the
+        // only offer there is.
+        let same_account = offer.account == question.exhausted.account;
+        let same_credential = offer.credential_id == question.exhausted.credential_id;
         let valid_for = offer.valid_until_ms.saturating_sub(now_ms);
         if valid_for == 0 {
             return Selection::of(Admission::Unavailable("expired"));
@@ -287,8 +303,7 @@ impl Relay {
         if offer.account.is_empty()
             || offer.credential_id.is_empty()
             || offer.decision_id.is_empty()
-            || offer.account == question.exhausted.account
-            || offer.credential_id == question.exhausted.credential_id
+            || same_account != same_credential
             || candidates
                 .filter(|view| !view.is_null())
                 .is_some_and(|view| {
@@ -376,6 +391,7 @@ impl Relay {
             Ok(revision) => revision,
             Err(why) => return Selection::of(Admission::Unavailable(why)),
         };
+        let reopened = offer.credential_id == question.exhausted.credential_id;
         previous.account.account_id = offer.account;
         previous.account.credential_id = offer.credential_id;
         previous.chosen_at = chosen_at;
@@ -409,6 +425,16 @@ impl Relay {
         record.held.retain(|a| a.id != previous.id);
         record.held.push(previous.clone());
         record.exhausted = None;
+        if reopened {
+            let route = request_reports::Route::from(&previous);
+            if record.limit_event.as_ref() == Some(&route) {
+                record.limit_event = None;
+            }
+            self.request_reports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reopened(session, run, &route, chosen_at);
+        }
         let mut latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
         if !latest
             .get(session)
@@ -474,5 +500,10 @@ fn refusal(code: String, detail: &Value, now_ms: u64) -> Selection {
         .as_str()
         .filter(|window| usable_provider_code(window))
         .map(str::to_owned);
+    selection.capacity = selection
+        .refused
+        .as_deref()
+        .and_then(|code| CapacityRefusal::of(code, detail, now_ms));
+    selection.saved_reset = selection.capacity.is_some() && waits_for_saved_reset(detail);
     selection
 }

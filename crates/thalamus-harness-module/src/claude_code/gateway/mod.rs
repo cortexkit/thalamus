@@ -71,6 +71,7 @@ pub(crate) use kept::ReplyUsage;
 mod vault_upstream;
 mod warm;
 pub use crate::runner::media_limits::MediaNote;
+use crate::runner::routing::LimitedRequest;
 pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use pass_through::ANSWERED;
@@ -491,9 +492,24 @@ pub trait GatewaySessions: Send + Sync {
         sequence: u64,
         limit: RateLimited,
         _request_id: &str,
+        _started_at_ms: u64,
         _observed_at_ms: u64,
     ) {
         self.rate_limited(session_ref, sequence, limit).await;
+    }
+
+    /// The account to send `request` on once more, after the provider refused it at its
+    /// account's usage limit, reported with [`Self::rate_limited_for`]. The answer can take
+    /// minutes: it is held while routing says to wait. None ends the request on the
+    /// provider's refusal.
+    async fn account_after_limit(
+        &self,
+        _session_ref: &str,
+        _provider: &str,
+        _model: &str,
+        _request: LimitedRequest<'_>,
+    ) -> Option<crate::routing::Choice> {
+        None
     }
 
     /// A main-thread model request is being sent upstream, after all admission checks.
@@ -1136,18 +1152,26 @@ async fn unleased(
     main: Option<credential::MainStep<'_>>,
     refusal: Refusal,
 ) -> Refusal {
-    let Some(step) = main else {
-        return refusal;
-    };
+    spend_stop(state, hosted, main).await.unwrap_or(refusal)
+}
+
+/// The refusal of a step without an account when a spending limit paused its run, or its
+/// run ended.
+async fn spend_stop(
+    state: &State,
+    hosted: &HostedSession,
+    main: Option<credential::MainStep<'_>>,
+) -> Option<Refusal> {
+    let step = main?;
     match state
         .sessions
         .spend_gate(&hosted.session_ref, step.run_id, step.messages_digest, None)
         .await
     {
         answer @ (spend_gate::Answer::Pause { .. } | spend_gate::Answer::Stop) => {
-            spend_stopped(state, hosted, &answer)
+            Some(spend_stopped(state, hosted, &answer))
         }
-        _ => refusal,
+        _ => None,
     }
 }
 
@@ -1269,7 +1293,7 @@ async fn serve(
         run_id,
         messages_digest: &messages_digest,
     });
-    let request_id = uuid::Uuid::new_v4().to_string();
+    let mut request_id = uuid::Uuid::new_v4().to_string();
     // Kept only for the tests' record of what each request would have been sent as.
     #[cfg(test)]
     let written = request.body.clone();
@@ -1678,23 +1702,7 @@ async fn serve(
     // Without compaction the account is picked after rendering. Its admission can
     // freeze or lower the cap on this very request, without rewriting the prompt.
     if picked_after_rendering && causes.is_some() {
-        if let Some(run_id) = media_run_id {
-            if let Some(cap) = state
-                .sessions
-                .exact_output_limit(&hosted.session_ref, run_id)
-                .map_err(|why| Refusal::plan_unavailable(&why))?
-            {
-                let capped = render::set_output_cap(&outbound, cap).map_err(|error| {
-                    Refusal::invalid(&format!("could not set the output cap: {error:?}"))
-                })?;
-                if let Some((written, sent)) = capped.thinking {
-                    state
-                        .sessions
-                        .thinking_budget_lowered(&hosted.session_ref, written, sent);
-                }
-                outbound = Bytes::from(capped.body);
-            }
-        }
+        outbound = with_account_cap(state, hosted, media_run_id, outbound)?;
     }
     let mut chosen = match picked.lease(&state.vault).await {
         Ok(chosen) => chosen,
@@ -1702,22 +1710,7 @@ async fn serve(
     };
     // The last check before the request goes out, on the account that sends it: a step
     // the spending limits pause or whose run already ended is neither sent nor billed.
-    let step_token = match main_step {
-        None => None,
-        Some(step) => match state
-            .sessions
-            .spend_gate(
-                &hosted.session_ref,
-                step.run_id,
-                step.messages_digest,
-                Some(chosen.lease.account.credential_id.as_str()),
-            )
-            .await
-        {
-            spend_gate::Answer::Forward { step_token } => step_token,
-            answer => return Err(spend_stopped(state, hosted, &answer)),
-        },
-    };
+    let mut step_token = spend_cleared(state, hosted, main_step, &chosen).await?;
     let account = picked_us + Spent::lap(&mut mark);
     spent.log(
         hosted,
@@ -1731,7 +1724,11 @@ async fn serve(
     let mut sending = None;
     let mut renewed = false;
     let held = state.sessions.run_catalog(&hosted.session_ref);
-    let (response, now, model_started_at_ms) = loop {
+    // The accounts that refused this request at their usage limit.
+    let mut refused_by = Vec::new();
+    // Whether the next send starts the request, rather than repeats it on a renewed token.
+    let mut starts = true;
+    let (response, now, model_started_at_ms, limited) = loop {
         // Rendering, admission and leasing may have waited while the run ended.
         let current = require_run(&*state.sessions, &hosted.session_ref)?;
         if let Some(response) = run.same_as(&current).then(|| run.replay()).flatten() {
@@ -1744,7 +1741,12 @@ async fn serve(
             .map_err(|refusal| untrusted(state, hosted, &run, refusal))?;
         if sending.is_none() {
             record_handoff().await;
+        }
+        if starts {
+            starts = false;
             state.sessions.provider_request_started(&hosted.session_ref);
+        }
+        if sending.is_none() {
             sending = Some(
                 state
                     .kept
@@ -1761,7 +1763,8 @@ async fn serve(
                 headers,
                 outbound.clone(),
             )
-            .await?;
+            .await?
+            .map(|body| body.map_err(|e| -> BoxError { e.into() }).boxed_unsync());
         let received_at = std::time::SystemTime::now();
         vault_upstream::remove_reflected_headers(response.headers_mut(), &chosen.lease);
         let status = response.status().as_u16();
@@ -1795,8 +1798,63 @@ async fn serve(
                 }
             }
         }
-        break (response, received_at, model_started_at_ms);
+        let limit = (status == 429 && chosen.by.routed())
+            .then(|| {
+                credential::rate_limited(&chosen.lease.account, response.headers(), received_at)
+            })
+            .flatten();
+        let Some(limit) = limit else {
+            break (response, received_at, model_started_at_ms, None);
+        };
+        // The account's usage limit is reached. Nothing of a reply has reached Claude Code,
+        // so routing may continue the run and this same request goes out again. Dropping
+        // the attempt sends its billing row, also when Claude Code gives up meanwhile.
+        let attempt = payer::answered(
+            &state.sessions,
+            hosted,
+            &chosen,
+            model,
+            &response,
+            main_step.map(|step| step.run_id),
+            step_token.as_deref(),
+        );
+        refused_by.push(limit.account.clone());
+        log_answer(
+            hosted,
+            &chosen,
+            response.status(),
+            asked_wait_secs(&chosen, status, response.headers(), received_at),
+        );
+        let next = after_limit(LimitedAttempt {
+            state,
+            hosted,
+            model,
+            main: main_step,
+            refused_by: &refused_by,
+            limit,
+            request_id: &request_id,
+            started_at_ms: model_started_at_ms,
+            observed_at_ms: credential::millis(received_at),
+            response,
+        })
+        .await?;
+        let (next_id, next) = match next {
+            AfterLimit::Again { request_id, chosen } => (request_id, chosen),
+            AfterLimit::Ended(response) => {
+                break (response, received_at, model_started_at_ms, Some(attempt))
+            }
+        };
+        attempt.refused();
+        request_id = next_id;
+        chosen = *next;
+        renewed = false;
+        starts = true;
+        if causes.is_some() {
+            outbound = with_account_cap(state, hosted, media_run_id, outbound)?;
+        }
+        step_token = spend_cleared(state, hosted, main_step, &chosen).await?;
     };
+    let limit_reported = limited.is_some();
     // Kept once the provider has answered it, as sent: a fork of the session may be based
     // on it, with the reply that comes back for it.
     let kept = sending
@@ -1816,15 +1874,17 @@ async fn serve(
         );
 
     let status = response.status();
-    let attempt = payer::answered(
-        &state.sessions,
-        hosted,
-        &chosen,
-        model,
-        &response,
-        main_step.map(|step| step.run_id),
-        step_token.as_deref(),
-    );
+    let attempt = limited.unwrap_or_else(|| {
+        payer::answered(
+            &state.sessions,
+            hosted,
+            &chosen,
+            model,
+            &response,
+            main_step.map(|step| step.run_id),
+            step_token.as_deref(),
+        )
+    });
     // A 400's body is read for the provider's words on a length refusal; a 401 or 403 from
     // a company gateway for its code. A 413's body can also identify a media refusal.
     // Other responses stream through unread.
@@ -1840,12 +1900,10 @@ async fn serve(
             vault_upstream::auth_response(response, &chosen.lease).await;
         (response, provider_code, None, None)
     };
-    let retry_after_secs = if chosen.lease.upstream.gateway() {
-        credential::gateway_retry_wait_secs(status.as_u16(), response.headers(), now)
-    } else {
-        credential::retry_wait_secs(status.as_u16(), response.headers(), now)
-    };
-    log_answer(hosted, &chosen, status, retry_after_secs);
+    let retry_after_secs = asked_wait_secs(&chosen, status.as_u16(), response.headers(), now);
+    if !limit_reported {
+        log_answer(hosted, &chosen, status, retry_after_secs);
+    }
     if let Some(message) = &too_long {
         state
             .sessions
@@ -1863,7 +1921,7 @@ async fn serve(
         (status == StatusCode::TOO_MANY_REQUESTS)
             .then(|| credential::backoff_at_ms(now, retry_after_secs)),
     );
-    if chosen.by.routed() {
+    if chosen.by.routed() && !limit_reported {
         let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let sessions = state.sessions.clone();
         let session_ref = hosted.session_ref.clone();
@@ -1873,22 +1931,8 @@ async fn serve(
             sessions
                 .gateway_credential_refused(&session_ref, sequence, refusal)
                 .await;
-        } else if status == StatusCode::TOO_MANY_REQUESTS {
-            // Only a proved account limit is reported here. Claude can retry a plain
-            // 429; the relay observes it only if the run ends on that attempt.
-            if let Some(limit) =
-                credential::rate_limited(&chosen.lease.account, response.headers(), now)
-            {
-                sessions
-                    .rate_limited_for(
-                        &session_ref,
-                        sequence,
-                        limit,
-                        &request_id,
-                        credential::millis(now),
-                    )
-                    .await;
-            }
+        // Only a proved account limit is reported, above. Claude can retry a plain 429; the
+        // relay observes it only if the run ends on that attempt.
         } else if let Some(mut report) =
             credential::report(&chosen.lease.account, status.as_u16(), response.headers())
         {
@@ -1914,6 +1958,163 @@ async fn serve(
         model,
         started_at_ms,
     )
+}
+
+/// How long an answer to a request on `chosen` asks to wait before the next try.
+fn asked_wait_secs(
+    chosen: &credential::Chosen,
+    status: u16,
+    headers: &HeaderMap,
+    at: std::time::SystemTime,
+) -> Option<f64> {
+    if chosen.lease.upstream.gateway() {
+        credential::gateway_retry_wait_secs(status, headers, at)
+    } else {
+        credential::retry_wait_secs(status, headers, at)
+    }
+}
+
+/// A request the provider refused at the usage limit of the account routing chose.
+struct LimitedAttempt<'a> {
+    state: &'a State,
+    hosted: &'a HostedSession,
+    model: &'a str,
+    main: Option<credential::MainStep<'a>>,
+    /// The accounts that refused this request so far, this one included.
+    refused_by: &'a [crate::routing::Choice],
+    limit: RateLimited,
+    request_id: &'a str,
+    started_at_ms: u64,
+    observed_at_ms: u64,
+    response: Response<GatewayBody>,
+}
+
+enum AfterLimit {
+    /// Send the request again on this account, reported under this id.
+    Again {
+        request_id: String,
+        chosen: Box<credential::Chosen>,
+    },
+    /// No account to go on with: the provider's own refusal answers Claude Code.
+    Ended(Response<GatewayBody>),
+}
+
+/// Report the limit, and ask routing which account the run goes on with. The question is
+/// held while routing says to wait. Boxed, because it is awaited inside the already large
+/// future of [`serve`].
+fn after_limit<'a>(
+    attempt: LimitedAttempt<'a>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<AfterLimit, Refusal>> + Send + 'a>> {
+    Box::pin(async move {
+        let LimitedAttempt {
+            state,
+            hosted,
+            model,
+            main,
+            refused_by,
+            limit,
+            request_id,
+            started_at_ms,
+            observed_at_ms,
+            response,
+        } = attempt;
+        let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        state
+            .sessions
+            .rate_limited_for(
+                &hosted.session_ref,
+                sequence,
+                limit,
+                request_id,
+                started_at_ms,
+                observed_at_ms,
+            )
+            .await;
+        // Read now, because the provider may close its connection during a long wait.
+        let response = refused::limit_refusal(response).await?.response;
+        let next_id = uuid::Uuid::new_v4().to_string();
+        let next = state
+            .sessions
+            .account_after_limit(
+                &hosted.session_ref,
+                "anthropic",
+                model,
+                LimitedRequest {
+                    request_id: &next_id,
+                    refused: refused_by,
+                    main: main.map(|step| (step.run_id, step.messages_digest)),
+                },
+            )
+            .await;
+        let Some(choice) = next else {
+            // Routing may have answered with a spending limit, which pauses the run.
+            return match spend_stop(state, hosted, main).await {
+                Some(stopped) => Err(stopped),
+                None => Ok(AfterLimit::Ended(response)),
+            };
+        };
+        match credential::renewed(&state.vault, choice).await {
+            Ok(chosen) => Ok(AfterLimit::Again {
+                request_id: next_id,
+                chosen: Box::new(chosen),
+            }),
+            Err(refusal) => Err(unleased(state, hosted, main, refusal).await),
+        }
+    })
+}
+
+/// `outbound` with the output cap routing resolved for the account it goes out on, the rest
+/// of it unchanged. An admission can lower the cap after the request was rendered.
+fn with_account_cap(
+    state: &State,
+    hosted: &HostedSession,
+    run_id: Option<&str>,
+    outbound: Bytes,
+) -> Result<Bytes, Refusal> {
+    let Some(run_id) = run_id else {
+        return Ok(outbound);
+    };
+    let Some(cap) = state
+        .sessions
+        .exact_output_limit(&hosted.session_ref, run_id)
+        .map_err(|why| Refusal::plan_unavailable(&why))?
+    else {
+        return Ok(outbound);
+    };
+    let capped = render::set_output_cap(&outbound, cap)
+        .map_err(|error| Refusal::invalid(&format!("could not set the output cap: {error:?}")))?;
+    if let Some((written, sent)) = capped.thinking {
+        state
+            .sessions
+            .thinking_budget_lowered(&hosted.session_ref, written, sent);
+    }
+    Ok(Bytes::from(capped.body))
+}
+
+/// The spending limits' step token for sending on `chosen`, or the refusal when they pause
+/// the step or its run already ended.
+async fn spend_cleared(
+    state: &State,
+    hosted: &HostedSession,
+    main: Option<credential::MainStep<'_>>,
+    chosen: &credential::Chosen,
+) -> Result<Option<String>, Refusal> {
+    let Some(step) = main else {
+        return Ok(None);
+    };
+    match state
+        .sessions
+        .spend_gate(
+            &hosted.session_ref,
+            step.run_id,
+            step.messages_digest,
+            Some(chosen.lease.account.credential_id.as_str()),
+        )
+        .await
+    {
+        spend_gate::Answer::Forward { step_token } => Ok(step_token),
+        answer => Err(spend_stopped(state, hosted, &answer)),
+    }
 }
 
 fn gateway_auth_refusal(

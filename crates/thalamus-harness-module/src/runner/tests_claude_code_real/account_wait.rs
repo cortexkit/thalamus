@@ -217,3 +217,150 @@ async fn real_claude_code_run_with_routing_unreachable_waits_until_cancelled() {
         "a request reached the model"
     );
 }
+
+/// A little longer than the minute that routing says to wait for a saved reset.
+const WAITS: usize = 13;
+
+fn at_limit(ask_again_ms: u64) -> crate::routing::tests::AccountAnswer {
+    Box::new(move || {
+        Err(
+            json!({"code": "no_route", "detail": {"reason": "concurrency_full",
+            "waiting_for": "saved_reset", "reset_at_ms": crate::now().0 + ask_again_ms}}),
+        )
+    })
+}
+
+fn own_account() -> crate::routing::tests::AccountAnswer {
+    Box::new(|| {
+        Ok(json!({"account": {"account_id": "acct-2",
+            "credential_id": crate::claude_code::gateway::tests::TWO},
+            "reason": {"decision_id": "first-choice"}}))
+    })
+}
+
+fn usage_limit() -> crate::claude_code::gateway::tests::Reply {
+    refusal(
+        429,
+        "rate_limit_error",
+        &[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "five_hour",
+            ),
+            ("anthropic-ratelimit-unified-reset", "1900000000"),
+        ],
+    )
+}
+
+async fn waiting(rig: &Rig, binding: &super::super::Binding, run: &Value) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let status = rig
+            .call(binding, "run.status", json!({"run_id": run}))
+            .await;
+        if status["state"] == "paused" {
+            return status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run never showed its wait: {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Claude Code keeps its request open for more than a minute, at the start of a turn and in
+/// the middle of one, where its own account reached its usage limit and is offered again.
+/// It never sees the limit, and the run completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_waits_for_an_account_before_and_in_the_middle_of_a_turn() {
+    let rig = Rig::start("real-claude-code-saved-reset").await;
+    let routed = rig.route_through_gateway().await;
+    *routed.fake.capabilities.lock().unwrap() = Some(["account_continue".to_owned()].into());
+    let mut script: Vec<_> = (0..WAITS).map(|_| at_limit(5_000)).collect();
+    script.push(own_account());
+    script.extend((0..WAITS).map(|_| at_limit(5_000)));
+    script.push(Box::new(|| {
+        Ok(json!({"kind": "offer", "account": "acct-2",
+            "credential_id": crate::claude_code::gateway::tests::TWO,
+            "decision_id": "after-reset", "valid_until_ms": 4_000_000_000_000u64}))
+    }));
+    routed.fake.account_script.lock().unwrap().extend(script);
+    routed.answer([
+        echo_call_reply("msg_before_limit", "toolu_before_limit"),
+        usage_limit(),
+        text_reply("Done after the reset."),
+    ]);
+    let binding = rig.binding("cc-saved-reset");
+    let began = std::time::Instant::now();
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "call echo, then answer", "send_id": "cc-reset",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    let shown = waiting(&rig, &binding, &run).await;
+    assert_eq!(shown["awaits"]["reason"], "concurrency_full", "{shown}");
+    assert!(shown["awaits"]["next_ms"].is_u64(), "{shown}");
+    assert!(routed.tokens().is_empty());
+    let status = settle(&rig.runner, &binding, &run, 240).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(began.elapsed() >= std::time::Duration::from_secs(10 * WAITS as u64));
+    assert_eq!(
+        routed.asked(),
+        2 * WAITS + 2,
+        "Claude Code gave up on a held request and sent another"
+    );
+    let received = routed.upstream.received.lock().unwrap();
+    assert_eq!(received.len(), 3);
+    assert_eq!(received[1].body, received[2].body);
+}
+
+/// A person stops the run while its request waits for an account. The run ends at once,
+/// nothing goes out, and routing isn't asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_a_stop_ends_the_wait_for_an_account_at_once() {
+    for middle in [false, true] {
+        let rig = Rig::start(&format!("real-claude-code-stopped-wait-{middle}")).await;
+        let routed = rig.route_through_gateway().await;
+        {
+            let mut script = routed.fake.account_script.lock().unwrap();
+            if middle {
+                script.push_back(own_account());
+            }
+            script.push_back(at_limit(4_000));
+        }
+        *routed.fake.answer.lock().unwrap() = Err(json!({"code": "asked_after_the_stop"}));
+        if middle {
+            routed.answer([usage_limit()]);
+        }
+        let binding = rig.binding(&format!("cc-stopped-wait-{middle}"));
+        let run = rig
+            .start_run(
+                &binding,
+                json!({"prompt": "say something", "send_id": "cc-stopped",
+                    "model": model(), "plan": plan()}),
+            )
+            .await;
+        waiting(&rig, &binding, &run).await;
+        let sent = routed.tokens().len();
+        let stopped = std::time::Instant::now();
+        let reply = rig
+            .call(&binding, "run.cancel", json!({"run_id": run}))
+            .await;
+        assert_eq!(reply, "ack", "{reply}");
+        let status = ended(&rig, &binding, &run).await;
+        assert_eq!(status["state"], "cancelled", "{status}");
+        assert!(
+            stopped.elapsed() < std::time::Duration::from_secs(3),
+            "middle: {middle}"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert_eq!(routed.tokens().len(), sent, "middle: {middle}");
+        assert_eq!(routed.asked(), 1 + usize::from(middle), "middle: {middle}");
+    }
+}

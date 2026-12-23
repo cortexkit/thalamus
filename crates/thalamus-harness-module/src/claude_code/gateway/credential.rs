@@ -519,6 +519,15 @@ pub(super) async fn pick(
     }
 }
 
+/// The account routing continues a run on after a usage limit, with its token read.
+pub(super) async fn renewed(vault: &Vault, choice: Choice) -> Result<Chosen, Refusal> {
+    let picked = Picked {
+        account: routed_account(vault, choice).await?,
+        by: ChosenBy::Routing,
+    };
+    picked.lease(vault).await
+}
+
 /// Whether two Claude subscription account ids name the same account. The vault writes a
 /// Claude login's id either as `<account>` or, once it knows the login's organization, as
 /// `<account>:<organization>`, and it rewrites a login from the first form to the second

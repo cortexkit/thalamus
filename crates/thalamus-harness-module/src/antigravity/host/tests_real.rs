@@ -14,6 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 use subc_protocol::BindIdentity;
 
+mod account_wait;
 mod call_identity;
 mod cancelled_call;
 mod compaction_resume;

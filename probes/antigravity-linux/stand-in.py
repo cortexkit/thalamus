@@ -57,7 +57,9 @@ class StandIn(BaseHTTPRequestHandler):
         if not is_title and 'ANTIGRAVITY_TOS_VIOLATION' in prompt:
             refusal = (403, 'PERMISSION_DENIED', {'reason': 'TOS_VIOLATION'})
         elif not is_title and ('ANTIGRAVITY_QUOTA_EXHAUSTED' in prompt or
-                               ('ANTIGRAVITY_TOOL_THEN_QUOTA' in prompt and echo in answers)):
+                               ('ANTIGRAVITY_TOOL_THEN_QUOTA' in prompt and echo in answers and
+                                not ('ANTIGRAVITY_TOOL_THEN_QUOTA_ONCE' in prompt and
+                                     (self.out / 'refused').exists()))):
             refusal = (429, 'RESOURCE_EXHAUSTED', {
                 'reason': 'QUOTA_EXHAUSTED',
                 'metadata': {'quotaResetTimeStamp': '2030-01-01T00:00:00Z'},
@@ -125,7 +127,8 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'functionCall': {'name': submit, 'args': {'n': n, 'toolSummary': 'Submit the answer'}}, 'thoughtSignature': 'YWd5U2lnU3VibWl0'}, True)
             elif 'ANTIGRAVITY_FINAL_TEXT' in prompt:
                 self.send_part({'text': '{"n":43}'}, True)
-            elif 'ANTIGRAVITY_TOOL_THEN_QUOTA' in prompt:
+            elif ('ANTIGRAVITY_TOOL_THEN_QUOTA' in prompt and
+                  not ('ANTIGRAVITY_TOOL_THEN_QUOTA_ONCE' in prompt and echo in answers)):
                 self.send_part({'functionCall': {'name': echo, 'args': {'text': 'before-refusal', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnQmVmb3Jl'}, True)
             elif 'ANTIGRAVITY_TOOL_CASE' in prompt and 'manage_task' not in answers:
                 self.send_part({'functionCall': {'name': 'manage_task', 'args': {'Action': 'list'}}, 'thoughtSignature': 'YWd5U2lnU2luZ2xl'}, True)

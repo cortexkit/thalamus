@@ -60,10 +60,12 @@ fn reflected_value(bytes: &[u8], lease: &Lease, gateway: &GatewayUpstream) -> bo
 /// Give routing the bounded, structured provider code, but never send company
 /// auth-error bytes to Claude Code. Other responses remain streamed.
 pub(super) async fn auth_response(
-    response: hyper::Response<hyper::body::Incoming>,
+    response: hyper::Response<super::GatewayBody>,
     lease: &Lease,
 ) -> (hyper::Response<super::GatewayBody>, Option<String>) {
-    use http_body_util::{BodyExt, Limited};
+    use http_body_util::BodyExt;
+    /// The largest refusal read for its code.
+    const MOST: usize = 64 * 1024 * 1024;
     let status = response.status();
     let (gateway, kind, reason) = match (&lease.upstream, status) {
         (Upstream::Gateway(gateway), StatusCode::UNAUTHORIZED) => (
@@ -76,21 +78,21 @@ pub(super) async fn auth_response(
             "permission_error",
             "company_credential_refused: the company gateway denied access with the credential",
         ),
-        _ => {
-            return (
-                response.map(|body| {
-                    body.map_err(|e| -> super::BoxError { e.into() })
-                        .boxed_unsync()
-                }),
-                None,
-            )
-        }
+        _ => return (response, None),
     };
-    let (mut parts, body) = response.into_parts();
+    let (mut parts, mut body) = response.into_parts();
     // The status is authoritative even when the diagnostic body is absent or unreadable.
     let value = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let bytes = Limited::new(body, 64 * 1024 * 1024).collect().await.ok()?;
-        serde_json::from_slice::<serde_json::Value>(&bytes.to_bytes()).ok()
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.ok()?.into_data() {
+                bytes.extend_from_slice(&data);
+                if bytes.len() > MOST {
+                    return None;
+                }
+            }
+        }
+        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
     })
     .await
     .ok()

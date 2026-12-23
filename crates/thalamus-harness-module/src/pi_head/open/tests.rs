@@ -2821,6 +2821,48 @@ async fn routing_unused_releases_the_choice_on_the_pi_route() {
     assert_eq!(observed[1]["terminal_reason"], "not_sent");
 }
 
+/// The plugin's own waiting flag reaches a continuation through Pi's endpoint.
+#[tokio::test]
+async fn a_continuation_through_pis_endpoint_waits_for_a_saved_reset() {
+    use crate::opencode2::endpoint::continuation_bridge_test;
+
+    let f = fixture();
+    let core = adopted_head(&f, "pi-one").await;
+    let fake = continuation_bridge_test::saved_reset_router();
+    f.endpoint
+        .runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({"send_id": "saved-reset", "prompt": "synthetic prompt"}),
+    )
+    .await
+    .unwrap();
+    given_to_pi(&f, 1).await;
+    let token = f
+        .endpoint
+        .sessions
+        .lock()
+        .unwrap()
+        .get("pi-one")
+        .unwrap()
+        .clone();
+    let mut ask = payload("pi-one");
+    ask["op"] = json!("account_for");
+    ask["provider"] = json!("test");
+    ask["model"] = json!("pi-model");
+    continuation_bridge_test::waits_for_a_saved_reset(&fake, ask, async |mut body: Value| {
+        // The bridge sends each question as a request of its own, also a repeated one.
+        body["request_id"] = payload("pi-one")["request_id"].clone();
+        let (status, reply) = f.endpoint.exchange(&token, shim_v4::PI_ROUTING, body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "needs Node with TypeScript support to run the Pi bridge"]
 async fn routing_bridge_proof_reaches_the_pi_continuation() {

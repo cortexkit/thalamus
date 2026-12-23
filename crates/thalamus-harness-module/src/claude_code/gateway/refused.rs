@@ -115,7 +115,7 @@ pub(super) struct LimitRefusal {
 /// A body over `MOST` is no refusal the gateway recognizes: it goes on unread, with
 /// the provider's status and every byte, rather than being replaced by an error.
 pub(super) async fn limit_refusal(
-    response: hyper::Response<hyper::body::Incoming>,
+    response: hyper::Response<super::GatewayBody>,
 ) -> Result<LimitRefusal, super::Refusal> {
     let (parts, mut body) = response.into_parts();
     let mut read = BytesMut::new();
@@ -139,7 +139,7 @@ pub(super) async fn limit_refusal(
     if over {
         let head =
             futures_util::stream::once(async move { Ok::<_, super::BoxError>(Frame::data(bytes)) });
-        let rest = BodyStream::new(body.map_err(|error| -> super::BoxError { Box::new(error) }));
+        let rest = BodyStream::new(body);
         return Ok(LimitRefusal {
             response: Response::from_parts(parts, StreamBody::new(head.chain(rest)).boxed_unsync()),
             length: None,

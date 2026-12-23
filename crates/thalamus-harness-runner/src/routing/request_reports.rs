@@ -46,6 +46,9 @@ pub(super) struct RequestReports {
 
 #[derive(Default)]
 struct Login {
+    /// When routing last offered this login again after its limit. Every limit met by a
+    /// request sent before then is the one that was set back, however late it's reported.
+    reopened_at: u64,
     limited_at: Option<u64>,
     pooled_limit: bool,
     served_from: u64,
@@ -57,6 +60,19 @@ struct Login {
     limit_requests: BTreeMap<(String, String), bool>,
 }
 
+impl Login {
+    /// Whether a limit stood.
+    fn lift_limit(&mut self) -> bool {
+        if self.limited_at.take().is_none() {
+            return false;
+        }
+        self.limit_times.clear();
+        self.limit_requests.clear();
+        self.pooled_limit = false;
+        true
+    }
+}
+
 pub(super) enum Served {
     Blocked,
     Cleared,
@@ -66,6 +82,8 @@ pub(super) enum Served {
 pub(super) struct LimitReport<'a> {
     pub session: &'a str,
     pub id: Option<&'a str>,
+    /// When the refused request went out. None when the report doesn't tell.
+    pub sent: Option<u64>,
     pub observed: Option<u64>,
     pub now: u64,
     pub pooled: bool,
@@ -80,7 +98,12 @@ impl RequestReports {
         let questions = self.questions.entry(session.into()).or_default();
         if let Some(index) = questions.iter().position(|q| q.id == id) {
             let previous = &questions[index].admission;
-            if previous.id == admission.id && previous.account == admission.account {
+            // A continuation can offer the same account again under the same admission. What
+            // was reported before that offer says nothing about the new choice.
+            if previous.id == admission.id
+                && previous.account == admission.account
+                && previous.chosen_at == admission.chosen_at
+            {
                 return;
             }
             questions.remove(index);
@@ -118,13 +141,15 @@ impl RequestReports {
         let LimitReport {
             session,
             id,
+            sent,
             observed,
             now,
             pooled,
         } = report;
         let login = self.logins.entry(route).or_default();
         let at = observed.unwrap_or(now);
-        if at < login.served_from
+        if sent.unwrap_or(at) < login.reopened_at
+            || at < login.served_from
             || (!pooled && at < login.unscoped_served_from)
             || observed.is_some_and(|t| login.limit_times.contains(&t))
         {
@@ -146,6 +171,18 @@ impl RequestReports {
         login.limited_at = Some(login.limited_at.unwrap_or_default().max(at));
         login.pooled_limit |= pooled;
         true
+    }
+
+    /// Routing offered `run` of `session` this login again at `at`, after its limit.
+    pub fn reopened(&mut self, session: &str, run: &str, route: &Route, at: u64) {
+        let login = self.logins.entry(route.clone()).or_default();
+        login.reopened_at = login.reopened_at.max(at);
+        login.lift_limit();
+        for q in self.questions.get_mut(session).into_iter().flatten() {
+            if q.admission.run == run && Route::from(&q.admission) == *route {
+                q.exhausted = None;
+            }
+        }
     }
 
     pub fn served(
@@ -175,12 +212,9 @@ impl RequestReports {
         } else {
             login.served_from = login.served_from.max(started);
         }
-        if login.limited_at.take().is_none() {
+        if !login.lift_limit() {
             return Served::NoLimit;
         }
-        login.limit_times.clear();
-        login.limit_requests.clear();
-        login.pooled_limit = false;
         for q in self.questions.values_mut().flatten() {
             if q.exhausted.is_some() && Route::from(&q.admission) == *route {
                 q.exhausted = None;

@@ -175,6 +175,20 @@ struct Accounts {
     choices: Mutex<HashMap<String, crate::routing::Choice>>,
 }
 
+impl Accounts {
+    fn keep(&self, session: &Session, choice: crate::routing::Choice) -> Account {
+        let account = Account {
+            account_id: choice.account_id.clone(),
+            credential_id: choice.credential_id.clone(),
+        };
+        self.choices
+            .lock()
+            .unwrap()
+            .insert(session.session_ref.clone(), choice);
+        account
+    }
+}
+
 fn unavailable(code: &'static str, message: &'static str) -> Refusal {
     Refusal::new(StatusCode::SERVICE_UNAVAILABLE, code, message.to_owned())
 }
@@ -186,6 +200,7 @@ impl Routing for Accounts {
         session: &Session,
         provider: &str,
         _plane: &str,
+        request_id: &str,
     ) -> Result<Account, Refusal> {
         #[cfg(any(test, feature = "test-support"))]
         if self.synthetic_account {
@@ -198,12 +213,17 @@ impl Routing for Accounts {
             .runner
             .upgrade()
             .ok_or_else(|| unavailable("no_runner", "the Antigravity runner stopped"))?;
+        // Held while routing says to wait. The gateway drops this question when the agent
+        // gives up on its request, which ends the wait with it.
         let admission = runner
-            .admit_gateway_account_for(
+            .admit_gateway_request(
                 &session.session_ref,
                 provider,
                 &session.run.model,
-                Some(&session.run.run_id),
+                None,
+                None,
+                Some(request_id),
+                std::future::pending::<()>(),
             )
             .await;
         let choice = match admission {
@@ -232,21 +252,51 @@ impl Routing for Accounts {
                 ))
             }
         };
-        let account = Account {
-            account_id: choice.account_id.clone(),
-            credential_id: choice.credential_id.clone(),
-        };
-        self.choices
-            .lock()
-            .unwrap()
-            .insert(session.session_ref.clone(), choice);
-        Ok(account)
+        Ok(self.keep(session, choice))
+    }
+
+    async fn account_after_limit(
+        &self,
+        session: &Session,
+        provider: &str,
+        request_id: &str,
+        refused: &[Account],
+    ) -> Option<Account> {
+        if self.synthetic_account {
+            return None;
+        }
+        let refused: Vec<_> = refused
+            .iter()
+            .map(|account| crate::routing::Choice {
+                account_id: account.account_id.clone(),
+                credential_id: account.credential_id.clone(),
+                method: None,
+                provider: None,
+            })
+            .collect();
+        let choice = self
+            .runner
+            .upgrade()?
+            .admit_after_limit(
+                &session.session_ref,
+                provider,
+                &session.run.model,
+                crate::runner::routing::LimitedRequest {
+                    request_id,
+                    refused: &refused,
+                    main: None,
+                },
+                std::future::pending::<()>(),
+            )
+            .await?;
+        Some(self.keep(session, choice))
     }
 
     async fn report(
         &self,
         session: &Session,
         account: &Account,
+        request_id: &str,
         observation: AccountReport,
         times: AttemptTimes,
     ) {
@@ -254,8 +304,6 @@ impl Routing for Accounts {
             return;
         };
         let reference = &session.session_ref;
-        // The gateway selects one account per run, so side requests report under the same ID.
-        let request_id = &session.run.run_id;
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
         match observation {
             AccountReport::Served => {
@@ -300,6 +348,7 @@ impl Routing for Accounts {
                             headers: Default::default(),
                         },
                         Some(request_id),
+                        Some(times.started_at_ms),
                         Some(times.observed_at_ms),
                     );
                 }

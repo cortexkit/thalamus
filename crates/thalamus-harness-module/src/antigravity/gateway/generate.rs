@@ -47,6 +47,39 @@ pub(super) fn client() -> Client {
 pub(super) struct RunAccount {
     choice: Option<Account>,
     terminal: Option<Refusal>,
+    /// The limit that took the run's account away. It stays until a request is served: the
+    /// agent can give up on a held request and send it again.
+    limit: Option<Limit>,
+    /// How many limits the run has met. Each account after one is asked for, and reported
+    /// about, under an id of its own, so that a late report can't be taken for the new one.
+    limits: u32,
+}
+
+struct Limit {
+    status: StatusCode,
+    resets_at_ms: Option<u64>,
+    refused: Vec<Account>,
+}
+
+impl RunAccount {
+    fn request_id(&self, run_id: &str) -> String {
+        match self.limits {
+            0 => run_id.to_owned(),
+            limits => format!("{run_id}:limit-{limits}"),
+        }
+    }
+
+    fn limited(&mut self, status: StatusCode, resets_at_ms: Option<u64>) {
+        let refused = self.choice.take();
+        self.limits += 1;
+        let limit = self.limit.get_or_insert_with(|| Limit {
+            status,
+            resets_at_ms,
+            refused: Vec::new(),
+        });
+        (limit.status, limit.resets_at_ms) = (status, resets_at_ms);
+        limit.refused.extend(refused);
+    }
 }
 
 pub(super) async fn serve(
@@ -154,24 +187,7 @@ pub(super) async fn serve(
     if let Some(refusal) = &run.terminal {
         return Err(refusal.clone());
     }
-    if run.choice.is_none() {
-        match deps.routing.account_for(session, PROVIDER, PLANE).await {
-            Ok(account) => run.choice = Some(account),
-            Err(refusal) => {
-                // Routing refused the run an account: nothing is sent, and the run ends
-                // with routing's answer rather than with whatever the agent makes of the
-                // refusal. Later requests of the run get the same refusal.
-                if let Some(error) = &refusal.run_error {
-                    run.terminal = Some(refusal.clone());
-                    registration
-                        .terminal
-                        .send_replace(Some(error.as_ref().clone()));
-                }
-                return Err(refusal);
-            }
-        }
-    }
-    let account = run.choice.as_ref().expect("selected above").clone();
+    let mut account = choose(state, registration, &mut run).await?;
     let mut receipt = receipt(state, &account, ReceiptRead::Current).await?;
     let mut refreshed = false;
     let mut backed_off = 0;
@@ -259,8 +275,15 @@ pub(super) async fn serve(
                 return Err(upstream_unavailable());
             }
             attempt.accept(response.headers());
+            run.limit = None;
             deps.routing
-                .report(session, &account, AccountReport::Served, times)
+                .report(
+                    session,
+                    &account,
+                    &run.request_id(&session.run.run_id),
+                    AccountReport::Served,
+                    times,
+                )
                 .await;
             let cut = {
                 let session = session.session_ref.clone();
@@ -289,24 +312,22 @@ pub(super) async fn serve(
             .unwrap_or_default();
         match provider_error::classify(status, &body) {
             Outcome::Exhausted { resets_at_ms } => {
-                let refusal = Refusal::new(
-                    status,
-                    "ACCOUNT_LIMIT_EXHAUSTED",
-                    "the account's usage limit was reached",
-                );
-                run.terminal = Some(refusal.clone());
                 deps.routing
                     .report(
                         session,
                         &account,
+                        &run.request_id(&session.run.run_id),
                         AccountReport::Exhausted { resets_at_ms },
                         times,
                     )
                     .await;
-                registration
-                    .terminal
-                    .send_replace(Some(provider_error::account_limit_error(resets_at_ms)));
-                return Err(refusal);
+                // The agent has seen nothing of a reply, so the same request can go out
+                // again on the account routing continues the run with.
+                run.limited(status, resets_at_ms);
+                account = choose(state, registration, &mut run).await?;
+                receipt = self::receipt(state, &account, ReceiptRead::Current).await?;
+                refreshed = false;
+                backed_off = 0;
             }
             Outcome::TransientBackoff => {
                 let gives_up = backed_off >= MAX_TRANSIENT_RETRIES || retry > MAX_RETRY_WAIT;
@@ -319,6 +340,7 @@ pub(super) async fn serve(
                     .report(
                         session,
                         &account,
+                        &run.request_id(&session.run.run_id),
                         AccountReport::TransientBackoff { retry_at_ms },
                         times,
                     )
@@ -341,7 +363,13 @@ pub(super) async fn serve(
                 );
                 run.terminal = Some(refusal.clone());
                 deps.routing
-                    .report(session, &account, AccountReport::SignedOut, times)
+                    .report(
+                        session,
+                        &account,
+                        &run.request_id(&session.run.run_id),
+                        AccountReport::SignedOut,
+                        times,
+                    )
                     .await;
                 registration
                     .terminal
@@ -396,6 +424,67 @@ pub(super) async fn serve(
     }
 }
 
+/// The account the run's next model request goes out on. The question to routing is held
+/// while routing says to wait. That wait ends with the request: when the agent closes it, or
+/// when the session's registration is replaced or forgotten.
+async fn choose(
+    state: &State,
+    registration: &Registration,
+    run: &mut RunAccount,
+) -> Result<Account, Refusal> {
+    if let Some(account) = &run.choice {
+        return Ok(account.clone());
+    }
+    let session = &registration.session;
+    let request_id = run.request_id(&session.run.run_id);
+    let routing = &state.deps.routing;
+    let mut live = registration.live.subscribe();
+    let question = async {
+        match &run.limit {
+            None => {
+                routing
+                    .account_for(session, PROVIDER, PLANE, &request_id)
+                    .await
+            }
+            Some(limit) => routing
+                .account_after_limit(session, PROVIDER, &request_id, &limit.refused)
+                .await
+                .ok_or_else(|| {
+                    Refusal::new(
+                        limit.status,
+                        "ACCOUNT_LIMIT_EXHAUSTED",
+                        "the account's usage limit was reached",
+                    )
+                    .ending_run(provider_error::account_limit_error(limit.resets_at_ms))
+                }),
+        }
+    };
+    let answer = tokio::select! {
+        biased;
+        _ = live.wait_for(|live| !live) => None,
+        answer = question => Some(answer),
+    };
+    check_live(registration)?;
+    match answer.expect("only a registration that is no longer live has no answer") {
+        Ok(account) => {
+            run.choice = Some(account.clone());
+            Ok(account)
+        }
+        Err(refusal) => {
+            // No account for the run: nothing is sent, and the run ends with this answer
+            // rather than with whatever the agent makes of the refusal. Later requests of
+            // the run get the same refusal.
+            if let Some(error) = &refusal.run_error {
+                run.terminal = Some(refusal.clone());
+                registration
+                    .terminal
+                    .send_replace(Some(error.as_ref().clone()));
+            }
+            Err(refusal)
+        }
+    }
+}
+
 async fn report_terminal_vault(state: &State, receipt: Receipt, report: VaultReport) {
     let vault = state.deps.vault.clone();
     // ACP cancel can close the HTTP request before the vault answers. The report
@@ -416,7 +505,7 @@ async fn receipt(state: &State, account: &Account, read: ReceiptRead) -> Result<
 }
 
 fn check_live(registration: &Registration) -> Result<(), Refusal> {
-    if registration.live.load(std::sync::atomic::Ordering::Acquire) {
+    if *registration.live.borrow() {
         Ok(())
     } else {
         Err(Refusal::new(
