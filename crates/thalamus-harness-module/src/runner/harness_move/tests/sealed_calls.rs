@@ -2114,13 +2114,9 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
         let read = closed_messages(&rig.runner, &route, border).await;
         assert_eq!(read.len() as u64, border, "{to}");
 
-        let released = dispatch(&rig.runner, &route, "session.release", json!({})).await;
-        if to == ANTIGRAVITY {
-            // This runner deletes no session on Antigravity yet, moved or not.
-            assert_eq!(released.unwrap_err().code, "invalid_params");
-            continue;
-        }
-        released.unwrap();
+        dispatch(&rig.runner, &route, "session.release", json!({}))
+            .await
+            .unwrap();
         // The deletion reaches the harness under the harness's id.
         let deleted = harness.deleted.lock().unwrap().clone();
         assert_eq!(deleted, [format!("running:{native}")], "{to}");

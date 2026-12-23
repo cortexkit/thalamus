@@ -137,10 +137,16 @@ async fn chat_with_records(shape: Shape) -> (World, Rig) {
             )?;
             for (nth, row) in asked.iter().enumerate() {
                 let delivery = (nth == 0).then_some(r#"{"mode":"idle_start"}"#);
+                // The rig indexes every message as a user's, and a move looks for the notes
+                // that went out with results only on replies.
+                let role = match &row["message"]["role"] {
+                    Value::Null => &row["type"],
+                    role => role,
+                };
                 tx.tx.execute(
-                    "UPDATE harness_runner_entry SET run_id=?3,delivered_as=?4
+                    "UPDATE harness_runner_entry SET run_id=?3,delivered_as=?4,role=?5
                      WHERE session_ref=?1 AND mid=?2",
-                    rusqlite::params![rig.key, row_id(row), RUN, delivery],
+                    rusqlite::params![rig.key, row_id(row), RUN, delivery, role.as_str()],
                 )?;
             }
             Ok(())

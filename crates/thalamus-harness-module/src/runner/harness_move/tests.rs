@@ -1779,7 +1779,7 @@ async fn harness_move_reverse_keeps_native_media_and_signed_thinking_and_names_r
     assert!(!import.to_string().contains("not carried"));
     assert_eq!(messages[2]["entry"], Value::Null);
     assert_eq!(messages[3]["entry"], 3);
-    let expected = format!("{}.1", rows[1]["id"].as_str().unwrap());
+    let expected = format!("{}_1", rows[1]["id"].as_str().unwrap());
     assert_eq!(list["newest"]["mid"], expected);
     let tail = crate::neutral::opencode2::entry(0, &rows[3], 3, &Default::default())
         .unwrap()
