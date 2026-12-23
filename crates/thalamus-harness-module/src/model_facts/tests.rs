@@ -394,7 +394,7 @@ fn newer_version_with_identical_covered_content_does_not_rewrite() {
 }
 
 #[test]
-fn cache_keeps_the_newest_pair_and_grants_seven_days_after_supersession() {
+fn cache_keeps_the_newest_pair_and_grants_one_day_after_supersession() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = cache::prepare(&cache::folder(scratch.path())).unwrap();
     let mut snapshot = fixture();
@@ -409,14 +409,14 @@ fn cache_keeps_the_newest_pair_and_grants_seven_days_after_supersession() {
     cache::prune(
         scratch.path(),
         &newest,
-        then + Duration::from_secs(6 * 86400),
+        then + Duration::from_secs(20 * 3600),
     )
     .unwrap();
     assert!(old.facts.is_file() && old.models.as_ref().unwrap().is_file());
     cache::prune(
         scratch.path(),
         &newest,
-        then + Duration::from_secs(8 * 86400),
+        then + Duration::from_secs(28 * 3600),
     )
     .unwrap();
     assert!(!old.facts.exists() && !old.models.unwrap().exists());

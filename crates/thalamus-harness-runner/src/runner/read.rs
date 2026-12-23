@@ -1819,8 +1819,13 @@ impl Runner {
         checked: Option<&super::store::entries::Entry>,
     ) -> Result<String, Refusal> {
         let started = std::time::Instant::now();
-        // How long the page waited for message bodies the runner doesn't hold.
+        // How long the page waited for message bodies the runner doesn't hold, and how long
+        // its encoding took: the media records apart from the facts beside each message.
         let mut bodies = std::time::Duration::ZERO;
+        let encoding = std::sync::Mutex::new([std::time::Duration::ZERO; 3]);
+        let spent = |phase: usize, since: std::time::Instant| {
+            encoding.lock().unwrap_or_else(|p| p.into_inner())[phase] += since.elapsed();
+        };
         let (head, first, end) = if let Some(checked) = checked {
             // The archive caller has already selected and verified this row by id; there is no
             // cursor or transcript head to build for its envelope.
@@ -1981,6 +1986,7 @@ impl Runner {
         let lists = self.serve_host_frame_lists();
         type Stored = super::store::entries::Entry;
         let mut encode = |stored: &Stored, reasoning: bool| -> Result<String, Refusal> {
+            let encode_started = std::time::Instant::now();
             let index = stored.ordinal as usize;
             let mut parsed = parse_indexed(vec![(
                 stored.mid.clone(),
@@ -2030,7 +2036,9 @@ impl Runner {
                 // References use the same descriptor record as a descriptors read. Opted-in
                 // tool outputs keep their structure, with markers for unindexed media.
                 MediaMode::MediaRefs => {
+                    let asked = std::time::Instant::now();
                     let found = self.stored_description(session_ref, session, stored, true)?;
+                    spent(1, asked);
                     let mut rendered = super::attachments::media_refs(
                         &message,
                         &session.harness,
@@ -2084,6 +2092,7 @@ impl Runner {
                 None => None,
             };
             let rich_ui = entry_stamp(run_id, &row.role, stored.ordinal)?;
+            let asked = std::time::Instant::now();
             let beside = match moved {
                 Some(_) => Beside::default(),
                 None => self.beside(
@@ -2097,6 +2106,7 @@ impl Runner {
                     options,
                 )?,
             };
+            spent(2, asked);
             let reply_method = self.read_reply_method(
                 session_ref,
                 stored,
@@ -2206,8 +2216,12 @@ impl Runner {
                 let facts = moved.map(|moved| &moved.facts);
                 display.project(self, session_ref, session, &entry, message, facts);
             }
-            serde_json::to_string(&entry).map_err(|_| unreadable(index, "entry_not_json"))
+            let encoded =
+                serde_json::to_string(&entry).map_err(|_| unreadable(index, "entry_not_json"));
+            spent(0, encode_started);
+            encoded
         };
+        let prepared = started.elapsed();
         if let Some(checked) = checked {
             return encode(checked, true);
         }
@@ -2366,10 +2380,16 @@ impl Runner {
             if framed <= FRAME_LIMIT {
                 let took = started.elapsed();
                 if took >= SLOW_PAGE {
+                    let [encode, media_records, beside] =
+                        *encoding.lock().unwrap_or_else(|p| p.into_inner());
                     tracing::info!(target: "runner", session = %session_ref,
                         messages = picked.len(), bytes = page.len(), media = ?media,
                         elapsed_ms = took.as_millis() as u64,
+                        prepare_ms = prepared.as_millis() as u64,
                         bodies_ms = bodies.as_millis() as u64,
+                        encode_ms = encode.as_millis() as u64,
+                        media_records_ms = media_records.as_millis() as u64,
+                        beside_ms = beside.as_millis() as u64,
                         "a page of session messages was slow to build");
                 }
                 return Ok(page);

@@ -14,7 +14,10 @@ pub(crate) const MARKER: &str = "CORTEXKIT_MODEL_FACTS";
 pub(crate) const MODELS_PATH: &str = "OPENCODE_MODELS_PATH";
 const FACTS: &str = "model-facts";
 const MODELS: &str = "models-dev";
-const RETAIN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How long a replaced pair stays. A pair is about 16 MB and the catalog changes many times a
+/// day, so a longer time fills a disk with gigabytes. A pair that a running host was started
+/// with stays for as long as the host runs, whatever its age.
+const RETAIN: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Paths {
