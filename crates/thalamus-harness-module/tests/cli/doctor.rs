@@ -113,7 +113,7 @@ fn fresh_homes_report_only_that_nothing_is_set_up_yet() {
     fs::create_dir_all(config.join("cortexkit")).unwrap();
     fs::write(
         config.join("cortexkit/thalamus-harness.jsonc"),
-        r#"{"opencode2":{"enabled":false},"claude_code":{"enabled":false}}"#,
+        r#"{"opencode2":{"enabled":false},"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
     )
     .unwrap();
     let override_path = home.join("ignored-deployment.json");
