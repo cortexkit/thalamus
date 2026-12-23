@@ -1,0 +1,19 @@
+{
+  "method": "session.send",
+  "params": {
+    "delivery": [
+      "tool_result",
+      "steer",
+      "idle_start"
+    ],
+    "notice": true,
+    "send_id": "reminder",
+    "template": {
+      "digest": "91ba4f0b0589512b44e49dec0378f8892686f8d25e2036fc60f731417ed2f176",
+      "id": "reminder",
+      "slots": {
+        "n": 3
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "method": "session.send_status",
+  "params": {
+    "send_id": "call_yield:g:3135c51c-2a2d-48e8-b184-c8edd165d3c0/step-1/2328bbf1-c6b6-43a8-ae1e-2d5754945843"
+  }
+}

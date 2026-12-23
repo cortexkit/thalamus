@@ -170,6 +170,10 @@ pub trait Compaction: Send + Sync {
         session: &Session,
         thinking: crate::runner::ThinkingMode,
     ) -> Result<Option<StepPlan>, String>;
+    /// The notes the agent stored with the session's tool results, which its requests repeat.
+    async fn notes(&self, _session: &Session) -> Result<super::history::Notes, String> {
+        Ok(Default::default())
+    }
     /// One page of the session's stored steps after step `after`, oldest first.
     async fn steps_after(
         &self,

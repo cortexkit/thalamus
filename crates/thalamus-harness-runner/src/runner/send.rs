@@ -4847,7 +4847,8 @@ pub(super) fn reply_for(
                 .delivered
                 .as_ref()
                 .is_none_or(|d| d.r#as == delivered_as::PENDING))
-            || awaiting_ordered_steer)
+            || awaiting_ordered_steer
+            || super::answer_notes::is_in_answer(send))
     {
         let mut reply = json!({"state": "pending"});
         if names_submission(harness) {

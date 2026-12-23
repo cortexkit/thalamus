@@ -60,6 +60,49 @@ fn parts(value: &Value) -> impl Iterator<Item = &Value> {
     value["parts"].as_array().into_iter().flatten()
 }
 
+/// `stored`, a tool result's text as the agent keeps it, without the notes the module's tool
+/// server added to its end, and which of `notes` it holds. `notes` are the texts added, each
+/// with the separator before it, in the order they were added. Only the end is looked at, so
+/// the same words in the tool's own output are left alone.
+pub fn without_notes<'a>(stored: &'a str, notes: &[&str]) -> (&'a str, Vec<usize>) {
+    let mut rest = stored;
+    let mut held = Vec::new();
+    while let Some(at) = (0..notes.len())
+        .rev()
+        .find(|at| !held.contains(at) && rest.ends_with(notes[*at]))
+    {
+        rest = &rest[..rest.len() - notes[at].len()];
+        held.push(at);
+    }
+    held.reverse();
+    (rest, held)
+}
+
+/// The text of the result that tool step `row` holds: what the tool answered, or its error.
+pub fn result_text(row: &Value) -> Option<&str> {
+    let response = &row["parts"][0]["functionResponse"]["response"];
+    response["output"].as_str().or(response["error"].as_str())
+}
+
+/// Take `notes` off the end of tool step `row`'s result ([`without_notes`]).
+pub(crate) fn strip_notes(row: &mut Value, notes: &[&str]) {
+    let Some(text) = result_text(row) else {
+        return;
+    };
+    let (rest, held) = without_notes(text, notes);
+    if held.is_empty() {
+        return;
+    }
+    let rest = Value::from(rest);
+    let response = &mut row["parts"][0]["functionResponse"]["response"];
+    let field = if response["output"].is_string() {
+        "output"
+    } else {
+        "error"
+    };
+    response[field] = rest;
+}
+
 /// The final statuses of a step that ended before its tool answered: the agent's INVALID,
 /// CANCELED (the turn was stopped) and INTERRUPTED (`CortexStepStatus`).
 const ENDED_UNANSWERED: [u64; 3] = [4, 6, 12];
@@ -185,15 +228,23 @@ pub(crate) fn entry(
                             _ => (ToolStatus::Error, response["error"].as_str()),
                         },
                     };
+                    let delivered = known
+                        .delivered
+                        .get(&format!("{mid}/{id}"))
+                        .cloned()
+                        .unwrap_or_default();
+                    // The agent keeps a note as the end of the result that carried it. The
+                    // part lists it as delivered, so its output is the tool's own words.
+                    let notes: Vec<String> = delivered
+                        .iter()
+                        .filter_map(|note| note.text.as_deref())
+                        .map(|text| format!("\n\n{text}"))
+                        .collect();
+                    let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
+                    let output = output.map(|output| without_notes(output, &notes).0);
                     let mut tool = ToolPart::new(id, name, call["args"].clone(), status)
                         .with_output_format(OutputFormat::Text)
-                        .with_delivered(
-                            known
-                                .delivered
-                                .get(&format!("{mid}/{id}"))
-                                .cloned()
-                                .unwrap_or_default(),
-                        );
+                        .with_delivered(delivered);
                     if let Some(output) = output {
                         tool = tool
                             .with_output_bytes(output.len() as u64)
@@ -287,6 +338,50 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, ["sent", text], "a person may write such a text");
+    }
+
+    #[test]
+    fn notes_come_off_the_end_of_a_result_only() {
+        let notes = ["\n\nfirst", "\n\nsecond"];
+        assert_eq!(
+            without_notes("out\n\nfirst\n\nsecond", &notes),
+            ("out", vec![0, 1])
+        );
+        // The tool's own words stay, also where they are the note's.
+        assert_eq!(
+            without_notes("a\n\nfirst\n\nfirst", &notes[..1]),
+            ("a\n\nfirst", vec![0])
+        );
+        assert_eq!(
+            without_notes("out\n\nfirst more", &notes),
+            ("out\n\nfirst more", vec![])
+        );
+        assert_eq!(without_notes("out\n\nfirst", &notes), ("out", vec![0]));
+        let mut failed =
+            json!({"parts":[{"functionResponse":{"response":{"error":"no\n\nfirst"}}}]});
+        strip_notes(&mut failed, &notes);
+        assert_eq!(result_text(&failed), Some("no"));
+    }
+
+    #[test]
+    fn a_note_stored_with_a_result_is_delivered_with_it_and_no_part_of_its_output() {
+        use cortexkit_role_compaction::part::Delivered;
+        let rows = [
+            json!({"id":"step-2","role":"model","parts":[{"functionCall":{"id":"a","name":"echo","args":{}}}]}),
+            json!({"id":"step-3","role":"user","parts":[{"functionResponse":{"id":"a","name":"echo","response":{"output":"out\n\na reminder"}}}]}),
+        ];
+        let mut known = Known::default();
+        known.delivered.insert(
+            "step-2/a".into(),
+            vec![Delivered::new("magic-context", "a reminder")],
+        );
+        let mapped = entries(&rows, 1, &known).unwrap();
+        let PartBody::Tool(tool) = &mapped[0].parts[0].body else {
+            panic!("expected a tool part")
+        };
+        assert_eq!(tool.output.as_deref(), Some("out"));
+        assert_eq!(tool.output_bytes, Some(3));
+        assert_eq!(tool.delivered().map(<[_]>::len), Some(1));
     }
 
     #[test]

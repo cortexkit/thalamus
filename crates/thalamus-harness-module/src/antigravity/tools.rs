@@ -1,5 +1,6 @@
 use super::history::{self, Journal};
 use crate::claude_code::mcp::{self, CallKey, CallKeys, CallStep, PlanTools, Unkeyed};
+use crate::runner::request_rides::RequestCarrier;
 use crate::runner::structured::SubmitOrder;
 use cortexkit_role_llm_runner::structured_output::SUBMIT_RESULT_TOOL;
 use serde_json::Value;
@@ -41,6 +42,9 @@ pub(super) struct Gate {
 
 struct Call {
     key: String,
+    /// The model's id for the call, and the call's place among the reply's parts.
+    id: String,
+    part: u32,
     /// The stored step of the reply that made the call.
     reply: i64,
     result: i64,
@@ -52,6 +56,9 @@ pub(super) struct Ready {
     pub root: String,
     pub journal: Arc<Journal>,
     pub lane: Arc<dyn PlanTools>,
+    /// The host and the runner's name of the session, for the notes its answers carry.
+    pub host: std::sync::Weak<super::host::AntigravityHost>,
+    pub reference: String,
 }
 
 fn offers_submit(listing: &[Value]) -> bool {
@@ -169,6 +176,8 @@ impl Gate {
                         call_segment(id).into_owned(),
                         Call {
                             key: call_key(&ready.native, &history::mid(at), id),
+                            id: id.to_owned(),
+                            part: structured::place(&row, id)?,
                             reply: at,
                             result: idx,
                             order: structured::order(&row, id)?,
@@ -296,6 +305,29 @@ impl PlanTools for Gate {
             .await
     }
 
+    /// Only an answer of the call's tool gets here, never a refusal or `submit_result`, whose
+    /// run may end without another model request.
+    async fn with_notes(&self, call: &Value, result: Value) -> Value {
+        let Some(ready) = self.ready.get() else {
+            return result;
+        };
+        let carrier = call["call_key"].as_str().and_then(|key| {
+            self.with_call(key, |call| {
+                let reply = history::mid(call.reply);
+                RequestCarrier {
+                    call_key: format!("{reply}/{}", call.id),
+                    mid: reply,
+                    part: call.part,
+                    result: (history::mid(call.result), 0),
+                }
+            })
+        });
+        match (carrier, ready.host.upgrade()) {
+            (Some(carrier), Some(host)) => host.add_notes(&ready.reference, &carrier, result).await,
+            _ => result,
+        }
+    }
+
     fn check_new_dispatch(&self, key: &str) -> Result<(), &'static str> {
         self.ready
             .get()
@@ -336,6 +368,8 @@ fn a_reserved_result_matches_both_parts_of_the_dispatch_key() {
         call_segment("c/1").into_owned(),
         Call {
             key: key.clone(),
+            id: "c/1".into(),
+            part: 0,
             reply: 4,
             result: 7,
             order: SubmitOrder::Before,

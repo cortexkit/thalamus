@@ -13,9 +13,9 @@ use tokio::sync::Semaphore;
 pub(super) const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
 pub(super) const FIRST: &str = "Please also count the words.";
 pub(super) const SECOND: &str = "And say when you are done.";
-const READER: &str = "occipital";
+pub(super) const READER: &str = "occipital";
 const CLIENT_MESSAGE: &str = "app-message-1";
-const REMINDER: &str = "Reminder 3: the list is still open.";
+pub(super) const REMINDER: &str = "Reminder 3: the list is still open.";
 const README: &str =
     include_str!("../../../../test-vectors/thalamus-antigravity-steer-v1.2/README.md");
 
@@ -86,7 +86,7 @@ async fn send_steer(module: &Module, binding: &Binding, send: Value, text: &str)
 }
 
 /// The binding of the plan sender `module_id` on the owner's session.
-fn as_module(owner: &Binding, module_id: &str) -> Binding {
+pub(super) fn as_module(owner: &Binding, module_id: &str) -> Binding {
     let mut sender = owner.clone();
     sender.principal = Some(Principal::Reserved {
         module_id: module_id.into(),
@@ -96,7 +96,7 @@ fn as_module(owner: &Binding, module_id: &str) -> Binding {
 
 /// `plan` under the compaction provider `magic-context`, which may also send its reminder,
 /// and that reminder as a steer. It says [`REMINDER`].
-fn with_reminder(plan: &mut Value) -> Value {
+pub(super) fn with_reminder(plan: &mut Value) -> Value {
     use cortexkit_role_llm_runner::delivery_order::{template_digest, Template};
     let template: Template = serde_json::from_value(json!({
         "id": "reminder", "text": "Reminder {n}: the list is still open.",
@@ -114,7 +114,7 @@ fn with_reminder(plan: &mut Value) -> Value {
 }
 
 /// The row of message `mid` in the list `list` of `page`.
-fn row_of(page: &Value, list: &str, mid: &str) -> Value {
+pub(super) fn row_of(page: &Value, list: &str, mid: &str) -> Value {
     let rows = page[list].as_array().unwrap_or_else(|| panic!("{page}"));
     let row = rows.iter().find(|row| row["mid"] == mid);
     row.unwrap_or_else(|| panic!("no row {mid}: {page}"))
@@ -271,10 +271,10 @@ async fn real_antigravity_steer_joins_the_run_after_its_tool_call() {
         .answer(2, &describe_request, FrameType::Response)
         .await;
     let checked = cortexkit_role_llm_runner::describe::check_describe(&describe["result"]).unwrap();
-    assert!(checked.declares("steer") && !checked.declares("call_yield"));
+    assert!(checked.declares("steer"));
     assert_eq!(
         describe["result"]["delivery_order_modes"],
-        json!(["steer", "idle_start"])
+        json!(["tool_result", "steer", "idle_start"])
     );
     let subscribe_request = request("session.subscribe", json!({}));
     route.request(3, &subscribe_request).await;

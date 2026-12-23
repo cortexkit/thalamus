@@ -169,6 +169,12 @@ pub trait PlanTools: Send + Sync {
     /// The call `key` names, which has no record yet, passed the server's checks and is
     /// about to run.
     fn dispatched(&self, _key: &str) {}
+    /// `result`, the tool's answer to `call` as the client is about to be sent it, with what
+    /// else the model is to read there. Only for a client that stores an answer as the
+    /// tool server gave it, and whose requests the module therefore can't add to later.
+    async fn with_notes(&self, _call: &Value, result: Value) -> Value {
+        result
+    }
 }
 
 /// The `--mcp-config` JSON that connects a Claude Code session to the server at `url` (a
@@ -1219,7 +1225,13 @@ impl Admitted {
                 let _ = self.tools.step(CallStep::Stop, &call).await;
             }
             End::Settled(answer) => {
-                let _ = frames.try_send(event(&rpc_result(&id, reply::result(&answer, &tool))));
+                let mut result = reply::result(&answer, &tool);
+                // Nothing more goes into an answer that nobody reads: the call is asked for
+                // again under its key, and is answered then.
+                if answer["accepted"] != false && !frames.is_closed() {
+                    result = self.tools.with_notes(&call, result).await;
+                }
+                let _ = frames.try_send(event(&rpc_result(&id, result)));
             }
         }
     }

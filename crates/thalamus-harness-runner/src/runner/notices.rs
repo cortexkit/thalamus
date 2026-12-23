@@ -16,7 +16,9 @@
 //! part its display row shows). Claude Code sends a call's result as a `tool_result`
 //! block of the user message after the reply holding the call; the ride record names
 //! that reply (its provider message id) and the call's key, and the notice is served on
-//! the user message, at the result block's position.
+//! the user message, at the result block's position. Antigravity stores a call's result as
+//! a tool step after the reply holding the call; the ride record names that reply and the
+//! call, and the notice is served on the tool step, at its one part.
 use super::tool_result::{landings, Landing, SEPARATOR};
 use super::*;
 use cortexkit_role_llm_runner::read::NoticeFact;
@@ -154,6 +156,9 @@ impl Runner {
         if session.harness == crate::runner::host::CLAUDE_CODE {
             return self.claude_code_notices(session_ref, session, ordinal, message);
         }
+        if session.harness == crate::runner::host::ANTIGRAVITY {
+            return self.antigravity_notices(session_ref, session, ordinal, message);
+        }
         if super::call_identity::is_pi_entry(message) {
             let reply = &message["message"];
             let Some(call) = reply["toolCallId"]
@@ -250,6 +255,39 @@ impl Runner {
             Ok(Some(facts))
         })?;
         Ok(found.unwrap_or_default())
+    }
+
+    /// [`Self::notices_on`] for an Antigravity tool step, which answers a call of the reply
+    /// stored before it.
+    fn antigravity_notices(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+        message: &Value,
+    ) -> Result<Vec<NoticeFact>, Refusal> {
+        let Some(call) = message["toolCallId"]
+            .as_str()
+            .filter(|_| message["kind"] == "tool")
+        else {
+            return Ok(Vec::new());
+        };
+        let keys = super::call_identity::CallKeys::of(session);
+        Ok(self.store.snapshot(session_ref, |tx| {
+            let Some(reply) = tx.assistant_before(&session.lineage, ordinal)? else {
+                return Ok(Vec::new());
+            };
+            let sends: Vec<SendRecord> = tx.tool_result_sends_on(&[reply.as_str()])?;
+            let own = format!("{reply}/{call}");
+            let mut facts = Vec::new();
+            for (send, landing) in landings(&sends, &session.lineage) {
+                if landing.call_key == own {
+                    let served = keys.step_call(tx, &reply, call)?;
+                    facts.push(fact(send, landing, 0, &served));
+                }
+            }
+            Ok(facts)
+        })?)
     }
 
     /// The id of the Pi `toolResult` entry answering call `call` of the assistant entry

@@ -193,7 +193,7 @@ fn a_cut_renders_the_summary_the_kept_reply_and_newer_items() {
         json!({}),
         Some("step-6"),
     );
-    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH, &Notes::new()).unwrap();
     assert_eq!(
         out,
         vec![
@@ -222,7 +222,7 @@ fn results_follow_their_calls_edits_and_a_dropped_first_call() {
         json!({"step-3": ["c2"]}),
         Some("step-6"),
     );
-    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH, &Notes::new()).unwrap();
     assert_eq!(out.len(), 4, "{out:#?}");
     assert_eq!(
         out[0],
@@ -262,7 +262,7 @@ fn a_moved_reply_s_unsigned_first_call_takes_the_placeholder() {
         json!({}),
         Some("step-6"),
     );
-    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH, &Notes::new()).unwrap();
     assert_eq!(
         out[0],
         json!({"role": "model", "parts": [{"functionCall": {"name": "echo", "args": {"text": "a"}}, "thoughtSignature": "skip_thought_signature_validator"}]})
@@ -282,7 +282,15 @@ fn a_replaced_text_loses_its_signature_and_a_reply_without_parts_is_left_out() {
         json!({}),
         Some("step-6"),
     );
-    let out = render(&items, &known, &HashSet::new(), &replaced, EPOCH).unwrap();
+    let out = render(
+        &items,
+        &known,
+        &HashSet::new(),
+        &replaced,
+        EPOCH,
+        &Notes::new(),
+    )
+    .unwrap();
     assert_eq!(
         out[1],
         json!({"role": "model", "parts": [{"text": "shorter"}]})
@@ -296,7 +304,15 @@ fn a_replaced_text_loses_its_signature_and_a_reply_without_parts_is_left_out() {
         Some("step-6"),
     );
     // step-1 keeps no part and is left out, so its neighbours are a reply and a prompt.
-    assert!(render(&items, &known, &HashSet::new(), &adjacent, EPOCH).is_ok());
+    assert!(render(
+        &items,
+        &known,
+        &HashSet::new(),
+        &adjacent,
+        EPOCH,
+        &Notes::new()
+    )
+    .is_ok());
     let two_replies = plan(
         json!([
             {"item": "entry", "ordinal": 2, "mid": "step-1", "parts": [{"id": "c1", "prefix": false}]},
@@ -306,7 +322,15 @@ fn a_replaced_text_loses_its_signature_and_a_reply_without_parts_is_left_out() {
         Some("step-6"),
     );
     // step-1's results go right after it, so the two replies never touch.
-    assert!(render(&items, &known, &HashSet::new(), &two_replies, EPOCH).is_ok());
+    assert!(render(
+        &items,
+        &known,
+        &HashSet::new(),
+        &two_replies,
+        EPOCH,
+        &Notes::new()
+    )
+    .is_ok());
 }
 
 #[test]
@@ -320,7 +344,7 @@ fn an_edit_the_render_cant_apply_names_its_entry_and_part() {
         json!({}),
         Some("step-6"),
     );
-    let failed = render(&items, &known, &HashSet::new(), &plan, EPOCH).unwrap_err();
+    let failed = render(&items, &known, &HashSet::new(), &plan, EPOCH, &Notes::new()).unwrap_err();
     assert_eq!(failed.edit, Some(("step-6".to_owned(), "0".to_owned())));
 }
 
@@ -350,9 +374,17 @@ fn a_step_the_agent_never_sends_is_left_out_of_the_render() {
         json!({}),
         Some("step-7"),
     );
-    let out = render(&items, &paired.known, &unsent, &plan, EPOCH).unwrap();
+    let out = render(&items, &paired.known, &unsent, &plan, EPOCH, &Notes::new()).unwrap();
     assert_eq!(out, vec![items[5].clone(), items[6].clone()]);
-    assert!(render(&items, &paired.known, &HashSet::new(), &plan, EPOCH).is_err());
+    assert!(render(
+        &items,
+        &paired.known,
+        &HashSet::new(),
+        &plan,
+        EPOCH,
+        &Notes::new()
+    )
+    .is_err());
 }
 
 /// A step stored after the request's last item (the reply the request asks for, stored as
@@ -370,7 +402,7 @@ fn a_step_stored_after_the_request_is_left_out() {
         json!({}),
         Some("step-8"),
     );
-    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &plan, EPOCH, &Notes::new()).unwrap();
     assert_eq!(out, vec![items[5].clone(), items[6].clone()]);
 }
 
@@ -404,7 +436,15 @@ fn the_resumed_agents_notice_takes_no_step_and_goes_as_sent() {
         json!({}),
         Some("step-6"),
     );
-    let out = render(&items, &paired.known, &HashSet::new(), &plan, EPOCH).unwrap();
+    let out = render(
+        &items,
+        &paired.known,
+        &HashSet::new(),
+        &plan,
+        EPOCH,
+        &Notes::new(),
+    )
+    .unwrap();
     assert_eq!(
         out,
         vec![
@@ -422,7 +462,15 @@ fn the_resumed_agents_notice_takes_no_step_and_goes_as_sent() {
     let again = pair(&later, &steps).unwrap().unwrap();
     assert_eq!(again.known[..8], paired.known[..]);
     assert_eq!(again.known[8], entry(10, &[Some("0")]));
-    let out = render(&later, &again.known, &HashSet::new(), &plan, EPOCH).unwrap();
+    let out = render(
+        &later,
+        &again.known,
+        &HashSet::new(),
+        &plan,
+        EPOCH,
+        &Notes::new(),
+    )
+    .unwrap();
     assert_eq!(out[3], notice());
     assert_eq!(out[4], later[8]);
 }
@@ -460,7 +508,15 @@ fn clipped_request_preserves_absolute_steps_and_the_visible_reply() {
         json!({}),
         Some("step-6"),
     );
-    let rendered = render(&clipped, &matched.known, &HashSet::new(), &view, EPOCH).unwrap();
+    let rendered = render(
+        &clipped,
+        &matched.known,
+        &HashSet::new(),
+        &view,
+        EPOCH,
+        &Notes::new(),
+    )
+    .unwrap();
     assert_eq!(rendered.len(), 4);
     assert_eq!(rendered[0]["parts"][0]["text"], "SUMMARY");
     assert_eq!(rendered[1..], clipped[3..]);
@@ -660,7 +716,7 @@ fn a_reply_the_agent_threw_away_is_passed_over() {
         Some("step-8"),
     );
     let unsent = paired.unsent.into_iter().collect();
-    let out = render(&later, &paired.known, &unsent, &kept, EPOCH).unwrap();
+    let out = render(&later, &paired.known, &unsent, &kept, EPOCH, &Notes::new()).unwrap();
     assert_eq!(out.len(), 3, "{out:#?}");
     assert_eq!(out[1]["parts"][0]["text"], "§10§ done");
 
@@ -693,7 +749,7 @@ fn two_replies_a_view_leaves_next_to_each_other_go_as_one() {
         json!({"step-3": ["c2", "c3"]}),
         Some("step-6"),
     );
-    let out = render(&items, &known, &HashSet::new(), &view, EPOCH).unwrap();
+    let out = render(&items, &known, &HashSet::new(), &view, EPOCH, &Notes::new()).unwrap();
     assert_eq!(
         out,
         vec![
@@ -703,4 +759,43 @@ fn two_replies_a_view_leaves_next_to_each_other_go_as_one() {
             items[6].clone(),
         ]
     );
+}
+
+/// The agent's request ends a result with the note that rode it. The plan carries the note
+/// too, so it comes off first: it stands once, after the output and number the plan gives,
+/// and goes when the view leaves it out. A result the plan doesn't touch stays as sent.
+#[test]
+fn a_note_the_agent_repeats_goes_out_once_or_as_the_view_says() {
+    let mut items = items();
+    let sent = "echo\n\nNUDGE";
+    items[2]["parts"][0]["functionResponse"]["response"] = json!({"output": sent});
+    let known = pair(&items, &steps()).unwrap().unwrap().known;
+    let ride = json!([{"index": 0, "sender": "aft", "text": "NUDGE", "text_bytes": 5}]);
+    let rendered = |part: Value, notes: &Notes| {
+        let parts = if part.is_null() {
+            json!([])
+        } else {
+            json!([part])
+        };
+        let plan = plan(
+            json!([{"item": "entry", "ordinal": 2, "mid": "step-1", "parts": parts}]),
+            json!({}),
+            Some("step-6"),
+        );
+        let out = render(&items, &known, &HashSet::new(), &plan, EPOCH, notes).unwrap();
+        out[1]["parts"][0]["functionResponse"]["response"]["output"].clone()
+    };
+    let notes = Notes::from([("step-1/c1".to_owned(), vec!["\n\nNUDGE".to_owned()])]);
+    let numbered = json!({"id": "c1", "tag": 3, "prefix": true, "rides": ride});
+    assert_eq!(rendered(numbered.clone(), &notes), "§3§ echo\n\nNUDGE");
+    // It landed after the notes were read, and the plan has it.
+    assert_eq!(rendered(numbered, &Notes::new()), "§3§ echo\n\nNUDGE");
+    let shorter = json!({"id": "c1", "prefix": false, "rides": ride,
+        "replace": [{"field": "output", "value": "short"}]});
+    assert_eq!(rendered(shorter, &notes), "short\n\nNUDGE");
+    assert_eq!(
+        rendered(json!({"id": "c1", "prefix": false}), &notes),
+        "echo"
+    );
+    assert_eq!(rendered(Value::Null, &notes), sent);
 }

@@ -17,7 +17,7 @@ const HOLDS_AFTER_TOOL: &str = "ANTIGRAVITY_READER_SAMPLE ANTIGRAVITY_SILENT_AFT
 
 /// What cuts the run.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum How {
+pub(super) enum How {
     /// The module stops in order: it seals its runs, then stops the agent.
     Stop,
     /// The module is gone from one moment to the next, and the agent with it.
@@ -27,14 +27,14 @@ enum How {
 }
 
 /// One life of the module, on a runtime of its own so that it can end without a word.
-struct Life {
-    module: Module,
+pub(super) struct Life {
+    pub module: Module,
     entered: EnterGuard<'static>,
     runtime: Runtime,
 }
 
 impl Life {
-    async fn start(rig: &Rig, mc: Option<&Arc<Mc>>) -> Self {
+    pub async fn start(rig: &Rig, mc: Option<&Arc<Mc>>) -> Self {
         // As at every start of the module.
         crate::wire::sweep_in_flight(&rig.ledger, &Default::default()).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -56,7 +56,7 @@ impl Life {
         }
     }
 
-    async fn stop(self) {
+    pub async fn stop(self) {
         self.module.runner.shutdown().await.unwrap();
         self.module.stop().await;
         drop(self.entered);
@@ -89,7 +89,7 @@ impl Life {
     }
 
     /// Cut the running turn, and answer the life of the module after it.
-    async fn cut(self, rig: &Rig, binding: &Binding, how: How, mc: Option<&Arc<Mc>>) -> Self {
+    pub async fn cut(self, rig: &Rig, binding: &Binding, how: How, mc: Option<&Arc<Mc>>) -> Self {
         let _ = std::fs::remove_file(rig.out.join("held"));
         match how {
             How::Stop => self.stop().await,

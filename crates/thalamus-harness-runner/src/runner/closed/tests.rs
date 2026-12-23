@@ -25,6 +25,7 @@ use std::{
 };
 use thalamus_harness_archive::SealedThrough as Border;
 
+mod notes;
 mod part_names;
 mod samples;
 
@@ -731,7 +732,9 @@ async fn four_native_chats_round_trip_with_different_page_sizes() {
                 "{harness}"
             );
         }
-        if super::super::declares_group(harness, super::super::groups::NOTICES) {
+        // This Antigravity chat has no note. The agent stores a note inside the tool's result,
+        // which the test in `tests/notes.rs` checks on a chat made for it.
+        if harness != ANTIGRAVITY {
             assert!(
                 expected.iter().any(|m| m
                     .facts

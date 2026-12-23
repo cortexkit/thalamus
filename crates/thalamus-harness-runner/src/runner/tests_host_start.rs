@@ -101,11 +101,18 @@ fn antigravity_describe_declares_its_reader_groups() {
         groups::STOP_ALL,
         groups::MAX_STEPS,
         groups::SESSION_RETENTION,
+        groups::NOTICES,
+        groups::CALL_YIELD,
+        groups::NOTICE_YIELD,
     ] {
         assert!(describe.declares(group), "{group}");
     }
     // Nothing on this host serves these yet.
-    for group in [groups::ATTACHMENTS, groups::PLAN_NOTES, groups::CALL_YIELD] {
+    for group in [
+        groups::ATTACHMENTS,
+        groups::PLAN_NOTES,
+        groups::TURN_DIRECTIVES,
+    ] {
         assert!(!describe.declares(group), "{group}");
     }
     // A head moved here is started with `harness.host_start` and adopted under its plan.

@@ -286,6 +286,10 @@ pub struct OrderedSend {
     /// exact bytes appended to it, replayed on every later request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_result: Option<super::tool_result::Landing>,
+    /// Set while the send's text is in the answer of a tool call whose result the agent
+    /// hasn't been seen to store (`answer_notes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_answer: Option<super::answer_notes::InAnswer>,
     /// The shim has installed this pending send, but no model input has carried it.
     #[serde(default)]
     pub staged: bool,
@@ -325,6 +329,7 @@ pub(super) fn idle_start(sender: String) -> OrderedSend {
         promoted: false,
         pi_resume: None,
         tool_result: None,
+        in_answer: None,
         staged: false,
         withdraw_requested: false,
         tool_result_passed: false,

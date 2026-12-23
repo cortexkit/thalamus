@@ -85,7 +85,14 @@ fn carrier(harness: &str, message: &Value) -> Option<(String, u32, String)> {
 /// The row-shaped copy in a send's landing record, not a separate transcript entry.
 /// It holds the text, marked as the runner's and as delivered in `mode` with the tool result
 /// `call_key`. On Pi, which has no metadata member, the marks sit on the entry itself.
-fn entry(harness: &str, mid: &str, call_key: &str, text: &str, at: u64, mode: Mode) -> Value {
+pub(super) fn entry(
+    harness: &str,
+    mid: &str,
+    call_key: &str,
+    text: &str,
+    at: u64,
+    mode: Mode,
+) -> Value {
     let delivered = EntryDelivery::new(mode).with_call_key(call_key);
     if harness == "pi" {
         return json!({
@@ -253,7 +260,7 @@ fn ride_plan(
 /// time would carry, by their position in `sends`, each with the mode it lands in.
 /// `notes_supported` says whether the request's model takes turn notes, which decides the
 /// mode of a send that may go as one; `boundary` is the request's boundary.
-fn waiting_for_a_result(
+pub(super) fn waiting_for_a_result(
     lineage: &str,
     sends: &[SendRecord],
     notes_supported: bool,
@@ -304,7 +311,7 @@ fn waiting_for_a_result(
 impl Runner {
     // A waiting send with no explicit choice can join any run, so ordinary requests
     // need no run read just to find out whether such a send is waiting.
-    fn waiting_join_tier(
+    pub(super) fn waiting_join_tier(
         &self,
         reference: &str,
         lineage: &str,

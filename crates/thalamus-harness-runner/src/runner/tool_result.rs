@@ -62,7 +62,26 @@ pub(super) fn due(rows: &[super::read::Row]) -> bool {
         return false;
     };
     !newest.tool_calls.is_empty()
-        && (!newest.completed || newest.finish.as_deref() == Some("tool-calls"))
+        && (!newest.completed
+            || newest.finish.as_deref() == Some("tool-calls")
+            || calls_a_plan_tool(newest))
+}
+
+/// Whether an Antigravity reply calls a plan tool. The agent stores no finish reason, and a
+/// result of one of its own tools can carry no send, as the module doesn't answer that call.
+fn calls_a_plan_tool(reply: &super::read::Row) -> bool {
+    use crate::neutral::antigravity::plan_tool_name;
+    reply.finish.is_none()
+        && serde_json::from_str::<Value>(reply.raw.get()).is_ok_and(|body| {
+            super::read::gemini_body(&body)
+                && body["parts"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        part["functionCall"]["name"]
+                            .as_str()
+                            .is_some_and(|name| plan_tool_name(name).is_some())
+                    })
+                })
+        })
 }
 
 /// The id of a send's own transcript entry. Send ids are unique within a session.

@@ -618,6 +618,12 @@ impl AntigravityHost {
             }
         }
         self.settle_unlanded(&turn);
+        if let Some(runner) = self.runner() {
+            if let Err(error) = self.release_notes(&session, &runner, |_| true).await {
+                tracing::warn!(target: "antigravity", session = %session.reference, %error,
+                    "the notes in the turn's last answers could not be settled");
+            }
+        }
         turn.live.gate.end();
         *turn.outcome.lock().unwrap() = Some(TurnOutcome {
             ending,
@@ -834,6 +840,12 @@ impl AntigravityHost {
             }
             self.poll_steers(&session.journal, turn)?;
         }
+        // Steps up to the turn's start are over. Without a turn, all are.
+        self.release_notes(session, &runner, |idx| {
+            turn.as_ref()
+                .is_none_or(|turn| turn.ending().is_some() || idx <= turn.floor)
+        })
+        .await?;
         if let Some(tip) = tip {
             let point = session
                 .journal
@@ -941,7 +953,17 @@ impl AntigravityHost {
                             break;
                         }
                     }
-                    tool_steps.extend(stored_tools(&body));
+                }
+                let notes = if body["kind"] == "tool" {
+                    self.settle_result(session, &runner, &body).await?
+                } else {
+                    0
+                };
+                if turn
+                    .as_ref()
+                    .is_some_and(|turn| idx > turn.floor && turn.ending().is_none())
+                {
+                    tool_steps.extend(stored_tools(&body, notes));
                 }
                 if submit_active && body["kind"] == "tool" {
                     if let Some(submit_step) =
@@ -1405,12 +1427,14 @@ enum StoredTool {
     },
 }
 
-fn stored_tools(row: &Value) -> impl Iterator<Item = StoredTool> + '_ {
+/// The calls and the result in `row`, the last `notes` bytes of the result being no words of
+/// its tool.
+fn stored_tools(row: &Value, notes: usize) -> impl Iterator<Item = StoredTool> + '_ {
     row["parts"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|part| {
+        .filter_map(move |part| {
             if let Some(call) = part.get("functionCall") {
                 return Some(StoredTool::Call {
                     mid: row["id"].as_str()?.to_owned(),
@@ -1438,7 +1462,7 @@ fn stored_tools(row: &Value) -> impl Iterator<Item = StoredTool> + '_ {
             Some(StoredTool::Result {
                 id: result["id"].as_str()?.to_owned(),
                 outcome,
-                output_bytes: content.len(),
+                output_bytes: content.len().saturating_sub(notes),
             })
         })
 }
@@ -1508,7 +1532,7 @@ mod tests {
             {"functionCall":{"id":"b","name":"view_file","args":{}}},
         ]});
         assert_eq!(
-            tool_frames(&mut mids, stored_tools(&assistant).collect()),
+            tool_frames(&mut mids, stored_tools(&assistant, 0).collect()),
             [
                 json!({"kind":"control","role":"assistant","event":{
                     "type":"tool_started","mid":"step-7","tool_call_id":"a","plan_tool":true}}),
@@ -1524,12 +1548,12 @@ mod tests {
             let result = json!({"id":mid,"parts":[{"functionResponse":{
                 "id":id,"name":"mcp_thalamus_echo","response":{(key):content}}}]});
             assert_eq!(
-                tool_frames(&mut mids, stored_tools(&result).collect()),
+                tool_frames(&mut mids, stored_tools(&result, 0).collect()),
                 [json!({"kind":"control","role":"assistant","event":{
                     "type":"tool_finished","mid":"step-7","tool_call_id":id,
                     "outcome":expected_outcome,"output_bytes":bytes}})]
             );
-            assert!(tool_frames(&mut mids, stored_tools(&result).collect()).is_empty());
+            assert!(tool_frames(&mut mids, stored_tools(&result, 0).collect()).is_empty());
         }
         assert!(mids.is_empty());
     }

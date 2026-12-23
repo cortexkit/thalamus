@@ -51,6 +51,10 @@ impl Runner {
         if send.delivered.as_ref().is_some_and(|d| d.r#as != "pending") {
             return Ok(json!("not_pending"));
         }
+        // Its text is in an answer the agent may already have.
+        if super::super::answer_notes::is_in_answer(&send) {
+            return Ok(json!("already_started"));
+        }
         let ledger = self
             .ledger
             .lock()

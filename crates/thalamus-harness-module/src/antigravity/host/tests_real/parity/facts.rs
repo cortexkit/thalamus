@@ -205,7 +205,7 @@ async fn real_antigravity_rows_name_their_senders_ids_and_look() {
     let head = module.call(&phone, "session.head", json!({})).await;
     assert_eq!(
         head["sender"],
-        json!({"modes": ["steer", "idle_start"], "interrupt": true}),
+        json!({"modes": ["tool_result", "steer", "idle_start"], "interrupt": true}),
         "{head}"
     );
     module.stop().await;

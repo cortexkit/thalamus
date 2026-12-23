@@ -78,7 +78,7 @@ async fn chat_with_one_in_use(harness: &'static str) -> Chat {
     with_one_in_use(harness, full_chat(harness).await).await
 }
 
-async fn with_one_in_use(harness: &'static str, chat: Chat) -> Chat {
+pub(super) async fn with_one_in_use(harness: &'static str, chat: Chat) -> Chat {
     chat.add(harness, vec![in_use(harness)]);
     if harness != CLAUDE_CODE {
         let entries = chat.entries().await;
@@ -187,7 +187,7 @@ pub(super) fn in_use(harness: &str) -> Value {
 
 /// The three answers about the chat's first `count` messages: `session.read` with all display
 /// facts, `session.history` in display form, and `session.entries` in full.
-async fn answers(
+pub(super) async fn answers(
     chat: &Chat,
     harness: &str,
     count: usize,
@@ -327,7 +327,7 @@ pub(super) async fn moved(
 
 /// Where `own` and `sealed` differ, as `path: reason`. Array items are named `[]`, so that one
 /// line stands for the same difference in every row.
-fn differences(own: &Value, sealed: &Value, path: &str, found: &mut Vec<String>) {
+pub(super) fn differences(own: &Value, sealed: &Value, path: &str, found: &mut Vec<String>) {
     match (own, sealed) {
         (Value::Object(own), Value::Object(sealed)) => {
             let names: std::collections::BTreeSet<_> = own.keys().chain(sealed.keys()).collect();

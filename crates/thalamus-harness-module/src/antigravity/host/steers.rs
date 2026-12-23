@@ -153,6 +153,12 @@ impl Steers {
         false
     }
 
+    /// Whether the planner request whose contents have `digest` is no repeat of the newest one
+    /// let through.
+    fn is_new(&self, digest: &[u8; 32]) -> bool {
+        self.state().passed.as_ref() != Some(digest)
+    }
+
     /// Wait until a request of the running native prompt is held for a steer.
     pub async fn request_held(&self) {
         loop {
@@ -292,6 +298,9 @@ impl AntigravityHost {
                 false
             })
         });
+        if results && turn.steers.is_new(&digest) {
+            self.pass_notes(&session, contents).await;
+        }
         let mut parts = turn.steers.parts.subscribe();
         let part = *parts.borrow_and_update();
         if !turn

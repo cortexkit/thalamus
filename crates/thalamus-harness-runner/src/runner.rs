@@ -18,6 +18,7 @@ pub use cache_policy::claude_code_marker_ttl_ms;
 pub mod catalog_trust;
 pub mod effort_catalog;
 pub use crate::neutral::rides::ThinkingMode;
+pub mod answer_notes;
 pub mod closed;
 pub mod compaction;
 mod send_clock;
@@ -1121,8 +1122,8 @@ const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "ste
 /// The agent runs one prompt at a time and takes no message during a turn. A steer still
 /// joins the running run: the module's gateway keeps the model request that follows the
 /// running tool call from going out, and the host ends the agent's turn there and sends the
-/// steer as the next prompt of the same run (`antigravity::host::steers`). No waiting call
-/// is asked to hand back for it, so `call_yield` is not declared.
+/// steer as the next prompt of the same run (`antigravity::host::steers`). The calls running
+/// then are asked to hand back, so that request comes sooner.
 pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::TOOL_ROUTES,
     groups::PLANS,
@@ -1182,6 +1183,15 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::MESSAGE_MARKS,
     groups::NOTICE_WITH_SPEAKS_FOR,
     groups::NOTICE_KEEP,
+    // A send can go to the model with a plan tool's result: the module's tool server puts it
+    // at the end of the answer, and the agent stores and repeats it from then on
+    // (`antigravity::host::notes`). Reads take it off the tool's words again and name it as a
+    // notice of its sender.
+    groups::NOTICES,
+    // The module's tool server answers a call its provider hands back with the interim
+    // result, as it does for Claude Code, and the late result comes as a notice.
+    groups::CALL_YIELD,
+    groups::NOTICE_YIELD,
     groups::CLIENT_MESSAGE_ID,
     // The shared runner serves these on every host; each is proven on the real agent
     // (`antigravity::host::tests_real::parity`).
@@ -1233,6 +1243,10 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::RETENTION,
     groups::SESSION_RETENTION,
 ];
+
+/// The delivery modes Antigravity sessions take. The agent has no place for a system text in
+/// a running turn, so no `turn_system`.
+const ANTIGRAVITY_DELIVERY_MODES: &[&str] = &["tool_result", "steer", "idle_start"];
 
 pub const OPS_ANTIGRAVITY: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -1525,7 +1539,7 @@ fn describe_antigravity_contract(
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_step_events(step_events::policy())
-    .with_delivery_order_modes(vec!["steer".to_owned(), "idle_start".to_owned()])
+    .with_delivery_order_modes(as_declared(ANTIGRAVITY_DELIVERY_MODES))
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_session_retention(retention::describe_limits(release_expect))
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])

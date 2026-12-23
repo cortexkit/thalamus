@@ -92,8 +92,8 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `transcript_reads`, `host_history`, `history_display`, `read_display_facts`,
 `call_identity`, `app_readers`, `session_change`, `plan_view`, `turn_end_word`,
 `head_selection`, `step_events`, `run_usage`, `session_usage`, `message_marks`,
-`notice_with_speaks_for`, `notice_keep`, `client_message_id`, `retract`,
-`retract_own_send`, `send_promote`, `interrupt`, `interrupt_reason`, `stop_all`,
+`notice_with_speaks_for`, `notice_keep`, `notices`, `call_yield`, `notice_yield`,
+`client_message_id`, `retract`, `retract_own_send`, `send_promote`, `interrupt`, `interrupt_reason`, `stop_all`,
 `send_ids`, `head_sender`, `sender_succession`, `template_datetime`,
 `system_text_default`, `rich_ui_stamp`, `streaming`, `live_events`, `message_senders`,
 `run_tool_calls`, `finish_reason`, `max_steps`, `tag_read`, `tag_read_history`,
@@ -101,7 +101,8 @@ capabilities are `tool_routes`, `plans`, `adopt`, `structured_output`,
 `agent-data/v1` and `harness_move`. With `app_readers`, the modules a plan names in
 `readers` (Chat Views, say) may read the session's head, its raw and display pages, a
 run's status and its subscription; any other module is refused `scope_owner_mismatch`,
-and a reader may not send. The delivery modes are `steer` and `idle_start`. `max_bytes`,
+and a reader may not send. The delivery modes are `tool_result`, `steer` and
+`idle_start`. `max_bytes`,
 `session_capabilities_from`, `retention` and `session_retention` are as above. Its
 `extensions` are `["harness.host_start"]`, which with `session.adopt` starts a head moved
 here. Its `step_events` are as above. Antigravity declares no `fork_idle_s` or `step_hooks`.
@@ -160,8 +161,9 @@ steer as a user message of its own.
 - The run stays the same: it ends once, and its usage covers all of it. The steer's receipt
   is `as: "step"`, naming the message, once the agent has stored it.
 - Several steers go in order, with no model request between them.
-- No running call is asked to hand back (`call_yield` is not declared), so a steer waits as
-  long as the call does.
+- The running calls that can hand back are asked to, as on the other hosts (`call_yield`,
+  `notice_yield`), so a person's or an urgent message goes in within seconds. It waits for
+  every other running call to end.
 - A steer that finds no later tool call, because the model is writing its last answer,
   starts a run of its own when that run ends (`as: "turn"`). Others left with it join that
   run. The same holds for a steer whose run was stopped before the agent got it. A steer
@@ -175,6 +177,29 @@ steer as a user message of its own.
 Samples: [`thalamus-antigravity-steer-v1.2`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-steer-v1.2/),
 with an app's reads; [`v1`](../crates/thalamus-harness-module/test-vectors/thalamus-antigravity-steer-v1/)
 holds the first recording.
+
+A send whose list names `tool_result` goes to an Antigravity chat's model with a plan tool's
+result. The agent keeps what the module's tool server answers and repeats it in every later
+request, so the tool server puts the text at the end of the answer, in the form the other
+hosts use, and nothing adds it again.
+
+- **When it counts as delivered.** Once the agent has stored the result that ends in the text.
+  Until then the send is `pending`, and it can't be withdrawn any more
+  (`already_started`), as the agent may have it. If the call ends without storing the answer
+  (it was stopped, or the agent or the module ended), the send waits again. The runner's record
+  says which call to look at, and the agent's stored step what became of it, so a restart
+  neither loses a send nor repeats it.
+- **Room.** The agent shortens a result over 10,240 bytes, or 49,115 bytes for a failed one,
+  and would cut the text off. The tool's own result is never shortened for a send. One that
+  doesn't fit takes the next mode of its list at the next model request, and so does one that
+  waited through a round of calls without a plan tool. Results with a picture carry none.
+- **Reads.** `session.read`, `session.history` and `session.entries` show the tool's own words,
+  and name the send in `notices` (in `delivered` on an entry's part). The notice stands on the
+  message that holds the result, which follows the reply that made the call.
+- `turn_system` is not declared.
+
+Samples: [`antigravity-notices-v1`](../crates/thalamus-harness-module/test-vectors/antigravity-notices-v1/),
+with a call handed back.
 
 An Antigravity session takes a plan change (`session_change`) under the `immediately`
 rung only. Its `session.baseline` lists just that rung for tools and system text, and a
@@ -774,7 +799,7 @@ there is one, and otherwise places the note according to the provider's message-
   source. `session.media_read` serves them by the ref's `sha256`. Other read modes,
   `session.history`, and runners not declaring the group refuse the option as
   `invalid_params` naming `tool_media`.
-- **Hand-back** (`call_yield`, all three hosts). A plan may mark one sender `person: true`, the
+- **Hand-back** (`call_yield`, every host). A plan may mark one sender `person: true`, the
   app that carries the person's own messages. When that sender steers, and its send is
   neither a `notice` nor words spoken for an agent, the runner first stores the send. It
   then asks each provider that declares `call-yield/v1` to hand back the session's
@@ -789,7 +814,7 @@ there is one, and otherwise places the note according to the provider's message-
   session as a notice from that provider naming the call, and a restarted module still
   delivers it. A queued message, a notice, a relayed peer message or a message from an
   unmarked sender never hands a call back. Stop still reaches the provider as a cancel.
-- **Urgent hand-back** (`notice_yield`, all three hosts). The session's scope owner, which
+- **Urgent hand-back** (`notice_yield`, every host). The session's scope owner, which
   composes the plan, may mark any sender entry `yields: true`, including another module's.
   Without a scope owner or without `notice_yield`, even `yields: false` is refused
   `invalid_params` naming `plan.senders[i].yields`, whether the plan comes with the session's

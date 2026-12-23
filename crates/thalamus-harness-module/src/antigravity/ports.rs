@@ -513,6 +513,21 @@ impl Compaction for HistoryPort {
         }
     }
 
+    async fn notes(&self, session: &Session) -> Result<super::gateway::history::Notes, String> {
+        let runner = self.runner.upgrade().ok_or("the runner isn't attached")?;
+        let mut notes = super::gateway::history::Notes::new();
+        for ride in runner
+            .request_rides(&session.session_ref)
+            .map_err(|error| error.to_string())?
+        {
+            notes
+                .entry(ride.call_key)
+                .or_default()
+                .push(format!("\n\n{}", ride.text));
+        }
+        Ok(notes)
+    }
+
     async fn steps_after(&self, session: &Session, after: i64) -> Result<Vec<HistoryStep>, String> {
         let host = self.host.upgrade().ok_or("the Antigravity host stopped")?;
         let journal = host

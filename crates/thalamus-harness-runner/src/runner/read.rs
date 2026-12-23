@@ -2551,13 +2551,19 @@ impl Runner {
             .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
         // The native seal also verifies checkpoint restoration. Do not change it
         // to the reader's digest, or replay would mistake a cleaned answer for an edit.
-        if stored.tag_rendered
-            && codec.profile() == crate::compaction::GEMINI_SERIALIZER_PROFILE
-            && stored.role == "assistant"
+        if codec.profile() == crate::compaction::GEMINI_SERIALIZER_PROFILE
+            && (stored.tag_rendered || stored.role == "user")
         {
             let mut message: Value = serde_json::from_str(&stored.raw)
                 .map_err(|_| Refusal::transient("the stored reply is not JSON"))?;
-            if store::entry_codec::clean_gemini_answer(&mut message) {
+            let shown_otherwise = if stored.role == "assistant" {
+                store::entry_codec::clean_gemini_answer(&mut message)
+            } else {
+                // A tool result is read without the notes it was stored with.
+                message["kind"] == "tool"
+                    && !store::harness_content::is_digest_of(&message, &stored.entry_digest)
+            };
+            if shown_otherwise {
                 let (described, parts, _) = codec
                     .describe(&message, true)
                     .map_err(|_| Refusal::transient("the cleaned reply cannot be described"))?;
@@ -2771,6 +2777,7 @@ impl Runner {
                     })
                     .collect::<rusqlite::Result<_>>()
             })?;
+            beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
             return Ok(beside);
         }
         if session.harness == crate::runner::host::CLAUDE_CODE {

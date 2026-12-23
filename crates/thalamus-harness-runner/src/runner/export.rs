@@ -295,7 +295,9 @@ fn waiting(send: &SendRecord) -> bool {
     send.state == SendState::Accepted
         && send.ordered.is_some()
         && unconfirmed
-        && (send.delivery.is_empty() || send.delivery == "steer")
+        && (send.delivery.is_empty()
+            || send.delivery == "steer"
+            || super::answer_notes::is_in_answer(send))
 }
 
 /// The module that sent `send`, as the daemon attested it.

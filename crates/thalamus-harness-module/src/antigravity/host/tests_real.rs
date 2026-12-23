@@ -23,6 +23,7 @@ mod installed;
 mod kept_steps;
 mod made_up_turn;
 mod neighbouring_steps;
+mod notes;
 mod parity;
 mod plain_feed;
 mod plan_changes;

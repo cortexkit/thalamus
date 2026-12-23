@@ -318,6 +318,35 @@ pub(crate) struct BodyRead {
     cached: bool,
     /// Sparse tool selections need room for the intervening non-tool host rows.
     full_pages: bool,
+    /// The notes Antigravity's agent stored with the results of these tool steps, by step.
+    notes: std::collections::HashMap<String, StepNotes>,
+}
+
+/// The notes on the calls of the reply before a tool step.
+#[derive(Clone)]
+struct StepNotes {
+    /// The reply that made the step's call.
+    reply: String,
+    /// Each note's call (`<reply id>/<call id>`) and the bytes it added to the result.
+    notes: std::sync::Arc<Vec<(String, String)>>,
+}
+
+impl StepNotes {
+    /// Leave the notes out of `step`'s result: readers are told of them beside it
+    /// (`runner::notices`).
+    fn leave_out(&self, step: &mut serde_json::Value) {
+        let Some(call) = step["toolCallId"].as_str() else {
+            return;
+        };
+        let key = format!("{}/{call}", self.reply);
+        let notes: Vec<&str> = self
+            .notes
+            .iter()
+            .filter(|(call, _)| *call == key)
+            .map(|(_, note)| note.as_str())
+            .collect();
+        crate::neutral::antigravity::strip_notes(step, &notes);
+    }
 }
 
 impl BodyRead {
@@ -381,7 +410,7 @@ impl BodyRead {
                 &entry.entry_digest,
             )
             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?;
-            let Some((served, sealed)) = served else {
+            let Some((mut served, sealed)) = served else {
                 tracing::warn!(target: "runner", session = %self.session_ref, mid = %entry.mid, "a numbered message changed in the harness's store; refusing to serve it");
                 return Err(refusal(EntryError::ServedBytesChanged {
                     mid: entry.mid.clone(),
@@ -392,6 +421,10 @@ impl BodyRead {
             // text's digest and raises the history version in the same write.
             if sealed == (super::harness_content::Sealed::Earlier { retexted: true }) {
                 self.earlier.note(&self.session_ref, &entry.mid);
+            }
+            // Only now: the digest is of the step as the agent stored it.
+            if let Some(notes) = self.notes.get(&entry.mid) {
+                notes.leave_out(&mut served);
             }
             entry.raw = serde_json::to_string(&served)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
@@ -671,6 +704,7 @@ mod recovery_body_tests {
             earlier: Arc::default(),
             cached: false,
             full_pages: false,
+            notes: Default::default(),
         }
     }
 
@@ -770,15 +804,66 @@ impl Tx<'_> {
                 "no harness store in this transaction".into(),
             ))
         })?;
+        let reader = self.content_reader()?;
+        let notes = if reader.profile() == crate::compaction::GEMINI_SERIALIZER_PROFILE {
+            self.step_notes(entries)?
+        } else {
+            Default::default()
+        };
         Ok(Some(BodyRead {
             session_ref: self.session_ref.to_owned(),
-            reader: self.content_reader()?,
+            reader,
             cleans: self.cleans_replies()?,
             cache: sources.bodies.clone(),
             earlier: sources.earlier.clone(),
             cached: false,
             full_pages: false,
+            notes,
         }))
+    }
+
+    /// The notes stored with the results among Antigravity steps `entries`, through the index
+    /// of the replies whose results carry any.
+    fn step_notes(
+        &self,
+        entries: &[Entry],
+    ) -> rusqlite::Result<std::collections::HashMap<String, StepNotes>> {
+        let mut found = std::collections::HashMap::new();
+        if !self.has_tool_result_sends()? {
+            return Ok(found);
+        }
+        let Some((lineage, _)) =
+            self.session_projection::<(String, String)>(&["$.lineage", "$.harness"])?
+        else {
+            return Ok(found);
+        };
+        let mut by_reply = std::collections::HashMap::new();
+        for entry in entries.iter().filter(|entry| entry.role == "user") {
+            let Some(reply) = self.assistant_before(&lineage, entry.ordinal)? else {
+                continue;
+            };
+            let notes = match by_reply.get(&reply) {
+                Some(notes) => std::sync::Arc::clone(notes),
+                None => {
+                    let sends: Vec<crate::runner::SendRecord> =
+                        self.tool_result_sends_on(&[reply.as_str()])?;
+                    let notes: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
+                        crate::runner::tool_result::landings(&sends, &lineage)
+                            .into_iter()
+                            .map(|(_, landing)| {
+                                (landing.call_key.clone(), landing.rendered.clone())
+                            })
+                            .collect(),
+                    );
+                    by_reply.insert(reply.clone(), notes.clone());
+                    notes
+                }
+            };
+            if !notes.is_empty() {
+                found.insert(entry.mid.clone(), StepNotes { reply, notes });
+            }
+        }
+        Ok(found)
     }
 
     /// [`Self::hydrate`] for one entry.

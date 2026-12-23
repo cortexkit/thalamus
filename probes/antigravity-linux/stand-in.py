@@ -170,6 +170,8 @@ class StandIn(BaseHTTPRequestHandler):
                 self.send_part({'functionCall': {'name': echo, 'args': {'text': 'after pause', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnUGF1c2U='}, True)
             elif 'ANTIGRAVITY_PAUSED_TOOL' in prompt:
                 self.send_part({'text': 'The paused run is complete.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
+            elif 'ANTIGRAVITY_WAITING_TOOL' in prompt and 'mcp_thalamus_bash' not in answers:
+                self.send_part({'functionCall': {'name': 'mcp_thalamus_bash', 'args': {'command': 'true', 'toolSummary': 'Run a command'}}, 'thoughtSignature': 'YWd5U2lnQmFzaA=='}, True)
             elif 'ANTIGRAVITY_CALL_EXTRA' in prompt and 'mcp_thalamus_extra' not in answers:
                 self.send_part({'functionCall': {'name': 'mcp_thalamus_extra', 'args': {'text': 'added tool', 'toolSummary': 'Call the added tool'}}, 'thoughtSignature': 'YWd5U2lnRXh0cmE='}, True)
             elif 'ANTIGRAVITY_CALL_EXTRA' in prompt:

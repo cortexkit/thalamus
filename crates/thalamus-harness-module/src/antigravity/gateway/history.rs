@@ -345,6 +345,10 @@ fn located(why: String, mid: &str, part: &PlanPart) -> Failed {
     Failed { why, edit }
 }
 
+/// The notes stored at the end of the session's tool results, by the reply and the id of the
+/// call they rode (`<reply id>/<call id>`), in the order they were added.
+pub type Notes = HashMap<String, Vec<String>>;
+
 enum Mode<'p> {
     AsIs,
     Kept {
@@ -369,6 +373,7 @@ pub fn render(
     unsent: &HashSet<String>,
     plan: &HostPlan,
     epoch: u32,
+    notes: &Notes,
 ) -> Result<Vec<Value>, Failed> {
     if items.len() != known.len() {
         return Err("the request's items and their steps don't pair"
@@ -503,7 +508,7 @@ pub fn render(
                             unreachable!("results follow a reply")
                         }
                     };
-                    rendered_results(&items[at], results, owner_mid, owner_mode)?
+                    rendered_results(&items[at], results, owner_mid, owner_mode, notes)?
                 }
                 Known::Notice => Some(items[at].clone()),
                 Known::Padding => None,
@@ -691,6 +696,7 @@ fn rendered_results(
     results: &[(String, String)],
     owner: &str,
     owner_mode: &Mode<'_>,
+    notes: &Notes,
 ) -> Result<Option<Value>, Failed> {
     let Mode::Kept { parts, dropped } = owner_mode else {
         return Ok(Some(item.clone()));
@@ -703,7 +709,14 @@ fn rendered_results(
         match parts.get(call.as_str()) {
             None => kept.push(part),
             Some(plan_part) => kept.push(
-                rendered_result(part, plan_part).map_err(|why| located(why, owner, plan_part))?,
+                rendered_result(
+                    part,
+                    plan_part,
+                    notes
+                        .get(&format!("{owner}/{call}"))
+                        .map_or(&[][..], Vec::as_slice),
+                )
+                .map_err(|why| located(why, owner, plan_part))?,
             ),
         }
     }
@@ -717,8 +730,14 @@ fn rendered_results(
 
 /// A `functionResponse` part with its call part's instruction applied: the replaced
 /// output, its number in front, then the sends that rode it, as the llm-runner
-/// contract's `rides` helper appends them. A failed call's output is its `error`.
-fn rendered_result(mut part: Value, plan_part: &PlanPart) -> Result<Value, String> {
+/// contract's `rides` helper appends them. A failed call's output is its `error`. The agent's
+/// request already ends the output with the sends that rode it (`notes`). They come off first:
+/// the plan says which of them this request carries, and after what output and number.
+fn rendered_result(
+    mut part: Value,
+    plan_part: &PlanPart,
+    notes: &[String],
+) -> Result<Value, String> {
     let response = part["functionResponse"]
         .get_mut("response")
         .and_then(Value::as_object_mut)
@@ -733,6 +752,23 @@ fn rendered_result(mut part: Value, plan_part: &PlanPart) -> Result<Value, Strin
         Some(Value::String(text)) => text.clone(),
         Some(other) => other.to_string(),
     };
+    // A note that landed after `notes` was read is known only from the plan.
+    let planned: Vec<String> = plan_part
+        .rides
+        .iter()
+        .filter_map(|ride| ride.delivered.text.as_deref())
+        .map(|text| format!("\n\n{text}"))
+        .collect();
+    let mut known: Vec<&str> = notes.iter().map(String::as_str).collect();
+    let mut seen = known.clone();
+    for note in &planned {
+        match seen.iter().position(|seen| seen == note) {
+            Some(at) => drop(seen.remove(at)),
+            None => known.push(note),
+        }
+    }
+    let (own, _) = crate::neutral::antigravity::without_notes(&text, &known);
+    text.truncate(own.len());
     for replace in &plan_part.replace {
         match replace.field.as_str() {
             "output" => {
@@ -1053,6 +1089,11 @@ impl super::Render for HistoryRender {
             return Ok(request);
         }
         let thinking = thinking_mode(&request.body);
+        // Read before the plan, so the plan knows of every note that comes off a result.
+        let notes = match self.compaction.notes(session).await {
+            Ok(notes) => notes,
+            Err(why) => return Err(self.refuse(session, why).await),
+        };
         let mut step = match self.compaction.step(session, thinking).await {
             Ok(None) => return Ok(request),
             Ok(Some(step)) => step,
@@ -1089,7 +1130,14 @@ impl super::Render for HistoryRender {
         // the view without that part's edits, and after a second failure without the view.
         let mut round = 0;
         let rendered = loop {
-            let failed = match render(items, &known, &unsent, &step.plan, step.render_epoch) {
+            let failed = match render(
+                items,
+                &known,
+                &unsent,
+                &step.plan,
+                step.render_epoch,
+                &notes,
+            ) {
                 Ok(rendered) => break rendered,
                 Err(failed) => failed,
             };

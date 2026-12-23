@@ -14,6 +14,12 @@ pub(super) fn calls(row: &Value) -> impl Iterator<Item = &Value> {
     parts(row).filter_map(|part| part.get("functionCall"))
 }
 
+/// The place of the call `id` among the parts of the reply `model`.
+pub(super) fn place(model: &Value, id: &str) -> Option<u32> {
+    let at = parts(model).position(|part| part["functionCall"]["id"] == id)?;
+    u32::try_from(at).ok()
+}
+
 fn is_submit(name: &Value) -> bool {
     name.as_str().and_then(|name| name.strip_prefix(MCP_PREFIX)) == Some(SUBMIT_RESULT_TOOL)
 }

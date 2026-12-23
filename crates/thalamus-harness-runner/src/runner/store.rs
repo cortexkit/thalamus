@@ -1420,6 +1420,15 @@ impl Tx<'_> {
             records::Kind::Send,
         )
     }
+    /// Whether any send of the session rode a tool result.
+    pub(crate) fn has_tool_result_sends(&self) -> rusqlite::Result<bool> {
+        self.tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_send INDEXED BY harness_runner_landing_mid \
+                 WHERE session_ref=?1 AND json_extract(record,'$.ordered.tool_result') IS NOT NULL)",
+            )?
+            .query_row([self.session_ref], |row| row.get(0))
+    }
     /// The sends of the session's current history line that went out as turn notes
     /// (llm-runner's `turn_system` or `turn_system_cleared` delivery,
     /// `runner::turn_notes`), oldest first. A note

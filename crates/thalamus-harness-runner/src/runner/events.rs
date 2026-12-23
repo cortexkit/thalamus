@@ -1354,6 +1354,10 @@ impl Runner {
             {
                 continue;
             }
+            // The agent's stored result decides what becomes of it (`answer_notes`).
+            if super::answer_notes::is_in_answer(send) {
+                continue;
+            }
             // Do not settle an unfinished offer or let a later prompt pass it. A
             // receipt past acceptance can still be read while the host call finishes:
             // the host may need an observation to serve the model's first step.

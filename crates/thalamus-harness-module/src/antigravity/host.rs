@@ -8,6 +8,7 @@
 ))]
 mod installed_tests;
 mod moved;
+mod notes;
 mod program;
 #[cfg(test)]
 mod result_limits_tests;
@@ -103,6 +104,7 @@ struct Session {
     streaming: AtomicI64,
     /// The newest reply left out because the agent threw it away.
     discarded: AtomicI64,
+    notes: notes::Notes,
 }
 
 /// How many answered requests a session keeps waiting for their steps. The agent stores a
@@ -511,7 +513,7 @@ impl AntigravityHost {
         let lane = services.tools.lane.session(
             reference,
             &native.to_string(),
-            host,
+            host.clone(),
             &plan,
             Arc::new(tools::Keys(Arc::downgrade(&gate))),
         );
@@ -533,6 +535,8 @@ impl AntigravityHost {
             root: root.to_string(),
             journal: journal.clone(),
             lane,
+            host: Arc::downgrade(&host),
+            reference: reference.to_owned(),
         });
         Ok((
             native,
@@ -1022,7 +1026,9 @@ impl Host for AntigravityHost {
         // The agent joins failed text parts with one newline before measuring bytes.
         static LIMIT: OnceLock<HostErrorLimit> = OnceLock::new();
         Some(HostFailedResults {
-            limit: LIMIT.get_or_init(|| HostErrorLimit::new(HostUnit::Utf8Bytes, 49_115, "\n")),
+            limit: LIMIT.get_or_init(|| {
+                HostErrorLimit::new(HostUnit::Utf8Bytes, notes::KEPT_ERROR_BYTES, "\n")
+            }),
             refusal_text: |outcome| {
                 let answer = json!({"accepted": true, "result": outcome});
                 mcp::reply::result(&answer, &Value::Null)["content"][0]["text"]
@@ -1035,7 +1041,11 @@ impl Host for AntigravityHost {
 
     fn successful_results(&self) -> Option<&'static HostErrorLimit> {
         static LIMIT: OnceLock<HostErrorLimit> = OnceLock::new();
-        Some(LIMIT.get_or_init(|| HostErrorLimit::new(HostUnit::Utf8Bytes, 10_240, "\n")))
+        Some(
+            LIMIT.get_or_init(|| {
+                HostErrorLimit::new(HostUnit::Utf8Bytes, notes::KEPT_OK_BYTES, "\n")
+            }),
+        )
     }
 
     /// The module's tool server serves the agent exactly admission's tools.
@@ -1326,6 +1336,7 @@ impl Host for AntigravityHost {
                 answers: Mutex::default(),
                 streaming: AtomicI64::new(-1),
                 discarded: AtomicI64::new(-1),
+                notes: Default::default(),
             });
             self.sessions
                 .lock()
