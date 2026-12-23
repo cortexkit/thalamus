@@ -26,7 +26,19 @@ pub const CALLS_SETTLE_WITHIN: Duration =
 const RUNNER_RESTART: &str = "runner_restart";
 
 #[derive(Default)]
-pub(super) struct Drains(Mutex<BTreeMap<String, Drain>>);
+pub(super) struct Drains(
+    Mutex<BTreeMap<String, Drain>>,
+    /// Until when a drain held sends.
+    Mutex<Held>,
+);
+
+#[derive(Default)]
+struct Held {
+    /// By host, when its last drain ended.
+    drained: BTreeMap<String, (HeldHost, u64)>,
+    /// By session, when this process took over sends that were held as the last one stopped.
+    taken_over: BTreeMap<String, u64>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -136,6 +148,19 @@ impl Runner {
             .or_else(|| self.catalog_holds(session).then_some(Phase::Draining))
     }
 
+    /// Until when a drain held the session's sends, which never counts toward the time a
+    /// send may wait for a host that is away. 0 when none did.
+    pub(super) fn drain_held_until(&self, reference: &str, session: &SessionRecord) -> u64 {
+        let held = self.host_drains.1.lock().unwrap_or_else(|p| p.into_inner());
+        held.drained
+            .values()
+            .filter(|(host, _)| host.runs(session))
+            .map(|(_, at)| *at)
+            .chain(held.taken_over.get(reference).copied())
+            .max()
+            .unwrap_or(0)
+    }
+
     fn session_drain(&self, session: &SessionRecord) -> Option<Drain> {
         self.host_drains
             .0
@@ -202,7 +227,17 @@ impl Runner {
         session: &SessionRecord,
     ) -> rusqlite::Result<()> {
         let drain = self.session_drain(session);
-        Self::refresh_start_waits(tx, session, drain.as_ref(), Some(self.now()))
+        let now = self.now();
+        if !tx.send_wait_ids()?.is_empty() {
+            self.host_drains
+                .1
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .taken_over
+                .entry(tx.session_ref.to_owned())
+                .or_insert(now);
+        }
+        Self::refresh_start_waits(tx, session, drain.as_ref(), Some(now))
     }
 
     pub(super) fn finish_recovery_send_waits(&self, reference: &str) -> Result<(), Error> {
@@ -416,12 +451,20 @@ impl Runner {
     }
 
     pub fn finish_host_drain(&self, name: &str) {
-        let removed = self
-            .host_drains
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(name);
+        let removed = {
+            let mut drains = self.host_drains.0.lock().unwrap_or_else(|p| p.into_inner());
+            let removed = drains.remove(name);
+            // Under the same lock, so no observation finds the drain gone and its end missing.
+            if let Some(drain) = &removed {
+                self.host_drains
+                    .1
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .drained
+                    .insert(name.to_owned(), (drain.host.clone(), self.now()));
+            }
+            removed
+        };
         if let Some(drain) = removed {
             self.host_ready();
             if let Ok(work) = self.drain_work(&drain.host) {

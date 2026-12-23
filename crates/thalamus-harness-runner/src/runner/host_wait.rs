@@ -230,6 +230,7 @@ impl Runner {
                 })
                 .map(|send| send.send_id.clone());
             let describe = self.delivery_describe(&session.harness);
+            let drain_held_until = self.drain_held_until(reference, &session);
             let launch_block = std::cell::OnceCell::new();
             let mut notices = Vec::new();
             for send in &mut sends {
@@ -284,7 +285,10 @@ impl Runner {
                     if send.host_wait.is_none() {
                         let Some(cause) = cause else { continue };
                         send.host_wait = Some(HostWait {
-                            due_at_ms: send.accepted_at.max(if joining { 0 } else { due_after }),
+                            due_at_ms: send
+                                .accepted_at
+                                .max(if joining { 0 } else { due_after })
+                                .max(drain_held_until),
                             cause: cause.into(),
                         });
                         tx.put_send(&send.send_id, send)?;

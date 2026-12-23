@@ -186,6 +186,66 @@ async fn host_unavailable_deadline_counts_from_due_time_not_an_older_acceptance(
     assert_retired(&f, &held).await;
 }
 
+/// A planned update holds a new turn for up to ten minutes, and the new host needs a moment
+/// before it takes one. Neither may end the send.
+#[tokio::test]
+async fn host_unavailable_deadline_counts_from_the_end_of_a_planned_update() {
+    for restarted in [false, true] {
+        let mut f = held_fixture();
+        let reference = owner().session_ref().unwrap();
+        f.call(&owner(), "session.send", send("first turn", "first"))
+            .await
+            .unwrap();
+        f.observe(&reference).await;
+        f.host.answer(&f.host.only(), "first answer");
+        f.observe(&reference).await;
+        begin_drain(&f);
+        f.call(&owner(), "session.send", send("held prompt", "held"))
+            .await
+            .unwrap();
+        f.handover_finished(&reference).await;
+        let held = send_record(&f, "held");
+        assert!(held.send_awaits.is_some(), "the update holds the turn");
+        f.clock.store(held.accepted_at + 600_000, Ordering::SeqCst);
+        f.runner.sweep().await;
+        assert_eq!(send_status(&f, "held").await["state"], "pending");
+
+        f.host.keys.lock().unwrap().clear();
+        *f.host.refuse.lock().unwrap() = Some(json!({"error":"resume_unsupported"}));
+        let ended = f.runner.now();
+        if restarted {
+            f.restart();
+            f.runner.recover().await.unwrap();
+        } else {
+            f.runner.finish_host_drain("opencode2");
+        }
+        f.observe(&reference).await;
+        assert_eq!(
+            send_status(&f, "held").await["state"],
+            "pending",
+            "restarted: {restarted}: the time of the update counted"
+        );
+        f.clock.store(ended + 299_999, Ordering::SeqCst);
+        f.runner.sweep().await;
+        assert_eq!(send_status(&f, "held").await["state"], "pending");
+        f.clock.store(ended + 300_000, Ordering::SeqCst);
+        f.runner.sweep().await;
+        let status = send_status(&f, "held").await;
+        assert_eq!(status["state"], "not_delivered", "{status}");
+        assert_eq!(status["reason"], "host_unavailable");
+        assert_eq!(given_to_host(&f, "held prompt"), 0);
+    }
+}
+
+fn begin_drain(f: &Fixture) {
+    f.runner.begin_host_drain(
+        "opencode2",
+        crate::runner::held_ends::HeldHost::Opencode2,
+        "launch changed".into(),
+        std::time::Duration::from_secs(600),
+    );
+}
+
 #[tokio::test]
 async fn host_unavailable_send_handed_at_minute_four_never_times_out() {
     let (f, held, keys) = unavailable().await;
