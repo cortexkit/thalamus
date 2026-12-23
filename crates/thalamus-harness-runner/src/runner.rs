@@ -1375,12 +1375,20 @@ fn harness_moves() -> cortexkit_role_llm_runner::harness_move::HarnessMove {
 
 /// What `role.describe` adds while the deployment keeps sealed history: the store that this
 /// runner writes, and the operations of a move that leaves the sealed messages there. The
-/// harness pairs stay in `within`: a package for or from another runner isn't served.
+/// harness pairs stay in `within`: a package for or from another runner isn't served. Pi takes
+/// a chat only this way.
 fn describe_sealed_history(description: &mut Value) {
+    use cortexkit_role_llm_runner::harness_move::HarnessPair;
     use thalamus_harness_archive::HARNESSES as STORE;
     let member =
         cortexkit_role_llm_runner::sealed::SealedHistory::new(STORE, vec![STORE.to_owned()]);
     description["sealed_history"] = json!(member);
+    if let Some(within) = description["harness_move"]["within"].as_array_mut() {
+        within.extend(
+            [host::OPENCODE2, host::CLAUDE_CODE]
+                .map(|from| json!(HarnessPair::new(from, host::PI))),
+        );
+    }
     if let Some(groups) = description["capabilities"].as_array_mut() {
         groups.push(json!(groups::SEALED_HISTORY));
     }
@@ -2744,11 +2752,18 @@ impl Runner {
             || compaction::COMPACTION_RUNNER_OPS.contains(&method)
     }
 
+    /// [`Self::serves_method`] for the session `session` itself. A Pi session starts with its
+    /// first send, except one whose history is already on disk before any Pi ran: an import
+    /// or a move from another harness is started by its owner.
     pub fn serves_route_method(&self, harness: &str, session: &str, method: &str) -> bool {
-        self.serves_method(harness, method)
-            || (harness == host::PI
-                && method == HOST_START_EXTENSION
-                && self.store.has_import(&route_session_ref(harness, session)))
+        if self.serves_method(harness, method) {
+            return true;
+        }
+        if harness != host::PI || method != HOST_START_EXTENSION {
+            return false;
+        }
+        let reference = route_session_ref(harness, session);
+        self.store.has_import(&reference) || self.moved_to_pi(&reference)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn build(

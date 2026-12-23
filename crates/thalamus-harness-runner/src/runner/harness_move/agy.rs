@@ -10,7 +10,7 @@
 use super::{
     mapping::{self, Role, Row, Source},
     result_cuts::SourceCuts,
-    sealed_list::{BlockPart, Blocks, Share},
+    sealed_list::Share,
     spool::Spool,
     transcript::{Finished, MoveList, Position, Settled},
 };
@@ -96,45 +96,7 @@ impl<W: Write> Steps<W> {
             }
             return Ok(());
         }
-        // A Claude Code source: its served rows hold the message as Claude Code sent it.
-        let role = match body
-            .filter(|row| row["type"] == "message")
-            .and_then(|row| row["message"]["role"].as_str())
-        {
-            Some("assistant") => Role::Assistant,
-            Some("user") => Role::User,
-            _ => {
-                return self.row(Row::NoEntry {
-                    source,
-                    merged: false,
-                })
-            }
-        };
-        let row = body.expect("a message row has a body");
-        let blocks = match &row["message"]["content"] {
-            Value::String(text) => vec![json!({"type":"text","text":text})],
-            Value::Array(blocks) => blocks.clone(),
-            _ => Vec::new(),
-        };
-        let parts = crate::neutral::claude_code::part_ids(&row["message"])
-            .into_iter()
-            .enumerate()
-            .filter_map(|(block, id)| Some(BlockPart::new(block, id?)))
-            .collect();
-        self.row(Row::Entry(mapping::Entry {
-            from: vec![Blocks {
-                source: source.clone(),
-                blocks: 0..blocks.len(),
-                parts,
-            }],
-            source: Some(source),
-            role,
-            blocks,
-            time_ms: row["time"]["created"].as_u64().unwrap_or_default(),
-            model: None,
-            provider: None,
-            cuts: Vec::new(),
-        }))
+        self.row(mapping::claude_row(source, body))
     }
 
     /// Take one row of the pivot that every source is turned into.

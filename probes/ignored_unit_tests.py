@@ -858,6 +858,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_between_two_prompts",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_from_claude_code",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_to_antigravity",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move_pi::real_harness_move_after_a_border_to_pi",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::packaged::real_harness_move_after_a_border_from_antigravity",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::packaged::real_harness_move_after_a_border_from_pi",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_harness_move_opencode_to_claude_and_abort",

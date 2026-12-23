@@ -179,4 +179,22 @@ pub trait MoveHosts: Send + Sync {
     async fn abort_antigravity(&self, _id: Uuid) -> Result<(), Refusal> {
         Ok(())
     }
+
+    /// The context window and output limit Pi's catalog gives `model`, `None` for a model it
+    /// doesn't list.
+    fn pi_limits(&self, _model: &OpenModel) -> Result<Option<(u64, u64)>, ModelsUnknown> {
+        Err(ModelsUnknown::Unavailable)
+    }
+
+    /// Wait until no Pi runs on the journal that a move published for session `reference`, so
+    /// that it can be deleted. Refused while one might.
+    async fn settle_pi(&self, _data: &Path, _reference: &str) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    /// Forget what a start of session `reference` that failed has recorded about its journal,
+    /// which the move has deleted.
+    fn forget_pi(&self, _data: &Path, _reference: &str) -> Result<(), String> {
+        Ok(())
+    }
 }

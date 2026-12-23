@@ -57,8 +57,9 @@ with its group, and lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
 `sealed_history.release_part` and `session.install_view`. They serve the pairs in `within`,
-and also Antigravity to OpenCode 2 or Claude Code and Pi to all three, which `within` doesn't
-list yet;
+which then also holds OpenCode 2 to Pi and Claude Code to Pi: Pi takes a chat only when its
+closed messages stay in sealed files. They also serve Antigravity to OpenCode 2, Claude Code
+or Pi and Pi to all three, which `within` doesn't list yet;
 see [the module surface](module-surface.md#moves-that-leave-sealed-messages-behind).
 
 A freeze with a `move_id` answers `idle: true` once nothing runs any more. An accepted send

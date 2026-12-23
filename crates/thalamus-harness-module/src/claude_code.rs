@@ -8,7 +8,6 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
-pub mod active_rows;
 pub mod billing;
 pub(crate) mod content;
 pub(crate) mod fork;

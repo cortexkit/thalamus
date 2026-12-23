@@ -12,6 +12,7 @@ mod left;
 pub mod mapping;
 pub mod move_in;
 mod package;
+pub mod pi;
 mod reset;
 pub mod result_cuts;
 pub mod reverse;
@@ -25,7 +26,7 @@ mod waiting;
 
 use super::{
     agent_data::{durable_reason_beside, reason},
-    host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2},
+    host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2, PI},
     move_hosts::{self, MoveHosts, OpenCodeMove},
     route_session_ref,
     store::message_numbers::{Numbers, Stored},
@@ -71,6 +72,8 @@ pub enum Direction {
     ToOpenCode,
     /// From an OpenCode 2 or Claude Code head into a new Antigravity conversation.
     ToAntigravity,
+    /// Into a new Pi session. Only for a move that leaves the closed messages in sealed files.
+    ToPi,
 }
 
 pub struct Target {
@@ -85,9 +88,8 @@ impl Direction {
             CLAUDE_CODE => Ok(Self::ToClaude),
             OPENCODE2 => Ok(Self::ToOpenCode),
             ANTIGRAVITY => Ok(Self::ToAntigravity),
-            _ => Err(unsupported(
-                "only OpenCode 2, Claude Code and Antigravity heads can be translated to",
-            )),
+            PI => Ok(Self::ToPi),
+            _ => Err(unsupported_target()),
         }
     }
 
@@ -96,6 +98,7 @@ impl Direction {
             Self::ToClaude => CLAUDE_CODE,
             Self::ToOpenCode => OPENCODE2,
             Self::ToAntigravity => ANTIGRAVITY,
+            Self::ToPi => PI,
         }
     }
 
@@ -105,13 +108,13 @@ impl Direction {
         match self {
             Self::ToClaude => Some(OPENCODE2),
             Self::ToOpenCode => Some(CLAUDE_CODE),
-            Self::ToAntigravity => None,
+            Self::ToAntigravity | Self::ToPi => None,
         }
     }
 
     pub fn native(self, id: Uuid) -> String {
         match self {
-            Self::ToClaude | Self::ToAntigravity => id.to_string(),
+            Self::ToClaude | Self::ToAntigravity | Self::ToPi => id.to_string(),
             Self::ToOpenCode => format!("ses_{}", id.simple()),
         }
     }
@@ -231,11 +234,16 @@ fn unsupported(why: &str) -> Refusal {
     Refusal::new("harness_move_not_supported", why, None)
 }
 
+fn unsupported_target() -> Refusal {
+    unsupported("only OpenCode 2, Claude Code and Antigravity heads can be translated to")
+}
+
 pub fn disabled_target(direction: Direction) -> Refusal {
     let name = match direction {
         Direction::ToClaude => "Claude Code",
         Direction::ToOpenCode => "OpenCode 2",
         Direction::ToAntigravity => "Antigravity",
+        Direction::ToPi => "Pi",
     };
     unavailable(format!("the {name} host is not enabled"))
 }
@@ -244,6 +252,7 @@ enum Destination<'a, W> {
     Claude(mapping::Mapping, Box<Transcript<'a, W>>),
     OpenCode(reverse::Transcript<'a, W>),
     Antigravity(agy::Steps<W>),
+    Pi(Box<pi::Transcript<'a, W>>),
 }
 
 impl<'a, W: Write> Destination<'a, W> {
@@ -253,7 +262,8 @@ impl<'a, W: Write> Destination<'a, W> {
         reference: &'a str,
         source: &'a SessionRecord,
         target: &Target,
-        setup: &Setup,
+        route_name: &str,
+        setup: &'a Setup,
         list: MoveList,
         claude_cwd: &'a str,
         hosts: &'a dyn MoveHosts,
@@ -287,6 +297,27 @@ impl<'a, W: Write> Destination<'a, W> {
                 list,
                 source.harness == OPENCODE2,
             ))),
+            Direction::ToPi => {
+                let folder = super::host::canonicalize_project_root(&source.project_root)
+                    .ok()
+                    .and_then(|folder| folder.into_os_string().into_string().ok())
+                    .ok_or_else(|| unavailable("the Pi move project could not be resolved"))?;
+                let session = pi::Session {
+                    source_ref: reference,
+                    native: target.direction.native(target.id),
+                    name: route_name.to_owned(),
+                    folder,
+                    created: source.last_activity,
+                    provider: &setup.model.provider,
+                };
+                Ok(Self::Pi(Box::new(pi::Transcript::new(
+                    out,
+                    session,
+                    list,
+                    source.harness == OPENCODE2,
+                    hosts,
+                ))))
+            }
         }
     }
 
@@ -318,6 +349,9 @@ impl<'a, W: Write> Destination<'a, W> {
             Self::Antigravity(steps) => steps
                 .push(source, body, rides, &cuts)
                 .map_err(unavailable)?,
+            Self::Pi(transcript) => transcript
+                .push(source, body, rides, &cuts)
+                .map_err(unavailable)?,
         }
         Ok(())
     }
@@ -329,6 +363,7 @@ impl<'a, W: Write> Destination<'a, W> {
             Self::Claude(_, transcript) => transcript.push(row).map_err(unavailable),
             Self::OpenCode(transcript) => transcript.row(row).map_err(unavailable),
             Self::Antigravity(steps) => steps.row(row).map_err(unavailable),
+            Self::Pi(transcript) => transcript.row(row).map_err(unavailable),
         }
     }
 
@@ -337,6 +372,7 @@ impl<'a, W: Write> Destination<'a, W> {
             Self::Claude(_, transcript) => transcript.spool(),
             Self::OpenCode(transcript) => transcript.spool(),
             Self::Antigravity(steps) => steps.spool(),
+            Self::Pi(transcript) => transcript.spool(),
         }
     }
 
@@ -346,13 +382,14 @@ impl<'a, W: Write> Destination<'a, W> {
             Self::Claude(_, transcript) => transcript.detail(),
             Self::OpenCode(transcript) => transcript.detail(),
             Self::Antigravity(steps) => steps.detail(),
+            Self::Pi(transcript) => transcript.detail(),
         }
     }
 
     /// Whether this destination carries the source's recorded tool-result cut counts.
     fn carries_cuts(&self) -> bool {
         match self {
-            Self::Claude(..) => true,
+            Self::Claude(..) | Self::Pi(_) => true,
             Self::OpenCode(transcript) => transcript.carries_cuts(),
             Self::Antigravity(_) => false,
         }
@@ -368,6 +405,7 @@ impl<'a, W: Write> Destination<'a, W> {
             }
             Self::OpenCode(transcript) => transcript.finish(numbers),
             Self::Antigravity(steps) => steps.finish(numbers),
+            Self::Pi(transcript) => transcript.finish(numbers),
         }
         .map_err(unavailable)
     }
@@ -435,13 +473,16 @@ impl Head {
         direction: Direction,
     ) -> rusqlite::Result<Result<Self, Refusal>> {
         let head = Self::read_source(tx, direction.source())?;
-        if direction == Direction::ToAntigravity {
-            if let Ok(head) = &head {
-                if !matches!(head.session.harness.as_str(), OPENCODE2 | CLAUDE_CODE) {
-                    return Ok(Err(unsupported(
-                        "only OpenCode 2 and Claude Code heads can move to Antigravity",
-                    )));
-                }
+        let refused = match direction {
+            Direction::ToAntigravity => {
+                "only OpenCode 2 and Claude Code heads can move to Antigravity"
+            }
+            Direction::ToPi => "only OpenCode 2 and Claude Code heads can move to Pi",
+            Direction::ToClaude | Direction::ToOpenCode => return Ok(head),
+        };
+        if let Ok(head) = &head {
+            if !matches!(head.session.harness.as_str(), OPENCODE2 | CLAUDE_CODE) {
+                return Ok(Err(unsupported(refused)));
             }
         }
         Ok(head)
@@ -617,13 +658,19 @@ impl Runner {
             .ok_or_else(|| unavailable("no harness move data directory"))
     }
 
-    pub async fn validate_claude_move_attachment(
+    /// Refuse a start whose host didn't open the journal that the move wrote for it.
+    pub async fn validate_move_attachment(
         &self,
         intent: &Intent,
         ready: &Ready,
         content: Option<&super::store::harness_content::ContentLocator>,
     ) -> Result<(), Refusal> {
         use super::store::harness_content::ContentLocator;
+        if intent.direction() == Direction::ToPi {
+            return self
+                .validate_pi_move_attachment(intent, ready, content)
+                .await;
+        }
         if intent.direction() != Direction::ToClaude {
             return Ok(());
         }
@@ -647,6 +694,88 @@ impl Runner {
             ));
         }
         Ok(())
+    }
+
+    /// Pi has added its own lines to the journal by now, about its model and thinking level, so
+    /// only what the move wrote has to be there unchanged.
+    async fn validate_pi_move_attachment(
+        &self,
+        intent: &Intent,
+        ready: &Ready,
+        content: Option<&super::store::harness_content::ContentLocator>,
+    ) -> Result<(), Refusal> {
+        use super::store::harness_content::ContentLocator;
+        let files = Files::new(self.move_root()?, intent, self.move_hosts.as_ref());
+        let expected = files.journal()?.to_owned();
+        if !matches!(content, Some(ContentLocator::Pi {file, session})
+            if *file == expected && *session == intent.native())
+        {
+            return Err(unavailable(
+                "Pi did not attach the staged journal; abort is still available",
+            ));
+        }
+        let seal = ready.journal.clone();
+        let begins = tokio::task::spawn_blocking(move || seal.begins(&expected))
+            .await
+            .map_err(unavailable)??;
+        if !begins {
+            return Err(unavailable(
+                "Pi's staged journal is missing or changed; abort is still available",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a move staged the Pi session `reference`, started or not. A store that can't be
+    /// read answers yes: the start itself then reports the fault, instead of a refusal that
+    /// says Pi never takes one.
+    pub(super) fn moved_to_pi(&self, reference: &str) -> bool {
+        self.store
+            .cuts
+            .db
+            .with_read(|tx| state::at_destination(tx, reference))
+            .map_or(true, |staged| {
+                staged.is_some_and(|staged| staged.intent.direction() == Direction::ToPi)
+            })
+    }
+
+    /// The staged Pi session that `reference` names, while no start has committed it.
+    fn staged_pi_move(&self, reference: &str) -> Result<Option<Intent>, super::Error> {
+        let staged = self
+            .store
+            .read(reference, |tx| state::at_destination(tx.tx, reference))?;
+        Ok(staged
+            .filter(|staged| matches!(staged.phase, Phase::Pending))
+            .map(|staged| staged.intent)
+            .filter(|intent| intent.direction() == Direction::ToPi))
+    }
+
+    /// Whether `launch` starts the staged Pi session of a move on the journal it wrote at
+    /// `paths`. No other launch may take over a journal that is already there.
+    pub fn pending_pi_harness_move_at(
+        &self,
+        launch: &super::host::Launch,
+        paths: &super::host::PrivateHostPaths,
+    ) -> bool {
+        let reference = &launch.session_ref;
+        let Ok(Some(intent)) = self.staged_pi_move(reference) else {
+            return false;
+        };
+        let native = launch.native_id.as_ref();
+        intent.folder == launch.project_root
+            && native.is_some_and(|native| native.0 == intent.native())
+            && self
+                .import_launch_paths(reference)
+                .is_ok_and(|expected| &expected == paths)
+    }
+
+    /// The sessions that moves to Pi have staged and nobody has started yet.
+    pub fn staged_pi_moves(&self) -> Result<Vec<String>, super::Error> {
+        self.store
+            .cuts
+            .db
+            .with_read(state::staged_pi)
+            .map_err(Into::into)
     }
 
     fn move_opencode(&self) -> Result<&dyn MoveHosts, Refusal> {
@@ -678,6 +807,10 @@ impl Runner {
         let limits = match direction {
             Direction::ToClaude => self.move_hosts.claude_limits(&model),
             Direction::ToAntigravity => self.move_hosts.antigravity_limits(&model),
+            Direction::ToPi => self
+                .move_hosts
+                .pi_limits(&model)
+                .map_err(|_| unavailable("the Pi model catalog is not available"))?,
             Direction::ToOpenCode => self
                 .move_opencode()?
                 .opencode_limits(&model, &source.project_root)
@@ -728,6 +861,9 @@ impl Runner {
             };
         }
         let direction = Direction::for_target(&request.to)?;
+        if direction == Direction::ToPi && request.border.is_none() {
+            return Err(unsupported_target());
+        }
         let destination = match (direction, request.session_name.as_deref()) {
             (Direction::ToClaude, Some(name)) if crate::moved_view::valid_session_name(name) => {
                 Some(route_session_ref(direction.target(), name))
@@ -743,7 +879,7 @@ impl Runner {
                 ));
             }
             // Only an import names these destinations, and only it gives a border.
-            (Direction::ToOpenCode | Direction::ToAntigravity, Some(name))
+            (Direction::ToOpenCode | Direction::ToAntigravity | Direction::ToPi, Some(name))
                 if request.border.is_some() && crate::moved_view::valid_session_name(name) =>
             {
                 Some(route_session_ref(direction.target(), name))
@@ -760,6 +896,9 @@ impl Runner {
                 ));
             }
             (Direction::ToAntigravity, None) => None,
+            (Direction::ToPi, _) => {
+                return Err(invalid_session_name("Pi moves require session_name"));
+            }
         };
         if direction == Direction::ToAntigravity
             && (request.model.provider != "google"
@@ -981,6 +1120,7 @@ impl Runner {
                     reference,
                     &head.session,
                     &target,
+                    &direction.native(target.id),
                     &setup,
                     list,
                     &head.session.project_root,
@@ -1246,6 +1386,10 @@ impl Runner {
             return Err(border::required());
         }
         let id = Uuid::new_v4();
+        let route_name = request
+            .session_name
+            .clone()
+            .unwrap_or_else(|| direction.native(id));
         let setup = Setup::source(&head.session, &request.model)?;
         let target = self
             .move_target(direction, id, &head.session, &setup, true)
@@ -1267,6 +1411,7 @@ impl Runner {
                     reference,
                     &head.session,
                     &target,
+                    &route_name,
                     &setup,
                     self.move_list(
                         reference,
@@ -1318,7 +1463,6 @@ impl Runner {
                 Some((_, Phase::Building, _)) | None => head.tail_refusal(&translated),
             })
             .or_else(|| numbers.clone().err().filter(|_| border.is_none()));
-        let route_name = request.session_name.unwrap_or_else(|| direction.native(id));
         if let Some(border) = &border {
             self.collect_facts(reference, &head, &translated.list)?;
             let (sealed, _) = self
@@ -1445,6 +1589,7 @@ impl Runner {
             reference,
             &head.session,
             &target,
+            &intent.route_name(),
             &intent.setup,
             self.move_list(reference, head, intent.direction(), floor, messages, border),
             intent.claude_project.as_deref().unwrap_or(&intent.folder),
@@ -2018,6 +2163,20 @@ impl Runner {
                         .map_err(unavailable)
                 })
                 .collect::<Result<_, _>>()?,
+            Direction::ToPi => {
+                let native = self.move_hosts.pi_header(path);
+                let native = native.as_ref().and_then(|header| header["id"].as_str());
+                let native =
+                    native.ok_or_else(|| unavailable("the staged journal has no header"))?;
+                let rows = self
+                    .move_hosts
+                    .import_pi_rows(path, native)
+                    .map_err(unavailable)?;
+                // Pi's marker is an entry of its file, but no message.
+                rows.into_iter()
+                    .filter(|row| row["type"] != "compaction")
+                    .collect()
+            }
         };
         Ok(rows)
     }
@@ -2118,6 +2277,9 @@ impl Runner {
             self.move_hosts
                 .publish_antigravity(intent.id, &intent.setup.model.open(), steps)
                 .await?;
+        }
+        if intent.direction() == Direction::ToPi {
+            files::parents(files.journal()?)?;
         }
         files.publish(&ready.journal, &ready.list)?;
         let messages = match &ready.after_border {
@@ -2261,6 +2423,14 @@ impl Runner {
         if intent.direction() == Direction::ToAntigravity {
             self.move_hosts.abort_antigravity(intent.id).await?;
         }
+        if intent.direction() == Direction::ToPi {
+            files.journal()?;
+            // A start that failed can have left a Pi behind that still writes its file, and Pi
+            // makes a deleted one anew.
+            self.move_hosts
+                .settle_pi(self.move_root()?, &intent.destination)
+                .await?;
+        }
         let staged_cleanup = files.discard(ready.map(|ready| (&ready.journal, &ready.list)));
         if ready.is_some() {
             staged_cleanup?;
@@ -2268,6 +2438,11 @@ impl Runner {
             // Staging is private to this intent. A failed unlink cannot have exposed
             // history or let a future move write over it under another intent's id.
             tracing::warn!(reason = %refusal.message, "could not discard unpublished harness move staging");
+        }
+        if intent.direction() == Direction::ToPi {
+            self.move_hosts
+                .forget_pi(self.move_root()?, &intent.destination)
+                .map_err(unavailable)?;
         }
         loop {
             let removed = self.store.write(&intent.destination, |tx| tx.tx.execute(

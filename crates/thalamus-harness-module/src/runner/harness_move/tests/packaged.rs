@@ -17,12 +17,13 @@ const GOOGLES: [&str; 2] = ["GOOGLES-THOUGHT", "R29vZ2xlcy1zaWduYXR1cmU="];
 /// Reasoning that the Claude model of these tests' destinations signed.
 const CLAUDES: [&str; 2] = ["CLAUDES-THOUGHT", "Q2xhdWRlcy1zaWduYXR1cmU="];
 
-const PAIRS: [(&str, &str); 5] = [
+const PAIRS: [(&str, &str); 6] = [
     (ANTIGRAVITY, OPENCODE2),
     (ANTIGRAVITY, CLAUDE_CODE),
     (PI, OPENCODE2),
     (PI, CLAUDE_CODE),
     (PI, ANTIGRAVITY),
+    (ANTIGRAVITY, PI),
 ];
 
 /// Antigravity's own store. It has emptied a step that is still in use, and the reader gives
@@ -315,6 +316,7 @@ fn direction(to: &str) -> Direction {
     match to {
         OPENCODE2 => Direction::ToOpenCode,
         CLAUDE_CODE => Direction::ToClaude,
+        PI => Direction::ToPi,
         _ => Direction::ToAntigravity,
     }
 }
@@ -325,6 +327,10 @@ fn staged_entries(world: &World, intent: &Intent, to: &str, border: u64) -> (Str
         CLAUDE_CODE => {
             let files = Files::new(&world.root(), intent, hosts());
             journal_rows(&std::fs::read(files.file.unwrap()).unwrap())
+        }
+        PI => {
+            let files = Files::new(&world.root(), intent, hosts());
+            pi_rows(&std::fs::read(files.file.unwrap()).unwrap())
         }
         OPENCODE2 => world.moves.opencode.lock().unwrap()[&intent.native()]["messages"]
             .as_array()
@@ -517,6 +523,37 @@ fn expected_origins(from: &str, to: &str) -> Value {
             rows.push(json!(["user", ["0"], [[11, [["0", ["0"]]]]]]));
             rows.extend(last("0"));
         }
+        PI => {
+            rows.extend([
+                json!(["user", ["0", "1"], [[2, [["0", ["0"]], ["1", ["1"]]]]]]),
+                json!([
+                    "assistant",
+                    ["0", "again", "other"],
+                    [[
+                        3,
+                        [
+                            ["0", []],
+                            ["1", ["0"]],
+                            ["again", ["again"]],
+                            ["other", ["other"]]
+                        ]
+                    ]]
+                ]),
+                json!(["user", [], [[4, []]]]),
+                json!(["user", [], [[5, []]]]),
+                json!(["user", ["0"], [[6, [["0", ["0"]]]]]]),
+                json!([
+                    "assistant",
+                    ["again"],
+                    [failed(json!(["again", ["again"]]))]
+                ]),
+                json!(["user", [], [[8, []], [9, []]]]),
+                // Pi answers the open call itself, in every request.
+                json!(["assistant", ["open"], [[10, [["open", ["open"]]]]]]),
+                json!(["user", ["0"], [[11, [["0", ["0"]]]]]]),
+            ]);
+            rows.extend(last("0"));
+        }
         _ => {
             rows.extend([
                 json!(["user", ["0", "1"], [[2, [["0", ["0"]], ["1", ["1"]]]]]]),
@@ -629,6 +666,7 @@ async fn the_new_chat_goes_on_from_what_the_list_says() {
     for (from, shape) in [
         (ANTIGRAVITY, Shape::Opencode2),
         (ANTIGRAVITY, Shape::ClaudeCode),
+        (ANTIGRAVITY, Shape::Pi),
         (PI, Shape::Opencode2),
         (PI, Shape::ClaudeCode),
     ] {

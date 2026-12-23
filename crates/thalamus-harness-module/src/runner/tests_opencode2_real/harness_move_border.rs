@@ -42,7 +42,7 @@ impl ClosedKeys for Key {
 }
 
 /// Keep `runner`'s closed messages in sealed files under `root`.
-fn seal_under(runner: &Runner, root: &Path) {
+pub(super) fn seal_under(runner: &Runner, root: &Path) {
     runner.set_closed_files(ClosedFiles::new(
         &root.join("closed-history"),
         Arc::new(Key),
@@ -260,10 +260,10 @@ fn prompts(entries: &[Value]) -> Vec<u64> {
         .collect()
 }
 
-struct Moved {
-    binding: Binding,
-    list: MoveList,
-    cut: String,
+pub(super) struct Moved {
+    pub binding: Binding,
+    pub list: MoveList,
+    pub cut: String,
 }
 
 /// This test's folder for the readers of the calls, when `THALAMUS_SWITCH_SAMPLES` names one.
@@ -348,7 +348,7 @@ async fn ask(
 
 /// Every message of the chat up to `last` as an app reads it through `binding`, with the shape
 /// of its pages. All of them have the same one.
-async fn read_through(
+pub(super) async fn read_through(
     runner: &Arc<Runner>,
     binding: &Binding,
     last: u64,
@@ -379,7 +379,7 @@ async fn read_through(
 }
 
 /// Every photo that `rows` name, read through `binding`.
-async fn photos(runner: &Arc<Runner>, binding: &Binding, rows: &[Value]) -> Vec<Value> {
+pub(super) async fn photos(runner: &Arc<Runner>, binding: &Binding, rows: &[Value]) -> Vec<Value> {
     fn named(value: &Value, found: &mut Vec<Value>) {
         match value {
             Value::Object(members) => {
@@ -414,7 +414,7 @@ async fn photos(runner: &Arc<Runner>, binding: &Binding, rows: &[Value]) -> Vec<
 /// Switch the chat of `source` to `to` as Agent Coordination does it, with the provider's
 /// first view installed: seal and freeze, export, import, install, start, leave. `covered` is
 /// the last message that the source's view covers.
-async fn switch(
+pub(super) async fn switch(
     runner: &Arc<Runner>,
     source: &Binding,
     to: &str,
@@ -542,7 +542,12 @@ async fn switch(
 }
 
 /// The moved chat's first two turns, and a third under a view that cuts at the border.
-async fn goes_on(runner: &Runner, moved: &Moved, name: &str, requests: &dyn Fn() -> Vec<Value>) {
+pub(super) async fn goes_on(
+    runner: &Runner,
+    moved: &Moved,
+    name: &str,
+    requests: &dyn Fn() -> Vec<Value>,
+) {
     let Moved { binding, list, cut } = moved;
     let border = &list.sealed_through;
     let moved_entries = entries(runner, binding, border.ordinal).await;
@@ -628,20 +633,20 @@ async fn goes_on(runner: &Runner, moved: &Moved, name: &str, requests: &dyn Fn()
 }
 
 /// An OpenCode 2 chat that is ready to move, with the module's server released.
-struct Source {
-    rig: Rig,
-    mc: Arc<super::super::test_providers::Mc>,
-    binding: Binding,
-    plan: Value,
+pub(super) struct Source {
+    pub rig: Rig,
+    pub mc: Arc<super::super::test_providers::Mc>,
+    pub binding: Binding,
+    pub plan: Value,
     /// The number of the message the applied view cuts at.
-    covered: u64,
+    pub covered: u64,
 }
 
 /// A chat of imported turns and two of its own, under a view that keeps the last two turns
 /// before the newest one. The first of them starts with two prompts in a row, which Claude Code
 /// sends as one message. With `between` the view cuts between the two. With `recorded` the
 /// newest turns have everything that can stand beside a message.
-async fn source_chat(label: &str, between: bool, recorded: bool) -> Source {
+pub(super) async fn source_chat(label: &str, between: bool, recorded: bool) -> Source {
     let mc = Arc::new(super::super::test_providers::Mc::default());
     mc.provides
         .lock()

@@ -348,6 +348,21 @@ impl Billing {
         self.finish_at(current, at, now)
     }
 
+    /// Drop the declaration for `folder`, whose journal was deleted before the session that
+    /// declared it had a record. Nothing in it was ever billed. The caller has proved the
+    /// holder gone.
+    pub(super) fn forget_unstarted(&self, folder: &Path) -> Result<(), String> {
+        let mut slot = self.source.lock();
+        let current = self.loaded(&mut slot)?;
+        let Some(at) = current.roots.iter().position(|root| root.path == folder) else {
+            return Ok(());
+        };
+        if !missing(&folder.join(JOURNAL)) || !missing(&folder.join(PROMPT)) {
+            return Err(format!("{} still holds a session", folder.display()));
+        }
+        self.remove(current, at)
+    }
+
     fn finish_at(&self, current: &mut Document, at: usize, now: u64) -> Result<bool, String> {
         let root = &current.roots[at];
         if root.state == State::Done {

@@ -2038,11 +2038,12 @@ impl Runner {
         } else {
             None
         };
-        let private_host_paths = if imported.is_some() && binding.harness() == host::PI {
-            Some(self.import_launch_paths(session_ref)?)
-        } else {
-            imported_pi.as_ref().map(|(paths, _)| paths.clone())
-        };
+        let private_host_paths =
+            if binding.harness() == host::PI && (imported.is_some() || translated.is_some()) {
+                Some(self.import_launch_paths(session_ref)?)
+            } else {
+                imported_pi.as_ref().map(|(paths, _)| paths.clone())
+            };
         let no_folder = || {
             let problem = if binding.stamp.is_none() {
                 "scope_required"
@@ -2645,7 +2646,7 @@ impl Runner {
             }
             if let Some((intent, Some(ready))) = &translated {
                 if let Err(refusal) = self
-                    .validate_claude_move_attachment(intent, ready, session.content.as_ref())
+                    .validate_move_attachment(intent, ready, session.content.as_ref())
                     .await
                 {
                     self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
@@ -4167,6 +4168,15 @@ impl Runner {
         let mut send_gate = Some(self.send_gate(&session_ref).await);
         self.check_move_intake(&session_ref)?;
         let mut guard = Some(self.lock(&session_ref).await);
+        // An abort can have dropped the staged chat while this start waited for the session.
+        // Without its journal the start would open an empty Pi under the moved chat's name.
+        if !self.serves_route_method(
+            binding.harness(),
+            &binding.identity.session,
+            HOST_START_EXTENSION,
+        ) {
+            return Err(self.unserved_method(binding, HOST_START_EXTENSION)?);
+        }
         self.check_import_start(binding, &session_ref, &plan)?;
         if binding.attested().is_none() || binding.stamp.is_none() {
             return Err(Refusal::not_owner(None));

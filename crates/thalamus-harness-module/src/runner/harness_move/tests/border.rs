@@ -19,6 +19,14 @@ const DIRECTIONS: [(Shape, Direction); 4] = [
     (Shape::ClaudeCode, Direction::ToAntigravity),
 ];
 
+/// The pairs whose destination a rig can stand in for. Pi has none without a border.
+const HOSTED: [(Shape, Direction); 4] = [
+    (Shape::Opencode2, Direction::ToPi),
+    (Shape::ClaudeCode, Direction::ToPi),
+    (Shape::Opencode2, Direction::ToClaude),
+    (Shape::ClaudeCode, Direction::ToOpenCode),
+];
+
 /// A model reply without calls: row `n`.
 pub(super) fn answer(shape: Shape, n: usize, at: u64) -> Value {
     let (id, text) = (
@@ -29,7 +37,14 @@ pub(super) fn answer(shape: Shape, n: usize, at: u64) -> Value {
         Shape::ClaudeCode => json!({"id":id,"type":"message","role":"assistant",
             "message":{"role":"assistant","content":[{"type":"text","text":text}]},
             "time":{"created":at},"model":"claude-opus-5"}),
-        _ => json!({"id":id,"type":"assistant","time":{"created":at,"completed":at},
+        Shape::Pi => crate::runner::compaction::rig::pi_row(
+            n,
+            at,
+            json!({"role":"assistant","content":[{"type":"text","text":text}],"timestamp":at,
+                "api":"anthropic-messages","provider":"anthropic","model":"claude-opus-5",
+                "stopReason":"stop"}),
+        ),
+        Shape::Opencode2 => json!({"id":id,"type":"assistant","time":{"created":at,"completed":at},
             "content":[{"type":"text","text":text}]}),
     }
 }
@@ -166,12 +181,31 @@ pub(super) fn journal_rows(bytes: &[u8]) -> Vec<Value> {
     ids.iter().map(|id| rows.remove(*id).unwrap()).collect()
 }
 
+/// The messages of the Pi journal `bytes`, as the module's own reader of Pi's files gives them.
+pub(super) fn pi_rows(bytes: &[u8]) -> Vec<Value> {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(bytes).unwrap();
+    let native = hosts().pi_header(file.path()).unwrap()["id"].clone();
+    hosts()
+        .import_pi_rows(file.path(), native.as_str().unwrap())
+        .unwrap()
+        .into_iter()
+        .filter(|row| row["type"] != "compaction")
+        .collect()
+}
+
 async fn moved(
     rig: &Rig,
     direction: Direction,
     border: Option<&Border>,
 ) -> Result<Output, Refusal> {
     moved_with(rig, direction, border, |_| {}).await
+}
+
+/// Pi's file names the folder Pi runs in as Pi resolves it, so that folder has to exist.
+fn runs_in_a_real_folder(rig: &Rig) {
+    let folder = std::env::temp_dir().canonicalize().unwrap();
+    rig.rewrite(|session| session.project_root = folder.to_str().unwrap().into());
 }
 
 /// [`moved`], whose list `change` alters before it is held against what was written.
@@ -181,6 +215,9 @@ async fn moved_with(
     border: Option<&Border>,
     change: impl FnOnce(&mut MoveList2),
 ) -> Result<Output, Refusal> {
+    if direction == Direction::ToPi {
+        runs_in_a_real_folder(rig);
+    }
     let (finished, bytes, sealed) = rig
         .runner
         .test_translate(
@@ -212,6 +249,7 @@ async fn moved_with(
                 )
             })
             .collect(),
+        Direction::ToPi => pi_rows(&bytes),
     };
     Ok(Output {
         list: serde_json::to_value(&finished.list).unwrap(),
@@ -523,7 +561,7 @@ async fn harness_move_without_a_border_records_none() {
 /// ids, so it takes another one; Claude Code derives them from the content.
 #[tokio::test]
 async fn harness_move_never_repeats_a_closed_messages_id() {
-    for (shape, direction) in &DIRECTIONS[..2] {
+    for (shape, direction) in &HOSTED {
         let turn = per_turn(*shape);
         let rows = chat(*shape, turns(*shape));
         let rig = source_of(*shape, rows.clone(), 2 * turn).await;
@@ -534,7 +572,7 @@ async fn harness_move_never_repeats_a_closed_messages_id() {
         repeated[0]["id"] = json!(taken);
         let rig = source_of(*shape, repeated, 2 * turn).await;
         let again = moved(&rig, *direction, Some(&at)).await;
-        if *direction == Direction::ToOpenCode {
+        if *direction != Direction::ToClaude {
             let again = again.unwrap();
             let id = again.rows[0]["id"].as_str().unwrap();
             assert_ne!(id, taken);
@@ -657,6 +695,7 @@ async fn destination_with(
     let shape = match direction {
         Direction::ToClaude => Shape::ClaudeCode,
         Direction::ToOpenCode => Shape::Opencode2,
+        Direction::ToPi => Shape::Pi,
         Direction::ToAntigravity => unreachable!("the rig has no Antigravity host"),
     };
     crate::runner_assembly::use_for_stand_in();
@@ -819,15 +858,26 @@ async fn take_turn(rig: &mut Rig) -> usize {
     let (system, tools) = surface();
     let before = rig.next();
     rig.prompt();
+    new_ids(rig, before);
     rig.index();
     rig.step(&system, &tools).await;
     rig.reply();
+    new_ids(rig, before);
     rig.index();
     rig.step(&system, &tools).await;
     let n = rig.next();
     rig.push(answer(rig.shape, n, rig.at_ms + 1));
+    new_ids(rig, before);
     rig.index();
     rig.next() - before
+}
+
+/// The rig names a row by its place, so a destination with enough rows would name a new one
+/// like a closed message of the source. Give the rows from `from` on ids no source row has.
+pub(super) fn new_ids(rig: &Rig, from: usize) {
+    for row in &mut rig.host.rows.lock().unwrap()[from..] {
+        *row = serde_json::from_str(&row.to_string().replace("\"msg_0", "\"msg_9")).unwrap();
+    }
 }
 
 /// Served entries without the token counts that only the answer to a provider carries.
@@ -1039,7 +1089,11 @@ async fn tag_reads_answer_from_the_border(rig: &Rig, border: &Border) {
                 .unwrap()
                 .to_owned()
         };
-        format!("{}/{call}", whole[at].mid)
+        // Pi numbers entries only within one file, so its keys name the session too.
+        match rig.shape {
+            Shape::Pi => format!("{}/{}/{call}", session.session, whole[at].mid),
+            _ => format!("{}/{call}", whole[at].mid),
+        }
     };
     called(rig, &key, rig.at_ms + 5);
     for window in [Some("history"), None] {
@@ -1073,9 +1127,7 @@ async fn tag_reads_answer_from_the_border(rig: &Rig, border: &Border) {
 async fn harness_move_destination_counts_on_from_the_border() {
     let (system, tools) = surface();
     let cuts = [FirstCut::Marker, FirstCut::Border];
-    let cases = DIRECTIONS[..2]
-        .iter()
-        .flat_map(|case| cuts.map(|cut| (case, cut)));
+    let cases = HOSTED.iter().flat_map(|case| cuts.map(|cut| (case, cut)));
     for ((shape, direction), first_cut) in cases {
         let turn = per_turn(*shape);
         let source = source_of(*shape, chat(*shape, turns(*shape)), 2 * turn).await;
@@ -1180,9 +1232,7 @@ async fn harness_move_destination_counts_on_from_the_border() {
 async fn harness_move_destination_refuses_an_undo_past_the_border() {
     let (system, tools) = surface();
     let cuts = [FirstCut::Marker, FirstCut::Border];
-    let cases = DIRECTIONS[..2]
-        .iter()
-        .flat_map(|case| cuts.map(|cut| (case, cut)));
+    let cases = HOSTED.iter().flat_map(|case| cuts.map(|cut| (case, cut)));
     for ((shape, direction), first_cut) in cases {
         let turn = per_turn(*shape);
         let source = source_of(*shape, chat(*shape, turns(*shape)), 2 * turn).await;
@@ -1382,3 +1432,5 @@ async fn harness_move_costs_the_same_whatever_lies_below_the_border() {
 
 #[path = "list.rs"]
 mod list;
+#[path = "to_pi.rs"]
+mod to_pi;

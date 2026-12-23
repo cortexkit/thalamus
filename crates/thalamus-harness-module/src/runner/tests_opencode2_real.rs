@@ -25,6 +25,8 @@ mod google_platform;
 mod harness_move;
 mod harness_move_agy;
 mod harness_move_border;
+#[cfg(unix)]
+mod harness_move_pi;
 mod head_effort;
 #[cfg(unix)]
 mod host_unavailable;

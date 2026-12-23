@@ -911,6 +911,15 @@ place for, stays behind and is named in the list with an empty `to`.
 A final answer is kept under its `request_key`, so a repeated call gets it again, also after a
 restart of the module. A refusal that can pass isn't kept.
 
+Only these calls take a chat to Pi; `harness_move.translate` refuses it. The import writes
+Pi's own session file where an on-demand session of that name keeps it, and
+`harness.host_start` opens that file. Other Pi sessions don't take that call, except imported
+ones. Each tool result is a message of its own there, and a call without a result stays
+without one, because Pi answers it in every request. Reasoning goes along only with
+Anthropic's signature and only to a model of Anthropic's. The import is refused
+`unavailable` until the module has read Pi's model catalog. An abort first makes sure that no
+Pi still runs on the file, and is refused `unavailable` while one might.
+
 The destination's start leaves the source for good. From then on it refuses every operation
 as `session_left`, except `session.send_status`, `run.status`, `run.result` and
 `role.describe`, and it doesn't expire. `session.release` is refused `sealed_part_in_use`

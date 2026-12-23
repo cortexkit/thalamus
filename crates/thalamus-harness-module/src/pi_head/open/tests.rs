@@ -496,6 +496,32 @@ fn fixture_in(
     fixture_with_clock(dir, serve, Arc::new(|| crate::now().0))
 }
 
+fn source() -> Arc<Source> {
+    Arc::new(Source {
+        calls: AtomicUsize::new(0),
+        compaction: AtomicBool::new(false),
+        render_tags: AtomicBool::new(false),
+        senders: AtomicBool::new(false),
+        pre_user: AtomicBool::new(false),
+        person: AtomicBool::new(false),
+        cache: AtomicBool::new(false),
+        plan_override: std::sync::OnceLock::new(),
+    })
+}
+
+/// The endpoint that the Pis of `host` attach to, on a runner a test made with other harnesses
+/// beside Pi.
+#[cfg(unix)]
+pub(crate) fn endpoint_of(runner: &Arc<Runner>, host: &Arc<PiHeadHost>) -> Arc<Endpoint> {
+    let health = Arc::new(crate::health::Health::default());
+    Endpoint::new(
+        runner.clone(),
+        host.clone(),
+        source(),
+        Arc::new(HealthLiveness(health)),
+    )
+}
+
 fn fixture_with_clock(
     dir: tempfile::TempDir,
     serve: impl FnOnce(fakes::ProviderHandle) -> Arc<dyn crate::native_tools::Provider>,
@@ -523,16 +549,7 @@ fn fixture_with_clock(
         clock,
     )
     .unwrap();
-    let source = Arc::new(Source {
-        calls: AtomicUsize::new(0),
-        compaction: AtomicBool::new(false),
-        render_tags: AtomicBool::new(false),
-        senders: AtomicBool::new(false),
-        pre_user: AtomicBool::new(false),
-        person: AtomicBool::new(false),
-        cache: AtomicBool::new(false),
-        plan_override: std::sync::OnceLock::new(),
-    });
+    let source = source();
     let health = Arc::new(crate::health::Health::default());
     let endpoint = Endpoint::new(
         runner,

@@ -144,6 +144,9 @@ pub(super) async fn watch(
                 continue;
             }
             if *stop.borrow() == Halt::Run {
+                if let Ok(rows) = &result {
+                    settings.host.note_catalog(rows);
+                }
                 publish(&state, result, &mut warned);
             }
         }
@@ -177,6 +180,9 @@ pub(super) async fn watch(
                         continue 'scan;
                     }
                     refresh = false;
+                    if let Ok(roster) = &result {
+                        settings.host.note_catalog(roster.rows());
+                    }
                     head.publish(&state, result, started, &mut warned);
                     // A notice can arrive during an RPC or publication. Check once more
                     // before sleeping; the receiver is not replaced on input timer ticks.

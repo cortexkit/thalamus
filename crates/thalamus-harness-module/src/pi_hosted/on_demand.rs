@@ -702,6 +702,7 @@ impl Supervisor {
             if pending
                 || imported_through_bytes.is_some()
                 || runner.pending_pi_import_at(launch, paths)
+                || runner.pending_pi_harness_move_at(launch, paths)
             {
                 return self
                     .billing
@@ -1024,6 +1025,38 @@ impl Supervisor {
             return false;
         };
         self.finish_billing(launch, &launch_dir)
+    }
+
+    /// Wait until no Pi runs on the journal at `paths` that the runner has no session for. A
+    /// start that failed leaves its Pi to be stopped in the background.
+    pub(crate) async fn settle_unstarted(&self, paths: &SessionPaths) -> Result<(), String> {
+        let running = {
+            let room = self.room.lock().unwrap();
+            let slots = room.slots.values().map(|slot| &slot.generation);
+            slots
+                .chain(room.cleaning.values())
+                .find(|generation| generation.request.paths.session_file == paths.session_file)
+                .cloned()
+        };
+        if let Some(generation) = running {
+            generation
+                .abandon()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        if self.holder_gone(&paths.host_id) {
+            Ok(())
+        } else {
+            Err("a Pi may still run on the new session's journal".into())
+        }
+    }
+
+    pub(crate) fn forget_unstarted(&self, paths: &SessionPaths) -> Result<(), String> {
+        if let Err(error) = crate::pi_hosted::sessions::remove_launch_folder(&paths.launch_dir) {
+            tracing::warn!(target: "pi_hosted", %error, "Pi launch logs could not be removed");
+        }
+        let folder = paths.session_file.parent().expect("planned journal");
+        self.billing.forget_unstarted(folder)
     }
 
     fn holder_gone(&self, id: &str) -> bool {

@@ -55,15 +55,24 @@ impl Supervisor {
         if unreadable.is_empty() && unreadable_heads.is_empty() {
             // A crash after billing declaration but before the first send commits can
             // leave the imported journal on disk without a runner session record. Keep
-            // its billing declaration until the import can finish.
-            let pending = match runner.pending_pi_move_folders(|key| {
+            // its billing declaration until the import can finish. The same goes for a chat that
+            // moved here from another harness and waits for its start.
+            let folder = |key: &str| {
                 let paths = crate::pi_hosted::sessions::plan_paths(self.data(), key)?;
                 Ok(paths
                     .session_file
                     .parent()
                     .expect("Pi journal directory")
                     .to_owned())
-            }) {
+            };
+            let pending = match runner
+                .pending_pi_move_folders(folder)
+                .and_then(|mut folders| {
+                    for key in runner.staged_pi_moves()? {
+                        folders.push(folder(&key)?);
+                    }
+                    Ok(folders)
+                }) {
                 Ok(folders) => folders,
                 Err(error) => {
                     supervise::unknown(

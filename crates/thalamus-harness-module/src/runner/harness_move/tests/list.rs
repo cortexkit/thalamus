@@ -77,7 +77,7 @@ fn rich(shape: Shape, first: usize, at: u64) -> Vec<Value> {
 }
 
 /// A chat whose turn after the border is [`rich`], with a turn after it that the view keeps.
-async fn rich_source(shape: Shape) -> (Rig, Border) {
+pub(super) async fn rich_source(shape: Shape) -> (Rig, Border) {
     let turn = per_turn(shape);
     let mut rows = chat(shape, 2);
     let first = rows.len();
@@ -94,7 +94,7 @@ async fn rich_source(shape: Shape) -> (Rig, Border) {
 
 /// The list's rows as `[role, part ids, what each source entry gave]`, with source entries
 /// numbered from the border.
-fn origins(list: &MoveList2) -> Vec<Value> {
+pub(super) fn origins(list: &MoveList2) -> Vec<Value> {
     let from = list.sealed_through.ordinal;
     list.messages
         .iter()
@@ -293,7 +293,7 @@ async fn harness_move_list_names_where_every_part_came_from() {
 #[tokio::test]
 async fn harness_move_list_rows_are_what_the_destination_serves() {
     let (system, tools) = surface();
-    for (shape, direction) in &DIRECTIONS[..2] {
+    for (shape, direction) in &HOSTED {
         let (source, border) = rich_source(*shape).await;
         let turn = per_turn(*shape);
         source.deliver_with(
@@ -600,7 +600,7 @@ async fn harness_move_lists_match_the_published_samples() {
 }
 
 /// Put `view` in force at the source, as if its provider had handed it over.
-fn apply_at_source(rig: &Rig, through: &str) {
+pub(super) fn apply_at_source(rig: &Rig, through: &str) {
     let mut stored = rig.stored();
     Arc::make_mut(&mut stored.views).applied = Some(first_view(rig.version + 1, through));
     rig.compaction()
@@ -625,7 +625,9 @@ fn marker_places(direction: Direction, output: &Output) -> Vec<usize> {
             journal.refresh().unwrap();
             journal.transcript(true, None).unwrap().unwrap()
         }
-        Direction::ToAntigravity => unreachable!("Antigravity's steps hold no marker"),
+        Direction::ToAntigravity | Direction::ToPi => {
+            unreachable!("Antigravity's steps hold no marker, and Pi has a test of its own")
+        }
     };
     written
         .iter()
@@ -793,7 +795,7 @@ async fn harness_move_destination_takes_a_view_that_cuts_at_the_border() {
 #[tokio::test]
 async fn harness_move_destination_takes_every_cut_from_the_border_on() {
     let (system, tools) = surface();
-    for (shape, direction) in &DIRECTIONS[..2] {
+    for (shape, direction) in &HOSTED {
         let (source, border) = rich_source(*shape).await;
         let output = moved(&source, *direction, Some(&border)).await.unwrap();
         let list = output.sealed.as_ref().unwrap();
@@ -877,7 +879,7 @@ async fn harness_move_destination_checks_its_first_view() {
 #[tokio::test]
 async fn harness_move_destination_never_reuses_a_number_the_chat_gave() {
     let (system, tools) = surface();
-    for (shape, direction) in &DIRECTIONS[..2] {
+    for (shape, direction) in &HOSTED {
         let turn = per_turn(*shape);
         let mut source = source_of(*shape, chat(*shape, turns(*shape)), 2 * turn).await;
         let added = take_turn(&mut source).await;

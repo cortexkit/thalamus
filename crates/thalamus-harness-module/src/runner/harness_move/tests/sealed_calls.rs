@@ -1,15 +1,15 @@
 //! The contract's move calls over chats whose closed messages stay in sealed files: whole
 //! moves with a restart of the runner between every two calls, and each refusal.
 use super::border::{
-    answer, called, chat, counted_store, journal_rows, owner_of, per_turn, source_of, undo,
-    COUNTING, STEPS,
+    answer, called, chat, counted_store, journal_rows, new_ids, owner_of, per_turn, pi_rows,
+    source_of, undo, COUNTING, STEPS,
 };
 use super::*;
 use crate::runner::closed::files::{ClosedFiles, ClosedKeys};
 use crate::runner::compaction::rig::{surface, Rig, Shape, WindowHost};
 use crate::runner::harness_move::calls;
 use crate::runner::host::{
-    Host, HostState, Launch, Launched, ModelsUnknown, ANTIGRAVITY, CLAUDE_CODE,
+    Host, HostState, Launch, Launched, ModelsUnknown, ANTIGRAVITY, CLAUDE_CODE, PI,
 };
 use crate::runner::move_hosts::{
     BeforeImport, ClaudeJournalFormat, MoveHosts, OpenCodeMove, ScenarioCopy,
@@ -68,6 +68,10 @@ impl ClosedKeys for Vault {
 struct Moves {
     opencode: Arc<Mutex<BTreeMap<String, Value>>>,
     antigravity: Arc<Mutex<BTreeMap<Uuid, Vec<Value>>>>,
+    /// The Pi journals that were there when the runner asked whether a Pi still runs on them.
+    pi: Arc<Mutex<Vec<PathBuf>>>,
+    /// Whether a Pi can't be shown to have ended.
+    pi_runs: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -174,6 +178,23 @@ impl MoveHosts for Moves {
     }
     fn claude_has_model_reply(&self, path: &Path) -> Result<bool, String> {
         hosts().claude_has_model_reply(path)
+    }
+    fn pi_limits(
+        &self,
+        _model: &crate::management::OpenModel,
+    ) -> Result<Option<(u64, u64)>, ModelsUnknown> {
+        Ok(Some((200_000, 32_000)))
+    }
+    async fn settle_pi(&self, data: &Path, reference: &str) -> Result<(), Refusal> {
+        if self.pi_runs.load(Ordering::SeqCst) {
+            return Err(Refusal::new("unavailable", "a Pi still runs", None));
+        }
+        let journal = self.import_pi_path(data, reference).unwrap();
+        self.pi
+            .lock()
+            .unwrap()
+            .extend(journal.exists().then_some(journal));
+        Ok(())
     }
     fn has_antigravity(&self) -> bool {
         true
@@ -452,7 +473,7 @@ async fn world(shape: Shape, rows: Vec<Value>, kept: usize) -> (World, Rig) {
         .collect();
     let mut rig = source_of(shape, rows, kept).await;
     let mut harnesses = BTreeMap::new();
-    for other in [Shape::Opencode2, Shape::ClaudeCode] {
+    for other in [Shape::Opencode2, Shape::ClaudeCode, Shape::Pi] {
         let listed = if other == shape {
             rig.host.clone()
         } else {
@@ -774,6 +795,7 @@ impl SetupTarget for Intent {
         [
             Shape::Opencode2.harness(),
             Shape::ClaudeCode.harness(),
+            Shape::Pi.harness(),
             ANTIGRAVITY,
         ]
         .into_iter()
@@ -790,7 +812,11 @@ fn chat_at(world: &World, source: &Rig, shape: Shape, intent: &Intent, view: &Vi
             let files = Files::new(&world.root(), intent, hosts());
             journal_rows(&std::fs::read(files.file.unwrap()).unwrap())
         }
-        _ => world.moves.opencode.lock().unwrap()[&intent.native()]["messages"]
+        Shape::Pi => {
+            let files = Files::new(&world.root(), intent, hosts());
+            pi_rows(&std::fs::read(files.file.unwrap()).unwrap())
+        }
+        Shape::Opencode2 => world.moves.opencode.lock().unwrap()[&intent.native()]["messages"]
             .as_array()
             .unwrap()
             .iter()
@@ -1020,17 +1046,21 @@ async fn assert_left(rig: &Rig) {
 async fn take_turns(rig: &mut Rig, turns: usize) {
     let (system, tools) = surface();
     for _ in 0..turns {
+        let before = rig.next();
         rig.prompt();
+        new_ids(rig, before);
         rig.index();
         rig.step(&system, &tools).await;
         // What OpenCode adds here is sealed later ([`usual`]).
         if rig.shape != Shape::Opencode2 {
             rig.reply();
+            new_ids(rig, before);
             rig.index();
             rig.step(&system, &tools).await;
         }
         let n = rig.next();
         rig.push(answer(rig.shape, n, rig.at_ms + 1));
+        new_ids(rig, before);
         rig.index();
     }
 }
@@ -1663,8 +1693,13 @@ async fn without_sealed_history_a_move_id_is_an_unknown_member() {
         with["sealed_history"],
         json!({"store": "thalamus-harness", "reads": ["thalamus-harness"]})
     );
-    assert_eq!(with["harness_move"], describe["harness_move"]);
-    // Only the group, its member and the operations were added.
+    let within = with["harness_move"]["within"].as_array_mut().unwrap();
+    let to_pi = within.split_off(within.len() - 2);
+    assert_eq!(
+        json!(to_pi),
+        json!([{"from": OPENCODE2, "to": PI}, {"from": CLAUDE_CODE, "to": PI}])
+    );
+    // Only these pairs, the group, its member and the operations were added.
     with.as_object_mut().unwrap().remove("sealed_history");
     let groups = with["capabilities"].as_array_mut().unwrap();
     groups.retain(|group| group != "sealed_history");
@@ -2025,6 +2060,7 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
         (Shape::ClaudeCode, Shape::Opencode2.harness()),
         (Shape::Opencode2, ANTIGRAVITY),
         (Shape::Opencode2, CLAUDE_CODE),
+        (Shape::ClaudeCode, PI),
     ] {
         let (mut world, mut rig) = usual(from).await;
         let owner = owner_of(&rig);
@@ -2069,6 +2105,15 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
             });
             world.claude.push(intent.destination.clone());
         }
+        if to == PI {
+            let paths = hosts()
+                .import_pi_host_paths(&world.root(), &intent.destination)
+                .unwrap();
+            *harness.content.lock().unwrap() = Some(ContentLocator::Pi {
+                file: paths.session_dir.join("session.jsonl"),
+                session: native.clone(),
+            });
+        }
         let early = dispatch(&rig.runner, &route, "harness.host_start", start.clone()).await;
         assert_eq!(
             early.unwrap_err().code,
@@ -2091,6 +2136,17 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
             assert_eq!(launched.len(), 1, "{to}");
             assert_eq!(launched[0].native_id.as_ref().unwrap().0, native, "{to}");
             assert_eq!(launched[0].session_ref, intent.destination, "{to}");
+            // Only a start that names the journal's own folder makes Pi open what is there.
+            let folder = launched[0]
+                .private_host_paths
+                .as_ref()
+                .map(|paths| paths.session_dir.join("session.jsonl"));
+            let journal = (to == PI).then(|| {
+                hosts()
+                    .import_pi_path(&world.root(), &intent.destination)
+                    .unwrap()
+            });
+            assert_eq!(folder, journal, "{to}");
         }
         assert_left(&rig).await;
 
@@ -2114,9 +2170,13 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
         let read = closed_messages(&rig.runner, &route, border).await;
         assert_eq!(read.len() as u64, border, "{to}");
 
-        dispatch(&rig.runner, &route, "session.release", json!({}))
-            .await
-            .unwrap();
+        let released = dispatch(&rig.runner, &route, "session.release", json!({})).await;
+        if to == ANTIGRAVITY || to == PI {
+            // No session on these two is released by a call, moved or not.
+            assert_eq!(released.unwrap_err().code, "invalid_params");
+            continue;
+        }
+        released.unwrap();
         // The deletion reaches the harness under the harness's id.
         let deleted = harness.deleted.lock().unwrap().clone();
         assert_eq!(deleted, [format!("running:{native}")], "{to}");
@@ -2128,3 +2188,5 @@ mod beside;
 
 #[path = "packaged.rs"]
 mod packaged;
+#[path = "sealed_calls_pi.rs"]
+mod pi;

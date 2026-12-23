@@ -45,7 +45,6 @@ use thalamus_harness::{
 use thalamus_harness_opencode::http::ServerEndpoint;
 use thalamus_harness_opencode::{host as launcher, http::HolderEndpoint, v2::Client};
 
-pub mod active_rows;
 mod attachments;
 mod catalog_compat;
 mod drain;

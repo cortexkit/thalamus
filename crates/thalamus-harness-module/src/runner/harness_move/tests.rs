@@ -631,13 +631,13 @@ async fn harness_move_claude_attachment_uses_canonical_folder_and_requires_its_j
         session: intent.native(),
     };
     f.runner
-        .validate_claude_move_attachment(&intent, &ready, Some(&locator))
+        .validate_move_attachment(&intent, &ready, Some(&locator))
         .await
         .unwrap();
     std::fs::remove_file(expected).unwrap();
     let refusal = f
         .runner
-        .validate_claude_move_attachment(&intent, &ready, Some(&locator))
+        .validate_move_attachment(&intent, &ready, Some(&locator))
         .await
         .unwrap_err();
     assert!(

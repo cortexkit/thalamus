@@ -260,7 +260,7 @@ pub(crate) mod promotion_cost {
 pub const PI_REFUSED_ENCODING: &str = "pi-model-refused-v1";
 /// The member of a Pi compaction entry's `details` that names the marker the runner
 /// asked for, so the runner recognises the entry as that marker.
-pub const MARKER_DETAIL: &str = "thalamus_marker";
+pub const MARKER_DETAIL: &str = crate::runner::harness_move::pi::MARKER_DETAIL;
 
 // Crate split compatibility: import these from the runner once the Pi host is a crate.
 pub use crate::runner::pi_attach::{Model, OpenRequest};
@@ -297,11 +297,11 @@ impl crate::runner::pi_attach::PiAttachment for PiHeadHost {
     }
 }
 
-pub mod active_rows;
 pub(crate) mod attachments;
 pub mod core_plan;
 mod export;
 mod fork;
+mod moved;
 #[cfg(any(unix, windows))]
 mod on_demand;
 pub mod open;
@@ -483,6 +483,7 @@ pub struct PiHeadHost {
     /// The models the Pi of a head in each folder last listed, by folder: a send's model
     /// is checked against them while that Pi is starting again.
     models: Arc<Mutex<BTreeMap<String, ModelRoster>>>,
+    catalog: moved::Catalog,
     replays_closed: Arc<std::sync::atomic::AtomicBool>,
     /// The questions forks of this host's heads are asking now (`runner::fork::pi`).
     forks: Arc<crate::runner::fork::Forks>,
@@ -633,6 +634,7 @@ impl PiHeadHost {
             retry_runner: Default::default(),
             interrupt_tools: std::sync::OnceLock::new(),
             models: Arc::new(Mutex::new(BTreeMap::new())),
+            catalog: Default::default(),
             replays_closed: Arc::default(),
             forks: Arc::default(),
             #[cfg(test)]

@@ -753,11 +753,18 @@ fn answered(rows: &[Value]) -> Vec<(usize, usize)> {
     let mut calls: HashMap<&str, usize> = HashMap::new();
     let mut answered = Vec::new();
     for (at, row) in rows.iter().enumerate() {
+        // Pi's result is a whole message, which names its call itself.
+        if let Some(call) = row["message"]["toolCallId"].as_str() {
+            answered.extend(calls.get(call).map(|call| (*call, at)));
+            continue;
+        }
         let blocks = row["message"]["content"].as_array();
         for part in blocks.or(row["parts"].as_array()).into_iter().flatten() {
-            let call = part["functionCall"]["id"]
-                .as_str()
-                .or_else(|| part["id"].as_str().filter(|_| part["type"] == "tool_use"));
+            let call = part["functionCall"]["id"].as_str().or_else(|| {
+                part["id"]
+                    .as_str()
+                    .filter(|_| matches!(part["type"].as_str(), Some("tool_use" | "toolCall")))
+            });
             let result = part["functionResponse"]["id"]
                 .as_str()
                 .or_else(|| part["tool_use_id"].as_str());

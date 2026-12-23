@@ -83,11 +83,63 @@ pub(crate) fn start_for_import_test(
     health: std::sync::Arc<crate::health::Health>,
 ) -> Hosted {
     use crate::pi_head::open::tests as open_tests;
+    let settings = settings_for_test(
+        &fixture.endpoint,
+        open_tests::epoch(fixture),
+        data,
+        home,
+        commit,
+        hosted,
+        secrets,
+        health,
+    );
+    supervise::start_with(settings)
+}
+
+/// The hosted Pis behind `endpoint`, whose model catalog the module reads as it does when it
+/// serves.
+#[cfg(all(unix, test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_for_move_test(
+    endpoint: &std::sync::Arc<crate::pi_head::open::Endpoint>,
+    generation: u64,
+    data: &std::path::Path,
+    home: &std::path::Path,
+    commit: String,
+    hosted: crate::config::HostedHeadsConfig,
+    secrets: crate::module_secrets::Secrets,
+) -> Hosted {
+    let settings = settings_for_test(
+        endpoint,
+        generation,
+        data,
+        home,
+        commit,
+        hosted,
+        secrets,
+        Default::default(),
+    );
+    let serves = crate::runner::serves::State::new(|harness| harness == crate::pi_head::HARNESS);
+    supervise::start_with_catalog(settings, Some(std::sync::Arc::new(serves)))
+}
+
+#[cfg(all(unix, test))]
+#[allow(clippy::too_many_arguments)]
+fn settings_for_test(
+    endpoint: &std::sync::Arc<crate::pi_head::open::Endpoint>,
+    generation: u64,
+    data: &std::path::Path,
+    home: &std::path::Path,
+    commit: String,
+    hosted: crate::config::HostedHeadsConfig,
+    secrets: crate::module_secrets::Secrets,
+    health: std::sync::Arc<crate::health::Health>,
+) -> supervise::Settings {
     use std::{sync::Arc, time::Duration};
-    let host = open_tests::host(fixture);
-    let runner = Arc::downgrade(&open_tests::runner(fixture));
+    let (runner, host) = crate::pi_head::open::tests::parts(endpoint);
+    let runner = Arc::downgrade(&runner);
     recovering(data, &host);
-    supervise::start_with(supervise::Settings {
+    supervise::Settings {
         data: data.to_owned(),
         secrets,
         hosted,
@@ -99,8 +151,8 @@ pub(crate) fn start_for_import_test(
         host,
         attach_within: Duration::from_secs(20),
         vault_relay: None,
-        generation: open_tests::epoch(fixture),
-        endpoint: Some(Arc::downgrade(&fixture.endpoint)),
+        generation,
+        endpoint: Some(Arc::downgrade(endpoint)),
         health: Some(health),
         hello_wait: Duration::from_secs(10),
         serve_wait: Duration::from_secs(10),
@@ -114,7 +166,7 @@ pub(crate) fn start_for_import_test(
         session_files: Default::default(),
         test_hook: None,
         stdin_unknown: None,
-    })
+    }
 }
 
 pub const SUBCOMMAND: &str = "pi-head";

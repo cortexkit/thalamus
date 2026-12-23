@@ -38,7 +38,9 @@ pub struct Entry {
     pub blocks: Vec<Value>,
     pub time_ms: u64,
     pub model: Option<String>,
-    /// The provider of `model`, when the source names it.
+    /// The provider that ran `model`, by the name the source gives it. `None` when the
+    /// source doesn't say: a signature is only good at the provider that made it, so a
+    /// guess would send one where it is refused.
     pub provider: Option<String>,
     /// The counted source results this tool-results entry holds, by the position of each
     /// one's `tool_result` block. Later user content is appended after the results, so
@@ -177,7 +179,10 @@ impl Mapping {
                     parts,
                     time_ms,
                     model: row["model"]["id"].as_str().map(str::to_owned),
-                    provider: None,
+                    provider: row["model"]["providerID"]
+                        .as_str()
+                        .filter(|provider| !provider.is_empty())
+                        .map(str::to_owned),
                     inline: results.len(),
                     results,
                     cuts: counted,
@@ -335,6 +340,58 @@ impl Mapping {
             .chain(std::iter::once(Row::FlushDeferred))
             .collect()
     }
+}
+
+/// The model Claude Code names on a reply it wrote itself, without asking a model.
+const CLAUDE_STAND_IN: &str = "<synthetic>";
+
+/// A served Claude Code row, which already holds the message as Claude Code sent it.
+/// `body` is `None` for an entry the runner wrote itself.
+pub fn claude_row(source: Source, body: Option<&Value>) -> Row {
+    let message = body.filter(|row| row["type"] == "message");
+    let role = message.and_then(|row| row["message"]["role"].as_str());
+    let (Some(row), Some(role)) = (
+        message,
+        match role {
+            Some("assistant") => Some(Role::Assistant),
+            Some("user") => Some(Role::User),
+            _ => None,
+        },
+    ) else {
+        return Row::NoEntry {
+            source,
+            merged: false,
+        };
+    };
+    let blocks = match &row["message"]["content"] {
+        Value::String(text) => vec![json!({"type":"text","text":text})],
+        Value::Array(blocks) => blocks.clone(),
+        _ => Vec::new(),
+    };
+    let parts = crate::neutral::claude_code::part_ids(&row["message"])
+        .into_iter()
+        .enumerate()
+        .filter_map(|(block, id)| Some(BlockPart::new(block, id?)))
+        .collect();
+    let model = row["model"]
+        .as_str()
+        .filter(|model| role == Role::Assistant && !model.is_empty() && *model != CLAUDE_STAND_IN)
+        .map(str::to_owned);
+    Row::Entry(Entry {
+        from: vec![Blocks {
+            source: source.clone(),
+            blocks: 0..blocks.len(),
+            parts,
+        }],
+        source: Some(source),
+        role,
+        blocks,
+        time_ms: row["time"]["created"].as_u64().unwrap_or_default(),
+        // Claude Code runs only Anthropic's models, and its rows name just the model.
+        provider: model.is_some().then(|| "anthropic".to_owned()),
+        model,
+        cuts: Vec::new(),
+    })
 }
 
 /// An assistant row's mapped blocks, the results entry its finished calls make, the

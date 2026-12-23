@@ -24,6 +24,7 @@ use uuid::Uuid;
 pub(super) struct Adapters {
     opencode2: Option<Arc<Opencode2Host>>,
     antigravity: Option<Arc<crate::antigravity::host::AntigravityHost>>,
+    pi: Option<Arc<crate::pi_head::PiHeadHost>>,
 }
 
 impl Adapters {
@@ -32,6 +33,7 @@ impl Adapters {
         Self {
             opencode2: None,
             antigravity: None,
+            pi: None,
         }
     }
 
@@ -46,9 +48,14 @@ impl Adapters {
                 let host: Arc<dyn Any + Send + Sync> = host.clone();
                 host.downcast().ok()
             });
+        let pi = hosts.get(crate::runner::host::PI).and_then(|host| {
+            let host: Arc<dyn Any + Send + Sync> = host.clone();
+            host.downcast().ok()
+        });
         Self {
             opencode2,
             antigravity,
+            pi,
         }
     }
 
@@ -89,6 +96,35 @@ impl MoveHosts for Adapters {
             Some(host) => host.abort_moved(id).await.map_err(unavailable),
             None => Ok(()),
         }
+    }
+
+    fn pi_limits(&self, model: &OpenModel) -> Result<Option<(u64, u64)>, ModelsUnknown> {
+        self.pi
+            .as_ref()
+            .ok_or(ModelsUnknown::Unavailable)?
+            .catalog_limits(model)
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn settle_pi(&self, data: &Path, reference: &str) -> Result<(), Refusal> {
+        let Some(supervisor) = self.pi.as_ref().and_then(|pi| pi.session_supervisor()) else {
+            return Ok(());
+        };
+        let paths = crate::pi_hosted::sessions::plan_paths(data, reference).map_err(unavailable)?;
+        supervisor
+            .settle_unstarted(&paths)
+            .await
+            .map_err(unavailable)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn forget_pi(&self, data: &Path, reference: &str) -> Result<(), String> {
+        let Some(supervisor) = self.pi.as_ref().and_then(|pi| pi.session_supervisor()) else {
+            return Ok(());
+        };
+        let paths = crate::pi_hosted::sessions::plan_paths(data, reference)
+            .map_err(|error| error.to_string())?;
+        supervisor.forget_unstarted(&paths)
     }
 
     fn has_opencode2(&self) -> bool {

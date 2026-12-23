@@ -41,7 +41,7 @@ pub(super) enum PartNumbered {
 
 /// The text of a compaction marker the runner asks its host for. The model never reads
 /// it: requests render from the view, which leaves the marker out.
-const MARKER_TEXT: &str =
+pub(super) const MARKER_TEXT: &str =
     "Earlier messages of this session are summarised by its compaction provider.";
 
 /// The role a compaction provider declares on the route it opens to the runner.

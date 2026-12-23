@@ -2,7 +2,7 @@
 
 use super::{
     Direction, Files, Translate, Value, ANTIGRAVITY, CLAUDE_CODE, FREEZE, INSTALL_VIEW, OPENCODE2,
-    TRANSLATE,
+    PI, TRANSLATE,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -14,11 +14,13 @@ use uuid::Uuid;
 const REVERSE: &str = "harness_move.translate.opencode2";
 // Builds before Antigravity moves don't look up these; abort an open one before rolling back.
 const TO_ANTIGRAVITY: &str = "harness_move.translate.antigravity";
+// The same holds for builds before moves to Pi.
+const TO_PI: &str = "harness_move.translate.pi";
 
 pub fn owns_cut(tx: &Connection, cut_id: &str) -> rusqlite::Result<bool> {
     tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4,?5))",
-        params![cut_id, TRANSLATE, REVERSE, FREEZE, TO_ANTIGRAVITY],
+        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4,?5,?6))",
+        params![cut_id, TRANSLATE, REVERSE, FREEZE, TO_ANTIGRAVITY, TO_PI],
         |row| row.get(0),
     )
 }
@@ -71,8 +73,14 @@ pub(super) fn demote(tx: &Connection, intent: &Intent) -> rusqlite::Result<()> {
 
 pub(super) fn has_staging(tx: &Connection, id: Uuid) -> rusqlite::Result<bool> {
     tx.query_row(
-        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4)",
-        params![id.simple().to_string(), TRANSLATE, REVERSE, TO_ANTIGRAVITY],
+        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4,?5)",
+        params![
+            id.simple().to_string(),
+            TRANSLATE,
+            REVERSE,
+            TO_ANTIGRAVITY,
+            TO_PI
+        ],
         decode::<Recorded>,
     )
     .optional()
@@ -169,6 +177,8 @@ impl Intent {
             Direction::ToOpenCode
         } else if self.destination == Direction::ToAntigravity.reference(self.id) {
             Direction::ToAntigravity
+        } else if self.destination == Direction::ToPi.reference(self.id) {
+            Direction::ToPi
         } else {
             Direction::ToClaude
         }
@@ -218,6 +228,7 @@ fn op(direction: Direction) -> &'static str {
         Direction::ToClaude => TRANSLATE,
         Direction::ToOpenCode => REVERSE,
         Direction::ToAntigravity => TO_ANTIGRAVITY,
+        Direction::ToPi => TO_PI,
     }
 }
 
@@ -277,8 +288,8 @@ pub fn at_source(
 ) -> rusqlite::Result<Option<(Intent, Phase, Option<Ready>)>> {
     tx.query_row(
         "SELECT r.reply FROM runner_move_freeze f JOIN runner_move_reply r USING(cut_id)
-         WHERE f.session_ref=?1 AND r.op IN (?2,?3,?4)",
-        params![source, TRANSLATE, REVERSE, TO_ANTIGRAVITY],
+         WHERE f.session_ref=?1 AND r.op IN (?2,?3,?4,?5)",
+        params![source, TRANSLATE, REVERSE, TO_ANTIGRAVITY, TO_PI],
         |row| {
             let data: Recorded = decode(row)?;
             Ok((data.intent, data.phase, data.ready))
@@ -370,11 +381,11 @@ pub fn admission(
 ) -> rusqlite::Result<Option<(Intent, Option<Ready>)>> {
     let record = match harness {
         CLAUDE_CODE => claude_destination(tx, reference)?,
-        OPENCODE2 | ANTIGRAVITY => {
-            let (id, direction) = if harness == OPENCODE2 {
-                (id.strip_prefix("ses_"), Direction::ToOpenCode)
-            } else {
-                (Some(id), Direction::ToAntigravity)
+        OPENCODE2 | ANTIGRAVITY | PI => {
+            let (id, direction) = match harness {
+                OPENCODE2 => (id.strip_prefix("ses_"), Direction::ToOpenCode),
+                PI => (Some(id), Direction::ToPi),
+                _ => (Some(id), Direction::ToAntigravity),
             };
             let by_native = match id.and_then(|id| Uuid::parse_str(id).ok()) {
                 Some(id) => tx
@@ -481,8 +492,8 @@ pub(super) struct Staged {
 pub(super) fn at_destination(tx: &Connection, reference: &str) -> rusqlite::Result<Option<Staged>> {
     tx.query_row(
         "SELECT reply, json_extract(request,'$.session_ref') FROM runner_move_reply
-         WHERE op IN (?1,?2,?3) AND json_extract(reply,'$.intent.destination')=?4",
-        params![TRANSLATE, REVERSE, TO_ANTIGRAVITY, reference],
+         WHERE op IN (?1,?2,?3,?4) AND json_extract(reply,'$.intent.destination')=?5",
+        params![TRANSLATE, REVERSE, TO_ANTIGRAVITY, TO_PI, reference],
         |row| {
             let data: Recorded = decode(row)?;
             Ok(Staged {
@@ -494,6 +505,19 @@ pub(super) fn at_destination(tx: &Connection, reference: &str) -> rusqlite::Resu
         },
     )
     .optional()
+}
+
+/// The Pi sessions that moves have staged and no start has committed.
+pub(super) fn staged_pi(tx: &Connection) -> rusqlite::Result<Vec<String>> {
+    let staged = tx
+        .prepare("SELECT reply FROM runner_move_reply WHERE op=?1")?
+        .query_map([TO_PI], decode::<Recorded>)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(staged
+        .into_iter()
+        .filter(|staged| matches!(staged.phase, Phase::Pending))
+        .map(|staged| staged.intent.destination)
+        .collect())
 }
 
 pub(super) fn installed_view(tx: &Connection, cut: &str) -> rusqlite::Result<Option<Value>> {
@@ -568,10 +592,10 @@ pub fn unclaim_open_code_tail(
 ) -> rusqlite::Result<()> {
     if matches!(
         intent.direction(),
-        Direction::ToOpenCode | Direction::ToAntigravity
+        Direction::ToOpenCode | Direction::ToAntigravity | Direction::ToPi
     ) {
-        // The snapshot includes the newest message id to validate its saved part
-        // numbers. OpenCode's driver and Antigravity's intake both read on from the newest
+        // The snapshot includes the newest message id to validate its saved part numbers.
+        // OpenCode's driver and the intakes of Antigravity and Pi read on from the newest
         // indexed message. Remove it at host start so intake takes in the full history.
         let tail = &ready.ok_or(rusqlite::Error::InvalidQuery)?.tail;
         let removed = tx.execute(

@@ -3,7 +3,7 @@ use crate::agent_data::receive::stage::{mkdir, sync_directory};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{self, Read, Seek, Write},
+    io::{self, BufRead, Read, Seek, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -14,6 +14,9 @@ pub struct Files {
     pub staged_file: PathBuf,
     pub staged_list: PathBuf,
     pub spool: PathBuf,
+    /// Set for a journal that its harness goes on writing as soon as it has opened it, which a
+    /// start that fails later has done already.
+    grows: bool,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -42,6 +45,28 @@ impl Seal {
             return Err(unavailable(format!("move output path {} no longer names the recorded file; move the unexpected file aside before aborting", path.display())));
         }
         Ok(file)
+    }
+
+    /// Whether the recorded file is at `path` and begins with the recorded bytes, whatever
+    /// whole lines its harness has added since.
+    pub(super) fn begins(&self, path: &Path) -> Result<bool, Refusal> {
+        let file = crate::private_fs::open_regular(path).map_err(unavailable)?;
+        if thalamus_harness::files::volume_identity(&file).map_err(unavailable)? != self.identity {
+            return Ok(false);
+        }
+        let mut file = io::BufReader::new(file);
+        let mut digest = Sha256::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if file.read_until(b'\n', &mut line).map_err(unavailable)? == 0 {
+                return Ok(false);
+            }
+            digest.update(&line);
+            if format!("{:x}", digest.clone().finalize()) == self.digest {
+                return Ok(true);
+            }
+        }
     }
 }
 
@@ -79,7 +104,7 @@ pub(super) fn clean_stale_spools(
                 continue;
             };
             let id = if reverse {
-                name.strip_prefix("ses_").unwrap_or_default()
+                name.strip_prefix("ses_").unwrap_or(name)
             } else {
                 name
             };
@@ -108,13 +133,18 @@ impl Files {
     pub fn new(root: &Path, intent: &Intent, hosts: &dyn MoveHosts) -> Self {
         if matches!(
             intent.direction(),
-            Direction::ToOpenCode | Direction::ToAntigravity
+            Direction::ToOpenCode | Direction::ToAntigravity | Direction::ToPi
         ) {
             // The destination host takes the staged rows at publish: OpenCode 2 imports
-            // them, and Antigravity writes them into a conversation of its own.
+            // them, and Antigravity writes them into a conversation of its own. Pi's own
+            // folder holds its journal alone, so the rest of a move to Pi stands here too.
+            let grows = intent.direction() == Direction::ToPi;
             let session = root.join("harness-moves").join(intent.native());
             return Self {
-                file: None,
+                file: grows
+                    .then(|| hosts.import_pi_path(root, &intent.destination).ok())
+                    .flatten(),
+                grows,
                 list: session.join("move-list.json"),
                 staged_file: session.join(".harness-move-import"),
                 staged_list: session.join(".harness-move-list"),
@@ -140,7 +170,15 @@ impl Files {
             staged_file: session.join(".harness-move-journal"),
             staged_list: session.join(".harness-move-list"),
             spool: session.join(".harness-move-spool"),
+            grows: false,
         }
+    }
+
+    /// Where the destination's harness reads the journal of a move that writes one.
+    pub(super) fn journal(&self) -> Result<&Path, Refusal> {
+        self.file
+            .as_deref()
+            .ok_or_else(|| unavailable("the new session's folder could not be resolved"))
     }
 
     pub fn prepare(&self) -> Result<(), Refusal> {
@@ -160,7 +198,11 @@ impl Files {
     pub fn discard(&self, digests: Option<(&Seal, &Seal)>) -> Result<(), Refusal> {
         if let Some((journal, list)) = digests {
             if let Some(file) = &self.file {
-                remove_owned(file, journal)?;
+                if self.grows {
+                    remove_grown(file, journal)?;
+                } else {
+                    remove_owned(file, journal)?;
+                }
             }
             remove_owned(&self.list, list)?;
         }
@@ -283,6 +325,26 @@ fn remove_owned(path: &Path, expected: &Seal) -> Result<(), Refusal> {
     }
     check_owned(path, expected)?;
     remove(path)
+}
+
+/// [`remove_owned`] for a journal its harness may have added to, with the folder that held
+/// nothing else.
+fn remove_grown(path: &Path, expected: &Seal) -> Result<(), Refusal> {
+    let parent = path.parent().expect("move output has a parent");
+    if !crate::private_fs::directory_chain(parent).map_err(unavailable)? {
+        return Ok(());
+    }
+    if !fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        if !expected.begins(path)? {
+            return Err(unavailable(format!(
+                "move output path {} is occupied; move the unexpected file aside to retry abort",
+                path.display()
+            )));
+        }
+        remove(path)?;
+    }
+    let _ = fs::remove_dir(parent);
+    Ok(())
 }
 
 fn remove(path: &Path) -> Result<(), Refusal> {
