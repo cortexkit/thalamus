@@ -258,14 +258,27 @@ impl Vault for Services {
 
 #[async_trait::async_trait]
 impl Routing for Services {
-    async fn account_for(&self, _: &Session, _: &str, _: &str) -> Result<Account, GatewayRefusal> {
+    async fn account_for(
+        &self,
+        _: &Session,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<Account, GatewayRefusal> {
         Ok(Account {
             account_id: ACCOUNT.into(),
             credential_id: CREDENTIAL.into(),
         })
     }
 
-    async fn report(&self, _: &Session, _: &Account, report: AccountReport, _: AttemptTimes) {
+    async fn report(
+        &self,
+        _: &Session,
+        _: &Account,
+        _: &str,
+        report: AccountReport,
+        _: AttemptTimes,
+    ) {
         self.chat_reports.lock().unwrap().push(report);
     }
 }
