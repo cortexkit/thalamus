@@ -21,7 +21,7 @@ use crate::{
 
 #[path = "decision_tests.rs"]
 mod decisions;
-pub(crate) use decisions::receive as receive_download;
+pub(crate) use decisions::{archive, listed, receive as receive_download, respond};
 
 pub(crate) struct Rig {
     temp: tempfile::TempDir,
@@ -115,43 +115,72 @@ impl Rig {
         let status = self.reader.rows(config, &paths).await.unwrap();
         status
             .harnesses
-            .map(|row| serde_json::to_value(row).unwrap())
+            .map(|row| bare(serde_json::to_value(row).unwrap()))
     }
 
     pub(crate) fn script(&self, name: &str, body: &str) -> PathBuf {
+        self.executable(name, format!("#!/bin/sh\n{body}\n").as_bytes())
+    }
+
+    pub(crate) fn executable(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.path(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        thalamus_harness::test_support::write_executable(
-            &path,
-            format!("#!/bin/sh\n{body}\n").as_bytes(),
-        )
-        .unwrap();
+        thalamus_harness::test_support::write_executable(&path, bytes).unwrap();
         path
     }
 
-    fn selected(&self, body: &str) -> PathBuf {
-        let entry = self.script("harnesses/claude-code/2.1.10/package/claude", body);
-        let executable = fs::read(&entry).unwrap();
-        let directory = fs::metadata(self.path("harnesses/claude-code/2.1.10"))
-            .unwrap()
-            .ino();
+    pub(crate) fn selected(&self, body: &str) -> PathBuf {
+        let bytes = format!("#!/bin/sh\n{body}\n");
+        self.selected_copy("claude-code", "2.1.10", "package/claude", bytes.as_bytes())
+    }
+
+    /// Thalamus's own copy of `harness`, as an install leaves it.
+    pub(crate) fn selected_copy(
+        &self,
+        harness: &str,
+        version: &str,
+        entry: &str,
+        bytes: &[u8],
+    ) -> PathBuf {
+        let folder = format!("harnesses/{harness}/{version}");
+        let path = self.executable(&format!("{folder}/{entry}"), bytes);
+        let directory = fs::metadata(self.path(&folder)).unwrap().ino();
+        let kind = if harness == "antigravity" {
+            "tar.gz"
+        } else {
+            "tgz"
+        };
         let state = json!({
-            "selected": "2.1.10", "rollback": null,
-            "versions": {"2.1.10": {
-                "artifact": {"sha256": "1".repeat(64), "kind": "tgz", "entry": "package/claude"},
-                "inventory": {"package/claude": {
-                    "size": executable.len(), "sha256": format!("{:x}", Sha256::digest(executable))
+            "selected": version, "rollback": null,
+            "versions": {version: {
+                "artifact": {"sha256": "1".repeat(64), "kind": kind, "entry": entry},
+                "inventory": {entry: {
+                    "size": bytes.len(), "sha256": format!("{:x}", Sha256::digest(bytes))
                 }},
                 "directory": directory, "phase": "committed"
             }}
         });
         fs::write(
-            self.path("harnesses/claude-code/.install-state.json"),
+            self.path(&format!("harnesses/{harness}/.install-state.json")),
             state.to_string(),
         )
         .unwrap();
-        entry
+        path
     }
+}
+
+/// `row` without the sign-ins every row of its harness names, checked here once.
+fn bare(mut row: Value) -> Value {
+    let sign_ins = row.as_object_mut().unwrap().remove("sign_ins");
+    let expected = match row["harness"].as_str().unwrap() {
+        "claude-code" => json!(["oauth:anthropic"]),
+        "antigravity" => json!(["antigravity:google"]),
+        "opencode" => json!(["apikey:opencode-zen"]),
+        "pi" => json!([]),
+        other => panic!("unknown harness {other}"),
+    };
+    assert_eq!(sign_ins, Some(expected));
+    row
 }
 
 fn not_installed(harness: &str) -> Value {
@@ -457,6 +486,7 @@ async fn status_rows_overlay_real_job_counts_and_failures_without_losing_baselin
                         kind: "tgz".into(),
                         entry: "package/claude".into(),
                         sha256: "1".repeat(64),
+                        bytes: None,
                     },
                 }),
                 rig.reader.list.clone(),
@@ -561,6 +591,7 @@ async fn status_rows_overlay_antigravity_install_jobs() {
                     kind: "tar.gz".into(),
                     entry: "antigravity".into(),
                     sha256: "2".repeat(64),
+                    bytes: None,
                 },
             }),
             rig.reader.list.clone(),

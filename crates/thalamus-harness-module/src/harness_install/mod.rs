@@ -9,12 +9,13 @@ mod probe;
 
 use std::{
     collections::BTreeMap,
-    fmt,
+    fmt, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, TryLockError},
 };
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
@@ -39,9 +40,37 @@ pub enum ErrorCode {
     InstallFailed,
 }
 
+/// Why an install or a copy failed, for an app that shows its own text for each. The code
+/// that meets the failure names it, because the English reason isn't a contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCause {
+    DownloadFailed,
+    /// The downloaded bytes aren't the ones the signed list names.
+    ChecksumMismatch,
+    DiskFull,
+    /// The program is there but can't be used: it doesn't report a version, say.
+    DoesntStart,
+    UnsafePath,
+    Internal,
+}
+
+impl FailureCause {
+    /// `otherwise`, unless the operating system says that the disk is full.
+    pub(crate) fn of_io(error: &io::Error, otherwise: Self) -> Self {
+        // The standard library maps ENOSPC and the Windows codes 112 and 39 to this kind.
+        if error.kind() == io::ErrorKind::StorageFull {
+            Self::DiskFull
+        } else {
+            otherwise
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct InstallError {
     pub kind: ErrorCode,
+    pub cause: FailureCause,
     pub reason: String,
 }
 
@@ -59,8 +88,24 @@ impl InstallError {
     fn new(kind: ErrorCode, reason: impl Into<String>) -> Self {
         Self {
             kind,
+            cause: match kind {
+                ErrorCode::UnsafePath => FailureCause::UnsafePath,
+                _ => FailureCause::Internal,
+            },
             reason: reason.into(),
         }
+    }
+
+    fn because(mut self, cause: FailureCause) -> Self {
+        self.cause = cause;
+        self
+    }
+
+    /// A failed read or write of `path`.
+    fn io(kind: ErrorCode, path: &Path, error: io::Error) -> Self {
+        let failed = Self::at(kind, path, &error);
+        let cause = FailureCause::of_io(&error, failed.cause);
+        failed.because(cause)
     }
 
     fn at(kind: ErrorCode, path: &Path, reason: impl fmt::Display) -> Self {
@@ -134,6 +179,7 @@ pub enum JobState {
     Running(DownloadProgress),
     Failed {
         reason: String,
+        cause: FailureCause,
         progress: DownloadProgress,
     },
 }
@@ -147,6 +193,7 @@ struct Inner {
     root: PathBuf,
     activity: [Mutex<Activity>; 2],
     jobs: [Mutex<Option<JobState>>; 2],
+    selection: watch::Sender<()>,
     verified: Verified,
 }
 
@@ -156,8 +203,14 @@ impl InstallStore {
             root: data_root,
             activity: Default::default(),
             jobs: Default::default(),
+            selection: watch::Sender::new(()),
             verified: Verified::default(),
         }))
+    }
+
+    /// Wakes when an install selected a version or a removal deleted the versions.
+    pub(crate) fn selection_changed(&self) -> watch::Receiver<()> {
+        self.0.selection.subscribe()
     }
 
     fn layout(&self, harness: Harness) -> Layout<'_> {
@@ -257,6 +310,16 @@ impl InstallStore {
         )
     }
 
+    /// Leave `error` as the last job's outcome, for a failure a test can't cause in a job.
+    #[cfg(test)]
+    pub(crate) fn fail_job(&self, harness: Harness, error: InstallError) {
+        *self.jobs(harness).unwrap() = Some(JobState::Failed {
+            reason: error.reason,
+            cause: error.cause,
+            progress: DownloadProgress::default(),
+        });
+    }
+
     #[cfg(test)]
     fn begin(&self, harness: Harness, target: InstallTarget) -> Result<InstallJob> {
         job::begin(self, harness, target)
@@ -282,11 +345,15 @@ impl InstallStore {
             return Ok(());
         }
         for (version, record) in &state.versions {
+            // The files go before the record does, so the first deletion already changes
+            // what can run, also when a later one fails.
             layout.delete_version(version, record, &active)?;
+            self.0.selection.send_replace(());
         }
         state = State::default();
         layout.write(&state)?;
         *jobs = None;
+        self.0.selection.send_replace(());
         Ok(())
     }
 
@@ -420,5 +487,7 @@ impl Drop for VersionPin {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod download_tests;
 #[cfg(test)]
 mod tests;

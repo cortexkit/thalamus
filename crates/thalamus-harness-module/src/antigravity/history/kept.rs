@@ -18,11 +18,10 @@ use std::path::{Path, PathBuf};
 /// Beside the agent's home folder, in the session's own folder: the agent doesn't see it,
 /// and erasing the session erases it.
 pub(super) fn file(journal: &Path) -> PathBuf {
-    let folder = journal
-        .parent()
-        .filter(|dir| dir.ends_with(super::CONVERSATIONS))
-        .and_then(|dir| dir.ancestors().nth(4));
-    match (folder, journal.file_stem().and_then(|stem| stem.to_str())) {
+    match (
+        super::chat_folder(journal),
+        journal.file_stem().and_then(|stem| stem.to_str()),
+    ) {
         (Some(folder), Some(id)) => folder.join(format!("kept-steps-{id}.db")),
         _ => journal.with_extension("kept.db"),
     }

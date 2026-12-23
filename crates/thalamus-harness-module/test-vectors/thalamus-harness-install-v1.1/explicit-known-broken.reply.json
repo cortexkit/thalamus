@@ -1,0 +1,39 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "label": "known_broken",
+        "path": "/fixture/explicit/known-broken",
+        "reason": "Stalls before the first reply",
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "source": "config",
+        "state": "needs_update",
+        "update_available": true,
+        "version": "2.1.9"
+      },
+      {
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "sign_ins": [
+          "apikey:opencode-zen"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

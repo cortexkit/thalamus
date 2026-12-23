@@ -87,15 +87,15 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     check_annotations(&generated, &vocabulary);
     let managed = subc_config::Schema::new(generated).unwrap();
     let defaults = managed.defaults();
-    assert_eq!(defaults["opencode2"]["worker_server"], false);
+    assert_eq!(defaults["opencode2"]["worker_server"], true);
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:331f1b0cbb149811251a30385dec30b55477002d76ccbc42ab301ae248ae0aed"
+        "sha256:ccec4961beb5540cfd2ae97ed135ff0f08d18a6af4459d01f7c9ff0ce281885f"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:0fa3505f325711c8c412e66a97d710552e9c5f9755812e7f7d228e310cb1b066"
+        "sha256:de4f1fdee786c860ec0cdc8e5aa99b9060cacde6944afc4a48369ad5d9767e36"
     );
 }
 
@@ -156,7 +156,7 @@ fn settings_levels_match_the_desktop_switch_map() {
         ("/claude_code/enabled", "simple"),
         ("/claude_code/fork_tools", "advanced"),
         ("/antigravity", "simple"),
-        ("/antigravity/enabled", "expert"),
+        ("/antigravity/enabled", "simple"),
     ]
     .into_iter()
     .map(|(path, level)| (path.to_owned(), level.to_owned()))

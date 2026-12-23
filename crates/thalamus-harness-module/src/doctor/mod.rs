@@ -26,6 +26,7 @@ const FINDINGS: &[(&str, Severity, &str)] = &[
     ("store.schema_ahead", Severity::Error, "Third-Party Harnesses' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release."),
     ("settings.invalid", Severity::Error, "Third-Party Harnesses' settings break a rule it checks at start-up, so its agents can't run. Open Settings in Alfonso Desktop, choose Third-Party Harnesses, and correct the value shown."),
     ("deployment.none", Severity::Info, "No agent program is set up for Third-Party Harnesses on this computer yet. Model Runner's agents work without one."),
+    ("host.not_installed", Severity::Info, "An agent program that Third-Party Harnesses can run isn't installed on this computer, so agents on it can't start. Install it in Alfonso Desktop's settings if you want to use it."),
     ("deployment.missing", Severity::Error, "Third-Party Harnesses' install file is missing, so none of its agents can start. Send a doctor report so it can be repaired."),
     ("deployment.invalid", Severity::Error, "Third-Party Harnesses can't read its install file, so none of its agents can start. Send a doctor report so it can be repaired."),
     ("host.executable_missing", Severity::Error, "An agent program that Third-Party Harnesses runs is missing, so agents on it can't start. Send a doctor report so it can be repaired."),

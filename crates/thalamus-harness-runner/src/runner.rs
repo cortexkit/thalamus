@@ -73,6 +73,7 @@ pub mod pi_replay;
 pub mod plan;
 pub mod plan_notes;
 pub mod plan_view;
+pub mod program_refusal;
 pub mod promote;
 pub mod provider_names;
 pub(crate) mod provisional_reply;

@@ -2,6 +2,9 @@ mod cards;
 
 use super::{code, count, evidence, finding, open_regular, path_value, within, Paths, Targets};
 use crate::config::{Deployment, LaunchConfig};
+use crate::harness_discovery::DiscoverableHarness;
+use crate::harness_programs;
+use crate::harness_versions::Harness;
 use crate::settings::{self, Settings};
 use cortexkit_doctor::{EvidenceValue, Finding, Mode, PathCategory};
 use std::io::{self, Read};
@@ -60,14 +63,14 @@ pub(super) fn check(
     out: &mut Vec<Finding>,
 ) {
     let path = paths.root().join("config.json");
+    let mut nothing_set_up = false;
     let deployment = match read(&path, &paths.data_home) {
         Ok(None) => {
-            let id = if ran_agents(paths.root()) {
-                "deployment.missing"
+            if ran_agents(paths.root()) {
+                deployment_finding(out, &path, "deployment.missing");
             } else {
-                "deployment.none"
-            };
-            deployment_finding(out, &path, id);
+                nothing_set_up = true;
+            }
             Deployment::default()
         }
         result => match result
@@ -92,30 +95,44 @@ pub(super) fn check(
     }
     versions.report(out, "host.version_unsupported");
     cards::check(paths, &deployment, mode, out);
-    if let Some(settings) = settings {
-        check_executables(
-            paths,
-            LaunchConfig::resolve(deployment, settings.clone()),
-            out,
-        );
+    let config = settings.map(|settings| LaunchConfig::resolve(deployment, settings.clone()));
+    // The switched-on agents that need no install file, and whether a copy is here.
+    let found: Vec<_> = config
+        .iter()
+        .flat_map(|config| {
+            [
+                (config.finds_claude_code, DiscoverableHarness::ClaudeCode),
+                (config.finds_antigravity, DiscoverableHarness::Antigravity),
+            ]
+        })
+        .filter(|(finds, _)| *finds)
+        .map(|(_, harness)| (harness, harness_programs::any_copy(paths.root(), harness)))
+        .collect();
+    if nothing_set_up && !found.iter().any(|(_, here)| *here) {
+        deployment_finding(out, &path, "deployment.none");
+    } else {
+        let mut missing = Targets::default();
+        for (harness, _) in found.iter().filter(|(_, here)| !here) {
+            missing.push([("harness", code(Harness::from(*harness).as_str()))]);
+        }
+        missing.report(out, "host.not_installed");
+    }
+    if let Some(config) = config {
+        check_executables(paths, config, out);
     }
 }
 
-/// Whether an agent program ever ran under data folder `root`. Each one keeps its chats in
-/// a folder of its own, made when it first starts. Without any of them, a missing install
-/// file means that no agent program was set up yet, not that the file was lost.
+/// Whether an agent program that only the install file can name ever ran under data folder
+/// `root`. Each one keeps its chats in a folder of its own, made when it first starts.
+/// Without any of them, a missing install file means that none was set up, not that the
+/// file was lost. Claude Code and Antigravity are found without the file, so their folders
+/// say nothing.
 fn ran_agents(root: &Path) -> bool {
-    [
-        "opencode2-server",
-        "opencode2-worker-server",
-        "pi-sessions",
-        "claude-code",
-        "antigravity",
-    ]
-    .iter()
-    .any(|folder| {
-        std::fs::read_dir(root.join(folder)).is_ok_and(|mut entries| entries.next().is_some())
-    })
+    ["opencode2-server", "opencode2-worker-server", "pi-sessions"]
+        .iter()
+        .any(|folder| {
+            std::fs::read_dir(root.join(folder)).is_ok_and(|mut entries| entries.next().is_some())
+        })
 }
 
 fn deployment_finding(out: &mut Vec<Finding>, path: &Path, id: &str) {

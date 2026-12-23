@@ -1,10 +1,12 @@
-//! Harness management operations. Session launch does not use this probe cache.
+//! Harness management operations, and the search for a copy that both they and session
+//! launches (`crate::harness_programs`) use.
 
 mod operations;
 mod probes;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod tests;
 mod wire_request;
+pub(crate) use probes::FileStamp;
 
 use std::{
     path::{Path, PathBuf},
@@ -13,14 +15,17 @@ use std::{
 
 use jiff::Timestamp;
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::{
     config::{self, HarnessPaths},
     harness_discovery::{
         self, DiscoverableHarness, FailureKind, PrivateCandidate, SearchPaths, SearchPlatform,
-        Selection, SelectionMode, SelectionRequest, Source,
+        Selection, SelectionMode, SelectionRequest, Source, Unusable,
     },
-    harness_install::{ArtifactPlatform, DownloadProgress, InstallStore, JobState, VersionPin},
+    harness_install::{
+        ArtifactPlatform, DownloadProgress, FailureCause, InstallStore, JobState, VersionPin,
+    },
     harness_versions::{Document, Harness, Label, ListClient, ListError, ListState},
 };
 
@@ -45,6 +50,8 @@ pub enum State {
 #[derive(Debug, Serialize)]
 pub struct StatusRow {
     pub harness: &'static str,
+    /// The vault id prefixes of the sign-ins that need this harness.
+    pub sign_ins: &'static [&'static str],
     pub state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
@@ -56,8 +63,14 @@ pub struct StatusRow {
     pub label: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Why, for the app's own text. Only on a `failed` row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<FailureCause>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_available: Option<bool>,
+    /// How much an install would download, when no copy can be used and the list says it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub received_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,13 +81,16 @@ impl StatusRow {
     fn new(harness: Harness) -> Self {
         Self {
             harness: harness.as_str(),
+            sign_ins: harness.sign_ins(),
             state: State::NotInstalled,
             source: None,
             path: None,
             version: None,
             label: None,
             reason: None,
+            reason_code: None,
             update_available: None,
+            download_bytes: None,
             received_bytes: None,
             total_bytes: None,
         }
@@ -101,9 +117,10 @@ impl StatusRow {
         }
     }
 
-    fn fail(&mut self, reason: String) {
+    fn fail(&mut self, why: Unusable) {
         self.state = State::Failed;
-        self.reason = Some(reason);
+        self.reason = Some(why.reason);
+        self.reason_code = Some(why.cause);
     }
 
     pub fn apply_job(&mut self, job: JobState) {
@@ -111,10 +128,15 @@ impl StatusRow {
             JobState::Running(progress) => {
                 self.state = State::Installing;
                 self.reason = None;
+                self.reason_code = None;
                 progress
             }
-            JobState::Failed { reason, progress } => {
-                self.fail(reason);
+            JobState::Failed {
+                reason,
+                cause,
+                progress,
+            } => {
+                self.fail(Unusable::new(cause, reason));
                 progress
             }
         };
@@ -134,6 +156,7 @@ pub struct StatusReader {
     store: InstallStore,
     list: Arc<ListClient>,
     probes: probes::Probes,
+    looked: watch::Sender<()>,
     #[cfg(test)]
     search: Option<SearchEnvironment>,
 }
@@ -190,6 +213,7 @@ impl StatusReader {
             store,
             list,
             probes: Default::default(),
+            looked: watch::Sender::new(()),
             #[cfg(test)]
             search: None,
         }
@@ -197,7 +221,66 @@ impl StatusReader {
 
     pub async fn read(&self) -> Result<StatusRows, String> {
         let config = self.config_paths()?;
-        self.rows(&config, &self.search_environment().paths()).await
+        let rows = self.rows(&config, &self.search_environment().paths()).await;
+        self.looked.send_replace(());
+        rows
+    }
+
+    /// Wakes after each status read, which can be the first to see that a person installed
+    /// or removed their own copy.
+    pub(crate) fn looked(&self) -> watch::Receiver<()> {
+        self.looked.subscribe()
+    }
+
+    /// Whether a file stands where a copy of `harness` would, without starting it.
+    pub(crate) fn any_copy(&self, harness: DiscoverableHarness) -> bool {
+        self.search_environment()
+            .paths()
+            .candidates(harness)
+            .any(|path| path.is_file())
+            || matches!(
+                self.store.selected(harness, SelectionMode::Status),
+                Ok(Some(_))
+            )
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn store(&self) -> &InstallStore {
+        &self.store
+    }
+
+    pub(crate) fn list(&self) -> &ListClient {
+        &self.list
+    }
+
+    /// Look for `harness` outside `config.json`: the person's own copies, then Thalamus's.
+    /// `took` gets the answer while the list that labels it is held.
+    pub(crate) async fn find<T>(
+        &self,
+        harness: DiscoverableHarness,
+        mode: SelectionMode,
+        took: impl FnOnce(Selection<'_, VersionPin>) -> T,
+    ) -> T {
+        let search = self.search_environment();
+        loop {
+            let (document, now) = self.snapshot();
+            let list = CurrentList {
+                document: document.as_ref(),
+                now,
+            };
+            let selection = self
+                .select(harness, None, &search.paths(), &list, mode, || {
+                    self.store.selected(harness, mode).map_err(Unusable::from)
+                })
+                .await;
+            // The list can be replaced while a probe runs, and its labels decide.
+            if self.revalidate().ok().flatten() == document.as_ref().map(Document::seq) {
+                return took(selection);
+            }
+        }
     }
 
     fn search_environment(&self) -> SearchEnvironment {
@@ -280,8 +363,39 @@ impl StatusReader {
         self.discover_with(harness, explicit, paths, list, || {
             self.store
                 .selected(harness, SelectionMode::Status)
-                .map_err(|why| why.reason)
+                .map_err(Unusable::from)
         })
+        .await
+    }
+
+    async fn select<'list>(
+        &self,
+        harness: DiscoverableHarness,
+        explicit: Option<&Path>,
+        paths: &SearchPaths<'_>,
+        list: &'list CurrentList<'_>,
+        mode: SelectionMode,
+        selected_private: impl FnOnce() -> Result<Option<PrivateCandidate<VersionPin>>, Unusable>,
+    ) -> Selection<'list, VersionPin> {
+        let reuse = match mode {
+            SelectionMode::Status => probes::Reuse::Finished,
+            SelectionMode::Launch => probes::Reuse::Running,
+        };
+        harness_discovery::select(
+            SelectionRequest {
+                harness,
+                paths: SearchPaths { ..*paths },
+                data_root: &self.root,
+                explicit,
+                mode,
+            },
+            selected_private,
+            |path| {
+                let path = path.to_owned();
+                async move { self.probes.get(harness.into(), &path, None, reuse).await }
+            },
+            move |harness, version| list.label(harness, version),
+        )
         .await
     }
 
@@ -291,24 +405,19 @@ impl StatusReader {
         explicit: Option<&Path>,
         paths: &SearchPaths<'_>,
         list: &CurrentList<'_>,
-        selected_private: impl FnOnce() -> Result<Option<PrivateCandidate<VersionPin>>, String>,
+        selected_private: impl FnOnce() -> Result<Option<PrivateCandidate<VersionPin>>, Unusable>,
     ) -> StatusRow {
-        let selection = harness_discovery::select(
-            SelectionRequest {
+        let selection = self
+            .select(
                 harness,
-                paths: SearchPaths { ..*paths },
-                data_root: &self.root,
                 explicit,
-                mode: SelectionMode::Status,
-            },
-            selected_private,
-            |path| {
-                let path = path.to_owned();
-                async move { self.probes.get(harness.into(), &path, None).await }
-            },
-            move |harness, version| list.label(harness, version),
-        )
-        .await;
+                paths,
+                list,
+                SelectionMode::Status,
+                selected_private,
+            )
+            .await;
+        let usable = matches!(selection, Selection::Ready(_));
         let mut row = StatusRow::new(harness.into());
         match selection {
             Selection::Ready(copy) => {
@@ -321,22 +430,25 @@ impl StatusReader {
                     FailureKind::KnownBroken { version, reason } => {
                         row.probed(version, Label::KnownBroken { reason })
                     }
-                    FailureKind::Failed(reason) => row.fail(reason),
+                    FailureKind::Failed(why) => row.fail(why),
                 }
             }
             Selection::NotInstalled => (),
         }
-        row.update_available =
-            list.document
-                .zip(ArtifactPlatform::native())
-                .and_then(|(document, platform)| {
-                    document.update_available(
-                        harness.into(),
-                        platform.as_str(),
-                        row.version.as_deref(),
-                        list.now,
-                    )
-                });
+        if let Some((document, platform)) = list.document.zip(ArtifactPlatform::native()) {
+            row.update_available = document.update_available(
+                harness.into(),
+                platform.as_str(),
+                row.version.as_deref(),
+                list.now,
+            );
+            if !usable {
+                row.download_bytes = document
+                    .eligible_default(harness.into(), platform.as_str(), list.now)
+                    .ok()
+                    .and_then(|default| default.artifact.bytes);
+            }
+        }
         row
     }
 
@@ -374,7 +486,11 @@ impl StatusReader {
                 })
             });
             let result = match checked {
-                Ok(()) => self.probes.get(harness, path, node).await,
+                Ok(()) => {
+                    self.probes
+                        .get(harness, path, node, probes::Reuse::Finished)
+                        .await
+                }
                 Err(why) => Err(why),
             };
             match result {

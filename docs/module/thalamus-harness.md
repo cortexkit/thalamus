@@ -21,7 +21,7 @@ Several CortexKit modules work with it. Agent Coordination sends each session it
 
 ### Turn a harness on or off
 
-A harness runs only when it is both installed by your CortexKit deployment and enabled in the module's settings. OpenCode 2, Pi and Claude Code are enabled by default; Antigravity stays off unless the deployment enables it. To stop CortexKit from starting one of them, set its `enabled` setting to `false` in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is `$XDG_CONFIG_HOME`, or `~/.config` when that is unset:
+A harness runs only when it is both installed and enabled in the module's settings, and all four are enabled by default. Claude Code needs no deployment: the module runs the copy it finds on this computer, or one it installed itself. The other three run only when your CortexKit deployment names them. To stop CortexKit from starting one of them, set its `enabled` setting to `false` in `<config home>/cortexkit/thalamus-harness.jsonc`, where `<config home>` is `$XDG_CONFIG_HOME`, or `~/.config` when that is unset:
 
 ```json
 {
@@ -96,7 +96,7 @@ It prints the version and the commit it was built from.
 
 ### OpenCode 2
 
-Use the checksummed OpenCode 2.5.1 executable for new Linux deployments or rollback. OpenCode 2.6.7, 2.6.6, 2.6.5, 2.6.4, 2.6.3, 2.6.2, 2.6.1 and 2.6.0 can be staged explicitly. OpenCode 2 sessions share one server by default. With `opencode2.worker_server` on, new worker sessions get a separate server, which starts when needed and stops after two idle minutes. A session stays on the server it started on.
+Use the checksummed OpenCode 2.5.1 executable for new Linux deployments or rollback. OpenCode 2.6.7, 2.6.6, 2.6.5, 2.6.4, 2.6.3, 2.6.2, 2.6.1 and 2.6.0 can be staged explicitly. OpenCode 2 sessions share one server, except that new worker sessions get a server of their own (`opencode2.worker_server`), which starts when needed and stops after two idle minutes. A session stays on the server it started on.
 
 Both servers keep attachments inline and disable OpenCode 2.6's built-in Claude context cap so the model catalog remains authoritative. Thalamus does not select OpenCode's `persistent` model variant. OpenAI Responses images add `detail: "auto"` on the supported 2.6 releases; that change does not apply to Chat Completions. In 2.6.4, Chat Completions can place a filename before media from a tool result.
 
@@ -110,13 +110,15 @@ Hosted heads use Pi 1.11.0, with 1.10.0 for rollback, and still accept 1.9.1, 1.
 
 ### Claude Code
 
-Each Claude Code session runs as its own headless `claude -p` process, with a private configuration folder and no user or project settings. Every model request goes through a gateway in the module, which fetches the run's credential from the vault just before forwarding the request, so Claude Code never holds a provider credential. Sessions can use Anthropic models, through a subscription or through a company gateway account that serves Anthropic models. The deployment pin is Claude Code 2.1.357, with 2.1.356 accepted for rollback. Set the executable path and declared version explicitly.
+Each Claude Code session runs as its own headless `claude -p` process, with a private configuration folder and no user or project settings. Every model request goes through a gateway in the module, which fetches the run's credential from the vault just before forwarding the request, so Claude Code never holds a provider credential. Sessions can use Anthropic models, through a subscription or through a company gateway account that serves Anthropic models. The deployment pin is Claude Code 2.1.357, with 2.1.356 accepted for rollback.
+
+A deployment that names a Claude Code executable and its version runs exactly that one. Without one, each process starts the first copy found: your own, on `PATH` or in the usual install folders, then the copy the module installed with `harness.install`. A copy the module's version list calls broken is skipped. A new or updated copy is used from the next process on, without a restart. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, and existing chats can still be read.
 
 Claude Code sessions stop on every module restart and start again on their session file.
 
 ### Antigravity
 
-Antigravity runs as a session-scoped agent over the Agent Client Protocol (ACP). The deployment pin is the publisher's Antigravity CLI 1.6.1. The module also accepts the ACP registry's 1.5.32 and the previous pin, 1.5.29, for rollback. The module's gateway builds model requests from the session's compacted context and forwards them to Google's Cloud Code backend. The module serves the tools approved for the session over the Model Context Protocol (MCP). For the plan in effect, `session.plan_view` lists those tools in the order they appeared in the latest forwarded planner request, when one is available. Antigravity is disabled by default and starts only when both the deployment and its `enabled` setting enable it. Native sign-in is not available.
+Antigravity runs as a session-scoped agent over the Agent Client Protocol (ACP). The deployment pin is the publisher's Antigravity CLI 1.6.1. The module also accepts the ACP registry's 1.5.32 and the previous pin, 1.5.29, for rollback. The module's gateway builds model requests from the session's compacted context and forwards them to Google's Cloud Code backend. The module serves the tools approved for the session over the Model Context Protocol (MCP). For the plan in effect, `session.plan_view` lists those tools in the order they appeared in the latest forwarded planner request, when one is available. Antigravity is enabled by default. Without an `antigravity` section in the deployment file, the module runs the copy it finds on this computer: the person's own, else the one `harness.install` put in the module's data folder. A found copy may be a release this list doesn't name; one that the signed version list calls broken is refused. A section in the deployment file wins, and has to enable Antigravity and name one of the releases above. Native sign-in is not available.
 
 After a change of release, in either direction, an existing chat goes on under the new one. Before the module starts the agent, it reads the chat's newest stored steps with the new release and compares them with its own record. If they differ, it refuses the start and logs which step differs.
 
@@ -134,7 +136,7 @@ The module runs on one computer, as the user who runs the CortexKit service, and
 
 **What it can reach.** The module reads provider credentials from the Credential Vault under its own identity. OpenCode 2 and Pi auth plugins get their accounts through a relay in the module, over a socket only your user can open, and each server or Pi process gets its own token limited to the plugins configured for it. The Claude Code gateway leases a credential just before each request, keeps it in memory for at most 60 seconds, and sends it upstream in place of Claude Code's own key. Every endpoint the module and its hosts open listens only on `127.0.0.1` and needs a token of its own, because any local process can connect to a loopback address. The module calls tool providers, routing and the compaction provider under the identity the CortexKit service vouches for, so another program can't call them in its name.
 
-**What it stores, and where.** Settings are in `<config home>/cortexkit/thalamus-harness.jsonc`. Everything else is in the module's data folder, by default `<data home>/cortexkit/thalamus-harness/`, where `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share` when that is unset. The stores are owner-only. Conversation content lives in the harnesses' own stores: the OpenCode 2 databases under `opencode2-server/` and `opencode2-worker-server/`, each Pi head's session journal, each Claude Code session's journal under `claude-code/sessions/`, and each Antigravity chat's folder under `antigravity/`, which holds the agent's database and the module's copy of the steps the agent later empties. The module's own store keeps message indexes and digests, uploads, compaction views (which include summaries of the conversation), published event bodies, and message bodies Pi reported before its journal held them. A separate payer store records who paid for each model request. Keep all of these out of diagnostic bundles, along with OpenCode's private data folder, where its own sign-in methods can save login state.
+**What it stores, and where.** Settings are in `<config home>/cortexkit/thalamus-harness.jsonc`. Everything else is in the module's data folder, by default `<data home>/cortexkit/thalamus-harness/`, where `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share` when that is unset. The stores are owner-only. Conversation content lives in the harnesses' own stores: the OpenCode 2 databases under `opencode2-server/` and `opencode2-worker-server/`, each Pi head's session journal, each Claude Code session's journal under `claude-code/sessions/`, and each Antigravity chat's folder under `antigravity/`, which holds the agent's database and the module's copy of the steps the agent later empties. `antigravity/step-layouts/` holds one file for each Antigravity executable that wrote a chat: the field names and numbers the executable describes its stored steps with, so a chat can still be read after that executable is updated or removed. The module's own store keeps message indexes and digests, uploads, compaction views (which include summaries of the conversation), published event bodies, and message bodies Pi reported before its journal held them. A separate payer store records who paid for each model request. Keep all of these out of diagnostic bundles, along with OpenCode's private data folder, where its own sign-in methods can save login state.
 
 Host logs in `holders/` have the module's launch secrets masked, but other credentials and conversation content a harness prints can remain in them; review a log before sharing it.
 
@@ -168,13 +170,13 @@ Hosts are kept only when the CortexKit service's own setting for the module in `
 
 Session billing declarations. Groups the setting that controls which hosts' sessions are declared to the billing feed.
 
-Default: sessions from Claude Code, OpenCode 2 and Pi are declared. Takes effect at module restart.
+Default: sessions from all four are declared. Takes effect at module restart.
 
 ### `/payer/declare`
 
 Declared billing hosts. Chooses the hosts whose sessions CortexKit declares to the billing feed. It doesn't switch a host on or off.
 
-Default: `["claude_code", "opencode", "pi"]`. Valid values: a list without repeats of `antigravity`, `claude_code`, `opencode` (OpenCode 2) and `pi`.
+Default: `["antigravity", "claude_code", "opencode", "pi"]`. Valid values: a list without repeats of `antigravity`, `claude_code`, `opencode` (OpenCode 2) and `pi`.
 
 A declared session makes the billing reader wait up to ten minutes for each request's payer record. Claude Code's gateway writes those records itself, while OpenCode 2 and Pi need auth plugins that send billing reports. Remove a host if its sessions should not be declared. A host added to the list has its live sessions declared at the next start, before their next request. This setting doesn't change how long billing records are kept. Takes effect at module restart.
 
@@ -198,7 +200,7 @@ Set it to `false` if you don't want CortexKit to start OpenCode 2 sessions. A se
 
 Separate server for workers. Uses a separate OpenCode 2 server for new worker sessions instead of sharing the usual one.
 
-Default: `false`. Valid values: `true` or `false`.
+Default: `true`. Valid values: `true` or `false`.
 
 The workers server starts when a worker session needs it and stops after two idle minutes, keeping its sessions. Existing sessions stay on the server they started on, even after you turn the setting off. Takes effect at module restart, for sessions started after it.
 
@@ -318,15 +320,15 @@ Set it to `false` to stop Claude Code quick questions from using tools. Takes ef
 
 Antigravity. Groups the settings for how CortexKit runs Antigravity sessions.
 
-Default: Antigravity is disabled. Takes effect at module restart.
+Default: Antigravity is enabled. Takes effect at module restart.
 
 ### `/antigravity/enabled`
 
-Run Antigravity. Allows CortexKit to run Antigravity when the deployment also configures it. It doesn't install Antigravity.
+Run Antigravity. Allows CortexKit to run Antigravity when it is installed on this computer. It doesn't install Antigravity.
 
-Level: Expert. Default: `false`. Valid values: `true` or `false`.
+Default: `true`. Valid values: `true` or `false`.
 
-Set it to `true` to let a configured deployment start Antigravity sessions. Takes effect at module restart.
+Set it to `false` if you don't want CortexKit to start Antigravity sessions. Takes effect at module restart.
 
 ## Commands
 

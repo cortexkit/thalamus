@@ -1,0 +1,4 @@
+{
+  "code": "unsafe_path",
+  "message": "/fixture/harnesses/claude-code/2.1.8/package/claude: not a real directory or regular file"
+}

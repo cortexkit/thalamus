@@ -216,7 +216,7 @@ async fn announced_daemon_upgrade_resumes_the_same_runner_and_takes_up_a_held_to
         });
         let daemon = Daemon::new();
         let (mut control, mut old) = daemon.running(runner.daemon_upgrade.clone(), serving.clone());
-        let config = LaunchConfig::default();
+        let config = LaunchConfig::resolve(Default::default(), Default::default());
         let (end, ()) = tokio::join!(control.wait(Some((&config, true))), async {
             announce(&mut old, WINDOW).await;
             timeout(Duration::from_secs(1), async {
@@ -313,7 +313,7 @@ async fn resumed_settings_ack_only_when_the_retained_settings_match() {
             let daemon = Daemon::new();
             let (serving, _) = watch::channel(Serving::Unavailable);
             let (mut control, mut old) = daemon.running(Default::default(), serving.clone());
-            let config = LaunchConfig::default();
+            let config = LaunchConfig::resolve(Default::default(), Default::default());
             let (end, ()) = tokio::join!(control.wait(Some((&config, true))), async {
                 announce(&mut old, WINDOW).await;
                 drop(old);

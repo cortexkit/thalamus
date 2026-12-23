@@ -219,6 +219,7 @@ fn rendering() -> Rendering {
     Rendering {
         plan_text: PLAN_TEXT.to_owned(),
         plan_text_from: "the test",
+        claude_version: None,
         system: PLAN_TEXT.to_owned(),
         tools: Vec::new(),
         notes: Vec::new(),

@@ -1,6 +1,14 @@
 //! One sealed ACP process and one agent-owned step journal per runner session.
 
+#[cfg(all(
+    test,
+    feature = "test-support",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod installed_tests;
 mod moved;
+mod program;
 #[cfg(test)]
 mod result_limits_tests;
 mod resume;
@@ -12,6 +20,7 @@ mod turns;
 use super::{acp, descriptor, gateway, history, process, route, tools, Config, HARNESS};
 use crate::bridge::shim_v4::{StepEnding, StepFacts, StepTiming};
 use crate::claude_code::mcp;
+use crate::harness_programs::Hold;
 use crate::management::{OpenModel, SharedLedger};
 use crate::native_tools::HostFailedResults;
 use crate::runner::{
@@ -50,14 +59,13 @@ struct Services {
 }
 
 pub(crate) struct AntigravityHost {
-    config: Config,
+    source: program::Source,
     root: PathBuf,
     ledger: SharedLedger,
     me: Weak<Self>,
     runner: OnceLock<Weak<Runner>>,
     pub(crate) catalog_trust: crate::catalog_trust::Gate,
     services: Mutex<Option<Arc<Services>>>,
-    descriptor: OnceCell<(String, Arc<descriptor::Decoder>)>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     launching: AsyncMutex<()>,
     closing: AtomicBool,
@@ -75,7 +83,12 @@ struct Session {
     folder: PathBuf,
     launch_id: Uuid,
     native: Uuid,
+    /// Reads the steps with the program the chat was opened with, as `content` says, also
+    /// after its agent was started again from a newer one: the runner's index and its
+    /// reader go by that program until the chat is opened again.
     journal: Arc<history::Journal>,
+    decoder: Arc<descriptor::Decoder>,
+    content: ContentLocator,
     live: AsyncMutex<Option<Arc<Live>>>,
     indexing: AsyncMutex<()>,
     turn: Mutex<Option<Arc<turns::Turn>>>,
@@ -218,21 +231,20 @@ fn native_sign_in() -> Result<(), String> {
 impl AntigravityHost {
     pub const STARTS_SESSIONS: bool = true;
 
-    /// The agent release this host runs.
-    pub(crate) fn version(&self) -> &str {
-        &self.config.version
+    /// A host that runs the program `config` names.
+    pub fn new(ledger: SharedLedger, config: Config, root: &Path) -> Arc<Self> {
+        Self::with_source(ledger, program::Source::configured(config), root)
     }
 
-    pub fn new(ledger: SharedLedger, config: Config, root: &Path) -> Arc<Self> {
+    fn with_source(ledger: SharedLedger, source: program::Source, root: &Path) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
-            config,
+            source,
             root: root.join(HARNESS),
             ledger,
             me: me.clone(),
             runner: OnceLock::new(),
             catalog_trust: Default::default(),
             services: Mutex::default(),
-            descriptor: OnceCell::new(),
             sessions: Mutex::default(),
             launching: AsyncMutex::new(()),
             closing: AtomicBool::new(false),
@@ -388,21 +400,11 @@ impl AntigravityHost {
             .cloned()
     }
 
-    async fn decoder(&self) -> Result<&(String, Arc<descriptor::Decoder>), String> {
-        self.descriptor
-            .get_or_try_init(|| async {
-                let config = self.config.clone();
-                tokio::task::spawn_blocking(move || {
-                    descriptor::load(&config.executable, &config.version, None)
-                })
-                .await
-                .map_err(|error| error.to_string())?
-            })
-            .await
-    }
-
+    /// Start an agent from `program`; its steps are read with `decoder`.
+    #[allow(clippy::too_many_arguments)]
     async fn start_live(
         &self,
+        (program, decoder): (program::Program, Arc<descriptor::Decoder>),
         reference: &str,
         launch_id: Uuid,
         native: Option<Uuid>,
@@ -417,7 +419,6 @@ impl AntigravityHost {
             .clone()
             .ok_or("Antigravity services did not start")?;
         let host = self.me.upgrade().ok_or("Antigravity host stopped")?;
-        let (_, decoder) = self.decoder().await?;
         let folder = self.root.join(launch_id.to_string());
         let gate = Arc::new(tools::Gate::new(surface.tools.clone()));
         let token = services.tools.server.admit(reference, gate.clone());
@@ -432,7 +433,7 @@ impl AntigravityHost {
             .runner()
             .and_then(|runner| runner.session(reference).ok().flatten())
             .is_some_and(|record| record.compaction.is_some());
-        let selected = mode(!self.config.gateway, has_compaction_provider)?;
+        let selected = mode(!self.uses_gateway(), has_compaction_provider)?;
         let registration = match selected {
             Mode::Gateway => Some(GatewaySession {
                 handle: services
@@ -458,7 +459,7 @@ impl AntigravityHost {
             .unwrap_or(module);
         let url = format!("{}{}", services.tools.url, mcp::PATH);
         let spec = process::Spec {
-            executable: &self.config.executable,
+            executable: &program.path,
             folder: &folder,
             id: launch_id,
             system: &surface.system,
@@ -479,7 +480,8 @@ impl AntigravityHost {
                 .await
                 .map_err(|error| error.to_string())??;
         }
-        let (process, start_text, stdin, stdout) = spec.start().await?;
+        let hold = Hold::new(program.pin, &folder);
+        let (process, start_text, stdin, stdout) = spec.start(hold).await?;
         let acp = acp::Connection::new(stdin, stdout);
         let gateway_url = registration.as_ref().map(|session| session.handle.url());
         let auth = match (&registration, gateway_url.as_deref()) {
@@ -491,7 +493,7 @@ impl AntigravityHost {
             _ => acp::Auth::OauthPersonal,
         };
         let opened = acp
-            .open(&process::cwd(&folder), &self.config.version, auth, native)
+            .open(&process::cwd(&folder), &program.version, auth, native)
             .await;
         let native = match opened {
             Ok(native) => native,
@@ -502,11 +504,8 @@ impl AntigravityHost {
             }
         };
         let journal = Arc::new(
-            history::Journal::new(
-                history::path(&process::home(&folder), native),
-                decoder.clone(),
-            )
-            .leaving_out(self.left_out(reference)),
+            history::Journal::new(history::path(&process::home(&folder), native), decoder)
+                .leaving_out(self.left_out(reference)),
         );
         let plan = crate::runner::store::transcript::digest(&json!(surface.tools));
         let lane = services.tools.lane.session(
@@ -574,6 +573,8 @@ impl AntigravityHost {
         let live = if let Some(live) = reusable {
             live
         } else {
+            // Looked up before the agent is stopped, so one without a successor stays.
+            let program = self.program().await?;
             if let Some(live) = current.take() {
                 live.stop().await;
                 drop(live);
@@ -584,6 +585,7 @@ impl AntigravityHost {
             let surface = Surface::from_record(&runner, &session.reference)?;
             let (_, _, live) = self
                 .start_live(
+                    (program, session.decoder.clone()),
                     &session.reference,
                     session.launch_id,
                     Some(session.native),
@@ -702,6 +704,42 @@ impl AntigravityHost {
             })?;
         tokio::time::sleep_until(last + TOOLS_SETTLE).await;
         Ok(())
+    }
+
+    /// Refuse to open the chat with a program that reads its stored steps differently from
+    /// the one that recorded them.
+    async fn check_reads_alike(
+        &self,
+        reference: &str,
+        program: &program::Program,
+    ) -> Result<(), Value> {
+        let Some(runner) = self.runner() else {
+            return Ok(());
+        };
+        let Some(ContentLocator::Antigravity {
+            file,
+            sha256: recorded,
+            version,
+            ..
+        }) = runner
+            .recorded_content_locator(reference)
+            .map_err(refused)?
+        else {
+            return Ok(());
+        };
+        if recorded == program.sha256 && version == program.version {
+            return Ok(());
+        }
+        let journal = history::Journal::new(file, program.decoder.clone());
+        let reference = reference.to_owned();
+        tokio::task::spawn_blocking(move || reads_alike(&runner, &reference, &journal))
+            .await
+            .map_err(refused)?
+            .map_err(|why| {
+                refused(format!(
+                    "this chat was written by Antigravity {version}, and {why}"
+                ))
+            })
     }
 
     pub async fn shutdown(&self) {
@@ -912,6 +950,13 @@ fn selected_route(model: &RunModel) -> Result<&'static str, route::RouteError> {
 
 #[async_trait::async_trait]
 impl Host for AntigravityHost {
+    fn program_refusal<'a>(
+        &'a self,
+        key: Option<&'a str>,
+    ) -> Option<crate::runner::program_refusal::ProgramCheck<'a>> {
+        self.program_check(key)
+    }
+
     fn catalog_turn(
         &self,
         _key: &str,
@@ -1006,7 +1051,7 @@ impl Host for AntigravityHost {
     }
 
     fn journal_ordered_submits(&self, _reference: &str, _launch: Option<&Launch>) -> bool {
-        self.config.gateway
+        self.uses_gateway()
     }
 
     async fn journal_submit_attempts(
@@ -1027,18 +1072,15 @@ impl Host for AntigravityHost {
         let Some(start) = history::index(start) else {
             return Ok(Vec::new());
         };
-        let (current, decoder) = self.decoder().await?;
-        let decoder = if current == sha256 && version == &self.config.version {
-            decoder.clone()
-        } else {
-            // The chat hasn't been opened since the agent was updated.
+        // The chat may not have been opened since the agent was updated or removed.
+        let decoder = {
             let (executable, version, sha256) =
                 (executable.clone(), version.clone(), sha256.clone());
+            let layouts = self.layouts();
             tokio::task::spawn_blocking(move || {
-                descriptor::load(&executable, &version, Some(&sha256))
+                descriptor::recorded(&executable, &version, &sha256, Some(&layouts))
             })
             .await??
-            .1
         };
         let mut journal = history::Journal::new(file.clone(), decoder);
         if let Some(reference) = self.reference_of(session) {
@@ -1153,7 +1195,9 @@ impl Host for AntigravityHost {
         model: &crate::management::OpenModel,
         _directory: &str,
     ) -> Result<Option<String>, crate::runner::host::ModelsUnknown> {
-        Ok(super::route::served(&self.config.version)
+        Ok(self
+            .served_now()
+            .await
             .get(&model.provider)
             .is_some_and(|models| models.contains(&model.id))
             .then(|| "google.code_assist".to_owned()))
@@ -1201,31 +1245,6 @@ impl Host for AntigravityHost {
         if reference.is_empty() {
             return Err(refused("Antigravity needs a runner session reference"));
         }
-        let (sha256, decoder) = self.decoder().await.map_err(refused)?;
-        if let Some(runner) = self.runner() {
-            if let Some(ContentLocator::Antigravity {
-                file,
-                sha256: recorded,
-                version,
-                ..
-            }) = runner
-                .recorded_content_locator(reference)
-                .map_err(refused)?
-            {
-                if recorded != *sha256 || version != self.config.version {
-                    let journal = history::Journal::new(file, decoder.clone());
-                    let reference = reference.clone();
-                    tokio::task::spawn_blocking(move || reads_alike(&runner, &reference, &journal))
-                        .await
-                        .map_err(refused)?
-                        .map_err(|why| {
-                            refused(format!(
-                                "this chat was written by Antigravity {version}, and {why}"
-                            ))
-                        })?;
-                }
-            }
-        }
         let existing = self.sessions.lock().unwrap().get(key).cloned();
         let (session, commit) = if let Some(session) = existing {
             if session.reference != *reference || native.is_some_and(|id| id != session.native) {
@@ -1233,6 +1252,8 @@ impl Host for AntigravityHost {
             }
             (session, LaunchCommit::default())
         } else {
+            let program = self.program().await.map_err(program::NoStart::reply)?;
+            self.check_reads_alike(reference, &program).await?;
             // The runner gives each relaunch a fresh open ID. Resume must use the
             // original ID because it names the private home holding the native journal;
             // a conversation a move created lives in the folder named by its own id.
@@ -1260,8 +1281,13 @@ impl Host for AntigravityHost {
                     tools: Vec::new(),
                 }
             };
+            let (path, version) = (program.path.clone(), program.version.clone());
+            let (sha256, decoder) = (program.sha256.clone(), program.decoder.clone());
+            let opened = (program, decoder.clone());
             let (id, journal, live) = self
-                .start_live(reference, launch_id, native, surface, &selected, route_id)
+                .start_live(
+                    opened, reference, launch_id, native, surface, &selected, route_id,
+                )
                 .await
                 .map_err(refused)?;
             if native.is_some() {
@@ -1277,9 +1303,18 @@ impl Host for AntigravityHost {
                     return Err(refused(format!("its messages can't be settled: {error}")));
                 }
             }
+            let folder = self.root.join(launch_id.to_string());
             let session = Arc::new(Session {
                 reference: reference.clone(),
-                folder: self.root.join(launch_id.to_string()),
+                content: ContentLocator::Antigravity {
+                    file: history::path(&process::home(&folder), id),
+                    session: id.to_string(),
+                    executable: path,
+                    version,
+                    sha256,
+                },
+                decoder,
+                folder,
                 launch_id,
                 native: id,
                 journal,
@@ -1304,13 +1339,6 @@ impl Host for AntigravityHost {
             });
             (session, commit)
         };
-        let content = ContentLocator::Antigravity {
-            file: history::path(&process::home(&session.folder), session.native),
-            session: session.native.to_string(),
-            executable: self.config.executable.clone(),
-            version: self.config.version.clone(),
-            sha256: sha256.clone(),
-        };
         Ok(Launched {
             session: session.handle(),
             registrations: Vec::new(),
@@ -1318,7 +1346,7 @@ impl Host for AntigravityHost {
                 id: model.id.clone(),
                 provider: model.provider.clone(),
             }),
-            content: Some(content),
+            content: Some(session.content.clone()),
             created: native.is_none(),
             private_host_paths: None,
             commit,

@@ -102,13 +102,13 @@ pub(super) fn limits(provider: &str, model: &str) -> Option<(u64, u64)> {
         .map(|(_, routes)| routes.limits)
 }
 
+/// Model ids by provider.
+pub(crate) type Served = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
 /// The models this host serves on agent release `version`, by provider: what the
 /// runner lists for routing.
-pub(crate) fn served(
-    version: &str,
-) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
-    let mut served =
-        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+pub(crate) fn served(version: &str) -> Served {
+    let mut served = Served::new();
     for (row, _) in ROUTES
         .iter()
         .filter(|(_, routes)| routes.since.is_none_or(|since| at_least(version, since)))

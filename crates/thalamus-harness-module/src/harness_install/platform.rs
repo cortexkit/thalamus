@@ -110,7 +110,7 @@ impl ArtifactPlatform {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 Err(self.wrong_header(path))
             }
-            Err(error) => Err(InstallError::at(ErrorCode::InstallFailed, path, error)),
+            Err(error) => Err(InstallError::io(ErrorCode::InstallFailed, path, error)),
         }
     }
 

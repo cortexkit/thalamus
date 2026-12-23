@@ -236,7 +236,7 @@ pub enum RenderPlan {
     AsWritten,
     /// Rendered from the plan last applied: its system text in the block holding the
     /// text Claude Code was launched with, and its plan notes (`render.rs`).
-    Render(Rendering),
+    Render(Box<Rendering>),
     /// The session's plan can't be read now; the reason says why. The request is refused
     /// with an error Claude Code retries after its backoff.
     Unavailable(String),
@@ -1319,7 +1319,8 @@ async fn serve(
         let mut media: Option<(media::Limits, Option<Rendered>)> = None;
         let sent = match plan {
             RenderPlan::AsWritten => request.body.clone(),
-            RenderPlan::Render(mut rendering) => {
+            RenderPlan::Render(rendering) => {
+                let mut rendering = *rendering;
                 handed = rendering.generation;
                 let compacts = state.sessions.compacts(&hosted.session_ref).await;
                 // A compacted session's account is chosen before its step, so the step can

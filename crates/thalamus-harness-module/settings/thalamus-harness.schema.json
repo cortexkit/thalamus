@@ -6,15 +6,15 @@
       "description": "Configure how CortexKit runs Antigravity sessions.",
       "properties": {
         "enabled": {
-          "default": false,
-          "description": "Run Antigravity when the deployment enables it.",
+          "default": true,
+          "description": "Run Antigravity when it is installed.",
           "title": "Run Antigravity",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-level": "expert"
+          "x-ck-level": "simple"
         }
       },
       "title": "Antigravity",
@@ -176,7 +176,7 @@
           }
         },
         "worker_server": {
-          "default": false,
+          "default": true,
           "description": "Use a separate OpenCode 2 server for new worker sessions.",
           "title": "Separate server for workers",
           "type": "boolean",
@@ -205,6 +205,7 @@
       "properties": {
         "declare": {
           "default": [
+            "antigravity",
             "claude_code",
             "opencode",
             "pi"

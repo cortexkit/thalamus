@@ -18,7 +18,7 @@ async fn install(rig: &Rig, params: &[u8]) -> Result<Value, crate::runner::Refus
     rig.reader
         .install_with(params, &test_paths(&dirs))
         .await
-        .map(|reply| serde_json::to_value(reply).unwrap())
+        .map(|reply| json!({"result": super::bare(serde_json::to_value(reply.result).unwrap())}))
 }
 
 async fn remove(rig: &Rig, params: &[u8]) -> Result<Value, crate::runner::Refusal> {
@@ -26,7 +26,7 @@ async fn remove(rig: &Rig, params: &[u8]) -> Result<Value, crate::runner::Refusa
     rig.reader
         .remove_with(params, &test_paths(&dirs))
         .await
-        .map(|reply| serde_json::to_value(reply).unwrap())
+        .map(|reply| json!({"result": super::bare(serde_json::to_value(reply.result).unwrap())}))
 }
 
 fn test_paths(dirs: &[PathBuf]) -> SearchPaths<'_> {
@@ -102,7 +102,7 @@ pub(super) fn signed_bundle(harnesses: Value) -> Vec<u8> {
     .unwrap()
 }
 
-pub(super) fn listed(version: &str, min_level: u32, artifacts: Value) -> Value {
+pub(crate) fn listed(version: &str, min_level: u32, artifacts: Value) -> Value {
     json!({"claude-code":{"default":version,"versions":[{
         "version":version,"label":"verified","min_level":min_level,"artifacts":artifacts
     }]}})
@@ -364,7 +364,7 @@ pub(crate) async fn receive(listener: &TcpListener) -> TcpStream {
     .unwrap()
 }
 
-async fn respond(mut stream: TcpStream, body: &[u8]) {
+pub(crate) async fn respond(mut stream: TcpStream, body: &[u8]) {
     stream
         .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes())
         .await
@@ -372,7 +372,7 @@ async fn respond(mut stream: TcpStream, body: &[u8]) {
     stream.write_all(body).await.unwrap();
 }
 
-fn archive(version: &str) -> Vec<u8> {
+pub(crate) fn archive(version: &str) -> Vec<u8> {
     let temp = tempfile::tempdir().unwrap();
     let executable = temp.path().join("probe");
     let output = Command::new("cc")

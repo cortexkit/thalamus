@@ -10,7 +10,7 @@ use crate::harness_versions::{
     valid_version_token, Harness as ListedHarness,
 };
 
-use super::{ErrorCode, Harness, InstallError, Result};
+use super::{ErrorCode, FailureCause, Harness, InstallError, Result};
 
 const DEADLINE: Duration = Duration::from_secs(20);
 const STDOUT_LIMIT: u64 = 65_536;
@@ -236,7 +236,7 @@ fn process_error(why: std::io::Error) -> InstallError {
 }
 
 fn failed(reason: impl Into<String>) -> InstallError {
-    InstallError::new(ErrorCode::InstallFailed, reason)
+    InstallError::new(ErrorCode::InstallFailed, reason).because(FailureCause::DoesntStart)
 }
 
 #[cfg(all(test, target_os = "linux"))]

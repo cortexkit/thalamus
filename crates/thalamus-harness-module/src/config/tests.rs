@@ -150,6 +150,9 @@ fn installed_hosts_use_defaults_without_creating_a_user_file() {
     assert!(!dir.path().join("user.jsonc").exists());
     let vacant = resolve(&json!({"format":2}), Settings::default());
     assert!(vacant.opencode2.is_none() && vacant.pi.is_none() && vacant.claude_code.is_none());
+    // Claude Code needs no section: its program is looked for on this computer. A section
+    // wins, and the setting switches off both.
+    assert!(vacant.finds_claude_code && !config.finds_claude_code);
     let mut settings = Settings::default();
     settings.opencode2.enabled = false;
     settings.pi.enabled = false;
@@ -158,6 +161,9 @@ fn installed_hosts_use_defaults_without_creating_a_user_file() {
     assert!(
         disabled.opencode2.is_none() && disabled.pi.is_none() && disabled.claude_code.is_none()
     );
+    let mut settings = Settings::default();
+    settings.claude_code.enabled = false;
+    assert!(!resolve(&json!({"format":2}), settings).hosts_claude_code());
 }
 
 #[test]
@@ -166,17 +172,23 @@ fn antigravity_requires_both_configuration_switches_and_an_accepted_release() {
     let mut card = json!({"format":2,"antigravity":{
         "enabled":true,"version":"1.5.29","executable":exe,
     }});
-    assert!(resolve(&card, Settings::default()).antigravity.is_none());
-    let settings = crate::settings::parse(r#"{"antigravity":{"enabled":true}}"#).unwrap();
+    let off = crate::settings::parse(r#"{"antigravity":{"enabled":false}}"#).unwrap();
+    assert!(!resolve(&card, off.clone()).hosts_antigravity());
+    // Without a section the program is looked for on this computer.
+    let vacant = json!({"format":2});
+    assert!(resolve(&vacant, Settings::default()).finds_antigravity);
+    assert!(!resolve(&vacant, off).hosts_antigravity());
+    let settings = Settings::default();
     for version in ["1.5.29", "1.5.32", "1.6.1"] {
         card["antigravity"]["version"] = json!(version);
         let launch = resolve(&card, settings.clone()).antigravity.unwrap();
         assert_eq!(launch.executable, exe);
         assert_eq!(launch.version, version);
         assert!(launch.gateway);
+        assert!(!resolve(&card, settings.clone()).finds_antigravity);
     }
     card["antigravity"]["enabled"] = json!(false);
-    assert!(resolve(&card, settings).antigravity.is_none());
+    assert!(!resolve(&card, settings).hosts_antigravity());
     card["antigravity"]["version"] = json!("1.5.30");
     assert_eq!(
         Deployment::parse(card.to_string().as_bytes())

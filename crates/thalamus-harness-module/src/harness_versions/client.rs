@@ -6,7 +6,10 @@ use std::{
 use cortexkit_trust::VerifiedKeyList;
 use jiff::Timestamp;
 use rand::Rng;
-use tokio::{sync::oneshot, task, time};
+use tokio::{
+    sync::{oneshot, watch},
+    task, time,
+};
 
 use super::ListState;
 
@@ -23,6 +26,7 @@ type Context = dyn Fn() -> (Option<Arc<VerifiedKeyList>>, Timestamp) + Send + Sy
 struct Shared {
     state: RwLock<ListState>,
     context: Box<Context>,
+    accepted: watch::Sender<()>,
 }
 
 /// A local list reader with optional background refresh. Construction never starts a fetch.
@@ -48,6 +52,7 @@ impl ListClient {
             shared: Arc::new(Shared {
                 state: RwLock::new(state),
                 context: Box::new(context),
+                accepted: watch::Sender::new(()),
             }),
             worker: None,
         }
@@ -61,6 +66,17 @@ impl ListClient {
         let state = self.shared.state.read().expect("list state lock poisoned");
         let (trust, now) = (self.shared.context)();
         read(&state, trust.as_deref(), now)
+    }
+
+    /// Wakes when a refresh stored a newer list, whose labels can differ.
+    pub(crate) fn accepted(&self) -> watch::Receiver<()> {
+        self.shared.accepted.subscribe()
+    }
+
+    /// Wake [`Self::accepted`]'s listeners as a refresh does.
+    #[cfg(test)]
+    pub(crate) fn announce(&self) {
+        self.shared.accepted.send_replace(());
     }
 
     /// On a Tokio runtime with I/O and timers enabled, start an immediate refresh followed by
@@ -154,6 +170,8 @@ impl Shared {
                 state
                     .accept(&bytes, trust.as_deref(), now)
                     .map_err(|why| why.to_string())?;
+                drop(state);
+                self.accepted.send_replace(());
             }
             Reply::NotModified => {
                 let state = self.state.read().expect("list state lock poisoned");

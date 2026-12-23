@@ -8,7 +8,7 @@ use crate::{
     harness_ops::tests::until,
 };
 
-const VECTORS: &str = "test-vectors/thalamus-harness-install-v1";
+const VECTORS: &str = "test-vectors/thalamus-harness-install-v1.1";
 const OUTPUT: &str = "THALAMUS_HARNESS_INSTALL_VECTOR_OUTPUT";
 const STATUS: &str = "harness.status";
 const INSTALL: &str = "harness.install";
@@ -131,7 +131,9 @@ fn list(url: &str) -> Value {
     ))
     .unwrap();
     let mut harnesses = document["harnesses"].clone();
-    harnesses["claude-code"]["versions"][0]["artifacts"]["linux-x64"]["url"] = json!(url);
+    let artifact = &mut harnesses["claude-code"]["versions"][0]["artifacts"]["linux-x64"];
+    artifact["url"] = json!(url);
+    artifact["bytes"] = json!(4);
     harnesses
 }
 
@@ -146,6 +148,20 @@ async fn record_explicit_paths(capture: &mut Capture, daemon: &Daemon) {
     let rows = absent["result"]["harnesses"].as_array().unwrap();
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|row| row["state"] == "not_installed"));
+    assert_eq!(rows[0]["download_bytes"], 4);
+    assert!(rows[1..]
+        .iter()
+        .all(|row| row.get("download_bytes").is_none()));
+    let sign_ins: Vec<_> = rows.iter().map(|row| row["sign_ins"].clone()).collect();
+    assert_eq!(
+        json!(sign_ins),
+        json!([
+            ["oauth:anthropic"],
+            ["antigravity:google"],
+            ["apikey:opencode-zen"],
+            []
+        ])
+    );
 
     let bad_probe = rig.script("explicit/bad-probe", "exit 4");
     let broken = rig.script("explicit/known-broken", "echo '2.1.9 (Claude Code)'");
@@ -160,6 +176,12 @@ async fn record_explicit_paths(capture: &mut Capture, daemon: &Daemon) {
         let row = &reply["result"]["harnesses"][0];
         assert_eq!(row["state"], state, "{name}: {row}");
         assert_eq!(row["source"], "config");
+        // A version the list calls broken did start, and isn't a failure.
+        let code = (state == "failed").then_some("doesnt_start");
+        assert_eq!(
+            row.get("reason_code"),
+            code.map(|code| json!(code)).as_ref()
+        );
     }
     let refused = wire
         .record(
@@ -302,6 +324,7 @@ async fn record_download(capture: &mut Capture, daemon: &Daemon) {
     assert_eq!(row["source"], "person");
     assert_eq!(row["label"], "known_broken");
     assert!(row["reason"].as_str().unwrap().contains("SHA-256"));
+    assert_eq!(row["reason_code"], "checksum_mismatch");
     assert_eq!(wire.status(capture, "download-failed-poll").await, failed);
 
     let retry = wire
@@ -329,6 +352,56 @@ async fn record_download(capture: &mut Capture, daemon: &Daemon) {
     assert_eq!(row["received_bytes"], 0);
     assert!(row.get("total_bytes").is_none());
     assert!(row["reason"].as_str().unwrap().contains("503"));
+    assert_eq!(row["reason_code"], "download_failed");
+
+    wire.record(
+        capture,
+        "download-too-long-start",
+        INSTALL,
+        claude(),
+        Outcome::Confirmed,
+    )
+    .await;
+    let mut pending = receive_download(&server).await;
+    pending
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+        .await
+        .unwrap();
+    until(|| matches!(job(), Some(JobState::Failed { .. }))).await;
+    let long = wire.status(capture, "download-too-long").await;
+    let row = &long["result"]["harnesses"][0];
+    assert_eq!(row["reason_code"], "checksum_mismatch");
+}
+
+/// One failed row for each cause the cases above don't meet.
+async fn record_failed_rows(capture: &mut Capture, daemon: &Daemon) {
+    let rig = Rig::for_wire_with_list(loopback_list());
+    let mut wire = Recorder::new(daemon, &rig).await;
+    // A test can't fill the disk under a job, so the job ends with the error a download
+    // onto a full device ended with.
+    let full = crate::harness_install::download_tests::disk_full().await;
+    rig.store().fail_job(CLAUDE, full);
+    let failed = wire.status(capture, "failed-disk-full").await;
+    assert_eq!(failed["result"]["harnesses"][0]["reason_code"], "disk_full");
+
+    for (case, code) in [
+        ("failed-unsafe-path", "unsafe_path"),
+        ("failed-internal", "internal"),
+    ] {
+        let rig = Rig::for_wire_with_list(loopback_list());
+        let entry = rig.seed_for_wire();
+        if code == "internal" {
+            fs::write(rig.path("harnesses/claude-code/.install-state.json"), "bad").unwrap();
+        } else {
+            fs::remove_file(&entry).unwrap();
+            symlink(rig.script("foreign/claude", "exit 4"), entry).unwrap();
+        }
+        let mut wire = Recorder::new(daemon, &rig).await;
+        let failed = wire.status(capture, case).await;
+        let row = &failed["result"]["harnesses"][0];
+        assert_eq!(row["state"], "failed", "{row}");
+        assert_eq!(row["reason_code"], code, "{row}");
+    }
 }
 
 async fn record_remove(capture: &mut Capture, daemon: &Daemon) {
@@ -394,6 +467,7 @@ async fn harness_management_install_vectors_match_recorded_wire_bodies() {
     record_explicit_paths(&mut capture, &daemon).await;
     record_refusals(&mut capture, &daemon).await;
     record_download(&mut capture, &daemon).await;
+    record_failed_rows(&mut capture, &daemon).await;
     record_remove(&mut capture, &daemon).await;
     capture.finish();
 }

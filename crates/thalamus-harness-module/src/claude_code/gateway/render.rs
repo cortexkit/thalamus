@@ -88,6 +88,9 @@ pub struct Rendering {
     /// Where `plan_text` was read from, as a refusal names it: the session file's prompt
     /// snapshot, or the launch's `--system-prompt-file` before Claude Code wrote one.
     pub plan_text_from: &'static str,
+    /// The version of the program the session's process runs, when the host knows it: the
+    /// request's billing line may name that one also when this build's list doesn't.
+    pub claude_version: Option<std::sync::Arc<str>>,
     /// The system text of the plan last applied, which the plan-text block carries.
     pub system: String,
     /// Definitions of the plan in effect. Membership and deferred-loading flags still
@@ -561,16 +564,19 @@ const BILLING_HEADER_TAIL: &str = "; cc_entrypoint=sdk-cli;";
 /// `--system-prompt-file`, before the file's text.
 const SDK_LINE: &str = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 
-/// Whether `text` is the billing line of a Claude Code version the module starts
-/// (`process::SUPPORTED_VERSIONS`): its fixed head, that version, a build tag of letters
-/// and digits, and its fixed tail. Each session's process passed the same list at start,
-/// so a line naming another version is a shape this gateway doesn't know.
-fn billing_header(text: &str) -> bool {
+/// Whether `text` is the billing line of a Claude Code version the module starts: its
+/// fixed head, that version, a build tag of letters and digits, and its fixed tail. The
+/// version is one this build knows (`process::SUPPORTED_VERSIONS`) or `launched`, the one
+/// the session's process was started as. A line naming any other is a shape this gateway
+/// doesn't know.
+fn billing_header(text: &str, launched: Option<&str>) -> bool {
     let Some(rest) = text.strip_prefix(BILLING_HEADER_HEAD) else {
         return false;
     };
     crate::claude_code::process::SUPPORTED_VERSIONS
         .iter()
+        .copied()
+        .chain(launched)
         .any(|version| {
             rest.strip_prefix(version)
                 .and_then(|rest| rest.strip_prefix('.'))
@@ -615,7 +621,9 @@ fn absent_plan_text(
         }
     }
     match (texts.as_slice(), items.last()) {
-        ([header, sdk], Some(last)) if billing_header(header) && sdk == SDK_LINE => {
+        ([header, sdk], Some(last))
+            if billing_header(header, rendering.claude_version.as_deref()) && sdk == SDK_LINE =>
+        {
             Ok(PlanBlock::Absent(last.clone()))
         }
         _ => Err(refused()),
@@ -1017,6 +1025,7 @@ mod tests {
         Rendering {
             plan_text: LAUNCH.to_owned(),
             plan_text_from: "the test",
+            claude_version: None,
             system: system.to_owned(),
             tools: Vec::new(),
             notes,
@@ -1083,9 +1092,10 @@ mod tests {
     fn billing_header_accepts_only_supported_versions_and_unchanged_shape() {
         for version in crate::claude_code::process::SUPPORTED_VERSIONS {
             for suffix in ["126", "aB09", "0", "longerSuffix123"] {
-                assert!(billing_header(&format!(
-                    "{BILLING_HEADER_HEAD}{version}.{suffix}{BILLING_HEADER_TAIL}"
-                )));
+                assert!(billing_header(
+                    &format!("{BILLING_HEADER_HEAD}{version}.{suffix}{BILLING_HEADER_TAIL}"),
+                    None
+                ));
             }
         }
         let head = format!(
@@ -1093,9 +1103,10 @@ mod tests {
             crate::claude_code::process::PINNED_VERSION
         );
         for suffix in ["", "a.b", "a-b", "a_b", "a b", "é", "126\n"] {
-            assert!(!billing_header(&format!(
-                "{head}{suffix}{BILLING_HEADER_TAIL}"
-            )));
+            assert!(!billing_header(
+                &format!("{head}{suffix}{BILLING_HEADER_TAIL}"),
+                None
+            ));
         }
         for refused in [
             format!("{BILLING_HEADER_HEAD}2.1.329.126{BILLING_HEADER_TAIL}"),
@@ -1108,16 +1119,29 @@ mod tests {
             head.replacen("cc_version=", "cc_version=0", 1) + "126" + BILLING_HEADER_TAIL,
             head.trim_end_matches('.').to_owned() + "126" + BILLING_HEADER_TAIL,
         ] {
-            assert!(!billing_header(&refused), "{refused}");
+            assert!(!billing_header(&refused, None), "{refused}");
         }
+    }
+
+    /// A copy the person updated can be newer than this build's list. Its own version is
+    /// taken then, and still no other.
+    #[test]
+    fn a_billing_line_may_name_the_version_the_process_was_started_as() {
+        let line = format!("{BILLING_HEADER_HEAD}2.9.1.126{BILLING_HEADER_TAIL}");
+        assert!(billing_header(&line, Some("2.9.1")));
+        assert!(!billing_header(&line, None));
+        assert!(!billing_header(&line, Some("2.9.2")));
     }
 
     #[test]
     fn billing_accepts_2_1_335_and_2_1_332() {
         for version in ["2.1.335", "2.1.332"] {
-            assert!(billing_header(&format!(
-                "x-anthropic-billing-header: cc_version={version}.d6a; cc_entrypoint=sdk-cli;"
-            )));
+            assert!(billing_header(
+                &format!(
+                    "x-anthropic-billing-header: cc_version={version}.d6a; cc_entrypoint=sdk-cli;"
+                ),
+                None
+            ));
         }
     }
 

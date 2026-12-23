@@ -60,6 +60,9 @@ LOCAL_ROLLBACK_PROBES = {
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_records_plain_feed",
+    # The host looks for its program: refused, installed from a loopback archive of the real
+    # program, then replaced by the person's own copy and removed.
+    "thalamus-harness-module antigravity::host::tests_real::installed::real_antigravity_chat_goes_on_once_it_is_installed_updated_and_removed",
     "thalamus-harness-module antigravity::host::tests_real::plain_feed::real_antigravity_takes_an_automatic_message_as_a_notice",
     "thalamus-harness-module antigravity::host::tests_real::cancelled_call::real_antigravity_goes_on_after_a_turn_stopped_during_a_call",
     "thalamus-harness-module antigravity::host::tests_real::steers::real_antigravity_a_steered_reminder_reads_as_its_modules_notice",
@@ -175,6 +178,9 @@ LOCAL_HOST_BINARY = {
     # served under google, and a google run selects it.
     "thalamus-harness-module runner::tests_opencode2_real::google_platform::real_opencode2_runs_google_models_on_claustrums_google_platform_provider",
     "thalamus-harness-module runner::tests_claude_code_real::whole_reply::real_claude_code_thinking_updates_indexes_the_whole_reply_once",
+    # The host looks for its program: refused, installed from a loopback archive of the real
+    # program, then replaced by the person's own copy and removed.
+    "thalamus-harness-module runner::tests_claude_code_real::installed::real_claude_code_chat_goes_on_once_it_is_installed_updated_and_removed",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_no_surface_refresh_changes_no_request_bytes",
     "thalamus-harness-module pi_head::open::tests::real_pi_no_surface_refresh_changes_no_request_bytes",
     "thalamus-harness-module pi_head::open::tests::release_compat::real_pi_reopens_each_release_journal_without_changing_request_bytes",

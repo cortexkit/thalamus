@@ -14,6 +14,9 @@ use thalamus_harness::files;
 
 use crate::private_fs;
 
+/// Where the trees are written, in the module's data folder.
+const FOLDER: &str = "host-plugins";
+
 struct EmbeddedFile {
     path: &'static str,
     bytes: &'static [u8],
@@ -56,13 +59,9 @@ impl RuntimeTree {
                 "expected an existing data directory without symlinks",
             ));
         }
-        let plugins = data.join("harnesses").join("plugins");
-        // The holder's digest has a label, but ':' is not a Windows filename character.
-        let name = self
-            .content_digest()
-            .strip_prefix("sha256:")
-            .expect("SHA-256 digest");
-        let destination = plugins.join(name);
+        let plugins = data.join(FOLDER);
+        let name = self.folder_name();
+        let destination = plugins.join(&name);
         let manifest = self.manifest();
         if verify(&destination, manifest)? {
             return Ok(destination);
@@ -103,6 +102,53 @@ impl RuntimeTree {
             &destination,
             "runtime tree failed verification after extraction",
         ))
+    }
+}
+
+impl RuntimeTree {
+    fn name(self) -> &'static str {
+        match self {
+            Self::OpenCode2 => "opencode2",
+            Self::Pi => "pi",
+            Self::ClaudeCode => "claude-code",
+        }
+    }
+
+    /// The tree's folder: its name, then enough of the digest to tell two builds apart.
+    /// The files are checked against the whole digest's content either way.
+    fn folder_name(self) -> String {
+        // The holder's digest has a label, but ':' is not a Windows filename character.
+        let digest = self
+            .content_digest()
+            .strip_prefix("sha256:")
+            .expect("SHA-256 digest");
+        format!("{}-{}", self.name(), &digest[..12])
+    }
+
+    /// Delete the folders other builds wrote for this tree. Call it only while no process
+    /// can still be reading one of them.
+    pub fn remove_others(self, data: &Path) -> io::Result<()> {
+        let plugins = data.join(FOLDER);
+        if !private_fs::directory_chain(&plugins)? {
+            return Ok(());
+        }
+        let current = self.folder_name();
+        let prefix = format!("{}-", self.name());
+        for entry in fs::read_dir(&plugins)? {
+            let entry = entry?;
+            let other = entry.file_name().to_str().is_some_and(|name| {
+                let name = name.strip_suffix(".partial").unwrap_or(name);
+                // Only names this module gives its folders: exactly the prefix and digest.
+                name != current
+                    && name.strip_prefix(&prefix).is_some_and(|digest| {
+                        digest.len() == 12 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+            });
+            if other && entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        files::sync_dir(&plugins)
     }
 }
 
@@ -353,9 +399,10 @@ mod tests {
     }
 
     fn paths(data: &Path, tree: RuntimeTree) -> (PathBuf, PathBuf) {
-        let plugins = data.join("harnesses/plugins");
-        let name = tree.content_digest().strip_prefix("sha256:").unwrap();
-        (plugins.join(name), plugins.join(format!("{name}.partial")))
+        let plugins = data.join("host-plugins");
+        let digest = tree.content_digest().strip_prefix("sha256:").unwrap();
+        let name = format!("{}-{}", tree.name(), &digest[..12]);
+        (plugins.join(&name), plugins.join(format!("{name}.partial")))
     }
 
     fn inventory(dir: &Path) -> BTreeMap<String, String> {
@@ -583,15 +630,7 @@ print(json.dumps({
     fn unsafe_runtime_paths_are_refused_before_any_file_is_written() {
         use std::os::unix::fs::symlink;
 
-        for component in [
-            "harnesses",
-            "plugins",
-            "tree",
-            "partial",
-            "vendor",
-            "wasm",
-            "lock",
-        ] {
+        for component in ["plugins", "tree", "partial", "vendor", "wasm", "lock"] {
             let data = data();
             let outside = tempfile::tempdir().unwrap();
             let sentinel = outside.path().join("keep");
@@ -600,7 +639,6 @@ print(json.dumps({
             let (dest, partial) = paths(data.path(), tree);
             let plugins = dest.parent().unwrap();
             let bad = match component {
-                "harnesses" => data.path().join("harnesses"),
                 "plugins" => plugins.to_owned(),
                 "tree" => dest.clone(),
                 "partial" => partial.clone(),

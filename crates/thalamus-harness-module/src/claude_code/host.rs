@@ -61,6 +61,7 @@ use session_keys::SessionKeys;
 mod mid_run;
 mod prompt;
 use prompt::Prompt;
+mod program;
 mod result_cuts;
 mod resume_merges;
 mod run_start;
@@ -799,6 +800,8 @@ struct LaunchedPlan {
     /// The tool definitions the launch was made for: the MCP server lists them while the
     /// plan they belong to is in effect, and Claude Code lists them only when it starts.
     tools: Value,
+    /// The version of the program started, which its requests name.
+    version: Arc<str>,
 }
 
 impl Session {
@@ -867,7 +870,7 @@ pub struct ClaudeCodeHost {
     managed_settings_path: Mutex<Option<PathBuf>>,
     #[cfg(all(test, feature = "test-support"))]
     direct_model_standin: AtomicBool,
-    config: super::Config,
+    source: program::Source,
     folder: PathBuf,
     /// The sessions declared to Astrocyte, in `roots.json` in [`Self::folder`].
     billing: super::billing::Billing,
@@ -895,20 +898,12 @@ pub struct ClaudeCodeHost {
 }
 
 impl ClaudeCodeHost {
-    /// During rollback the executable can differ from the deployment label.
-    /// Before 2.1.354 both 5.6 models silently turn medium into high and
-    /// advertise only a quarter of the output budget.
+    /// The models the program can't serve as they are asked for. A program that can't be
+    /// asked may be an old one, so they are left out then too.
     pub(crate) async fn excluded_models(&self) -> Vec<String> {
-        let supported = self.checked_version().await.is_ok_and(|version| {
-            version
-                .strip_prefix("2.1.")
-                .and_then(|v| v.parse::<u32>().ok())
-                .is_some_and(|patch| patch >= 354)
-        });
-        if supported {
-            Vec::new()
-        } else {
-            super::EFFORT_56_MODELS.map(String::from).to_vec()
+        match self.version_now().await {
+            Ok(version) => program::excluded_by(&version),
+            Err(_) => super::EFFORT_56_MODELS.map(String::from).to_vec(),
         }
     }
 
@@ -922,22 +917,23 @@ impl ClaudeCodeHost {
             .expect("Claude Code's folder is under the module data root")
     }
 
-    pub(crate) async fn move_version(&self) -> Result<String, String> {
-        self.check_managed_settings()?;
-        if let Some(problem) = self.config.plugin_problem() {
-            return Err(problem);
-        }
-        process::move_version(&self.config.executable, &self.folder.join("version-check")).await
+    /// A host keeping its sessions' private folders under `<root>/claude-code`.
+    /// It runs the program and plugin `config` names.
+    pub fn new(ledger: SharedLedger, config: super::Config, root: &std::path::Path) -> Arc<Self> {
+        Self::with_source(ledger, program::Source::Configured(config), root)
     }
 
-    /// A host keeping its sessions' private folders under `<root>/claude-code`.
-    pub fn new(ledger: SharedLedger, config: super::Config, root: &std::path::Path) -> Arc<Self> {
+    fn with_source(
+        ledger: SharedLedger,
+        source: program::Source,
+        root: &std::path::Path,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             #[cfg(test)]
             managed_settings_path: Mutex::new(None),
             #[cfg(all(test, feature = "test-support"))]
             direct_model_standin: AtomicBool::new(false),
-            config,
+            source,
             folder: root.join("claude-code"),
             billing: super::billing::Billing::new(&root.join("claude-code")),
             health: OnceLock::new(),
@@ -3281,9 +3277,10 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         tracing::info!(target: "claude_code", session = %session_ref, run_start,
             whole_us = begun.elapsed().as_micros(), checks_us, run_start_us, sends_us,
             answers_us, surface_us, notes_us, journal_us, tools_us, "gateway plan");
-        RenderPlan::Render(Rendering {
+        RenderPlan::Render(Box::new(Rendering {
             plan_text,
             plan_text_from,
+            claude_version: Some(launched.version),
             system: surface["system_text"]
                 .as_str()
                 .unwrap_or_default()
@@ -3308,7 +3305,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .flatten()
                 .and_then(|cache| cache.ttl),
             account: None,
-        })
+        }))
     }
 
     /// A request that can't be rendered was held: its turn is stopped, so Claude Code
@@ -4450,9 +4447,16 @@ impl Host for ClaudeCodeHost {
         }
     }
 
+    fn program_refusal<'a>(
+        &'a self,
+        key: Option<&'a str>,
+    ) -> Option<crate::runner::program_refusal::ProgramCheck<'a>> {
+        self.program_check(key)
+    }
+
     /// Register the session; its process starts with its first delivery, so a head
     /// started with `harness.host_start` stays idle, with no process, until its first
-    /// send. A session the host never ran is checked against the pinned Claude Code
+    /// send. A session the host never ran has its Claude Code checked
     /// first, so a wrong one is refused at admission; a relaunch (after a module restart)
     /// never fails on the process, which starts, or is refused, when the next send needs
     /// it. Without the module's mod no session is taken, since Claude Code's own context
@@ -4465,7 +4469,7 @@ impl Host for ClaudeCodeHost {
     ) -> Result<Launched, Value> {
         self.check_managed_settings()
             .map_err(|why| refusal("host_policy_refused", why))?;
-        if let Some(problem) = self.config.plugin_problem() {
+        if let Some(problem) = self.plugin_problem() {
             return Err(LaunchPrerequisite::Configuration.refusal(problem));
         }
         let id = match &launch.native_id {
@@ -4481,9 +4485,7 @@ impl Host for ClaudeCodeHost {
         let folder = self.folder.join("sessions").join(id.to_string());
         let created = !folder.exists();
         if created {
-            self.checked_version()
-                .await
-                .map_err(|error| LaunchPrerequisite::Version.refusal(error))?;
+            self.check_new_session_program().await?;
         }
         process::prepare_folder(&folder)
             .map_err(|error| LaunchPrerequisite::Configuration.refusal(error))?;

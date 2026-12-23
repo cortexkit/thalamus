@@ -34,6 +34,17 @@ impl Harness {
         }
     }
 
+    /// The vault id prefixes of the sign-ins that need this harness, so an app can tell
+    /// which sign-in an install belongs to. Empty when no sign-in needs it.
+    pub fn sign_ins(self) -> &'static [&'static str] {
+        match self {
+            Self::ClaudeCode => &["oauth:anthropic"],
+            Self::Antigravity => &["antigravity:google"],
+            Self::OpenCode => &["apikey:opencode-zen"],
+            Self::Pi => &[],
+        }
+    }
+
     fn managed(self) -> bool {
         matches!(self, Self::ClaudeCode | Self::Antigravity)
     }

@@ -141,8 +141,7 @@ settings_object!(Payer {
 });
 settings_object!(OpenCode {
     enabled: bool = true => |value| level(boolean(value, "Run OpenCode 2", "Run OpenCode 2 when it is installed."), "simple"),
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    worker_server: bool = false => |value| level(boolean(
+    worker_server: bool = true => |value| level(boolean(
         value,
         "Separate server for workers",
         "Use a separate OpenCode 2 server for new worker sessions.",
@@ -180,7 +179,7 @@ settings_object!(ClaudeCode {
 });
 
 settings_object!(Antigravity {
-    enabled: bool = false => |value| level(boolean(value, "Run Antigravity", "Run Antigravity when the deployment enables it."), "expert"),
+    enabled: bool = true => |value| level(boolean(value, "Run Antigravity", "Run Antigravity when it is installed."), "simple"),
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,7 +192,7 @@ pub(crate) enum PayerHost {
 }
 
 impl PayerHost {
-    const DEFAULT: [Self; 3] = [Self::ClaudeCode, Self::Opencode, Self::Pi];
+    const DEFAULT: [Self; 4] = Self::ALL;
     const ALL: [Self; 4] = [
         Self::Antigravity,
         Self::ClaudeCode,
@@ -390,17 +389,16 @@ pub(crate) fn parse_declared(text: &str) -> Result<(Value, Settings), Problem> {
 pub(crate) fn from_effective(value: &Value) -> Result<Settings, Problem> {
     validate(value)?;
     let mut view = value.clone();
-    // The daemon writes this default explicitly, but settings serialization omits it
-    // so a view approved before this field existed still round-trips.
+    // A view approved before this setting existed gets its default.
     if let Some(opencode2) = view.get_mut("opencode2").and_then(Value::as_object_mut) {
-        if opencode2.get("worker_server") == Some(&Value::Bool(false)) {
-            opencode2.remove("worker_server");
-        }
+        opencode2
+            .entry("worker_server")
+            .or_insert_with(|| json!(OpenCode::default().worker_server));
     }
     if let Some(view) = view.as_object_mut() {
         // An older approved view cannot enable a host it did not describe.
         view.entry("antigravity")
-            .or_insert_with(|| json!(Antigravity::default()));
+            .or_insert_with(|| json!(Antigravity { enabled: false }));
     }
     let settings = serde_json::from_value(view.clone())
         .map_err(|_| Problem::new("", "invalid effective settings"))?;

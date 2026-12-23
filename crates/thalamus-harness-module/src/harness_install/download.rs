@@ -11,7 +11,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-use super::{ErrorCode, InstallError, Result};
+use super::{ErrorCode, FailureCause, InstallError, Result};
 
 const HEADERS: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(60);
@@ -65,6 +65,8 @@ pub(super) async fn verified(
     uri: Uri,
     file: File,
     sha256: &str,
+    // The size the signed list names, when it names one.
+    size: Option<u64>,
     mut report: impl FnMut(DownloadProgress),
 ) -> Result<File> {
     let start = Instant::now();
@@ -126,6 +128,10 @@ pub(super) async fn verified(
     if progress.total_bytes.is_some() {
         report(progress);
     }
+    let too_long = |length: u64| size.is_some_and(|size| length > size);
+    if progress.total_bytes.is_some_and(too_long) {
+        return Err(longer_than_listed());
+    }
     let mut file = tokio::fs::File::from_std(file);
     let mut digest = Sha256::new();
     let mut body = response.into_body();
@@ -152,17 +158,22 @@ pub(super) async fn verified(
         idle = Instant::now() + IDLE;
         progress.received_bytes += bytes.len() as u64;
         report(progress);
+        // Refused before it is written, so a wrong or endless body can't fill the disk.
+        if too_long(progress.received_bytes) {
+            return Err(longer_than_listed());
+        }
         digest.update(&bytes);
         timeout_at(total, file.write_all(&bytes))
             .await
             .map_err(|_| total_deadline())?
-            .map_err(|why| failed(format!("cannot spool artifact: {why}")))?;
+            .map_err(|why| spool_failed("spool", why))?;
     }
 
     if !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(sha256) {
-        return Err(failed(
-            "downloaded artifact SHA-256 does not match the list",
-        ));
+        return Err(
+            failed("downloaded artifact SHA-256 does not match the list")
+                .because(FailureCause::ChecksumMismatch),
+        );
     }
     timeout_at(total, async {
         file.flush().await?;
@@ -170,7 +181,7 @@ pub(super) async fn verified(
     })
     .await
     .map_err(|_| total_deadline())?
-    .map_err(|why| failed(format!("cannot rewind artifact: {why}")))?;
+    .map_err(|why| spool_failed("rewind", why))?;
     if Instant::now() >= total {
         return Err(total_deadline());
     }
@@ -189,6 +200,16 @@ fn body_deadline(idle: Instant, total: Instant) -> InstallError {
     }
 }
 
+fn longer_than_listed() -> InstallError {
+    failed("artifact body is longer than the size in the list")
+        .because(FailureCause::ChecksumMismatch)
+}
+
+fn spool_failed(action: &str, why: std::io::Error) -> InstallError {
+    let cause = FailureCause::of_io(&why, FailureCause::Internal);
+    failed(format!("cannot {action} artifact: {why}")).because(cause)
+}
+
 fn failed(reason: impl Into<String>) -> InstallError {
-    InstallError::new(ErrorCode::InstallFailed, reason)
+    InstallError::new(ErrorCode::InstallFailed, reason).because(FailureCause::DownloadFailed)
 }

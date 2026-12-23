@@ -8,11 +8,15 @@ use std::{
 
 use tokio::{sync::watch, time::Instant};
 
-use crate::{harness_install, harness_versions::Harness};
+use crate::{
+    harness_discovery::Unusable,
+    harness_install::{self, FailureCause},
+    harness_versions::Harness,
+};
 
 const FAILURE_TTL: Duration = Duration::from_secs(60);
 
-type ProbeResult = Result<String, String>;
+type ProbeResult = Result<String, Unusable>;
 
 #[derive(Default)]
 pub(super) struct Probes {
@@ -33,7 +37,7 @@ struct Stamp {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     volume: u64,
     file: u64,
     size: u64,
@@ -43,9 +47,9 @@ struct FileStamp {
 }
 
 impl Location {
-    fn stamp(&self) -> Result<Stamp, String> {
-        fn read(path: &Path) -> Result<FileStamp, String> {
-            FileStamp::read(path).map_err(|why| format!("{}: {why}", path.display()))
+    fn stamp(&self) -> Result<Stamp, Unusable> {
+        fn read(path: &Path) -> Result<FileStamp, Unusable> {
+            FileStamp::read(path).map_err(|why| doesnt_start(format!("{}: {why}", path.display())))
         }
         Ok(Stamp {
             entry: read(&self.entry)?,
@@ -55,7 +59,7 @@ impl Location {
 }
 
 impl FileStamp {
-    fn read(path: &Path) -> io::Result<Self> {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         let metadata = fs::metadata(path)?;
         #[cfg(unix)]
@@ -88,6 +92,15 @@ impl FileStamp {
     }
 }
 
+/// Which earlier probe of the same, unchanged file answers this one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reuse {
+    Finished,
+    /// Only one still running. A launch asks again: a wrapper script can start another
+    /// version without changing itself.
+    Running,
+}
+
 struct Slot {
     stamp: Stamp,
     result: watch::Receiver<Option<(ProbeResult, Instant)>>,
@@ -99,6 +112,7 @@ impl Probes {
         harness: Harness,
         path: &Path,
         node: Option<&Path>,
+        reuse: Reuse,
     ) -> ProbeResult {
         let location = Location {
             entry: path.into(),
@@ -117,7 +131,7 @@ impl Probes {
                 .expect("status probe lock poisoned");
             if let Some(slot) = slots
                 .get(&location)
-                .filter(|slot| slot.stamp == stamp && slot.reusable())
+                .filter(|slot| slot.stamp == stamp && slot.reusable(reuse))
             {
                 slot.result.clone()
             } else {
@@ -130,10 +144,10 @@ impl Probes {
                     let result = if found.stamp().is_ok_and(|after| after == expected) {
                         result
                     } else {
-                        Err(format!(
+                        Err(doesnt_start(format!(
                             "{} changed during the version probe",
                             found.entry.display()
-                        ))
+                        )))
                     };
                     send.send_replace(Some((result, Instant::now())));
                 });
@@ -147,10 +161,12 @@ impl Probes {
                 result
             }
         };
-        let completed = result
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| "version probe stopped without a result".to_owned())?;
+        let completed = result.wait_for(Option::is_some).await.map_err(|_| {
+            Unusable::new(
+                FailureCause::Internal,
+                "version probe stopped without a result",
+            )
+        })?;
         completed
             .as_ref()
             .expect("probe published a result")
@@ -160,9 +176,10 @@ impl Probes {
 }
 
 impl Slot {
-    fn reusable(&self) -> bool {
+    fn reusable(&self, reuse: Reuse) -> bool {
         match self.result.borrow().as_ref() {
             None => self.result.has_changed().is_ok(),
+            Some(_) if reuse == Reuse::Running => false,
             Some((Ok(_), _)) => true,
             Some((Err(_), completed)) => completed.elapsed() < FAILURE_TTL,
         }
@@ -170,9 +187,17 @@ impl Slot {
 }
 
 async fn run(harness: Harness, path: &Path, node: Option<&Path>) -> ProbeResult {
-    let scratch = tempfile::tempdir()
-        .map_err(|why| format!("version probe needs a private folder: {why}"))?;
+    let scratch = tempfile::tempdir().map_err(|why| {
+        Unusable::new(
+            FailureCause::of_io(&why, FailureCause::Internal),
+            format!("version probe needs a private folder: {why}"),
+        )
+    })?;
     harness_install::reported(harness, path, scratch.path(), node)
         .await
-        .map_err(|why| why.reason)
+        .map_err(Unusable::from)
+}
+
+fn doesnt_start(reason: String) -> Unusable {
+    Unusable::new(FailureCause::DoesntStart, reason)
 }

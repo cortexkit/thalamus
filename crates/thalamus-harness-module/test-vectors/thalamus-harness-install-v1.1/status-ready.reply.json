@@ -1,0 +1,43 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "harness": "claude-code",
+        "label": "not_verified_yet",
+        "path": "/fixture/harnesses/claude-code/2.1.8/package/claude",
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "source": "thalamus",
+        "state": "ready",
+        "update_available": true,
+        "version": "2.1.8"
+      },
+      {
+        "harness": "antigravity",
+        "label": "verified",
+        "path": "/fixture/bin/agy.exe",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "source": "person",
+        "state": "ready",
+        "update_available": false,
+        "version": "1.5.29"
+      },
+      {
+        "harness": "opencode",
+        "sign_ins": [
+          "apikey:opencode-zen"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "sign_ins": [],
+        "source": "config",
+        "state": "ready"
+      }
+    ]
+  }
+}

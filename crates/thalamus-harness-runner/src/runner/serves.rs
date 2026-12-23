@@ -162,23 +162,48 @@ impl State {
         }))
     }
 
-    pub fn watch_vault<F, Fut>(
+    /// Keep Claude Code's list up to date. `excluded` answers the models its program can't
+    /// serve, or `None` while no program can run; the list is empty then, so routing never
+    /// picks a harness that isn't installed. `program` wakes when that may have changed.
+    pub fn watch_vault<T, F, Fut>(
         self: &Arc<Self>,
         resolver: Arc<dyn CredentialResolver>,
+        mut program: watch::Receiver<T>,
         excluded: F,
     ) -> RefreshTask
     where
+        T: Send + Sync + 'static,
         F: Fn() -> Fut + Send + 'static,
-        Fut: Future<Output = Vec<String>> + Send,
+        Fut: Future<Output = Option<Vec<String>>> + Send,
     {
         let state = self.clone();
         RefreshTask(tokio::spawn(async move {
+            let harness = crate::runner::host::CLAUDE_CODE;
             let mut refresh = interval(Duration::from_secs(5 * 60));
+            let mut absent = false;
             loop {
-                refresh.tick().await;
-                state
-                    .refresh_vault(resolver.as_ref(), excluded().await)
-                    .await;
+                tokio::select! {
+                    _ = refresh.tick() => {}
+                    () = woken(&mut program) => {}
+                }
+                program.borrow_and_update();
+                let Some(excluded) = excluded().await else {
+                    state.replace(harness, Some(vec![]));
+                    absent = true;
+                    continue;
+                };
+                // What Claude Code serves with no gateway account doesn't depend on the
+                // vault, which can take seconds to answer or not answer at all.
+                if std::mem::take(&mut absent) {
+                    if let Some(list) = claude_code_list(vec![]) {
+                        state.replace(harness, Some(excepting(list, &excluded)));
+                    }
+                }
+                tokio::select! {
+                    () = state.refresh_vault(resolver.as_ref(), excluded) => {}
+                    // The answer would describe a program that may be gone.
+                    () = woken(&mut program) => refresh.reset_immediately(),
+                }
             }
         }))
     }
@@ -186,13 +211,11 @@ impl State {
     async fn refresh_vault(&self, resolver: &dyn CredentialResolver, excluded: Vec<String>) {
         match tokio::time::timeout(Duration::from_secs(5), resolver.list_scoped()).await {
             Ok(Ok(listing)) => {
-                if let Some(mut list) = claude_code_list(listing.credentials) {
-                    if !excluded.is_empty() {
-                        for entry in &mut list {
-                            entry.except = Some(excluded.clone());
-                        }
-                    }
-                    self.replace(crate::runner::host::CLAUDE_CODE, Some(list));
+                if let Some(list) = claude_code_list(listing.credentials) {
+                    self.replace(
+                        crate::runner::host::CLAUDE_CODE,
+                        Some(excepting(list, &excluded)),
+                    );
                 } else {
                     tracing::warn!("Claude Code's provider roster exceeds the serves limit");
                 }
@@ -203,6 +226,22 @@ impl State {
             Err(_) => tracing::warn!("refreshing Claude Code's provider roster timed out"),
         }
     }
+}
+
+/// The next change; never, once nothing can change any more.
+async fn woken<T>(program: &mut watch::Receiver<T>) {
+    if program.changed().await.is_err() {
+        std::future::pending().await
+    }
+}
+
+fn excepting(mut list: Vec<ServesEntry>, excluded: &[String]) -> Vec<ServesEntry> {
+    if !excluded.is_empty() {
+        for entry in &mut list {
+            entry.except = Some(excluded.to_vec());
+        }
+    }
+    list
 }
 
 pub struct RefreshTask(tokio::task::JoinHandle<()>);

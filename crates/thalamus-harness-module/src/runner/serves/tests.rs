@@ -548,7 +548,9 @@ async fn serves_vault_refreshes_every_five_minutes_and_keeps_the_last_good_list(
     let state = Arc::new(State::new(|harness| harness == "claude-code"));
     let vault = Arc::new(Vault::default());
     let (version, installed) = watch::channel(Vec::<String>::new());
-    let _task = state.watch_vault(vault.clone(), move || ready(installed.borrow().clone()));
+    let _task = state.watch_vault(vault.clone(), watch::channel(()).1, move || {
+        ready(Some(installed.borrow().clone()))
+    });
     tokio::task::yield_now().await;
     let snapshot = || to_value(&*state.0.lock().unwrap()).unwrap();
     let initial = snapshot();

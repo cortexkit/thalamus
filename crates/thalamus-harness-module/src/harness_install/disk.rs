@@ -59,7 +59,7 @@ impl Record {
         for directory in directories.iter().rev() {
             check_tree_directories(path, directory)?;
             files::sync_dir(directory)
-                .map_err(|error| InstallError::at(ErrorCode::InstallFailed, directory, error))?;
+                .map_err(|error| InstallError::io(ErrorCode::InstallFailed, directory, error))?;
         }
         if !inventory.contains_key(&artifact.entry) {
             return Err(InstallError::at(
@@ -197,10 +197,10 @@ impl<'a> Layout<'a> {
             if directory_metadata(path)?.is_none() {
                 match private_fs::create_dir(path) {
                     Ok(()) => files::sync_dir(path.parent().expect("managed path has a parent"))
-                        .map_err(|error| InstallError::at(ErrorCode::InstallFailed, path, error))?,
+                        .map_err(|error| InstallError::io(ErrorCode::InstallFailed, path, error))?,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
                     Err(error) => {
-                        return Err(InstallError::at(ErrorCode::InstallFailed, path, error))
+                        return Err(InstallError::io(ErrorCode::InstallFailed, path, error))
                     }
                 }
                 if directory_metadata(path)?.is_none() {
@@ -256,10 +256,9 @@ impl<'a> Layout<'a> {
                 "install directory disappeared",
             )
         })?;
-        let failed = |error| InstallError::at(ErrorCode::InstallFailed, &path, error);
+        let failed = |error| InstallError::io(ErrorCode::InstallFailed, &path, error);
         let mut staged = private_fs::temp_file_in(&self.harness).map_err(failed)?;
-        serde_json::to_writer(&mut staged, state)
-            .map_err(|error| InstallError::at(ErrorCode::InstallFailed, &path, error))?;
+        serde_json::to_writer(&mut staged, state).map_err(|error| failed(error.into()))?;
         staged.write_all(b"\n").map_err(failed)?;
         staged.as_file().sync_all().map_err(failed)?;
         if self.chain()? != Some(parent) {
@@ -433,7 +432,7 @@ impl<'a> Layout<'a> {
         if self.child_id(name)? == Some(identity) {
             fs::remove_dir_all(&path)
                 .and_then(|()| files::sync_dir(&self.harness))
-                .map_err(|error| InstallError::at(ErrorCode::InstallFailed, &path, error))?;
+                .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &path, error))?;
         }
         Ok(())
     }
@@ -447,7 +446,7 @@ impl<'a> Layout<'a> {
             ));
         }
         files::sync_dir(&self.harness)
-            .map_err(|error| InstallError::at(ErrorCode::InstallFailed, &self.harness, error))
+            .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &self.harness, error))
     }
 }
 
@@ -631,7 +630,7 @@ fn hash(root: &Path, files: &Files, sync: bool) -> Result<Inventory> {
         // Windows refuses to flush a handle that was opened for reading.
         if sync && cfg!(unix) {
             file.sync_all()
-                .map_err(|error| InstallError::at(ErrorCode::InstallFailed, &path, error))?;
+                .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &path, error))?;
         }
         inventory.insert(
             name.clone(),

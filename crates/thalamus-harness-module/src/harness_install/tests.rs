@@ -102,6 +102,7 @@ fn target_with_digest(version: &str, digest_pair: &str) -> InstallTarget {
             kind: "tgz".into(),
             entry: ENTRY.into(),
             sha256: digest_pair.repeat(32),
+            bytes: None,
         },
     })
 }

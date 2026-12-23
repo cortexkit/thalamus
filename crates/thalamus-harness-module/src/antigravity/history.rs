@@ -6,6 +6,7 @@
 //! They stay in the agent's journal, but no reader learns that they are there.
 
 use super::descriptor::{self, Decoder, Message};
+use super::layouts::Layouts;
 use super::resume;
 use crate::runner::store::harness_content::HarnessContent;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -28,6 +29,16 @@ mod thinking_tests;
 
 pub(super) fn path(home: &Path, id: uuid::Uuid) -> PathBuf {
     home.join(CONVERSATIONS).join(format!("{id}.db"))
+}
+
+/// The chat's own folder, which holds the agent's home and with it the step database
+/// `journal` ([`path`]).
+pub(super) fn chat_folder(journal: &Path) -> Option<&Path> {
+    journal
+        .parent()
+        .filter(|dir| dir.ends_with(CONVERSATIONS))?
+        .ancestors()
+        .nth(4)
 }
 
 pub(super) fn mid(idx: i64) -> String {
@@ -515,7 +526,8 @@ pub(crate) fn reader(
     version: &str,
     sha256: &str,
 ) -> Result<Arc<dyn HarnessContent>, String> {
-    let (_, decoder) = descriptor::load(executable, version, Some(sha256))?;
+    let layouts = Layouts::beside(file);
+    let decoder = descriptor::recorded(executable, version, sha256, layouts.as_ref())?;
     Ok(Arc::new(Reader::new(Journal::new(
         file.to_path_buf(),
         decoder,

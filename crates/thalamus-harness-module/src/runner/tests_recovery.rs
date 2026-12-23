@@ -935,6 +935,7 @@ async fn disabled_carried_opencode_is_stopped_and_removed_and_its_run_waits_for_
         &compat,
         &secrets,
         &config,
+        &crate::harness_programs::Programs::stand_in(root),
         Default::default(),
     )
     .unwrap();

@@ -31,10 +31,10 @@ fn review_applies_user_overlay_to_defaults_without_reading_the_snapshot_path() {
         json!({
             "carry_containment": true,
             "claude_code": {"enabled": true, "fork_tools": true},
-            "antigravity": {"enabled": false},
+            "antigravity": {"enabled": true},
             "opencode2": {"enabled": true, "fork_tools": true, "drain_max_minutes": 10,
                           "env": {}, "enabled_providers": ["z-provider", "a-provider"],
-                          "worker_server": false},
+                          "worker_server": true},
             "payer": {"declare": []},
             "pi": {"enabled": false, "fork_tools": true, "drain_max_minutes": 0,
                    "sessions_max": 6, "idle_stop_minutes": 2, "env": {"EXTRA": ""}},
@@ -61,7 +61,7 @@ fn review_applies_user_overlay_to_defaults_without_reading_the_snapshot_path() {
         .is_none());
     assert_eq!(
         absent.effective["payer"]["declare"],
-        json!(["claude_code", "opencode", "pi"])
+        json!(["antigravity", "claude_code", "opencode", "pi"])
     );
 }
 

@@ -38,6 +38,8 @@ mod groups;
 mod host_parts;
 #[cfg(unix)]
 mod host_unavailable;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod installed;
 mod length_refusal;
 mod limits;
 mod live;
@@ -91,6 +93,8 @@ struct Rig {
     store: Arc<cortexkit_store::SqliteStore>,
     ledger: crate::management::SharedLedger,
     config: crate::claude_code::Config,
+    /// Set for a host that looks for its program instead of taking `config`'s.
+    programs: Option<Arc<crate::harness_programs::Programs>>,
     _listener: mcp::Listener,
     /// The module's MCP server, whose calls a restart ends as the module's exit would.
     mcp: Arc<mcp::Server>,
@@ -256,6 +260,16 @@ impl Rig {
         Self::start_configured(root, hook, plans, executable, false).await
     }
 
+    /// [`Self::start_at`], with a host that starts what `programs` finds at each start, in
+    /// `programs`' own data folder.
+    async fn start_installed(programs: Arc<crate::harness_programs::Programs>) -> Self {
+        let root = programs.root().to_owned();
+        let mut rig = Self::start_running(root, None, &json!({}), "/not/used".into()).await;
+        rig.programs = Some(programs);
+        rig.reopen().await;
+        rig
+    }
+
     async fn start_configured(
         root: PathBuf,
         hook: Option<&str>,
@@ -321,7 +335,7 @@ impl Rig {
             json!({"content": [{"type": "text", "text": "echo: hi"}]}),
         );
         let (runner, host, listener, watcher, mcp) =
-            Self::open(&store, &ledger, &config, &root, &provider, port).await;
+            Self::open(&store, &ledger, &config, None, &root, &provider, port).await;
         Self {
             runner,
             host,
@@ -332,6 +346,7 @@ impl Rig {
             store,
             ledger,
             config,
+            programs: None,
             _listener: listener,
             mcp,
             _standin: server,
@@ -345,6 +360,7 @@ impl Rig {
         store: &Arc<cortexkit_store::SqliteStore>,
         ledger: &crate::management::SharedLedger,
         config: &crate::claude_code::Config,
+        programs: Option<&Arc<crate::harness_programs::Programs>>,
         root: &Path,
         provider: &Arc<FakeProvider>,
         port: u16,
@@ -355,7 +371,10 @@ impl Rig {
         tokio::task::JoinHandle<()>,
         Arc<mcp::Server>,
     ) {
-        let host = ClaudeCodeHost::new(ledger.clone(), config.clone(), root);
+        let host = match programs {
+            Some(programs) => ClaudeCodeHost::installed(ledger.clone(), programs.clone()),
+            None => ClaudeCodeHost::new(ledger.clone(), config.clone(), root),
+        };
         let plans: Arc<dyn crate::native_tools::Provider> = if config.fork_tools {
             Arc::new(forks::tools_tests::ReadOnlyEcho(ProviderHandle(
                 provider.clone(),
@@ -412,6 +431,7 @@ impl Rig {
             &self.store,
             &self.ledger,
             &self.config,
+            self.programs.as_ref(),
             &self.root,
             &self.provider,
             self.port,

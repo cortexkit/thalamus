@@ -411,7 +411,7 @@ impl GatewaySessions for Sessions {
             self.run.store(run, Ordering::SeqCst);
         }
         match self.rendering.lock().unwrap().clone() {
-            Some(rendering) => RenderPlan::Render(rendering),
+            Some(rendering) => RenderPlan::Render(Box::new(rendering)),
             None => RenderPlan::AsWritten,
         }
     }
@@ -2349,6 +2349,7 @@ async fn routed_limits_are_applied_after_claude_code_picks_the_account() {
     *rig.sessions.rendering.lock().unwrap() = Some(Rendering {
         plan_text: plan_text.clone(),
         plan_text_from: "the test",
+        claude_version: None,
         system: plan_text,
         tools: Vec::new(),
         notes: Vec::new(),
@@ -2386,6 +2387,7 @@ async fn a_request_refused_before_it_is_sent_is_not_recorded_as_forwarded() {
     *rig.sessions.rendering.lock().unwrap() = Some(Rendering {
         plan_text: plan_text.clone(),
         plan_text_from: "the test",
+        claude_version: None,
         system: plan_text,
         tools: Vec::new(),
         notes: Vec::new(),
@@ -2451,6 +2453,7 @@ fn compacting(sessions: &Sessions, captured: &Captured) {
     *sessions.rendering.lock().unwrap() = Some(Rendering {
         plan_text: plan_text.clone(),
         plan_text_from: "the test",
+        claude_version: None,
         system: plan_text,
         tools: Vec::new(),
         notes: Vec::new(),
@@ -3093,6 +3096,7 @@ pub(crate) async fn compaction_step_body(
     let rendering = render::Rendering {
         plan_text: String::new(),
         plan_text_from: "a step-cost measurement",
+        claude_version: None,
         system: String::new(),
         tools: Vec::new(),
         notes: Vec::new(),

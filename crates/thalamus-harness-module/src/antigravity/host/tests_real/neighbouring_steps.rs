@@ -78,7 +78,7 @@ async fn turn_after(steps: &[AntigravityStep], managed: bool) -> (Value, Vec<Val
     let (_, decoder) = module.host.decoder().await.unwrap();
     let encoded: Vec<_> = steps
         .iter()
-        .map(|step| crate::antigravity::steps::encode(decoder, step).unwrap())
+        .map(|step| crate::antigravity::steps::encode(&decoder, step).unwrap())
         .collect();
     module.stop().await;
 

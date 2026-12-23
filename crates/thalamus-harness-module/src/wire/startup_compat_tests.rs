@@ -234,6 +234,13 @@ async fn start_control(
 fn format_two_fixture() -> tempfile::TempDir {
     let root = crate::tests::module_data_dir();
     std::fs::write(root.path().join("config.json"), br#"{"format":2,"pi":{}}"#).unwrap();
+    // These two need no section. A running host keeps the runner alive until the module
+    // exits, which these starts, cut short in this process, never do.
+    std::fs::write(
+        root.path().join("user.jsonc"),
+        br#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
+    )
+    .unwrap();
     root
 }
 
@@ -303,6 +310,60 @@ fn a_module_start_computes_compatibility_once_and_each_later_start_computes_agai
     );
     assert!(!Arc::ptr_eq(&first[0].1, &second[0].1));
     assert_ne!(first[0].1.digests, second[0].1.digests);
+}
+
+/// A build that saved no layouts recorded this chat. Its program goes after the first start
+/// of this build, whether or not that start has a host for it.
+#[test]
+fn a_module_start_saves_what_recorded_antigravity_chats_are_read_with() {
+    use crate::antigravity::layouts::tests::{chat, image};
+    use sha2::{Digest, Sha256};
+
+    let root = format_two_fixture();
+    let registered = Registered::new(root.path());
+    let start = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(one_start(root.path(), &registered.probe));
+        crate::tests::await_lease(&root.path().join("store.db"), Duration::from_secs(5));
+    };
+    start();
+    let program = root.path().join("agy");
+    let bytes = image("");
+    std::fs::write(&program, &bytes).unwrap();
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let file = chat(root.path());
+    let locator = crate::runner::store::harness_content::ContentLocator::Antigravity {
+        file: file.clone(),
+        session: "native".into(),
+        executable: program.clone(),
+        version: "1.7.0".into(),
+        sha256: sha256.clone(),
+    };
+    rusqlite::Connection::open(root.path().join("store.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO harness_runner_content_source(session_ref,harness,locator)
+             VALUES ('chat','antigravity',?1)",
+            [serde_json::to_string(&locator).unwrap()],
+        )
+        .unwrap();
+    start();
+    let saved = root
+        .path()
+        .join(format!("antigravity/step-layouts/{sha256}.json"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !saved.is_file() {
+        assert!(std::time::Instant::now() < deadline, "no layout was saved");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(&program).unwrap();
+    crate::antigravity::layouts::tests::assert_reads_as_after_a_restart(
+        &file, &program, "1.7.0", &sha256,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -480,6 +541,7 @@ async fn claude_code_startup_brings_up_the_tool_server_and_gateway() {
         &fixture.ledger,
         host.clone(),
         Arc::new(cortexkit_claustrum_client::UnavailableCredentialResolver),
+        &crate::harness_programs::Programs::stand_in(root),
     )
     .await
     .expect("a configured Claude Code host can start its loopback servers");

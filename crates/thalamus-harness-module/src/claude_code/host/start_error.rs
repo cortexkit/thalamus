@@ -17,6 +17,8 @@ pub(super) enum StartError {
 pub(super) enum LaunchPrerequisite {
     Configuration,
     Version,
+    /// No program can run, with the code the runner refuses a new send with.
+    Program(&'static str),
 }
 
 impl LaunchPrerequisite {
@@ -24,6 +26,7 @@ impl LaunchPrerequisite {
         match self {
             Self::Configuration => "host_configuration_invalid",
             Self::Version => "host_version_unsupported",
+            Self::Program(code) => code,
         }
     }
 

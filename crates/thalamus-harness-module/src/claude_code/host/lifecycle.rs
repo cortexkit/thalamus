@@ -61,12 +61,16 @@ impl ClaudeCodeHost {
         }
     }
 
-    pub(super) async fn checked_version(&self) -> Result<&'static str, String> {
+    /// The version of the program `config` names, which has to be one this build knows. It
+    /// is asked once, since only a restart changes the configuration.
+    pub(super) async fn checked_version(
+        &self,
+        config: &crate::claude_code::Config,
+    ) -> Result<&'static str, String> {
         self.version_checked
             .get_or_try_init(|| async {
                 self.check_managed_settings()?;
-                process::check_version(&self.config.executable, &self.folder.join("version-check"))
-                    .await
+                process::check_version(&config.executable, &self.folder.join("version-check")).await
             })
             .await
             .copied()
@@ -169,13 +173,14 @@ impl ClaudeCodeHost {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or("the MCP server isn't running")?;
-        if let Some(problem) = self.config.plugin_problem() {
+        if let Some(problem) = self.plugin_problem() {
             return Err(LaunchPrerequisite::Configuration.start_error(problem));
         }
         let host: Arc<dyn Host> = self.me.upgrade().ok_or("the host is shutting down")?;
-        self.checked_version()
-            .await
-            .map_err(|why| LaunchPrerequisite::Version.start_error(why))?;
+        let plugin = self
+            .plugin()
+            .map_err(|why| LaunchPrerequisite::Configuration.start_error(why))?;
+        let program = self.program().await?;
         process::prepare_folder(&session.folder)
             .map_err(|why| LaunchPrerequisite::Configuration.start_error(why.to_string()))?;
         let runner = self.runner().ok_or("the runner isn't attached")?;
@@ -231,7 +236,7 @@ impl ClaudeCodeHost {
             ),
         );
         let spec = Spec {
-            executable: self.config.executable.clone(),
+            executable: program.path,
             folder: session.folder.clone(),
             project: session.project.clone(),
             session: session.id,
@@ -243,13 +248,14 @@ impl ClaudeCodeHost {
             system: record.launch.bootstrap.system.clone().unwrap_or_default(),
             mcp_config: super::mcp::config_for(&tools.url, &registration.token),
             allowed_tools: vec![super::tool_names::SERVER_RULE.to_owned()],
-            plugin: self.config.plugin.clone(),
+            plugin,
             gateway,
             launch_secret: registration.secret.expose().to_owned(),
         };
         *session.launched.lock().unwrap_or_else(|p| p.into_inner()) = Some(LaunchedPlan {
             system: spec.system.clone(),
             tools: tools_offered.clone(),
+            version: program.version.as_str().into(),
         });
         let started = match self.declare_then_start(session, &owner, &record.session, || {
             // The first request can arrive before stdout is attached or the journal
@@ -279,6 +285,13 @@ impl ClaudeCodeHost {
                     .resume_continuations
                     .fetch_and(!RESUME_CONTINUATION_PROCESS, Ordering::Release);
                 tools.server.revoke(&claude_session, &registration.token);
+                if let Some(pin) = program.pin {
+                    // The start can fail after the process was made.
+                    tokio::spawn(crate::harness_programs::release_when_gone(
+                        pin,
+                        session.folder.clone(),
+                    ));
+                }
                 return Err(error.into());
             }
         };
@@ -297,13 +310,13 @@ impl ClaudeCodeHost {
         }
         let generation = install_for(
             session,
-            started,
+            (started, program.pin),
             tools.server.clone(),
             registration,
             self.me.clone(),
             interrupted_prompt,
         );
-        tracing::info!(target: "claude_code", session = %session.reference, id = %session.id, resume = spec.resume, generation, "started Claude Code");
+        tracing::info!(target: "claude_code", session = %session.reference, id = %session.id, resume = spec.resume, generation, version = %program.version, "started Claude Code");
         Ok(generation)
     }
 
@@ -665,12 +678,12 @@ pub(super) fn install(
     registration: Registration,
     host: Weak<ClaudeCodeHost>,
 ) -> u64 {
-    install_for(session, started, tools, registration, host, None)
+    install_for(session, (started, None), tools, registration, host, None)
 }
 
 fn install_for(
     session: &Arc<Session>,
-    started: process::Started,
+    (started, pin): (process::Started, Option<crate::harness_install::VersionPin>),
     tools: Arc<super::mcp::Server>,
     registration: Registration,
     host: Weak<ClaudeCodeHost>,
@@ -712,8 +725,8 @@ fn install_for(
         host.clone(),
     ));
     tokio::spawn(wait_for_exit(
-        (Arc::downgrade(session), host),
-        (started.child, stdout),
+        (Arc::downgrade(session), session.folder.clone(), host),
+        (started.child, stdout, pin),
         generation,
         exited_tx,
         tools,
@@ -812,8 +825,12 @@ async fn read_events(
 /// Reap the process before waiting for stdout, so a stop never waits for the reader.
 /// A buffered result can still finish its run once the runner stores the journal rows.
 async fn wait_for_exit(
-    (session, host): (Weak<Session>, Weak<ClaudeCodeHost>),
-    (child, mut stdout): (process::Child, tokio::task::JoinHandle<()>),
+    (session, folder, host): (Weak<Session>, PathBuf, Weak<ClaudeCodeHost>),
+    (child, mut stdout, pin): (
+        process::Child,
+        tokio::task::JoinHandle<()>,
+        Option<crate::harness_install::VersionPin>,
+    ),
     generation: u64,
     exited: tokio::sync::watch::Sender<bool>,
     tools: Arc<super::mcp::Server>,
@@ -822,6 +839,15 @@ async fn wait_for_exit(
     #[cfg(unix)]
     let mut child = child;
     let status = child.wait().await;
+    if let Some(pin) = pin {
+        match &status {
+            // Reaped, so no process runs from the pinned copy any more.
+            Ok(_) => drop(pin),
+            Err(_) => {
+                tokio::spawn(crate::harness_programs::release_when_gone(pin, folder));
+            }
+        }
+    }
     let _ = exited.send(true);
     let Some(session) = session.upgrade() else {
         return;

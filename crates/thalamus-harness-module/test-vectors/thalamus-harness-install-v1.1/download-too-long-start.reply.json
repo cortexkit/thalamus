@@ -1,0 +1,16 @@
+{
+  "result": {
+    "download_bytes": 4,
+    "harness": "claude-code",
+    "label": "known_broken",
+    "path": "/fixture/bin/claude.exe",
+    "received_bytes": 0,
+    "sign_ins": [
+      "oauth:anthropic"
+    ],
+    "source": "person",
+    "state": "installing",
+    "update_available": true,
+    "version": "2.1.9"
+  }
+}

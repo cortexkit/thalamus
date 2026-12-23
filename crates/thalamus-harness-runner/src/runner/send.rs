@@ -702,6 +702,9 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
     if let Some(refusal) = super::catalog_trust::TrustRefusal::from_reason(&error) {
         return refusal.refusal();
     }
+    if let Some(refusal) = super::program_refusal::NoProgram::from_launch(&reply) {
+        return refusal;
+    }
     let with_host_message = |summary: &str| match reply["message"].as_str() {
         Some(message) if !message.trim().is_empty() => format!("{summary}: {message}"),
         _ => summary.to_owned(),
@@ -1418,6 +1421,8 @@ impl Runner {
                 }
             }
         }
+        self.check_program(&session_ref, &mut _guard, binding.harness(), live)
+            .await?;
         self.check_catalog_trust(
             &session_ref,
             &mut _guard,
@@ -4229,6 +4234,8 @@ impl Runner {
             })?;
             return Ok(json!({"started": true, "applied_plan_digest": sent}));
         }
+        self.check_program(&session_ref, &mut guard, binding.harness(), None)
+            .await?;
         let native = NativeSessionId(binding.identity.session.clone());
         let _move_activity =
             self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;

@@ -50,6 +50,7 @@ fn target(version: &str, url: String, kind: &str, entry: &str, bytes: &[u8]) -> 
             kind: kind.into(),
             entry: entry.into(),
             sha256: sha256(bytes),
+            bytes: None,
         },
     })
 }

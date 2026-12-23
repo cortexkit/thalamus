@@ -36,6 +36,7 @@ impl Runner {
             .session(&session_ref)?
             .ok_or_else(|| base_unavailable("the session has sent no model request"))?;
         host.serves(&session)?;
+        self.check_fork_program(&session).await?;
         let head = session
             .host
             .as_ref()
@@ -299,6 +300,9 @@ impl Runner {
         }
         if fork.ended_at_ms.is_some() {
             return Err(Refusal::new(errors::FORK_ENDED, "the fork has ended", None));
+        }
+        if let Some(session) = self.session(&fork.session_ref)? {
+            self.check_fork_program(&session).await?;
         }
         self.check_fork_catalog(binding.harness(), &fork).await?;
         let attempt = stored.as_ref().map_or(0, |ask| ask.attempts) + 1;

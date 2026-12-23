@@ -485,7 +485,11 @@ fn key_reply(conn: &Connection, key: &str, digest: &str) -> rusqlite::Result<Opt
 }
 
 /// The reply stored for `op`'s `key`, replayed as it was first sent.
-fn stored_reply(conn: &Connection, op: &str, key: &str) -> rusqlite::Result<Option<Reply>> {
+pub(super) fn stored_reply(
+    conn: &Connection,
+    op: &str,
+    key: &str,
+) -> rusqlite::Result<Option<Reply>> {
     let receipt: Option<String> = conn
         .query_row(
             "SELECT reply FROM thalamus_import_receipt WHERE op=?1 AND request_key=?2",

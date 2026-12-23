@@ -52,10 +52,11 @@ impl AntigravityHost {
                 serde_json::from_str::<AntigravityStep>(&line).map_err(|error| error.to_string())
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let (_, decoder) = self.decoder().await?;
+        let program = self.known_program().await?;
+        let decoder = program.decoder.clone();
         let encoded = steps
             .iter()
-            .map(|step| crate::antigravity::steps::encode(decoder, step))
+            .map(|step| crate::antigravity::steps::encode(&decoder, step))
             .collect::<Result<Vec<_>, String>>()?;
         self.abort_moved(id).await?;
         let model = RunModel {
@@ -73,7 +74,15 @@ impl AntigravityHost {
         };
         let reference = format!("antigravity-move:{id}");
         let (created, _, live) = self
-            .start_live(&reference, id, None, surface, &model, route)
+            .start_live(
+                (program, decoder),
+                &reference,
+                id,
+                None,
+                surface,
+                &model,
+                route,
+            )
             .await?;
         live.stop().await;
         let folder = self.moved_folder(id);

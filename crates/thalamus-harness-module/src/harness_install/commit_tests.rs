@@ -68,7 +68,10 @@ async fn finished(store: &InstallStore) -> Option<JobState> {
 }
 
 fn assert_failed(state: Option<JobState>, reason_part: &str, bytes: Option<usize>) {
-    let Some(JobState::Failed { reason, progress }) = state else {
+    let Some(JobState::Failed {
+        reason, progress, ..
+    }) = state
+    else {
         panic!("expected a failed job, got {state:?}");
     };
     assert!(

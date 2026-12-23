@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::{
+    harness_install::{FailureCause, InstallError},
     harness_versions::{safe_version_component, Harness, Label},
     private_fs,
 };
@@ -121,9 +122,31 @@ pub struct Selected<'list, G> {
     pub guard: Option<G>,
 }
 
+/// Why a copy can't be used, with the cause an app keys its own text on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unusable {
+    pub reason: String,
+    pub cause: FailureCause,
+}
+
+impl Unusable {
+    pub fn new(cause: FailureCause, reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            cause,
+        }
+    }
+}
+
+impl From<InstallError> for Unusable {
+    fn from(error: InstallError) -> Self {
+        Self::new(error.cause, error.reason)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum FailureKind<'list> {
-    Failed(String),
+    Failed(Unusable),
     KnownBroken { version: String, reason: &'list str },
 }
 
@@ -137,7 +160,7 @@ pub struct Failure<'list> {
 impl Failure<'_> {
     pub fn reason(&self) -> &str {
         match &self.kind {
-            FailureKind::Failed(reason) => reason,
+            FailureKind::Failed(why) => &why.reason,
             FailureKind::KnownBroken { reason, .. } => reason,
         }
     }
@@ -164,9 +187,9 @@ impl<G> Selection<'_, G> {
 /// version to the supplied label function. Read install state only after personal copies
 /// are exhausted and only if there is no explicit path. A supplier error describes an
 /// unusable Thalamus copy. The probe future owns any candidate path it needs across an await.
-pub async fn select<'list, G, P: Future<Output = Result<String, String>>>(
+pub async fn select<'list, G, P: Future<Output = Result<String, Unusable>>>(
     request: SelectionRequest<'_>,
-    selected_private: impl FnOnce() -> Result<Option<PrivateCandidate<G>>, String>,
+    selected_private: impl FnOnce() -> Result<Option<PrivateCandidate<G>>, Unusable>,
     mut probe: impl FnMut(&Path) -> P,
     mut label: impl FnMut(Harness, &str) -> Label<'list>,
 ) -> Selection<'list, G> {
@@ -225,7 +248,10 @@ pub async fn select<'list, G, P: Future<Output = Result<String, String>>>(
                 Err(failed(
                     source,
                     Some(path),
-                    "private launch requires a version pin".into(),
+                    Unusable::new(
+                        FailureCause::Internal,
+                        "private launch requires a version pin",
+                    ),
                 ))
             } else {
                 match private_entry(request.data_root, harness, &version, &entry) {
@@ -248,7 +274,7 @@ async fn probe_path<'list, G>(
     source: Source,
     path: PathBuf,
     guard: Option<G>,
-    probing: impl Future<Output = Result<String, String>>,
+    probing: impl Future<Output = Result<String, Unusable>>,
     harness: Harness,
     label: &mut impl FnMut(Harness, &str) -> Label<'list>,
 ) -> Result<Selected<'list, G>, Failure<'list>> {
@@ -274,22 +300,26 @@ async fn probe_path<'list, G>(
     })
 }
 
-fn failed(source: Source, path: Option<PathBuf>, reason: String) -> Failure<'static> {
+fn failed(source: Source, path: Option<PathBuf>, why: Unusable) -> Failure<'static> {
     Failure {
         source,
         path,
-        kind: FailureKind::Failed(reason),
+        kind: FailureKind::Failed(why),
     }
 }
 
-pub(crate) fn check_explicit(data_root: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn check_explicit(data_root: &Path, path: &Path) -> Result<(), Unusable> {
     external_file(&ManagedPaths::new(data_root), Source::Config, path).map(|_| ())
 }
 
-fn external_file(managed: &ManagedPaths, source: Source, path: &Path) -> Result<bool, String> {
+fn external_file(managed: &ManagedPaths, source: Source, path: &Path) -> Result<bool, Unusable> {
+    let doesnt_start = |reason: String| Unusable::new(FailureCause::DoesntStart, reason);
     let config = source == Source::Config;
     if !path.is_absolute() {
-        return Err(format!("{} is not an absolute path", path.display()));
+        return Err(doesnt_start(format!(
+            "{} is not an absolute path",
+            path.display()
+        )));
     }
     let entry = fs::symlink_metadata(path);
     if !config
@@ -304,7 +334,10 @@ fn external_file(managed: &ManagedPaths, source: Source, path: &Path) -> Result<
     }
     if managed.includes(path) {
         return if config {
-            Err(format!("{} is in Thalamus managed storage", path.display()))
+            Err(Unusable::new(
+                FailureCause::UnsafePath,
+                format!("{} is in Thalamus managed storage", path.display()),
+            ))
         } else {
             Ok(false)
         };
@@ -318,13 +351,16 @@ fn external_file(managed: &ManagedPaths, source: Source, path: &Path) -> Result<
                 fs::metadata(path)
             }
         })
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+        .map_err(|error| doesnt_start(format!("{}: {error}", path.display())))?;
     if file.is_file() {
         Ok(true)
     } else if !config && file.is_dir() {
         Ok(false)
     } else {
-        Err(format!("{} is not a regular file", path.display()))
+        Err(doesnt_start(format!(
+            "{} is not a regular file",
+            path.display()
+        )))
     }
 }
 
@@ -381,15 +417,22 @@ impl ManagedPaths {
     }
 }
 
-fn private_entry(root: &Path, harness: Harness, version: &str, entry: &Path) -> Result<(), String> {
+fn private_entry(
+    root: &Path,
+    harness: Harness,
+    version: &str,
+    entry: &Path,
+) -> Result<(), Unusable> {
     if !safe_version_component(version) {
-        return Err(format!("unsafe private version directory name {version:?}"));
+        return Err(unsafe_path(format!(
+            "unsafe private version directory name {version:?}"
+        )));
     }
     if entry.as_os_str().is_empty() || !entry.components().all(private_entry_component) {
-        return Err(format!(
+        return Err(unsafe_path(format!(
             "unsafe private executable entry {}",
             entry.display()
-        ));
+        )));
     }
     check_private_type(root, private_fs::directory, "directory")?;
     let mut path = root.to_path_buf();
@@ -423,15 +466,22 @@ fn check_private_type(
     path: &Path,
     allowed: fn(&fs::Metadata) -> bool,
     expected: &str,
-) -> Result<(), String> {
+) -> Result<(), Unusable> {
     match fs::symlink_metadata(path) {
         Ok(entry) if allowed(&entry) => Ok(()),
-        Ok(_) => Err(format!(
+        Ok(_) => Err(unsafe_path(format!(
             "unsafe private path {}: expected a {expected} without symlinks",
             path.display()
-        )),
-        Err(error) => Err(format!("unsafe private path {}: {error}", path.display())),
+        ))),
+        Err(error) => Err(unsafe_path(format!(
+            "unsafe private path {}: {error}",
+            path.display()
+        ))),
     }
+}
+
+fn unsafe_path(reason: String) -> Unusable {
+    Unusable::new(FailureCause::UnsafePath, reason)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -470,11 +520,11 @@ mod tests {
         }
     }
 
-    fn absent() -> Result<Option<PrivateCandidate<()>>, String> {
+    fn absent() -> Result<Option<PrivateCandidate<()>>, Unusable> {
         Ok(None)
     }
 
-    fn never(path: &Path) -> Ready<Result<String, String>> {
+    fn never(path: &Path) -> Ready<Result<String, Unusable>> {
         panic!("must never probe {}", path.display());
     }
 
@@ -558,6 +608,10 @@ mod tests {
         }
     }
 
+    fn unusable(reason: &str) -> Unusable {
+        Unusable::new(FailureCause::DoesntStart, reason)
+    }
+
     #[tokio::test]
     async fn discovery_tries_both_names_before_advancing_to_the_next_directory() {
         let temp = tempfile::tempdir().unwrap();
@@ -571,13 +625,13 @@ mod tests {
                 harness: DiscoverableHarness::Antigravity,
                 ..request(temp.path(), &dirs)
             },
-            || -> Result<Option<PrivateCandidate<()>>, String> {
+            || -> Result<Option<PrivateCandidate<()>>, Unusable> {
                 panic!("a usable PATH copy never reads private install state")
             },
             |path| {
                 calls.borrow_mut().push(path.to_owned());
                 ready(if path == first {
-                    Err("agy failed to start".into())
+                    Err(unusable("agy failed to start"))
                 } else {
                     Ok("3.preview".into())
                 })
@@ -622,13 +676,13 @@ mod tests {
                     explicit: Some(explicit),
                     ..request(temp.path(), &dirs)
                 },
-                || -> Result<Option<PrivateCandidate<()>>, String> {
+                || -> Result<Option<PrivateCandidate<()>>, Unusable> {
                     panic!("an explicit path never reads install state")
                 },
                 |path| {
                     calls.borrow_mut().push(path.to_owned());
                     ready(if path == broken {
-                        Err("explicit probe deadline".into())
+                        Err(unusable("explicit probe deadline"))
                     } else {
                         Ok("1".into())
                     })
@@ -664,7 +718,7 @@ mod tests {
                 explicit: Some(&explicit),
                 ..request(temp.path(), &dirs)
             },
-            || -> Result<Option<PrivateCandidate<()>>, String> {
+            || -> Result<Option<PrivateCandidate<()>>, Unusable> {
                 panic!("an explicit path never reads install state")
             },
             |path| {
@@ -696,17 +750,17 @@ mod tests {
         let private_read = Cell::new(false);
         let found = select(
             request(temp.path(), &dirs),
-            || -> Result<Option<PrivateCandidate<()>>, String> {
+            || -> Result<Option<PrivateCandidate<()>>, Unusable> {
                 assert_eq!(*calls.borrow(), [first.clone(), second.clone()]);
                 private_read.set(true);
-                Err("install_state_damaged: record is unreadable".into())
+                Err(unusable("install_state_damaged: record is unreadable"))
             },
             |path| {
                 calls.borrow_mut().push(path.to_owned());
                 ready(if path == first {
                     Ok("1".into())
                 } else {
-                    Err("second probe failed".into())
+                    Err(unusable("second probe failed"))
                 })
             },
             label,
@@ -739,14 +793,14 @@ mod tests {
         let damage = "install_state_damaged: invalid selected record";
         let found = select(
             request(temp.path(), &dirs),
-            || -> Result<Option<PrivateCandidate<()>>, String> { Err(damage.into()) },
+            || -> Result<Option<PrivateCandidate<()>>, Unusable> { Err(unusable(damage)) },
             never,
             label,
         )
         .await;
         assert_eq!(
             found,
-            Selection::Broken(failed(Source::Thalamus, None, damage.into()))
+            Selection::Broken(failed(Source::Thalamus, None, unusable(damage)))
         );
 
         fs::remove_dir(&entry).unwrap();
@@ -774,7 +828,7 @@ mod tests {
         fs::create_dir(&entry_alias).unwrap();
         symlink(&managed_entry, entry_alias.join(CLAUDE)).unwrap();
         let dirs = [version_dir, path_alias, entry_alias];
-        let private_record = || -> Result<Option<PrivateCandidate<()>>, String> {
+        let private_record = || -> Result<Option<PrivateCandidate<()>>, Unusable> {
             Ok(Some(PrivateCandidate {
                 version: GOOD.into(),
                 entry: format!("package/{CLAUDE}").into(),
@@ -882,7 +936,7 @@ mod tests {
         let dirs = [outside];
         let found = select(
             request(&root, &dirs),
-            || -> Result<Option<PrivateCandidate<()>>, String> {
+            || -> Result<Option<PrivateCandidate<()>>, Unusable> {
                 panic!("the independent PATH winner must bypass private state")
             },
             |path| {

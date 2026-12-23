@@ -18,6 +18,8 @@ mod call_identity;
 mod cancelled_call;
 mod compaction_resume;
 mod early_checkpoint;
+#[cfg(target_arch = "x86_64")]
+mod installed;
 mod kept_steps;
 mod neighbouring_steps;
 mod parity;
@@ -208,6 +210,14 @@ impl Rig {
 
     async fn start_with_vault(&self, resolver: Option<Arc<dyn CredentialResolver>>) -> Module {
         let host = AntigravityHost::new(self.ledger.clone(), self.config.clone(), &self.root);
+        self.start_host(host, resolver).await
+    }
+
+    async fn start_host(
+        &self,
+        host: Arc<AntigravityHost>,
+        resolver: Option<Arc<dyn CredentialResolver>>,
+    ) -> Module {
         let runner = Runner::with_hosts(
             self.store.clone(),
             crate::high_water::test_handle(&self.store),

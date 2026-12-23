@@ -693,6 +693,7 @@ pub(crate) fn open_runner(
     compat: &Arc<crate::holder_launch::compat::Compat>,
     secrets: &crate::module_secrets::Secrets,
     config: &crate::config::LaunchConfig,
+    programs: &Arc<crate::harness_programs::Programs>,
     upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
 ) -> Result<OpenedRunner, Error> {
     #[cfg(test)]
@@ -741,25 +742,38 @@ pub(crate) fn open_runner(
     if let Some(host) = &opencode2 {
         hosts.insert(crate::opencode2::HARNESS.into(), host.clone());
     }
-    // Claude Code sessions, when the configuration has a `claude_code` section naming the
-    // one Claude Code version the host accepts. Each session's process starts with its
-    // first delivery, once the gateway and the MCP server are wired in
-    // (`ClaudeCodeHost::set_gateway`, `set_tools`, in `start_claude_code`).
-    let claude_code_config = config.claude_code.clone();
-    let claude_code_fork_tools = claude_code_config
-        .as_ref()
-        .is_some_and(|config| config.fork_tools);
-    let claude_code = claude_code_config
-        .map(|config| crate::claude_code::host::ClaudeCodeHost::new(ledger.clone(), config, root));
+    // Claude Code sessions, unless the settings switch it off: with the program a
+    // `claude_code` section names, else with the one found on this computer when a process
+    // starts. Each session's process starts with its first delivery, once the gateway and
+    // the MCP server are wired in (`ClaudeCodeHost::set_gateway`, `set_tools`, in
+    // `start_claude_code`).
+    let claude_code_fork_tools =
+        config.hosts_claude_code() && config.settings.claude_code.fork_tools;
+    let claude_code = match config.claude_code.clone() {
+        Some(config) => Some(crate::claude_code::host::ClaudeCodeHost::new(
+            ledger.clone(),
+            config,
+            root,
+        )),
+        None => config.finds_claude_code.then(|| {
+            crate::claude_code::host::ClaudeCodeHost::installed(ledger.clone(), programs.clone())
+        }),
+    };
     if let Some(host) = &claude_code {
         hosts.insert(crate::claude_code::HARNESS.into(), host.clone());
         host.catalog_trust.set(compat.trust.clone());
         host.set_health(health.clone());
     }
-    let antigravity = config
-        .antigravity
-        .clone()
-        .map(|config| crate::antigravity::host::AntigravityHost::new(ledger.clone(), config, root));
+    let antigravity = match config.antigravity.clone() {
+        Some(config) => Some(crate::antigravity::host::AntigravityHost::new(
+            ledger.clone(),
+            config,
+            root,
+        )),
+        None => config.finds_antigravity.then(|| {
+            crate::antigravity::host::AntigravityHost::installed(ledger.clone(), programs.clone())
+        }),
+    };
     if let Some(host) = &antigravity {
         hosts.insert(crate::antigravity::HARNESS.into(), host.clone());
         host.catalog_trust.set(compat.trust.clone());
@@ -878,6 +892,7 @@ pub(crate) fn open_runner(
     if let Some(host) = &antigravity {
         host.attach_runner(&runner);
     }
+    crate::antigravity::save_recorded_layouts(&runner, root);
     Ok(OpenedRunner {
         runner,
         events,
@@ -1353,6 +1368,10 @@ async fn run_inner(
     let storage = ModuleStorage::from_ack(&ack)?;
     let root = &storage.root;
     let deployment = crate::config::config_path(root);
+    // The status operations and the hosts share one install store, version list and set of
+    // version probes: a pin a host takes is what refuses a removal.
+    let management = Arc::new(harness_ops::StatusReader::unconfigured(root.clone()));
+    let programs = crate::harness_programs::Programs::new(management.clone());
     let mut control = upgrade::Control::new(
         #[cfg(not(windows))]
         &connection_file_path,
@@ -1363,7 +1382,7 @@ async fn run_inner(
         stream,
         ack.clone(),
         health.clone(),
-        Arc::new(harness_ops::StatusReader::unconfigured(root.clone())),
+        management.clone(),
         drain.clone(),
         serving.clone(),
         #[cfg(not(windows))]
@@ -1535,6 +1554,7 @@ async fn run_inner(
                     &compat,
                     &secrets,
                     &config,
+                    &programs,
                     signal.clone(),
                 )?;
                 runner.set_carry_containment(carry_containment);
@@ -1658,7 +1678,7 @@ async fn run_inner(
         let phase_started = tokio::time::Instant::now();
         let claude_code = match (&runner, &ledger, claude_code) {
             (Some(runner), Some(ledger), Some(host)) if start_error.is_none() => {
-                match start_claude_code(runner, ledger, host, resolver.clone()).await {
+                match start_claude_code(runner, ledger, host, resolver.clone(), &programs).await {
                     Ok(started) => Some(started),
                     Err(error) => {
                         tracing::error!(target: "lifecycle", %error,
@@ -1673,22 +1693,8 @@ async fn run_inner(
         let phase_started = tokio::time::Instant::now();
         let antigravity = match (&runner, &ledger, antigravity) {
             (Some(runner), Some(ledger), Some(host)) if start_error.is_none() => {
-                let version = host.version().to_owned();
                 match start_antigravity(runner, ledger, host, resolver.clone()).await {
-                    Ok(started) => {
-                        // Routing places work on a harness only for the models its serves
-                        // list names, so list the host's models once it can take a session.
-                        let list = crate::antigravity::served(&version)
-                            .into_iter()
-                            .map(|(provider, models)| {
-                                crate::runner::serves::explicit_models(provider, models, None)
-                            })
-                            .collect();
-                        runner
-                            .serves
-                            .replace(crate::antigravity::HARNESS, Some(list));
-                        Some(started)
-                    }
+                    Ok(started) => Some(started),
                     Err(error) => {
                         tracing::error!(target:"lifecycle", %error, "Antigravity's MCP server or gateway didn't start; its sessions are refused");
                         None
@@ -1766,8 +1772,8 @@ async fn run_inner(
     };
     let hosts_ready = runner.is_some()
         && (config.pi.is_none() || pi.is_some())
-        && (config.claude_code.is_none() || claude_code.is_some())
-        && (config.antigravity.is_none() || antigravity.is_some());
+        && (!config.hosts_claude_code() || claude_code.is_some())
+        && (!config.hosts_antigravity() || antigravity.is_some());
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     let phase_started = tokio::time::Instant::now();
     let producer = match (&runner, stream_store) {
@@ -2026,11 +2032,12 @@ async fn run_inner(
     registration::connection_result(result, registered_channel, end.restart || notice.is_some())
 }
 
-/// A configured Antigravity host and the loopback servers its sessions use.
+/// An Antigravity host and the loopback servers its sessions use.
 pub(crate) struct Antigravity {
     host: Arc<crate::antigravity::host::AntigravityHost>,
     _tools: crate::claude_code::mcp::Listener,
     _gateway: Arc<crate::antigravity::gateway::GatewayHandle>,
+    _models: Option<[crate::harness_programs::Following; 2]>,
 }
 
 async fn start_antigravity(
@@ -2081,6 +2088,9 @@ pub(crate) async fn start_antigravity_with_deps(
         },
     );
     Ok(Antigravity {
+        // Routing places work on a harness only for the models its serves list names, so
+        // the host's are listed now that it can take a session.
+        _models: host.publish_models(runner),
         host,
         _tools: listener,
         _gateway: gateway,
@@ -2094,6 +2104,7 @@ struct ClaudeCode {
     _tools: crate::claude_code::mcp::Listener,
     _gateway: crate::claude_code::gateway::Gateway,
     _serves: crate::runner::serves::RefreshTask,
+    _program: crate::harness_programs::Following,
 }
 
 /// Start the MCP server and the gateway for `host`, and hand both to it before any of
@@ -2103,6 +2114,7 @@ async fn start_claude_code(
     ledger: &SharedLedger,
     host: Arc<crate::claude_code::host::ClaudeCodeHost>,
     resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
+    programs: &Arc<crate::harness_programs::Programs>,
 ) -> Result<ClaudeCode, Error> {
     use crate::claude_code::{gateway, mcp};
     let server = mcp::Server::new();
@@ -2123,15 +2135,21 @@ async fn start_claude_code(
     host.set_fork_lane(gateway.forks());
     tracing::info!(target: "lifecycle", gateway = %gateway.base_url(), tools = %tools.url,
         "Claude Code host ready");
+    let old_plugins = host.clone();
+    tokio::task::spawn_blocking(move || old_plugins.remove_other_plugins());
     let catalog_host = host.clone();
+    let harness = crate::harness_discovery::DiscoverableHarness::ClaudeCode;
     Ok(ClaudeCode {
         host,
         _tools: tools,
         _gateway: gateway,
-        _serves: runner.serves.watch_vault(resolver, move || {
-            let host = catalog_host.clone();
-            async move { host.excluded_models().await }
-        }),
+        _serves: runner
+            .serves
+            .watch_vault(resolver, programs.changes(harness), move || {
+                let host = catalog_host.clone();
+                async move { host.unserved_models().await }
+            }),
+        _program: programs.follow(harness),
     })
 }
 
@@ -4256,7 +4274,7 @@ mod runner_wire_tests {
 
     #[tokio::test]
     async fn import_wire_routes_listing_and_enforces_caller_admission() {
-        let f = crate::runner::stand_in::fixture();
+        let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
         let (mut client, mut server) = tokio::io::duplex(8192);
         let (tx, mut replies) = mpsc::channel(8);
         let runner = f.runner.clone();
@@ -4376,7 +4394,7 @@ mod runner_wire_tests {
 
     #[tokio::test]
     async fn import_wire_validates_before_looking_up_used_request_keys() {
-        let f = crate::runner::stand_in::fixture();
+        let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
         f.store.with_conn_fenced(|tx| tx.execute_batch(
             "INSERT INTO thalamus_import_claim
              (harness, session, request_key, request_digest, session_ref_new, phase)

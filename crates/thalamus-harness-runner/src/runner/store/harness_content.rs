@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(test, feature = "test-seams"))]
 use serde_json::json;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -114,6 +114,34 @@ impl crate::runner::Runner {
     ) -> Result<Option<ContentLocator>, crate::Error> {
         self.store.snapshot(reference, |tx| tx.content_locator())
     }
+
+    /// Every executable a recorded Antigravity chat needs to be read, as its SHA-256, its
+    /// path and its version.
+    pub fn recorded_step_executables(
+        &self,
+    ) -> Result<BTreeSet<(String, PathBuf, String)>, crate::Error> {
+        let locators = self.store.db.with_read(|conn| {
+            let mut query =
+                conn.prepare("SELECT locator FROM harness_runner_content_source WHERE harness=?1")?;
+            let rows = query.query_map([crate::runner::host::ANTIGRAVITY], |row| {
+                row.get::<_, String>(0)
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        // A record this build can't read names no executable it could use.
+        Ok(locators
+            .iter()
+            .filter_map(|locator| match serde_json::from_str(locator) {
+                Ok(ContentLocator::Antigravity {
+                    executable,
+                    version,
+                    sha256,
+                    ..
+                }) => Some((sha256, executable, version)),
+                _ => None,
+            })
+            .collect())
+    }
 }
 
 /// Reads one session's messages from its harness's store.
@@ -124,7 +152,7 @@ pub trait HarnessContent: Send + Sync {
         false
     }
     /// What to leave out from now on, given before each use of a reader that asks for it.
-    fn leave_out(&self, _excluded: std::collections::BTreeSet<String>) {}
+    fn leave_out(&self, _excluded: BTreeSet<String>) {}
     /// Whether a body miss would contact the running host rather than read a local
     /// immutable/cache or read-only file source.
     fn requires_live_host(&self) -> bool {
@@ -615,7 +643,7 @@ pub(crate) fn carries_stripped(profile: &str, message: &Value) -> Result<bool, S
 /// Kept in memory only: a note lost at a restart is made again by the next read of the
 /// reply.
 #[derive(Default)]
-pub(crate) struct EarlierSeals(Mutex<HashMap<String, std::collections::BTreeSet<String>>>);
+pub(crate) struct EarlierSeals(Mutex<HashMap<String, BTreeSet<String>>>);
 
 /// Replies noted per session before further finds wait for the sweep to take these: a
 /// sweep moves a batch of this size, and a reply not noted now is noted when read again.

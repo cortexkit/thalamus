@@ -175,6 +175,7 @@ mod host_helpers {
             let launched = LaunchedPlan {
                 system: String::new(),
                 tools: tools.clone(),
+                version: "".into(),
             };
             let body = serde_json::to_vec(sent).expect("a request body");
             let request = super::super::super::gateway::MainRequest {

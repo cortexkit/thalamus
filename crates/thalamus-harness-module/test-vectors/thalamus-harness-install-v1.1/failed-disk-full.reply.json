@@ -1,0 +1,36 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "reason": "cannot rewind artifact: No space left on device (os error 28)",
+        "reason_code": "disk_full",
+        "received_bytes": 0,
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "state": "failed"
+      },
+      {
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "sign_ins": [
+          "apikey:opencode-zen"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

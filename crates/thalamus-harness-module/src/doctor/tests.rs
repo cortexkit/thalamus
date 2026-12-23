@@ -1,4 +1,5 @@
 use super::*;
+use crate::harness_programs;
 use cortexkit_doctor::CheckOutput;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -62,7 +63,7 @@ fn every_summary_fits_the_wire_limit() {
         );
         finding(&mut findings, id, vec![]);
     }
-    assert_eq!(findings.len(), 14);
+    assert_eq!(findings.len(), 15);
     CheckOutput::new(findings).unwrap();
 }
 
@@ -70,6 +71,10 @@ fn every_summary_fits_the_wire_limit() {
 fn settings_only_reports_rules_beyond_the_schema() {
     let (_temp, paths) = rig();
     deploy(&paths, json!({"format": 2}));
+    write(
+        &paths.settings,
+        r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
+    );
     assert!(deployment_findings(&paths, Mode::Quick).is_empty());
     write(&paths.settings, r#"{"pi":{"enabled": "unset"}}"#);
     assert!(deployment_findings(&paths, Mode::Quick).is_empty());
@@ -89,7 +94,7 @@ fn settings_only_reports_rules_beyond_the_schema() {
         .contains("VALUE_NOT_FOR_THE_REPORT"));
     write(
         &paths.settings,
-        r#"{"pi":{"env":{"A_TEST_SETTING":"allowed"}}}"#,
+        r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false},"pi":{"env":{"A_TEST_SETTING":"allowed"}}}"#,
     );
     assert!(deployment_findings(&paths, Mode::Quick).is_empty());
 }
@@ -97,6 +102,11 @@ fn settings_only_reports_rules_beyond_the_schema() {
 #[test]
 fn deployment_none_missing_and_invalid_are_distinct() {
     let (_temp, paths) = rig();
+    // Claude Code and Antigravity need no install file, so they aren't part of this.
+    write(
+        &paths.settings,
+        r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
+    );
     assert_eq!(
         ids(&deployment_findings(&paths, Mode::Quick)),
         ["deployment.none"]
@@ -118,7 +128,10 @@ fn deployment_none_missing_and_invalid_are_distinct() {
 #[test]
 fn unsupported_versions_are_typed_and_startup_keeps_its_first_refusal() {
     let (_temp, paths) = rig();
-    write(&paths.settings, r#"{"claude_code":{"enabled":false}}"#);
+    write(
+        &paths.settings,
+        r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
+    );
     let mut config = json!({"format": 2,
         "claude_code": {"version": "0.0.0", "executable": paths.root().join("claude")},
         "antigravity": {"version": "0.0.1", "executable": paths.root().join("antigravity")},
@@ -177,6 +190,8 @@ fn executable_check_uses_enabled_hosts_and_never_runs_the_program() {
         &claude,
         format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
     );
+    // Antigravity has no section here, so whether it is reported depends on this computer.
+    write(&paths.settings, r#"{"antigravity":{"enabled":false}}"#);
     let findings = deployment_findings(&paths, Mode::Quick);
     assert_eq!(ids(&findings), ["host.executable_missing"]);
     assert_eq!(value(&findings[0], "count"), &count(3));
@@ -184,7 +199,10 @@ fn executable_check_uses_enabled_hosts_and_never_runs_the_program() {
         value(&findings[0], "path_2"),
         &path_value(&node.join("node"), PathCategory::Data)
     );
-    write(&paths.settings, r#"{"pi":{"enabled":false}}"#);
+    write(
+        &paths.settings,
+        r#"{"pi":{"enabled":false},"antigravity":{"enabled":false}}"#,
+    );
     let findings = deployment_findings(&paths, Mode::Quick);
     assert_eq!(value(&findings[0], "count"), &count(1));
     assert_eq!(
@@ -202,7 +220,10 @@ fn named_folders_missing_and_altered_are_separate_and_only_full_hashes() {
     let plugin = paths.root().join("plugin-main");
     let loader = paths.root().join("plugin-loader");
     let signin = paths.root().join("plugin-signin");
-    write(&paths.settings, r#"{"opencode2":{"enabled":false}}"#);
+    write(
+        &paths.settings,
+        r#"{"opencode2":{"enabled":false},"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
+    );
     deploy(
         &paths,
         json!({"format": 2, "opencode2": {
@@ -243,7 +264,10 @@ fn a_seal_cannot_read_a_file_outside_its_folder() {
 
     let (_temp, paths) = rig();
     let plugin = paths.root().join("plugin");
-    write(&paths.settings, r#"{"claude_code":{"enabled":false}}"#);
+    write(
+        &paths.settings,
+        r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
+    );
     deploy(
         &paths,
         json!({"format": 2, "claude_code": {
@@ -305,7 +329,7 @@ fn machine_checks_reuse_launch_refusals_and_respect_enablement() {
         &path_value(&opencode, PathCategory::Other)
     );
     let disabled = crate::settings::parse(
-        r#"{"opencode2":{"enabled":false},"claude_code":{"enabled":false}}"#,
+        r#"{"opencode2":{"enabled":false},"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
     )
     .unwrap();
     assert!(check(disabled).is_empty());
@@ -411,4 +435,43 @@ fn main_and_payer_use_their_own_migration_versions_not_user_version() {
     assert_eq!(value(&findings[0], "chain_2"), &code("payer_runs"));
     assert_eq!(value(&findings[0], "recorded_2"), &count(3));
     assert_eq!(value(&findings[0], "supported_2"), &count(1));
+}
+
+/// Claude Code and Antigravity run without an install file. Their chats' folders are then no
+/// sign that one was lost, one copy on this computer is enough, and a missing one is only a
+/// note.
+#[test]
+fn an_agent_that_is_not_installed_is_only_a_note() {
+    use crate::harness_discovery::DiscoverableHarness::{Antigravity, ClaudeCode};
+    let (_temp, paths) = rig();
+    for folder in ["claude-code/sessions/one", "antigravity/one"] {
+        std::fs::create_dir_all(paths.root().join(folder)).unwrap();
+    }
+    let missing: Vec<_> = [(ClaudeCode, "claude-code"), (Antigravity, "antigravity")]
+        .into_iter()
+        .filter(|(harness, _)| !harness_programs::any_copy(paths.root(), *harness))
+        .map(|(_, name)| code(name))
+        .collect();
+    let findings = deployment_findings(&paths, Mode::Quick);
+    let first = ids(&findings);
+    match missing.len() {
+        2 => assert_eq!(first, ["deployment.none"]),
+        1 => assert_eq!(first, ["host.not_installed"]),
+        _ => assert!(first.is_empty()),
+    }
+    deploy(&paths, json!({"format": 2}));
+    let findings = deployment_findings(&paths, Mode::Quick);
+    assert_eq!(findings.len(), usize::from(!missing.is_empty()));
+    if let Some(note) = findings.first() {
+        assert_eq!(ids(&findings), ["host.not_installed"]);
+        assert_eq!(note.severity(), Severity::Info);
+        for (n, name) in missing.iter().enumerate() {
+            assert_eq!(value(note, &format!("harness_{}", n + 1)), name);
+        }
+    }
+    write(
+        &paths.settings,
+        r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
+    );
+    assert!(deployment_findings(&paths, Mode::Quick).is_empty());
 }

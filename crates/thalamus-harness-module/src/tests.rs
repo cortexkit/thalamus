@@ -72,6 +72,7 @@ async fn a_full_start_records_exactly_the_reported_chains() {
         &Default::default(),
         &crate::module_secrets::Secrets::stand_in(),
         &crate::config::tests::at(&data_root),
+        &crate::harness_programs::Programs::stand_in(&data_root),
         Default::default(),
     )
     .unwrap();
@@ -125,6 +126,7 @@ pub(crate) fn started_schema(path: &Path) -> Vec<(String, String, String)> {
         &Default::default(),
         &crate::module_secrets::Secrets::stand_in(),
         &crate::config::tests::at(&data_root),
+        &crate::harness_programs::Programs::stand_in(&data_root),
         Default::default(),
     )
     .unwrap();

@@ -8,6 +8,8 @@ pub mod gateway;
 pub(crate) mod history;
 pub mod hook;
 pub(crate) mod host;
+pub(crate) mod layouts;
+pub(crate) use layouts::save_recorded as save_recorded_layouts;
 pub(crate) mod ports;
 mod process;
 mod resume;

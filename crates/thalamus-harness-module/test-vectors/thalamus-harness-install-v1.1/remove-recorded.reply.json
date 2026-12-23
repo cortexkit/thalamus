@@ -1,0 +1,10 @@
+{
+  "result": {
+    "download_bytes": 4,
+    "harness": "claude-code",
+    "sign_ins": [
+      "oauth:anthropic"
+    ],
+    "state": "not_installed"
+  }
+}

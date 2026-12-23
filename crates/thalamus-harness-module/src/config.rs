@@ -456,19 +456,38 @@ pub(crate) struct LaunchConfig {
     pub closed_history: ClosedHistory,
     pub opencode2: Option<crate::opencode2::Config>,
     pub pi: Option<PiConfig>,
+    /// The program `config.json` names for Claude Code, while it is switched on.
     pub claude_code: Option<crate::claude_code::Config>,
+    /// Claude Code is switched on and `config.json` has no section for it: its host looks
+    /// for the program on this computer (`crate::harness_programs`).
+    pub finds_claude_code: bool,
+    /// The program `config.json` names for Antigravity, while both switch it on.
     pub antigravity: Option<crate::antigravity::Config>,
+    /// The same as `finds_claude_code`, for Antigravity.
+    pub finds_antigravity: bool,
     pub warnings: Vec<Problem>,
 }
 
 impl LaunchConfig {
+    /// Whether this start has a Claude Code host, wherever its program comes from.
+    pub(crate) fn hosts_claude_code(&self) -> bool {
+        self.claude_code.is_some() || self.finds_claude_code
+    }
+
+    /// Whether this start has an Antigravity host, wherever its program comes from.
+    pub(crate) fn hosts_antigravity(&self) -> bool {
+        self.antigravity.is_some() || self.finds_antigravity
+    }
+
     #[cfg(not(windows))]
     pub(crate) fn same_settings(&self, other: &Self) -> bool {
         self.settings == other.settings
             && self.opencode2 == other.opencode2
             && self.pi == other.pi
             && self.claude_code == other.claude_code
+            && self.finds_claude_code == other.finds_claude_code
             && self.antigravity == other.antigravity
+            && self.finds_antigravity == other.finds_antigravity
             && self.model_facts_enabled == other.model_facts_enabled
             && self.closed_history == other.closed_history
     }
@@ -554,6 +573,7 @@ impl LaunchConfig {
                 }),
             })
             .filter(|_| settings.pi.enabled);
+        let finds_claude_code = settings.claude_code.enabled && deployment.claude_code.is_none();
         let claude_code = deployment
             .claude_code
             .map(|config| crate::claude_code::Config {
@@ -563,6 +583,8 @@ impl LaunchConfig {
                 fork_tools: settings.claude_code.fork_tools,
             })
             .filter(|_| settings.claude_code.enabled);
+        // A section that switches it off keeps it off.
+        let finds_antigravity = settings.antigravity.enabled && deployment.antigravity.is_none();
         let antigravity = deployment
             .antigravity
             .filter(|config| config.enabled && settings.antigravity.enabled)
@@ -578,7 +600,9 @@ impl LaunchConfig {
             opencode2,
             pi,
             claude_code,
+            finds_claude_code,
             antigravity,
+            finds_antigravity,
             warnings,
         }
     }
@@ -650,17 +674,19 @@ fn worker_server_resolves_from_old_and_new_approved_views() {
         .unwrap();
         let settings = crate::settings::from_effective(view).unwrap();
         assert_eq!(
-            serde_json::to_value(&settings).unwrap()["opencode2"].get("worker_server"),
+            serde_json::to_value(&settings).unwrap()["opencode2"]["worker_server"],
             view["opencode2"]
                 .get("worker_server")
-                .filter(|value| **value == true),
+                .cloned()
+                .unwrap_or(json!(true)),
         );
         LaunchConfig::resolve(deployment, settings)
             .opencode2
             .unwrap()
             .worker_server
     };
-    assert!(!resolve(&view));
+    // A view approved before the setting existed gets its default.
+    assert!(resolve(&view));
     view["opencode2"]["worker_server"] = json!(false);
     assert!(!resolve(&view));
     view["opencode2"]["worker_server"] = json!(true);

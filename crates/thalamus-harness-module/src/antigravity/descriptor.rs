@@ -1,6 +1,8 @@
 //! Read the raw protobuf descriptors in the installed executable. The decoder uses
 //! field names from those descriptors, never a compiled-in Google schema.
 
+use super::layouts::Layouts;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
@@ -112,37 +114,101 @@ impl<'a> Fields<'a> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct Attribute {
     number: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<String>,
 }
 
 type Definition = HashMap<String, Attribute>;
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct Decoder(HashMap<String, Definition>);
 
-type Key = (String, String);
-static DECODERS: Mutex<Option<HashMap<Key, Arc<Decoder>>>> = Mutex::new(None);
+/// What has been loaded, by the executable's SHA-256.
+static DECODERS: Mutex<Option<HashMap<String, Arc<Decoder>>>> = Mutex::new(None);
 
+fn cached(sha256: &str) -> Option<Arc<Decoder>> {
+    DECODERS.lock().unwrap().as_ref()?.get(sha256).cloned()
+}
+
+fn cache(sha256: &str, decoder: Decoder) -> Arc<Decoder> {
+    DECODERS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .entry(sha256.to_owned())
+        .or_insert_with(|| Arc::new(decoder))
+        .clone()
+}
+
+/// Which executables [`load`] takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Releases {
+    /// A release this build knows, and on Linux x64 its very file.
+    Known,
+    /// Any whose steps can be read, for a program found on this computer. Its version may
+    /// be newer than this build.
+    Any,
+}
+
+/// The executable at `path`, about to be run: its SHA-256 and what it describes, which is
+/// saved so its chats can be read without it.
 pub(super) fn load(
     path: &Path,
     version: &str,
-    expected: Option<&str>,
+    releases: Releases,
+    layouts: &Layouts,
 ) -> Result<(String, Arc<Decoder>), String> {
-    let pinned_linux_image = pinned_linux_image(version)
-        .ok_or_else(|| format!("Antigravity version {version} is not supported"))?;
-    if let Some(expected) = expected {
-        let key = (version.to_owned(), expected.to_owned());
-        if let Some(decoder) = DECODERS
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|cache| cache.get(&key))
-            .cloned()
-        {
-            return Ok((expected.to_owned(), decoder));
-        }
+    let pinned = pinned_linux_image(version);
+    if releases == Releases::Known && pinned.is_none() {
+        return Err(format!("Antigravity version {version} is not supported"));
     }
+    let (hash, binary) = read(path)?;
+    if releases == Releases::Known
+        && cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && pinned != Some(hash.as_str())
+    {
+        return Err("Antigravity executable does not match the pinned Linux x64 release".into());
+    }
+    let decoder = match cached(&hash) {
+        Some(decoder) => decoder,
+        None => cache(&hash, Decoder::from_binary(&binary)?),
+    };
+    layouts.save_or_warn(&hash, version, &decoder);
+    Ok((hash, decoder))
+}
+
+/// What the executable that wrote a recorded chat describes: from its saved layout, or else
+/// from the executable itself, if it is still the recorded one.
+pub(super) fn recorded(
+    path: &Path,
+    version: &str,
+    sha256: &str,
+    layouts: Option<&Layouts>,
+) -> Result<Arc<Decoder>, String> {
+    if let Some(decoder) = cached(sha256) {
+        return Ok(decoder);
+    }
+    if let Some(decoder) = layouts.and_then(|layouts| layouts.read(sha256)) {
+        return Ok(cache(sha256, decoder));
+    }
+    let (_, binary) = read(path)
+        .ok()
+        .filter(|(hash, _)| hash == sha256)
+        .ok_or_else(|| {
+            format!("Antigravity {version}, which wrote this chat, is no longer installed")
+        })?;
+    let decoder = cache(sha256, Decoder::from_binary(&binary)?);
+    if let Some(layouts) = layouts {
+        layouts.save_or_warn(sha256, version, &decoder);
+    }
+    Ok(decoder)
+}
+
+/// The executable's SHA-256 and its bytes.
+fn read(path: &Path) -> Result<(String, Vec<u8>), String> {
     let mut binary = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(MAX_IMAGE + 1).read_to_end(&mut binary))
@@ -150,22 +216,15 @@ pub(super) fn load(
     if binary.len() as u64 > MAX_IMAGE {
         return Err("Antigravity executable exceeds the size limit".into());
     }
-    let hash = format!("{:x}", Sha256::digest(&binary));
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) && hash != pinned_linux_image {
-        return Err("Antigravity executable does not match the pinned Linux x64 release".into());
+    Ok((format!("{:x}", Sha256::digest(&binary)), binary))
+}
+
+/// For tests: forget what was loaded, as a module that starts again has.
+#[cfg(test)]
+pub(super) fn forget(sha256: &str) {
+    if let Some(cache) = DECODERS.lock().unwrap().as_mut() {
+        cache.remove(sha256);
     }
-    if expected.is_some_and(|expected| expected != hash) {
-        return Err("Antigravity executable has changed since the session was recorded".into());
-    }
-    let key = (version.to_owned(), hash.clone());
-    let mut cache = DECODERS.lock().unwrap();
-    let cache = cache.get_or_insert_with(HashMap::new);
-    if let Some(decoder) = cache.get(&key) {
-        return Ok((hash, decoder.clone()));
-    }
-    let decoder = Arc::new(Decoder::from_binary(&binary)?);
-    cache.insert(key, decoder.clone());
-    Ok((hash, decoder))
 }
 
 fn qualified(name: &str) -> bool {
@@ -199,7 +258,12 @@ impl Decoder {
             }
             decoder.file_prefix(&binary[start..]);
         }
-        let known = decoder
+        decoder.complete()
+    }
+
+    /// Itself, when it describes what reading a step needs.
+    pub(super) fn complete(self) -> Result<Self, String> {
+        let known = self
             .0
             .get(STEP)
             .ok_or("Antigravity executable has no Step descriptor")?;
@@ -216,7 +280,7 @@ impl Decoder {
                 return Err(format!("Antigravity Step descriptor is missing {member}"));
             }
         }
-        Ok(decoder)
+        Ok(self)
     }
 
     fn file_prefix(&mut self, data: &[u8]) {

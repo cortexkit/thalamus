@@ -61,6 +61,7 @@ pub mod harness_discovery;
 pub mod harness_install;
 pub mod harness_move_command;
 pub mod harness_ops;
+pub(crate) mod harness_programs;
 pub mod harness_versions;
 pub(crate) use thalamus_harness_runner::head_tools;
 pub mod health;

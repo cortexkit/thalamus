@@ -9,7 +9,7 @@ use flate2::read::MultiGzDecoder;
 use tar::{Archive, Entry, EntryType};
 use thalamus_harness_support::private_fs;
 
-use super::{disk, name_key, ArtifactId, ErrorCode, InstallError, Result};
+use super::{disk, name_key, ArtifactId, ErrorCode, FailureCause, InstallError, Result};
 
 pub(super) fn extract(
     mut verified: impl Read,
@@ -210,7 +210,10 @@ fn add_path(
             node.explicit |= explicit;
         } else {
             if directory && !name.is_empty() {
-                private_fs::create_dir(&path).map_err(invalid)?;
+                private_fs::create_dir(&path).map_err(|why| {
+                    let cause = FailureCause::of_io(&why, FailureCause::Internal);
+                    invalid(why).because(cause)
+                })?;
             }
             tree.insert(
                 key.clone(),
@@ -240,11 +243,13 @@ fn write_file(source: &mut impl Read, path: &Path, executable: bool) -> Result<u
         Ok(count)
     };
     write().map_err(|why| {
+        let cause = FailureCause::of_io(&why, FailureCause::Internal);
         InstallError::at(
             ErrorCode::InstallFailed,
             path,
             format!("cannot extract artifact: {why}"),
         )
+        .because(cause)
     })
 }
 

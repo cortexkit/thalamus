@@ -12,7 +12,7 @@ use super::{
     archive,
     disk::{self, DirectoryId, Layout, Record, State},
     download, name_key, probe, prune, ArtifactId, ArtifactPlatform, DownloadProgress, ErrorCode,
-    Harness, InstallError, InstallStore, JobState, Phase, Result,
+    FailureCause, Harness, InstallError, InstallStore, JobState, Phase, Result,
 };
 
 /// Identity of a job's initial default or of a freshly revalidated eligible default.
@@ -22,6 +22,7 @@ pub struct InstallTarget {
     version: String,
     artifact: ArtifactId,
     url: String,
+    bytes: Option<u64>,
 }
 
 impl From<&EligibleDefault<'_>> for InstallTarget {
@@ -30,6 +31,7 @@ impl From<&EligibleDefault<'_>> for InstallTarget {
             version: default.version.into(),
             artifact: default.artifact.into(),
             url: default.artifact.url.clone(),
+            bytes: default.artifact.bytes,
         }
     }
 }
@@ -99,13 +101,20 @@ impl Drop for Lease {
         };
         *state = match self.outcome.get_mut().ok().and_then(Option::take) {
             Some(Ok(())) => None,
-            outcome => Some(JobState::Failed {
-                reason: match outcome {
-                    Some(Err(error)) => error.reason,
-                    _ => "private install job stopped before completion".into(),
-                },
-                progress,
-            }),
+            outcome => {
+                let (reason, cause) = match outcome {
+                    Some(Err(error)) => (error.reason, error.cause),
+                    _ => (
+                        "private install job stopped before completion".into(),
+                        FailureCause::Internal,
+                    ),
+                };
+                Some(JobState::Failed {
+                    reason,
+                    cause,
+                    progress,
+                })
+            }
         };
     }
 }
@@ -282,7 +291,10 @@ impl InstallJob {
             }
             probe::verify(self.harness, entry, &scratch, version)
                 .await
-                .map_err(|error| InstallError::at(ErrorCode::Conflict, entry, error))?;
+                .map_err(|error| {
+                    let cause = error.cause;
+                    InstallError::at(ErrorCode::Conflict, entry, error).because(cause)
+                })?;
             self.clear_scratch()?;
         } else {
             let lease = self.lease.clone();
@@ -379,8 +391,15 @@ impl InstallJob {
         )?);
         let folder = self.checked_stage(self.scratch.as_ref())?;
         let file = tempfile::tempfile_in(&folder)
-            .map_err(|error| InstallError::at(ErrorCode::InstallFailed, &folder, error))?;
-        let file = download::verified(uri, file, &self.target.artifact.sha256, report).await?;
+            .map_err(|error| InstallError::io(ErrorCode::InstallFailed, &folder, error))?;
+        let file = download::verified(
+            uri,
+            file,
+            &self.target.artifact.sha256,
+            self.target.bytes,
+            report,
+        )
+        .await?;
         // The blocking task owns the job while it writes. If the waiter is dropped, the
         // staging cleanup cannot race the still-running extractor.
         tokio::task::spawn_blocking(move || self.unpack(file, platform).map(|()| self))
@@ -562,7 +581,7 @@ impl InstallJob {
             } else {
                 ErrorCode::InstallFailed
             };
-            InstallError::at(code, &path, error)
+            InstallError::io(code, &path, error)
         })?;
         self.stage = None;
         layout.sync_publication()
@@ -685,6 +704,7 @@ impl InstallJob {
             },
         )?;
         self.pending = None;
+        self.store.0.selection.send_replace(());
         if let Err(error) = prune(&layout, state, &active) {
             tracing::warn!(%error, "could not prune extra private harness versions");
         }
@@ -828,7 +848,7 @@ fn new_stage(layout: &Layout<'_>, prefix: &str) -> Result<Stage> {
                 });
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(InstallError::at(ErrorCode::InstallFailed, &path, error)),
+            Err(error) => return Err(InstallError::io(ErrorCode::InstallFailed, &path, error)),
         }
     }
 }

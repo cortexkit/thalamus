@@ -5,9 +5,10 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use super::{CurrentList, State, StatusReader, StatusRow, StatusRows};
 use crate::{
     config::HarnessPaths,
-    harness_discovery::{DiscoverableHarness, SearchPaths, SelectionMode},
+    harness_discovery::{DiscoverableHarness, SearchPaths, SelectionMode, Unusable},
     harness_install::{
-        ArtifactPlatform, DownloadProgress, ErrorCode, InstallError, InstallTarget, JobState,
+        ArtifactPlatform, DownloadProgress, ErrorCode, FailureCause, InstallError, InstallTarget,
+        JobState,
     },
     harness_versions::{compare_versions, DefaultRefusal, Document, ListError},
     runner::Refusal,
@@ -88,21 +89,22 @@ impl StatusReader {
                 .discover_with(harness, explicit, paths, &list, || {
                     // This callback runs only after explicit and personal candidates.
                     if let Err(why) = self.check_install_paths(harness) {
+                        // The refusal is what the caller gets; the row only has to fail.
                         let message = why.message.clone();
                         private_refusal = Some(why);
-                        return Err(message);
+                        return Err(Unusable::new(FailureCause::Internal, message));
                     }
                     self.store
                         .selected(harness, SelectionMode::Status)
                         .map_err(|why| {
-                            let message = why.reason.clone();
+                            let unusable = Unusable::new(why.cause, why.reason.clone());
                             if matches!(
                                 why.kind,
                                 ErrorCode::UnsafePath | ErrorCode::InstallStateDamaged
                             ) {
                                 private_refusal = Some(store_refusal(why));
                             }
-                            message
+                            unusable
                         })
                 })
                 .await;

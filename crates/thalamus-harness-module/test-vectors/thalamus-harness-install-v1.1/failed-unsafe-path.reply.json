@@ -1,0 +1,36 @@
+{
+  "result": {
+    "harnesses": [
+      {
+        "download_bytes": 4,
+        "harness": "claude-code",
+        "reason": "/fixture/harnesses/claude-code/2.1.8/package/claude: not a real directory or regular file",
+        "reason_code": "unsafe_path",
+        "sign_ins": [
+          "oauth:anthropic"
+        ],
+        "source": "thalamus",
+        "state": "failed"
+      },
+      {
+        "harness": "antigravity",
+        "sign_ins": [
+          "antigravity:google"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "opencode",
+        "sign_ins": [
+          "apikey:opencode-zen"
+        ],
+        "state": "not_installed"
+      },
+      {
+        "harness": "pi",
+        "sign_ins": [],
+        "state": "not_installed"
+      }
+    ]
+  }
+}

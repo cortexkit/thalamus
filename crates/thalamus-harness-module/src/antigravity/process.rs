@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use thalamus_harness::process_identity as identity;
 
 use super::hook;
+use crate::harness_programs::Hold;
 
 pub(super) fn home(folder: &Path) -> PathBuf {
     folder.join("home")
@@ -42,7 +43,7 @@ fn directories(folder: &Path) -> BTreeMap<String, PathBuf> {
     dirs
 }
 
-fn private_dir(path: &Path) -> io::Result<()> {
+pub(super) fn private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -150,7 +151,11 @@ impl Spec<'_> {
         Ok((McpConfigFile(mcp_config), start_text))
     }
 
-    pub async fn start(&self) -> Result<(Process, String, ChildStdin, ChildStdout), String> {
+    /// `hold` keeps the program from being removed until the process is proven gone.
+    pub async fn start(
+        &self,
+        hold: Hold,
+    ) -> Result<(Process, String, ChildStdin, ChildStdout), String> {
         // Do not race a supervisor retiring the previous process against a new reader of
         // the same agent database. PID reuse is not proof that the old launch is alive.
         if let Some(record) = contained::earlier_launch(self.folder)? {
@@ -211,6 +216,7 @@ impl Spec<'_> {
         Ok((
             Process {
                 child,
+                hold,
                 _mcp_config: mcp_config,
             },
             start_text,
@@ -278,6 +284,7 @@ impl Drop for McpConfigFile {
 
 pub(super) struct Process {
     child: Child,
+    hold: Hold,
     _mcp_config: McpConfigFile,
 }
 
@@ -301,11 +308,14 @@ impl Process {
                 let _ = process.child.start_kill();
                 let _ = process.child.wait().await;
             }
+            process.hold.release_if_gone();
         }
         #[cfg(windows)]
         {
-            let _ = self.child.stop(|| {}).await;
-            let _ = self.child.wait().await;
+            let mut process = self;
+            let _ = process.child.stop(|| {}).await;
+            let _ = process.child.wait().await;
+            process.hold.release_if_gone();
         }
     }
 }

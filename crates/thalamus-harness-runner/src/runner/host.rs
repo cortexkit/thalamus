@@ -1170,6 +1170,16 @@ pub trait Host: std::any::Any + Send + Sync {
     ) -> Option<thalamus_harness::ledger::RunModel> {
         None
     }
+    /// Why no program can run for this host, for a host that looks for its program on this
+    /// computer; `None` from a host whose program is named by the deployment. `key` is the
+    /// session the work is for, when it exists. The check answers `None` as well while that
+    /// session's process runs, because it then needs no program.
+    fn program_refusal<'a>(
+        &'a self,
+        _key: Option<&'a str>,
+    ) -> Option<super::program_refusal::ProgramCheck<'a>> {
+        None
+    }
     /// Launch (or relaunch, with `launch.native_id`) the private host. A refusal is the
     /// manager's `{"ok":false,...}` reply.
     async fn launch(

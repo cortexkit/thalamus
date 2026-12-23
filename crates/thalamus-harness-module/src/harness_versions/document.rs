@@ -266,6 +266,20 @@ pub struct Artifact {
     pub kind: String,
     pub sha256: String,
     pub entry: String,
+    /// The size of the download, in bytes. Lists published before it existed omit it.
+    #[serde(default, deserialize_with = "deserialize_bytes")]
+    pub bytes: Option<u64>,
+}
+
+fn deserialize_bytes<'de, D: Deserializer<'de>>(reader: D) -> Result<Option<u64>, D::Error> {
+    let bytes = u64::deserialize(reader)?;
+    if (1..=MAX_SAFE_INTEGER).contains(&bytes) {
+        Ok(Some(bytes))
+    } else {
+        Err(serde::de::Error::custom(
+            "artifact bytes must be a positive safe integer",
+        ))
+    }
 }
 
 #[derive(Debug)]

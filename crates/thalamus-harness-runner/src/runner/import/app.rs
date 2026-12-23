@@ -1,5 +1,6 @@
 use super::{install, list, store, view};
-use crate::runner::{compaction, harness_move, Refusal, Runner};
+use crate::runner::program_refusal::NoProgram;
+use crate::runner::{compaction, harness_move, host, Refusal, Runner};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
@@ -264,11 +265,13 @@ pub async fn serve(
         }
         Request::Prepare(params) => {
             check_key(runner, PREPARE, &params.request_key, &params)?;
+            check_host(runner, PREPARE, &params.request_key, params.source.harness)?;
             install::prepared::serve(runner, params).await
         }
         Request::Discard(params) => install::prepared::discard(runner, &params.prepare_id).await,
         Request::Install(params) => {
             check_key(runner, INSTALL, &params.request_key, &params)?;
+            check_host(runner, INSTALL, &params.request_key, params.source.harness)?;
             install::serve(runner, params).await
         }
         Request::InstallView(params) => {
@@ -305,6 +308,29 @@ fn check_key(runner: &Runner, op: &str, key: &str, params: &impl Serialize) -> R
         ));
     }
     Ok(())
+}
+
+/// Refuse to bring in a chat for a harness this module runs no host for, before anything is
+/// staged or recorded, so the same request goes on once the harness is there. A request
+/// that already ended needs no host, and gets its recorded answer.
+fn check_host(runner: &Runner, op: &str, key: &str, harness: Harness) -> Result<(), Refusal> {
+    let harness = match harness {
+        Harness::Opencode2 => host::OPENCODE2,
+        Harness::Pi => host::PI,
+    };
+    if runner.hosts.contains_key(harness) {
+        return Ok(());
+    }
+    let answered = runner
+        .store
+        .read("", |tx| install::stored_reply(tx.tx, op, key))
+        .map_err(|_| unavailable())?
+        .is_some();
+    if answered {
+        Ok(())
+    } else {
+        Err(NoProgram::NotInstalled.refusal(harness))
+    }
 }
 
 pub(super) fn unavailable() -> Refusal {
