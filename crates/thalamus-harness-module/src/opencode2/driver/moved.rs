@@ -33,9 +33,9 @@ use thalamus_harness_opencode::v2::Client;
 /// Lines of the file handed to the runner per batch. Each batch is stored in one
 /// transaction on the store's single writer, which every session shares, so other
 /// sessions' writes wait for it: no write of this intake may hold the writer longer than
-/// 250 ms. Batches of 500 rows of a realistic session held it up to 505 ms; 200 keeps
-/// each write well under the bound.
-pub(crate) const BATCH: usize = 200;
+/// 250 ms. On a computer with many builds running, 137 messages with their tool calls held it
+/// for 645 ms.
+pub(crate) const BATCH: usize = 50;
 
 /// Lines of the file read back from the server by id before the file is taken in.
 pub(crate) const SAMPLES: usize = 32;

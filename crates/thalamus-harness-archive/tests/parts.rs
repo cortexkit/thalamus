@@ -5,6 +5,7 @@ mod common;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use broca_protocol::caller::RunFinishReason;
@@ -598,11 +599,21 @@ async fn an_own_part_is_read_while_its_writer_is_open() {
     writer.begin_step(manifest(&chat)).unwrap();
     writer.append_page(chat.clone()).await.unwrap();
     let part = writer.seal(5_000).await.unwrap();
-    let before = snapshot(&folder);
+    // The open writer keeps its lease, and Windows sets that file's time a little later.
+    let files = || {
+        let mut files = snapshot(&folder);
+        for (path, (changed, _)) in &mut files {
+            if path.starts_with("leases") {
+                *changed = SystemTime::UNIX_EPOCH;
+            }
+        }
+        files
+    };
+    let before = files();
     let reader = open_part(&data, &key(), &part).await.unwrap();
     let page = reader.page(1, 3).await.unwrap();
     assert_eq!(page[1], normalize(chat[1].clone()).unwrap());
-    assert_eq!(before, snapshot(&folder), "a read changes no file");
+    assert_eq!(before, files(), "a read changes no file");
     drop(writer);
 }
 
