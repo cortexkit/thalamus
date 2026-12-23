@@ -280,6 +280,7 @@ async fn the_served_models_follow_the_program_at_once() {
             let host = host.clone();
             async move { host.unserved_models().await }
         },
+        |_| {},
     );
     let _program = programs.follow(CLAUDE);
     let list = || served(&module.runner)["harnesses"][CLAUDE_CODE].clone();

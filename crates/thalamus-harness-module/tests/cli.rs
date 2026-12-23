@@ -5,6 +5,8 @@ mod scratch;
 
 #[path = "cli/doctor.rs"]
 mod doctor;
+#[path = "cli/harness.rs"]
+mod harness;
 
 fn staged_harness() -> std::path::PathBuf {
     ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"))
@@ -30,9 +32,14 @@ fn manifest_flag_prints_registration_json_without_touching_home() {
     assert!(lines.next().is_none(), "{stdout}");
     let manifest: subc_protocol::manifest::ModuleManifest = serde_json::from_str(line).unwrap();
     assert_eq!(manifest.protocol_ver, subc_protocol::PROTOCOL_VERSION);
+    // The names `ck` runs this program under are for whoever installs it, so only this
+    // output has them.
+    let mut expected = serde_json::to_value(thalamus_harness_module::wire::manifest(None)).unwrap();
+    expected["cli_faces"] =
+        serde_json::json!([{"name": "harness", "binary": "ck-thalamus-harness"}]);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(line).unwrap(),
-        serde_json::to_value(thalamus_harness_module::wire::manifest(None)).unwrap()
+        expected
     );
     assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
 }

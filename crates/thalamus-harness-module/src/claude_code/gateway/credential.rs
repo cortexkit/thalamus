@@ -345,19 +345,22 @@ impl Vault {
     }
 }
 
-/// A listed row the gateway may send with: an active Anthropic OAuth subscription the
-/// module may read, naming its account. API keys never qualify.
-fn subscription(row: ListedCredential) -> Option<Account> {
-    let usable = row.auth_method.as_deref() == Some("oauth")
+/// Whether the gateway may send with a listed row: an active Anthropic OAuth subscription
+/// the module may read, naming its account. API keys never qualify.
+pub(crate) fn is_subscription(row: &ListedCredential) -> bool {
+    row.auth_method.as_deref() == Some("oauth")
         && row.categories.iter().any(|c| c == "anthropic-native")
         && row.refresh_adapter.as_deref() == Some("anthropic")
         && row.state == "active"
         && row.operations.iter().any(|op| op == "read")
-        && !row.id.is_empty();
-    let account_id = row.account_id.filter(|id| !id.is_empty())?;
-    usable.then_some(Account {
+        && !row.id.is_empty()
+        && row.account_id.as_deref().is_some_and(|id| !id.is_empty())
+}
+
+fn subscription(row: ListedCredential) -> Option<Account> {
+    is_subscription(&row).then_some(Account {
+        account_id: row.account_id?,
         credential_id: row.id,
-        account_id,
         plan_tier: row.plan_tier.filter(|tier| !tier.trim().is_empty()),
         routing: None,
     })

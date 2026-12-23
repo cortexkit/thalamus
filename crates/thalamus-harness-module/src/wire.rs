@@ -1568,6 +1568,9 @@ async fn run_inner(
                 observe(&runner, &serving);
                 #[cfg(any(unix, windows))]
                 crate::pi_hosted::sessions::check_at_start(&root, &health);
+                if !config.hosts_claude_code() {
+                    crate::harness_sign_ins::forget(&root);
+                }
                 disabled_hosts::stop(
                     &root,
                     &config,
@@ -1678,7 +1681,17 @@ async fn run_inner(
         let phase_started = tokio::time::Instant::now();
         let claude_code = match (&runner, &ledger, claude_code) {
             (Some(runner), Some(ledger), Some(host)) if start_error.is_none() => {
-                match start_claude_code(runner, ledger, host, resolver.clone(), &programs).await {
+                let hosts_antigravity = config.hosts_antigravity();
+                match start_claude_code(
+                    runner,
+                    ledger,
+                    host,
+                    resolver.clone(),
+                    &programs,
+                    hosts_antigravity,
+                )
+                .await
+                {
                     Ok(started) => Some(started),
                     Err(error) => {
                         tracing::error!(target: "lifecycle", %error,
@@ -2115,6 +2128,7 @@ async fn start_claude_code(
     host: Arc<crate::claude_code::host::ClaudeCodeHost>,
     resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
     programs: &Arc<crate::harness_programs::Programs>,
+    hosts_antigravity: bool,
 ) -> Result<ClaudeCode, Error> {
     use crate::claude_code::{gateway, mcp};
     let server = mcp::Server::new();
@@ -2138,17 +2152,21 @@ async fn start_claude_code(
     let old_plugins = host.clone();
     tokio::task::spawn_blocking(move || old_plugins.remove_other_plugins());
     let catalog_host = host.clone();
+    let root = programs.root().to_owned();
     let harness = crate::harness_discovery::DiscoverableHarness::ClaudeCode;
     Ok(ClaudeCode {
         host,
         _tools: tools,
         _gateway: gateway,
-        _serves: runner
-            .serves
-            .watch_vault(resolver, programs.changes(harness), move || {
+        _serves: runner.serves.watch_vault(
+            resolver,
+            programs.changes(harness),
+            move || {
                 let host = catalog_host.clone();
                 async move { host.unserved_models().await }
-            }),
+            },
+            move |rows| crate::harness_sign_ins::listed(&root, rows, hosts_antigravity),
+        ),
         _program: programs.follow(harness),
     })
 }

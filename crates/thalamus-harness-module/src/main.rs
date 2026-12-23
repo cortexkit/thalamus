@@ -12,11 +12,11 @@ fn help_text() -> String {
 fn main() -> std::process::ExitCode {
     use std::process::Termination;
 
-    let mut args = std::env::args_os().skip(1).peekable();
-    if args.peek().is_some_and(|arg| arg == "doctor") {
-        return thalamus_harness_module::doctor::run(&args.skip(1).collect::<Vec<_>>());
+    let args = thalamus_harness_module::cli::arguments(std::env::args_os());
+    if args.first().is_some_and(|arg| arg == "doctor") {
+        return thalamus_harness_module::doctor::run(&args[1..]);
     }
-    run(args).report()
+    run(args.into_iter()).report()
 }
 
 fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
@@ -35,7 +35,7 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
         Command::MigrationChains => {
             println!("{}", thalamus_harness_module::cli::migration_chains())
         }
-        Command::Manifest => println!("{}", serde_json::to_string(&wire::manifest(None))?),
+        Command::Manifest => println!("{}", thalamus_harness_module::cli::printed_manifest()?),
         Command::Help => println!("{}", help_text()),
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
@@ -73,6 +73,9 @@ fn run(args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Error> {
         }
         Command::HarnessMove(args) => {
             std::process::exit(thalamus_harness_module::harness_move_command::run(args))
+        }
+        Command::Harness(args) => {
+            std::process::exit(thalamus_harness_module::harness_command::run(args))
         }
         Command::ReclaimLines(args) => {
             std::process::exit(thalamus_harness_module::reclaim_lines::run(args))

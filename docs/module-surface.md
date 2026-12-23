@@ -4,7 +4,7 @@ Thalamus (Third-Party Harnesses) runs `ck-thalamus-harness` as the daemon module
 `thalamus-harness`, which hosts
 OpenCode 2 sessions, Pi heads and Claude Code sessions. The subconscious daemon starts
 the module with `--subc <connection-file>`. Operators run the other commands below
-directly. Some work offline; `restore-agents`, `retention-apply`, `harness-move`,
+directly. Some work offline; `harness`, `restore-agents`, `retention-apply`, `harness-move`,
 and `repair-hidden-pi-replies --connection` contact the running module.
 
 Requests reach a module through the daemon as `{"method": "<op>", "params": {...}}`. A
@@ -39,6 +39,10 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. Pass prefrontal's prepared `session_id` as `--session-name` for Claude Code only. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
 | `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
 | `ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <destination-ref> --source-ref <source-ref>` | Set aside an unused Claude Code destination admitted after its move was canceled (§4). |
+| `ck-thalamus-harness harness status [--json] [--subc <connection-file>]` | Print one line per agent program: its version, whether CortexKit installed it or it was found on this computer, and for a missing one the command that installs it. |
+| `ck-thalamus-harness harness install claude-code\|antigravity [--json] [--subc <connection-file>]` | Have the running module install a program, after the person confirmed it, and show the progress until it is done. A program that is there already is left as it is; an install that runs already is joined. |
+| `ck-thalamus-harness harness remove claude-code\|antigravity [--json] [--subc <connection-file>]` | Have the running module remove the copies it installed itself. A person's own copy stays. |
+| `ck-thalamus-harness --manifest` | Print the registration manifest as JSON, with the built-in defaults and without starting a host. Only here it also has `cli_faces`: the names under which `ck` runs this program. |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
 | `ck-thalamus-harness repair-hidden-pi-replies --data <module data folder> --session <session_ref> [--apply]` | Check the runner's index for historical Pi error replies that Pi hid after intake. Dry run by default. Stop the module before using either mode. |
 | `ck-thalamus-harness repair-hidden-pi-replies --connection <file> --session <session_ref> --ordinal <n> [--ordinal <n> …] [--apply]` | Check only the listed ordinals while the module is running. With `--apply`, approve the daemon's operator prompt to repair them (§4). Do not combine with `--data`. |
@@ -47,6 +51,19 @@ Exactly one command is accepted. The whole argument list is parsed first, so an
 unknown argument is refused before the launch nonce, the connection file or the daemon
 is touched. Proven by `unknown_flag_is_refused_before_any_io` and
 `version_and_migration_chains_are_offline` in `crates/thalamus-harness-module/tests/cli.rs`.
+
+Started under the name `ck-harness` (`ck-harness.exe` on Windows), the program takes the
+arguments of `harness`, so `ck harness install claude-code` runs `ck-harness install
+claude-code`. Whoever installs the module creates that second name from `cli_faces`.
+
+`harness` finds the daemon as `ck` does when `--subc` is absent. It exits 0 when it did
+what was asked, 1 when it didn't, and 2 for wrong arguments. A person gets sentences:
+results on stdout, refusals and failures on stderr. With `--json`, stdout has the module's
+own replies, one per line, and nothing else; an install prints its first reply and then
+each `harness.status` reply it polls, once a second. Until the module has answered an
+install or a removal, the command neither writes to the terminal nor reads from it,
+because the daemon may ask there whether it's the person. Ctrl-C during a download ends
+only the command, with exit code 1; the module goes on.
 
 `harness-move` writes the reply JSON to stdout and exits 0 for success or 1 for a
 refusal. It writes usage and transport errors to stderr and exits 2.
@@ -79,7 +96,10 @@ paths if you invoke the module's `doctor check` command directly.
 | `store.missing` | The main database is absent, as it is before the first start. |
 | `store.schema_ahead` | The main or payer database was upgraded by a newer release; this build cannot use that schema. |
 | `settings.invalid` | User settings break a rule the module checks in addition to the declared settings schema. |
-| `deployment.none` | No agent program was set up on this computer yet: the install file is absent and no agent ever ran. |
+| `deployment.none` | No agent program was set up on this computer yet: the install file is absent, no agent ever ran, and no sign-in is known to need one. |
+| `host.not_installed` | Claude Code or Antigravity is switched on, isn't on this computer, and no sign-in is known to need it. The text names the command that installs it. |
+| `harness.claude_code_needed` | The vault holds a Claude plan's login, and Claude Code isn't on this computer. Known from `harness-sign-ins.json` (§2.2); replaces `host.not_installed` for Claude Code. |
+| `harness.antigravity_needed` | The same for an Antigravity login. |
 | `deployment.missing` | The install file is absent although agents ran here before. |
 | `deployment.invalid` | The install file could not be read or did not pass deployment validation. |
 | `host.executable_missing` | An enabled, installed host's program is missing or is not executable. |
@@ -291,6 +311,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `store.db` | The store, at the path the daemon's descriptor names. |
 | `store.high-water`, `removals/` | Restore detection and the removals journal; see [data model](data-model.md). |
 | `engram-catalog.json` | What Engram backs up. |
+| `harness-sign-ins.json` | For `ck doctor`: whether the vault holds a login that Claude Code or Antigravity would run on; see [data model](data-model.md#7-which-programs-the-sign-ins-need). |
 | `config.json` | Deployment state (optional); user settings live outside the data folder. |
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |
 | `logs/` | The module's log files. |

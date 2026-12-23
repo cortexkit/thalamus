@@ -26,7 +26,9 @@ const FINDINGS: &[(&str, Severity, &str)] = &[
     ("store.schema_ahead", Severity::Error, "Third-Party Harnesses' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release."),
     ("settings.invalid", Severity::Error, "Third-Party Harnesses' settings break a rule it checks at start-up, so its agents can't run. Open Settings in Alfonso Desktop, choose Third-Party Harnesses, and correct the value shown."),
     ("deployment.none", Severity::Info, "No agent program is set up for Third-Party Harnesses on this computer yet. Model Runner's agents work without one."),
-    ("host.not_installed", Severity::Info, "An agent program that Third-Party Harnesses can run isn't installed on this computer, so agents on it can't start. Install it in Alfonso Desktop's settings if you want to use it."),
+    ("host.not_installed", Severity::Info, deployment::NEITHER_INSTALLED),
+    ("harness.claude_code_needed", Severity::Warning, "You're signed in with a Claude plan, but Claude Code isn't installed, so chats on that plan can't start. Run `ck harness install claude-code`, or install it in Alfonso's settings."),
+    ("harness.antigravity_needed", Severity::Warning, "You're signed in with an Antigravity plan, but Antigravity isn't installed, so chats on that plan can't start. Run `ck harness install antigravity`, or install it in Alfonso's settings."),
     ("deployment.missing", Severity::Error, "Third-Party Harnesses' install file is missing, so none of its agents can start. Send a doctor report so it can be repaired."),
     ("deployment.invalid", Severity::Error, "Third-Party Harnesses can't read its install file, so none of its agents can start. Send a doctor report so it can be repaired."),
     ("host.executable_missing", Severity::Error, "An agent program that Third-Party Harnesses runs is missing, so agents on it can't start. Send a doctor report so it can be repaired."),
@@ -161,7 +163,18 @@ fn open_regular(path: &Path) -> io::Result<File> {
 }
 
 fn finding(out: &mut Vec<Finding>, id: &str, evidence: Vec<Evidence>) {
-    let &(_, severity, summary) = FINDINGS
+    finding_saying(out, id, None, evidence);
+}
+
+/// A finding with `summary` in place of the table's own, for one whose text names what is
+/// missing.
+fn finding_saying(
+    out: &mut Vec<Finding>,
+    id: &str,
+    summary: Option<&str>,
+    evidence: Vec<Evidence>,
+) {
+    let &(_, severity, declared) = FINDINGS
         .iter()
         .find(|row| row.0 == id)
         .expect("doctor finding is declared");
@@ -169,7 +182,7 @@ fn finding(out: &mut Vec<Finding>, id: &str, evidence: Vec<Evidence>) {
         Finding::new(
             FindingId::new(id).unwrap(),
             severity,
-            summary,
+            summary.unwrap_or(declared),
             evidence,
             Fix::none(false),
         )
@@ -219,10 +232,14 @@ impl Targets {
     }
 
     fn report(self, out: &mut Vec<Finding>, id: &str) {
+        self.report_saying(out, id, None);
+    }
+
+    fn report_saying(self, out: &mut Vec<Finding>, id: &str, summary: Option<&str>) {
         if self.total > 0 {
             let mut list = evidence([("count", count(self.total))]);
             list.extend(self.evidence);
-            finding(out, id, list);
+            finding_saying(out, id, summary, list);
         }
     }
 }

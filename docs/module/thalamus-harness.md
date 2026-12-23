@@ -112,7 +112,7 @@ Hosted heads use Pi 1.11.0, with 1.10.0 for rollback, and still accept 1.9.1, 1.
 
 Each Claude Code session runs as its own headless `claude -p` process, with a private configuration folder and no user or project settings. Every model request goes through a gateway in the module, which fetches the run's credential from the vault just before forwarding the request, so Claude Code never holds a provider credential. Sessions can use Anthropic models, through a subscription or through a company gateway account that serves Anthropic models. The deployment pin is Claude Code 2.1.357, with 2.1.356 accepted for rollback.
 
-A deployment that names a Claude Code executable and its version runs exactly that one. Without one, each process starts the first copy found: your own, on `PATH` or in the usual install folders, then the copy the module installed with `harness.install`. A copy the module's version list calls broken is skipped. A new or updated copy is used from the next process on, without a restart. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, and existing chats can still be read.
+A deployment that names a Claude Code executable and its version runs exactly that one. Without one, each process starts the first copy found: your own, on `PATH` or in the usual install folders, then the copy the module installed with `ck harness install claude-code`, or with the button in Alfonso Desktop. A copy the module's version list calls broken is skipped. A new or updated copy is used from the next process on, without a restart. With no usable copy, a message is refused with `harness_not_installed` or `harness_broken`, and existing chats can still be read.
 
 Claude Code sessions stop on every module restart and start again on their session file.
 
@@ -332,7 +332,15 @@ Set it to `false` if you don't want CortexKit to start Antigravity sessions. Tak
 
 ## Commands
 
-The module adds no `ck` subcommands. Its own commands run through its program, `ck-thalamus-harness`. Most work offline; `restore-agents` asks the running module.
+`ck harness` shows, installs and removes the agent programs that chats run on. It asks the running module:
+
+- `ck harness status` prints one line per program: its version, where it comes from, and for a missing one the command that installs it.
+- `ck harness install claude-code` (or `antigravity`) installs a program after you confirmed that it's you, and shows the progress. Ctrl-C ends only the command; the install goes on.
+- `ck harness remove claude-code` (or `antigravity`) removes the copies CortexKit installed. Your own copy stays.
+
+With `--json`, each prints the module's own replies, one per line. The exit code is 0 on success, 1 when it didn't work, and 2 for wrong arguments.
+
+The module's other commands run through its program, `ck-thalamus-harness`. Most work offline; `restore-agents` asks the running module.
 
 - `ck-thalamus-harness --version` prints the version and the commit it was built from. `--help` prints usage.
 - `ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>` lists a Pi head for the module to run (see How to use it).

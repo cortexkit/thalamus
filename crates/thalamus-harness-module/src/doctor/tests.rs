@@ -63,7 +63,7 @@ fn every_summary_fits_the_wire_limit() {
         );
         finding(&mut findings, id, vec![]);
     }
-    assert_eq!(findings.len(), 15);
+    assert_eq!(findings.len(), 17);
     CheckOutput::new(findings).unwrap();
 }
 
@@ -474,4 +474,99 @@ fn an_agent_that_is_not_installed_is_only_a_note() {
         r#"{"claude_code":{"enabled":false},"antigravity":{"enabled":false}}"#,
     );
     assert!(deployment_findings(&paths, Mode::Quick).is_empty());
+}
+
+const BOTH_MISSING: [(crate::harness_discovery::DiscoverableHarness, bool); 2] = [
+    (
+        crate::harness_discovery::DiscoverableHarness::ClaudeCode,
+        false,
+    ),
+    (
+        crate::harness_discovery::DiscoverableHarness::Antigravity,
+        false,
+    ),
+];
+
+fn missing_findings(
+    paths: &Paths,
+    nothing_set_up: bool,
+    found: &[(crate::harness_discovery::DiscoverableHarness, bool)],
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    deployment::report_missing(paths, nothing_set_up, found, &mut findings);
+    CheckOutput::new(findings.clone()).unwrap();
+    findings
+}
+
+fn record_sign_ins(paths: &Paths, age_ms: u64, claude_code: bool, antigravity: bool) {
+    let note = json!({"at_ms": crate::now().0 - age_ms,
+        "claude-code": claude_code, "antigravity": antigravity});
+    write(
+        &paths.root().join(crate::harness_sign_ins::FILE),
+        note.to_string(),
+    );
+}
+
+#[test]
+fn a_missing_program_is_needed_only_when_the_file_says_yes() {
+    let (_temp, paths) = rig();
+    let unneeded = |why: &str| {
+        let findings = missing_findings(&paths, false, &BOTH_MISSING);
+        assert_eq!(ids(&findings), ["host.not_installed"], "{why}");
+        assert_eq!(value(&findings[0], "count"), &count(2), "{why}");
+        assert_eq!(
+            ids(&missing_findings(&paths, true, &BOTH_MISSING)),
+            ["deployment.none"],
+            "{why}"
+        );
+    };
+    unneeded("no file");
+    record_sign_ins(&paths, 0, false, false);
+    unneeded("the file says no");
+    record_sign_ins(&paths, 8 * 24 * 60 * 60 * 1000, true, true);
+    unneeded("older than a week");
+    write(&paths.root().join(crate::harness_sign_ins::FILE), "{\"");
+    unneeded("damaged");
+
+    record_sign_ins(&paths, 0, true, true);
+    // Also on a new computer, where nothing was ever set up.
+    for nothing_set_up in [false, true] {
+        let findings = missing_findings(&paths, nothing_set_up, &BOTH_MISSING);
+        assert_eq!(
+            ids(&findings),
+            ["harness.claude_code_needed", "harness.antigravity_needed"]
+        );
+        for (finding, name) in findings.iter().zip(["claude-code", "antigravity"]) {
+            assert_eq!(finding.severity(), Severity::Warning);
+            assert_eq!(value(finding, "harness"), &code(name));
+            let command = format!("`ck harness install {name}`");
+            assert!(finding.summary().contains(&command), "{finding:?}");
+        }
+    }
+    let here = BOTH_MISSING.map(|(harness, _)| (harness, true));
+    assert!(missing_findings(&paths, false, &here).is_empty());
+}
+
+#[test]
+fn each_missing_program_gets_one_finding_that_names_its_command() {
+    let (_temp, paths) = rig();
+    for (needed, first, other) in [
+        ((true, false), "harness.claude_code_needed", "antigravity"),
+        ((false, true), "harness.antigravity_needed", "claude-code"),
+    ] {
+        record_sign_ins(&paths, 0, needed.0, needed.1);
+        for nothing_set_up in [false, true] {
+            let findings = missing_findings(&paths, nothing_set_up, &BOTH_MISSING);
+            assert_eq!(ids(&findings), [first, "host.not_installed"]);
+            let note = &findings[1];
+            assert_eq!(note.severity(), Severity::Info);
+            assert_eq!(value(note, "harness_1"), &code(other));
+            assert_eq!(note.summary().matches("ck harness install").count(), 1);
+            let command = format!("`ck harness install {other}`");
+            assert!(note.summary().contains(&command), "{note:?}");
+        }
+    }
+    std::fs::remove_file(paths.root().join(crate::harness_sign_ins::FILE)).unwrap();
+    let both = missing_findings(&paths, false, &BOTH_MISSING);
+    assert_eq!(both[0].summary().matches("ck harness install").count(), 2);
 }

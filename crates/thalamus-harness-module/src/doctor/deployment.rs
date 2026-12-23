@@ -4,6 +4,7 @@ use super::{code, count, evidence, finding, open_regular, path_value, within, Pa
 use crate::config::{Deployment, LaunchConfig};
 use crate::harness_discovery::DiscoverableHarness;
 use crate::harness_programs;
+use crate::harness_sign_ins::{self, SignIns};
 use crate::harness_versions::Harness;
 use crate::settings::{self, Settings};
 use cortexkit_doctor::{EvidenceValue, Finding, Mode, PathCategory};
@@ -108,18 +109,66 @@ pub(super) fn check(
         .filter(|(finds, _)| *finds)
         .map(|(_, harness)| (harness, harness_programs::any_copy(paths.root(), harness)))
         .collect();
-    if nothing_set_up && !found.iter().any(|(_, here)| *here) {
-        deployment_finding(out, &path, "deployment.none");
-    } else {
-        let mut missing = Targets::default();
-        for (harness, _) in found.iter().filter(|(_, here)| !here) {
-            missing.push([("harness", code(Harness::from(*harness).as_str()))]);
-        }
-        missing.report(out, "host.not_installed");
-    }
+    report_missing(paths, nothing_set_up, &found, out);
     if let Some(config) = config {
         check_executables(paths, config, out);
     }
+}
+
+const CLAUDE_CODE_NOT_INSTALLED: &str = "Claude Code isn't installed on this computer, so agents on it can't start. Run `ck harness install claude-code` if you want to use it.";
+const ANTIGRAVITY_NOT_INSTALLED: &str = "Antigravity isn't installed on this computer, so agents on it can't start. Run `ck harness install antigravity` if you want to use it.";
+pub(super) const NEITHER_INSTALLED: &str = "Claude Code and Antigravity aren't installed, so agents on them can't start. To use one, run `ck harness install claude-code` or `ck harness install antigravity`.";
+
+/// Report the programs of `found`, each with whether a copy is here, that are missing. A
+/// program that a sign-in needs gets its own finding, also where nothing was set up yet: on
+/// a new computer it is what keeps the chats on that plan from starting.
+pub(super) fn report_missing(
+    paths: &Paths,
+    nothing_set_up: bool,
+    found: &[(DiscoverableHarness, bool)],
+    out: &mut Vec<Finding>,
+) {
+    let sign_ins = sign_ins(paths);
+    let (needed, unneeded): (Vec<_>, Vec<_>) = found
+        .iter()
+        .filter(|(_, here)| !here)
+        .map(|(harness, _)| *harness)
+        .partition(|harness| sign_ins.is_some_and(|sign_ins| sign_ins.need(*harness)));
+    for harness in &needed {
+        let id = match harness {
+            DiscoverableHarness::ClaudeCode => "harness.claude_code_needed",
+            DiscoverableHarness::Antigravity => "harness.antigravity_needed",
+        };
+        finding(
+            out,
+            id,
+            evidence([
+                ("count", count(1)),
+                ("harness", code(Harness::from(*harness).as_str())),
+            ]),
+        );
+    }
+    if nothing_set_up && needed.is_empty() && !found.iter().any(|(_, here)| *here) {
+        deployment_finding(out, &paths.root().join("config.json"), "deployment.none");
+    } else {
+        let mut missing = Targets::default();
+        for harness in &unneeded {
+            missing.push([("harness", code(Harness::from(*harness).as_str()))]);
+        }
+        let summary = match unneeded[..] {
+            [DiscoverableHarness::ClaudeCode] => CLAUDE_CODE_NOT_INSTALLED,
+            [DiscoverableHarness::Antigravity] => ANTIGRAVITY_NOT_INSTALLED,
+            _ => NEITHER_INSTALLED,
+        };
+        missing.report_saying(out, "host.not_installed", Some(summary));
+    }
+}
+
+/// Which programs the sign-ins need, as the module last saw it. `None` when that isn't known.
+fn sign_ins(paths: &Paths) -> Option<SignIns> {
+    let path = paths.root().join(harness_sign_ins::FILE);
+    let bytes = read(&path, &paths.data_home).ok()??;
+    harness_sign_ins::read(&bytes, crate::now().0)
 }
 
 /// Whether an agent program that only the install file can name ever ran under data folder

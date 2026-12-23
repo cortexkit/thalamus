@@ -345,3 +345,23 @@ deletion rule below.
   as leftovers, and its queue rows are erased with its other content tables. A pending
   reply's run link is in its own additive namespace and is deleted with the pending
   reply on match, expiry or retirement.
+
+## 7. Which programs the sign-ins need
+
+`<module data folder>/harness-sign-ins.json` tells the offline doctor whether a missing
+program is one somebody needs. It is owner-only and replaced as a whole:
+
+```json
+{"at_ms": 1800000000000, "claude-code": true, "antigravity": false}
+```
+
+Each answer says whether the vault holds an active login that the module may read and
+that the program would run on. The file has no account, credential id or address. The
+module writes it from the vault listing it reads every five minutes for what Claude Code
+serves; without a Claude Code program that listing is read for this file alone, and the
+served list stays empty. It writes when an answer changes, and once a day while nothing
+changes. A listing that fails or is refused leaves the file as it is.
+
+The doctor ignores a file that is missing, damaged, dated ahead of the clock or older than
+seven days. A start with Claude Code switched off removes the file, since nothing would
+correct it. It isn't backed up.

@@ -1,5 +1,7 @@
 use super::provider_names::{ANTHROPIC_PLATFORM, OPENAI_PLATFORM};
-use cortexkit_claustrum_client::{CredentialResolver, ListedCredential};
+use cortexkit_claustrum_client::{
+    CredentialResolver, CredentialResolverError, ListedCredential, ScopedCredentialListing,
+};
 use cortexkit_role_llm_runner::{
     capabilities::SERVES,
     serves::{Serves, ServesEntry, ServesLogin, ServesModels},
@@ -165,11 +167,16 @@ impl State {
     /// Keep Claude Code's list up to date. `excluded` answers the models its program can't
     /// serve, or `None` while no program can run; the list is empty then, so routing never
     /// picks a harness that isn't installed. `program` wakes when that may have changed.
+    ///
+    /// `listed` gets the rows of every listing the vault answered, also while no program can
+    /// run: only then does it matter whether a sign-in waits for one. A listing that failed
+    /// says nothing about the sign-ins and isn't reported.
     pub fn watch_vault<T, F, Fut>(
         self: &Arc<Self>,
         resolver: Arc<dyn CredentialResolver>,
         mut program: watch::Receiver<T>,
         excluded: F,
+        listed: impl Fn(&[ListedCredential]) + Send + 'static,
     ) -> RefreshTask
     where
         T: Send + Sync + 'static,
@@ -190,6 +197,14 @@ impl State {
                 let Some(excluded) = excluded().await else {
                     state.replace(harness, Some(vec![]));
                     absent = true;
+                    tokio::select! {
+                        answer = list(resolver.as_ref()) => {
+                            if let Ok(Ok(listing)) = answer {
+                                listed(&listing.credentials);
+                            }
+                        }
+                        () = woken(&mut program) => refresh.reset_immediately(),
+                    }
                     continue;
                 };
                 // What Claude Code serves with no gateway account doesn't depend on the
@@ -200,7 +215,12 @@ impl State {
                     }
                 }
                 tokio::select! {
-                    () = state.refresh_vault(resolver.as_ref(), excluded) => {}
+                    answer = list(resolver.as_ref()) => {
+                        if let Ok(Ok(listing)) = &answer {
+                            listed(&listing.credentials);
+                        }
+                        state.publish_vault(answer, &excluded);
+                    }
                     // The answer would describe a program that may be gone.
                     () = woken(&mut program) => refresh.reset_immediately(),
                 }
@@ -208,13 +228,13 @@ impl State {
         }))
     }
 
-    async fn refresh_vault(&self, resolver: &dyn CredentialResolver, excluded: Vec<String>) {
-        match tokio::time::timeout(Duration::from_secs(5), resolver.list_scoped()).await {
+    fn publish_vault(&self, answer: Listing, excluded: &[String]) {
+        match answer {
             Ok(Ok(listing)) => {
                 if let Some(list) = claude_code_list(listing.credentials) {
                     self.replace(
                         crate::runner::host::CLAUDE_CODE,
-                        Some(excepting(list, &excluded)),
+                        Some(excepting(list, excluded)),
                     );
                 } else {
                     tracing::warn!("Claude Code's provider roster exceeds the serves limit");
@@ -226,6 +246,13 @@ impl State {
             Err(_) => tracing::warn!("refreshing Claude Code's provider roster timed out"),
         }
     }
+}
+
+type Listing =
+    Result<Result<ScopedCredentialListing, CredentialResolverError>, tokio::time::error::Elapsed>;
+
+async fn list(resolver: &dyn CredentialResolver) -> Listing {
+    tokio::time::timeout(Duration::from_secs(5), resolver.list_scoped()).await
 }
 
 /// The next change; never, once nothing can change any more.

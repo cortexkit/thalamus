@@ -547,9 +547,12 @@ async fn serves_vault_refreshes_every_five_minutes_and_keeps_the_last_good_list(
     let state = Arc::new(State::new(|harness| harness == "claude-code"));
     let vault = Arc::new(Vault::default());
     let (version, installed) = watch::channel(Vec::<String>::new());
-    let _task = state.watch_vault(vault.clone(), watch::channel(()).1, move || {
-        ready(Some(installed.borrow().clone()))
-    });
+    let _task = state.watch_vault(
+        vault.clone(),
+        watch::channel(()).1,
+        move || ready(Some(installed.borrow().clone())),
+        |_| {},
+    );
     tokio::task::yield_now().await;
     let snapshot = || to_value(&*state.0.lock().unwrap()).unwrap();
     let initial = snapshot();
@@ -621,6 +624,95 @@ async fn serves_vault_refreshes_every_five_minutes_and_keeps_the_last_good_list(
     tokio::task::yield_now().await;
     assert_eq!(vault.reads.load(Ordering::Relaxed), 5);
     assert_eq!(snapshot(), successful);
+}
+
+/// Without a program nothing is served, but the sign-ins are still asked for, since then it
+/// matters whether one waits for the program. A listing that failed isn't an answer.
+#[tokio::test(start_paused = true)]
+async fn without_a_program_the_listing_is_reported_and_nothing_is_served() {
+    use cortexkit_claustrum_client::{
+        CredentialResolverError, CredentialResolverFuture, ListedCredential, ResolvedCredential,
+        ScopedCredentialListing,
+    };
+
+    struct Vault(Mutex<Option<ScopedCredentialListing>>);
+    impl CredentialResolver for Vault {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<u64>,
+            _: bool,
+        ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>>
+        {
+            panic!("listing sign-ins must not resolve tokens")
+        }
+
+        fn get_scoped<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>>
+        {
+            panic!("listing sign-ins must not read tokens")
+        }
+
+        fn list_scoped(
+            &self,
+        ) -> CredentialResolverFuture<'_, Result<ScopedCredentialListing, CredentialResolverError>>
+        {
+            let answer = self.0.lock().unwrap().clone();
+            Box::pin(async move {
+                match answer {
+                    Some(listing) => Ok(listing),
+                    None => {
+                        cortexkit_claustrum_client::UnavailableCredentialResolver
+                            .list_scoped()
+                            .await
+                    }
+                }
+            })
+        }
+    }
+
+    let state = Arc::new(State::new(|harness| harness == "claude-code"));
+    let vault = Arc::new(Vault(Mutex::new(None)));
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let (installed, program) = watch::channel(false);
+    let _task = state.watch_vault(
+        vault.clone(),
+        program.clone(),
+        move || ready(program.borrow().then(Vec::new)),
+        {
+            let reports = reports.clone();
+            move |rows: &[ListedCredential]| {
+                let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+                reports.lock().unwrap().push(ids);
+            }
+        },
+    );
+    let served =
+        || to_value(&*state.0.lock().unwrap()).unwrap()["harnesses"]["claude-code"].clone();
+    tokio::task::yield_now().await;
+    assert_eq!(served(), json!([]));
+    assert!(reports.lock().unwrap().is_empty(), "a refused listing");
+
+    let row = ListedCredential {
+        id: "one".into(),
+        ..ListedCredential::default()
+    };
+    *vault.0.lock().unwrap() = Some(ScopedCredentialListing {
+        credentials: vec![row],
+        ..ScopedCredentialListing::default()
+    });
+    tokio::time::advance(Duration::from_secs(300)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(*reports.lock().unwrap(), [["one"]]);
+    assert_eq!(served(), json!([]), "the listing changes nothing served");
+
+    installed.send_replace(true);
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert_eq!(*reports.lock().unwrap(), [["one"], ["one"]]);
+    assert_eq!(served(), json!([{"provider":"anthropic","models":"all"}]));
 }
 
 #[tokio::test(start_paused = true)]

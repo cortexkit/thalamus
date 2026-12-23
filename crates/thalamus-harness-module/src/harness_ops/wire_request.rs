@@ -58,22 +58,22 @@ impl WireRequest {
     }
 
     pub(crate) fn confirmation(&self, reader: &StatusReader) -> Result<Option<String>, Refusal> {
-        let (action, harness) = match self.op {
-            WireOp::Status => return Ok(None),
-            WireOp::Install => (
-                "Install a private Thalamus copy of",
-                decode_mutation(self.params())?,
-            ),
-            WireOp::Remove => (
-                "Remove private Thalamus copies of",
-                reader.check_remove(self.params())?,
-            ),
-        };
-        let name = match harness {
+        let name = |harness| match harness {
             DiscoverableHarness::ClaudeCode => "Claude Code",
             DiscoverableHarness::Antigravity => "Antigravity",
         };
-        Ok(Some(format!("{action} {name}")))
+        // A person reads this in the question whether it's them.
+        Ok(Some(match self.op {
+            WireOp::Status => return Ok(None),
+            WireOp::Install => format!(
+                "Install {} for CortexKit",
+                name(decode_mutation(self.params())?)
+            ),
+            WireOp::Remove => format!(
+                "Remove CortexKit's copy of {}",
+                name(reader.check_remove(self.params())?)
+            ),
+        }))
     }
 
     pub(crate) async fn serve(
@@ -88,5 +88,31 @@ impl WireRequest {
                 .map(serde_json::to_value),
             WireOp::Remove => reader.remove(self.params()).await.map(serde_json::to_value),
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_question_names_cortexkit_and_the_program() {
+    let root = tempfile::tempdir().unwrap();
+    let reader = StatusReader::unconfigured(root.path().to_owned());
+    for (method, harness, summary) in [
+        (INSTALL, "claude-code", "Install Claude Code for CortexKit"),
+        (INSTALL, "antigravity", "Install Antigravity for CortexKit"),
+        (
+            REMOVE,
+            "claude-code",
+            "Remove CortexKit's copy of Claude Code",
+        ),
+        (
+            REMOVE,
+            "antigravity",
+            "Remove CortexKit's copy of Antigravity",
+        ),
+    ] {
+        let body = serde_json::json!({"method": method, "params": {"harness": harness}});
+        let request = WireRequest::parse(body.to_string().as_bytes()).unwrap();
+        let question = request.confirmation(&reader).ok().flatten();
+        assert_eq!(question.as_deref(), Some(summary));
     }
 }

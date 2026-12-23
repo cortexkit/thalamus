@@ -72,6 +72,9 @@ fn make_retention_apply(args: Vec<OsString>) -> Command {
 fn make_harness_move(args: Vec<OsString>) -> Command {
     Command::HarnessMove(args)
 }
+fn make_harness(args: Vec<OsString>) -> Command {
+    Command::Harness(args)
+}
 fn make_reclaim_lines(args: Vec<OsString>) -> Command {
     Command::ReclaimLines(args)
 }
@@ -323,6 +326,47 @@ pub const COMMANDS: &[HelpCommand] = &[
         make: make_harness_move,
     },
     HelpCommand {
+        name: crate::harness_command::SUBCOMMAND,
+        summary: "Show, install or remove the agent programs that chats run on.",
+        synopsis: &["harness <subcommand> [options]"],
+        options: &[],
+        subcommands: &[
+            HelpSubcommand {
+                name: "status",
+                summary: "Show which agent programs are on this computer.",
+                synopsis: "harness status [--json] [--subc <connection-file>]",
+                options: &[
+                    HelpOption { spec: "--json", description: "Print the replies as JSON, one per line, and nothing else." },
+                    HelpOption { spec: "--subc <connection-file>", description: "The connection file of the CortexKit service, if not the usual one." },
+                    HELP_FLAG,
+                ],
+            },
+            HelpSubcommand {
+                name: "install",
+                summary: "Install an agent program and show the progress.",
+                synopsis: "harness install claude-code|antigravity [--json] [--subc <connection-file>]",
+                options: &[
+                    HelpOption { spec: "claude-code|antigravity", description: "The program to install or remove." },
+                    HelpOption { spec: "--json", description: "Print the replies as JSON, one per line, and nothing else." },
+                    HelpOption { spec: "--subc <connection-file>", description: "The connection file of the CortexKit service, if not the usual one." },
+                    HELP_FLAG,
+                ],
+            },
+            HelpSubcommand {
+                name: "remove",
+                summary: "Remove the copies of an agent program that CortexKit installed.",
+                synopsis: "harness remove claude-code|antigravity [--json] [--subc <connection-file>]",
+                options: &[
+                    HelpOption { spec: "claude-code|antigravity", description: "The program to install or remove." },
+                    HelpOption { spec: "--json", description: "Print the replies as JSON, one per line, and nothing else." },
+                    HelpOption { spec: "--subc <connection-file>", description: "The connection file of the CortexKit service, if not the usual one." },
+                    HELP_FLAG,
+                ],
+            },
+        ],
+        make: make_harness,
+    },
+    HelpCommand {
         name: crate::reclaim_lines::SUBCOMMAND,
         summary: "Delete dead history lines offline.",
         synopsis: &["reclaim-lines --data <module data folder> [--dry-run]"],
@@ -384,10 +428,61 @@ pub enum Command {
     /// `retention-apply` and the arguments after it, which its own parser reads.
     RetentionApply(Vec<OsString>),
     HarnessMove(Vec<OsString>),
+    /// `harness` and the arguments after it, which its own parser reads.
+    Harness(Vec<OsString>),
     /// `reclaim-lines` and the arguments after it, which its own parser reads.
     ReclaimLines(Vec<OsString>),
     RepairHiddenPiReplies(Vec<OsString>),
     AntigravityPreToolUse(Vec<OsString>),
+}
+
+/// The second name of this program: `ck` runs `ck harness …` as `ck-harness …`.
+pub const HARNESS_PROGRAM: &str = "ck-harness";
+
+/// Whether the program was started as `program` under its second name.
+pub fn is_harness_program(program: &std::ffi::OsStr) -> bool {
+    let name = std::path::Path::new(program).file_stem();
+    name.and_then(|name| name.to_str()).is_some_and(|name| {
+        name == HARNESS_PROGRAM || cfg!(windows) && name.eq_ignore_ascii_case(HARNESS_PROGRAM)
+    })
+}
+
+/// The arguments of a process started with `argv`, the program's own name included. Under
+/// the second name they are those of the `harness` command.
+pub fn arguments(argv: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut argv = argv.into_iter();
+    let harness = argv
+        .next()
+        .is_some_and(|program| is_harness_program(&program));
+    harness
+        .then(|| crate::harness_command::SUBCOMMAND.into())
+        .into_iter()
+        .chain(argv)
+        .collect()
+}
+
+/// What `--manifest` prints: the registration, and the names under which `ck` runs this
+/// program for a person. Whoever installs the module creates a second name from it; the
+/// daemon doesn't need it, and its registration type has no member for it.
+pub fn printed_manifest() -> serde_json::Result<String> {
+    #[derive(serde::Serialize)]
+    struct Face {
+        name: &'static str,
+        binary: &'static str,
+    }
+    #[derive(serde::Serialize)]
+    struct Printed {
+        #[serde(flatten)]
+        registration: subc_protocol::manifest::ModuleManifest,
+        cli_faces: [Face; 1],
+    }
+    serde_json::to_string(&Printed {
+        registration: crate::wire::manifest(None),
+        cli_faces: [Face {
+            name: crate::harness_command::SUBCOMMAND,
+            binary: "ck-thalamus-harness",
+        }],
+    })
 }
 
 pub fn is_help_arg(arg: &OsString) -> bool {
@@ -697,6 +792,45 @@ mod tests {
         // There is one module mode: `--pi-heads`, which once started the module as
         // thalamus-pi, is refused as an unknown flag.
         assert!(parse(["--pi-heads", "--subc", "x"].map(OsString::from)).is_err());
+    }
+    #[test]
+    fn the_second_name_makes_the_arguments_those_of_harness() {
+        let given = |argv: &[&str]| -> Vec<String> {
+            arguments(argv.iter().map(OsString::from))
+                .into_iter()
+                .map(|arg| arg.into_string().unwrap())
+                .collect()
+        };
+        for program in [
+            "ck-harness",
+            "ck-harness.exe",
+            "/usr/local/bin/ck-harness",
+            "bin/ck-harness.exe",
+        ] {
+            assert_eq!(
+                given(&[program, "install", "claude-code"]),
+                ["harness", "install", "claude-code"],
+                "{program}"
+            );
+            assert_eq!(given(&[program]), ["harness"]);
+        }
+        for program in [
+            "ck-thalamus-harness",
+            "/opt/ck-harness/ck-thalamus-harness",
+            "ck-harness-old",
+            "ck-thalamus-harness.exe",
+            "",
+        ] {
+            assert_eq!(
+                given(&[program, "--subc", "x"]),
+                ["--subc", "x"],
+                "{program}"
+            );
+        }
+        assert_eq!(
+            parse(["harness", "status"].map(OsString::from)).unwrap(),
+            Command::Harness(vec!["status".into()])
+        );
     }
     #[test]
     fn provenance_and_migration_probes_are_honest() {
