@@ -220,7 +220,7 @@ pub struct StandInHost {
     pub mid_run_apply: std::sync::atomic::AtomicBool,
     pub required_relaunch: std::sync::atomic::AtomicBool,
     /// The runner session each runner key serves.
-    references: Mutex<BTreeMap<String, String>>,
+    pub references: Mutex<BTreeMap<String, String>>,
     runner: Mutex<Option<Weak<Runner>>>,
     /// Run once by the next read of a session's state, after the host has answered it and
     /// before the runner has its answer: what happens while the runner reads the host

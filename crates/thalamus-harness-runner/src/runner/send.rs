@@ -358,6 +358,18 @@ pub fn message_marks(
     Ok(marks)
 }
 
+/// Prefrontal's other name, for a caller under one of its two.
+fn other_spelling(caller: &str) -> Option<&'static str> {
+    let ids = crate::module_identity::PREFRONTAL_IDS;
+    ids.contains(&caller)
+        .then(|| ids.into_iter().find(|id| *id != caller))
+        .flatten()
+}
+
+/// The members that make a send's text. The rest of a request can differ when an app repeats a
+/// message: a file has another reference on another runner.
+const TEXT_FIELDS: [&str; 2] = ["prompt", "template"];
+
 /// A delivery's deadline is not part of a send's identity (llm-runner 0.7.42): a retry
 /// that computed a later deadline still matches, and keeps the one first accepted.
 const DEADLINE_FIELD: &str = "expires_at_ms";
@@ -804,15 +816,7 @@ impl Runner {
         // caught across the prefrontal-core -> prefrontal rename stays readable, retractable
         // and deduplicated under the new name. Checked after the caller's own key, so a
         // send each spelling recorded keeps its own.
-        let alias = crate::module_identity::PREFRONTAL_IDS
-            .contains(&caller.as_str())
-            .then(|| {
-                crate::module_identity::PREFRONTAL_IDS
-                    .iter()
-                    .find(|id| **id != caller)
-                    .map(|other| json!([other, wire_send_id]).to_string())
-            })
-            .flatten();
+        let alias = other_spelling(&caller).map(|other| json!([other, wire_send_id]).to_string());
         // A sender the plan names as succeeding another checks that predecessor's record
         // for the same key first, one hop only (llm-runner `sender_succession`). A found
         // record decides: the caller compares payloads with it as with its own.
@@ -847,6 +851,79 @@ impl Runner {
             let legacy: Option<SendRecord> = tx.send(wire_send_id)?;
             Ok(legacy.filter(|s| s.sender.is_none()))
         })?)
+    }
+
+    /// The answer to a send that repeats a message from before the chat came into this session,
+    /// because the caller got no answer there: it is delivered, under the id it has here, and
+    /// starts nothing. `None` for every other send.
+    ///
+    /// It reads only the store, so a chat whose host is away or recovering answers it too. The
+    /// text is compared as the first request had it where this runner recorded that. Otherwise
+    /// only the digest of what the host got is left, and a `pre_user` hook can have changed the
+    /// text before: there a difference proves nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn repeated_message(
+        &self,
+        binding: &Binding,
+        session_ref: &str,
+        session: &SessionRecord,
+        wire_send_id: &str,
+        object: &Map<String, Value>,
+        request: &cortexkit_role_llm_runner::send::SendRequest,
+        fields: &BTreeMap<String, String>,
+    ) -> Result<Option<Value>, Refusal> {
+        use cortexkit_role_llm_runner::send::{states, Delivered, CLIENT_MESSAGE_ID_FIELD};
+
+        let client = client_message_id(object)?;
+        // A send to an expired session starts it afresh, without its old messages.
+        if session.expired_at.is_some() || self.expiry(session_ref, session).is_some() {
+            return Ok(None);
+        }
+        let caller = delivery::sender(binding)?;
+        let senders: Vec<&str> = std::iter::once(caller.as_str())
+            .chain(other_spelling(&caller))
+            .collect();
+        let found = self.store.message_named(
+            session_ref,
+            &session.lineage,
+            &senders,
+            wire_send_id,
+            client.as_deref(),
+        )?;
+        let Some(message) = found else {
+            return Ok(None);
+        };
+        let text = delivery::text_without_host(binding, session, request)?;
+        let digest = text.map(|text| thalamus_harness::ledger::delivery_text_sha256(&text));
+        let same = match (&message.text_sha256, &digest, &message.fields) {
+            (Some(sent), Some(digest), _) if sent == digest => true,
+            (_, _, Some(sent)) => TEXT_FIELDS
+                .iter()
+                .all(|name| sent.get(*name) == fields.get(*name)),
+            (Some(_), Some(_), None) => {
+                super::step_transform::rewrites_prompts(&session.step_items)
+            }
+            _ => true,
+        };
+        if !same {
+            // Without an app's id only the `send_id` is reused, and the text is what differs.
+            let field = match client {
+                Some(_) => CLIENT_MESSAGE_ID_FIELD,
+                None => TEXT_FIELDS
+                    .into_iter()
+                    .find(|name| fields.contains_key(*name))
+                    .unwrap_or(TEXT_FIELDS[0]),
+            };
+            return Err(Refusal::new(
+                errors::SEND_ID_REUSE,
+                "the id was used for a message with another text",
+                Some(json!({ "field": field })),
+            ));
+        }
+        let delivered = Delivered::new(delivered_as::STEP).with_ref(message.mid);
+        Ok(Some(
+            json!({"state": states::FINISHED, "delivered": delivered}),
+        ))
     }
 
     fn check_retracted(send: &SendRecord) -> Result<(), Refusal> {
@@ -1289,6 +1366,19 @@ impl Runner {
             }
             self.observe_locked(&session_ref, &mut _guard).await;
             return self.recorded_reply(&session_ref, &existing.send_id);
+        }
+        if let Some(session) = &record {
+            if let Some(reply) = self.repeated_message(
+                binding,
+                &session_ref,
+                session,
+                &wire_send_id,
+                &object,
+                &request,
+                &fields,
+            )? {
+                return Ok(reply);
+            }
         }
         if super::recovery_reads::local_only() {
             // A program stopped because its catalog can't be used starts again only once a

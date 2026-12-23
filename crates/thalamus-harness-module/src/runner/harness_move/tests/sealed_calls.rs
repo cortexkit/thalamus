@@ -2190,3 +2190,6 @@ mod beside;
 mod packaged;
 #[path = "sealed_calls_pi.rs"]
 mod pi;
+
+#[path = "sealed_repeated.rs"]
+mod repeated;

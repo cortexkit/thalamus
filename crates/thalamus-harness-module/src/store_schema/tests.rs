@@ -38,7 +38,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_stopped_steps', 'thalamus_submit_call_index',
                                   'thalamus_import_prepare', 'thalamus_tool_result',
                                   'thalamus_call_recovery', 'thalamus_idle_checks',
-                                  'thalamus_closed_parts')
+                                  'thalamus_closed_parts', 'thalamus_client_messages')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -118,6 +118,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_idle_checks".into(), 1),
         ("thalamus_closed_parts".into(), 1),
+        ("thalamus_client_messages".into(), 1),
     ])
 }
 
@@ -155,7 +156,10 @@ fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
         for (name, chain) in crate::store_schema::CHAINS {
             if !matches!(
                 name,
-                "thalamus_call_recovery" | "thalamus_idle_checks" | "thalamus_closed_parts"
+                "thalamus_call_recovery"
+                    | "thalamus_idle_checks"
+                    | "thalamus_closed_parts"
+                    | "thalamus_client_messages"
             ) {
                 thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
             }
@@ -624,6 +628,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_call_recovery");
     previous.remove("thalamus_idle_checks");
     previous.remove("thalamus_closed_parts");
+    previous.remove("thalamus_client_messages");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -695,6 +700,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                 || name.starts_with("harness_runner_stream_discard")
                 || name.starts_with("harness_runner_held_step")
                 || name.starts_with("harness_runner_stopped_step")
+                || name.starts_with("harness_runner_client_message")
                 || name.starts_with("harness_runner_closed_")
                 || name.starts_with("harness_runner_sealed_")
                 || name.starts_with("harness_runner_moved_message")
@@ -716,6 +722,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_payer_pending_run"
                         | "harness_runner_pending_import"
                         | "harness_runner_run_by_id"
+                        | "harness_runner_send_client"
                         | "harness_runner_submit_run"
                         | "harness_runner_tool_call_prune"
                         | "harness_runner_tool_call_recovery"
@@ -738,6 +745,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_budget_release_due",
             "harness_runner_call_message",
             "harness_runner_closed_part_collect",
+            "harness_runner_closed_part_locator",
             "harness_runner_closed_session_part",
             "harness_runner_held_step_number",
             "harness_runner_held_step_ref",
@@ -748,6 +756,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_run_by_id",
             "harness_runner_sealed_move_id",
             "harness_runner_sealed_package_cut",
+            "harness_runner_send_client",
             "harness_runner_stopped_step_ref",
             "harness_runner_stopped_step_request",
             "harness_runner_stopped_step_response",
@@ -768,6 +777,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "thalamus_import_preparation_install_key",
             "thalamus_import_preparation_live",
             "harness_runner_budget_release",
+            "harness_runner_client_message",
             "harness_runner_closed_part",
             "harness_runner_closed_session",
             "harness_runner_held_step",

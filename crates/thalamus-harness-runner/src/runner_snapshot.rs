@@ -14,6 +14,7 @@ mod tests;
 mod validate;
 
 use crate::move_sessions::{self, SnapshotTreatment, TABLES};
+use crate::runner::store::client_messages;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -286,6 +287,15 @@ pub fn reopen(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
     }
     rows::remove(tx, reference, "harness_runner_adopt")?;
     rides::restore(tx, &snapshot)?;
+    name_client_messages(tx, &snapshot)
+}
+
+/// The staged rows are the session's now: note which of its messages a caller can still repeat.
+/// Only a cut for another computer names its source.
+fn name_client_messages(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Error> {
+    let lineage = snapshot.session["lineage"].as_str().unwrap_or_default();
+    let moved_here = snapshot.source.is_some();
+    client_messages::fill(tx, &snapshot.session_ref, lineage, moved_here)?;
     Ok(())
 }
 
@@ -329,6 +339,7 @@ pub fn take_pending(tx: &Transaction<'_>, session_ref: &str) -> Result<bool, Err
         rows::insert(tx, session_ref, table, data)?;
     }
     rides::restore(tx, &snapshot)?;
+    name_client_messages(tx, &snapshot)?;
     abort(tx, session_ref)?;
     Ok(true)
 }

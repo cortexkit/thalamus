@@ -594,6 +594,23 @@ impl PartNumbers for UncheckedPartNumbers {
     }
 }
 
+/// The text a send hands to its host, as far as it is known without asking the host or a
+/// provider: `None` for a template that can't be rendered so, such as one that shows a part's
+/// number. A plan's `pre_user` hooks can still change it.
+pub(super) fn text_without_host(
+    binding: &Binding,
+    session: &SessionRecord,
+    request: &SendRequest,
+) -> Result<Option<String>, Refusal> {
+    let list = delivery_order(binding.harness(), request)?;
+    let Some(used) = list.and_then(|list| list.template) else {
+        return Ok(Some(request.prompt_text().to_owned()));
+    };
+    let caller = sender(binding)?;
+    let templates = sender_grant(&session.senders, &caller).map(|sender| &sender.templates);
+    Ok(templates.and_then(|templates| order::render(templates, &used, |_| None).ok()))
+}
+
 /// `numbering` answers the tag numbers the session's next model request shows; it is
 /// asked only when the send uses a template. The send is checked against the groups and
 /// delivery modes of its session's harness, `describe` naming those modes

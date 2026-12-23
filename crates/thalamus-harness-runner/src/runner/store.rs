@@ -246,6 +246,7 @@ mod budget_release;
 pub(crate) mod call_identity;
 pub(crate) mod call_times;
 pub mod claude_paths;
+pub(crate) mod client_messages;
 pub(crate) mod closed_parts;
 pub mod dead_lines;
 pub(crate) mod deleted_calls;

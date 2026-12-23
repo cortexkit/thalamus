@@ -184,6 +184,8 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         // What stood beside messages that came from another harness. A read of them answers
         // from here wherever the session goes.
         ("harness_runner_moved_message", SessionRef, Keep),
+        // The other computer makes these from the two tables of moved messages.
+        ("harness_runner_client_message", SessionRef, Local),
         (
             "harness_runner_sealed_move",
             NotMoved("harness moves with sealed parts at the source module"),

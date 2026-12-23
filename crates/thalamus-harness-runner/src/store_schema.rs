@@ -83,6 +83,10 @@ const CLOSED_PART_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/closed_parts.sql"),
 }];
+const CLIENT_MESSAGE_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/client_messages.sql"),
+}];
 /// Agent moves: cut, reply and freeze state, the receiver's staging journal and pending
 /// runner records, and the session-ref stream cursors.
 /// They first ship in the same build, so they share one chain.
@@ -101,7 +105,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 23] = [
+pub const CHAINS: [(&str, &[Migration]); 24] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -137,6 +141,7 @@ pub const CHAINS: [(&str, &[Migration]); 23] = [
     ("thalamus_call_recovery", CALL_RECOVERY_MIGRATIONS),
     ("thalamus_idle_checks", IDLE_CHECK_MIGRATIONS),
     ("thalamus_closed_parts", CLOSED_PART_MIGRATIONS),
+    ("thalamus_client_messages", CLIENT_MESSAGE_MIGRATIONS),
 ];
 
 pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

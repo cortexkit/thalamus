@@ -175,6 +175,7 @@ fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
             ("thalamus_call_recovery".into(), 1),
             ("thalamus_idle_checks".into(), 1),
             ("thalamus_closed_parts".into(), 1),
+            ("thalamus_client_messages".into(), 1),
         ])
     );
     let report = handle.report();

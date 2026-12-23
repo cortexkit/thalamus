@@ -47,6 +47,9 @@ mod projections;
 #[path = "tests_read_wake.rs"]
 mod read_wake;
 #[cfg(test)]
+#[path = "tests_repeated_sends.rs"]
+mod repeated_sends;
+
 #[path = "tests_retract.rs"]
 mod retract_tests;
 #[cfg(test)]

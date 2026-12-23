@@ -39,6 +39,12 @@ pub struct StepItem {
     pub subscriptions: Vec<Subscription>,
 }
 
+/// Whether a hook of `items` can change the text of a prompt before its host gets it.
+pub(super) fn rewrites_prompts(items: &[StepItem]) -> bool {
+    let mut subscriptions = items.iter().flat_map(|item| &item.subscriptions);
+    subscriptions.any(|subscription| subscription.hook == Hook::PreUser)
+}
+
 fn invalid_item(index: usize, member: &str) -> Refusal {
     Refusal::invalid(format!("plan.step_transform_items[{index}]{member}"))
 }

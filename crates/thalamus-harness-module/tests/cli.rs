@@ -207,6 +207,7 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_call_recovery", 1_u32),
                 ("thalamus_idle_checks", 1_u32),
                 ("thalamus_closed_parts", 1_u32),
+                ("thalamus_client_messages", 1_u32),
             ]
             .into_iter()
             .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))
@@ -283,6 +284,7 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
             ("thalamus_block_order".into(), 1),
             ("thalamus_budget_release".into(), 1),
             ("thalamus_call_recovery".into(), 1),
+            ("thalamus_client_messages".into(), 1),
             ("thalamus_closed_parts".into(), 1),
             ("thalamus_delivery_session_index".into(), 1),
             ("thalamus_held_steps".into(), 1),
