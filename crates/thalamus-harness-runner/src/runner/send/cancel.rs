@@ -170,8 +170,9 @@ impl Runner {
             }
             _ => false,
         };
-        let Some(mut run) = run.filter(|r| r.state == "active" || r.is_spend_paused() || handed)
-        else {
+        let Some(mut run) = run.filter(|r| {
+            r.state == "active" || r.is_spend_paused() || r.is_waiting_for_restart() || handed
+        }) else {
             return Ok(json!("not_active"));
         };
         if run.is_spend_paused() {

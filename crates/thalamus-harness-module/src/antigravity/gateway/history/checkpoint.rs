@@ -46,7 +46,8 @@ pub(super) fn answer(
     marker(reference, last.idx, &last.body).map(Some)
 }
 
-fn checkpoint_index(reference: &str, text: &str) -> Result<i64, String> {
+/// The step the marker in `text` names: the last one before the checkpoint.
+fn anchor_index(reference: &str, text: &str) -> Result<i64, String> {
     let prefix = format!("{PREFIX}{reference}:");
     let (_, suffix) = text
         .rsplit_once(&prefix)
@@ -56,7 +57,7 @@ fn checkpoint_index(reference: &str, text: &str) -> Result<i64, String> {
         .and_then(|(idx, _)| idx.parse::<i64>().ok())
         .filter(|idx| *idx >= 0 && *idx < i64::MAX - 1)
         .ok_or("the checkpoint index is invalid")?;
-    Ok(idx + 1)
+    Ok(idx)
 }
 
 /// Read only the interval between this view's cut, or the start of a chat without one, and
@@ -86,15 +87,21 @@ pub(in crate::antigravity) fn restore(
     if tail::literal_first(items, &suffix, cut.unwrap_or(-1)) {
         return Ok(());
     }
-    let checkpoint = checkpoint_index(reference, text)?;
+    let anchored = anchor_index(reference, text)?;
     let anchor = journal
-        .point(checkpoint - 1)?
+        .point(anchored)?
         .ok_or("missing checkpoint anchor")?;
-    let proof = marker(reference, checkpoint - 1, &anchor)?;
-    let saved = journal
-        .point(checkpoint)?
+    let proof = marker(reference, anchored, &anchor)?;
+    // The step after the anchor, or after what a restart left behind there.
+    let (checkpoint, saved) = journal
+        .page(anchored)?
+        .into_iter()
+        .next()
         .ok_or("missing checkpoint step")?;
-    verify(&[(checkpoint - 1, anchor), (checkpoint, saved.clone())])?;
+    if !journal.all_left_out_between(anchored, checkpoint)? {
+        return Err("missing checkpoint step".into());
+    }
+    verify(&[(anchored, anchor), (checkpoint, saved.clone())])?;
     if saved["kind"] != "checkpoint"
         || !history::written(&saved)
         || saved["parts"][0]["text"] != proof
@@ -106,7 +113,7 @@ pub(in crate::antigravity) fn restore(
     // The agent can write a checkpoint before the session has any cut. Its request then
     // carries every message, so all of them go back.
     let mut after = cut.unwrap_or(-1);
-    while after < checkpoint - 1 {
+    while after < anchored {
         let mut rows = journal.page(after)?;
         rows.retain(|(idx, _)| *idx < checkpoint);
         if rows.is_empty() {
@@ -114,11 +121,11 @@ pub(in crate::antigravity) fn restore(
         }
         verify(&rows)?;
         for (idx, body) in rows {
-            if idx != after + 1 || !history::written(&body) {
+            if !history::written(&body) || !journal.all_left_out_between(after, idx)? {
                 return Err("checkpoint history has a gap or unfinished step".into());
             }
-            append(&mut before, body)?;
             after = idx;
+            append(&mut before, body)?;
         }
     }
     before.extend(items.drain(1..));

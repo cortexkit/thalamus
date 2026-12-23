@@ -993,8 +993,9 @@ impl Ledger {
     /// Record a landing on a host that names the stored message only after writing it,
     /// such as a person-started Pi head: the message id is bound and the receipt moves
     /// from handed-to-host to landed in one transaction. Hosts that choose the id before
-    /// writing bind it with [`Ledger::bind_host_metadata`] instead. Repeating the same
-    /// landing returns the stored receipt; a different message id is refused.
+    /// writing bind it with [`Ledger::bind_host_metadata`] instead. A delivery whose outcome
+    /// a restart left unknown lands here too, once its host's history shows it. Repeating the
+    /// same landing returns the stored receipt; a different message id is refused.
     pub fn land_named(
         &mut self,
         id: &DeliveryId,
@@ -1012,7 +1013,10 @@ impl Ledger {
                 }
             }
             crate::agent_data::writable(tx, &receipt.request.session)?;
-            if receipt.state != ReceiptState::HandedToHost {
+            if !matches!(
+                receipt.state,
+                ReceiptState::HandedToHost | ReceiptState::OutcomeUnknown
+            ) {
                 return Err(LedgerRefusal::InvalidTransition {
                     from: receipt.state,
                     to: ReceiptState::Landed {

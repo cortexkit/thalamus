@@ -108,9 +108,9 @@ fn an_answer_names_its_own_session_and_anchor() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(checkpoint_index("chat", &answer).unwrap(), 21);
-    assert!(checkpoint_index("different", &answer).is_err());
-    assert!(checkpoint_index("chat", "<CONTEXT_SUMMARY>arbitrary text</CONTEXT_SUMMARY>").is_err());
+    assert_eq!(anchor_index("chat", &answer).unwrap(), 20);
+    assert!(anchor_index("different", &answer).is_err());
+    assert!(anchor_index("chat", "<CONTEXT_SUMMARY>arbitrary text</CONTEXT_SUMMARY>").is_err());
     assert_ne!(
         marker("chat", 20, &json!({"stepDigest":"changed"})).unwrap(),
         answer
@@ -189,6 +189,64 @@ fn a_stopped_call_comes_back_with_the_agents_answer_to_it() {
         [json!({"role": "user", "parts": [{"functionResponse": {
             "name": "mcp_thalamus_echo", "response": {"error": "Tool execution was canceled"}}}]})]
     );
+}
+
+/// A trigger before the checkpoint and one between its anchor and the checkpoint take no
+/// place in the restored chat, and a reply that was stopped half way doesn't either.
+#[test]
+fn what_a_restart_left_behind_is_not_restored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("agent.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL)")
+        .unwrap();
+    let put = |idx: i64, kind, text: &str| {
+        db.execute(
+            "INSERT OR REPLACE INTO steps VALUES(?1,?2)",
+            rusqlite::params![idx, synthetic(kind, text)],
+        )
+        .unwrap();
+    };
+    let open = |ids: &[&str]| {
+        let ids: std::collections::BTreeSet<String> =
+            ids.iter().map(|id| (*id).to_owned()).collect();
+        Journal::new(
+            path.clone(),
+            std::sync::Arc::new(crate::antigravity::descriptor::synthetic_decoder()),
+        )
+        .leaving_out(std::sync::Arc::new(move || Ok(ids.clone())))
+    };
+    put(0, 14, "first");
+    put(1, 14, "thalamus-resume:msg_a");
+    put(2, 101, "");
+    put(3, 14, "second");
+    // A stopped reply the readers do see: the agent never sends it all the same.
+    let mut stopped = synthetic(15, "");
+    stopped[5] = 6;
+    db.execute("INSERT INTO steps VALUES(4,?1)", rusqlite::params![stopped])
+        .unwrap();
+    put(5, 14, "third");
+    put(6, 14, "thalamus-resume:msg_b");
+    put(7, 101, "");
+    let ids = ["msg_a", "msg_b"];
+    let journal = open(&ids);
+    let anchor = tail::read(&journal, 1).unwrap().pop().unwrap();
+    assert_eq!(anchor.idx, 5, "the newest step a request can end with");
+    let proof = marker("s", anchor.idx, &anchor.body).unwrap();
+    put(8, 23, &proof);
+    let wrapper = format!("<CONTEXT_SUMMARY>\nold context\n{proof}\n</CONTEXT_SUMMARY>");
+    let sent = vec![json!({"role":"user","parts":[{"text":wrapper}]})];
+    let text = |text| json!({"role":"user","parts":[{"text":text}]});
+    let mut items = sent.clone();
+    restore("s", &journal, &mut items, None, |_| Ok(())).unwrap();
+    assert_eq!(items, [text("first"), text("second"), text("third")]);
+    let mut items = sent.clone();
+    restore("s", &journal, &mut items, Some(0), |_| Ok(())).unwrap();
+    assert_eq!(items, [text("second"), text("third")]);
+    // Steps nobody recorded are missing history, not something a restart left behind.
+    for known in [[].as_slice(), &ids[..1]] {
+        assert!(restore("s", &open(known), &mut sent.clone(), None, |_| Ok(())).is_err());
+    }
 }
 
 #[test]

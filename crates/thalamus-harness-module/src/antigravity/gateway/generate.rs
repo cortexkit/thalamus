@@ -8,6 +8,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use sha2::{Digest, Sha256};
 
+use super::super::resume;
 use super::payer::Attempt;
 use super::provider_error::{self, Outcome};
 use super::services::{AttemptTimes, CREDENTIAL_ROTATED};
@@ -43,11 +44,25 @@ pub(super) struct RunAccount {
 pub(super) async fn serve(
     state: &State,
     registration: &Registration,
-    request: ModelRequest,
+    mut request: ModelRequest,
     user_agent: Option<&hyper::header::HeaderValue>,
 ) -> Result<Response<Body>, Refusal> {
     let deps = &state.deps;
     let session = &registration.session;
+    // Before anything looks at the request: the model never learns that a restart cut the
+    // turn, and what goes out is the request that was cut.
+    if resume::mentions(&request.body) {
+        let left_out = deps.render.left_out(session).await.map_err(|why| {
+            tracing::warn!(target: "antigravity", session = %session.session_ref, reason = %why,
+                "a request was refused: what a restart left behind in it can't be told");
+            Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "the session's record can't be read right now",
+            )
+        })?;
+        resume::strip(&mut request.body, &left_out);
+    }
     let mut class = request::classify(&request.body);
     if class == RequestClass::Checkpoint {
         match deps.render.checkpoint_answer(session, &request.body).await {

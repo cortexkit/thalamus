@@ -5,6 +5,7 @@ import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -39,7 +40,9 @@ class StandIn(BaseHTTPRequestHandler):
         for entry in content:
             for part in entry.get('parts', []):
                 text = part.get('text', '')
-                if '<USER_REQUEST>' in text:
+                # A history the gateway put back holds each prompt without the agent's
+                # wrapper, and a compaction view puts its number in front.
+                if '<USER_REQUEST>' in text or re.match(r'(§\d+§ )?ANTIGRAVITY_SILENT', text):
                     prompt = text
                     answers.clear()
                 if 'functionResponse' in part:
@@ -96,6 +99,11 @@ class StandIn(BaseHTTPRequestHandler):
                               200_000 if 'ANTIGRAVITY_REPORTS_200K' in prompt else 23)
         submit = 'mcp_thalamus_submit_result'
         try:
+            # Keep a request without any answer until the test releases it: the run's first
+            # one, or the one that follows its tool call.
+            if not is_title and ('ANTIGRAVITY_SILENT_FIRST' in prompt if echo not in answers
+                                 else 'ANTIGRAVITY_SILENT_AFTER_TOOL' in prompt):
+                self.hold()
             if is_title:
                 self.send_part({'text': 'Synthetic title'}, True)
             elif 'ANTIGRAVITY-AFTER-MOVE' in prompt and 'NEWEST-SYNTHETIC-ANSWER' in str(content) and 'mcp_thalamus_knowhow' not in answers:
@@ -135,10 +143,7 @@ class StandIn(BaseHTTPRequestHandler):
                 # Hold the run's first reply until the test releases it, then call a tool,
                 # so the run asks for another model step after the test has acted.
                 self.send_part({'text': 'Paused before the tool.'}, False)
-                (self.out / 'held').touch()
-                deadline = time.monotonic() + 45
-                while not (self.out / 'release').exists() and time.monotonic() < deadline:
-                    time.sleep(.025)
+                self.hold()
                 self.send_part({'functionCall': {'name': echo, 'args': {'text': 'after pause', 'toolSummary': 'Echo text'}}, 'thoughtSignature': 'YWd5U2lnUGF1c2U='}, True)
             elif 'ANTIGRAVITY_PAUSED_TOOL' in prompt:
                 self.send_part({'text': 'The paused run is complete.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
@@ -147,19 +152,26 @@ class StandIn(BaseHTTPRequestHandler):
             elif 'ANTIGRAVITY_CALL_EXTRA' in prompt:
                 self.send_part({'text': 'The added tool answered.', 'thoughtSignature': 'YWd5U2lnRmluYWw='}, True)
             elif 'ANTIGRAVITY_TOO_LONG' in prompt and self.first_time('too-long'):
-                # The agent throws this reply away and asks again.
-                self.send_part({'text': 'An endless answer, said again and again.'}, True, 'MAX_TOKENS')
+                # The agent throws this reply away and asks again. Its first words reach
+                # readers before it ends.
+                self.send_part({'text': 'An endless answer, '}, False)
+                time.sleep(.5)
+                self.send_part({'text': 'said again and again.'}, True, 'MAX_TOKENS')
             elif 'ANTIGRAVITY_HOLD' in prompt:
                 self.send_part({'text': 'Held partial response.'}, False)
-                (self.out / 'held').touch()
-                deadline = time.monotonic() + 45
-                while not (self.out / 'release').exists() and time.monotonic() < deadline:
-                    time.sleep(.025)
+                self.hold()
                 self.send_part({'text': 'Released final response.'}, True)
             else:
                 self.send_part({'text': 'Stand-in final response.'}, True)
         except (BrokenPipeError, ConnectionResetError):
             pass  # The host cancels or shuts down with the stream still held.
+
+    def hold(self):
+        """Wait until the test writes `release`, having told it that a request is held."""
+        (self.out / 'held').touch()
+        deadline = time.monotonic() + 45
+        while not (self.out / 'release').exists() and time.monotonic() < deadline:
+            time.sleep(.025)
 
     def send_models(self):
         """Every route a test session runs on, each with a placeholder model enum, as

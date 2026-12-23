@@ -540,6 +540,76 @@ fn a_stopped_calls_answer_pairs_with_its_step_without_a_result() {
     assert!(pair(&items("echo"), &stopped(2)).is_err());
 }
 
+/// The agent never sends a reply that was stopped half way, so such a step pairs with
+/// nothing, wherever it stands. One whose call a tool step answers was sent.
+#[test]
+fn a_reply_stopped_half_way_takes_no_item() {
+    let half = |idx: i64, status: u64| {
+        let mut half = step(idx, "model", "model", json!([{"text": "hal"}]));
+        half.body["status"] = json!(status);
+        half
+    };
+    let next = step(3, "prompt", "user", json!([{"text": "SECOND"}]));
+    let texts = |texts: &[&str]| -> Vec<Value> {
+        texts
+            .iter()
+            .map(|text| json!({"role": "user", "parts": [{"text": text}]}))
+            .collect()
+    };
+    let request = texts(&["FIRST", "SECOND"]);
+    for status in [6, 7, 12] {
+        let rows = [
+            step(0, "prompt", "user", json!([{"text": "FIRST"}])),
+            half(1, status),
+            next.clone(),
+        ];
+        let paired = pair(&request, &rows).unwrap().unwrap();
+        assert_eq!(
+            paired.known,
+            [entry(0, &[Some("0")]), entry(3, &[Some("0")])],
+            "{status}"
+        );
+        assert_eq!(paired.unsent, ["step-1"]);
+        let aligned = tail::align(&request, &rows, -1).unwrap().unwrap();
+        assert_eq!(aligned.known, paired.known);
+        // As the newest step it belongs to no request yet, or to none at all.
+        let aligned = tail::align(&request[..1], &rows[..2], -1).unwrap();
+        assert_eq!(aligned.unwrap().known, [entry(0, &[Some("0")])]);
+    }
+    assert!(pair(
+        &request,
+        &[
+            step(0, "prompt", "user", json!([{"text": "FIRST"}])),
+            half(1, 3),
+            next
+        ]
+    )
+    .is_err());
+
+    let mut answered = steps();
+    answered[1].body["status"] = json!(6);
+    assert_eq!(
+        pair(&items(), &answered).unwrap().unwrap().known,
+        pair(&items(), &steps()).unwrap().unwrap().known
+    );
+}
+
+/// A request that starts right after the cut is whole even when what a restart left behind
+/// stands between them; the journal reader doesn't show those steps.
+#[test]
+fn a_cut_followed_by_what_a_restart_left_behind_still_lines_up() {
+    let mut rows = steps();
+    // Steps 4 to 6 of this chat are a trigger, its notice and a cut reply.
+    let request = items()[6..].to_vec();
+    rows.retain(|row| row.idx <= 3 || row.idx >= 7);
+    let aligned = tail::align(&request, &rows, 3).unwrap().unwrap();
+    assert_eq!(aligned.known[0], entry(7, &[Some("0"), Some("1")]));
+    // A message between the cut and the request is one the agent left out.
+    assert!(tail::align(&request, &rows, 2).is_err());
+    // Without a step from before the cut, nothing says what the gap holds.
+    assert!(tail::align(&request, &rows[4..], 3).is_err());
+}
+
 /// The agent's word that it threw a reply away, as 1.6.1 sends it.
 fn discard_note() -> Value {
     json!({"role": "user", "parts": [{"text": "Error: A response attempt was discarded because its combined reasoning and output exceeded the output token limit\nPlease keep your reasoning and response shorter\nRetries remaining: 3"}]})

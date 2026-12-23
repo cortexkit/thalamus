@@ -127,11 +127,16 @@ pub(super) fn align(items: &[Value], steps: &[Step], cut: i64) -> Result<Option<
         return Ok(None);
     };
     // Between the cut and the first item only steps may stand that the agent never sends.
-    let unsent = steps[..start]
-        .iter()
-        .filter(|s| s.idx > cut && (!sent(s) || history::thrown_away(&s.body)))
-        .count();
-    if usize::try_from(steps[start].idx - cut - 1).is_ok_and(|between| between > unsent) {
+    // The ones a restart left behind aren't in `steps`: when `steps` reach back to the cut,
+    // a gap can only be such steps.
+    let between = steps[..start].iter().filter(|s| s.idx > cut);
+    let reaches_cut = steps[0].idx <= cut;
+    let gap = usize::try_from(steps[start].idx - cut - 1).unwrap_or(0);
+    if between
+        .clone()
+        .any(|s| sent(s) && !history::thrown_away(&s.body))
+        || (!reaches_cut && gap > between.count())
+    {
         return Err("the agent left out steps after the applied cut".into());
     }
     let Some(mut found) = pair(&items[usize::from(padding)..], &steps[start..])? else {

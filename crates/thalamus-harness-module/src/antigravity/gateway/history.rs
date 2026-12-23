@@ -69,11 +69,20 @@ const ERROR_PREFIX: &str = "Error: ";
 
 /// Whether `item` is the agent's own notice ([`NOTICE_PREFIX`], [`ERROR_PREFIX`]).
 fn is_notice(item: &Value) -> bool {
+    starts_with(item, NOTICE_PREFIX) || starts_with(item, ERROR_PREFIX)
+}
+
+/// Whether `item` is the notice of a resumed agent ([`NOTICE_PREFIX`]).
+pub(in crate::antigravity) fn is_resume_notice(item: &Value) -> bool {
+    starts_with(item, NOTICE_PREFIX)
+}
+
+fn starts_with(item: &Value, prefix: &str) -> bool {
     item["role"] == "user"
         && parts(item)
             .first()
             .and_then(|part| part["text"].as_str())
-            .is_some_and(|text| text.starts_with(NOTICE_PREFIX) || text.starts_with(ERROR_PREFIX))
+            .is_some_and(|text| text.starts_with(prefix))
 }
 
 /// Whether `item` can't be the stored step because the agent threw that reply away.
@@ -1008,6 +1017,13 @@ impl super::Render for HistoryRender {
 
     async fn hold_for_steer(&self, session: &super::Session, body: &Value) -> bool {
         self.compaction.hold_for_steer(session, body).await
+    }
+
+    async fn left_out(
+        &self,
+        session: &super::Session,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        self.compaction.left_out(session).await
     }
 
     async fn forwarding(&self, session: &super::Session) -> Option<u64> {

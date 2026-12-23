@@ -10,9 +10,9 @@ use cortexkit_role_compaction::view::{Edit, EditOp, View};
 use subc_protocol::{FrameType, Principal};
 use tokio::sync::Semaphore;
 
-const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
-const FIRST: &str = "Please also count the words.";
-const SECOND: &str = "And say when you are done.";
+pub(super) const PROMPT: &str = "ANTIGRAVITY_READER_SAMPLE: Please echo the sample text.";
+pub(super) const FIRST: &str = "Please also count the words.";
+pub(super) const SECOND: &str = "And say when you are done.";
 const READER: &str = "occipital";
 const CLIENT_MESSAGE: &str = "app-message-1";
 const REMINDER: &str = "Reminder 3: the list is still open.";
@@ -20,14 +20,14 @@ const README: &str =
     include_str!("../../../../test-vectors/thalamus-antigravity-steer-v1.2/README.md");
 
 /// Hold the plan's `echo` calls until permits are added.
-fn hold_tools(rig: &Rig) -> Arc<Semaphore> {
+pub(super) fn hold_tools(rig: &Rig) -> Arc<Semaphore> {
     let gate = Arc::new(Semaphore::new(0));
     *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
     gate
 }
 
 /// Wait until the agent has called `echo` `calls` times.
-async fn called(rig: &Rig, calls: usize) {
+pub(super) async fn called(rig: &Rig, calls: usize) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let seen = rig
@@ -48,7 +48,7 @@ async fn called(rig: &Rig, calls: usize) {
     .expect("the agent never called echo");
 }
 
-async fn steer(module: &Module, binding: &Binding, id: &str, text: &str) -> Value {
+pub(super) async fn steer(module: &Module, binding: &Binding, id: &str, text: &str) -> Value {
     steer_as(module, binding, id, text, json!("steer")).await
 }
 
@@ -131,7 +131,7 @@ fn stored_prompt(module: &Module, binding: &Binding, text: &str) -> String {
         .unwrap_or_else(|| panic!("no stored step says {text}"))
 }
 
-async fn receipt(module: &Module, binding: &Binding, id: &str) -> Value {
+pub(super) async fn receipt(module: &Module, binding: &Binding, id: &str) -> Value {
     module
         .call(binding, "session.send_status", json!({"send_id": id}))
         .await
@@ -171,7 +171,7 @@ async fn left_by_its_run(module: &Module, binding: &Binding, id: &str) -> Value 
 }
 
 /// Wait until the send `id` is finished; answers its receipt, which says how it was delivered.
-async fn finished(module: &Module, binding: &Binding, id: &str) -> Value {
+pub(super) async fn finished(module: &Module, binding: &Binding, id: &str) -> Value {
     let mut last = Value::Null;
     let waited = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
@@ -190,7 +190,7 @@ async fn finished(module: &Module, binding: &Binding, id: &str) -> Value {
 
 /// Each item of a request's contents by what it is: a person's words, the agent's notice
 /// after a resume, a reply with or without calls, or tool results with their outputs.
-fn items(request: &Value) -> Vec<String> {
+pub(super) fn items(request: &Value) -> Vec<String> {
     request["contents"]
         .as_array()
         .unwrap()
@@ -226,7 +226,7 @@ fn unnumbered(text: &str) -> &str {
         .map_or(text, |(_, words)| words)
 }
 
-fn session_of(module: &Module, binding: &Binding) -> Arc<Session> {
+pub(super) fn session_of(module: &Module, binding: &Binding) -> Arc<Session> {
     module
         .host
         .open_session(&binding.session_ref().unwrap())
@@ -791,7 +791,7 @@ async fn real_antigravity_steers_during_the_last_answer_start_the_next_run() {
     module.stop().await;
 }
 
-async fn wait_active(module: &Module, binding: &Binding, run: &Value) {
+pub(super) async fn wait_active(module: &Module, binding: &Binding, run: &Value) {
     let reference = binding.session_ref().unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         while !module
@@ -983,7 +983,7 @@ async fn real_antigravity_a_steer_does_not_hold_the_agents_retry() {
     module.stop().await;
 }
 
-async fn reached(gate: &Gate) {
+pub(super) async fn reached(gate: &Gate) {
     tokio::time::timeout(Duration::from_secs(30), gate.reached.notified())
         .await
         .expect("the agent's turn was never ended for a message");
@@ -991,8 +991,9 @@ async fn reached(gate: &Gate) {
 
 /// The module stops between the agent's cancelled turn and a steer's prompt, twice over:
 /// the first steer is already among the agent's stored steps though its receipt doesn't
-/// say so, the second was never written. After the restart the cut run has ended, the
-/// first steer isn't sent again, and the second starts a run of its own.
+/// say so, the second was never written. After the restart the run goes on: the first steer
+/// isn't sent again, and the second goes in at the next point. There is none here, because
+/// the model answers the first one without a tool call, so it starts a run of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
 async fn real_antigravity_restart_between_cancel_and_prompt_sends_no_steer_twice() {
@@ -1032,12 +1033,13 @@ async fn real_antigravity_restart_between_cancel_and_prompt_sends_no_steer_twice
         "already_started"
     );
     assert_eq!(planners_from(&rig, 0).len(), 1);
+    module.runner.shutdown().await.unwrap();
     module.stop().await;
 
     let module = rig.start().await;
     module.runner.background_recovery().await;
     let status = settle(&module.runner, &binding, &run, 45).await;
-    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(status["state"], "completed", "{status}");
     let second = finished(&module, &binding, "second").await;
     assert_ne!(second["run_id"], run, "{second}");
     assert_eq!(second["delivered"]["as"], "turn", "{second}");
@@ -1047,16 +1049,21 @@ async fn real_antigravity_restart_between_cancel_and_prompt_sends_no_steer_twice
     let status = settle(&module.runner, &binding, &second["run_id"], 45).await;
     assert_eq!(status["state"], "completed", "{status}");
     let planners = planners_from(&rig, 0);
-    assert_eq!(planners.len(), 2, "{planners:?}");
+    assert_eq!(planners.len(), 3, "{planners:?}");
+    let resumed = [
+        &format!("user: {PROMPT}"),
+        "call",
+        "results: ECHO_RECOVERED",
+        &format!("user: {FIRST}"),
+    ];
+    assert_eq!(items(&planners[1]), resumed);
+    let next = items(&planners[2]);
+    assert_eq!(next[..4], resumed);
     assert_eq!(
-        items(&planners[1]),
+        next[4..],
         [
-            &format!("user: {PROMPT}"),
-            "call",
-            "results: ECHO_RECOVERED",
-            &format!("user: {FIRST}"),
-            &format!("user: {SECOND}"),
-            "notice",
+            "reply: Stand-in final response.".to_owned(),
+            format!("user: {SECOND}"),
         ]
     );
     module.stop().await;
@@ -1167,7 +1174,7 @@ async fn real_antigravity_steer_under_a_view_with_emptied_steps() {
 }
 
 /// Add a long history to the agent's step store; answers its newest step.
-fn fill(file: &Path, decoder: &descriptor::Decoder) -> i64 {
+pub(super) fn fill(file: &Path, decoder: &descriptor::Decoder) -> i64 {
     let mut agent = rusqlite::Connection::open(file).unwrap();
     let tx = agent.transaction().unwrap();
     let first: i64 = tx
