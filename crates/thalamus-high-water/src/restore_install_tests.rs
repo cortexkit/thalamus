@@ -232,7 +232,8 @@ fn refused(rig: &Rig, request: &Request) -> Refusal {
 }
 
 /// Leave a `-wal` holding committed rows beside the live store, as a module that died
-/// without a clean close does. The connection is leaked so SQLite never checkpoints it.
+/// without a clean close does. The connection closes without its checkpoint, so no open
+/// file is left behind: Windows can't move a database that a connection still has open.
 fn leave_wal(dir: &Path) {
     let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
     conn.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -242,7 +243,12 @@ fn leave_wal(dir: &Path) {
         [],
     )
     .unwrap();
-    std::mem::forget(conn);
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    conn.close().unwrap();
     assert!(journal(&dir.join("store.db"), "-wal").exists());
 }
 

@@ -687,7 +687,10 @@ async fn harness_move_reset_refuses_unproven_or_used_destinations() {
         .unwrap();
 
     let native = Uuid::parse_str(&rig.destination.identity.session).unwrap();
-    let file = claude_code::process::session_file(&folder, rig.f._dir.path(), native);
+    // Claude Code names the journal's folder after the project's resolved path. On Windows
+    // the temporary folder can be named by its short form instead (`RUNNER~1`).
+    let project = rig.f._dir.path().canonicalize().unwrap();
+    let file = claude_code::process::session_file(&folder, &project, native);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(
         &file,
