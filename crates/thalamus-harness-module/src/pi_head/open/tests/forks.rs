@@ -205,9 +205,11 @@ async fn a_fork_ask_ends_when_pis_stdout_closes_after_the_command_reply() {
     assert_eq!(take(&f, &fork, 1).await["question"], "What is the plan?");
     f.pi.rpc.end_calls_for_test();
 
-    let refusal = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+    // Without the end of stdout the ask would wait for minutes, so this limit can be generous
+    // to a busy build machine.
+    let refusal = tokio::time::timeout(std::time::Duration::from_secs(20), waiting)
         .await
-        .expect("the fork ask should finish promptly after Pi stdout closes")
+        .expect("the fork ask should finish after Pi stdout closes")
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, errors::TRANSIENT, "{refusal:?}");

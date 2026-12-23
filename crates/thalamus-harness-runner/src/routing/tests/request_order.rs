@@ -235,6 +235,9 @@ async fn a_restored_admission_matches_an_unknown_id_but_does_not_clear_a_limit()
     let id = ask(&relay, "r", "opus", Some("before-restart"), 100).await;
     relay.report("s", 1, &limit(Some("before-restart"), Some(200)));
     fake.observations(2).await;
+    // Routing has both reports before the relay has noted that, and a report without the note
+    // goes out again after a restart.
+    holding(&relay, 0).await;
     drop(relay);
     let next = router();
     let relay = Relay::open(next.clone(), store, None).unwrap();
