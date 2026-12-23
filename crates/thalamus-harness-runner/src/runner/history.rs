@@ -852,11 +852,12 @@ impl Runner {
                     )
                 };
                 let facts = Default::default();
-                super::steer_rows::SteerRow { frames, facts }.project(
-                    profile,
-                    &entry.message,
-                    limits,
-                )?
+                super::steer_rows::SteerRow {
+                    frames,
+                    facts,
+                    joined: Vec::new(),
+                }
+                .project(profile, &entry.message, limits)?
             }
             None => match &facts.attribution {
                 Some(sender) => {

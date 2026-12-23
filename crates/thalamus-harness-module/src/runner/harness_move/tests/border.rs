@@ -1000,8 +1000,17 @@ async fn reads_answer_from_the_border(rig: &Rig, border: &Border) {
         assert_sealed(case, border, read(rig, "session.read", params).await);
     }
     let head = read(rig, "session.head", json!({})).await.unwrap();
-    assert_eq!(head["first_ordinal"], first, "{head}");
+    // The number of the first message that the model sees after the host's newest marker. A chat
+    // whose new host hasn't written one yet says 1, as every chat without a marker.
+    let marked = head.get("cut").is_some();
+    assert_eq!(
+        head["first_ordinal"],
+        if marked { first } else { 1 },
+        "{head}"
+    );
     assert_eq!(head["last_ordinal"], last, "{head}");
+    let head: cortexkit_role_llm_runner::read::HeadMeta = serde_json::from_value(head).unwrap();
+    assert!(head.snapshot_consistent(), "{head:?}");
 
     // session.history goes back to the border and is refused there, never "no more".
     let mut page = read(rig, "session.history", json!({"limit":5}))

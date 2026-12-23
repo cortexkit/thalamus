@@ -4,6 +4,7 @@
 //! this entry as a step can change how readers attribute the message. The body and
 //! its stored part identities remain unchanged.
 
+use super::joined_sends::JoinedSend;
 use super::store::{entry_codec, records::SendFacts, Tx};
 use super::{Refusal, Runner, SessionRecord};
 use crate::neutral::FrameFacts;
@@ -16,6 +17,8 @@ use thalamus_harness::ledger::delivery_text_sha256;
 pub(super) struct SteerRow {
     pub frames: FrameFacts,
     pub facts: SendFacts,
+    /// Each send of a row that holds several.
+    pub joined: Vec<JoinedSend>,
 }
 
 impl SteerRow {
@@ -55,10 +58,14 @@ impl SteerRow {
             .collect()
     }
 
+    /// Whether the send went into the running turn as a message of its own.
+    fn is_steer(facts: &SendFacts) -> bool {
+        let step = cortexkit_role_llm_runner::send::delivered_as::STEP;
+        facts.wrote_message && facts.delivered_as.as_deref() == Some(step)
+    }
+
     fn matches(words: &str, facts: &SendFacts) -> bool {
-        let joined = facts.delivered_as.as_deref()
-            == Some(cortexkit_role_llm_runner::send::delivered_as::STEP);
-        if !facts.wrote_message || !joined || facts.sender.is_none() {
+        if !Self::is_steer(facts) || facts.sender.is_none() {
             return false;
         }
         match facts.text_sha256.as_deref() {
@@ -81,30 +88,49 @@ impl SteerRow {
             return Ok(Self::matches(words, &facts).then_some(Self {
                 frames: FrameFacts::Single(frame),
                 facts,
+                joined: Vec::new(),
             }));
         }
-        let mut deliveries = tx.message_send_deliveries(mid)?;
-        let mut frames = Vec::new();
+        Ok(Self::of(tx.message_send_deliveries(mid)?, candidates))
+    }
+
+    /// The row of a message whose framed texts are `candidates`, sent with `deliveries`.
+    fn of(mut deliveries: Vec<SendFacts>, candidates: Vec<(&str, HostFrame)>) -> Option<Self> {
+        let (mut frames, mut joined) = (Vec::new(), Vec::new());
         // Keep the existing row-wide metadata for a message with multiple sends.
         // The facts proving individual frames aren't additional row-wide marks.
         let mut facts = deliveries.first().cloned().unwrap_or_default();
         let single = candidates.len() == 1;
+        let framed = candidates.len();
         for (words, frame) in candidates {
             if let Some(at) = deliveries
                 .iter()
                 .position(|facts| Self::matches(words, facts))
             {
                 let matched = deliveries.remove(at);
+                let start = frame.head_bytes as usize;
+                joined.push(JoinedSend::new(
+                    frame.part,
+                    start..start + words.len(),
+                    &matched,
+                ));
                 if single {
                     facts = matched;
                 }
                 frames.push(frame);
             }
         }
-        Ok((!frames.is_empty()).then_some(Self {
+        // A reader takes every other word of these parts for the host's own, so the list names
+        // all of the sends or none.
+        let complete =
+            framed > 1 && frames.len() == framed && !deliveries.iter().any(Self::is_steer);
+        let joined = joined.into_iter().collect::<Option<Vec<_>>>();
+        let joined = joined.filter(|_| complete).unwrap_or_default();
+        (!frames.is_empty()).then_some(Self {
             frames: FrameFacts::List(frames),
             facts,
-        }))
+            joined,
+        })
     }
 }
 
@@ -155,6 +181,63 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn steer(id: &str, text: &str) -> SendFacts {
+        SendFacts {
+            wrote_message: true,
+            delivered_as: Some("step".into()),
+            sender: Some("occipital".into()),
+            send_id: Some(id.into()),
+            text_sha256: Some(delivery_text_sha256(text)),
+            ..SendFacts::default()
+        }
+    }
+
+    /// Several messages sent into one turn, stored as framed texts of one user message.
+    #[test]
+    fn a_row_names_all_of_its_framed_sends_or_none() {
+        let words = ["same", "Straße", "same"];
+        let candidates = || {
+            let frame = |(at, words): (usize, &&'static str)| {
+                (*words, HostFrame::new(at as u32 + 1, "steer", 5, 2))
+            };
+            words.iter().enumerate().map(frame).collect::<Vec<_>>()
+        };
+        let all = vec![steer("a", "same"), steer("b", "Straße"), steer("c", "same")];
+        let named = |deliveries: &[SendFacts]| {
+            let row = SteerRow::of(deliveries.to_vec(), candidates()).unwrap();
+            let item = |sent: &JoinedSend| {
+                (
+                    sent.send_id.clone().unwrap(),
+                    sent.part,
+                    sent.start,
+                    sent.end,
+                )
+            };
+            row.joined.iter().map(item).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named(&all),
+            [
+                ("a".into(), 1, 5, 9),
+                ("b".into(), 2, 5, 12),
+                ("c".into(), 3, 5, 9)
+            ]
+        );
+        // A notice that went out with a tool result of the same message is no part of it.
+        let mut riding = all.clone();
+        riding.push(SendFacts {
+            delivered_as: Some("tool_result".into()),
+            ..steer("ride", "a reminder")
+        });
+        assert_eq!(named(&riding).len(), 3);
+        // A framed text whose send isn't known would be read as the host's own words.
+        assert_eq!(named(&all[..2]), []);
+        // A send that isn't found in the message would be missing from it.
+        let mut lost = all;
+        lost.push(steer("d", "other words"));
+        assert_eq!(named(&lost), []);
+    }
+
     fn call_names(mut row: DisplayRow) -> Vec<String> {
         row.tool_calls_mut().map(|call| call.name.clone()).collect()
     }
@@ -173,6 +256,7 @@ mod tests {
         let steer = SteerRow {
             frames: FrameFacts::Single(HostFrame::new(0, "steer", 1, 1)),
             facts: SendFacts::default(),
+            joined: Vec::new(),
         };
         let profile = crate::compaction::GEMINI_SERIALIZER_PROFILE;
         let row = steer

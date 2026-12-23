@@ -256,6 +256,7 @@ pub mod entry_codec;
 pub(super) mod event_prune;
 pub(crate) mod handed_back_calls;
 mod held_steps;
+mod live_names;
 pub mod repair_hidden_pi_replies;
 pub mod retention;
 pub mod retention_fence;

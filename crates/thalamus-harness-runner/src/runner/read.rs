@@ -995,6 +995,8 @@ pub(super) struct Beside {
     model_fallback: Option<cortexkit_role_llm_runner::display::ModelFallback>,
     host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
     host_frames: Vec<cortexkit_role_llm_runner::attribution::HostFrame>,
+    joined_sends: Vec<super::joined_sends::JoinedSend>,
+    live_id: Option<String>,
 }
 
 pub(super) fn claude_denied(call: &crate::bridge::shim_v4::ToolCallFacts) -> bool {
@@ -1059,6 +1061,14 @@ pub(super) struct Entry<'a> {
     pub host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub host_frames: Vec<cortexkit_role_llm_runner::attribution::HostFrame>,
+    /// Each send of a message that holds several, served only when the read asks for display
+    /// facts. The members above name the first one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) joined_sends: Vec<super::joined_sends::JoinedSend>,
+    /// The id under which the message's words streamed before its host named it, served only
+    /// when the read asks for display facts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_entry: Option<cortexkit_role_llm_runner::display::RunnerEntry>,
     /// When the host recorded an assistant message's finish, served only when the read
@@ -2178,6 +2188,8 @@ impl Runner {
                 ),
                 host_frame: beside.host_frame,
                 host_frames: beside.host_frames,
+                joined_sends: beside.joined_sends,
+                live_id: beside.live_id,
                 runner_entry: (options.display_facts || options.display_rows)
                     .then(|| stored.runner_entry())
                     .flatten(),
@@ -2664,9 +2676,13 @@ impl Runner {
         let mut sent = false;
         // A recorded steer reads as its sender's own message even without display facts.
         let steer = self.steer_row(session_ref, session, mid, message)?;
+        if options.display_facts && super::declares_group(&session.harness, groups::LIVE_IDS) {
+            beside.live_id = self.store.snapshot(session_ref, |tx| tx.live_id_of(mid))?;
+        }
         if let Some(steer) = &steer {
             beside.role = Some("user");
             if options.display_facts {
+                beside.joined_sends.clone_from(&steer.joined);
                 let codec = super::store::entry_codec::for_session(session)
                     .map_err(|_| Refusal::transient("host display projection unavailable"))?;
                 let row = steer.project(codec.profile(), message, None)?;
@@ -2680,6 +2696,13 @@ impl Runner {
         {
             let facts = match steer {
                 Some(steer) => steer.facts,
+                None if options.display_facts && session.harness == super::host::CLAUDE_CODE => {
+                    let sends = self
+                        .store
+                        .snapshot(session_ref, |tx| tx.message_send_deliveries(mid))?;
+                    beside.joined_sends = super::joined_sends::of_joined_text(message, &sends);
+                    sends.into_iter().next().unwrap_or_default()
+                }
                 None => self
                     .store
                     .snapshot(session_ref, |tx| tx.message_send_facts(mid))?
@@ -3096,6 +3119,8 @@ impl Runner {
             ),
             host_frame: beside.host_frame,
             host_frames: beside.host_frames,
+            joined_sends: beside.joined_sends,
+            live_id: beside.live_id,
             runner_entry: (display_facts || options.display_rows)
                 .then(|| stored.runner_entry())
                 .flatten(),
@@ -3246,10 +3271,21 @@ impl Runner {
         let catalog = self
             .store
             .read(session_ref, |tx| tx.entry_catalog(&session.lineage))?;
+        let cut = self
+            .store
+            .snapshot(session_ref, |tx| tx.window_cut(&session.lineage))?;
+        // Where the host's newest marker starts what the model sees; without a marker that is
+        // the chat's first message. It isn't the first message stored here: a chat that came
+        // from another harness begins here after the messages that stayed in sealed files.
+        let first_ordinal = if cut.is_some() {
+            catalog.first_ordinal
+        } else {
+            1
+        };
         let mut meta = HeadMeta::new(
             session.history_version,
             session.incarnation(),
-            catalog.first_ordinal,
+            first_ordinal,
             session.last_activity,
         );
         if let Some(policy) = session.reported_policy() {
@@ -3263,10 +3299,7 @@ impl Runner {
             meta = meta.with_host(cortexkit_role_llm_runner::read::HostState::Unknown);
         }
         meta = meta.with_input(input);
-        if let Some(cut) = self
-            .store
-            .snapshot(session_ref, |tx| tx.window_cut(&session.lineage))?
-        {
+        if let Some(cut) = cut {
             if let Some(head) = cut.head.as_ref() {
                 meta = meta.with_cut(cortexkit_role_llm_runner::read::HeadCut::new(
                     &head.mid,
@@ -3294,7 +3327,8 @@ impl Runner {
                 ));
             }
         }
-        if catalog.end > catalog.first_ordinal {
+        // Also a chat whose messages all stayed in sealed files has a newest one.
+        if catalog.end > 1 {
             meta = meta.with_last_ordinal(catalog.end - 1);
         }
         if let Some(head) = self.store.last_cursor(session_ref)? {
@@ -3387,6 +3421,7 @@ impl Runner {
         if intake {
             meta = meta.with_history_intake_running();
         }
+        debug_assert!(meta.snapshot_consistent(), "{meta:?}");
         Ok(meta)
     }
 

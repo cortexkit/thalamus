@@ -1116,6 +1116,8 @@ pub struct DisplayState {
     /// structured output as final text.
     pub(super) clean_text: bool,
     active: std::collections::BTreeSet<String>,
+    /// The replies whose host finished them, and that aren't stored yet.
+    unread: std::collections::BTreeSet<String>,
     /// The last production order given to an ordered live frame or control. It starts
     /// from the clock in microseconds, so orders keep rising across a restart.
     pub(super) order: u64,
@@ -1136,6 +1138,7 @@ impl Default for DisplayState {
             raw: BTreeMap::new(),
             clean_text: false,
             active: Default::default(),
+            unread: Default::default(),
             stamp_fence: None,
         }
     }
@@ -1339,9 +1342,28 @@ impl DisplayState {
     }
 
     fn finish_legacy(&mut self, mid: &str) {
+        self.unread.remove(mid);
         self.active.remove(mid);
         self.parts.retain(|(message, _), _| message != mid);
         self.raw.retain(|(message, _), _| message != mid);
+    }
+
+    /// The host finished reply `mid`, but it isn't stored yet. Keep its words for readers that
+    /// attach before it is. Another reply starts only once this one is stored, or never will
+    /// be, so it ends the wait ([`Self::next_reply`]).
+    fn finish_unread(&mut self, mid: &str) {
+        if self.active.contains(mid) {
+            self.unread.insert(mid.to_owned());
+        }
+    }
+
+    /// Reply `mid` starts: drop what is left of finished ones.
+    fn next_reply(&mut self, mid: &str) {
+        for earlier in std::mem::take(&mut self.unread) {
+            if earlier != mid {
+                self.finish_legacy(&earlier);
+            }
+        }
     }
 
     /// Whether taking in this display frame can reset the display: a reset itself, or
@@ -1909,6 +1931,7 @@ fn record_canonical(
             let mut started = json!({"type":"message_started","mid":mid});
             if let Some(live_id) = canonical_live_id(event) {
                 started["live_id"] = json!(live_id);
+                tx.keep_live_id(mid, live_id)?;
             }
             // A reader acting on a message's start reads its row by `mid`.
             // - A user or custom message's row carries the sender of the send that stored
@@ -2871,6 +2894,7 @@ impl Runner {
                 return;
             }
             let parts = state.parts.len();
+            state.unread.remove(mid);
             let was_live = state.active.remove(mid);
             state.parts.retain(|(message, _), _| message != mid);
             state.raw.retain(|(message, _), _| message != mid);
@@ -3140,6 +3164,10 @@ impl Runner {
                 // With block order on, the display lock is taken before the commit and
                 // released right after it (`Store::write_then`), before anything can take
                 // the store again.
+                // Pi says that a reply is finished before the runner has read it from Pi's file.
+                // Its words stay until then, so that a reader that attaches in between isn't
+                // left without the reply; storing it drops them (`finish_display`).
+                let unread = std::cell::RefCell::new(std::collections::BTreeSet::new());
                 let (ended, drained) = self
                     .store
                     .write_then(
@@ -3158,6 +3186,14 @@ impl Runner {
                                     frame["role"].as_str(),
                                     *order,
                                 )?;
+                                let event = &frame["event"];
+                                if let (true, Some(mid)) =
+                                    (event["type"] == "message_finished", event["mid"].as_str())
+                                {
+                                    if tx.message_assignment(mid)?.is_none() {
+                                        unread.borrow_mut().insert(mid.to_owned());
+                                    }
+                                }
                             }
                             if !block_order {
                                 return Ok(None);
@@ -3241,6 +3277,9 @@ impl Runner {
                                 };
                                 match event["type"].as_str() {
                                     Some("message_started") => {
+                                        if frame["role"].as_str().is_none_or(|r| r == "assistant") {
+                                            state.next_reply(mid);
+                                        }
                                         if let (Some(live_id), Some(order)) =
                                             (canonical_live_id(event), moved)
                                         {
@@ -3251,7 +3290,11 @@ impl Runner {
                                         if block_order {
                                             state.hold_ordered_finish(mid);
                                         }
-                                        state.finish_legacy(mid);
+                                        if unread.borrow().contains(mid) {
+                                            state.finish_unread(mid);
+                                        } else {
+                                            state.finish_legacy(mid);
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -4290,6 +4333,25 @@ mod display_state_tests {
         assert_eq!(frames.try_recv().unwrap()["type"], "text_delta");
         f.runner.finish_display(session, "m", &Value::Null);
         assert_eq!(frames.try_recv().unwrap()["type"], "display_reset");
+        // The words of a reply that its host finished stay for new readers until the reply is
+        // stored, or until the next one starts.
+        {
+            let mut states = f.runner.live_events.lock().unwrap();
+            let state = states.get_mut(session).unwrap();
+            let live = |state: &DisplayState| state.replay(false).len() > 1;
+            state.canonical(&text("finished"));
+            state.finish_unread("m");
+            assert!(live(state), "the words went before the reply was stored");
+            state.next_reply("next");
+            assert!(!live(state), "the words outlived the next reply's start");
+            state.canonical(&text("again"));
+            state.finish_unread("m");
+        }
+        f.runner.finish_display(session, "m", &finished);
+        assert!(f.runner.live_events.lock().unwrap()[session]
+            .unread
+            .is_empty());
+        while frames.try_recv().is_ok() {}
         f.runner.finish_display(session, "never-live", &Value::Null);
         assert!(
             frames.try_recv().is_err(),

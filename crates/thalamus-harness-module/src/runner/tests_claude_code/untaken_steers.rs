@@ -344,6 +344,29 @@ async fn two_steers_waiting_at_a_turns_end_land_on_their_one_row() {
     }
     // Both landed on the one row that holds them.
     assert_eq!(refs[0], refs[1]);
+    // A read names both sends, each with its own words, and the row's own members the first.
+    let page = rig
+        .call("session.read", json!({"include_display_facts": true}))
+        .await;
+    let messages = page["messages"].as_array().unwrap();
+    let row = messages
+        .iter()
+        .find(|message| message["mid"] == refs[0])
+        .unwrap_or_else(|| panic!("no row {}: {page}", refs[0]));
+    assert_eq!(row["message"]["content"], "steer one\nsteer two", "{row}");
+    assert_eq!(row["send_id"], "one", "{row}");
+    let joined: Vec<Value> = row["joined_sends"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{row}"))
+        .iter()
+        .map(|item| json!([item["send_id"], item["part"], item["start"], item["end"]]))
+        .collect();
+    assert_eq!(joined, [json!(["one", 0, 0, 9]), json!(["two", 0, 10, 19])]);
+    for item in row["joined_sends"].as_array().unwrap() {
+        assert_eq!(item["sender"], row["sender"], "{row}");
+    }
+    let plain = rig.call("session.read", json!({})).await;
+    assert!(!plain.to_string().contains("joined_sends"), "{plain}");
     let ended = rig.ended_run(&run).await;
     assert_eq!(ended["state"], "completed", "{ended}");
     assert_eq!(ended["undelivered_steers"], json!([]), "{ended}");

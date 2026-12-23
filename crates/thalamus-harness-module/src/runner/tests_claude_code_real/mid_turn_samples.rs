@@ -174,6 +174,22 @@ async fn record_case(label: &str, tool_count: usize, words: &[&str]) {
     );
     assert_eq!(row["sender"], "occipital", "{row}");
     assert_eq!(mapped.host_frames().len(), words.len(), "{compaction}");
+    // With several sends in the message, each is named with exactly its own words.
+    let joined = carrier["joined_sends"]
+        .as_array()
+        .map_or(&[][..], |sends| sends);
+    let sends = if words.len() > 1 { words.len() } else { 0 };
+    assert_eq!(joined.len(), sends, "{carrier}");
+    for (sent, word) in joined.iter().zip(words) {
+        let text = blocks[sent["part"].as_u64().unwrap() as usize]["text"].as_str();
+        let range = |edge: &str| sent[edge].as_u64().unwrap() as usize;
+        assert_eq!(
+            &text.unwrap()[range("start")..range("end")],
+            *word,
+            "{sent}"
+        );
+        assert_eq!(sent["sender"], "occipital", "{sent}");
+    }
     for (n, word) in words.iter().enumerate() {
         let suffix = if n + 1 < words.len() { "\n" } else { "" };
         let part = tool_count + n;

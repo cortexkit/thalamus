@@ -701,6 +701,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                 || name.starts_with("harness_runner_held_step")
                 || name.starts_with("harness_runner_stopped_step")
                 || name.starts_with("harness_runner_client_message")
+                || name.starts_with("harness_runner_live_name")
                 || name.starts_with("harness_runner_closed_")
                 || name.starts_with("harness_runner_sealed_")
                 || name.starts_with("harness_runner_moved_message")
@@ -784,6 +785,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_imported_display",
             "harness_runner_imported_media",
             "harness_runner_legacy_discard",
+            "harness_runner_live_name",
             "harness_runner_media_boundary",
             "harness_runner_move_stream",
             "harness_runner_move_stream_id",

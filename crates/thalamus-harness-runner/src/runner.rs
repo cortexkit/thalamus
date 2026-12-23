@@ -113,6 +113,7 @@ pub(crate) mod send_events;
 pub mod session_change;
 pub use session_change::HOST_TOOLS;
 pub use session_change::{MidRunApplied, Riding};
+mod joined_sends;
 pub mod serves;
 mod session_lock;
 pub mod signed_floor;
@@ -171,6 +172,8 @@ mod tests_head_tools;
 mod tests_message_marks;
 #[cfg(test)]
 mod tests_notices;
+#[cfg(test)]
+mod tests_protocol_gaps;
 #[cfg(all(test, feature = "test-support"))]
 mod tests_reply_method;
 #[cfg(test)]

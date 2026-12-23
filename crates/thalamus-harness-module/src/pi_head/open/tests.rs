@@ -2470,6 +2470,15 @@ async fn real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery() {
         .as_str()
         .unwrap_or_else(|| panic!("the reply's message_started names no live id: {opted_frames:?}"))
         .to_owned();
+    // A read of the stored reply still names the id its words came under.
+    let facts = call(
+        "session.read",
+        json!({"include_display_facts": true, "limit": 200}),
+    )
+    .await;
+    let stored = facts["messages"].as_array().unwrap();
+    let stored = stored.iter().find(|message| message["mid"] == *reply);
+    assert_eq!(stored.unwrap()["live_id"], *live_id, "{facts}");
     let first_words = position(&opted_frames, &|e| {
         e["type"] == "text_delta" && e["live_id"] == live_id.as_str()
     })

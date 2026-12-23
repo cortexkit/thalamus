@@ -699,7 +699,7 @@ pub(in crate::runner) fn message_refusal(ordinal: u64, mid: &str, reason: &str) 
     )
 }
 
-const LEFT_OUT_FACTS: [(&str, &str); 7] = [
+const LEFT_OUT_FACTS: [(&str, &str); 9] = [
     (
         "message",
         "the native body is represented by the neutral entry and its media",
@@ -719,6 +719,14 @@ const LEFT_OUT_FACTS: [(&str, &str); 7] = [
         "time",
         "the harness's own clock object, whose members differ from harness to harness; the facts \
          that every reader is promised are created_at, completed_at, written_at and tool_times",
+    ),
+    (
+        "live_id",
+        "the name of words that streamed long ago; readers that showed them have read the message",
+    ),
+    (
+        "joined_sends",
+        "the sealed files have no member for it yet, so the message reads as its first sender's",
     ),
 ];
 

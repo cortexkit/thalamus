@@ -346,6 +346,26 @@ async fn ask(
     answer
 }
 
+/// An app opens a chat with its head, and refuses the whole chat for one that contradicts
+/// itself. The chat starts with its closed messages, whichever harness has it now.
+async fn opens_in_the_apps(runner: &Arc<Runner>, binding: &Binding) {
+    let head = ask(runner, binding, "session.head", json!({}))
+        .await
+        .unwrap();
+    let read: cortexkit_role_llm_runner::read::HeadMeta =
+        serde_json::from_value(head.clone()).unwrap();
+    assert!(read.snapshot_consistent(), "{head}");
+    assert_eq!(read.first_ordinal, Some(1), "{head}");
+    let newest = ask(runner, binding, "session.read", json!({"limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(
+        json!(read.last_ordinal),
+        newest["messages"][0]["ordinal"],
+        "{head}"
+    );
+}
+
 /// Every message of the chat up to `last` as an app reads it through `binding`, with the shape
 /// of its pages. All of them have the same one.
 pub(super) async fn read_through(
@@ -538,12 +558,13 @@ pub(super) async fn switch(
     })
     .await
     .expect("the moved chat wasn't taken in");
+    opens_in_the_apps(runner, &binding).await;
     Moved { binding, list, cut }
 }
 
 /// The moved chat's first two turns, and a third under a view that cuts at the border.
 pub(super) async fn goes_on(
-    runner: &Runner,
+    runner: &Arc<Runner>,
     moved: &Moved,
     name: &str,
     requests: &dyn Fn() -> Vec<Value>,
@@ -571,6 +592,7 @@ pub(super) async fn goes_on(
 
     let prompt = |n: usize| format!("{name}-TURN-{n}");
     turn(runner, binding, &prompt(1)).await;
+    opens_in_the_apps(runner, binding).await;
     let marker = runner
         .compaction()
         .unwrap()
