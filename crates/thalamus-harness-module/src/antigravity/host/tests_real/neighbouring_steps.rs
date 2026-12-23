@@ -165,11 +165,11 @@ async fn real_antigravity_takes_neighbouring_moved_prompts() {
     }
 }
 
-/// Two replies in a row reach the gateway as two items, and it refuses a request that holds
-/// them. A move therefore writes a reply with several texts as one step.
+/// Two replies in a row reach the gateway as two items. Google wants the roles to alternate, so
+/// the gateway sends them as one reply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
-async fn real_antigravity_refuses_neighbouring_moved_replies() {
+async fn real_antigravity_joins_neighbouring_moved_replies() {
     let texts = ["MOVED ask", "MOVED first half", "MOVED second half"];
     let steps = [prompt(texts[0]), reply(texts[1]), reply(texts[2])];
     let (_, contents) = turn_after(&steps, false).await;
@@ -179,14 +179,16 @@ async fn real_antigravity_refuses_neighbouring_moved_replies() {
             json!(["user", [texts[0]]]),
             json!(["model", [texts[1]]]),
             json!(["model", [texts[2]]]),
-        ]
+        ],
+        "the agent sends two items"
     );
-    let (status, _) = turn_after(&steps, true).await;
-    assert_eq!(status["state"], "error", "{status}");
-    assert!(
-        status["error"]["message"]
-            .as_str()
-            .is_some_and(|why| why.contains("two replies next to each other")),
-        "{status}"
+    let (status, contents) = turn_after(&steps, true).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        holding(&contents, &texts),
+        [
+            json!(["user", [texts[0]]]),
+            json!(["model", [texts[1], texts[2]]]),
+        ]
     );
 }

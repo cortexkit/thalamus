@@ -80,7 +80,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::early_checkpoint::real_antigravity_checkpoint_before_the_first_cut_keeps_every_message",
     "thalamus-harness-module antigravity::host::tests_real::kept_steps::real_antigravity_keeps_the_steps_it_empties_readable",
     "thalamus-harness-module antigravity::host::tests_real::neighbouring_steps::real_antigravity_takes_neighbouring_moved_prompts",
-    "thalamus-harness-module antigravity::host::tests_real::neighbouring_steps::real_antigravity_refuses_neighbouring_moved_replies",
+    "thalamus-harness-module antigravity::host::tests_real::neighbouring_steps::real_antigravity_joins_neighbouring_moved_replies",
     "thalamus-harness-module antigravity::host::tests_real::parity::real_antigravity_waiting_messages_are_withdrawn_and_promoted",
     "thalamus-harness-module antigravity::host::tests_real::parity::real_antigravity_a_message_the_turn_stopped_for_can_no_longer_be_withdrawn",
     "thalamus-harness-module antigravity::host::tests_real::parity::real_antigravity_an_interrupt_stops_the_turn_and_a_lost_agent_leaves_a_reason",

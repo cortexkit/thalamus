@@ -219,9 +219,10 @@ impl<W: Write> Steps<W> {
                 if !text.is_empty() || !calls.is_empty() {
                     self.open = calls.clone();
                     if text.len() > 1 {
-                        // The gateway refuses a request with two replies next to each other, so
-                        // a reply stays one step and its texts become one text. None of them
-                        // may name it: an edit that drops one text would drop the others too.
+                        // The agent sends each step as a reply of its own, and Google wants the
+                        // roles to alternate. So a reply stays one step and its texts become one
+                        // text. None of them may name it: an edit that drops one text would drop
+                        // the others too.
                         for (index, id) in &mut held {
                             if entry.blocks[*index]["type"] == "text" {
                                 *id = None;
