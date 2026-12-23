@@ -2,7 +2,7 @@
 
 pub mod agy;
 pub mod app;
-mod beside;
+pub(in crate::runner) mod beside;
 pub mod border;
 pub mod broca;
 pub mod calls;

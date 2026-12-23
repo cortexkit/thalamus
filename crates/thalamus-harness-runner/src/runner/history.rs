@@ -6,13 +6,13 @@
 use super::closed::read::{not_requested, Form, Members, Named, Span as ClosedSpan};
 use super::harness_move::border::Border;
 use super::read::{FRAME_HEADER, FRAME_LIMIT};
+use super::store::moved_messages::Beside;
 use super::*;
 #[cfg(any(test, feature = "test-seams"))]
 use crate::sqlite_integer::sql_i64;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_role_llm_runner::{
     display::{self, DisplayPage},
-    harness_move::EntryFacts,
     history::{HistoryEntry, HistoryForm, HistoryMode, HistoryPage, HistoryRequest},
     read::{MediaMode, ReadMessage, ReadMode},
 };
@@ -136,19 +136,19 @@ impl DisplayRows<'_> {
         session: &SessionRecord,
         read: &super::read::Entry<'_>,
         message: Value,
-        moved: Option<&EntryFacts>,
+        moved: Option<&Beside>,
     ) {
         let mut entry = HistoryEntry::new(read.ordinal, read.mid, read.written_at, message);
         entry.run.clone_from(&read.run);
         let row = match moved {
-            Some(facts) => runner.moved_display_row(
+            Some(beside) => runner.moved_display_row(
                 reference,
                 session,
                 self.profile,
                 read.role,
                 &entry,
                 self.limits,
-                facts,
+                beside,
             ),
             None => runner.display_row(
                 reference,
@@ -559,12 +559,18 @@ impl Runner {
             }
             if encode(&page, &no_rows)?.len() + nearest[k] <= cap || k == 1 {
                 page.messages = kept.iter().map(|fitted| fitted.entry.clone()).collect();
-                let rows = kept
+                let mut rows: std::collections::HashMap<_, _> = kept
                     .iter()
                     .filter_map(|fitted| Some((fitted.entry.ordinal, fitted.row.clone()?)))
                     .collect();
-                let encoded = encode(&page, &rows)?;
-                let framed = frame(&encoded)?;
+                let mut encoded = encode(&page, &rows)?;
+                let mut framed = frame(&encoded)?;
+                // A single message that fits only without the reasoning beside it is served
+                // without it, as on `session.read`.
+                if framed > FRAME_LIMIT && k == 1 && rows.values_mut().any(super::thinking::hide) {
+                    encoded = encode(&page, &rows)?;
+                    framed = frame(&encoded)?;
+                }
                 if framed <= FRAME_LIMIT {
                     return Ok(encoded);
                 }
@@ -679,9 +685,8 @@ impl Runner {
                 self.host_parts_of(reference, session, &entry.mid, role, &entry.message, sent)?;
             super::host_parts::mark_row(&mut row, &host);
         }
-        if let Some(thinking) = self.thinking_of(reference, &entry.message)? {
-            super::thinking::show(&mut row, thinking);
-        }
+        let reasoning = self.reasoning_beside(reference, &entry.message, None)?;
+        super::thinking::show(&mut row, profile, &entry.message, &reasoning)?;
         if role == "assistant" {
             let facts =
                 self.stored_server_fallback_facts(reference, session, role, &entry.message)?;
@@ -819,8 +824,8 @@ impl Runner {
     }
 
     /// [`Self::display_row`] of a message that a change of harness brought into this session:
-    /// the projection of the body as this harness stores it, with `facts` for what the runner
-    /// fills in.
+    /// the projection of the body as this harness stores it, with what the runner keeps `beside`
+    /// it for what the runner fills in.
     #[allow(clippy::too_many_arguments)]
     fn moved_display_row(
         &self,
@@ -830,8 +835,9 @@ impl Runner {
         role: &str,
         entry: &HistoryEntry,
         limits: Option<&display::Limits>,
-        facts: &EntryFacts,
+        beside: &Beside,
     ) -> Result<display::DisplayRow, Refusal> {
+        let facts = &beside.facts;
         #[cfg(any(test, feature = "test-seams"))]
         PROBE.with(|probe| probe.borrow_mut().rows += 1);
         let mut row = match &facts.host_frames {
@@ -915,6 +921,8 @@ impl Runner {
             }
             self.show_result_cuts(tx, session, entry, &mut row)
         })?;
+        let reasoning = self.reasoning_beside(reference, &entry.message, Some(beside))?;
+        super::thinking::show(&mut row, profile, &entry.message, &reasoning)?;
         Ok(row)
     }
 
@@ -1451,8 +1459,6 @@ mod tests {
         };
 
         think(5000);
-        assert!(read(true, whole).await[0].get(member).is_none(), "off");
-        rig.runner.serve_thinking_for_test(true);
         let rows = read(true, whole).await;
         assert_eq!(rows.len(), 2);
         assert_eq!(

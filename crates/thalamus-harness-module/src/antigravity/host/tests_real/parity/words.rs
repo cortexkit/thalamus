@@ -1,13 +1,12 @@
 //! The words of a turn as a reader follows them: after their run's start, none missing, and
-//! the same once they are stored. The same for the model's thinking, once readers get it.
+//! the same once they are stored. The same for the model's thinking.
 use super::super::plain_feed::{body, listening, request, write_samples, Route};
 use super::*;
 use crate::runner::thinking;
 use subc_protocol::FrameType;
 use tokio::time::timeout;
 
-const README: &str =
-    include_str!("../../../../../test-vectors/thalamus-antigravity-parity-a-v1.1/README.md");
+const README: &str = include_str!("../../../../../test-vectors/antigravity-thinking-v1/README.md");
 const READER: &str = "occipital";
 const THINKING_PROMPT: &str = "ANTIGRAVITY_THINKING_TOOL: Please echo the third text.";
 const THOUGHT: &str = "The person wants an echo. One call is enough.";
@@ -154,6 +153,10 @@ async fn real_antigravity_records_two_turns_for_a_reader() {
     let compact = route.answer(5, &compact_request, FrameType::Response).await;
     let display_request = request("session.history", json!({"form": "display"}));
     let display = route.answer(6, &display_request, FrameType::Response).await;
+    let describe_request = request("role.describe", json!({}));
+    let describe = route
+        .answer(7, &describe_request, FrameType::Response)
+        .await;
     route.close().await;
     module.stop().await;
 
@@ -166,23 +169,23 @@ async fn real_antigravity_records_two_turns_for_a_reader() {
             .collect::<Vec<_>>()
     };
     assert_eq!(mids(read), mids(rows));
-    // The recording shows what this build serves.
     let thinks = [&json!(frames), &compact, &display]
         .iter()
         .all(|body| body.to_string().contains("One call is enough."));
-    assert_eq!(thinks, thinking::SERVED);
+    assert!(thinks, "each of the three answers shows the thinking");
 
     if let Some(dir) = std::env::var_os("THALAMUS_RECORD_ANTIGRAVITY_WORDS") {
         write_samples(
             Path::new(&dir),
             README,
             &[
+                ("role-describe", &describe_request, describe),
                 (
                     "session-subscribe-two-turns",
                     &request("session.subscribe", json!({})),
                     Value::Array(frames),
                 ),
-                ("session-read-compact", &compact_request, compact),
+                ("session-read-facts", &compact_request, compact),
                 ("session-history-display", &display_request, display),
             ],
         );
@@ -201,7 +204,6 @@ async fn real_antigravity_thinking_is_saved_as_it_was_shown() {
     crate::runner::test_providers::attach_to_runner(&module.runner, &rig.store, &mc);
     let owner = rig.binding();
     let serve = |on| module.runner.serve_thinking_for_test(on);
-    serve(true);
     let mut managed = plan();
     managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
     let (frames, runs, route) = two_turns(&rig, &module, &owner, managed).await;
@@ -270,6 +272,29 @@ async fn real_antigravity_thinking_is_saved_as_it_was_shown() {
         read("session.read", "include_display_facts", json!(true)).await,
     ];
     assert!(!json!(quiet).to_string().contains("One call is enough."));
+
+    // The chat's owner may quote the reply to a model by its number, so that answer has no
+    // thinking either.
+    serve(true);
+    let run = go_on(&module, &owner, "third", PROMPT).await;
+    settle(&module.runner, &owner, &run, 45).await;
+    let shown = numbers::number(
+        planners_from(&rig, 0).last().unwrap(),
+        "I will echo the third text.",
+    );
+    let key = numbers::call_key(&module, &owner, &run).await;
+    let cited = module
+        .call(
+            &owner,
+            "session.read",
+            json!({"tag": shown, "call_key": key}),
+        )
+        .await;
+    assert_eq!(cited["entry"]["mid"], reply["mid"], "{cited}");
+    assert!(
+        !cited.to_string().contains("One call is enough."),
+        "{cited}"
+    );
 
     // The model gets the thinking back only as the agent itself marks it, never as words.
     for planner in planners_from(&rig, 0) {

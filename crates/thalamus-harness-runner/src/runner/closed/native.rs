@@ -13,16 +13,20 @@ use super::{
 use crate::runner::{
     call_identity::{index_of, CallKeys},
     call_records::unanswered_by_stop,
+    harness_move::beside::positions,
     host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2, PI},
     store::{
         entries::Entry as Indexed, harness_content::served_if_unchanged, message_numbers::Numbers,
     },
+    thinking,
 };
 use cortexkit_role_compaction::{
-    part::{body_digest, Delivered, PartBody, ToolPart, ToolStatus},
+    part::{body_digest, Delivered, Part, PartBody, ToolPart, ToolStatus},
     read::{entry_digest, Entry},
 };
-use cortexkit_role_llm_runner::{live::tool_outcomes::CANCELLED, tool_result_limit::ResultCut};
+use cortexkit_role_llm_runner::{
+    live::tool_outcomes::CANCELLED, read::DisplayReasoning, tool_result_limit::ResultCut,
+};
 
 mod media;
 
@@ -347,6 +351,8 @@ impl<'a> Rows<'a> {
             None => Default::default(),
         };
         told_by_facts(&mut entry, &mut facts);
+        let reasoning = reasoning_beside(harness, raw, &entry, &mut facts)
+            .ok_or_else(|| refuse("the reasoning beside the message can't be placed"))?;
         if self.purpose != Purpose::InUse && row.indexed.is_some() && harness == CLAUDE_CODE {
             add_unreported_calls(runner, reference, mid, &mut facts)
                 .map_err(|error| refuse(&error.message))?;
@@ -358,6 +364,11 @@ impl<'a> Rows<'a> {
         }
         let places = result_places(harness, ordinal, &entry, &order, &ordered, &results)?;
         if self.purpose == Purpose::Facts {
+            // The entry keeps exactly the parts that the harness has, because the other readers
+            // of these facts count them. So the reasoning stays a fact here.
+            if !reasoning.is_empty() {
+                facts.insert(thinking::FIELD.into(), json!(reasoning));
+            }
             let message = NeutralMessage {
                 entry,
                 tag_base: Some(tag_base),
@@ -397,6 +408,7 @@ impl<'a> Rows<'a> {
         if self.purpose == Purpose::Sealed {
             super::name_by_position(&mut message);
         }
+        stand_in_place(&mut message, reasoning, self.purpose);
         Ok((message, beside))
     }
 
@@ -495,6 +507,66 @@ fn told_by_facts(entry: &mut Entry, facts: &mut Map<String, Value>) {
             if let Some(at) = by_provider.iter().position(|id| **id == tool.call_id) {
                 by_provider.remove(at);
                 tool.provider_executed = true;
+            }
+        }
+    }
+}
+
+/// Take the reasoning that a read serves beside the message out of its facts. Each block's
+/// `before` then counts the parts of `entry`, which has none for some stored blocks, such as an
+/// empty text. `None` when the fact isn't such a list.
+fn reasoning_beside(
+    harness: &str,
+    raw: &Value,
+    entry: &Entry,
+    facts: &mut Map<String, Value>,
+) -> Option<Vec<DisplayReasoning>> {
+    let Some(fact) = facts.remove(thinking::FIELD) else {
+        return Some(Vec::new());
+    };
+    let mut blocks: Vec<DisplayReasoning> = serde_json::from_value(fact).ok()?;
+    let positions = positions(harness, raw);
+    for block in &mut blocks {
+        let follows = |part: &Part| {
+            positions
+                .get(&part.id)
+                .is_some_and(|at| *at >= block.before)
+        };
+        let next = entry.parts.iter().position(follows);
+        block.before = next.unwrap_or(entry.parts.len()) as u32;
+    }
+    Some(blocks)
+}
+
+/// Put `reasoning` among the parts of `message`, as ordinary reasoning without a signature. The
+/// sealed form and the move package both have a place for it, and no request is made from either.
+fn stand_in_place(message: &mut ClosedMessage, reasoning: Vec<DisplayReasoning>, purpose: Purpose) {
+    if reasoning.is_empty() {
+        return;
+    }
+    let entry = &mut message.entry;
+    entry.parts = DisplayReasoning::merge(&entry.parts, &reasoning, |block| {
+        let body = PartBody::Reasoning {
+            text: Some(block.text.as_str().into()),
+            text_bytes: Some(block.text.len() as u64),
+        };
+        Part::new(block.part.as_str(), body)
+    });
+    entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
+    // The contract lists the announced orders of every part, or none. Nobody announced one for
+    // these, and none can be made up.
+    message.facts.remove("part_orders");
+    // The sealed form names a block by its place, which the new parts change. It renames every
+    // fact that gives a part's id. A summary gives a number, so give it the id here.
+    if purpose == Purpose::Sealed {
+        let summaries = message.facts.get_mut("reasoning_summaries");
+        for summary in summaries
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if summary["part"].is_u64() {
+                summary["part"] = json!(summary["part"].to_string());
             }
         }
     }

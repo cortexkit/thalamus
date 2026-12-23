@@ -227,10 +227,17 @@ fn beside(row: &Value) -> Value {
 }
 
 /// The same facts without what depends on how the harness divides a message: which part a fact
-/// names, and on which row a run ends and a notice stands.
+/// names, on which row a run ends and a notice stands, and which reasoning is no part there and
+/// stands beside the message instead.
 fn undivided(mut row: Value) -> Value {
     let members = row.as_object_mut().unwrap();
-    for name in ["notices", "host_parts", "part_orders", "file_names"] {
+    for name in [
+        "notices",
+        "host_parts",
+        "part_orders",
+        "file_names",
+        "display_reasoning",
+    ] {
         members.remove(name);
     }
     if let Some(run) = members.get_mut("run") {

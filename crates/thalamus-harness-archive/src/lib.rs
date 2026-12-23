@@ -39,6 +39,9 @@ pub use stored::normalize;
 ///   highest number that the stretch can have used: nothing after it may get one of those again.
 /// - Every call in the `facts` names the runner that recorded it (`call_carrier`). Other runners
 ///   read a sealed file too, so a missing name wouldn't mean the runner that wrote it.
+/// - Reasoning that stood only beside a reply (the contract's `display_reasoning`) is ordinary
+///   reasoning here, without a signature. Before a harness's own copy may be deleted, such a block
+///   needs a mark in the sealed file, so that `session.entries` can leave it out.
 pub type ClosedMessage = NeutralMessage;
 
 /// The name under which this module's parts travel, and its module id.

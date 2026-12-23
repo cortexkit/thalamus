@@ -1070,11 +1070,10 @@ pub(super) struct Entry<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
     /// The model's reasoning the message itself leaves out ([`super::thinking`]). Served only
-    /// when the read asks for display facts, and not on a descriptors read, where it would
-    /// take from the message's own bounded size. It counts towards the page's bytes, and is
-    /// left out of an entry that fits a frame only without it.
+    /// when the read asks for display facts. It counts towards the page's bytes, and is left out
+    /// of an entry that fits a frame, or a descriptors read's bound, only without it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub display_reasoning: Vec<super::thinking::DisplayReasoning>,
+    pub display_reasoning: Vec<cortexkit_role_llm_runner::read::DisplayReasoning>,
     /// Kept beside a message that came from another harness or runner. No harness here records
     /// the first two on its own messages, and its own messages hold their files' names.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2185,10 +2184,7 @@ impl Runner {
                 completed_at: completed_at.or(beside.completed_at),
                 created_at,
                 display_reasoning: if options.display_facts && reasoning {
-                    self.thinking_of(session_ref, &message)?
-                        .map(super::thinking::DisplayReasoning::thinking)
-                        .into_iter()
-                        .collect()
+                    self.reasoning_beside(session_ref, &message, moved)?
                 } else {
                     Vec::new()
                 },
@@ -2213,8 +2209,7 @@ impl Runner {
             }
             sealed::bind_read(session_ref, &mut entry)?;
             if let Some(display) = display.as_deref_mut() {
-                let facts = moved.map(|moved| &moved.facts);
-                display.project(self, session_ref, session, &entry, message, facts);
+                display.project(self, session_ref, session, &entry, message, moved);
             }
             let encoded =
                 serde_json::to_string(&entry).map_err(|_| unreadable(index, "entry_not_json"));
@@ -3168,7 +3163,22 @@ impl Runner {
         let message =
             serde_json::value::to_raw_value(&served).map_err(|_| unreadable("entry_not_json"))?;
         entry.message = &message;
-        encoded(&entry)
+        let answer = encoded(&entry)?;
+        if !display_facts {
+            return Ok(answer);
+        }
+        // The message is served the same with and without the reasoning beside it, so its budget
+        // was computed before. The reasoning goes along only where the whole entry still fits.
+        entry.display_reasoning = self.reasoning_beside(session_ref, base, moved)?;
+        if entry.display_reasoning.is_empty() {
+            return Ok(answer);
+        }
+        let whole = encoded(&entry)?;
+        Ok(if whole.len() <= DESCRIPTOR_MESSAGE_MAX {
+            whole
+        } else {
+            answer
+        })
     }
 
     /// `session.head` for the attested caller: lineage, cut, last run, the session's

@@ -11,14 +11,19 @@
 //! is a piece of the message (the runner contract's `sealed_history.split_messages`): it keeps
 //! who wrote it and when, but a send names one message, so only the first piece keeps its keys.
 //! A run ends once, so of all rows of an ended run only the last one says so.
+//!
+//! Reasoning without a signature that the destination can use isn't carried. The runner keeps its
+//! words here for the apps ([`left_out`]).
 
 use super::package::facts::{Slot, Told};
 use super::sealed_list::Share;
 use crate::runner::host::{ANTIGRAVITY, CLAUDE_CODE, OPENCODE2, PI};
 use crate::runner::store::moved_messages::{Beside, MovedMessage};
+use crate::runner::thinking;
 use crate::runner_snapshot::display::Delivery;
 use cortexkit_role_llm_runner::attribution::HostFrame;
 use cortexkit_role_llm_runner::harness_move::EntryFacts;
+use cortexkit_role_llm_runner::read::DisplayReasoning;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -75,6 +80,7 @@ pub(super) fn of(
         let (answers, pieces): (Vec<usize>, Vec<usize>) = at
             .iter()
             .partition(|at| divided && !has_parts(**at) && !results[**at].is_empty());
+        let mut left_out = left_out(rows, &own, &pieces, told).into_iter();
         for (nth, &at) in pieces.iter().enumerate() {
             let share = own[at].expect("the row has this source");
             let mut facts = piece(rows.harness, &rows.rows[at], share, told);
@@ -97,6 +103,7 @@ pub(super) fn of(
                     .filter_map(|share| share.source.ordinal)
                     .find(|other| other != ordinal && !taken.contains_key(other))
                     .and_then(|results| Some(sources.get(&results)?.written_at)),
+                left_out: left_out.next().unwrap_or_default(),
             });
         }
         for at in answers {
@@ -245,6 +252,60 @@ fn piece(harness: &str, row: &Value, share: &Share, told: &Told) -> EntryFacts {
     facts
 }
 
+/// The reasoning of the message `told` tells about that none of its `pieces` has as a part, for
+/// each piece. Each block stands on the piece with the part that followed it, before that part,
+/// and behind everything else when none followed.
+fn left_out(
+    rows: &Rows<'_>,
+    own: &[Option<&Share>],
+    pieces: &[usize],
+    told: &Told,
+) -> Vec<Vec<DisplayReasoning>> {
+    let mut left = vec![Vec::<DisplayReasoning>::new(); pieces.len()];
+    if told.thoughts.is_empty() || pieces.is_empty() {
+        return left;
+    }
+    // Where each part of the source went: its piece, and its place there.
+    let mut places: HashMap<&str, (usize, u32)> = HashMap::new();
+    // Antigravity has one text in a reply. When it joins several, no share names it.
+    let mut joined = None;
+    let mut end = (0, 0);
+    for (nth, &at) in pieces.iter().enumerate() {
+        let row = &rows.rows[at];
+        let positions = positions(rows.harness, row);
+        let carried = own[at].map_or(&[][..], |share| &share.parts);
+        let carried: Vec<_> = carried
+            .iter()
+            .filter_map(|part| Some((part.part.as_str(), *positions.get(&part.to)?)))
+            .collect();
+        let unnamed = |at: &u32| {
+            text(rows.harness, row, *at).is_some() && carried.iter().all(|(_, to)| to != at)
+        };
+        let blocks = blocks(rows.harness, row).len() as u32;
+        joined = joined.or((0..blocks).find(unnamed).map(|at| (nth, at)));
+        end = (nth, blocks);
+        places.extend(carried.into_iter().map(|(part, to)| (part, (nth, to))));
+    }
+    // From the last part back: a block stands before the first of all parts that came after it.
+    let mut following = vec![end; told.parts.len() + 1];
+    for (at, (part, is_text)) in told.parts.iter().enumerate().rev() {
+        let place = places.get(part.as_str()).copied();
+        let place = place.or(joined.filter(|_| *is_text));
+        following[at] = place.unwrap_or(end).min(following[at + 1]);
+    }
+    for thought in &told.thoughts {
+        let carried = thought.part.as_deref();
+        if carried.is_some_and(|part| places.contains_key(part)) {
+            continue;
+        }
+        let (piece, before) = following[thought.before];
+        let blocks = &mut left[piece];
+        let name = thinking::left_out(blocks.len());
+        blocks.push(DisplayReasoning::new(name, before, thought.text.as_str()));
+    }
+    left
+}
+
 /// Put each notice beside the row that holds the result it went out with.
 fn place_notices(
     rows: &Rows<'_>,
@@ -371,7 +432,7 @@ fn blocks<'a>(harness: &str, row: &'a Value) -> Vec<(Option<String>, Option<&'a 
 
 /// Where each part of `row` stands among the blocks that a read counts, by its id in
 /// `session.entries`.
-fn positions(harness: &str, row: &Value) -> HashMap<String, u32> {
+pub(in crate::runner) fn positions(harness: &str, row: &Value) -> HashMap<String, u32> {
     let blocks = blocks(harness, row).into_iter().zip(0u32..);
     blocks.filter_map(|((id, _), at)| Some((id?, at))).collect()
 }

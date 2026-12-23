@@ -38,7 +38,7 @@ const UNKNOWN_MODEL: &str = "unknown";
 /// The provider whose signed reasoning is carried.
 const ANTHROPIC: &str = "anthropic";
 /// What Pi itself stores as the words of reasoning that the provider hid.
-const REDACTED: &str = "[Reasoning redacted]";
+pub(super) const REDACTED: &str = "[Reasoning redacted]";
 /// The most one line may hold. Pi's file has no limit of its own; the runner reads no more
 /// than this at once.
 const ROW_LIMIT: usize = super::SOURCE_PAGE_BYTES;

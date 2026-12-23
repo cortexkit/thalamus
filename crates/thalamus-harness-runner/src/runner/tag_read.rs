@@ -627,12 +627,17 @@ impl Runner {
             .await?;
         let page: Value = serde_json::from_str(&page)
             .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
-        let entry = page["messages"]
+        let mut entry = page["messages"]
             .as_array()
             .and_then(|messages| messages.first())
             .filter(|entry| entry["mid"] == mid)
             .cloned()
             .ok_or_else(unknown_call)?;
+        // The chat's owner quotes what a number names to a model. Reasoning beside the message has
+        // no number and must not reach one.
+        if let Some(entry) = entry.as_object_mut() {
+            entry.remove(super::thinking::FIELD);
+        }
         // The entry's stored parts, as a read's part digests list them: from its
         // descriptor record, or, for an entry stored before records were kept, described
         // from its served body the way intake describes it.

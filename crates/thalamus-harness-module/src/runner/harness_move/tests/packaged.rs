@@ -13,9 +13,9 @@ use cortexkit_role_compaction::read::Entry;
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 /// Reasoning that Google signed, and its signature.
-const GOOGLES: [&str; 2] = ["GOOGLES-THOUGHT", "R29vZ2xlcy1zaWduYXR1cmU="];
+pub(super) const GOOGLES: [&str; 2] = ["GOOGLES-THOUGHT", "R29vZ2xlcy1zaWduYXR1cmU="];
 /// Reasoning that the Claude model of these tests' destinations signed.
-const CLAUDES: [&str; 2] = ["CLAUDES-THOUGHT", "Q2xhdWRlcy1zaWduYXR1cmU="];
+pub(super) const CLAUDES: [&str; 2] = ["CLAUDES-THOUGHT", "Q2xhdWRlcy1zaWduYXR1cmU="];
 
 const PAIRS: [(&str, &str); 6] = [
     (ANTIGRAVITY, OPENCODE2),
@@ -49,12 +49,18 @@ impl HarnessContent for Steps {
             .map(|row| (row["id"].as_str().unwrap().to_owned(), saved_copy(row)))
             .collect())
     }
+    fn thinking(&self, message: &Value) -> Result<Option<String>, String> {
+        let rows = self.0.rows.lock().unwrap();
+        let row = rows.iter().find(|row| row["id"] == message["id"]);
+        Ok(row.and_then(|row| Some(row["thinking"].as_str()?.to_owned())))
+    }
 }
 
 /// `row` as Antigravity's journal gives it to every reader: an emptied step with the parts of
-/// its saved copy.
+/// its saved copy, and without the thinking that the agent stores beside the parts.
 pub(super) fn saved_copy(row: &Value) -> Value {
     let mut row = row.clone();
+    row.as_object_mut().unwrap().remove("thinking");
     if let Some(saved) = row.as_object_mut().unwrap().remove("saved_parts") {
         row["parts"] = saved;
     }
@@ -65,7 +71,7 @@ pub(super) fn saved_copy(row: &Value) -> Value {
 /// results stored in the other order, a prompt in the middle of a turn, a call id used again
 /// for a call that fails, a message that shows nothing, a call without a result, and signed
 /// reasoning.
-fn steps() -> Vec<Value> {
+pub(super) fn steps() -> Vec<Value> {
     let step = |at: usize, role: &str, kind: &str, parts: Value| {
         json!({"id":format!("step-{at}"),"role":role,"kind":kind,"status":3,
             "stepDigest":format!("sample-{at}"),"createdAt":1_000 + 10 * at,"parts":parts})
@@ -113,7 +119,7 @@ fn steps() -> Vec<Value> {
 }
 
 /// The same chat in Pi, whose results can hold a photo. Pi keeps who made a reply's signature.
-fn journal() -> Vec<Value> {
+pub(super) fn journal() -> Vec<Value> {
     use crate::runner::compaction::rig::pi_row;
     let row = |at: usize, message: Value| pi_row(at, 1_000 + 10 * at as u64, message);
     let photo = json!({"type":"image","data":PNG,"mimeType":"image/png"});
@@ -187,7 +193,7 @@ fn journal() -> Vec<Value> {
 }
 
 /// Take the host's rows into the index of the rig's session, whichever harness it is on.
-fn index(rig: &Rig, harness: &str, reader: Option<&Steps>) {
+pub(super) fn index(rig: &Rig, harness: &str, reader: Option<&Steps>) {
     let profile = crate::compaction::serializer_profile(harness).unwrap();
     let session = rig.runner.session(&rig.key).unwrap().unwrap();
     let rows: Vec<Value> = {

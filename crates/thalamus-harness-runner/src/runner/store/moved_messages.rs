@@ -13,6 +13,7 @@
 use super::{params, Tx};
 use crate::sqlite_integer::{read_u64, sql_i64};
 use cortexkit_role_llm_runner::harness_move::EntryFacts;
+use cortexkit_role_llm_runner::read::DisplayReasoning;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -40,6 +41,11 @@ pub struct Beside {
     /// a harness that stores them apart writes that message again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub results_at: Option<u64>,
+    /// The words of the message's reasoning that this harness's own message doesn't hold, because
+    /// they had no signature usable here ([`crate::runner::thinking`]). They are for the apps and
+    /// for a later change of harness, never for a model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<DisplayReasoning>,
 }
 
 const COLUMNS: &str = "mid,written_at,beside";

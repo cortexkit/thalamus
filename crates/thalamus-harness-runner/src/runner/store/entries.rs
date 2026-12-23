@@ -1126,6 +1126,18 @@ impl Tx<'_> {
     pub fn content_reader(
         &self,
     ) -> rusqlite::Result<std::sync::Arc<dyn super::harness_content::HarnessContent>> {
+        self.recorded_reader()?.ok_or_else(|| {
+            refusal(EntryError::ContentUnreadable(
+                "no harness store recorded for the session".into(),
+            ))
+        })
+    }
+
+    /// [`Self::content_reader`], or `None` for a session without a recorded harness store, whose
+    /// messages the runner holds itself.
+    pub(crate) fn recorded_reader(
+        &self,
+    ) -> rusqlite::Result<Option<std::sync::Arc<dyn super::harness_content::HarnessContent>>> {
         let sources = self.content.ok_or_else(|| {
             refusal(EntryError::ContentUnreadable(
                 "no harness store in this transaction".into(),
@@ -1134,11 +1146,9 @@ impl Tx<'_> {
         let reader = match sources.open_reader(self.session_ref) {
             Some(reader) => reader,
             None => {
-                let locator = self.content_locator()?.ok_or_else(|| {
-                    refusal(EntryError::ContentUnreadable(
-                        "no harness store recorded for the session".into(),
-                    ))
-                })?;
+                let Some(locator) = self.content_locator()? else {
+                    return Ok(None);
+                };
                 sources
                     .reader(self.session_ref, &locator, self.host_text_rules()?)
                     .map_err(|error| refusal(EntryError::ContentUnreadable(error)))?
@@ -1148,7 +1158,7 @@ impl Tx<'_> {
         if reader.leaves_out() {
             reader.leave_out(self.excluded_message_ids()?);
         }
-        Ok(reader)
+        Ok(Some(reader))
     }
 
     /// The host messages a restart left behind, which the session never shows. Only the one

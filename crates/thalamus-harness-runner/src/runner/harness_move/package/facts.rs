@@ -9,10 +9,12 @@
 //! [`Places`] leads back from them.
 
 use crate::runner::closed::{message_refusal, name_by_position};
-use crate::runner::Refusal;
+use crate::runner::harness_move::pi::REDACTED;
+use crate::runner::{thinking, Refusal};
 use cortexkit_role_compaction::part::PartBody;
-use cortexkit_role_compaction::read::Entry as NeutralEntry;
+use cortexkit_role_compaction::read::{Entry as NeutralEntry, Role};
 use cortexkit_role_llm_runner::harness_move::EntryFacts;
+use cortexkit_role_llm_runner::read::DisplayReasoning;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use thalamus_harness_archive::{normalize, ClosedMessage, NeutralMessage};
@@ -40,6 +42,20 @@ pub(in crate::runner::harness_move) struct Told {
     pub slots: Vec<Slot>,
     /// The part and the call id of each call, in order: the order of the facts about calls.
     pub calls: Vec<(String, String)>,
+    /// The message's own parts, in order, and whether each is a text.
+    pub parts: Vec<(String, bool)>,
+    /// The words of a reply's reasoning, in order.
+    pub thoughts: Vec<Thought>,
+}
+
+/// One block of a reply's reasoning that shows words.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::runner::harness_move) struct Thought {
+    /// The message's part that it is. `None` for one that already stood only beside the message.
+    pub part: Option<String>,
+    /// How many of [`Told::parts`] come before it.
+    pub before: usize,
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +76,8 @@ pub(in crate::runner::harness_move) fn told(
     let refuse = |why: &str| message_refusal(source.entry.ordinal, &source.entry.mid, why);
     let wrong = || refuse("the message's facts name a part that it doesn't have");
     let mut light = without_media(source);
+    let beside = light.facts.remove(thinking::FIELD);
+    let thoughts = thoughts(source, beside).ok_or_else(wrong)?;
     // A frame's own marks, the host's words before and after a person's, follow from
     // `host_frames` and name no part. The normal form knows only those beside a frame, so a mark
     // of a whole part waits outside.
@@ -152,7 +170,7 @@ pub(in crate::runner::harness_move) fn told(
         facts.insert("file_names".into(), Value::Array(names));
     }
     facts.retain(|_, value| !value.as_array().is_some_and(Vec::is_empty));
-    if facts.is_empty() {
+    if facts.is_empty() && thoughts.is_empty() {
         return Ok(None);
     }
     // The contract's type refuses a member it doesn't know, so none is lost in silence.
@@ -174,7 +192,70 @@ pub(in crate::runner::harness_move) fn told(
         incomplete_calls,
         slots,
         calls: calls.collect(),
+        parts: source
+            .entry
+            .parts
+            .iter()
+            .map(|part| (part.id.clone(), matches!(part.body, PartBody::Text { .. })))
+            .collect(),
+        thoughts,
     }))
+}
+
+/// The words of the reasoning of `source`, a reply: those of its parts, and those that `beside`
+/// lists, which stand only beside it. `None` when `beside` isn't such a list.
+///
+/// A provider can hide a block's words and give a summary instead, which is then a fact. What the
+/// harness itself wrote into a reasoning block isn't the model's thinking.
+fn thoughts(source: &ClosedMessage, beside: Option<Value>) -> Option<Vec<Thought>> {
+    let beside: Vec<DisplayReasoning> = match beside {
+        Some(beside) => serde_json::from_value(beside).ok()?,
+        None => Vec::new(),
+    };
+    if source.entry.role != Role::Assistant {
+        return Some(Vec::new());
+    }
+    let listed = |name: &str, part: &str| {
+        let items = source.facts.get(name).and_then(Value::as_array);
+        let mut items = items.into_iter().flatten();
+        let named = |item: &&Value| match &item["part"] {
+            Value::String(id) => id == part,
+            position => position.as_u64().is_some_and(|at| at.to_string() == part),
+        };
+        items.find(named)
+    };
+    let mut beside = beside.into_iter().peekable();
+    let mut thoughts = Vec::new();
+    for (at, part) in source.entry.parts.iter().enumerate() {
+        while let Some(block) = beside.next_if(|block| block.before as usize <= at) {
+            thoughts.push(Thought {
+                part: None,
+                before: at,
+                text: block.text,
+            });
+        }
+        let PartBody::Reasoning { text, .. } = &part.body else {
+            continue;
+        };
+        if listed("host_parts", &part.id).is_some() {
+            continue;
+        }
+        let own = text.as_deref().filter(|text| !text.is_empty());
+        let summary = || listed("reasoning_summaries", &part.id)?["text"].as_str();
+        if let Some(text) = own.or_else(summary).filter(|text| *text != REDACTED) {
+            thoughts.push(Thought {
+                part: Some(part.id.clone()),
+                before: at,
+                text: text.to_owned(),
+            });
+        }
+    }
+    thoughts.extend(beside.map(|block| Thought {
+        part: None,
+        before: source.entry.parts.len(),
+        text: block.text,
+    }));
+    Some(thoughts)
 }
 
 /// Take the reason of calls that arrived incomplete out of their times, and answer their ids.

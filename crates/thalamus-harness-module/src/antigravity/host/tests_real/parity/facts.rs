@@ -234,7 +234,6 @@ fn shown(frames: &[Value], mid: &Value) -> String {
 async fn real_antigravity_live_words_are_the_stored_words() {
     let rig = Rig::new();
     let module = rig.start().await;
-    module.runner.serve_thinking_for_test(true);
     let owner = rig.binding();
     let run = module
         .start_run(&owner, "many", "ANTIGRAVITY_MANY_WORDS please")

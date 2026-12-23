@@ -12,6 +12,7 @@
 use super::{beside, mapping::Source, spool::Spool, unavailable, Refusal, CLAUDE_CODE};
 use crate::neutral::{self, mapping::map_numbered_rows, Known};
 use crate::runner::closed::Bodies;
+use crate::runner::thinking;
 use crate::runner_snapshot::display::Delivery;
 use cortexkit_role_compaction::move_list::{
     EntryRef, MoveList, MoveRow, SourceAttachment, SourceEntry, SourcePart,
@@ -207,11 +208,13 @@ impl Origin {
 
     /// What a message in a move package holds, for the comparison with the translated rows. A
     /// part that its source no longer sent to the model is listed, but the translation may leave
-    /// it out.
+    /// it out. Reasoning that stood only beside the message isn't: the source's
+    /// `session.entries` has no such part, and only apps may learn of it.
     fn packaged(entry: &package::Entry) -> Self {
         let parts = entry
             .parts
             .iter()
+            .filter(|part| !thinking::is_beside(part.id()))
             .map(|part| {
                 let (body, words, attachments, omitted) = match part {
                     package::Part::Text(text) => {

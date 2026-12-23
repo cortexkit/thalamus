@@ -824,6 +824,18 @@ fn chat_at(world: &World, source: &Rig, shape: Shape, intent: &Intent, view: &Vi
             .cloned()
             .collect(),
     };
+    chat_on(world, source, (shape, shape.harness()), rows, intent, view)
+}
+
+/// [`chat_at`] for a harness whose own `rows` are given. `shape` is what the rig takes it for.
+fn chat_on(
+    world: &World,
+    source: &Rig,
+    (shape, name): (Shape, &'static str),
+    rows: Vec<Value>,
+    intent: &Intent,
+    view: &View,
+) -> Rig {
     let mut rig = source.sibling("placeholder");
     source
         .runner
@@ -842,18 +854,22 @@ fn chat_at(world: &World, source: &Rig, shape: Shape, intent: &Intent, view: &Vi
             )
         })
         .unwrap();
-    let harness = &world.harnesses[shape.harness()];
+    let harness = &world.harnesses[name];
     *harness.rows.rows.lock().unwrap() = rows;
     rig.host = harness.rows.clone();
     rig.shape = shape;
     rig.key.clone_from(&intent.destination);
-    rig.provider.identity = subc_protocol::BindIdentity::new(shape.harness(), intent.route_name());
+    rig.provider.identity = subc_protocol::BindIdentity::new(name, intent.route_name());
     rig.version = view.version;
     rig.runner = world.runner();
     // The generation the rig's intake expects of a line it may append to.
     rig.rewrite(|session| session.lineage_generation = LINEAGE);
     rig.runner = world.runner();
-    rig.index();
+    if name == ANTIGRAVITY {
+        packaged::index(&rig, name, Some(&packaged::Steps::new(rig.host.clone())));
+    } else {
+        rig.index();
+    }
     rig
 }
 
@@ -2260,6 +2276,8 @@ async fn a_moved_chat_starts_under_its_name_and_the_harnesss_own_id() {
 #[path = "sealed_beside.rs"]
 mod beside;
 
+#[path = "left_out.rs"]
+mod left_out;
 #[path = "packaged.rs"]
 mod packaged;
 #[path = "sealed_calls_pi.rs"]
