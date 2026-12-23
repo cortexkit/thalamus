@@ -952,6 +952,11 @@ async fn real_harness_move_after_a_border_from_claude_code() {
     source.set_folder(folder.to_str().unwrap());
     let mut plan = plan(&["prefrontal-core"]);
     plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
+    plan["composition"]["providers"][0]["tools"] = json!([{"name": "echo", "capabilities": []}]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
     for (method, params) in [
         (
             "harness.host_start",
@@ -967,14 +972,16 @@ async fn real_harness_move_after_a_border_from_claude_code() {
 
     let photo = upload(&runner, &source).await;
     let with_photo = json!({"send_id": "PHOTO", "prompt": "PHOTO-PROMPT",
-        "attachments": [{"upload_id": photo, "name": "photo.png"}]});
+        "content": [{"type": "upload", "upload_id": photo}]});
     finish(&runner, &source, with_photo).await;
     turn(&runner, &source, "[[script:works]] TOOL-WORKS").await;
     let tool = ("prefrontal-core".into(), "echo".into());
-    let failed = json!({"is_error": true, "content": [{"type": "text", "text": "ECHO-FAILED"}]});
-    let mut replies = rig.provider.tool_replies.lock().unwrap();
-    replies.insert(tool, failed);
-    drop(replies);
+    let failed = json!({"isError": true, "content": [{"type": "text", "text": "ECHO-FAILED"}]});
+    rig.provider
+        .tool_replies
+        .lock()
+        .unwrap()
+        .insert(tool, failed);
     turn(&runner, &source, "[[script:fails]] TOOL-FAILS").await;
     for n in 1..=3 {
         turn(&runner, &source, &format!("PLAIN-{n}")).await;

@@ -380,7 +380,7 @@ impl Reader {
             return rows
                 .map(|(entry, next)| {
                     let ClosedRow { closed, message } = native::decode(entry, next)?;
-                    Ok((closed.into(), message))
+                    Ok((closed, message))
                 })
                 .collect();
         }

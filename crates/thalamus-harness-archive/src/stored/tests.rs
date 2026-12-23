@@ -12,7 +12,7 @@ use super::*;
 use crate::{NeutralMessage, ResultForm, ResultPlace};
 
 fn row(ordinal: u64, base: u64, role: Role, parts: Vec<Part>) -> ClosedMessage {
-    let message = NeutralMessage {
+    NeutralMessage {
         entry: Entry::new(ordinal, format!("m{ordinal}-x"), role, 500 + ordinal, parts),
         tag_base: Some(base),
         facts: Map::new(),
@@ -22,8 +22,7 @@ fn row(ordinal: u64, base: u64, role: Role, parts: Vec<Part>) -> ClosedMessage {
         media: Vec::new(),
         signatures: Vec::new(),
         listed: true,
-    };
-    message.into()
+    }
 }
 
 fn text(id: &str, words: &str) -> Part {

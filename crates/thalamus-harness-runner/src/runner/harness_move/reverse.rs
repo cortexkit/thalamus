@@ -452,9 +452,10 @@ impl<'a, W: Write> Transcript<'a, W> {
         serde_json::to_writer(&mut hash, &content)?;
         let hash = format!("msg_{:x}", hash.finalize());
         // This import chooses its own ids, so an id that a closed message has is passed over
-        // like one that repeats in the import itself.
+        // like one that repeats in the import itself. A repeat gets `_1`, `_2` and so on: with a
+        // dot, `msg_….1` has the form of Model Runner's own ids, and sealed files refuse it.
         let id = loop {
-            let id = self.list.messages.identify(&hash)?;
+            let id = self.list.messages.identify(&hash)?.replace('.', "_");
             if !self.list.is_closed(&id)? {
                 break id;
             }

@@ -72,7 +72,7 @@ fn message(ordinal: u64) -> ClosedMessage {
     let mid = format!("message-{ordinal:020}");
     let mut entry = Entry::new(ordinal, mid, role, 500 + ordinal, parts);
     entry.numbers_unknown = lost && !entry.parts.is_empty();
-    let message = NeutralMessage {
+    NeutralMessage {
         entry,
         // Numbers that are lost can have been any of the turn's.
         tag_base: Some(if lost { before + 4 } else { tag_base }),
@@ -83,8 +83,7 @@ fn message(ordinal: u64) -> ClosedMessage {
         media: Vec::new(),
         signatures: Vec::new(),
         listed: true,
-    };
-    message.into()
+    }
 }
 
 /// Write messages up to `last`, a turn at a time with four turns to a step, from wherever the

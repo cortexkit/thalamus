@@ -165,7 +165,7 @@ fn without_media(source: &ClosedMessage) -> ClosedMessage {
         }
         place.index = slot;
     }
-    let message = NeutralMessage {
+    NeutralMessage {
         entry,
         tag_base: source.tag_base,
         facts,
@@ -175,8 +175,7 @@ fn without_media(source: &ClosedMessage) -> ClosedMessage {
         media: Vec::new(),
         signatures: Vec::new(),
         listed: source.listed,
-    };
-    message
+    }
 }
 
 fn items<'a>(facts: &'a mut Map<String, Value>, name: &str) -> &'a mut [Value] {

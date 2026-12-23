@@ -58,7 +58,7 @@ fn message(
 ) -> ClosedMessage {
     let mut facts = facts.as_object().unwrap().clone();
     facts.insert("written_at".into(), json!(1_300));
-    let message = NeutralMessage {
+    NeutralMessage {
         entry: Entry::new(ordinal, format!("extra-{ordinal}"), role, 1_300, parts),
         tag_base: Some(tag_base),
         facts,
@@ -68,8 +68,7 @@ fn message(
         media: Vec::new(),
         signatures: Vec::new(),
         listed: true,
-    };
-    message.into()
+    }
 }
 
 fn text(at: usize, text: &str, tag: u64) -> Part {
