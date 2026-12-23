@@ -1494,6 +1494,8 @@ impl Runner {
             loop {
                 let failed = match runner.compaction_notify(&session_ref).await {
                     Ok(()) => false,
+                    // The chat went on in another session, which tells the provider itself.
+                    Err(_) if runner.has_left(&session_ref) => false,
                     Err(refusal) => {
                         tracing::warn!(target: "runner", session = %session_ref, code = %refusal.code,
                             refusal_message = %refusal.message, retry_in_ms = wait.as_millis() as u64,
@@ -1526,6 +1528,16 @@ impl Runner {
                 }
             }
         });
+    }
+
+    /// Whether a notice of the session is being sent, or waits to be tried again.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn notice_waits(&self, session_ref: &str) -> bool {
+        self.compaction().is_some_and(|compaction| {
+            let runs = compaction.notices.0.lock();
+            runs.unwrap_or_else(|p| p.into_inner())
+                .contains_key(session_ref)
+        })
     }
 
     /// Join the per-session worker rather than starting a competing notice. A dirty

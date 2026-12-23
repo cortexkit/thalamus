@@ -64,6 +64,42 @@ impl Runner {
         }
     }
 
+    /// Whether the chat has moved from `reference` to another session. The runner does nothing
+    /// more for such a session: its provider hears nothing, its cache isn't kept warm, and it
+    /// seals nothing, because the sealed part belongs to the chat's new session.
+    pub fn has_left(&self, reference: &str) -> bool {
+        self.store.cuts.gate.check(reference).is_err()
+            && self
+                .store
+                .read(reference, |tx| sealed_moves::at_source(tx.tx, reference))
+                .is_ok_and(|found| found.is_some_and(|found| found.left))
+    }
+
+    /// End what the harness of the left session `reference` still runs for it. Without this a
+    /// Claude Code chat keeps its process until the module stops.
+    pub(super) fn stop_left(&self, reference: &str) {
+        let Some(runner) = self.self_ref.upgrade() else {
+            return;
+        };
+        let reference = reference.to_owned();
+        tokio::spawn(async move {
+            let Ok(Some(session)) = runner.session(&reference) else {
+                return;
+            };
+            // Pi's supervisor would start a listed chat again at once.
+            if session.harness == crate::runner::host::PI {
+                return;
+            }
+            let (Some(launched), Ok(host)) = (&session.host, runner.host_for(&session)) else {
+                return;
+            };
+            if let Err(error) = host.stop(&session.key, &launched.id).await {
+                tracing::warn!(target: "runner", session = %reference, %error,
+                    "a session that its chat has left still runs");
+            }
+        });
+    }
+
     /// Whether the chat left `reference` and nobody asked for its deletion: it is kept however
     /// long nothing happens in it.
     pub(in crate::runner) fn is_left_and_kept(&self, reference: &str) -> bool {

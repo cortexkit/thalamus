@@ -213,6 +213,8 @@ enum Stop {
     Yield,
     /// The vault gives no key. No other chat can be sealed either.
     Locked,
+    /// The chat is held for a move, which can end without taking it away.
+    Held,
     /// Something that can pass: the harness or the disk.
     Later(String),
     /// The files don't hold what the harness holds, or can't be read.
@@ -409,6 +411,10 @@ impl Runner {
                     self.queue_sealing(reference, false);
                     return false;
                 }
+                Stop::Held => {
+                    self.seal_later(reference);
+                    return false;
+                }
                 Stop::Later(why) => {
                     *self
                         .seals
@@ -419,14 +425,7 @@ impl Runner {
                     tracing::warn!(target: "closed", session = reference, %why,
                         retry_in_ms = RETRY.as_millis() as u64,
                         "a chat's closed messages couldn't be sealed now");
-                    let runner = self.self_ref.clone();
-                    let reference = reference.to_owned();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(RETRY).await;
-                        if let Some(runner) = runner.upgrade() {
-                            runner.queue_sealing(&reference, false);
-                        }
-                    });
+                    self.seal_later(reference);
                     return false;
                 }
                 Stop::Broken(why) => {
@@ -443,6 +442,17 @@ impl Runner {
         }
         // The chat keeps changing. Its next view asks again.
         false
+    }
+
+    fn seal_later(&self, reference: &str) {
+        let runner = self.self_ref.clone();
+        let reference = reference.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(RETRY).await;
+            if let Some(runner) = runner.upgrade() {
+                runner.queue_sealing(&reference, false);
+            }
+        });
     }
 
     fn stop_sealing(&self, reference: &str, reason: &'static str, why: String) {
@@ -510,8 +520,14 @@ impl Runner {
         let sealed = self.session(reference)?.is_some_and(|session| {
             session.compaction.is_some() && crate::agent_streams::is_agent_head(&session)
         });
-        if !sealed || !self.may_seal(files, reference)? {
+        if !sealed || self.has_left(reference) || !self.may_seal(files, reference)? {
             return Ok(());
+        }
+        // The store takes no write of a chat that is held for a move, so what is sealed now
+        // couldn't be recorded. The files would run ahead of the record, and the chat's next
+        // session goes on writing them from there.
+        if self.store.cuts.gate.check(reference).is_err() {
+            return Err(Stop::Held);
         }
         let Some(cut) = self.closed_cut(reference)? else {
             return Ok(());

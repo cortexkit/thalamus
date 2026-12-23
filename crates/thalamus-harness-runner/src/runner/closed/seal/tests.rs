@@ -278,6 +278,68 @@ async fn a_new_view_starts_the_job_and_a_locked_vault_stops_no_chat() {
     chat.holds(cut).await;
 }
 
+/// A chat with closed messages that aren't sealed yet, and the border that they end at.
+async fn unsealed() -> (Sealed, u64) {
+    let mut chat = Sealed::new(6).await;
+    chat.vault.0.store(true, Ordering::SeqCst);
+    let cut = chat.cut(10).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !chat.rig.runner.seals.is_locked() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the job asks for the key");
+    chat.vault.0.store(false, Ordering::SeqCst);
+    (chat, cut)
+}
+
+/// The store refuses every write of a chat that is held for a move. Files sealed then would run
+/// ahead of the record, and the chat's next session writes the same files on from the record.
+#[tokio::test]
+async fn a_chat_held_for_a_move_is_sealed_once_it_is_free_again() {
+    let (chat, cut) = unsealed().await;
+    let gate = chat.rig.runner.store.cuts.gate.clone();
+    let key = chat.rig.key.clone();
+    let held = gate.reserve("the-move", &[key.as_str()]).ok().unwrap();
+    chat.seal().await;
+    assert_eq!(files_below(chat.folder.path()), 0, "nothing is written");
+    assert_eq!(chat.part().through(), None);
+    assert_eq!(chat.rig.runner.seals.refused(&key), None);
+
+    drop(held);
+    chat.seal().await;
+    chat.holds(cut).await;
+    assert_ne!(files_below(chat.folder.path()), 0);
+}
+
+/// Just after the module's start a harness can't be asked yet. That says nothing about its
+/// messages, so the chat isn't given up.
+#[tokio::test]
+async fn a_harness_that_cannot_be_read_now_is_asked_again() {
+    let (chat, cut) = unsealed().await;
+    let unreadable = &chat.rig.host.messages_fail;
+    unreadable.store(true, Ordering::SeqCst);
+    chat.seal().await;
+    assert_eq!(chat.part().through(), None);
+    assert_eq!(chat.rig.runner.seals.refused(&chat.rig.key), None);
+
+    unreadable.store(false, Ordering::SeqCst);
+    chat.seal().await;
+    chat.holds(cut).await;
+}
+
+fn files_below(folder: &std::path::Path) -> usize {
+    let entries = std::fs::read_dir(folder).unwrap();
+    entries
+        .map(|entry| entry.unwrap().path())
+        .map(|path| match path.is_dir() {
+            true => files_below(&path),
+            false => 1,
+        })
+        .sum()
+}
+
 /// A stop can come after a page, or after the seal and before the record of it.
 #[tokio::test]
 async fn what_a_stop_left_in_the_files_is_finished_and_compared() {

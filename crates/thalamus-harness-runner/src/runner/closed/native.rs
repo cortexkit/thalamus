@@ -74,6 +74,14 @@ pub(super) enum Purpose {
     Facts,
 }
 
+/// Why the harness's own messages weren't read.
+enum Unread {
+    /// The harness couldn't be asked, or didn't answer. That can pass.
+    Now(String),
+    /// Its files can't be read.
+    Broken(String),
+}
+
 pub(super) struct Rows<'a> {
     runner: &'a Runner,
     history: &'a ClosedHistory,
@@ -141,11 +149,7 @@ impl<'a> Rows<'a> {
         let raw = match (self.given.get(&mid), self.ahead.remove(&mid)) {
             (Some(raw), _) => Some(raw.clone()),
             (None, Some(raw)) => Some(Arc::new(raw)),
-            (None, None) => self
-                .original(ordinal, &mid)
-                .await
-                .map_err(|why| refuse(&why))?
-                .map(Arc::new),
+            (None, None) => self.original(ordinal, &mid).await?.map(Arc::new),
         };
         let raw =
             raw.ok_or_else(|| refuse("the harness does not hold the message the index names"))?;
@@ -212,7 +216,7 @@ impl<'a> Rows<'a> {
     }
 
     /// The harness's own message `mid`, and with it those that the page needs next.
-    async fn original(&mut self, ordinal: u64, mid: &str) -> Result<Option<Value>, String> {
+    async fn original(&mut self, ordinal: u64, mid: &str) -> Result<Option<Value>, Refusal> {
         let through = self.last.min(ordinal + TOGETHER - 1);
         if let Ok(Some(mids)) = self.history.mids(self.runner, ordinal, through) {
             // Which of them can't be read shows when it is read alone.
@@ -223,20 +227,32 @@ impl<'a> Rows<'a> {
                 return Ok(Some(raw));
             }
         }
-        self.originals(vec![mid.to_owned()])
-            .await
-            .map(|mut found| found.remove(mid))
+        let read = self.originals(vec![mid.to_owned()]).await;
+        read.map(|mut found| found.remove(mid))
+            .map_err(|unread| match unread {
+                Unread::Now(why) => {
+                    Refusal::transient(&format!("message {ordinal} can't be read now: {why}"))
+                }
+                Unread::Broken(why) => message_refusal(ordinal, mid, &why),
+            })
     }
 
     /// The harness's own messages `mids`. A step that Antigravity has emptied comes from its
     /// saved copy; the index proves that the copy is the original.
-    async fn originals(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, String> {
+    async fn originals(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, Unread> {
         let (runner, reference, session) = (self.runner, &self.history.reference, self.session);
         if session.harness != ANTIGRAVITY && session.host.is_some() {
-            return Ok(runner
-                .host_messages_if_present(reference, session, &mids)
-                .await);
+            return runner
+                .held_host_messages(reference, session, &mids)
+                .await
+                .map_err(|why| Unread::Now(why.to_owned()));
         }
+        self.saved(mids).await.map_err(Unread::Broken)
+    }
+
+    /// The messages `mids` as the files say that the harness, or its saved copy, keeps.
+    async fn saved(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, String> {
+        let (runner, reference, session) = (self.runner, &self.history.reference, self.session);
         let reader = runner
             .store
             .read(reference, |tx| tx.content_reader())

@@ -1231,6 +1231,9 @@ impl Runner {
         }
         self.movable(binding, &reference)?;
         let outcome = self.leave_source(&reference, &request);
+        if outcome.is_ok() {
+            self.stop_left(&reference);
+        }
         self.conclude(&asked, outcome)
     }
 

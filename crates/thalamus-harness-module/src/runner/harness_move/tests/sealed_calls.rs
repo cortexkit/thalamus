@@ -233,6 +233,7 @@ struct Harness {
     /// The file it says the started session uses.
     content: Mutex<Option<ContentLocator>>,
     deleted: Mutex<Vec<String>>,
+    stopped: Mutex<Vec<String>>,
     /// Whether a turn runs there.
     busy: AtomicBool,
 }
@@ -361,7 +362,8 @@ impl Host for Harness {
         self.deleted.lock().unwrap().push(session.0.clone());
         true
     }
-    async fn stop(&self, _: &str, _: &SessionId) -> Result<(), crate::Error> {
+    async fn stop(&self, _: &str, session: &SessionId) -> Result<(), crate::Error> {
+        self.stopped.lock().unwrap().push(session.0.clone());
         Ok(())
     }
 }
@@ -388,6 +390,7 @@ fn harness_of(shape: Shape, rows: Arc<WindowHost>) -> Arc<Harness> {
         launched: Mutex::default(),
         content: Mutex::default(),
         deleted: Mutex::default(),
+        stopped: Mutex::default(),
         busy: AtomicBool::new(false),
     })
 }
@@ -1058,6 +1061,28 @@ async fn assert_left(rig: &Rig) {
     assert_eq!(refused.code, "sealed_part_in_use");
 }
 
+/// Nothing goes on for a session that its chat has left: its harness has ended it, and its
+/// compaction provider isn't told of it again and again.
+async fn assert_at_rest(world: &World, rig: &Rig) {
+    let reference = owner_of(rig).session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let host = session.host.expect("a started session").id.0;
+    let harness = &world.harnesses[session.harness.as_str()];
+    let notices = || world.mc.calls_to("compaction.notice").len();
+    let told = notices();
+    rig.runner.compaction_wrote(&reference);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !harness.stopped.lock().unwrap().contains(&host)
+            || rig.runner.notice_waits(&reference)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the left session is stopped and its notice given up");
+    assert_eq!(notices(), told, "the provider hears nothing of it");
+}
+
 /// A turn at the chat's current harness, so that the next cut has something to close.
 async fn take_turns(rig: &mut Rig, turns: usize) {
     let (system, tools) = surface();
@@ -1093,6 +1118,7 @@ async fn a_chat_moves_twice_and_every_session_reads_its_old_messages() {
         let ids = mids(&first);
         let moved = move_chat(&mut world, &mut first, "one", to.harness()).await;
         assert_left(&first).await;
+        assert_at_rest(&world, &first).await;
         let border = border_of(&moved.frozen);
         let parts = sealed_parts(&moved.frozen);
         check_parts(&parts).unwrap();

@@ -167,6 +167,17 @@ const PASSING: &[Why] = &[
     HARNESS_STORE_STOPPED,
 ];
 
+/// What a group read does with a message that the host doesn't give it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lacking {
+    /// It refuses the read.
+    Refuses,
+    /// It answers without the message, if the host doesn't hold it.
+    LeftOut,
+    /// It answers without the message, also if the host couldn't read it.
+    LeftOutUnread,
+}
+
 const INDEX_UNREADABLE: Why = "the runner's index is unreadable";
 const NUMBERS_UNREADABLE: Why = "the runner's numbers table is unreadable";
 const FACTS_UNREADABLE: Why = "the runner's facts about the messages are unreadable";
@@ -1648,7 +1659,19 @@ impl Runner {
         session: &SessionRecord,
         mids: &[String],
     ) -> Result<HashMap<String, Value>, Why> {
-        self.read_host_messages(session_ref, session, mids, false)
+        self.read_host_messages(session_ref, session, mids, Lacking::Refuses)
+            .await
+    }
+
+    /// The messages among `mids` that the host holds. `Err` when the host can't say, which can
+    /// pass: it has just started, or doesn't answer.
+    pub(in crate::runner) async fn held_host_messages(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mids: &[String],
+    ) -> Result<HashMap<String, Value>, Why> {
+        self.read_host_messages(session_ref, session, mids, Lacking::LeftOut)
             .await
     }
 
@@ -1660,7 +1683,7 @@ impl Runner {
         session: &SessionRecord,
         mids: &[String],
     ) -> HashMap<String, Value> {
-        self.read_host_messages(session_ref, session, mids, true)
+        self.read_host_messages(session_ref, session, mids, Lacking::LeftOutUnread)
             .await
             .unwrap_or_default()
     }
@@ -1670,7 +1693,7 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
         mids: &[String],
-        allow_missing: bool,
+        lacking: Lacking,
     ) -> Result<HashMap<String, Value>, Why> {
         if mids.is_empty() {
             return Ok(HashMap::new());
@@ -1687,7 +1710,7 @@ impl Runner {
                 .transcript_rows(&session.key, &handle.id, &wanted)
                 .await
                 .map_err(|_| HOST_UNREADABLE)?;
-            if !allow_missing && !mids.iter().all(|mid| rows.contains_key(mid)) {
+            if lacking == Lacking::Refuses && !mids.iter().all(|mid| rows.contains_key(mid)) {
                 return Err("the host doesn't hold a message the index names");
             }
             return Ok(rows);
@@ -1712,17 +1735,17 @@ impl Runner {
                 Ok(Some(raw)) => {
                     let row = match serde_json::from_str(raw.get()) {
                         Ok(row) => row,
-                        Err(_) if allow_missing => continue,
+                        Err(_) if lacking == Lacking::LeftOutUnread => continue,
                         Err(_) => return Err("a message the host served isn't JSON"),
                     };
                     rows.insert(mid.clone(), row);
                 }
-                Ok(None) if allow_missing => continue,
+                Ok(None) if lacking != Lacking::Refuses => continue,
                 Ok(None) => return Err("the host doesn't hold a message the index names"),
                 Err(thalamus_harness::read_surface::ReadError::Unsupported) => {
-                    return self.stored_messages(session_ref, mids, allow_missing).await;
+                    return self.stored_messages(session_ref, mids, lacking).await;
                 }
-                Err(_) if allow_missing => continue,
+                Err(_) if lacking == Lacking::LeftOutUnread => continue,
                 Err(_) => return Err(HOST_UNREADABLE),
             }
         }
@@ -1735,7 +1758,7 @@ impl Runner {
         &self,
         session_ref: &str,
         mids: &[String],
-        allow_missing: bool,
+        lacking: Lacking,
     ) -> Result<HashMap<String, Value>, Why> {
         let reader = self
             .store
@@ -1749,7 +1772,7 @@ impl Runner {
         .await
         .map_err(|_| HARNESS_STORE_STOPPED)?
         .map_err(|_| HARNESS_STORE_UNREADABLE)?;
-        if !allow_missing && !mids.iter().all(|mid| found.contains_key(mid)) {
+        if lacking == Lacking::Refuses && !mids.iter().all(|mid| found.contains_key(mid)) {
             return Err("the harness's store doesn't hold a message the index names");
         }
         Ok(found)
