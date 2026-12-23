@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 from struct import pack_into
 import subprocess
@@ -228,6 +229,15 @@ print({reported!r})
             self.assertEqual(archive.read("THIRD-PARTY-NOTICES.md"), b"MIT, for example\n")
         with self.assertRaisesRegex(ValueError, "THIRD-PARTY-NOTICES.md must be nonempty"):
             self.pack("linux-arm64", notices="")
+
+    def test_every_crate_names_its_license(self):
+        """The notices step refuses a crate without one, but only late in a package build."""
+        root = Path(__file__).resolve().parents[2]
+        manifests = sorted(root.glob("crates/*/Cargo.toml"))
+        self.assertTrue(manifests)
+        unnamed = [str(path.relative_to(root)) for path in manifests
+                   if not re.search(r"^license(\.workspace)?\s*=", path.read_text(), re.M)]
+        self.assertEqual(unnamed, [])
 
     def test_matrix_names_the_rust_target_of_every_archive(self):
         self.assertEqual(assets.TRIPLES.keys(), assets.RUNNERS.keys())
