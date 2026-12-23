@@ -452,7 +452,7 @@ async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(initial["serves"]["harnesses"], json!({"pi":[]}));
+    assert_eq!(initial["serves"]["harnesses"], json!({}));
     runner
         .serves
         .replace("claude-code", claude_code_list(vec![]));
@@ -498,7 +498,6 @@ async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
         json!({
             "claude-code":[{"provider":"anthropic","models":"all"}],
             "opencode2":[{"provider":"openai","models":["model"]}],
-            "pi":[],
         })
     );
 }

@@ -361,9 +361,7 @@ async fn real_hosted_pi_serves_lists_the_catalog_without_an_attached_head() {
             let answer: Value = serde_json::from_str(&raw).unwrap();
             if answer["serves"]["harnesses"]["pi"]
                 .as_array()
-                .unwrap()
-                .len()
-                > 1
+                .is_some_and(|roster| roster.len() > 1)
             {
                 break (raw, answer);
             }

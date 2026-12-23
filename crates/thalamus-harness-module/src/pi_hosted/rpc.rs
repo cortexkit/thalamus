@@ -898,10 +898,17 @@ impl PiRpc {
     }
 
     pub(crate) async fn model_roster(&self) -> Result<ModelRoster, RpcError> {
+        self.model_roster_within(COMMAND_DEADLINE).await
+    }
+
+    pub(crate) async fn model_roster_within(
+        &self,
+        deadline: Duration,
+    ) -> Result<ModelRoster, RpcError> {
         if let Some(roster) = self.cached_roster() {
             return Ok(roster);
         }
-        tokio::time::timeout(COMMAND_DEADLINE, self.refresh_models())
+        tokio::time::timeout(deadline, self.refresh_models())
             .await
             .map_err(|_| RpcError::Timeout)?
     }

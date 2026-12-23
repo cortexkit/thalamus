@@ -57,14 +57,14 @@ impl State {
         for harness in [
             crate::runner::host::OPENCODE2,
             crate::runner::host::CLAUDE_CODE,
+            crate::runner::host::PI,
         ] {
             if !configured(harness) {
                 harnesses.insert(harness.to_owned(), vec![]);
             }
         }
-        // An omitted harness lets routing keep a previous process's list.
-        // A fresh Pi has not confirmed any selectable model yet.
-        harnesses.insert(crate::runner::host::PI.to_owned(), vec![]);
+        // An omitted harness lets routing keep a previous process's list until this one
+        // knows its own.
         Self(Mutex::new(
             Serves::new(generation(&harnesses)).with_harnesses(harnesses),
         ))

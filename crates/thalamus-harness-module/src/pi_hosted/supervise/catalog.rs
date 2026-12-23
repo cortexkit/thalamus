@@ -31,6 +31,11 @@ use crate::{
 };
 
 const CHECK_INPUTS: Duration = Duration::from_secs(30);
+/// How long a Pi that was started only for its catalog may take, its start and its sign-in
+/// packages included. On an overloaded computer that can be most of a minute.
+const FRESH_PI: Duration = Duration::from_secs(60);
+/// The longest pause between two attempts to read a catalog that can't be read.
+const LONGEST_RETRY: Duration = Duration::from_secs(8 * 60);
 // Listed head IDs use `pi-<name>` and can have their own launch expectations.
 const PROBE_ID: &str = "pi.catalog";
 
@@ -89,9 +94,10 @@ pub(super) async fn watch(
     state: Arc<State>,
     mut stop: watch::Receiver<Halt>,
 ) {
-    let mut previous = None;
+    let mut previous: Option<Inputs> = None;
     let mut selected: Option<SelectedHead> = None;
     let mut warned = false;
+    let mut retry = Retry::default();
     'scan: while *stop.borrow_and_update() == Halt::Run {
         let (hosted, paths) = hosted_launch(&settings);
         let scan = tokio::task::spawn_blocking({
@@ -122,12 +128,14 @@ pub(super) async fn watch(
         });
         let changed = previous.as_ref() != Some(&inputs);
         if changed {
-            // A failed refresh may keep a proven roster only while the same
-            // executable and sign-in packages are still serving it.
-            state.replace(HARNESS, Some(Vec::new()));
+            forget_other_pis_list(&state, previous.as_ref(), &inputs);
             warned = false;
+            retry = Retry::default();
         }
-        let mut refresh = changed || new_head || (warned && head.is_some());
+        let mut refresh = changed || new_head || (warned && head.is_some()) || retry.is_due();
+        if new_head {
+            retry = Retry::default();
+        }
         if new_head || head.is_none() {
             selected = head.as_ref().map(SelectedHead::new);
         }
@@ -144,6 +152,7 @@ pub(super) async fn watch(
                 continue;
             }
             if *stop.borrow() == Halt::Run {
+                retry.after(&result);
                 if let Ok(rows) = &result {
                     settings.host.note_catalog(rows);
                 }
@@ -198,6 +207,48 @@ pub(super) async fn watch(
                 _ = wait_for_notice(selected.as_mut()) => {}
             }
         }
+    }
+}
+
+/// What a catalog was read with: Pi's program and sign-in packages, and the model files.
+type Inputs = (Result<Value, String>, Option<Paths>);
+
+/// Withdraw the list that was read with `before`, unless it holds for `now` as well until
+/// the next one is read. The model files are replaced several times an hour, mostly for facts
+/// that change no list, so a change of only these keeps it.
+fn forget_other_pis_list(state: &State, before: Option<&Inputs>, now: &Inputs) {
+    let trust = |inputs: &Inputs| inputs.1.as_ref().and_then(|paths| paths.trust_id.clone());
+    let same = before.is_some_and(|before| before.0 == now.0 && trust(before) == trust(now));
+    if now.0.is_err() {
+        // No Pi can start, so none of its models can be used.
+        state.replace(HARNESS, Some(Vec::new()));
+    } else if !same {
+        // Unknown isn't empty: routing refuses every chat on a harness that lists no model,
+        // and keeps the last list of one that is left out for now.
+        state.replace(HARNESS, None);
+    }
+}
+
+/// When a catalog that no running Pi could answer is read again.
+#[derive(Default)]
+struct Retry {
+    failures: u32,
+    at: Option<tokio::time::Instant>,
+}
+
+impl Retry {
+    fn is_due(&self) -> bool {
+        self.at.is_some_and(|at| at <= tokio::time::Instant::now())
+    }
+
+    fn after<T, E>(&mut self, result: &Result<T, E>) {
+        if result.is_ok() {
+            *self = Self::default();
+            return;
+        }
+        let pause = CHECK_INPUTS * 2_u32.pow(self.failures.min(4));
+        self.failures += 1;
+        self.at = Some(tokio::time::Instant::now() + pause.min(LONGEST_RETRY));
     }
 }
 
@@ -357,7 +408,7 @@ async fn one_shot(
                 tokio::select! {
                     biased;
                     _ = stop.changed() => Err(halted()),
-                    models = rpc.model_roster() => models.map_err(|error| error.to_string()),
+                    models = rpc.model_roster_within(FRESH_PI) => models.map_err(|error| error.to_string()),
                 }
             } else {
                 Err(halted())
@@ -554,10 +605,10 @@ mod tests {
     fn pi_catalog_never_promises_a_model_without_an_inventory_row() {
         let state = State::new(|harness| harness == HARNESS);
         let mut warned = false;
-        assert_eq!(pi_list(&state), json!([]));
+        assert_eq!(pi_list(&state), Value::Null, "left out until it is known");
         publish(&state, Err("RPC timeout".into()), &mut warned);
         assert!(warned);
-        assert_eq!(pi_list(&state), json!([]));
+        assert_eq!(pi_list(&state), Value::Null);
         for id in ["claude-opus-5-5", "claude-opus-5-6"] {
             publish(
                 &state,
@@ -574,6 +625,51 @@ mod tests {
         publish(&state, Ok(vec![]), &mut warned);
         assert!(!warned);
         assert_eq!(pi_list(&state), json!([]));
+    }
+
+    #[test]
+    fn a_list_outlives_new_model_files_but_not_another_pi_or_a_catalog_no_longer_trusted() {
+        let inputs = |program: &str, facts: &str, trust: &str| -> Inputs {
+            let paths = Paths {
+                facts: facts.into(),
+                models: None,
+                trust_id: Some(trust.into()),
+            };
+            (Ok(json!({"executable": program})), Some(paths))
+        };
+        let first = inputs("pi", "facts-1", "trusted");
+        let gone = (Err("no Pi".to_owned()), first.1.clone());
+        let listed = json!([{"provider": "openai", "models": ["one"]}]);
+        for (next, expected) in [
+            (inputs("pi", "facts-2", "trusted"), listed.clone()),
+            (inputs("other", "facts-1", "trusted"), Value::Null),
+            (inputs("pi", "facts-1", "another"), Value::Null),
+            (gone, json!([])),
+        ] {
+            let state = State::new(|harness| harness == HARNESS);
+            let rows = vec![json!({"provider": "openai", "id": "one"})];
+            publish(&state, Ok(rows), &mut false);
+            assert_eq!(pi_list(&state), listed);
+            forget_other_pis_list(&state, Some(&first), &next);
+            assert_eq!(pi_list(&state), expected, "{next:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_catalog_that_could_not_be_read_is_asked_for_again() {
+        let mut retry = Retry::default();
+        assert!(!retry.is_due(), "nothing failed yet");
+        for pause in [30, 60, 120, 240, 480, 480] {
+            retry.after(&Err::<(), _>("timeout"));
+            assert!(!retry.is_due());
+            tokio::time::advance(Duration::from_secs(pause - 1)).await;
+            assert!(!retry.is_due(), "{pause}");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(retry.is_due(), "{pause}");
+        }
+        retry.after(&Ok::<_, &str>(()));
+        tokio::time::advance(LONGEST_RETRY).await;
+        assert!(!retry.is_due(), "the last read succeeded");
     }
 
     #[cfg(unix)]
