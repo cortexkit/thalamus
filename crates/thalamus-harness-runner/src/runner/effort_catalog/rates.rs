@@ -71,7 +71,8 @@ impl TokenRate {
 #[derive(Default)]
 pub(super) struct Rates {
     bare: [Option<TokenRate>; 4],
-    first_boundary: Option<u64>,
+    /// The rates of a request whose prompt is longer than the key, in tokens.
+    above: BTreeMap<u64, [Option<TokenRate>; 4]>,
 }
 
 impl Rates {
@@ -79,16 +80,21 @@ impl Rates {
         let Some(facts) = facts else {
             return Self::default();
         };
-        let first_boundary = facts
+        let rate = |key: &str| facts.get(key).and_then(TokenRate::from_fact);
+        let above = facts
             .keys()
             .filter_map(|key| {
                 let (_, suffix) = key.strip_prefix("rate.")?.split_once(".above_context.")?;
-                suffix.split('.').next()?.parse().ok()
+                suffix.split('.').next()?.parse::<u64>().ok()
             })
-            .min();
+            .map(|boundary| {
+                let rates = RATE_KEYS.map(|key| rate(&format!("{key}.above_context.{boundary}")));
+                (boundary, rates)
+            })
+            .collect();
         Self {
-            bare: RATE_KEYS.map(|key| facts.get(key).and_then(TokenRate::from_fact)),
-            first_boundary,
+            bare: RATE_KEYS.map(rate),
+            above,
         }
     }
 
@@ -96,18 +102,18 @@ impl Rates {
     /// stated as zero: each other term rounds up to at least one.
     fn price(&self, counts: [u64; 4]) -> Option<u64> {
         let prompt: u128 = counts[..3].iter().copied().map(u128::from).sum();
-        // The Spending Tracker counts upper context tiers as unpriced when measuring
-        // spend against limits: the catalog does not say whether such a rate covers
-        // the whole prompt or only the excess. Use the bare rates at or below the
-        // boundary, including the base cache-write rate: usage has no TTL breakdown.
-        if self
-            .first_boundary
-            .is_some_and(|boundary| prompt > u128::from(boundary))
-        {
-            return None;
-        }
+        // As the Spending Tracker does: the rates above the last boundary that the prompt
+        // passes hold for the whole request. A role without a rate there has no known price;
+        // its bare rate would be too low. Cache writes count at the base rate of the band,
+        // because usage has no TTL breakdown.
+        let rates = self
+            .above
+            .iter()
+            .rev()
+            .find(|(boundary, _)| prompt > u128::from(**boundary))
+            .map_or(self.bare, |(_, rates)| *rates);
         let mut total = 0u64;
-        for (rate, count) in self.bare.into_iter().zip(counts) {
+        for (rate, count) in rates.into_iter().zip(counts) {
             if count > 0 {
                 total = total.saturating_add(rate?.nanos(count));
             }

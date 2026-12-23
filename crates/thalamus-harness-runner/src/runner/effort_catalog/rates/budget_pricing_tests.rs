@@ -111,13 +111,21 @@ fn context_boundary_counts_cache_read_and_write_but_not_output() {
         "rate.input":fact(1, 0, None), "rate.output":fact(2, 0, None),
         "rate.cache_read":fact(3, 0, None), "rate.cache_write":fact(4, 0, None),
         "rate.cache_write.ttl.1h":fact(100, 0, None),
+        "rate.input.above_context.20":fact(5, 0, None),
         "rate.output.above_context.20":fact(8, 0, None),
+        "rate.cache_read.above_context.20":fact(6, 0, None),
         "rate.input.above_context.100":fact(9, 0, None),
+        "rate.output.above_context.100":fact(10, 0, None),
     }));
     assert_eq!(rates.price([12, 4, 3, 70]), Some(176_000));
     assert_eq!(rates.price([12, 4, 4, 70]), Some(180_000));
+    // Above a boundary its rates hold for the whole request, not only for what is over it.
+    assert_eq!(rates.price([17, 4, 0, 70]), Some(669_000));
+    assert_eq!(rates.price([100, 0, 0, 1]), Some(508_000));
+    assert_eq!(rates.price([101, 0, 0, 1]), Some(919_000));
+    // The catalog has no price for a cache write above 20 or a cache read above 100.
     assert_eq!(rates.price([12, 4, 5, 70]), None);
-    assert_eq!(rates.price([u64::MAX, u64::MAX, u64::MAX, 1]), None);
+    assert_eq!(rates.price([100, 1, 0, 1]), None);
 }
 
 #[test]
