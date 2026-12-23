@@ -107,7 +107,11 @@ The module:
   step-transform providers for `pre_user` hooks, and Fusiform (`catalog.get`,
   `catalog.status`) for whether a model keeps its prompt cache across effort changes
   and whether its provider checks earlier reasoning against everything sent before it,
-  so that reasoning must be left out once that earlier part changes.
+  so that reasoning must be left out once that earlier part changes;
+- serves operator operations that say which harnesses are available (`harness.status`) and
+  install or remove private copies of Claude Code and Antigravity. No session uses such a
+  copy yet: a launch still runs what `config.json` names, and the module isn't given the
+  signed version list from which the operations install.
 
 Spending limits join routing, the runner and the Spending Tracker's `budget/v1` service.
 Routing can attach a budget hold to a pay-per-use run, and the runner checks later main
@@ -578,6 +582,10 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 - **Named refusal.** A role refusal carries a code and can name the field or subject it
   concerns. A refused session start does not admit a session or send, but can have
   contacted the host or a plan provider before the refusal.
+- **A withdrawn model list stops requests.** Every host checks whether Model Catalog still
+  trusts the list behind a session's models (`catalog_trust.rs`), and sends nothing new that
+  was built from a withdrawn or replaced one (`catalog_withdrawn`); see
+  [trust](docs/model-facts.md#trust).
 - **A spending limit pauses the step's run.** Routing's `spend_limit_reached`, or the
   budget owner's `refuse` or `pending`, stops the main step before sending or billing.
   The run stays open as `paused` with reason `spend_limit`.

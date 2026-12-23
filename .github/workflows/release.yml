@@ -268,6 +268,24 @@ jobs:
           path: release-assets/
           if-no-files-found: error
 
+      # A rehearsal writes the text, too, so a missing sentence or version shows before a tag.
+      - name: Write the release's title and text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
+        with:
+          module-id: thalamus-harness
+          module-name: Thalamus
+          version: ${{ needs.verify.outputs.version }}
+          page: docs/module/thalamus-harness.md
+          manifest: release-assets/release-manifest.json
+          first-version: 0.1.0
+          changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-text
+          path: release-text/
+          if-no-files-found: error
+
   publish:
     name: Verify uploaded draft and publish release
     if: github.event_name == 'push' && github.ref_type == 'tag'
@@ -282,6 +300,11 @@ jobs:
           name: release-assets
           path: release-assets
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-text
+          path: release-text
+
       - name: Upload to a draft, verify remote bytes, then publish
         shell: bash
         env:
@@ -290,7 +313,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
-            --title "Thalamus $GITHUB_REF_NAME" --generate-notes
+            --title "$(cat release-text/title.txt)" --notes-file release-text/text.md
           gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
           diff -r release-assets draft-assets
           tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)

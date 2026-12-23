@@ -26,6 +26,13 @@ attaches the module's page for the documentation site,
 `docs/module/thalamus-harness.md` as committed, under the
 name `module-thalamus-harness.md` with its own SHA-256 sidecar.
 
+The release's title and text come from the `release-text` action that all CortexKit
+modules share: the name and first sentence of that page, the oldest CortexKit version
+from the manifest and a link to the documentation. From the second version on, write
+what changed for people who use the module into
+`.cortexkit/release-notes/v<version>.md`; without that file, or while the page isn't
+public, a tag publishes nothing.
+
 Each ZIP has the executable at its root alongside `opencode2-plugin/thalamus/`,
 `pi-extension/thalamus/` and `claude-code-plugin/thalamus/`. The OpenCode and Pi
 trees include their vendored Wasm. Stage the host folders as described in §3.1;
