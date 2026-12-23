@@ -28,6 +28,7 @@ use crate::runner::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_compaction::read::Role;
 use cortexkit_role_llm_runner::{
+    awaits::RunAwaits,
     errors::{self, SealedHistoryRefusal},
     harness_move::{Encoder, Header, MediaTotals, Model, Source, Through},
     live::run_reasons::SPEND_LIMIT,
@@ -281,6 +282,19 @@ pub async fn serve(
         ops::SEALED_HISTORY_LEAVE => runner.leave_move(binding, params),
         _ => Err(invalid("unknown harness_move method")),
     }
+}
+
+/// A coordinator ends a switch rather than wait longer than this for a run.
+const LONGEST_WAIT_MS: u64 = 15 * 60 * 1000;
+
+/// Whether a paused run would hold up a switch: only a person can let it go on, which here
+/// is a spending limit, or its wait is known to last long. Any other paused run, one waiting
+/// for a free account or for its restart, goes on by itself while the chat is held.
+fn holds_up(waits: &RunAwaits, now_ms: u64) -> bool {
+    waits.reason == Some(RunReason::from(SPEND_LIMIT.to_owned()))
+        || waits
+            .next_ms
+            .is_some_and(|next| next > now_ms.saturating_add(LONGEST_WAIT_MS))
 }
 
 impl Runner {
@@ -540,19 +554,20 @@ impl Runner {
             .snapshot(reference, |tx| queued_in(tx, session))?)
     }
 
-    /// Why the open run waits, when only a person can let it go on: a spending limit. A run
-    /// that waits for a free account or for its restart goes on by itself while the chat is
-    /// held, so the coordinator only has to ask again.
+    /// Why the open run waits, when the coordinator shouldn't wait for it ([`holds_up`]).
     fn paused(&self, reference: &str, session: &SessionRecord) -> Result<Option<String>, Refusal> {
         let runs = self
             .store
             .snapshot(reference, |tx| tx.live_runs_on::<RunMeta>(&session.lineage))?;
-        let limit = RunReason::from(SPEND_LIMIT.to_owned());
-        let paused = runs.iter().any(|run| {
-            run.pause_wait()
-                .is_some_and(|waits| waits.reason.as_ref() == Some(&limit))
-        });
-        Ok(paused.then(|| SPEND_LIMIT.to_owned()))
+        let now = self.now();
+        Ok(runs.iter().rev().find_map(|run| {
+            let waits = run.pause_wait().or_else(|| {
+                let (paused, waits) = self.run_wait(reference, &run.run_id);
+                waits.filter(|_| paused)
+            })?;
+            let reason = serde_json::to_value(waits.reason.as_ref()?).ok()?;
+            holds_up(&waits, now).then(|| reason.as_str().unwrap_or("paused").to_owned())
+        }))
     }
 
     /// The newest message, with the number `session.entries` gives it.
@@ -1229,6 +1244,28 @@ mod tests {
             assert_eq!(refused.code, errors::INVALID_PARAMS);
             assert_eq!(refused.detail, Some(json!({ "field": field })));
         }
+    }
+
+    #[test]
+    fn a_wait_that_passes_soon_by_itself_does_not_hold_up_a_switch() {
+        use cortexkit_role_llm_runner::awaits::AwaitParty;
+        let now = 1_000_000;
+        let waits = |reason, next_ms| {
+            let mut waits = RunAwaits::new(AwaitParty::Runner, now);
+            waits.reason = Some(reason);
+            waits.next_ms = next_ms;
+            holds_up(&waits, now)
+        };
+        assert!(waits(RunReason::from(SPEND_LIMIT.to_owned()), None));
+        assert!(!waits(RunReason::ConcurrencyFull, None));
+        assert!(!waits(
+            RunReason::ConcurrencyFull,
+            Some(now + LONGEST_WAIT_MS)
+        ));
+        assert!(waits(
+            RunReason::ConcurrencyFull,
+            Some(now + LONGEST_WAIT_MS + 1)
+        ));
     }
 
     #[test]
