@@ -72,6 +72,9 @@ pub(crate) fn manifest_with_harnesses(
     ];
     ModuleManifest::builder(MODULE_ID, env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
+        // OpenCode, Pi, Claude Code and Antigravity run as this module's child programs, with
+        // their sign-in plugins.
+        .hosts_third_party_code(true)
         .confirm_operations(Some(routine.clone()))
         .routine_operations(Some(routine))
         .capabilities(Some(CapabilityDeclarations {

@@ -52,6 +52,8 @@ fn manifest_names_the_module_third_party_harnesses() {
     // The project's own name, which the apps show under the display name.
     assert_eq!(manifest.module_name.as_deref(), Some("Thalamus"));
     assert_eq!(wire_form["module_name"], "Thalamus", "{wire_form}");
+    // The harnesses it starts are other people's programs.
+    assert_eq!(wire_form["hosts_third_party_code"], true, "{wire_form}");
 }
 
 /// Every management operation has wording the apps can present, and all operation
