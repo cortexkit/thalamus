@@ -45,6 +45,7 @@ impl Lane {
                 upgrade: None,
                 late_ready: None,
                 kept_restart: None,
+                dispatch: None,
                 cut: crate::native_tools::result_intake::CutSettings::shared(),
             },
             args,

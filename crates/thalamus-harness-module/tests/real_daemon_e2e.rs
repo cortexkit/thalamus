@@ -510,6 +510,10 @@ mod operator_confirm;
 #[path = "real_daemon_e2e/turn_event_fetch.rs"]
 mod turn_event_fetch;
 
+#[cfg(unix)]
+#[path = "real_daemon_e2e/tool_call_restart.rs"]
+mod tool_call_restart;
+
 // Windows has no in-place daemon upgrade. The existing Linux rig also uses
 // Linux-specific supervision and executable swap checks.
 #[cfg(target_os = "linux")]

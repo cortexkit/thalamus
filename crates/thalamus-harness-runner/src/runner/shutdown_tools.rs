@@ -60,6 +60,9 @@ pub(super) struct Calls {
     state: Mutex<State>,
     changed: Notify,
     unanswered: watch::Sender<Unanswered>,
+    /// Whether the module is stopping, so a call that still waits for its provider must
+    /// not be sent any more.
+    leaving: watch::Sender<bool>,
     /// Sessions whose host is about to be stopped, by reference, with the time until which
     /// that host can still record an answer. They start no call.
     stopping: watch::Sender<HashMap<String, Instant>>,
@@ -158,6 +161,16 @@ impl Dispatch {
     /// its waiter until the runner can publish the unknown result before readiness.
     pub(crate) fn waits_for_shutdown_result(&self) -> bool {
         self.calls.state.lock().unwrap().accepting
+    }
+
+    /// Until a call that hasn't been sent yet must not be sent, because the module or the
+    /// call's host is stopping.
+    pub(crate) async fn sends_end(&self) {
+        let mut leaving = self.calls.leaving.subscribe();
+        tokio::select! {
+            _ = leaving.wait_for(|leaving| *leaving) => {}
+            _ = self.host_stop_result() => {}
+        }
     }
 
     /// Wait until this call must be answered as unknown because its host is about to end,
@@ -288,6 +301,13 @@ impl Runner {
         self.shutdown_tools.fenced()
     }
 
+    /// The module is stopping: end the wait of every call that hasn't been sent, as a call
+    /// that never ran. The next module can't take such a call up, because nothing in its
+    /// record says that its provider never got it.
+    pub fn stop_waiting_for_providers(&self) {
+        self.shutdown_tools.leaving.send_replace(true);
+    }
+
     pub fn begin_daemon_shutdown(&self, accepting: bool) -> Option<Settle> {
         let mut state = self.shutdown_tools.state.lock().unwrap();
         if state.fenced {
@@ -297,6 +317,7 @@ impl Runner {
         state.accepting = accepting;
         let running = state.active;
         drop(state);
+        self.stop_waiting_for_providers();
         tracing::info!(target: "lifecycle", running, finished = 0, handed_back = 0, unknown = 0,
             "settling plan tools for daemon shutdown");
         Some(Settle {

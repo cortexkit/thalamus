@@ -171,6 +171,7 @@ impl State {
         let notice = self.notice.as_ref()?;
         let runner = self.runner.upgrade()?;
         runner.set_restarting_with_hosts(notice.reason == RouteCloseReason::Restart);
+        runner.stop_waiting_for_providers();
         if notice.reason == RouteCloseReason::DaemonShutdown {
             runner.begin_daemon_shutdown(notice.accepting)
         } else {

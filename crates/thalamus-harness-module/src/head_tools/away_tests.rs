@@ -16,8 +16,19 @@ fn assert_timer_delay(actual: Duration, delay: Duration) {
 }
 
 async fn setup() -> (Hosted, Arc<Opens>) {
+    // A wait also ends at the call's own deadline, so give `bash` one past every budget.
+    let deadline = 2 * crate::absent::AWAY_BUDGET;
     let opens = Arc::new(Opens::default());
-    let hosted = hosted_with(|provider| Arc::new(Opening(provider, opens.clone()))).await;
+    let hosted = hosted_with_catalog(
+        |provider| Arc::new(Opening(provider, opens.clone())),
+        |provider| {
+            provider.tool_reply_max_ms.lock().unwrap().insert(
+                ("aft".into(), "bash".into()),
+                deadline.as_millis().try_into().unwrap(),
+            );
+        },
+    )
+    .await;
     hosted.bash_answers(json!({"content":[{"type":"text","text":"ONCE"}]}));
     (hosted, opens)
 }
@@ -298,7 +309,7 @@ async fn dispatch_gone_or_a_failure_after_send_is_not_retried() {
     tokio::time::pause();
     *opens.always.lock().unwrap() = Some(refusal(
         "target_unavailable",
-        json!({"expected_back":false}),
+        json!({"expected_back":false,"state":"disabled"}),
     ));
     let started = tokio::time::Instant::now();
     let gone = hosted.execute(bash("gone", json!({}))).await.unwrap();
@@ -318,6 +329,57 @@ async fn dispatch_gone_or_a_failure_after_send_is_not_retried() {
     assert_eq!(hosted.runs("bash"), 1);
     assert_eq!(opens.attempts.lock().unwrap().len(), 2);
     assert_eq!(tokio::time::Instant::now(), started);
+}
+
+/// A call that waits for its provider hasn't been sent, so a stop of the module ends it as
+/// a call that never ran, like one that comes after the stop began. If it kept waiting for
+/// the provider, it would be answered as one that may have run.
+#[tokio::test]
+async fn a_module_stop_ends_a_waiting_call_as_not_run() {
+    use crate::drain::{Drain, Notice};
+    use subc_client_rs::RouteCloseReason;
+    for reason in [RouteCloseReason::DaemonShutdown, RouteCloseReason::Restart] {
+        for keyed in [true, false] {
+            let (hosted, opens) = setup().await;
+            tokio::time::pause();
+            *opens.always.lock().unwrap() = Some(refusal("module_warming", Value::Null));
+            let mut call = bash("stopped-module", json!({}));
+            if !keyed {
+                call.as_object_mut().unwrap().remove("call_key");
+            }
+            let execute = hosted.execute(call.clone());
+            tokio::pin!(execute);
+            tokio::select! {
+                biased;
+                answer = &mut execute => panic!("call ended before the stop: {answer:?}"),
+                _ = opens.attempted.notified() => {}
+            }
+            let stopped_at = tokio::time::Instant::now();
+            let drain = Drain::default();
+            drain.set_runner(&hosted.runner);
+            let _settle = drain.on_draining(Notice {
+                reason: reason.clone(),
+                deadline: std::time::SystemTime::now() + Duration::from_secs(20),
+                accepting: true,
+            });
+            let answer = execute.await.unwrap();
+            assert_eq!(answer["result"]["code"], "call_not_run", "{answer}");
+            assert!(answer["result"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("did not run"));
+            assert_eq!(tokio::time::Instant::now(), stopped_at);
+            if keyed {
+                let record = hosted.record("msg_1/stopped-module").unwrap();
+                assert_eq!(record.state, CallState::Done);
+                assert_eq!(record.outcome.as_ref(), Some(&answer["result"]));
+            }
+            *opens.always.lock().unwrap() = None;
+            tokio::time::advance(Duration::from_secs(10)).await;
+            assert_eq!(hosted.runs("bash"), 0);
+            tokio::time::resume();
+        }
+    }
 }
 
 #[tokio::test]

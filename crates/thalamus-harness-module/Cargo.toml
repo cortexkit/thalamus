@@ -126,6 +126,10 @@ jsonschema = { version = "=0.58.6", default-features = false }
 # zone is accepted the same on every platform the module runs on.
 jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
+# sha2 0.10 uses an Apple chip's own SHA-256 instructions only with this feature.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 

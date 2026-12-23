@@ -366,23 +366,17 @@ async fn daemon_upgrade_recovers_an_old_route_error_polled_after_the_clear() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refused_module_reloading_on_an_open_route_retries_once_under_the_same_key() {
-    for (errors, expected) in [
-        (vec![reloading()], "completed"),
-        (vec![reloading(); 2], "provider_error"),
-    ] {
+async fn refused_module_reloading_on_an_open_route_is_sent_again_under_the_same_key() {
+    for refusals in [1, 3] {
         let rig = CallRig::new(ExecutionMode::Mutating, false).await;
         let waiter = rig.start(true).await;
         let routes = rig.dispatch_routes();
-        rig.errors(errors);
-        rig.release();
+        rig.errors(vec![reloading(); refusals]);
+        rig.gate.add_permits(refusals + 1);
         let result = answer(waiter).await;
-        assert_eq!(result["outcome"], expected, "{result}");
-        if expected == "provider_error" {
-            assert_eq!(result["code"], "module_reloading", "{result}");
-        }
-        assert_eq!(rig.sent_keys(), [KEY, KEY]);
-        assert_eq!(rig.dispatch_routes(), routes + 1);
+        assert_eq!(result["outcome"], "completed", "{result}");
+        assert_eq!(rig.sent_keys(), vec![KEY; refusals + 1]);
+        assert_eq!(rig.dispatch_routes(), routes + refusals);
         assert_eq!(rig.record().dispatches, 1);
     }
 }

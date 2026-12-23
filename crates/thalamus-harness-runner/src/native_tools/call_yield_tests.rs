@@ -379,6 +379,7 @@ impl Rig {
                     log: Some(log),
                     late_ready: None,
                     kept_restart: None,
+                    dispatch: None,
                     cut: result_intake::CutSettings {
                         cut,
                         ..result_intake::CutSettings::shared()

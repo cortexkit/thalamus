@@ -100,6 +100,15 @@ impl Outcome {
     fn unavailable() -> Self {
         Self::unavailable_for("daemon")
     }
+
+    /// The answer of a call that a restart or a stop kept from being sent: it never ran.
+    pub(crate) fn cut_by_restart() -> Self {
+        Self::ProviderError {
+            code: "call_not_run".into(),
+            message: "A restart cut the step that asked for this call before it was sent, so it did not run and is safe to repeat.".into(),
+            detail: Value::Null,
+        }
+    }
 }
 
 /// What a catalog failure's log line says about an outcome: its kind, its code where it
@@ -107,11 +116,6 @@ impl Outcome {
 /// cause the route recorded, when that is a short identifier. Never a provider's
 /// message or the rest of its detail, which can carry anything the provider put there.
 fn logged_outcome(outcome: &Outcome) -> String {
-    let identifier = |value: &str| {
-        !value.is_empty()
-            && value.len() <= 40
-            && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-    };
     match outcome {
         Outcome::Completed { .. } => "completed".into(),
         Outcome::ProviderUnavailable { provider, .. } => {
@@ -129,6 +133,14 @@ fn logged_outcome(outcome: &Outcome) -> String {
         Outcome::UpgradeCutoff => "upgrade_cutoff".into(),
         Outcome::SessionScopeMissing => "session_scope_missing".into(),
     }
+}
+
+/// Whether `value` is a short name, such as a code, that can go into a log line. Free text
+/// that a provider wrote is not.
+fn identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 40
+        && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 /// serde's message for a catalog answer that didn't decode, with each double-quoted
@@ -239,6 +251,9 @@ pub trait Route: Send + Sync {
 pub struct ToolFailure {
     pub outcome: Outcome,
     pub provider_refusal: bool,
+    /// The route was closed before the request was written to it, so the provider can't have
+    /// got the call. Set only on proof: a request lost after it was written may have run.
+    pub unsent: bool,
 }
 
 impl From<Outcome> for ToolFailure {
@@ -246,6 +261,7 @@ impl From<Outcome> for ToolFailure {
         Self {
             outcome,
             provider_refusal: false,
+            unsent: false,
         }
     }
 }
@@ -590,9 +606,11 @@ impl SubcProvider {
         result
     }
 }
+mod provider_wait;
 pub(crate) mod result_intake;
 pub mod subc_route;
 pub mod tool_routes;
+use provider_wait::{ProviderWait, WaitEnd};
 pub use result_intake::{claude_code_failed_results, HostFailedResults, Intake};
 use result_intake::{Format, Policy, TerminalReply};
 
@@ -886,6 +904,9 @@ pub(crate) struct CallIdentity<'a> {
     /// recovery (`head_tools`), so the lane doesn't wait on the call's custody entry
     /// itself. `None` when the caller keeps no record that recovery could take up.
     pub kept_restart: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    /// The call's place among the calls a shutdown waits for. It ends the wait of a call
+    /// that hasn't been sent as soon as the module or the call's host starts to stop.
+    pub dispatch: Option<&'a crate::runner::shutdown_tools::Dispatch>,
     /// How the runner's cut applies to this call's answer on its session's host.
     pub cut: result_intake::CutSettings,
 }
@@ -3520,33 +3541,6 @@ impl OwnerLane {
             },
         )
     }
-    async fn execution_route(&self, session: SessionHandle) -> Result<Arc<dyn Route>, Outcome> {
-        let mut backoff = Duration::from_secs(1);
-        loop {
-            match self.open_route(session.clone()).await {
-                Ok(open) => {
-                    self.away.answered(&session.native_id.0, &self.module_id);
-                    return Ok(open.route);
-                }
-                Err(error) => {
-                    if !error.refusal.as_ref().is_some_and(|refusal| refusal.away()) {
-                        self.away.answered(&session.native_id.0, &self.module_id);
-                        return Err(error.outcome);
-                    }
-                    if !self.away.waits(&session.native_id.0, &self.module_id) {
-                        return Err(error.outcome);
-                    }
-                    // These refusals only concern opening the route, not a tool request.
-                    let remaining = self.away.remaining(&session.native_id.0, &self.module_id);
-                    tokio::time::sleep(backoff.min(remaining)).await;
-                    if !self.away.waits(&session.native_id.0, &self.module_id) {
-                        return Err(error.outcome);
-                    }
-                    backoff = (backoff * 2).min(Duration::from_secs(5));
-                }
-            }
-        }
-    }
     /// The lane's route to this module, opened on demand and reused across tool calls.
     async fn open_route(&self, session: SessionHandle) -> Result<SlotRoute, RouteOpenError> {
         let mut slot = self.route.lock().await;
@@ -3734,18 +3728,34 @@ impl OwnerLane {
         // `biased`: a cancel that has already arrived wins over a route or a reply that is
         // ready at the same moment, so a cancelled call never reaches its provider.
         let target: NoticeTarget = runner.into();
+        let budget = Duration::from_millis(Self::deadline(tool, &args));
+        let mut wait = ProviderWait::new(&self.module_id);
+        let federated = wait.federated;
+        let asked = tokio::time::Instant::now();
         let route = tokio::select! {
             biased;
             _ = &mut cancelled => Err(Outcome::Cancelled),
             route = async {
-                if let Some(upgrade) = identity.upgrade {
-                    if !upgrade.ready().await {
-                        return Err(Outcome::Cancelled);
+                let opening = async {
+                    if let Some(upgrade) = identity.upgrade {
+                        if !upgrade.ready().await {
+                            return Err(Outcome::Cancelled);
+                        }
                     }
+                    self.execution_route(&session, &mut wait).await
+                };
+                if federated {
+                    return opening.await;
                 }
-                self.execution_route(session.clone()).await
+                // Nobody reads the call's answer after its own deadline.
+                tokio::time::timeout_at(asked + budget, opening)
+                    .await
+                    .unwrap_or_else(|_| Err(Outcome::unavailable_for(&self.module_id)))
             } => route,
+            // Last, so a route that is ready now is still used.
+            _ = provider_wait::sends_end(&identity, federated) => Err(Outcome::cut_by_restart()),
         };
+        wait.log(&self.module_id, name, asked.elapsed(), WaitEnd::of(&route));
         let mut route = match route {
             Ok(route) => route,
             Err(outcome) => return outcome.into(),
@@ -3764,7 +3774,6 @@ impl OwnerLane {
             Outcome::Cancelled.into()
         } else {
             let pin = tool.schema_pin().encode().expect("validated frozen pin");
-            let budget = Duration::from_millis(Self::deadline(tool, &args));
             let deadline = tokio::time::Instant::now() + budget;
             let mut policy = Policy::with(
                 Format::at_dispatch(route.as_ref(), tool.result_format.as_ref()),
@@ -3795,7 +3804,10 @@ impl OwnerLane {
                     }
                 }
             }
-            let mut retried = false;
+            // When the call was first refused without being forwarded, and when it was last
+            // sent again.
+            let mut refused_at = None;
+            let mut resent_at = None;
             let ToolReply {
                 result,
                 stopped,
@@ -3812,18 +3824,30 @@ impl OwnerLane {
                         &mut cancelled,
                     )
                     .await;
-                if reply.stopped
-                    || !matches!(&reply.result, Err(ToolFailure { outcome: Outcome::ProviderError { code, .. }, provider_refusal }) if code == "module_reloading" && (!policy.cut || !provider_refusal))
-                {
-                    break reply;
-                }
-                // The daemon refused before forwarding the request. Only that refusal
-                // permits another sending under the original key.
+                // Only proof that the provider never got the call permits another sending
+                // under the original key: the route was closed before the request was
+                // written, or the daemon refused the request before forwarding it.
+                let (refusal, proved) = match &reply.result {
+                    _ if reply.stopped => break reply,
+                    Err(failure) if failure.unsent && !federated => {
+                        (RouteRefusal::closed_route(), true)
+                    }
+                    Err(ToolFailure {
+                        outcome: Outcome::ProviderError { code, .. },
+                        provider_refusal,
+                        ..
+                    }) if code == "module_reloading" && (!policy.cut || !provider_refusal) => {
+                        (RouteRefusal::reloading(), !provider_refusal && !federated)
+                    }
+                    _ => break reply,
+                };
                 let original = reply;
-                if retried {
+                let resent = resent_at.is_some();
+                if resent && !proved {
                     self.forget_route(&route).await;
                     break original;
                 }
+                let refused = *refused_at.get_or_insert_with(tokio::time::Instant::now);
                 let reopened = async {
                     self.forget_route(&route).await;
                     if let Some(upgrade) = identity.upgrade {
@@ -3831,12 +3855,26 @@ impl OwnerLane {
                             return None;
                         }
                     }
-                    Some(self.execution_route(session.clone()).await)
+                    // The old route can have ended with the provider's old process while the
+                    // new one is already up, so ask for a new route at once the first time.
+                    if resent {
+                        if !self.pause_for_provider(&session, &mut wait, refusal).await {
+                            return None;
+                        }
+                    } else {
+                        wait.note(refusal);
+                    }
+                    Some(self.execution_route(&session, &mut wait).await)
                 };
                 let reopened = tokio::select! {
                     biased;
                     _ = &mut cancelled => Some(Err(Outcome::Cancelled)),
                     reopened = tokio::time::timeout_at(deadline, reopened) => reopened.ok().flatten(),
+                    _ = provider_wait::sends_end(&identity, federated) => Some(Err(Outcome::cut_by_restart())),
+                };
+                let ended = match &reopened {
+                    Some(Err(outcome)) => WaitEnd::of::<()>(&Err(outcome.clone())),
+                    _ => WaitEnd::Unavailable,
                 };
                 match reopened {
                     Some(Ok(open)) if tokio::time::Instant::now() < deadline => {
@@ -3847,12 +3885,23 @@ impl OwnerLane {
                         }
                         policy.format = format;
                         route = open;
-                        retried = true;
+                        resent_at = Some(tokio::time::Instant::now());
                     }
-                    Some(Err(outcome)) => return outcome.into(),
-                    _ => break original,
+                    other => {
+                        wait.log(&self.module_id, name, refused.elapsed(), ended);
+                        // Logged, so not once more below.
+                        refused_at = None;
+                        match other {
+                            Some(Err(outcome)) => return outcome.into(),
+                            _ => break original,
+                        }
+                    }
                 }
             };
+            // One line for all the refusals of a call that did get through.
+            if let (Some(refused), Some(resent)) = (refused_at, resent_at) {
+                wait.log(&self.module_id, name, resent - refused, WaitEnd::Sent);
+            }
             match result {
                 Ok(result) => {
                     let decoded = match policy.validate(&result) {
@@ -3941,6 +3990,7 @@ impl OwnerLane {
                 Err(ToolFailure {
                     mut outcome,
                     provider_refusal,
+                    ..
                 }) => {
                     if let Some((choice, pure)) = routed {
                         // Check the reply itself: a lost read's refusal is synthesized below.
@@ -4118,5 +4168,7 @@ mod call_yield_tests;
 mod custody_tests;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod held_tests;
+#[cfg(test)]
+mod provider_wait_tests;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod tests;

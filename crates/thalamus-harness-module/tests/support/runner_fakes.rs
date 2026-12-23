@@ -741,6 +741,7 @@ impl Route for FakeRoute {
             return Err(ToolFailure {
                 outcome,
                 provider_refusal: true,
+                unsent: false,
             });
         }
         self.request_tool(body, timeout)

@@ -761,6 +761,7 @@ impl HeadTools {
                         upgrade: Some(&runner.daemon_upgrade),
                         late_ready: Some(late_ready),
                         kept_restart: None,
+                        dispatch: Some(&dispatch_guard),
                         cut: runner.cut_settings(&reference),
                     },
                     args,

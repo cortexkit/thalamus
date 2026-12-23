@@ -440,6 +440,41 @@ Each daemon tool route uses its own connection. If the daemon ends a route, the
 runner closes its connection once the last in-flight call settles, even if the
 session still holds a reference to the ended route.
 
+### A tool call while its provider is away
+
+A call that comes while its provider restarts waits for it, and then runs once, under its own
+key and schema pin. The model sees only a slower call. This holds for a call the provider
+certainly never got:
+
+- its route couldn't be opened, because the daemon refused it with a retryable code, didn't
+  answer in time or couldn't be reached;
+- the session's route had closed before the request was written to it;
+- the daemon refused the request before forwarding it (`module_reloading`).
+
+A request that may have been forwarded is never sent again. If its answer is lost, the call
+ends `outcome_unknown`, or takes the result its provider kept.
+
+The runner asks again after 1, 2, 4 and then every 5 seconds. It gives up at the first of
+these limits:
+
+| The daemon's refusal | The call waits |
+| --- | --- |
+| `expected_back: true` (also a stop for an update), or no verdict | until 240 seconds after the session's first refusal by that provider that no answer followed |
+| `expected_back: false`, and the state is not `disabled` or `failed` | 60 seconds from the call's first such refusal. The daemon also says this of a module it is moving |
+| `expected_back: false` with state `disabled` or `failed`, or reason `role_not_provided` | not at all |
+| any code that isn't retryable, such as `unknown_module` | not at all |
+
+The wait also ends at the call's own reply deadline. A call that wasn't sent by then fails
+with `provider_unavailable`. A stop of the call ends the wait at once as `cancelled`. When the
+module or the call's host starts to stop, the call ends at once as `call_not_run`, which says
+that it did not run and is safe to repeat. A call on another computer (a `fed:` provider)
+waits only while the daemon expects the provider back, and has no such end at its deadline.
+
+A call that waited longer than a second, or failed as unavailable without being sent, leaves
+the log line `a tool call's wait for its provider ended` with the provider, the tool, the
+milliseconds waited, how it ended, and the code, state, `expected_back` and reason of the
+last refusal.
+
 ### Plan changes (`session_change`)
 
 The owner changes a session's plan with `session.refresh {plan, policy, generation}`.

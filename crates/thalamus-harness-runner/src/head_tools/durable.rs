@@ -219,11 +219,7 @@ fn sent_before_restore() -> Value {
 
 /// The answer of a new call of a step a restart cut: it is never sent, so it never ran.
 pub(super) fn cut_by_restart() -> Value {
-    json!({"result": Outcome::ProviderError {
-        code: "call_not_run".into(),
-        message: "A restart cut the step that asked for this call before it was sent, so it did not run and is safe to repeat.".into(),
-        detail: Value::Null,
-    }})
+    json!({"result": Outcome::cut_by_restart()})
 }
 
 /// What a call's record answers, or `None` while the call is still out.
@@ -1057,6 +1053,7 @@ impl HeadTools {
                     upgrade: Some(&runner.daemon_upgrade),
                     late_ready: Some(late_ready),
                     kept_restart: Some(&kept_restart),
+                    dispatch: Some(&sent.dispatch),
                     cut: sent.cut_settings(&runner),
                 };
                 match &sent.remote {

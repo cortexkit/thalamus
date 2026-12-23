@@ -67,6 +67,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(path) => module_secrets_fixture::Vault::load(path)?,
         None => module_secrets_fixture::Vault::default(),
     };
+    // A test holds a restarted provider here, between its start and its registration.
+    if let Some(hold) = std::env::var_os("FIXTURE_HOLD").map(PathBuf::from) {
+        while hold.exists() {
+            std::fs::write(hold.with_extension("held"), b"")?;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
     let hello = json!({"manifest":manifest,"protocol_ver":2,"launch_nonce":nonce.value()});
     write_frame(
         &mut stream,

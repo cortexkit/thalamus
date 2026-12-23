@@ -401,10 +401,12 @@ impl Route for Transport {
         self.closed.load(Ordering::Acquire)
     }
     async fn request(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
-        self.request_body(body, budget, false, &mut false).await
+        self.request_body(body, budget, false, &mut Failure::default())
+            .await
     }
     async fn request_tool(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
-        self.request_body(body, budget, true, &mut false).await
+        self.request_body(body, budget, true, &mut Failure::default())
+            .await
     }
     fn declares_tool_result_v1(&self) -> bool {
         self.tool_result_v1
@@ -414,12 +416,13 @@ impl Route for Transport {
         body: Value,
         budget: Duration,
     ) -> Result<Value, super::ToolFailure> {
-        let mut provider_refusal = false;
-        self.request_body(body, budget, true, &mut provider_refusal)
+        let mut failure = Failure::default();
+        self.request_body(body, budget, true, &mut failure)
             .await
             .map_err(|outcome| super::ToolFailure {
                 outcome,
-                provider_refusal,
+                provider_refusal: failure.provider_refusal,
+                unsent: failure.unsent,
             })
     }
     async fn close(&self) {
@@ -432,15 +435,37 @@ impl Route for Transport {
     }
 }
 
+/// What a failed request's outcome alone doesn't say about it.
+#[derive(Default)]
+struct Failure {
+    provider_refusal: bool,
+    /// The route was gone before the request was written ([`route_was_gone`]).
+    unsent: bool,
+}
+
+/// Whether `error` proves that a request was never written because its route had already
+/// ended. The SDK reports a request the writer took, and whose reply was then lost, as an
+/// unknown outcome instead. A request refused for itself, such as one too large to send, is
+/// unsent too, but a new route would refuse it again, so it doesn't count here.
+fn route_was_gone(error: &subc_client_rs::CallError, closed: bool) -> bool {
+    match error {
+        subc_client_rs::CallError::StaleRouteHandle(_) => true,
+        error => {
+            error.never_forwarded() == Some(true) && (closed || error.close_reason().is_some())
+        }
+    }
+}
+
 impl Transport {
     async fn request_body(
         &self,
         body: Value,
         budget: Duration,
         tool: bool,
-        provider_refusal: &mut bool,
+        failure: &mut Failure,
     ) -> Result<Value, Outcome> {
         if self.is_closed() {
+            failure.unsent = true;
             return Err(Outcome::unavailable_for(&self.module_id));
         }
         let _in_flight = InFlight::start(self);
@@ -489,9 +514,10 @@ impl Transport {
         }
         let bytes = result
             .map_err(|error| {
-                *provider_refusal = matches!(&error, subc_client_rs::CallError::Module(_))
+                failure.provider_refusal = matches!(&error, subc_client_rs::CallError::Module(_))
                     && error.route_open_refusal().is_none()
                     && error.never_forwarded() != Some(true);
+                failure.unsent = route_was_gone(&error, self.is_closed());
                 call_failure(error)
             })
             .map_err(|outcome| match outcome {
@@ -575,14 +601,19 @@ pub(super) async fn open(
 ) -> Result<OpenedRoute, super::RouteOpenError> {
     let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
     let bind = bind.ok_or_else(|| Outcome::unavailable_for(module_id))?;
-    let result = timeout(Duration::from_millis(DISCOVERY_MS), async {
+    let open_by = tokio::time::Instant::now() + Duration::from_millis(DISCOVERY_MS);
+    let result = tokio::time::timeout_at(open_by, async {
         let consumer = Arc::new(
             subc_client_rs::SubcConsumer::connect(connection, Default::default())
                 .await
                 .map_err(|_| Outcome::unavailable_for(module_id))?,
         );
         let mut options = subc_client_rs::CallOptions {
-            timeout: Duration::from_millis(DISCOVERY_MS),
+            // Shorter than the whole attempt, so that an open the SDK keeps retrying ends
+            // with the daemon's last refusal rather than with this attempt's own timeout.
+            timeout: open_by
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(REFUSAL_MARGIN),
             role_versions: Some(std::collections::BTreeMap::from([(
                 "tool-provider".into(),
                 "v1".into(),
@@ -614,7 +645,35 @@ pub(super) async fn open(
     })
     .await
     .unwrap_or_else(|_| Err(Outcome::unavailable_for(module_id)));
-    result.map_err(|outcome| open_failure(module_id, outcome))
+    result.map_err(|outcome| {
+        waited_out(module_id, &outcome).unwrap_or_else(|| open_failure(module_id, outcome))
+    })
+}
+
+/// The time an open attempt keeps back for the SDK to report why its retries failed.
+const REFUSAL_MARGIN: Duration = Duration::from_millis(500);
+
+/// A refusal the SDK retried until the attempt's time was up. Callers have always seen such
+/// an attempt as a daemon that didn't answer in time, with no code, and still do. The
+/// daemon's last refusal goes into the detail, for the log line of a call that waited.
+fn waited_out(module_id: &str, outcome: &Outcome) -> Option<super::RouteOpenError> {
+    let Outcome::ProviderError { code, detail, .. } = outcome else {
+        return None;
+    };
+    if !subc_protocol::error_codes::is_retryable_route_open(code)
+        || detail["expected_back"] == Value::Bool(false)
+    {
+        return None;
+    }
+    let mut detail = detail.as_object().cloned().unwrap_or_default();
+    detail.insert("code".into(), json!(code));
+    Some(super::RouteOpenError {
+        outcome: Outcome::unavailable_for(module_id),
+        refusal: Some(Box::new(super::RouteRefusal {
+            code: None,
+            detail: Value::Object(detail),
+        })),
+    })
 }
 
 fn open_failure(module_id: &str, outcome: Outcome) -> super::RouteOpenError {
@@ -711,6 +770,37 @@ mod open_failure_tests {
             assert_eq!(refusal.code.as_deref(), Some("target_unavailable"));
             assert_eq!(refusal.detail, detail);
             assert_eq!(refusal.away(), expected_back);
+        }
+    }
+
+    #[test]
+    fn an_open_retried_until_its_time_was_up_keeps_the_last_refusal_only_as_detail() {
+        let refused = |code: &str, detail: Value| Outcome::ProviderError {
+            code: code.into(),
+            message: "not connected".into(),
+            detail,
+        };
+        let failure = waited_out(
+            "aft",
+            &refused(
+                "target_unavailable",
+                json!({"expected_back":true,"state":"starting"}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(failure.outcome, Outcome::unavailable_for("aft"));
+        let refusal = failure.refusal.unwrap();
+        assert!(refusal.code.is_none() && refusal.away());
+        assert_eq!(
+            refusal.detail,
+            json!({"code":"target_unavailable","expected_back":true,"state":"starting"})
+        );
+        // The SDK returns these at once, so they stay the daemon's own refusals.
+        for outcome in [
+            refused("target_unavailable", json!({"expected_back":false})),
+            refused("unknown_module", Value::Null),
+        ] {
+            assert!(waited_out("aft", &outcome).is_none());
         }
     }
 
