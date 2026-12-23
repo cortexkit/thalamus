@@ -129,6 +129,109 @@ async fn retiring_a_session_erases_its_pending_plan_record() {
     );
 }
 
+/// Two chats with a plan, of which the first is deleted. The second one's first message lies
+/// on a history line that has been replaced, as an undo leaves it.
+async fn chat_with_a_replaced_line() -> (Fixture, String, SessionRecord) {
+    let f = fixture();
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "system text".into());
+    let mut deleted = owner();
+    deleted.identity.session = "deleted-before".into();
+    for binding in [&deleted, &owner()] {
+        let mut first = send("hello", "first");
+        first["plan"] = worker_plan();
+        f.call(binding, "session.send", first).await.unwrap();
+        f.handover_finished(&binding.session_ref().unwrap()).await;
+    }
+    // The first deletion in a store installs the fences that every later one runs under.
+    let other = deleted.session_ref().unwrap();
+    let mut session = f.runner.session(&other).unwrap().unwrap();
+    f.runner.retire(&other, &mut session, 1_000).unwrap();
+
+    let reference = owner().session_ref().unwrap();
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    session.lineage_generation += 1;
+    session.lineage = crate::runner::lineage::lineage_id(&reference, session.lineage_generation);
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, 1_000))
+        .unwrap();
+    (f, reference, session)
+}
+
+/// Open a copy of the store with its removal journal, as a restart does, and say whether the
+/// chat is deleted there and another removal is accepted.
+fn deleted_after_reopening(f: &Fixture, reference: &str) -> (bool, bool) {
+    let copy = tempfile::tempdir().unwrap();
+    let descriptor = |folder: &std::path::Path| -> cortexkit_store::StorageDescriptor {
+        let ack = crate::tests::ack(&folder.join("store.db"));
+        serde_json::from_value(ack.storage.unwrap()).unwrap()
+    };
+    let journal = |folder| cortexkit_store::RemovalJournal::path(&descriptor(folder)).unwrap();
+    rusqlite::Connection::open(f._dir.path().join("store.db"))
+        .unwrap()
+        .execute(
+            "VACUUM INTO ?1",
+            [copy.path().join("store.db").to_str().unwrap()],
+        )
+        .unwrap();
+    std::fs::create_dir_all(journal(copy.path()).parent().unwrap()).unwrap();
+    std::fs::copy(journal(f._dir.path()), journal(copy.path())).unwrap();
+    let descriptor = descriptor(copy.path());
+    let reopened = crate::removals::open(&descriptor).unwrap();
+    let expired = reopened
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT json_extract(record,'$.expired_at') IS NOT NULL
+                 FROM harness_runner_session WHERE session_ref=?1",
+                [reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    let accepts = reopened
+        .remove(
+            crate::removals::HEAD_BACKUP_STREAM,
+            ["stream".to_owned()],
+            |_, _| Ok(()),
+        )
+        .is_ok();
+    (expired, accepts)
+}
+
+#[tokio::test]
+async fn a_chat_with_a_replaced_line_is_deleted_after_another_chat() {
+    let (f, reference, mut session) = chat_with_a_replaced_line().await;
+    let deleted = f.runner.retire(&reference, &mut session, 2_000);
+    assert_eq!(deleted_after_reopening(&f, &reference), (true, true));
+    deleted.unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(session.expired_at, Some(2_000));
+}
+
+#[tokio::test]
+async fn reopening_finishes_the_journaled_deletion_of_a_chat_with_a_replaced_line() {
+    let (f, reference, session) = chat_with_a_replaced_line().await;
+    let ids = [
+        reference.clone(),
+        session.lineage.clone(),
+        "2000".into(),
+        "expired".into(),
+    ];
+    let failed = f
+        .store
+        .remove(crate::removals::RUNNER_SESSION, ids, |_, _| {
+            Err::<(), _>(rusqlite::Error::InvalidQuery)
+        });
+    assert!(failed.is_err());
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(session.expired_at, None, "the erase was rolled back");
+    assert_eq!(deleted_after_reopening(&f, &reference), (true, true));
+}
+
 #[tokio::test]
 async fn retiring_a_session_erases_its_delivery_receipts() {
     use thalamus_harness::ledger::{Receipt, ReceiptState, Timestamp};

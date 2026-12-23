@@ -63,8 +63,12 @@ fn record(tx: &Tx<'_>, id: &str, shared: &mut Shared) -> rusqlite::Result<()> {
     let kind = format!("send_state.{sender}");
     // Retirement erases sequence positions but keeps scrubbed send identities. A
     // late receipt for that lineage must not recreate a position starting at one.
+    // An undo leaves earlier sends on the lineage it replaced, which has no tombstone of
+    // its own, so a retired session gets no notice for any of its sends. Writing one would
+    // hit the retired session's write fence and roll the whole erase back.
     let retired: bool = tx.tx.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2)",
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2)
+             OR EXISTS(SELECT 1 FROM runner_retention WHERE session=?1 AND retired=1)",
     )?.query_row(
         params![tx.session_ref, send.lineage],
         |r| r.get(0),
