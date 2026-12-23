@@ -127,6 +127,7 @@ class ReleaseAssets(unittest.TestCase):
     def setUpClass(cls):
         cls.revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=assets.ROOT, text=True).strip()
         cls.stores = json.loads(assets.git_bytes("show", f"{cls.revision}:{assets.STORES}"))
+        cls.formats = json.loads(assets.git_bytes("show", f"{cls.revision}:{assets.FORMATS}"))
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -237,7 +238,8 @@ print({reported!r})
         with patch.dict(os.environ, {"THALAMUS_REQUIRES_CORE": ""}):
             self.assemble()
         self.assertEqual(json.loads((self.output / "release-manifest.json").read_text()),
-                         {"binaries": {BINARY: {"reports": self.revision}}, "stores": self.stores})
+                         {"binaries": {BINARY: {"reports": self.revision}}, "stores": self.stores,
+                          "formats": self.formats})
         self.assertEqual(sorted(path.name for path in self.output.glob("*.zip")),
                          sorted(f"{BINARY}-{target}.zip" for target in UNIX_TARGETS))
 
@@ -260,7 +262,7 @@ print({reported!r})
             self.assemble(publish_windows=True)
         self.assertEqual(json.loads((self.output / "release-manifest.json").read_text()),
                          {"binaries": {BINARY: {"reports": self.revision}}, "requires_core": "1.2.3",
-                          "stores": self.stores})
+                          "stores": self.stores, "formats": self.formats})
         self.assertEqual(len(list(self.output.glob("*.zip"))), 5)
         for target in WINDOWS_TARGETS:
             with ZipFile(self.output / f"{BINARY}-{target}.zip") as archive:

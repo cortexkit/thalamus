@@ -110,6 +110,21 @@ fn the_release_names_the_databases_with_their_schema_numbers() {
     );
 }
 
+/// The release manifest also names the newest sealed session format this program reads. The
+/// library writes the lowest one that the files on a computer need into `format-floor.json`,
+/// and the installer's undo refuses a release that doesn't name at least that.
+#[test]
+fn the_release_names_the_sealed_session_format_it_reads() {
+    use thalamus_harness_archive::{SESSIONS_FORMAT, SESSIONS_FORMAT_NAME};
+    let named: serde_json::Value =
+        serde_json::from_str(include_str!("../../../scripts/release/formats.json")).unwrap();
+    assert_eq!(
+        named,
+        serde_json::json!({ SESSIONS_FORMAT_NAME: SESSIONS_FORMAT }),
+        "raise the number in scripts/release/formats.json"
+    );
+}
+
 /// The schema a full start gives a store, as `(type, name, sql)` of every object the
 /// module's migrations create, sorted.
 pub(crate) fn started_schema(path: &Path) -> Vec<(String, String, String)> {

@@ -52,9 +52,10 @@ REQUIRED_HOST_FILES = {
     f"{CLAUDE}/.claude-plugin/plugin.json", f"{CLAUDE}/hooks/hooks.json",
 }
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+STORES = "scripts/release/stores.json"
+FORMATS = "scripts/release/formats.json"
 # The documentation site takes each module's page from its newest release, under this
 # asset name, with a SHA-256 sidecar like the archives.
-STORES = "scripts/release/stores.json"
 MODULE_PAGE = "docs/module/thalamus-harness.md"
 MODULE_PAGE_ASSET = "module-thalamus-harness.md"
 
@@ -256,6 +257,8 @@ def assemble(args):
         # `ck upgrade` copies the databases named here before it replaces the program, so
         # that an undo can put back what the older program can open.
         "stores": json.loads(git_bytes("show", f"{args.revision}:{STORES}")),
+        # Before an undo, `ck upgrade` compares these with what the files on the computer need.
+        "formats": json.loads(git_bytes("show", f"{args.revision}:{FORMATS}")),
     }
     if floor:
         manifest["requires_core"] = floor
