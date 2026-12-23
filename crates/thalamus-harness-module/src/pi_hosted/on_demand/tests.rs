@@ -13,6 +13,9 @@ use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 
 const WAIT: Duration = Duration::from_secs(20);
+/// How long a launch here may take to attach. No test waits this out, and a busy build
+/// machine needs more than the shipped ten seconds.
+const ATTACH_UNHURRIED: Duration = Duration::from_secs(60);
 const PI: &str = r#"#!/bin/sh
 printf '%s\n' "$THALAMUS_HEAD_LAUNCH" "$THALAMUS_MANAGED_HEAD" "$PI_CODING_AGENT_DIR" "$PWD" "$@" > "$PWD/pi-$$"
 while IFS= read -r line; do
@@ -371,7 +374,7 @@ async fn until<T>(mut observe: impl FnMut() -> Option<T>) -> T {
 
 #[tokio::test]
 async fn pi_session_startup_and_reservations_fence_competing_launches() {
-    let rig = Rig::new(false, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(false, ATTACH_UNHURRIED);
     let first = rig.supervisor.start(rig.request("alpha"), || 1);
     tokio::pin!(first);
     assert!(futures_util::poll!(&mut first).is_pending());
@@ -447,7 +450,7 @@ async fn pi_session_startup_and_reservations_fence_competing_launches() {
 
 #[tokio::test]
 async fn pi_session_room_parks_oldest_idle_and_stops_its_holder() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let (older, a, a_id) = rig.real_session("alpha", true, 1_000_000).await;
     let (_, b, b_id) = rig.real_session("beta", true, 1_000_500).await;
     let a = rig.active(a, &a_id, 2).await;
@@ -481,7 +484,7 @@ async fn pi_session_room_parks_oldest_idle_and_stops_its_holder() {
 
 #[tokio::test]
 async fn pi_session_room_after_a_lower_limit_keeps_busy_holders() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let (_, a, a_id) = rig.real_session("alpha", false, 1_000_000).await;
     let (_, b, b_id) = rig.real_session("beta", false, 1_000_500).await;
     let (_, c, c_id) = rig.real_session("gamma", true, 1_001_000).await;
@@ -511,7 +514,7 @@ async fn pi_session_room_after_a_lower_limit_keeps_busy_holders() {
 
 #[tokio::test]
 async fn pi_session_room_uses_the_session_guard_when_a_send_wins() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let (binding, request, id) = rig.real_session("alpha", true, 1_000_000).await;
     let a = rig.active(request, &id, 1).await;
     let (_, a_pid, token) = rig.process(&a).await;
@@ -556,7 +559,7 @@ async fn pi_session_room_uses_the_session_guard_when_a_send_wins() {
 
 #[tokio::test]
 async fn pi_session_room_uses_the_session_guard_when_parking_wins() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let (binding, request, id) = rig.real_session("alpha", true, 1_000_000).await;
     let a = rig.active(request, &id, 1).await;
     let (_, a_pid, _) = rig.process(&a).await;
@@ -592,7 +595,7 @@ async fn pi_session_room_uses_the_session_guard_when_parking_wins() {
 
 #[tokio::test]
 async fn pi_session_room_excludes_a_failed_park_and_keeps_it_counted() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let (_, request, id) = rig.real_session("alpha", true, 1_000_000).await;
     let a = rig.active(request, &id, 1).await;
     let (_, a_pid, _) = rig.process(&a).await;
@@ -649,7 +652,7 @@ async fn pi_session_timeout_and_rpc_failure_stop_uncommitted_holders() {
 
 #[tokio::test]
 async fn pi_session_abandon_and_late_open_only_affect_their_generation() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let first = rig.pending(rig.request("same"), 1).await;
     let old = first.generation().clone();
     let (_, old_pid, old_token) = rig.process(&old).await;
@@ -694,7 +697,7 @@ async fn pi_session_abandon_and_late_open_only_affect_their_generation() {
 
 #[tokio::test]
 async fn pi_session_refused_first_open_stops_only_a_proven_holder() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let pending = rig.pending(rig.request("alpha"), 1).await;
     let a = pending.generation();
     let (mut recorded, pid, token) = rig.process(a).await;
@@ -726,7 +729,7 @@ async fn pi_session_refused_first_open_stops_only_a_proven_holder() {
 
 #[tokio::test]
 async fn pi_session_a_ready_but_uncommitted_launch_is_not_a_room_victim() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let (_, request, id) = rig.real_session("alpha", true, 1_000_000).await;
     let pending = rig.pending(request, 1).await;
     let a = pending.generation();
@@ -748,7 +751,7 @@ async fn pi_session_a_ready_but_uncommitted_launch_is_not_a_room_victim() {
 
 #[tokio::test]
 async fn pi_session_a_second_launch_accepts_only_the_google_vault_placeholder() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let first = rig.pending(rig.request("first"), 2).await;
     rig.process(first.generation()).await;
 
@@ -785,7 +788,7 @@ async fn pi_session_a_second_launch_accepts_only_the_google_vault_placeholder() 
 
 #[tokio::test]
 async fn pi_session_same_key_relaunch_keeps_only_its_replacement_secret() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let first = rig.pending(rig.request("same"), 1).await;
     let generation = first.generation().clone();
     rig.process(&generation).await;
@@ -813,7 +816,7 @@ async fn pi_session_same_key_relaunch_keeps_only_its_replacement_secret() {
 
 #[tokio::test]
 async fn pi_session_churn_does_not_accumulate_holder_secrets() {
-    let rig = Rig::new(true, SESSION_ATTACH_WITHIN);
+    let rig = Rig::new(true, ATTACH_UNHURRIED);
     let max = 2;
     let mut names = Vec::new();
     let mut live = Vec::new();

@@ -342,11 +342,9 @@ impl SessionRig {
         settings.endpoint = Some(Arc::downgrade(&fixture.endpoint));
         configure(&mut settings);
         let (halt, halted) = watch::channel(Halt::Run);
-        let supervisor = Arc::new(Supervisor::new(
-            Arc::new(settings),
-            Arc::downgrade(&runner),
-            halted,
-        ));
+        let mut supervisor = Supervisor::new(Arc::new(settings), Arc::downgrade(&runner), halted);
+        supervisor.attach_within = ATTACH_UNHURRIED;
+        let supervisor = Arc::new(supervisor);
         supervisor.startup_complete();
         host.set_session_supervisor(&supervisor);
         let mut binding = owner();
