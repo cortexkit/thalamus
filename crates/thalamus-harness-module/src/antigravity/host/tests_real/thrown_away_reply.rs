@@ -149,6 +149,9 @@ async fn real_antigravity_takes_back_a_reply_it_threw_away() {
 
     let mut subscription = module.runner.subscribe(&binding, &json!({})).await.unwrap();
     let mut frames: Vec<Value> = Vec::new();
+    // The numbers a reader is given while the turns run: the feed itself carries none.
+    let mut live = std::collections::BTreeMap::new();
+    let all = json!({"from_ordinal": 1, "limit": 50});
     for (id, prompt) in [
         ("long", "ANTIGRAVITY_TOO_LONG"),
         ("after", "ANTIGRAVITY_TOOL_CASE after"),
@@ -161,6 +164,11 @@ async fn real_antigravity_takes_back_a_reply_it_threw_away() {
                 frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == run
             }) {
                 frames.extend(module.runner.poll_later(&mut subscription).await.unwrap());
+                let read = module.call(&binding, "session.read", all.clone()).await;
+                for (mid, ordinal) in numbered(&read) {
+                    let known = *live.entry(mid.clone()).or_insert(ordinal);
+                    assert_eq!(known, ordinal, "{mid} moved");
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -201,13 +209,7 @@ async fn real_antigravity_takes_back_a_reply_it_threw_away() {
             crate::runner::test_providers::attach_to_runner(&module.runner, &rig.store, &mc);
             module.runner.background_recovery().await;
         }
-        let read = module
-            .call(
-                &binding,
-                "session.read",
-                json!({"from_ordinal": 1, "limit": 50}),
-            )
-            .await;
+        let read = module.call(&binding, "session.read", all.clone()).await;
         let entries = module
             .call(
                 &provider(&binding),
@@ -223,9 +225,12 @@ async fn real_antigravity_takes_back_a_reply_it_threw_away() {
             reads.push((name, restarted, numbered(&page)));
         }
     }
-    let live = numbered(&json!(frames));
     let (_, _, full) = &reads[1];
     assert!(live.len() >= 6, "{live:?}");
+    let numbers: Vec<u64> = (1..=full.len() as u64).collect();
+    let mut given: Vec<u64> = full.values().copied().collect();
+    given.sort_unstable();
+    assert_eq!(given, numbers, "a number is missing: {full:?}");
     for (mid, ordinal) in &live {
         assert_eq!(full.get(mid), Some(ordinal), "{mid}: {live:?} {full:?}");
     }
