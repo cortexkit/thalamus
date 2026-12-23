@@ -339,7 +339,7 @@ impl Folder {
             for child in std::fs::read_dir(dir).into_iter().flatten() {
                 let path = child.unwrap().path();
                 let name = path.strip_prefix(root).unwrap().to_string_lossy();
-                found.push(name.into_owned());
+                found.push(name.replace(std::path::MAIN_SEPARATOR, "/"));
                 if path.is_dir() {
                     walk(&path, root, found);
                 }
