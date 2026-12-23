@@ -16,8 +16,11 @@ const WAIT: Duration = Duration::from_secs(20);
 /// How long a launch here may take to attach. No test waits this out, and a busy build
 /// machine needs more than the shipped ten seconds.
 const ATTACH_UNHURRIED: Duration = Duration::from_secs(60);
+/// The stand-in Pi puts its facts in place under their final name, so that a test never reads a
+/// file that the shell has created and not yet written.
 const PI: &str = r#"#!/bin/sh
-printf '%s\n' "$THALAMUS_HEAD_LAUNCH" "$THALAMUS_MANAGED_HEAD" "$PI_CODING_AGENT_DIR" "$PWD" "$@" > "$PWD/pi-$$"
+printf '%s\n' "$THALAMUS_HEAD_LAUNCH" "$THALAMUS_MANAGED_HEAD" "$PI_CODING_AGENT_DIR" "$PWD" "$@" > "$PWD/starting-$$"
+mv "$PWD/starting-$$" "$PWD/pi-$$"
 while IFS= read -r line; do
     case "$line" in
         *set_model*)

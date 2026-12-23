@@ -10,7 +10,8 @@ mod restart;
 mod turn_receipt;
 
 const RESPONDING_PI: &str = r#"#!/bin/sh
-printf '%s\n' "$THALAMUS_HEAD_LAUNCH" > "$PWD/pi-$$"
+printf '%s\n' "$THALAMUS_HEAD_LAUNCH" > "$PWD/starting-$$"
+mv "$PWD/starting-$$" "$PWD/pi-$$"
 while IFS= read -r line; do
     printf '%s\n' "$line" >> "$PWD/rpc-$$"
     id=${line#*\"id\":\"}; id=${id%%\"*}
