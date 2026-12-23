@@ -1597,6 +1597,55 @@ impl Compaction {
         Ok(setup.ready && facts.media_for(&setup))
     }
 
+    /// Apply the view the provider handed over last, without a model request: for a chat
+    /// about to leave this session, which would never send the request that applies it.
+    /// One that no longer fits is dropped as at a step. Whether a view was applied.
+    pub(crate) async fn apply_accepted(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+    ) -> Result<bool, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        let Some(version) = stored.views.pending.as_ref().map(|view| view.version) else {
+            return Ok(false);
+        };
+        let rules = facts.rules();
+        let refusal = Views::refuse_pending_before_numbers(
+            &mut stored.views,
+            entries,
+            window,
+            facts.unknown_through.as_deref(),
+        )
+        .or_else(|| {
+            Views::at_step_boundary_shared(
+                &mut stored.views,
+                entries,
+                window,
+                &rules,
+                facts.check_floor_for_view(&rules),
+            )
+        });
+        if let Some((version, refusal)) = refusal {
+            log_refused(session_ref, version, &refusal, "before a switch");
+            stored.outbox.event(Event::ViewRefused { version, refusal });
+        }
+        Views::rebase_shared(&mut stored.views, entries, window);
+        clear_answered_refusal(session_ref, &mut stored);
+        let applied = stored
+            .views
+            .applied
+            .as_ref()
+            .is_some_and(|view| view.version == version);
+        if applied {
+            stored.promote_floor = facts.promoted_floor(&rules);
+        }
+        self.save(session_ref, &mut stored)?;
+        Ok(applied)
+    }
+
     /// Apply a view a held media request just received. An out-of-band provider
     /// refusal only queues its view; the next ordinary step applies it instead.
     pub(crate) async fn apply_media_ride_view(

@@ -158,10 +158,7 @@ pub(crate) fn forget(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
 
 /// Record `package` as the only one of its move.
 pub(crate) fn put_package(conn: &Connection, package: &Package) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM harness_runner_sealed_package WHERE cut_id=?1",
-        [&package.cut],
-    )?;
+    delete_package_of(conn, &package.cut)?;
     conn.execute(
         &format!(
             "INSERT INTO harness_runner_sealed_package({PACKAGE})
@@ -218,6 +215,15 @@ pub(crate) fn delete_package(conn: &Connection, id: &str) -> rusqlite::Result<()
         [id],
     )?;
     Ok(())
+}
+
+/// Forget the package of the move that `cut` holds. Whether it had one.
+pub(crate) fn delete_package_of(conn: &Connection, cut: &str) -> rusqlite::Result<bool> {
+    let gone = conn.execute(
+        "DELETE FROM harness_runner_sealed_package WHERE cut_id=?1",
+        [cut],
+    )?;
+    Ok(gone != 0)
 }
 
 /// The request and the stored answer under `key` on `route`.

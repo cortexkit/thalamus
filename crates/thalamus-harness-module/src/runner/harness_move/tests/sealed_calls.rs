@@ -1226,6 +1226,67 @@ async fn the_freeze_says_whether_the_messages_in_use_fit() {
     }
 }
 
+/// A summary made for a switch is a view that no request has used yet. The chat leaves with
+/// that view's cut, and a turn that is going keeps the view it started with.
+#[tokio::test]
+async fn a_freeze_takes_the_view_that_waits_for_the_next_request() {
+    async fn applied(rig: &Rig) -> Value {
+        let body = json!({"method":"session.applied_view","params":{}}).to_string();
+        let answer = Box::pin(rig.runner.dispatch(&rig.provider, body.as_bytes())).await;
+        let answer: Value = serde_json::from_str(&answer.unwrap()).unwrap();
+        answer["view"]["version"].clone()
+    }
+    for shape in [Shape::Opencode2, Shape::ClaudeCode, Shape::Pi] {
+        let (_world, mut rig) = usual(shape).await;
+        let to = match shape {
+            Shape::ClaudeCode => OPENCODE2,
+            _ => CLAUDE_CODE,
+        };
+        let owner = owner_of(&rig);
+        let before = applied(&rig).await;
+        rig.hand_over(per_turn(shape)).await;
+        assert_eq!(applied(&rig).await, before, "{shape:?}: no request came");
+
+        let request = freeze_request("one", "one/freeze", to, None);
+        let busy = call(&rig.runner, &owner, FREEZE, request).await.unwrap();
+        assert_eq!(busy["idle"], false, "{shape:?}: {busy}");
+        assert_eq!(applied(&rig).await, before, "{shape:?}: a turn is going");
+
+        let frozen = freeze(&rig.runner, &owner, "one", to).await.unwrap();
+        let after = applied(&rig).await;
+        assert!(after.as_u64() > before.as_u64(), "{shape:?}: {after}");
+        let through = frozen["sealed"]["parts"][0]["through"]["ordinal"].as_u64();
+        let newest = frozen["through"]["ordinal"].as_u64().unwrap();
+        assert_eq!(
+            through,
+            Some(newest - per_turn(shape) as u64),
+            "{shape:?}: {frozen}"
+        );
+
+        // A summary that is made only after the first freeze counts with the next one, and
+        // the package from before is gone.
+        let mut export = export_request("one", &frozen);
+        export["reader"] = json!("broca");
+        let package = call(&rig.runner, &owner, "harness_move.export", export).await;
+        let page = json!({"package_id": package.unwrap()["package_id"], "offset": 0, "limit": 10});
+        let method = "harness_move.package_page";
+        let there = call(&rig.runner, &owner, method, page.clone()).await;
+        assert!(there.is_ok(), "{shape:?}: {there:?}");
+        rig.hand_over(1).await;
+        let request = freeze_request("one", "one/again", to, None);
+        let again = until_idle(&rig.runner, &owner, request).await.unwrap();
+        assert!(applied(&rig).await.as_u64() > after.as_u64(), "{shape:?}");
+        let later = again["sealed"]["parts"][0]["through"]["ordinal"].as_u64();
+        assert!(later > through, "{shape:?}: {again}");
+        let gone = call(&rig.runner, &owner, method, page).await;
+        assert_eq!(
+            gone.unwrap_err().code,
+            "harness_move_package_gone",
+            "{shape:?}"
+        );
+    }
+}
+
 /// While messages are left to seal, nothing is held; the hold comes with the first answer
 /// that doesn't say `sealing`.
 #[tokio::test]

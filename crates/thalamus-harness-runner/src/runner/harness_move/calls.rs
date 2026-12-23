@@ -395,6 +395,50 @@ impl Runner {
         serde_json::to_value(outcome?).map_err(unavailable)
     }
 
+    /// Take the view that waits for the session's next model request, which a chat about to
+    /// switch may never send: the switch is to leave behind what the view has summarized. A
+    /// turn that is going takes it at its own next request.
+    async fn apply_accepted_view(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        move_id: &str,
+    ) -> Result<(), Refusal> {
+        let Some(compaction) = self.compaction() else {
+            return Ok(());
+        };
+        let waits = compaction
+            .sessions
+            .views(reference)
+            .map_err(unavailable)?
+            .pending
+            .is_some();
+        let busy = || {
+            self.store.read(reference, |tx| {
+                // This move's own hold doesn't make the chat busy; another move's does.
+                let held = sealed_moves::at_source(tx.tx, reference)?
+                    .filter(|found| found.move_id == move_id);
+                let cut = held.as_ref().map(|found| found.cut.as_str());
+                self.freeze_blocker(tx.tx, reference, cut, Waiting::MayStay)
+            })
+        };
+        if !waits || busy()?.is_some() {
+            return Ok(());
+        }
+        let Some(facts) = self.compaction_facts(session).await? else {
+            return Ok(());
+        };
+        let (_, entries, window) = self.compaction_transcript(reference, session).await?;
+        let applied = compaction
+            .sessions
+            .apply_accepted(reference, &facts, &entries, window.as_ref())
+            .await
+            .map_err(unavailable)?;
+        tracing::info!(target: "harness_move", session = reference, applied,
+            "a chat about to switch took the view that waited for its next request");
+        Ok(())
+    }
+
     async fn freeze_move(
         &self,
         binding: &Binding,
@@ -423,6 +467,11 @@ impl Runner {
                     return Err(unsupported(to));
                 }
             }
+        }
+        // Also while the move holds the session: the summary may be made after a first freeze.
+        if request.sealed.is_some() {
+            self.apply_accepted_view(reference, &session, &request.move_id)
+                .await?;
         }
         if !self.held_by_move(reference, &request.move_id)? && request.sealed.is_some() {
             if let ForMove::Behind { done, total } = self.sealed_for_move(reference).await? {
@@ -474,6 +523,7 @@ impl Runner {
             sealed,
         };
         let now = self.now();
+        let mut outdated = None;
         // A message that rides on a turn is chosen for it under this lock, so none is on its
         // way to the harness while the answer is given.
         let _guard = self.lock(reference).await;
@@ -496,10 +546,17 @@ impl Runner {
                 }
                 answer.queued = queued_in(&self.store.reading(tx, reference), &session)?;
                 sealed_moves::set_frozen(tx, &found.cut, &frozen)?;
+                // It was written for the answer before this one, whose border can lie earlier.
+                if sealed_moves::delete_package_of(tx, &found.cut)? {
+                    outdated = Some(found.cut);
+                }
                 asked.answered(tx, &json!(answer), now)?;
                 Ok(Some(true))
             })
             .map_err(unavailable)?;
+        if let Some(cut) = outdated {
+            self.remove_package_files(&cut)?;
+        }
         match idle {
             Some(true) => Ok(answer),
             Some(false) => self.not_idle(reference, &session),
