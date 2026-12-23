@@ -406,7 +406,7 @@ unreduced until the provider's first view applies.
 The module opens its main SQLite store at the path the daemon gives in `HELLO_ACK`,
 through `cortexkit-store` under the daemon's single-writer lease. The separate payer
 store records who paid for each model request.
-The main store has twenty-two migration chains: the runner schema, delivery ledger,
+The main store has twenty-three migration chains: the runner schema, delivery ledger,
 and restore high-water state, plus independent chains for open routing admissions,
 agent-data moves, head stream discard, the media digest boundary, superseded
 head backup cleanup, the tool-call tombstone expiry index, pending session erasure,
@@ -414,7 +414,8 @@ the delivery index for retirement lookups by host session, chat imports, pending
 budget releases, held model steps, Pi payer rows waiting for their run, block order,
 stopped-step facts, the submit-call lookup indexes, chat import preparations,
 tool-result format proofs and cut facts, the restart indexes for tool calls,
-deliveries and queued routing reports, and the idle checks for runs and sends.
+deliveries and queued routing reports, the idle checks for runs and sends, and the
+sealed parts of chats.
 `--migration-chains` prints them, and a test requires a fresh store to record exactly
 those chains. In-place upgrades require all versions from the last build before the squash;
 see the [migration chains](docs/data-model.md#2-migration-chains). Migrations only go

@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::harness_move::sealed_list::Read;
 use crate::runner::store::Tx;
 use cortexkit_role_compaction::view::{AppliedView, Edit, EditOp, View};
 use cortexkit_role_llm_runner::output_refs::{Descriptor, Resolution, Target};
@@ -129,6 +130,96 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
     tx.execute("INSERT INTO harness_runner_run VALUES (?1,'old-run',1,?2,'{\"state\":\"completed\"}')",
         params![reference,json!({"rich_ui":{"dialect":"1.0","catalog_digest":"c".repeat(64)},"unportable":"RUN_EXECUTION_SECRET"}).to_string()]).unwrap();
     reference
+}
+
+/// A move that leaves older messages behind looks each fact up by message. It must find what
+/// the visit of the whole chat finds, at the source and in a chat that was moved before.
+#[test]
+fn the_facts_of_the_moved_messages_are_those_of_the_whole_visit() {
+    fn kept(
+        visit: impl FnOnce(
+            &mut dyn FnMut(&str, &str, String, bool, bool) -> rusqlite::Result<()>,
+        ) -> rusqlite::Result<()>,
+    ) -> BTreeMap<(String, String), Vec<(String, bool)>> {
+        let mut facts = BTreeMap::<_, Vec<_>>::new();
+        visit(&mut |kind, id, value, replace, element| {
+            let kept = facts.entry((kind.to_owned(), id.to_owned())).or_default();
+            if replace {
+                kept.clear();
+            }
+            kept.push((value, element));
+            Ok(())
+        })
+        .unwrap();
+        facts
+    }
+    let compare = |tx: &Connection, reference: &str| {
+        let whole = kept(|add| display::visit_translation(tx, reference, true, add));
+        let moved = |mids: &[&str]| {
+            let moved: Vec<Read> = mids
+                .iter()
+                .map(|mid| {
+                    tx.query_row(
+                        "SELECT i.ordinal,e.run_id,ifnull(e.origin='host' AND e.role='assistant',0)
+                         FROM harness_runner_message_index i
+                         LEFT JOIN harness_runner_entry e USING(session_ref,mid)
+                         WHERE i.session_ref=?1 AND i.mid=?2",
+                        [reference, mid],
+                        |row| {
+                            Ok(Read {
+                                mid: (*mid).to_owned(),
+                                ordinal: crate::sqlite_integer::read_u64(row, 0)?,
+                                run: row.get(1)?,
+                                reply: row.get(2)?,
+                            })
+                        },
+                    )
+                    .unwrap()
+                })
+                .collect();
+            kept(|add| {
+                display::visit_moved(
+                    tx,
+                    reference,
+                    moved.iter(),
+                    true,
+                    |kind, id, value, element| add(kind, id, value, false, element),
+                )
+            })
+        };
+        assert_eq!(moved(&["before-cut", "reply", "user"]), whole);
+        let kinds: Vec<&str> = whole.keys().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(kinds, ["cut_calls", "message", "reply_method", "rich_ui"]);
+        let one = moved(&["user"]);
+        let kinds: Vec<&str> = one.keys().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(kinds, ["message", "rich_ui"], "nothing of another message");
+    };
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, crate::runner::host::CLAUDE_CODE);
+    for sql in [
+        "UPDATE harness_runner_entry SET origin='host' WHERE session_ref=?1 AND mid='reply'",
+        "UPDATE harness_runner_run SET summary=json_set(summary,'$.reply_method','text') WHERE session_ref=?1",
+    ] {
+        source.execute(sql, [&reference]).unwrap();
+    }
+    compare(&source, &reference);
+    let bytes = snapshot(&source, &reference).unwrap();
+
+    let mut receiver = store();
+    let target = receiver.transaction().unwrap();
+    apply(&target, &bytes).unwrap();
+    let record = json!({"harness":"claude-code","session":NATIVE,"lineage":"destination-line"});
+    write_session(&target, &reference, &record);
+    assert!(take_pending(&target, &reference).unwrap());
+    // Whether Claude Code's snapshots carry reply methods is decided elsewhere.
+    target
+        .execute(
+            "INSERT OR IGNORE INTO harness_runner_imported_display VALUES (?1,'reply_method','reply','\"text\"')",
+            [&reference],
+        )
+        .unwrap();
+    compare(&target, &reference);
 }
 
 #[test]

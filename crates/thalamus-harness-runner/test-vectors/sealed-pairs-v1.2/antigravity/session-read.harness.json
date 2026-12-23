@@ -1,0 +1,364 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_fixture",
+  "messages": [
+    {
+      "created_at": 500,
+      "message": {
+        "createdAt": 500,
+        "finishedAt": 501,
+        "id": "step-0",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "A fixture question"
+          },
+          {
+            "inlineData": {
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+              "mimeType": "image/png"
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "fixture-0"
+      },
+      "mid": "step-0",
+      "ordinal": 1,
+      "role": "user",
+      "time": {
+        "completed": 501,
+        "created": 500
+      },
+      "tool_calls": [],
+      "written_at": 500
+    },
+    {
+      "completed_at": 502,
+      "created_at": 501,
+      "message": {
+        "createdAt": 501,
+        "finishedAt": 502,
+        "id": "step-1",
+        "kind": "model",
+        "parts": [
+          {
+            "text": "Checking",
+            "thought": true
+          },
+          {
+            "functionCall": {
+              "args": {
+                "test": true
+              },
+              "id": "ok",
+              "name": "mcp_thalamus_echo"
+            }
+          },
+          {
+            "functionCall": {
+              "args": {
+                "test": true
+              },
+              "id": "json",
+              "name": "mcp_thalamus_echo"
+            }
+          },
+          {
+            "functionCall": {
+              "args": {
+                "test": true
+              },
+              "id": "denied",
+              "name": "mcp_thalamus_echo"
+            }
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "fixture-1"
+      },
+      "mid": "step-1",
+      "ordinal": 2,
+      "reply_method": "say",
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "fixture-run"
+      },
+      "time": {
+        "completed": 502,
+        "created": 501
+      },
+      "tool_calls": [
+        {
+          "call_key": "step-1/ok",
+          "dispatched_to": "fixture-tools",
+          "indeterminate": false,
+          "tool_call_id": "ok"
+        },
+        {
+          "call_key": "step-1/json",
+          "indeterminate": false,
+          "tool_call_id": "json"
+        },
+        {
+          "call_key": "step-1/denied",
+          "indeterminate": false,
+          "tool_call_id": "denied"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "step-1/ok",
+          "finished_at": 1900,
+          "name": "echo",
+          "schema_pin": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "started_at": 1100,
+          "tool_call_id": "ok"
+        },
+        {
+          "call_key": "step-1/json",
+          "name": "echo",
+          "tool_call_id": "json"
+        },
+        {
+          "call_key": "step-1/denied",
+          "name": "echo",
+          "tool_call_id": "denied"
+        }
+      ],
+      "written_at": 501
+    },
+    {
+      "created_at": 502,
+      "message": {
+        "createdAt": 502,
+        "finishedAt": 503,
+        "id": "step-2",
+        "kind": "tool",
+        "parts": [
+          {
+            "functionResponse": {
+              "id": "json",
+              "name": "mcp_thalamus_echo",
+              "response": {
+                "output": "{\"ok\":true}"
+              }
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "fixture-2"
+      },
+      "mid": "step-2",
+      "ordinal": 3,
+      "role": "user",
+      "time": {
+        "completed": 503,
+        "created": 502
+      },
+      "tool_calls": [],
+      "written_at": 502
+    },
+    {
+      "created_at": 503,
+      "message": {
+        "createdAt": 503,
+        "finishedAt": 504,
+        "id": "step-3",
+        "kind": "tool",
+        "parts": [
+          {
+            "functionResponse": {
+              "id": "ok",
+              "name": "mcp_thalamus_echo",
+              "response": {
+                "output": "fixture output"
+              }
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "fixture-3"
+      },
+      "mid": "step-3",
+      "ordinal": 4,
+      "role": "user",
+      "time": {
+        "completed": 504,
+        "created": 503
+      },
+      "tool_calls": [],
+      "written_at": 503
+    },
+    {
+      "created_at": 504,
+      "message": {
+        "createdAt": 504,
+        "finishedAt": 505,
+        "id": "step-4",
+        "kind": "tool",
+        "parts": [
+          {
+            "functionResponse": {
+              "id": "denied",
+              "name": "mcp_thalamus_echo",
+              "response": {
+                "error": "fixture denied"
+              }
+            }
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "fixture-4"
+      },
+      "mid": "step-4",
+      "ordinal": 5,
+      "role": "user",
+      "time": {
+        "completed": 505,
+        "created": 504
+      },
+      "tool_calls": [],
+      "written_at": 504
+    },
+    {
+      "created_at": 505,
+      "message": {
+        "createdAt": 505,
+        "finishedAt": 506,
+        "id": "step-5",
+        "kind": "checkpoint",
+        "parts": [
+          {
+            "text": "fixture summary"
+          }
+        ],
+        "role": "system",
+        "status": 3,
+        "stepDigest": "fixture-5"
+      },
+      "mid": "step-5",
+      "ordinal": 6,
+      "role": "system",
+      "time": {
+        "completed": 506,
+        "created": 505
+      },
+      "tool_calls": [],
+      "written_at": 505
+    },
+    {
+      "created_at": 506,
+      "message": {
+        "createdAt": 506,
+        "finishedAt": 507,
+        "id": "step-6",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "fixture follow-up"
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "fixture-6"
+      },
+      "mid": "step-6",
+      "ordinal": 7,
+      "role": "user",
+      "time": {
+        "completed": 507,
+        "created": 506
+      },
+      "tool_calls": [],
+      "written_at": 506
+    },
+    {
+      "completed_at": 508,
+      "created_at": 507,
+      "message": {
+        "createdAt": 507,
+        "finishedAt": 508,
+        "id": "step-7",
+        "kind": "model",
+        "parts": [
+          {
+            "functionCall": {
+              "args": {
+                "test": true
+              },
+              "id": "unanswered",
+              "name": "mcp_thalamus_echo"
+            }
+          }
+        ],
+        "role": "model",
+        "status": 3,
+        "stepDigest": "fixture-7"
+      },
+      "mid": "step-7",
+      "ordinal": 8,
+      "reply_method": "say",
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "fixture-run"
+      },
+      "time": {
+        "completed": 508,
+        "created": 507
+      },
+      "tool_calls": [
+        {
+          "call_key": "step-7/unanswered",
+          "indeterminate": false,
+          "tool_call_id": "unanswered"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "step-7/unanswered",
+          "name": "echo",
+          "tool_call_id": "unanswered"
+        }
+      ],
+      "written_at": 507
+    },
+    {
+      "created_at": 1202,
+      "message": {
+        "createdAt": 1202,
+        "id": "step-8",
+        "kind": "prompt",
+        "parts": [
+          {
+            "text": "A notice from another module"
+          }
+        ],
+        "role": "user",
+        "status": 3,
+        "stepDigest": "fixture-8"
+      },
+      "mid": "step-8",
+      "ordinal": 9,
+      "role": "user",
+      "send_id": "fixture-notice-send",
+      "sender": "fixture-module",
+      "time": {
+        "completed": null,
+        "created": 1202
+      },
+      "tool_calls": [],
+      "written_at": 1202
+    }
+  ],
+  "next_from_ordinal": 10
+}

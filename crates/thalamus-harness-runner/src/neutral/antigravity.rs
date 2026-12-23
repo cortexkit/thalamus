@@ -62,24 +62,38 @@ fn parts(value: &Value) -> impl Iterator<Item = &Value> {
 /// CANCELED (the turn was stopped) and INTERRUPTED (`CortexStepStatus`).
 const ENDED_UNANSWERED: [u64; 3] = [4, 6, 12];
 
-/// The response to each call among `rows`, by the call's id: null for a call that ended
-/// without one, which the agent stores as a tool step without a result.
-pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<&str, &Value> {
+/// The response to each call among `rows`, by the step that made the call and the call's id:
+/// null for a call that ended without one, which the agent stores as a tool step without a
+/// result. The id alone doesn't name a call: a chat moved here may use one again in a later
+/// step, as OpenCode 2's models do, and each call then has the response that follows it.
+pub(crate) fn results<R: Borrow<Value>>(rows: &[R]) -> HashMap<(&str, &str), &Value> {
     static UNANSWERED: Value = Value::Null;
-    let unanswered = rows.iter().filter_map(|row| {
+    let mut callers: HashMap<&str, &str> = HashMap::new();
+    let mut results = HashMap::new();
+    for row in rows {
         let row = row.borrow();
-        let status = row["status"].as_u64()?;
-        let call = row["toolCallId"].as_str().filter(|call| !call.is_empty())?;
-        (row["kind"] == "tool" && ENDED_UNANSWERED.contains(&status)).then_some((call, &UNANSWERED))
-    });
-    let answered = rows
-        .iter()
-        .flat_map(|row| parts(row.borrow()))
-        .filter_map(|part| {
-            let response = part.get("functionResponse")?;
-            Some((response["id"].as_str()?, &response["response"]))
-        });
-    unanswered.chain(answered).collect()
+        let mid = row["id"].as_str().unwrap_or_default();
+        for part in parts(row) {
+            if let Some(id) = part["functionCall"]["id"].as_str() {
+                callers.insert(id, mid);
+            } else if let Some(response) = part.get("functionResponse") {
+                let id = response["id"].as_str().unwrap_or_default();
+                if let Some(&caller) = callers.get(id) {
+                    results.insert((caller, id), &response["response"]);
+                }
+            }
+        }
+        let ended = row["kind"] == "tool"
+            && row["status"]
+                .as_u64()
+                .is_some_and(|status| ENDED_UNANSWERED.contains(&status));
+        if let Some(id) = row["toolCallId"].as_str().filter(|_| ended) {
+            if let Some(&caller) = callers.get(id) {
+                results.entry((caller, id)).or_insert(&UNANSWERED);
+            }
+        }
+    }
+    results
 }
 
 pub(super) fn entries<R: Borrow<Value>>(
@@ -114,7 +128,7 @@ pub(crate) fn entry(
     written_at: u64,
     ordinal: u64,
     known: &Known,
-    results: &HashMap<&str, &Value>,
+    results: &HashMap<(&str, &str), &Value>,
 ) -> Result<Entry, Unreadable> {
     let role = match row["role"].as_str() {
         Some("model") => Role::Assistant,
@@ -156,7 +170,7 @@ pub(crate) fn entry(
                     let call = part.get("functionCall")?;
                     let id = call["id"].as_str()?;
                     let name = call["name"].as_str()?;
-                    let (status, output) = match results.get(id) {
+                    let (status, output) = match results.get(&(mid, id)) {
                         None => (ToolStatus::Running, None),
                         Some(response) => match response["output"].as_str() {
                             Some(output) if response["error"].is_null() => {
@@ -248,6 +262,31 @@ mod tests {
         assert!(mapped[1].parts.is_empty());
         assert!(
             matches!(&mapped[2].parts[0].body, PartBody::Text { text } if text == "checkpoint summary")
+        );
+    }
+
+    #[test]
+    fn antigravity_gives_each_use_of_a_call_id_its_own_result() {
+        let call = |mid: &str| json!({"id":mid,"role":"model","parts":[{"functionCall":{"id":"again","name":"echo","args":{}}}]});
+        let answer = |mid: &str, output: &str| json!({"id":mid,"role":"user","parts":[{"functionResponse":{"id":"again","name":"echo","response":{"output":output}}}]});
+        let rows = [
+            call("step-0"),
+            answer("step-1", "first"),
+            call("step-2"),
+            answer("step-3", "second"),
+            call("step-4"),
+        ];
+        let mapped = entries(&rows, 1, &Known::default()).unwrap();
+        let output = |at: usize| match &mapped[at].parts[0].body {
+            PartBody::Tool(tool) => tool.output.as_deref().map(str::to_owned),
+            _ => panic!("expected a tool part"),
+        };
+        assert_eq!(output(0).as_deref(), Some("first"));
+        assert_eq!(output(2).as_deref(), Some("second"));
+        assert_eq!(
+            output(4),
+            None,
+            "an unanswered call has no earlier call's result"
         );
     }
 

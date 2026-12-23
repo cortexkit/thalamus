@@ -31,7 +31,7 @@ enum AppMove {
     ClaudeThenAntigravity,
 }
 
-async fn call(
+pub(super) async fn call(
     runner: &Runner,
     binding: &Binding,
     method: &str,
@@ -1663,7 +1663,7 @@ fn first_request(capture: &Path) -> String {
     );
 }
 
-async fn gateway(
+pub(super) async fn gateway(
     runner: &Runner,
     host: &Arc<ClaudeCodeHost>,
     port: u16,

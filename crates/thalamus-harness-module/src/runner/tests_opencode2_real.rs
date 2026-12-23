@@ -24,6 +24,7 @@ mod fork_effort;
 mod google_platform;
 mod harness_move;
 mod harness_move_agy;
+mod harness_move_border;
 mod head_effort;
 #[cfg(unix)]
 mod host_unavailable;
@@ -38,6 +39,7 @@ mod marker_interrupted;
 mod marker_unseen;
 mod moved_rows;
 mod moved_script_marker;
+mod neighbouring_prompts;
 mod not_delivered;
 mod number_fill;
 pub(crate) mod ordered_pace;

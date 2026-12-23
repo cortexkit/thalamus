@@ -28,6 +28,7 @@ cortexkit-tokens = { workspace = true }
 cortexkit-compaction-view = { workspace = true }
 thalamus-high-water = { path = "../thalamus-high-water" }
 thalamus-harness = { path = "../thalamus-harness" }
+thalamus-harness-archive = { path = "../thalamus-harness-archive" }
 thalamus-harness-support = { path = "../thalamus-harness-support" }
 uuid = { version = "1", features = ["v4", "serde"] }
 rand = { workspace = true }
@@ -83,7 +84,7 @@ jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-
 rustix = { version = "1", features = ["time"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "9a1b4f3d900a76249fa4984ab555cabf23963f1b" }
 
 [dev-dependencies]
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }

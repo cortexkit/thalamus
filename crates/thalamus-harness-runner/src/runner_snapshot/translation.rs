@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    neutral::views::{Moved, TranslatedSeed, Views},
+    neutral::views::{Marker, Moved, TranslatedSeed, Views},
+    runner::harness_move::AfterBorder,
     sqlite_integer::sql_i64,
 };
 
@@ -15,6 +16,8 @@ pub struct Translation<'a> {
     pub newest: &'a str,
     pub ordinal: u64,
     pub numbers: crate::runner::store::message_numbers::Numbers,
+    /// Set when only the messages after a border moved.
+    pub border: Option<AfterBorder>,
 }
 
 /// Stage the destination's empty line and immutable move seed, in the same pending
@@ -159,13 +162,18 @@ fn seed_tables(
     seed: Translation<'_>,
 ) -> Result<(), Error> {
     let out = seed.destination;
-    tx.execute(
-        "INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,?2,1)",
-        params![out, seed.lineage],
+    let first = sql_i64(
+        seed.border
+            .as_ref()
+            .map_or(1, |after| after.border.ordinal + 1),
     )?;
     tx.execute(
-        "INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,1)",
-        params![out, seed.lineage],
+        "INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,?2,?3)",
+        params![out, seed.lineage, first],
+    )?;
+    tx.execute(
+        "INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3)",
+        params![out, seed.lineage, first],
     )?;
     let translated = TranslatedSeed {
         cut: seed.moved.through.clone(),
@@ -173,9 +181,28 @@ fn seed_tables(
         tail_ordinal: seed.ordinal,
         numbers: seed.numbers,
         // The stored seed's floor belongs to the window, not the move-in reply.
-        tag_floor: seed.moved.checkpoint,
+        tag_floor: seed
+            .border
+            .as_ref()
+            .map_or(seed.moved.checkpoint, |after| after.resumes_above),
     };
-    let mut views = Views::seeded_move(seed.moved);
+    let mut views = match seed.border {
+        None => Views::seeded_move(seed.moved),
+        Some(after) => Views {
+            marker: after.marker.map(|id| Marker {
+                version: 0,
+                through: seed.moved.through,
+                id,
+                checkpoint: seed.moved.checkpoint,
+                asked_at_ms: 0,
+                written: true,
+            }),
+            // Its messages are numbered on from the ones the sealed files hold.
+            import_tag_floor: Some(after.border.tag_checkpoint),
+            border: Some(after.border),
+            ..Views::default()
+        },
+    };
     views.translated_seed = Some(translated);
     views.move_in_tag_floor = seed.move_in_tag_floor;
     tx.execute("INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES (?1,?2,?3,?4)", params![out,

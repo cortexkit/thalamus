@@ -10,8 +10,9 @@
 use super::{
     mapping::{self, Role, Row, Source},
     result_cuts::SourceCuts,
+    sealed_list::{BlockPart, Blocks, Share},
     spool::Spool,
-    transcript::{Finished, MoveList, Position},
+    transcript::{Finished, MoveList, Position, Settled},
 };
 use crate::runner::move_hosts::{AntigravityCall, AntigravityMedia, AntigravityStep};
 use serde_json::{json, Value};
@@ -22,8 +23,8 @@ use std::io::{self, Write};
 const PLAN_TOOL_PREFIX: &str = crate::neutral::antigravity::PLAN_TOOL_PREFIX;
 /// A move to Claude Code bounds a merged user row by Claude Code's line limit; the steps
 /// file has no such limit, so only a runaway merge is refused.
-const MERGE_LIMIT: usize = 256 * 1024 * 1024;
-const INTERRUPTED: &str = "The call was interrupted before it returned a result.";
+pub(super) const MERGE_LIMIT: usize = 256 * 1024 * 1024;
+pub(super) const INTERRUPTED: &str = "The call was interrupted before it returned a result.";
 
 pub struct Steps<W> {
     out: W,
@@ -50,14 +51,27 @@ struct Tail {
 }
 
 impl<W: Write> Steps<W> {
+    /// What a move after a border collects for its list.
+    pub(super) fn detail(&mut self) -> Option<&mut super::sealed_list::Detail> {
+        self.list.detail.as_deref_mut()
+    }
+
     pub fn new(out: W, list: MoveList, opencode_source: bool) -> Self {
+        let mapping = opencode_source.then(|| {
+            let mapping = mapping::Mapping::new(MERGE_LIMIT);
+            if list.detailed() {
+                mapping.apart()
+            } else {
+                mapping
+            }
+        });
         Self {
             out,
             list,
             cut: None,
             tail: None,
             open: Vec::new(),
-            mapping: opencode_source.then(|| mapping::Mapping::new(MERGE_LIMIT)),
+            mapping,
             carrier: None,
         }
     }
@@ -102,17 +116,29 @@ impl<W: Write> Steps<W> {
             Value::Array(blocks) => blocks.clone(),
             _ => Vec::new(),
         };
+        let parts = crate::neutral::claude_code::part_ids(&row["message"])
+            .into_iter()
+            .enumerate()
+            .filter_map(|(block, id)| Some(BlockPart::new(block, id?)))
+            .collect();
         self.row(Row::Entry(mapping::Entry {
+            from: vec![Blocks {
+                source: source.clone(),
+                blocks: 0..blocks.len(),
+                parts,
+            }],
             source: Some(source),
             role,
             blocks,
             time_ms: row["time"]["created"].as_u64().unwrap_or_default(),
             model: None,
+            provider: None,
             cuts: Vec::new(),
         }))
     }
 
-    fn row(&mut self, row: Row) -> Result<(), String> {
+    /// Take one row of the pivot that every source is turned into.
+    pub(super) fn row(&mut self, row: Row) -> Result<(), String> {
         match row {
             Row::FlushDeferred => self
                 .list
@@ -144,9 +170,20 @@ impl<W: Write> Steps<W> {
                     };
                 };
                 let mut source = entry.source;
-                for step in steps {
-                    let first = source.take();
-                    self.write(first, step)?;
+                // The step that names the source entry has its sender and its other marks:
+                // with a list that names origins that is the message itself, not a result or
+                // an interruption written before it.
+                let named = if self.list.detailed() {
+                    steps
+                        .iter()
+                        .position(|(step, _)| !matches!(step, AntigravityStep::Tool { .. }))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                for (at, (step, shares)) in steps.into_iter().enumerate() {
+                    let own = if at == named { source.take() } else { None };
+                    self.write(own, step, shares)?;
                 }
                 Ok(())
             }
@@ -155,22 +192,48 @@ impl<W: Write> Steps<W> {
 
     /// The steps `entry` becomes. Results answer the newest model step's calls; any call
     /// left unanswered when other words follow gets an interrupted result first, so each
-    /// call the agent loads is answered before the conversation goes on.
-    fn steps(&mut self, entry: &mapping::Entry) -> Vec<AntigravityStep> {
+    /// call the agent loads is answered before the conversation goes on. Beside each step
+    /// stands what it took from the source.
+    fn steps(&mut self, entry: &mapping::Entry) -> Vec<(AntigravityStep, Vec<Share>)> {
         let at_ms = entry.time_ms;
         let mut steps = Vec::new();
+        // What a step took when it holds the blocks `held`, each as the part named beside it.
+        // The agent's results are text, so no attachment is carried.
+        let shares = |held: &[(usize, Option<String>)]| -> Vec<Share> {
+            let mut ids = vec![None; entry.blocks.len()];
+            for (block, id) in held {
+                ids[*block].clone_from(id);
+            }
+            entry
+                .from
+                .iter()
+                .filter(|from| held.iter().any(|(block, _)| from.blocks.contains(block)))
+                .map(|from| {
+                    let mut share = from.share(&ids);
+                    for part in &mut share.parts {
+                        part.attachments.clear();
+                    }
+                    share
+                })
+                .collect()
+        };
         match entry.role {
             Role::Assistant => {
                 steps.extend(self.interrupt_open(at_ms));
                 let mut text = Vec::new();
                 let mut calls = Vec::new();
-                for block in &entry.blocks {
+                let mut held = Vec::new();
+                for (index, block) in entry.blocks.iter().enumerate() {
                     match block["type"].as_str() {
-                        Some("text") => text.extend(
-                            block["text"]
+                        Some("text") => {
+                            if let Some(words) = block["text"]
                                 .as_str()
-                                .filter(|text| !text.trim().is_empty()),
-                        ),
+                                .filter(|text| !text.trim().is_empty())
+                            {
+                                held.push((index, Some("0".to_owned())));
+                                text.push(words);
+                            }
+                        }
                         Some("tool_use") => {
                             let (Some(id), Some(name)) =
                                 (block["id"].as_str(), block["name"].as_str())
@@ -181,6 +244,7 @@ impl<W: Write> Steps<W> {
                                 .filter(|input| input.is_object())
                                 .cloned()
                                 .unwrap_or_else(|| json!({}));
+                            held.push((index, Some(id.to_owned())));
                             calls.push(AntigravityCall {
                                 id: id.to_owned(),
                                 name: agent_name(name),
@@ -192,33 +256,50 @@ impl<W: Write> Steps<W> {
                 }
                 if !text.is_empty() || !calls.is_empty() {
                     self.open = calls.clone();
-                    steps.push(AntigravityStep::Model {
+                    if text.len() > 1 {
+                        // The gateway refuses a request with two replies next to each other, so
+                        // a reply stays one step and its texts become one text. None of them
+                        // may name it: an edit that drops one text would drop the others too.
+                        for (index, id) in &mut held {
+                            if entry.blocks[*index]["type"] == "text" {
+                                *id = None;
+                            }
+                        }
+                    }
+                    let step = AntigravityStep::Model {
                         text: text.join("\n\n"),
                         calls,
                         at_ms,
-                    });
+                    };
+                    steps.push((step, shares(&held)));
                 }
             }
             Role::User => {
                 let mut text = Vec::new();
                 let mut media = Vec::new();
-                for block in &entry.blocks {
+                for (index, block) in entry.blocks.iter().enumerate() {
                     match block["type"].as_str() {
                         Some("tool_result") => {
                             let id = block["tool_use_id"].as_str().unwrap_or_default();
                             let (output, error) = result(block);
                             match self.open.iter().position(|call| call.id == id) {
-                                Some(index) => steps.push(AntigravityStep::Tool {
-                                    call: self.open.remove(index),
-                                    output,
-                                    error,
-                                    at_ms,
-                                }),
+                                Some(open) => {
+                                    let step = AntigravityStep::Tool {
+                                        call: self.open.remove(open),
+                                        output,
+                                        error,
+                                        at_ms,
+                                    };
+                                    steps.push((step, shares(&[(index, None)])));
+                                }
                                 // A result whose call isn't in the moved history stays as
                                 // words of the prompt, never as an unmatched response.
-                                None => text.push(format!(
-                                    "[Result of an earlier tool call]\n{}",
-                                    error.or(output).unwrap_or_default()
+                                None => text.push((
+                                    index,
+                                    format!(
+                                        "[Result of an earlier tool call]\n{}",
+                                        error.or(output).unwrap_or_default()
+                                    ),
                                 )),
                             }
                         }
@@ -226,44 +307,85 @@ impl<W: Write> Steps<W> {
                             block["text"]
                                 .as_str()
                                 .filter(|text| !text.trim().is_empty())
-                                .map(str::to_owned),
+                                .map(|text| (index, text.to_owned())),
                         ),
                         Some("image" | "document") => match inline(block) {
-                            Inline::Media(item) => media.push(item),
-                            Inline::Text(words) => text.push(words),
+                            Inline::Media(item) => media.push((index, item)),
+                            Inline::Text(words) => text.push((index, words)),
                         },
                         _ => {}
                     }
                 }
                 if !text.is_empty() || !media.is_empty() {
                     steps.extend(self.interrupt_open(at_ms));
-                    steps.push(AntigravityStep::Prompt {
-                        text: text.join("\n\n"),
-                        media,
+                    // With a list that names origins, each further text is a prompt of its own
+                    // after the first one, which has the media: every text so keeps its own
+                    // number and the edits made to it.
+                    let further = if self.list.detailed() && text.len() > 1 {
+                        text.split_off(1)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut held: Vec<_> = text
+                        .iter()
+                        .map(|(index, _)| (*index, Some("0".to_owned())))
+                        .collect();
+                    let words = text
+                        .into_iter()
+                        .map(|(_, text)| text)
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    let first = usize::from(!words.is_empty());
+                    let mut items = Vec::new();
+                    for (index, item) in media {
+                        held.push((index, Some((first + items.len()).to_string())));
+                        items.push(item);
+                    }
+                    let step = AntigravityStep::Prompt {
+                        text: words,
+                        media: items,
                         at_ms,
-                    });
+                    };
+                    steps.push((step, shares(&held)));
+                    for (index, text) in further {
+                        let step = AntigravityStep::Prompt {
+                            text,
+                            media: Vec::new(),
+                            at_ms,
+                        };
+                        steps.push((step, shares(&[(index, Some("0".to_owned()))])));
+                    }
                 }
             }
         }
         steps
     }
 
-    fn interrupt_open(&mut self, at_ms: u64) -> Vec<AntigravityStep> {
+    fn interrupt_open(&mut self, at_ms: u64) -> Vec<(AntigravityStep, Vec<Share>)> {
         std::mem::take(&mut self.open)
             .into_iter()
-            .map(|call| AntigravityStep::Tool {
-                call,
-                output: None,
-                error: Some(INTERRUPTED.into()),
-                at_ms,
+            .map(|call| {
+                let step = AntigravityStep::Tool {
+                    call,
+                    output: None,
+                    error: Some(INTERRUPTED.into()),
+                    at_ms,
+                };
+                (step, Vec::new())
             })
             .collect()
     }
 
-    fn write(&mut self, source: Option<Source>, step: AntigravityStep) -> Result<(), String> {
-        let ordinal = self.list.newest.as_ref().map_or(1, |pos| pos.ordinal + 1);
-        // The agent numbers its steps from 0 and the runner its entries from 1.
-        let mid = format!("step-{}", ordinal - 1);
+    fn write(
+        &mut self,
+        source: Option<Source>,
+        step: AntigravityStep,
+        shares: Vec<Share>,
+    ) -> Result<(), String> {
+        let ordinal = self.list.next();
+        // The agent numbers its steps from 0, and its new conversation holds only what
+        // moves. The runner's numbers are the chat's, which go on after a border.
+        let mid = format!("step-{}", ordinal - self.list.first);
         let body = body(&mid, &step);
         let (role, has_tools) = match &step {
             AntigravityStep::Model { calls, .. } => (Role::Assistant, !calls.is_empty()),
@@ -281,6 +403,7 @@ impl<W: Write> Steps<W> {
             .list
             .entry(source.as_ref(), mid)
             .map_err(|error| error.to_string())?;
+        self.list.row(|| (body.clone(), shares));
         if numbered {
             self.carrier = Some(ordinal);
         }
@@ -327,11 +450,22 @@ impl<W: Write> Steps<W> {
             tail_role = Some(tail.role);
             tail_source = tail.source;
         }
+        // The agent's steps hold no marker of ours: the view alone says what is sent.
+        let after_border = self.list.place()?.map(|(placed, _)| {
+            self.cut = None;
+            Settled {
+                marker: None,
+                checkpoint: self.list.first_tag(),
+                numbers: placed.numbers,
+                high: placed.high,
+            }
+        });
         self.out.flush()?;
         self.list
             .messages
             .finish(self.list.tag_floor, &self.list.newest)?;
         Ok(Finished {
+            after_border,
             list: self.list,
             cut: self.cut,
             tail_source,
@@ -623,8 +757,10 @@ mod tests {
                 source: Some(source),
                 role,
                 blocks: blocks.as_array().unwrap().clone(),
+                from: Vec::new(),
                 time_ms: 1,
                 model: None,
+                provider: None,
                 cuts: Vec::new(),
             })
         };

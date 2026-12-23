@@ -37,7 +37,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_payer_pending_run', 'thalamus_block_order',
                                   'thalamus_stopped_steps', 'thalamus_submit_call_index',
                                   'thalamus_import_prepare', 'thalamus_tool_result',
-                                  'thalamus_call_recovery', 'thalamus_idle_checks')
+                                  'thalamus_call_recovery', 'thalamus_idle_checks',
+                                  'thalamus_closed_parts')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -116,6 +117,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_tool_result".into(), 1),
         ("thalamus_call_recovery".into(), 1),
         ("thalamus_idle_checks".into(), 1),
+        ("thalamus_closed_parts".into(), 1),
     ])
 }
 
@@ -151,7 +153,10 @@ fn recovery_index_covers_existing_calls_and_tracks_rollback_writes() {
     let open_previous = || {
         let store = crate::removals::open(&descriptor).unwrap();
         for (name, chain) in crate::store_schema::CHAINS {
-            if !matches!(name, "thalamus_call_recovery" | "thalamus_idle_checks") {
+            if !matches!(
+                name,
+                "thalamus_call_recovery" | "thalamus_idle_checks" | "thalamus_closed_parts"
+            ) {
                 thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
             }
         }
@@ -618,6 +623,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_tool_result");
     previous.remove("thalamus_call_recovery");
     previous.remove("thalamus_idle_checks");
+    previous.remove("thalamus_closed_parts");
     for (name, chain) in crate::store_schema::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -689,6 +695,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                 || name.starts_with("harness_runner_stream_discard")
                 || name.starts_with("harness_runner_held_step")
                 || name.starts_with("harness_runner_stopped_step")
+                || name.starts_with("harness_runner_closed_")
+                || name.starts_with("harness_runner_sealed_")
                 || name.starts_with("harness_runner_tool_result")
                 || name.starts_with("runner_move_")
                 || name.starts_with("thalamus_import_")
@@ -728,11 +736,15 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_delivery_session",
             "harness_runner_budget_release_due",
             "harness_runner_call_message",
+            "harness_runner_closed_part_collect",
+            "harness_runner_closed_session_part",
             "harness_runner_held_step_number",
             "harness_runner_held_step_ref",
             "harness_runner_legacy_discard_attempted",
             "harness_runner_routing_admissions_session",
             "harness_runner_run_by_id",
+            "harness_runner_sealed_move_id",
+            "harness_runner_sealed_package_cut",
             "harness_runner_stopped_step_ref",
             "harness_runner_stopped_step_request",
             "harness_runner_stopped_step_response",
@@ -753,6 +765,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "thalamus_import_preparation_install_key",
             "thalamus_import_preparation_live",
             "harness_runner_budget_release",
+            "harness_runner_closed_part",
+            "harness_runner_closed_session",
             "harness_runner_held_step",
             "harness_runner_imported_display",
             "harness_runner_imported_media",
@@ -764,6 +778,9 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_pending_import",
             "harness_runner_retirement_erase",
             "harness_runner_routing_admissions",
+            "harness_runner_sealed_move",
+            "harness_runner_sealed_package",
+            "harness_runner_sealed_reply",
             "harness_runner_stopped_step",
             "harness_runner_stream_discard",
             "harness_runner_tool_result",

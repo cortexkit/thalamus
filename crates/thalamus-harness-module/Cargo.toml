@@ -60,6 +60,7 @@ thalamus-harness = { path = "../thalamus-harness" }
 thalamus-harness-pi = { path = "../thalamus-harness-pi" }
 thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
 thalamus-harness-support = { path = "../thalamus-harness-support" }
+thalamus-harness-archive = { path = "../thalamus-harness-archive" }
 thalamus-harness-runner = { path = "../thalamus-harness-runner" }
 uuid = { version = "1", features = ["v4", "serde"] }
 rand = { workspace = true }
@@ -129,7 +130,7 @@ jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "9a1b4f3d900a76249fa4984ab555cabf23963f1b" }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
 [dev-dependencies]

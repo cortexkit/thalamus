@@ -64,8 +64,9 @@ impl Runner {
     /// The contract ordinal of message `mid` as the runner's index places it on the
     /// session's `line`: its index ordinal less the entries the runner wrote itself before
     /// it, plus the messages a restart left behind before it ([`super::before`]), or a
-    /// left-behind message's own. `None` when the index doesn't hold it, or holds it only
-    /// as an entry the runner wrote.
+    /// left-behind message's own. The message at the session's border has its number in the
+    /// chat, though the index starts after it. `None` when the index doesn't hold it, or holds
+    /// it only as an entry the runner wrote.
     pub(super) fn indexed_ordinal(
         &self,
         session_ref: &str,
@@ -73,9 +74,34 @@ impl Runner {
         line: &super::before::Line,
         mid: &str,
     ) -> Result<Option<u64>, Refusal> {
-        self.store
+        let indexed = self
+            .store
             .read(session_ref, |tx| line.ordinal_of(tx, &session.lineage, mid))
-            .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))
+            .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        Ok(match indexed {
+            Some(ordinal) => Some(ordinal),
+            None => self
+                .border_window(session_ref, mid)?
+                .map(|base| base.ordinal),
+        })
+    }
+
+    /// The window after the session's border when `through` is the border's message: a cut
+    /// there names a message neither the index nor the host holds, and leaves out nothing
+    /// they do hold.
+    pub(super) fn border_window(
+        &self,
+        session_ref: &str,
+        through: &str,
+    ) -> Result<Option<WindowBase>, Refusal> {
+        match self.compaction() {
+            Some(compaction) => Ok(compaction
+                .sessions
+                .views(session_ref)
+                .map_err(unavailable)?
+                .window_at_border(through)),
+            None => Ok(None),
+        }
     }
 
     /// Message `gone`, a cut the session's views or reads start at, is no longer on the
@@ -116,6 +142,11 @@ impl Runner {
             .store
             .read(session_ref, |tx| tx.newest_history_change())
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        // An undo that left nothing after the border can't be settled by reading less: the
+        // message it left as the chat's newest is sealed.
+        if let Some(refusal) = self.undone_past_border(session_ref, views.border.as_ref())? {
+            return Err(refusal);
+        }
         let line = self.whole_line(session_ref, session).await?;
         let window_cut = window.map(|base| line.without_left_behind(base.ordinal));
         let bound = match (changed, window_cut) {
@@ -147,7 +178,7 @@ impl Runner {
         }
         let anchored = match &anchor {
             Some(mid) => self.indexed_ordinal(session_ref, session, &line, mid)?,
-            None => Some(0),
+            None => Some(views.first_ordinal() - 1),
         };
         // A moved session numbers the messages after its move's cut from above its
         // provider's checkpoint, and the moved history before it by position: a window
@@ -162,7 +193,7 @@ impl Runner {
         }
         let from = match &kept {
             Some(mid) => self.indexed_ordinal(session_ref, session, &line, mid)?,
-            None => Some(1),
+            None => Some(views.first_ordinal()),
         };
         tracing::warn!(target: "compaction", session = session_ref, gone, anchor = anchor.as_deref(),
             kept = kept.as_deref(), from_ordinal = from, applied = applied.as_ref().map(|(version, _)| *version),

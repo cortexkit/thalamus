@@ -88,6 +88,26 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("rollback_runner_window_unsupported", out)
 
+    def test_an_open_move_with_sealed_parts_refuses_a_build_without_them(self) -> None:
+        store = self.store({"thalamus_closed_parts": 1})
+        with sqlite3.connect(store) as conn:
+            conn.execute("CREATE TABLE harness_runner_sealed_move(cut_id TEXT, left_at INTEGER)")
+            conn.execute("INSERT INTO harness_runner_sealed_move VALUES ('done', 5)")
+        knows = self.binary("knows", {"thalamus_closed_parts": 1})
+        older = self.binary("older", {"thalamus_ledger": 1})
+        code, out = self.run_probe("--staged", knows, "--rollback", older, "--store", store)
+        self.assertEqual(code, 0, out)
+        with sqlite3.connect(store) as conn:
+            conn.execute("INSERT INTO harness_runner_sealed_move VALUES ('open', NULL)")
+        code, out = self.run_probe("--staged", knows, "--rollback", older, "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("REFUSAL thalamus_closed_parts 1 rollback_sealed_move_unsupported", out)
+        code, out = self.run_probe("--staged", older, "--rollback", knows, "--store", store)
+        self.assertEqual(code, 1, out)
+        self.assertIn("REFUSAL thalamus_closed_parts 1 staged_sealed_move_unsupported", out)
+        code, out = self.run_probe("--staged", knows, "--rollback", knows, "--store", store)
+        self.assertEqual(code, 0, out)
+
     def test_unpruned_runner_window_keeps_the_old_rollback(self) -> None:
         store = self.store({"harness_runner": 7, "runner_window": 1})
         self.window(store, 0)

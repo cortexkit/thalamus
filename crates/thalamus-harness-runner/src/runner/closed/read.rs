@@ -1,0 +1,512 @@
+//! Answers about a chat's closed messages, from the sealed files that hold them.
+//!
+//! A chat that changed its harness has its messages up to a border only in sealed parts
+//! ([`super::super::harness_move::border`]): the parts that other modules or earlier sessions
+//! wrote, and this module's own. Here a read finds the part that holds a message and serves it
+//! as a *closed row*: the same members beside the message as before it was sealed, and the
+//! message itself in Model Runner's schema and with Model Runner's names for its parts, whichever
+//! harness wrote it. A display page has the rows that every runner's display page has.
+//!
+//! The compaction provider and the runner itself get a message's parts under their stored ids
+//! ([`Runner::closed_entries`], [`Runner::closed_named`], [`Runner::closed_tag`]).
+
+use std::sync::Arc;
+
+use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_llm_runner::display::{DisplayEntry, Limits};
+use cortexkit_role_llm_runner::history::HistoryEntry;
+use cortexkit_role_llm_runner::read::{descriptors::DESCRIPTOR_MESSAGE_MAX, MediaMode};
+use cortexkit_role_llm_runner::{errors, sealed::check_parts};
+use serde_json::{json, Value};
+use thalamus_harness_archive::{
+    display_row, read_row, ArchiveError, ClosedRow, Numbered, Reader, SealedPart, SealedThrough,
+};
+
+#[cfg(test)]
+mod tests;
+
+use super::files::blocking;
+use crate::runner::{Refusal, Runner};
+
+/// The members that a row has on every read. The others are answered when the caller asks
+/// for them, as on the runner's own rows.
+const ALWAYS: [&str; 5] = [
+    "written_at",
+    "delivered_as",
+    "tool_calls",
+    "run",
+    "completed_at",
+];
+
+/// Which optional members a read asks for, and how it wants media and large payloads: the same
+/// members of the request, with the same defaults, as for the runner's own rows.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::runner) struct Members {
+    pub display_facts: bool,
+    pub rich_ui: bool,
+    pub reply_method: bool,
+    pub media: MediaMode,
+    /// `tool_media: "refs"`: a tool result with media keeps its parts.
+    pub tool_media: bool,
+}
+
+/// The form of a page's rows.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runner) enum Form<'a> {
+    /// Rows with the message in Model Runner's schema.
+    Rows(Members),
+    /// `session.history`'s display rows, which have one form for every runner.
+    Display(Option<&'a Limits>),
+}
+
+/// Which closed messages a page covers.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runner) enum Span {
+    /// Message `from` and the ones after it.
+    From(u64),
+    /// The messages directly before `end`.
+    Before(u64),
+}
+
+/// Closed rows in order. They cover the numbers from `first` up to, but not including, `next`.
+#[derive(Debug)]
+pub(in crate::runner) struct ClosedRows {
+    pub rows: Vec<Value>,
+    pub first: u64,
+    pub next: u64,
+}
+
+/// Where a read starts, as `session.read` says it.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runner) enum Start<'a> {
+    Ordinal(u64),
+    After(&'a str),
+    /// The newest messages.
+    Tail,
+}
+
+/// What names a closed message.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::runner) enum Named<'a> {
+    Mid(&'a str),
+    /// The key of a call that this module's runner made.
+    Call(&'a str),
+}
+
+/// How many messages one look into a part takes at most.
+const ROWS_AT_ONCE: u64 = 32;
+
+impl Runner {
+    /// The parts that hold the chat's messages up to `border`, oldest first, without a gap. The
+    /// last one can go on after it: this session's own closed messages follow the border.
+    pub(in crate::runner) fn closed_parts(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+    ) -> Result<Vec<SealedPart>, Refusal> {
+        let missing = |why: &str| refused(border.ordinal, "missing", why);
+        let closed = self
+            .store
+            .read(session_ref, |tx| tx.closed_session())?
+            .ok_or_else(|| missing("the chat's list of sealed parts is missing"))?;
+        if let Some(why) = &closed.part.damaged {
+            return Err(refused(border.ordinal, "damaged", why));
+        }
+        let mut parts = closed.earlier;
+        let reached = parts.last().map_or(0, |part| part.through.ordinal);
+        if reached < border.ordinal {
+            let own = closed
+                .part
+                .reference
+                .ok_or_else(|| missing("this runner's own sealed part is empty"))?;
+            parts.push(own);
+        }
+        check_parts(&parts).map_err(|error| missing(&error.to_string()))?;
+        let end = parts.last().map(|part| &part.through);
+        if end.is_none_or(|end| end.ordinal < border.ordinal) {
+            return Err(missing("the chat's sealed parts don't reach its border"));
+        }
+        Ok(parts)
+    }
+
+    /// The closed messages that a page covers when it starts at or before `border`. `end` is
+    /// the number after the session's newest message.
+    pub(in crate::runner) async fn closed_start(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        border: &SealedThrough,
+        end: u64,
+        start: Start<'_>,
+    ) -> Result<Option<Span>, Refusal> {
+        Ok(match start {
+            Start::Ordinal(from) => (from <= border.ordinal).then_some(Span::From(from)),
+            // With nothing after the border yet, the newest messages are closed ones.
+            Start::Tail => (end == border.ordinal + 1).then_some(Span::Before(end)),
+            Start::After(mid) => {
+                let own = mid == border.mid
+                    || self
+                        .store
+                        .read(session_ref, |tx| tx.entry_ordinal(lineage, mid))?
+                        .is_some();
+                if own {
+                    None
+                } else {
+                    self.closed_named(session_ref, border, Named::Mid(mid))
+                        .await?
+                        .map(|row| Span::From(row.closed.entry.ordinal + 1))
+                }
+            }
+        })
+    }
+
+    /// The reader of the part that holds message `ordinal`, and the part's bounds. The part that
+    /// holds the border ends there.
+    async fn closed_reader(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+        ordinal: u64,
+    ) -> Result<(Arc<Reader>, u64, u64), Refusal> {
+        let part = self
+            .closed_parts(session_ref, border)?
+            .into_iter()
+            .find(|part| (part.first..=part.through.ordinal).contains(&ordinal))
+            .ok_or_else(|| Refusal::invalid("from_ordinal"))?;
+        Ok((
+            self.closed_part_reader(&part, border).await?,
+            part.first,
+            part.through.ordinal.min(border.ordinal),
+        ))
+    }
+
+    /// The number of the first message of `part`, and the number and the id of the last one it
+    /// names, as its files have them.
+    pub(in crate::runner) async fn closed_part_ends(
+        &self,
+        part: &SealedPart,
+    ) -> Result<Option<(u64, (u64, String))>, Refusal> {
+        let reader = self.closed_part_reader(part, &part.through).await?;
+        let (first, through) = (part.first, part.through.ordinal);
+        let (first, last) = blocking(move || async move {
+            Ok((reader.rows(first, 1).await?, reader.rows(through, 1).await?))
+        })
+        .await
+        .map_err(|error| unreadable(through, &error))?;
+        Ok(first
+            .first()
+            .zip(last.into_iter().next())
+            .map(|(first, last)| {
+                let last = last.closed.entry;
+                (first.closed.entry.ordinal, (last.ordinal, last.mid))
+            }))
+    }
+
+    async fn closed_part_reader(
+        &self,
+        part: &SealedPart,
+        border: &SealedThrough,
+    ) -> Result<Arc<Reader>, Refusal> {
+        let through = part.through.ordinal.min(border.ordinal);
+        let files = self.closed_files().ok_or_else(|| {
+            refused(
+                through,
+                "unsupported",
+                "this runner isn't set up to open sealed history",
+            )
+        })?;
+        let failed = |error: ArchiveError| unreadable(through, &error);
+        let reader = files.reader(part).await.map_err(failed)?;
+        // The reference vouches for its own end, not for a border before it.
+        if part.through.ordinal >= border.ordinal {
+            let (reader, border) = (reader.clone(), border.clone());
+            let reaches = blocking(move || async move { reader.reaches(&border).await });
+            if !reaches.await.map_err(failed)? {
+                return Err(refused(
+                    through,
+                    "mismatch",
+                    "the sealed part has another message at the chat's border",
+                ));
+            }
+        }
+        Ok(reader)
+    }
+
+    /// Up to `limit` closed messages of `span` that `keep` measures at no more than `cap` bytes
+    /// together, or the one nearest the span's bound when it alone is larger. `keep` answers
+    /// `None` for a message to leave out.
+    async fn closed_span<T>(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+        span: Span,
+        (limit, cap): (usize, usize),
+        mut keep: impl FnMut(ClosedRow) -> Result<Option<(usize, T)>, Refusal>,
+    ) -> Result<(Vec<T>, u64, u64), Refusal> {
+        let (forward, mut first, mut next) = match span {
+            Span::From(from) => (true, from.max(1), from.max(1)),
+            Span::Before(end) => {
+                let end = end.clamp(1, border.ordinal + 1);
+                (false, end, end)
+            }
+        };
+        let (mut kept, mut used) = (Vec::new(), 0);
+        'pages: while kept.len() < limit {
+            let at = if forward { next } else { first - 1 };
+            if at == 0 || at > border.ordinal {
+                break;
+            }
+            let (reader, part_first, through) = self.closed_reader(session_ref, border, at).await?;
+            let count = ((limit - kept.len()) as u64).min(ROWS_AT_ONCE);
+            let from = if forward {
+                at
+            } else {
+                part_first.max((at + 1).saturating_sub(count))
+            };
+            let count = if forward {
+                count.min(through + 1 - at)
+            } else {
+                at + 1 - from
+            };
+            let mut rows = blocking(move || async move { reader.rows(from, count as usize).await })
+                .await
+                .map_err(|error| unreadable(through, &error))?;
+            if !forward {
+                rows.reverse();
+            }
+            for row in rows {
+                let ordinal = row.closed.entry.ordinal;
+                let row = match keep(row) {
+                    // The page ends before a message that no page can hold. Only a read that starts
+                    // at that message is refused.
+                    Err(refusal) if refusal.code == errors::REPLY_TOO_LARGE && !kept.is_empty() => {
+                        break 'pages
+                    }
+                    row => row?,
+                };
+                if let Some((size, row)) = row {
+                    if !kept.is_empty() && used + size > cap {
+                        break 'pages;
+                    }
+                    // The comma between two rows.
+                    used += size + 1;
+                    kept.push(row);
+                }
+                if forward {
+                    next = ordinal + 1;
+                } else {
+                    first = ordinal;
+                }
+            }
+        }
+        if !forward {
+            kept.reverse();
+        }
+        Ok((kept, first, next))
+    }
+
+    /// A page of closed rows. Messages that were never listed are left out, so it can
+    /// hold fewer rows than numbers.
+    pub(in crate::runner) async fn closed_rows(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+        span: Span,
+        (limit, cap): (usize, usize),
+        form: Form<'_>,
+    ) -> Result<ClosedRows, Refusal> {
+        let failed = |error: ArchiveError| unreadable(border.ordinal, &error);
+        let (rows, first, next) = self
+            .closed_span(session_ref, border, span, (limit, cap), |row| {
+                if !row.closed.listed {
+                    return Ok(None);
+                }
+                let row = match form {
+                    Form::Rows(members) => {
+                        let ordinal = row.closed.entry.ordinal;
+                        match served(&row, members).map_err(failed)? {
+                            Some(row) => row,
+                            None => return Err(self.indescribable(session_ref, ordinal)?),
+                        }
+                    }
+                    Form::Display(limits) => displayed(row, limits).map_err(failed)?,
+                };
+                Ok(Some((row.to_string().len(), row)))
+            })
+            .await?;
+        Ok(ClosedRows { rows, first, next })
+    }
+
+    /// The refusal of closed message `ordinal`, which is over the limit of descriptors.
+    fn indescribable(&self, session_ref: &str, ordinal: u64) -> Result<Refusal, Refusal> {
+        let session = self.session(session_ref)?.map(|session| session.session);
+        Ok(Refusal::new(
+            errors::REPLY_TOO_LARGE,
+            "the message's structure does not fit the descriptor budget",
+            Some(json!({
+                "limit": DESCRIPTOR_MESSAGE_MAX,
+                "subject": {"kind": "message", "session": session, "ordinal": ordinal},
+            })),
+        ))
+    }
+
+    /// The compaction provider's entries of the closed messages from `from` on, until `full`
+    /// says that they fill its page or the border is reached.
+    pub(in crate::runner) async fn closed_entries(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+        from: u64,
+        full: impl Fn(&[Entry]) -> bool,
+    ) -> Result<Vec<Entry>, Refusal> {
+        let mut entries = Vec::new();
+        let mut from = from.max(1);
+        while from <= border.ordinal && !full(&entries) {
+            let limit = ROWS_AT_ONCE as usize;
+            let (read, _, next) = self
+                .closed_span(
+                    session_ref,
+                    border,
+                    Span::From(from),
+                    (limit, usize::MAX),
+                    |row| Ok(Some((0, row.closed.entry))),
+                )
+                .await?;
+            entries.extend(read);
+            from = next;
+        }
+        Ok(entries)
+    }
+
+    /// The closed message that `named` names. `None` when no part holds it.
+    pub(in crate::runner) async fn closed_named(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+        named: Named<'_>,
+    ) -> Result<Option<ClosedRow>, Refusal> {
+        for part in self.closed_parts(session_ref, border)?.into_iter().rev() {
+            let reader = self.closed_part_reader(&part, border).await?;
+            let found = match named {
+                Named::Mid(mid) => {
+                    let mid = mid.to_owned();
+                    blocking(move || async move { reader.row_by_id(&mid).await }).await
+                }
+                Named::Call(key) => {
+                    let key = key.to_owned();
+                    blocking(move || async move {
+                        reader
+                            .row_by_call_key(thalamus_harness_support::MODULE_ID, &key)
+                            .await
+                    })
+                    .await
+                }
+            }
+            .map_err(|error| unreadable(part.through.ordinal, &error))?
+            .filter(|row| row.closed.entry.ordinal <= border.ordinal);
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    /// What the chat's closed messages say about the `§N§` number `tag`.
+    pub(in crate::runner) async fn closed_tag(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+        tag: u64,
+    ) -> Result<Numbered, Refusal> {
+        for part in self.closed_parts(session_ref, border)? {
+            if tag <= part.tag_before || tag > part.through.tag_checkpoint {
+                continue;
+            }
+            let reader = self.closed_part_reader(&part, border).await?;
+            let found = blocking(move || async move { reader.row_by_tag(tag).await })
+                .await
+                .map_err(|error| unreadable(part.through.ordinal, &error))?;
+            return Ok(match found {
+                Numbered::Row(row) if row.closed.entry.ordinal > border.ordinal => {
+                    Numbered::Nothing
+                }
+                found => found,
+            });
+        }
+        Ok(Numbered::Nothing)
+    }
+
+    /// The type and bytes of a picture or file that a closed message shows.
+    pub(in crate::runner) async fn closed_medium(
+        &self,
+        session_ref: &str,
+        border: &SealedThrough,
+        sha256: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, Refusal> {
+        for part in self.closed_parts(session_ref, border)?.into_iter().rev() {
+            let reader = self.closed_part_reader(&part, border).await?;
+            let sha256 = sha256.to_owned();
+            let found = blocking(move || async move { reader.medium(&sha256).await })
+                .await
+                .map_err(|error| unreadable(part.through.ordinal, &error))?
+                .filter(|medium| medium.ordinal <= border.ordinal);
+            if let Some(medium) = found {
+                return Ok(Some((medium.mime, medium.bytes)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The refusal of closed rows to a caller that didn't ask for their form.
+pub(in crate::runner) fn not_requested(border: &SealedThrough) -> Refusal {
+    Refusal::new(
+        "sealed_history_not_requested",
+        "these messages are in the chat's sealed history; ask with include_sealed",
+        Some(json!({ "through": border.ordinal })),
+    )
+}
+
+/// The row of `row` in a page with `row_shape: "broca"`. `None` when the message is too large for
+/// descriptors, whatever they leave out.
+pub(in crate::runner) fn served(
+    row: &ClosedRow,
+    members: Members,
+) -> Result<Option<Value>, ArchiveError> {
+    let asked = |name: &str| match name {
+        name if ALWAYS.contains(&name) => true,
+        "rich_ui" => members.rich_ui,
+        "reply_method" => members.reply_method,
+        _ => members.display_facts,
+    };
+    read_row(row, asked, members.media, members.tool_media)
+}
+
+/// The entry of `row` on a page of `session.history` in display form.
+fn displayed(row: ClosedRow, limits: Option<&Limits>) -> Result<Value, ArchiveError> {
+    let shown = display_row(&row, limits)?;
+    let entry = row.closed.entry;
+    let history = HistoryEntry::new(entry.ordinal, entry.mid, entry.written_at, row.message);
+    Ok(json!(DisplayEntry::from_history(&history, shown)))
+}
+
+pub(in crate::runner) fn unreadable(through: u64, error: &ArchiveError) -> Refusal {
+    let reason = error.reason();
+    tracing::warn!(target: "closed", through, reason, %error, "a chat's sealed messages can't be read");
+    refused(through, reason, &error.to_string())
+}
+
+/// `sealed_part_unreadable` for the part that ends at message `through`.
+fn refused(through: u64, reason: &str, why: &str) -> Refusal {
+    Refusal::new(
+        "sealed_part_unreadable",
+        &format!(
+            "the chat's messages up to {through} are in sealed history that can't be read: {why}"
+        ),
+        Some(json!({
+            "through": through,
+            "reason": reason,
+            "retryable": matches!(reason, "key_unavailable" | "io"),
+        })),
+    )
+}

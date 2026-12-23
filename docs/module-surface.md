@@ -246,6 +246,8 @@ layer. A missing file means no host is installed. The format-2 file has only the
 | `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
 | `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
 | `model_facts.enabled` | Off by default. When `true`, use [catalog model facts](model-facts.md) for OpenCode 2 servers and hosted Pi processes. `opencode2.hosts.env.OPENCODE_MODELS_PATH` becomes the base file for rendering OpenCode's list. The [catalog's trust state](model-facts.md#trust) is checked with the switch off too. |
+| `closed_history.enabled` | Off by default. When `true`, the messages of an agent's chat that its applied compaction view no longer sends are copied into encrypted files under `<data>/closed-history/`, in the background. The chat still reads its harness. Needs read access to the vault's session-storage key; without it nothing is copied. |
+| `closed_history.sessions` | The harness's session names of the chats to copy. Without it, every agent's chat is copied. A chat that has sealed files goes on being copied after it changed its harness. Any other chat changes its harness as if `closed_history` were off. |
 | `pi.plugins` | Ordered list of absolute sign-in package folders for hosted heads and on-demand Pi. An empty list loads none; an omitted list uses the legacy Anthropic fallback (§3.2). |
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
 | `pi.hosted_heads.cache_policy`, `pi.hosted_heads.env` | Cache policy providers and deployment variables for hosted heads. |
@@ -878,6 +880,52 @@ sets aside the native folder under the module's private `harness-move-reset/` di
 It removes the destination's runner and compaction state without retiring its ref. The
 waiting view is left in `moved-views/`: translate under the same name again, then have
 prefrontal start and adopt it. A repeated reset before translating again reports `already reset`.
+
+#### Moves that leave sealed messages behind
+
+While the deployment keeps sealed history (`closed_history.enabled`), prefrontal can move a
+chat between the harnesses of this module without copying its closed messages. They stay in
+the chat's sealed part, and only the messages after the border move. The requests and answers
+are those of §9.29 and §9.31.4 in `cortexkit-role-llm-runner`'s CONTRACT.md. A request without `move_id` is the call
+described above, and without the setting each of these requests is refused as unknown.
+
+A chat can go from OpenCode 2 to Claude Code and back, and from either to Antigravity. From
+Antigravity it can go to OpenCode 2 or Claude Code, and from Pi to any of the three. Out of
+Antigravity and Pi the messages in use travel in the package; the calls described above still
+refuse these two as a source. A model's signed reasoning is kept only when Anthropic signed it and
+the new session uses the same model. All other reasoning, and every part that a harness has no
+place for, stays behind and is named in the list with an empty `to`.
+
+| Call | Route | What it does |
+|---|---|---|
+| `harness_move.freeze` with `move_id` | source | While messages before the border are still to be sealed it answers `sealing: {done, total}` and holds nothing. The first answer without `sealing` takes the hold. `idle: true` comes with the parts and `fits`, and without `sealed` when the chat's messages can't be sealed. A chat that already depends on its parts is then refused `sealed_history_unavailable`, and stays held until the abort. |
+| `harness_move.export` | source | Writes the move's package. For another runner as `reader` it holds the messages after the border and their media. For this module it does so when the chat is on Antigravity or Pi. From OpenCode 2 and Claude Code it is then a header with the parts and no entries, because the import reads the source itself; its `through` is then the border. |
+| `harness_move.package_page`, `harness_move.media_page` | any | Read the package in pages. Only the module that the export named as `reader` and the chat's owner may. |
+| `harness_move.import` | destination | Checks the package, opens every part, then stages the destination as `harness_move.translate` does, from the package's messages when it has any. A package or photo that isn't as it was exported is refused `harness_move_package_invalid`. `session_name` is required for every harness and is the route's session; the harness's own id for the session is another one. `list` still has the form described above, for the messages after the border. A package of another runner is refused `harness_move_source_unavailable`. |
+| `session.install_view` | destination | Installs the first view, version 1, on the staged session, and answers its `{version, checksum}`. `tag_checkpoint` may be left out; otherwise it has to be the highest part number the chat ever gave. The view cuts where the translation did, at the last message, or at the border: then every message that moved is in use. The same view gets the same answer again. |
+| `harness_move.abort` with `move_id` | both | On the source's route it drops the staged chat, the package and the hold. On the destination's it drops the staged chat only. After the start it is refused `harness_move_started`. |
+| `harness_move.release_package` | any | Deletes a package. One that nobody releases is deleted after 24 hours. |
+| `sealed_history.leave` | source | Answers `{}` once the destination has started. |
+| `sealed_history.release_part` | any | Deletes a part and every session whose messages it holds, once the chat has left them all. |
+
+A final answer is kept under its `request_key`, so a repeated call gets it again, also after a
+restart of the module. A refusal that can pass isn't kept.
+
+The destination's start leaves the source for good. From then on it refuses every operation
+as `session_left`, except `session.send_status`, `run.status`, `run.result` and
+`role.describe`, and it doesn't expire. `session.release` is refused `sealed_part_in_use`
+while the part holds messages of the session.
+
+A closed message is served as Model Runner serves its own. `session.read` and raw
+`session.history` follow the asked `media` mode for it too, and every member that names a part
+of it says `m7#0`: the message's number minus one, then the block's position. That name stays
+when the chat changes its runner again. `session.entries` says `0`, the position alone.
+
+The sealed files have Model Runner's storage format. Its crate `broca-neutral` turns a closed
+message into stored rows and back, for this module and for Model Runner alike, so a message
+doesn't depend on which of them stored it. This module leaves each result where the harness has
+it, and stores no provider signature. `thalamus-harness-archive` adds what that crate doesn't
+carry yet: what was cut from a result for the model, and the runner of a call that has no key.
 
 `scenario.copy` (mutate) takes `{session}`, the native id of an idle session on the
 shared OpenCode 2 server. It admits the same unscoped operator as

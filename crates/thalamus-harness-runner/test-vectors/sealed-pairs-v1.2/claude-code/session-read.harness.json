@@ -1,0 +1,570 @@
+{
+  "history_version": 0,
+  "incarnation": "inc_fixture",
+  "messages": [
+    {
+      "host_parts": [
+        {
+          "part": "0"
+        }
+      ],
+      "message": {
+        "content": [
+          {
+            "text": "A fixture question",
+            "type": "text"
+          },
+          {
+            "source": {
+              "data": {
+                "byte_size": 69,
+                "height": 1,
+                "kind": "image",
+                "mime": "image/png",
+                "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                "type": "media_ref",
+                "width": 1
+              },
+              "media_type": "image/png",
+              "type": "base64"
+            },
+            "type": "image"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "msg_00000000",
+      "ordinal": 1,
+      "role": "user",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1000
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "thinking": "Checking",
+            "type": "thinking"
+          },
+          {
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "id": "toolu_1",
+            "input": {
+              "sample": true
+            },
+            "name": "echo",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_00000001",
+      "ordinal": 2,
+      "reply_method": "say",
+      "rich_ui": {
+        "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "dialect": "1.0"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "fixture-run"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_00000001/toolu_1",
+          "indeterminate": false,
+          "tool_call_id": "toolu_1"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "msg_00000001/toolu_1",
+          "finished_at": 1900,
+          "schema_pin": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "started_at": 1100,
+          "tool_call_id": "toolu_1"
+        }
+      ],
+      "written_at": 1001
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "fixture output",
+                "type": "text"
+              }
+            ],
+            "is_error": false,
+            "tool_use_id": "toolu_1",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "msg_00000002",
+      "notices": [
+        {
+          "call_key": "msg_00000001/toolu_1",
+          "delivered_as": "tool_result",
+          "part": 0,
+          "send_id": "fixture-ride",
+          "sender": "fixture-module",
+          "text": "A riding notice"
+        }
+      ],
+      "ordinal": 3,
+      "role": "user",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1002
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "thinking": "Checking",
+            "type": "thinking"
+          },
+          {
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "id": "toolu_3",
+            "input": {
+              "sample": true
+            },
+            "name": "structured",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_00000003",
+      "ordinal": 4,
+      "reply_method": "say",
+      "rich_ui": {
+        "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "dialect": "1.0"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "fixture-run"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_00000003/toolu_3",
+          "indeterminate": false,
+          "tool_call_id": "toolu_3"
+        }
+      ],
+      "written_at": 1003
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "{\"ok\":true}",
+                "type": "text"
+              }
+            ],
+            "is_error": false,
+            "tool_use_id": "toolu_3",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "msg_00000004",
+      "ordinal": 5,
+      "role": "user",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1004
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "thinking": "Checking",
+            "type": "thinking"
+          },
+          {
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "id": "toolu_5",
+            "input": {
+              "sample": true
+            },
+            "name": "photo",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_00000005",
+      "ordinal": 6,
+      "reply_method": "say",
+      "rich_ui": {
+        "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "dialect": "1.0"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "fixture-run"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_00000005/toolu_5",
+          "indeterminate": false,
+          "tool_call_id": "toolu_5"
+        }
+      ],
+      "written_at": 1005
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "text": "A carrying message with text",
+            "type": "text"
+          },
+          {
+            "content": [
+              {
+                "text": "fixture photo",
+                "type": "text"
+              },
+              {
+                "source": {
+                  "data": {
+                    "byte_size": 69,
+                    "height": 1,
+                    "kind": "image",
+                    "mime": "image/png",
+                    "sha256": "b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640",
+                    "type": "media_ref",
+                    "width": 1
+                  },
+                  "media_type": "image/png",
+                  "type": "base64"
+                },
+                "type": "image"
+              }
+            ],
+            "is_error": false,
+            "tool_use_id": "toolu_5",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "msg_00000006",
+      "ordinal": 7,
+      "role": "user",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1006
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "thinking": "Checking",
+            "type": "thinking"
+          },
+          {
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "id": "toolu_8",
+            "input": {
+              "sample": true
+            },
+            "name": "failed",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_00000008",
+      "ordinal": 8,
+      "reply_method": "say",
+      "rich_ui": {
+        "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "dialect": "1.0"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "fixture-run"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_00000008/toolu_8",
+          "indeterminate": false,
+          "tool_call_id": "toolu_8"
+        }
+      ],
+      "written_at": 1007
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "fixture failed",
+                "type": "text"
+              }
+            ],
+            "is_error": true,
+            "tool_use_id": "toolu_8",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "msg_00000009",
+      "ordinal": 9,
+      "role": "user",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1008
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "thinking": "Checking",
+            "type": "thinking"
+          },
+          {
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "id": "toolu_10",
+            "input": {
+              "sample": true
+            },
+            "name": "denied",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_00000010",
+      "ordinal": 10,
+      "reply_method": "say",
+      "rich_ui": {
+        "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "dialect": "1.0"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "fixture-run"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_00000010/toolu_10",
+          "indeterminate": false,
+          "tool_call_id": "toolu_10"
+        }
+      ],
+      "tool_times": [
+        {
+          "call_key": "msg_00000010/toolu_10",
+          "tool_call_id": "toolu_10",
+          "unanswered": "denied"
+        }
+      ],
+      "written_at": 1009
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "fixture denied",
+                "type": "text"
+              }
+            ],
+            "is_error": true,
+            "tool_use_id": "toolu_10",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "msg_00000011",
+      "ordinal": 11,
+      "role": "user",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1010
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "thinking": "Checking",
+            "type": "thinking"
+          },
+          {
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "id": "toolu_12",
+            "input": {
+              "sample": true
+            },
+            "name": "say",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_00000012",
+      "ordinal": 12,
+      "reply_method": "say",
+      "rich_ui": {
+        "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "dialect": "1.0"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": false,
+        "run_id": "fixture-run"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_00000012/toolu_12",
+          "indeterminate": false,
+          "tool_call_id": "toolu_12"
+        }
+      ],
+      "written_at": 1011
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "content": [
+              {
+                "text": "fixture reply shown",
+                "type": "text"
+              }
+            ],
+            "is_error": false,
+            "tool_use_id": "toolu_12",
+            "type": "tool_result"
+          }
+        ],
+        "role": "user"
+      },
+      "mid": "msg_00000013",
+      "ordinal": 13,
+      "role": "user",
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1012
+    },
+    {
+      "message": {
+        "content": [
+          {
+            "thinking": "Checking",
+            "type": "thinking"
+          },
+          {
+            "text": "## Fixture reply\n\nThe sample **check** passed.",
+            "type": "text"
+          },
+          {
+            "id": "toolu_14",
+            "input": {
+              "sample": true
+            },
+            "name": "unanswered",
+            "type": "tool_use"
+          }
+        ],
+        "role": "assistant"
+      },
+      "mid": "msg_00000014",
+      "ordinal": 14,
+      "reply_method": "say",
+      "rich_ui": {
+        "catalog_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "dialect": "1.0"
+      },
+      "role": "assistant",
+      "run": {
+        "episode": "1",
+        "final": true,
+        "run_id": "fixture-run"
+      },
+      "time": null,
+      "tool_calls": [
+        {
+          "call_key": "msg_00000014/toolu_14",
+          "indeterminate": false,
+          "tool_call_id": "toolu_14"
+        }
+      ],
+      "written_at": 1013
+    },
+    {
+      "keep": true,
+      "message": {
+        "content": "A notice from another module",
+        "role": "user"
+      },
+      "mid": "fixture-notice",
+      "notice": true,
+      "ordinal": 15,
+      "role": "user",
+      "send_id": "fixture-notice-send",
+      "sender": "fixture-module",
+      "speaks_for": {
+        "agent_id": "fixture-speaker",
+        "name": "Example"
+      },
+      "time": null,
+      "tool_calls": [],
+      "written_at": 1014
+    }
+  ],
+  "next_from_ordinal": 16
+}

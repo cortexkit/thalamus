@@ -23,6 +23,9 @@ struct Host {
     made: Mutex<Option<Instant>>,
     /// The marker the runner asked for, and the messages it puts back.
     marker: Mutex<Option<(WrittenMarker, Vec<Vec<u8>>)>>,
+    /// The messages the marker puts back from the first step on, when a view with another cut
+    /// applies at it.
+    marker_after_step: Mutex<Option<Vec<Vec<u8>>>>,
     /// The step's answer; `None` answers no compaction provider.
     step: Mutex<Option<Result<HostPlan, String>>>,
     /// The render epoch the step answers its plan under; 1 when unset.
@@ -36,6 +39,8 @@ struct Host {
     refused: Mutex<Vec<(String, String)>>,
     /// How many times the history was asked.
     asked: Mutex<usize>,
+    /// The messages that hold several of the chat's, each with their numbers of blocks.
+    pieces: Mutex<HashMap<String, Vec<usize>>>,
     /// The hashes of the messages the host proves hold Claude Code's resume merge.
     resume_merged: Mutex<Vec<String>>,
 }
@@ -117,6 +122,18 @@ impl GatewaySessions for Host {
             .collect())
     }
 
+    async fn moved_pieces(
+        &self,
+        _session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<Vec<usize>>>, String> {
+        let pieces = self.pieces.lock().unwrap();
+        Ok(hashes
+            .iter()
+            .map(|hash| pieces.get(hash).cloned())
+            .collect())
+    }
+
     async fn marker_messages(
         &self,
         _session_ref: &str,
@@ -135,6 +152,9 @@ impl GatewaySessions for Host {
         _thinking: crate::runner::ThinkingMode,
         _account: Option<&str>,
     ) -> Result<Option<super::super::StepAnswer>, String> {
+        if let Some(messages) = self.marker_after_step.lock().unwrap().take() {
+            self.marker.lock().unwrap().as_mut().unwrap().1 = messages;
+        }
         let epoch = self.epoch.lock().unwrap().unwrap_or(1);
         self.step.lock().unwrap().clone().transpose().map(|plan| {
             plan.map(|plan| super::super::StepAnswer {
@@ -859,6 +879,47 @@ async fn the_request_after_a_marker_is_the_one_without_it() {
     assert_eq!(after, without.replace("2.1.318.317", "2.1.318.e3b"));
 }
 
+/// A view that applies at the step right after a marker can cut earlier than the one the marker
+/// was written for. The messages it keeps again are put back for that same request.
+#[tokio::test]
+async fn a_view_that_cuts_before_the_marker_gets_its_messages_at_the_step_it_applies() {
+    use session::*;
+    let host = session_host(8);
+    let entries: Vec<(String, Value)> = ALL[..8]
+        .iter()
+        .enumerate()
+        .map(|(at, raw)| {
+            let value: Value = serde_json::from_str(raw).unwrap();
+            let mid = match value["role"].as_str() {
+                Some("assistant") => format!("msg_{at}"),
+                _ => hash(raw.as_bytes()),
+            };
+            (mid, crate::claude_code::journal::served_form(&value))
+        })
+        .collect();
+    let plan = plan_of(&entries_of(&entries), &view(&entries[1].0, &[]));
+    *host.step.lock().unwrap() = Some(Ok(plan));
+    let kept = ALL[2..7].iter().map(|raw| raw.as_bytes().to_vec());
+    *host.marker_after_step.lock().unwrap() = Some(kept.collect());
+    let after = request(
+        "e3b",
+        &[
+            &merged(
+                &marker("m1", 4),
+                &[text_block_marked(
+                    "[[script:plain]] first prompt after the marker",
+                )],
+            ),
+            S,
+        ],
+    );
+    let without = request("317", &[P1, S, A1, R1, A1B, P2, A2, &last(P3)]);
+    let after = sent(&host, &after).await.unwrap().unwrap();
+    let without = sent(&host, &without).await.unwrap().unwrap();
+    assert_eq!(after, without.replace("2.1.318.317", "2.1.318.e3b"));
+    assert!(host.refused.lock().unwrap().is_empty());
+}
+
 /// A text block carrying Claude Code's cache marker, as the last block of a request.
 fn text_block_marked(text: &str) -> String {
     json!({"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}).to_string()
@@ -941,6 +1002,85 @@ fn host_under(count: usize, edits: Vec<Edit>) -> Host {
     let entries = entries_of(&messages);
     *host.step.lock().unwrap() = Some(Ok(plan_of(&entries, &View::seal(1, edits))));
     host
+}
+
+/// A chat that a harness move wrote can have several of its messages in one that Claude Code
+/// sends. Each gets its own number and its own edits, as if Claude Code sent it alone.
+#[tokio::test]
+async fn messages_that_claude_code_sends_as_one_are_rendered_each_on_its_own() {
+    let block = |text: &str| json!({"type":"text","text":text});
+    let user = |blocks: Value| json!({"role":"user","content":blocks});
+    let answer = |text: &str| json!({"role":"assistant","content":[block(text)]});
+    let chat = [
+        user(json!([block("The first prompt.")])),
+        user(json!([block("The second."), block("With a second text.")])),
+        user(json!([block("The third.")])),
+        answer("An answer."),
+        user(json!([block("The fourth.")])),
+    ];
+    let host = Host::default();
+    let entries: Vec<_> = chat
+        .iter()
+        .enumerate()
+        .map(|(at, message)| {
+            let known = KnownMessage {
+                mid: format!("entry-{at}"),
+                ordinal: at as u64 + 1,
+                parts: parts_of(message),
+            };
+            let mid = known.mid.clone();
+            host.knows(message.to_string().as_bytes(), known);
+            (mid, message.clone())
+        })
+        .collect();
+    let drops = vec![Edit::new(
+        1,
+        EditOp::Drop {
+            mid: "entry-1".into(),
+            part: Some("0".into()),
+        },
+    )];
+    let plan = plan_of(&entries_of(&entries), &View::seal(1, drops));
+    *host.step.lock().unwrap() = Some(Ok(plan));
+    let text = |message: &Value| message.to_string();
+    let one = user(json!([
+        block("The first prompt."),
+        block("The second."),
+        block("With a second text."),
+        block("The third.")
+    ]));
+    host.pieces
+        .lock()
+        .unwrap()
+        .insert(message_hash(&one), vec![1, 2, 1]);
+    let newest = marked_last(&text(&chat[4]));
+    let together = request("317", &[&text(&one), &text(&chat[3]), &newest]);
+    let apart: Vec<_> = chat[..4].iter().map(text).collect();
+    let mut apart: Vec<_> = apart.iter().map(String::as_str).collect();
+    apart.push(&newest);
+    let apart = sent(&host, &request("317", &apart)).await.unwrap().unwrap();
+    let together = sent(&host, &together).await.unwrap().unwrap();
+    assert_eq!(together, apart);
+    let sent: Value = serde_json::from_str(&together).unwrap();
+    let shown: Vec<_> = sent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| match &message["content"] {
+            Value::String(text) => text,
+            blocks => blocks[0]["text"].as_str().unwrap(),
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "\u{a7}1\u{a7} The first prompt.",
+            "\u{a7}3\u{a7} With a second text.",
+            "\u{a7}4\u{a7} The third.",
+            "\u{a7}5\u{a7} An answer.",
+            "\u{a7}6\u{a7} The fourth.",
+        ]
+    );
 }
 
 /// The newest messages the session file didn't hold at the first ask are also numbered by

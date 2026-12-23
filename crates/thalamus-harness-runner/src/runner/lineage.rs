@@ -850,6 +850,8 @@ impl Runner {
                 .clone()
                 .map(|entry| entry.ordinal)
                 .min()
+                // Nothing survived: the new line starts where the old one did.
+                .or_else(|| entries.first().map(|entry| entry.ordinal))
                 .unwrap_or(1),
         };
         let newest_kept_run = survivors

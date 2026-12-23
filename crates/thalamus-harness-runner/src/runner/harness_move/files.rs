@@ -210,6 +210,16 @@ pub fn write<T: serde::Serialize>(path: &Path, body: &T) -> Result<(), Refusal> 
     persist(file, path)
 }
 
+/// Write the whole file `path`. A file that is there already is replaced at once.
+pub(super) fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Refusal> {
+    parents(path)?;
+    let mut file =
+        crate::private_fs::temp_file_in(path.parent().expect("move output has a parent"))
+            .map_err(unavailable)?;
+    file.write_all(bytes).map_err(unavailable)?;
+    persist(file, path)
+}
+
 pub(super) fn digest(path: &Path, deadline: Instant) -> Result<String, Refusal> {
     let file = crate::private_fs::open_regular(path).map_err(unavailable)?;
     digest_file(&file, Some(deadline))

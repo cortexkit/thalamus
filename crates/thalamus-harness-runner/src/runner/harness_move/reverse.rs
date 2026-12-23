@@ -1,11 +1,12 @@
-//! Write a bounded stream of Claude Code entries as an OpenCode 2 session import.
+//! Write a bounded stream of messages in Anthropic's form as an OpenCode 2 session import.
 
 use super::{
-    mapping::{Role, Source},
+    mapping::{self, Role, Row, Source},
     move_hosts::MoveHosts,
     move_in::Model,
-    result_cuts::SourceCuts,
-    transcript::{Finished, MoveList, Position},
+    result_cuts::{MappedCut, SourceCuts},
+    sealed_list::{BlockPart, Blocks, Share},
+    transcript::{Finished, MoveList, Position, Settled},
     Direction, Numbers, SessionRecord,
 };
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
@@ -25,21 +26,36 @@ pub struct Transcript<'a, W> {
     cut: Option<Position>,
     list: MoveList,
     pending: Option<Pending>,
+    /// The rows of a move after a border: where the marker stands between them is known
+    /// only once the last one is in.
+    held: Vec<Value>,
     wrote_row: bool,
     broca: bool,
 }
 
 struct Pending {
-    source: Source,
+    /// `None` for a further text of the message the row before it names.
+    source: Option<Source>,
     role: Role,
     has_tools: bool,
     row: Value,
     bytes: usize,
     /// The calls of this assistant row whose completed results carry recorded cut counts.
     cuts: Vec<(String, ResultCut)>,
+    /// What this row took from the source's messages.
+    shares: Vec<Share>,
 }
 
 impl<'a, W: Write> Transcript<'a, W> {
+    /// What a move after a border collects for its list.
+    pub(super) fn detail(&mut self) -> Option<&mut super::sealed_list::Detail> {
+        self.list.detail.as_deref_mut()
+    }
+
+    pub(super) fn spool(&self) -> &super::spool::Spool {
+        &self.list.messages
+    }
+
     pub fn new(
         mut out: W,
         source_ref: &'a str,
@@ -74,6 +90,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             cut: None,
             list,
             pending: None,
+            held: Vec::new(),
             wrote_row: false,
             broca: false,
         })
@@ -117,9 +134,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             self.missing(source, false)?;
             return Ok(());
         };
-        let at = row["time"]["created"].as_u64().unwrap_or_default();
         let message = &row["message"];
-        let content = &message["content"];
         // The codec names a result part exactly as the source's intake named it when it
         // bound the counts.
         let parts: BTreeMap<String, &str> = if cuts.is_empty() {
@@ -132,66 +147,150 @@ impl<'a, W: Write> Transcript<'a, W> {
                 .map(|part| (part.part, part.tool_call_id))
                 .collect()
         };
+        let mut counted = Vec::with_capacity(cuts.len());
         for (part, bound) in cuts {
-            let answers = parts.get(part).is_some_and(|call| {
+            let answers = parts.get(part).filter(|call| {
                 message["role"] == "user"
                     && bound
                         .call_key
                         .split_once('/')
-                        .is_some_and(|(answer, id)| !answer.is_empty() && id == *call)
+                        .is_some_and(|(answer, id)| !answer.is_empty() && id == **call)
             });
-            if !answers {
+            let (Some(call), Ok(block)) = (answers, part.parse()) else {
                 return Err(unmatched_cut(&source.mid));
+            };
+            counted.push(MappedCut {
+                call_id: (*call).to_owned(),
+                block,
+                cut: bound.cut,
+            });
+        }
+        self.row(claude_row(source, row, counted))
+    }
+
+    /// Take one row of the pivot that every source is turned into. The results of a reply's
+    /// calls stand in the entry right after it.
+    pub(super) fn row(&mut self, row: Row) -> io::Result<()> {
+        match row {
+            // A message without a row of its own waits here for the row being written.
+            Row::FlushDeferred => Ok(()),
+            Row::NoEntry { source, merged } => self.missing(source, merged),
+            Row::Entry(entry) => match entry.role {
+                Role::Assistant => self.reply(entry),
+                Role::User => self.user(entry),
+            },
+        }
+    }
+
+    fn reply(&mut self, entry: mapping::Entry) -> io::Result<()> {
+        let (parts, origins) = assistant_parts(&entry.blocks, entry.time_ms, self.hosts)?;
+        if parts.is_empty() {
+            return match entry.source {
+                Some(source) => self.missing(source, false),
+                None => Ok(()),
+            };
+        }
+        let has_tools = parts.iter().any(|part| part["type"] == "tool");
+        let finish = if has_tools { "tool-calls" } else { "stop" };
+        let model = match (&entry.provider, &entry.model) {
+            (Some(provider), Some(model)) => json!({"providerID":provider,"id":model}),
+            _ => self.source_model.clone(),
+        };
+        let row = json!({"type":"assistant","model":model,
+            "agent":self.hosts.opencode_default_agent(),
+            "finish":finish,"tokens":zero_tokens(),"cost":0,"content":parts});
+        let held: Vec<_> = origins
+            .into_iter()
+            .enumerate()
+            .map(|(to, block)| (block, to.to_string()))
+            .collect();
+        let shares = shares(&entry, &held);
+        self.entry(
+            entry.source,
+            Role::Assistant,
+            has_tools,
+            row,
+            entry.time_ms,
+            shares,
+        )
+    }
+
+    fn user(&mut self, entry: mapping::Entry) -> io::Result<()> {
+        let mut results = Vec::new();
+        for (index, block) in entry.blocks.iter().enumerate() {
+            if block["type"] == "tool_result" {
+                let cut = entry.cuts.iter().find(|counted| counted.block == index);
+                self.tool_result(block, entry.time_ms, cut.map(|counted| counted.cut))?;
+                results.push(index);
             }
         }
-        match message["role"].as_str() {
-            Some("assistant") => {
-                let parts = assistant_parts(content, at, self.hosts)?;
-                if parts.is_empty() {
-                    self.missing(source, false)?;
-                    return Ok(());
-                }
-                let has_tools = parts.iter().any(|part| part["type"] == "tool");
-                let finish = if has_tools { "tool-calls" } else { "stop" };
-                let model = row["model"]
-                    .as_str()
-                    .filter(|model| !model.is_empty())
-                    .map_or_else(
-                        || self.source_model.clone(),
-                        |model| json!({"providerID":"anthropic","id":model}),
-                    );
-                let row = json!({"type":"assistant","model":model,
-                    "agent":self.hosts.opencode_default_agent(),
-                    "finish":finish,"tokens":zero_tokens(),"cost":0,"content":parts});
-                self.entry(source, Role::Assistant, has_tools, row, at)
+        if let Some(pending) = self.pending.as_mut() {
+            let storing = entry
+                .from
+                .iter()
+                .filter(|from| results.iter().any(|result| from.blocks.contains(result)));
+            pending
+                .shares
+                .extend(storing.map(|from| Share::results(from.source.clone())));
+        }
+        let (text, files) = user_content(&entry.blocks);
+        if text.is_empty() && files.is_empty() {
+            return match entry.source {
+                Some(source) => self.missing(source, !results.is_empty()),
+                None => Ok(()),
+            };
+        }
+        if self.list.detailed() {
+            return self.user_rows(entry);
+        }
+        // OpenCode lands mid-turn user input as its own user row after
+        // the assistant whose parts hold the completed calls.
+        let mut row = json!({"type":"user","text":text});
+        if !files.is_empty() {
+            row["files"] = json!(files);
+        }
+        let share = entry.source.clone().map(Share::results);
+        self.entry(
+            entry.source,
+            Role::User,
+            false,
+            row,
+            entry.time_ms,
+            share.into_iter().collect(),
+        )
+    }
+
+    /// The rows of a user message with a border: OpenCode's user row holds one text, so each
+    /// further text becomes a row of its own right after the first, which has the files. Every
+    /// text so keeps its own number and the edits made to it.
+    fn user_rows(&mut self, mut entry: mapping::Entry) -> io::Result<()> {
+        let at = entry.time_ms;
+        let source = entry.source.take();
+        let mut texts = user_texts(&entry.blocks).into_iter();
+        let mut files = Vec::new();
+        let mut held = Vec::new();
+        for (index, block) in entry.blocks.iter().enumerate() {
+            if block["type"] == "text" {
+                continue;
             }
-            Some("user") => {
-                let mut had_results = false;
-                for (index, block) in blocks(content).iter().enumerate() {
-                    if block["type"] == "tool_result" {
-                        let cut = cuts.get(&index.to_string()).map(|bound| bound.cut);
-                        self.tool_result(block, at, cut)?;
-                        had_results = true;
-                    }
-                }
-                let (text, files) = user_content(content);
-                if text.is_empty() && files.is_empty() {
-                    self.missing(source, had_results)?;
-                    return Ok(());
-                }
-                // OpenCode lands mid-turn user input as its own user row after
-                // the assistant whose parts hold the completed calls.
-                let mut row = json!({"type":"user","text":text});
-                if !files.is_empty() {
-                    row["files"] = json!(files);
-                }
-                self.entry(source, Role::User, false, row, at)
-            }
-            _ => {
-                self.missing(source, false)?;
-                Ok(())
+            if let Some(file) = file(block, false) {
+                held.push((index, format!("file:{}", files.len())));
+                files.push(file);
             }
         }
+        let first = texts.next();
+        let mut row = json!({"type":"user","text":first.map_or("", |(_, text)| text)});
+        if !files.is_empty() {
+            row["files"] = json!(files);
+        }
+        held.extend(first.map(|(index, _)| (index, "text".to_owned())));
+        self.entry(source, Role::User, false, row, at, shares(&entry, &held))?;
+        for (index, text) in texts {
+            let row = json!({"type":"user","text":text});
+            let shares = shares(&entry, &[(index, "text".to_owned())]);
+            self.entry(None, Role::User, false, row, at, shares)?;
+        }
+        Ok(())
     }
 
     fn tool_result(&mut self, result: &Value, at: u64, cut: Option<ResultCut>) -> io::Result<()> {
@@ -218,12 +317,12 @@ impl<'a, W: Write> Transcript<'a, W> {
         } else if cut.is_some() {
             return Err(unmatched_cut(call_id));
         }
-        let part = self
+        let (index, part) = self
             .pending
             .as_mut()
             .and_then(|pending| pending.row["content"].as_array_mut())
             .and_then(|parts| {
-                parts.iter_mut().find(|part| {
+                parts.iter_mut().enumerate().find(|(_, part)| {
                     part["type"] == "tool"
                         && part["id"] == call_id
                         && part["state"]["status"] == "streaming"
@@ -263,6 +362,31 @@ impl<'a, W: Write> Transcript<'a, W> {
         if self.broca || !is_error || !parts.is_empty() {
             part["state"]["content"] = json!(parts);
         }
+        if self.list.detailed() {
+            let files = result_files(content, !is_error);
+            let to = |at: &str| {
+                let found = files.iter().find(|(from, _)| from == at);
+                found.map(|(_, to)| to.clone())
+            };
+            if let Some(carried) = self.pending.as_mut().and_then(|pending| {
+                pending
+                    .shares
+                    .iter_mut()
+                    .flat_map(|share| &mut share.parts)
+                    .find(|carried| carried.to == index.to_string())
+            }) {
+                // A source that names its attachments itself gives each one's place in
+                // `content`. In a Claude Code row the place is the name.
+                if carried.attachments.is_empty() {
+                    carried.attachments = files;
+                } else {
+                    carried.attachments = std::mem::take(&mut carried.attachments)
+                        .into_iter()
+                        .filter_map(|(id, at)| Some((id, to(&at)?)))
+                        .collect();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -280,14 +404,15 @@ impl<'a, W: Write> Transcript<'a, W> {
 
     fn entry(
         &mut self,
-        source: Source,
+        source: Option<Source>,
         role: Role,
         has_tools: bool,
         row: Value,
         at: u64,
+        shares: Vec<Share>,
     ) -> io::Result<()> {
         if let Some(previous) = self.number_pending()? {
-            self.write_pending(previous.row)?;
+            self.write_pending(previous.row, previous.shares)?;
         }
         let mut row = row;
         row["time"] = match role {
@@ -302,6 +427,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             row,
             bytes,
             cuts: Vec::new(),
+            shares,
         });
         Ok(())
     }
@@ -324,10 +450,15 @@ impl<'a, W: Write> Transcript<'a, W> {
             }
         }
         serde_json::to_writer(&mut hash, &content)?;
-        let id = self
-            .list
-            .messages
-            .identify(&format!("msg_{:x}", hash.finalize()))?;
+        let hash = format!("msg_{:x}", hash.finalize());
+        // This import chooses its own ids, so an id that a closed message has is passed over
+        // like one that repeats in the import itself.
+        let id = loop {
+            let id = self.list.messages.identify(&hash)?;
+            if !self.list.is_closed(&id)? {
+                break id;
+            }
+        };
         pending.row["id"] = json!(id);
         pending.row["sessionID"] = json!(self.native);
         // OpenCode 2 keys a call by its message id and call id, and shows its counts by
@@ -337,11 +468,17 @@ impl<'a, W: Write> Transcript<'a, W> {
                 .messages
                 .record_cut(&format!("{id}/{call}"), None, *cut)?;
         }
-        self.cut = self.list.entry(Some(&pending.source), id)?;
+        self.cut = self.list.entry(pending.source.as_ref(), id)?;
         Ok(Some(pending))
     }
 
-    fn write_pending(&mut self, row: Value) -> io::Result<()> {
+    fn write_pending(&mut self, row: Value, shares: Vec<Share>) -> io::Result<()> {
+        if self.list.detailed() {
+            self.list.row(|| (row.clone(), shares));
+            self.held.push(row);
+            let ordinal = self.list.newest.as_ref().expect("just numbered").ordinal;
+            return self.list.messages.flush_deferred(Some(ordinal));
+        }
         write_row(&mut self.out, &mut self.wrote_row, row)?;
         if self.broca {
             self.list
@@ -350,6 +487,42 @@ impl<'a, W: Write> Transcript<'a, W> {
         }
         let ordinal = self.list.newest.as_ref().expect("just numbered").ordinal;
         self.list.messages.flush_deferred(Some(ordinal))
+    }
+
+    /// OpenCode's own row for a finished compaction, standing after message `through`.
+    fn marker(&self, through: &str, checkpoint: u64, at: &Value) -> Value {
+        let id = marker_id(&self.native);
+        json!({"id":id,"sessionID":self.native,"type":"compaction",
+        "time":{"created":at},"status":"completed",
+        "reason":"manual","model":self.model,
+        "summary":self.hosts.claude_marker_text(&id, checkpoint),
+        "metadata":{"cortexkit_checkpoint":{
+            "checkpoint":checkpoint,"session":self.native,"through":through
+        }}})
+    }
+
+    /// Write the rows of a move after a border with the marker between them.
+    fn write_held(&mut self) -> io::Result<Option<(Settled, Option<Position>)>> {
+        let Some((placed, cut)) = self.list.place()? else {
+            return Ok(None);
+        };
+        for (at, row) in std::mem::take(&mut self.held).into_iter().enumerate() {
+            let marker = cut
+                .as_ref()
+                .filter(|_| placed.marker == Some(at))
+                .map(|cut| self.marker(&cut.mid, placed.checkpoint, &row["time"]["created"]));
+            write_row(&mut self.out, &mut self.wrote_row, row)?;
+            if let Some(marker) = marker {
+                write_row(&mut self.out, &mut self.wrote_row, marker)?;
+            }
+        }
+        let settled = Settled {
+            marker: cut.is_some().then(|| marker_id(&self.native)),
+            checkpoint: placed.checkpoint,
+            numbers: placed.numbers,
+            high: placed.high,
+        };
+        Ok(Some((settled, cut)))
     }
 
     pub fn finish(mut self, numbers: Numbers) -> io::Result<Finished> {
@@ -370,18 +543,15 @@ impl<'a, W: Write> Transcript<'a, W> {
             let mut mapped = [entry];
             crate::neutral::number(checkpoint, &mut mapped);
             newest.digest = Some(mapped[0].digest.clone());
-            if let Some(cut) = self.cut.as_ref().filter(|_| !self.broca) {
-                let id = marker_id(&self.native);
-                let marker = json!({"id":id,"sessionID":self.native,"type":"compaction",
-                "time":{"created":pending.row["time"]["created"]},"status":"completed",
-                "reason":"manual","model":self.model,
-                "summary":self.hosts.claude_marker_text(&id, checkpoint),
-                "metadata":{"cortexkit_checkpoint":{
-                    "checkpoint":checkpoint,"session":self.native,"through":cut.mid
-                }}});
+            if let Some(cut) = self
+                .cut
+                .as_ref()
+                .filter(|_| !self.broca && !self.list.detailed())
+            {
+                let marker = self.marker(&cut.mid, checkpoint, &pending.row["time"]["created"]);
                 write_row(&mut self.out, &mut self.wrote_row, marker)?;
             }
-            tail_source = Some(pending.source);
+            tail_source = pending.source;
             if !self.broca
                 || pending.role != Role::Assistant
                 || super::broca::has_text(blocks(&pending.row["content"]))
@@ -389,7 +559,15 @@ impl<'a, W: Write> Transcript<'a, W> {
                 tail_role = Some(pending.role);
             }
             tail_has_tools = pending.has_tools;
-            self.write_pending(pending.row)?;
+            self.write_pending(pending.row, pending.shares)?;
+        }
+        let mut after_border = None;
+        if self.list.detailed() {
+            self.cut = None;
+            if let Some((settled, cut)) = self.write_held()? {
+                self.cut = cut;
+                after_border = Some(settled);
+            }
         }
         // OpenCode 2's import takes the folder at the top level. Model Runner reads the file as
         // OpenCode 2's own export answer, which holds exactly `info` and `messages`.
@@ -405,6 +583,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             .messages
             .finish(self.list.tag_floor, &self.list.newest)?;
         Ok(Finished {
+            after_border,
             list: self.list,
             cut: self.cut,
             tail_source,
@@ -483,9 +662,70 @@ fn required<'a>(value: &'a Value, message: &'static str) -> io::Result<&'a str> 
         .ok_or_else(|| io::Error::other(message))
 }
 
-fn assistant_parts(content: &Value, at: u64, hosts: &dyn MoveHosts) -> io::Result<Vec<Value>> {
+/// The entry a stored Claude Code row is: it already has Anthropic's form.
+fn claude_row(source: Source, row: &Value, cuts: Vec<MappedCut>) -> Row {
+    let message = &row["message"];
+    let role = match message["role"].as_str() {
+        Some("assistant") => Role::Assistant,
+        Some("user") => Role::User,
+        _ => {
+            return Row::NoEntry {
+                source,
+                merged: false,
+            }
+        }
+    };
+    let blocks = match &message["content"] {
+        Value::String(text) => vec![json!({"type":"text","text":text})],
+        content => blocks(content).to_vec(),
+    };
+    let parts = crate::neutral::claude_code::part_ids(message)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(block, id)| Some(BlockPart::new(block, id?)))
+        .collect();
+    let model = row["model"].as_str().filter(|model| !model.is_empty());
+    Row::Entry(mapping::Entry {
+        from: vec![Blocks {
+            source: source.clone(),
+            blocks: 0..blocks.len(),
+            parts,
+        }],
+        source: Some(source),
+        role,
+        blocks,
+        time_ms: row["time"]["created"].as_u64().unwrap_or_default(),
+        model: model.map(str::to_owned),
+        provider: model.map(|_| "anthropic".to_owned()),
+        cuts,
+    })
+}
+
+/// What a row took from the source's messages when it holds the blocks `held` of `entry`, each
+/// as the part named beside it.
+fn shares(entry: &mapping::Entry, held: &[(usize, String)]) -> Vec<Share> {
+    let mut ids = vec![None; entry.blocks.len()];
+    for (block, id) in held {
+        ids[*block] = Some(id.clone());
+    }
+    entry
+        .from
+        .iter()
+        .filter(|from| held.iter().any(|(block, _)| from.blocks.contains(block)))
+        .map(|from| from.share(&ids))
+        .collect()
+}
+
+/// The parts of a reply, and for each the position of the block it was.
+fn assistant_parts(
+    blocks: &[Value],
+    at: u64,
+    hosts: &dyn MoveHosts,
+) -> io::Result<(Vec<Value>, Vec<usize>)> {
     let mut parts = Vec::new();
-    for block in blocks(content) {
+    let mut origins = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let before = parts.len();
         match block["type"].as_str() {
             Some("text") => parts.extend(text_part(&block["text"])),
             Some("thinking") => {
@@ -520,11 +760,11 @@ fn assistant_parts(content: &Value, at: u64, hosts: &dyn MoveHosts) -> io::Resul
             }
             _ => {}
         }
+        if parts.len() > before {
+            origins.push(index);
+        }
     }
-    if let Some(text) = content.as_str().filter(|text| !text.is_empty()) {
-        parts.push(json!({"type":"text","text":text}));
-    }
-    Ok(parts)
+    Ok((parts, origins))
 }
 
 fn text_part(text: &Value) -> Option<Value> {
@@ -562,13 +802,10 @@ fn file(block: &Value, tool: bool) -> Option<Value> {
     Some(file)
 }
 
-fn user_content(content: &Value) -> (String, Vec<Value>) {
-    if let Some(text) = content.as_str() {
-        return (text.into(), Vec::new());
-    }
+fn user_content(blocks: &[Value]) -> (String, Vec<Value>) {
     let mut text = Vec::new();
     let mut files = Vec::new();
-    for block in blocks(content) {
+    for block in blocks {
         if block["type"] == "text" {
             text.extend(block["text"].as_str().filter(|text| !text.is_empty()));
         } else {
@@ -576,6 +813,33 @@ fn user_content(content: &Value) -> (String, Vec<Value>) {
         }
     }
     (text.join("\n\n"), files)
+}
+
+/// A user message's texts with their positions.
+fn user_texts(blocks: &[Value]) -> Vec<(usize, &str)> {
+    blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| block["type"] == "text")
+        .filter_map(|(index, block)| Some((index, block["text"].as_str()?)))
+        .filter(|(_, text)| !text.is_empty())
+        .collect()
+}
+
+/// The files of a result, as [`result_parts`] carries them: each one's position in the
+/// source's content and in the destination's.
+fn result_files(content: &Value, include_text: bool) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    let mut at = 0;
+    for (index, block) in blocks(content).iter().enumerate() {
+        if block["type"] == "text" {
+            at += usize::from(include_text && text_part(&block["text"]).is_some());
+        } else if file(block, true).is_some() {
+            files.push((index.to_string(), at.to_string()));
+            at += 1;
+        }
+    }
+    files
 }
 
 fn result_parts(content: &Value, include_text: bool) -> Vec<Value> {

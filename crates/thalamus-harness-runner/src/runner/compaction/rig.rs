@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use thalamus_harness_archive::{DeploymentKey, SealedPart};
+
+use super::super::closed::files::{ClosedFiles, ClosedKeys};
 use super::super::stand_in::{fixture, owner, Fixture};
 use super::super::test_providers::{attach_to_runner, Mc};
 use super::super::{Binding, Runner};
@@ -18,6 +21,17 @@ use super::super::{Binding, Runner};
 /// that a 500-message window of these rows fits, so no step asks the provider for a view
 /// because the request wouldn't fit, as on a long-lived session between its views.
 const LIMITS: (u64, u64) = (1_000_000, 32_000);
+
+/// A key for sealed files that every rig can read.
+struct TestKeys;
+
+#[async_trait::async_trait]
+impl ClosedKeys for TestKeys {
+    async fn load(&self, ring: &DeploymentKey, _every: bool) -> Result<(), String> {
+        thalamus_harness_archive::add_key(ring, 1, &[7; 32], true);
+        Ok(())
+    }
+}
 
 /// The harness whose rows a [`Rig`]'s host lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +182,12 @@ pub fn indexed_body(shape: Shape, row: &Value) -> (String, u64, String) {
         ),
         Shape::Pi => (
             row.to_string(),
-            row["message"]["timestamp"].as_u64().unwrap_or(0),
+            // The time of the journal row, as Pi's codec reads it, not the message's own.
+            row["timestamp"]
+                .as_str()
+                .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
+                .and_then(|at| u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok())
+                .unwrap_or(0),
             row["message"]["role"].as_str().unwrap_or("user").to_owned(),
         ),
         Shape::ClaudeCode => (
@@ -233,7 +252,7 @@ pub struct Rig {
     /// The version of the newest view handed over.
     pub version: u64,
     /// The view version that first introduces the summary in [`Self::hand_over`].
-    summary_since: u64,
+    pub summary_since: u64,
     /// The host's clock for the next request rendered.
     pub at_ms: u64,
     /// Whether a step records the part numbers its request shows, as the runner does when
@@ -454,6 +473,15 @@ impl Rig {
         plan
     }
 
+    /// The pass that sends the provider its notices and asks the host for a due marker,
+    /// awaited instead of running beside the step that wakes it.
+    pub async fn notice_pass(&self) {
+        self.runner
+            .compaction_notice_pass(&self.key, true)
+            .await
+            .unwrap();
+    }
+
     /// Hand over the provider's next view: a summary at the start and a cut that keeps
     /// the newest `kept` rows. The next step applies it.
     pub async fn hand_over(&mut self, kept: usize) {
@@ -650,6 +678,60 @@ impl Rig {
             .unwrap();
     }
 
+    /// Copy the chat's closed messages into sealed files under `folder`, as the runner does
+    /// for an agent's chat, and answer the part that names them.
+    pub async fn seal(&self, folder: &std::path::Path) -> SealedPart {
+        self.rewrite(|session| {
+            session.owner.principal = subc_protocol::Principal::Reserved {
+                module_id: "prefrontal".into(),
+            };
+            session.launch.agent = Some("synthetic-agent".into());
+        });
+        self.runner
+            .set_closed_files(ClosedFiles::new(folder, Arc::new(TestKeys)));
+        self.runner.queue_sealing(&self.key, true);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !self.runner.seals.idle() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the sealing ends");
+        assert_eq!(self.runner.seals.refused(&self.key), None);
+        let closed = self
+            .runner
+            .store
+            .read(&self.key, |tx| tx.closed_session())
+            .unwrap()
+            .expect("the chat has a sealed part");
+        closed.part.reference.unwrap()
+    }
+
+    /// Make the messages `mids` ones a restart left behind, which the index doesn't take in.
+    pub fn leave_behind(&self, mids: impl IntoIterator<Item = String>) {
+        self.rewrite(|session| session.excluded_message_ids.extend(mids));
+    }
+
+    /// Give this chat the sealed `part` under `folder` that holds its messages from before it
+    /// changed its harness.
+    pub fn take_sealed(&self, folder: &std::path::Path, part: &SealedPart) {
+        let through = &part.through;
+        self.runner
+            .store
+            .write(&self.key, |tx| {
+                tx.start_closed_part(
+                    "own-part",
+                    through.ordinal + 1,
+                    through.tag_checkpoint,
+                    std::slice::from_ref(part),
+                    1,
+                )
+            })
+            .unwrap();
+        self.runner
+            .set_closed_files(ClosedFiles::new(folder, Arc::new(TestKeys)));
+    }
+
     /// Change the session's record as `change` says, as the runner writes it.
     pub fn rewrite(&self, change: impl FnOnce(&mut crate::runner::SessionRecord)) {
         let mut session = self.runner.session(&self.key).unwrap().unwrap();
@@ -789,6 +871,12 @@ impl Rig {
     /// runner stores them: its display marks (`{"marks": {"speaks_for": ...}}`), say.
     pub fn deliver_with(&self, sender: &str, n: usize, extra: Value) {
         self.deliver(sender, n, n, None, extra);
+    }
+
+    /// [`Self::deliver_with`] for the send with number `id` whose words were `text`: more than
+    /// one send can write one message.
+    pub fn deliver_text(&self, sender: &str, n: usize, id: usize, text: &str, extra: Value) {
+        self.deliver(sender, n, id, Some(json!({"text": text})), extra);
     }
 
     pub fn deliver_steer(&self, sender: &str, n: usize, words: &str) {

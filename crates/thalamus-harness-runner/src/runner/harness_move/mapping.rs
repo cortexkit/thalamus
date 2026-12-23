@@ -1,10 +1,12 @@
 //! The OpenCode 2 rows that make up a Claude Code entry, before transcript encoding.
 
 use super::result_cuts::{MappedCut, SourceCuts};
+use super::sealed_list::{BlockPart, Blocks};
 use crate::runner::store::entry_codec::opencode2::inline_media;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Source {
@@ -28,7 +30,7 @@ impl Role {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Entry {
     /// `None` for a tool-results entry belonging to the preceding assistant entry.
     pub source: Option<Source>,
@@ -36,10 +38,14 @@ pub struct Entry {
     pub blocks: Vec<Value>,
     pub time_ms: u64,
     pub model: Option<String>,
+    /// The provider of `model`, when the source names it.
+    pub provider: Option<String>,
     /// The counted source results this tool-results entry holds, by the position of each
     /// one's `tool_result` block. Later user content is appended after the results, so
     /// the positions stay valid when the entry absorbs it.
     pub cuts: Vec<MappedCut>,
+    /// The source messages `blocks` come from, in order.
+    pub from: Vec<Blocks>,
 }
 
 impl Entry {
@@ -60,12 +66,32 @@ pub enum Row {
     FlushDeferred,
 }
 
+/// A model's reply in Anthropic's form, with the results of its calls.
+pub(super) struct Reply {
+    pub blocks: Vec<Value>,
+    pub parts: Vec<BlockPart>,
+    pub time_ms: u64,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    /// The results, in the order they are written.
+    pub results: Vec<Value>,
+    pub cuts: Vec<MappedCut>,
+    /// How many of `results`, from the first on, the reply's own message stores. The messages
+    /// that store the others come later ([`Mapping::answered`]).
+    pub inline: usize,
+    pub answered_ms: u64,
+}
+
 /// A pending user entry can absorb the next user message. Only that entry's body
 /// survives between pushes; intervening discarded rows carry ids and ordinals only.
 pub struct Mapping {
     user: Option<Entry>,
     user_bytes: usize,
     line_limit: usize,
+    /// Each user message stays an entry of its own.
+    apart: bool,
+    /// Whether `user` holds the results of the newest reply.
+    answering: bool,
 }
 
 impl Mapping {
@@ -74,7 +100,15 @@ impl Mapping {
             user: None,
             user_bytes: 0,
             line_limit,
+            apart: false,
+            answering: false,
         }
+    }
+
+    /// Keep each user message, and a reply's results, an entry of its own.
+    pub fn apart(mut self) -> Self {
+        self.apart = true;
+        self
     }
 
     fn add_user_bytes(&mut self, blocks: &[Value]) -> Result<(), String> {
@@ -118,77 +152,166 @@ impl Mapping {
                         .is_some() =>
             {
                 let mut blocks = Vec::new();
-                for skill in array(&row["skills"]) {
+                let mut parts = Vec::new();
+                for (index, skill) in array(&row["skills"]).iter().enumerate() {
                     if let Some(text) = text_block(&skill["text"]) {
+                        parts.push(BlockPart::new(blocks.len(), format!("skill:{index}")));
                         blocks.push(text);
                     }
                 }
-                blocks.extend(text_block(&row["text"]));
-                for file in array(&row["files"]) {
+                if let Some(text) = text_block(&row["text"]) {
+                    parts.push(BlockPart::new(blocks.len(), "text"));
+                    blocks.push(text);
+                }
+                for (index, file) in array(&row["files"]).iter().enumerate() {
+                    parts.push(BlockPart::new(blocks.len(), format!("file:{index}")));
                     blocks.push(attachment(file));
                 }
-                if blocks.is_empty() {
-                    return self.discard(source, spool);
-                }
-                self.add_user_bytes(&blocks)?;
-                let mut ready = Vec::new();
-                if let Some(user) = &mut self.user {
-                    user.blocks.append(&mut blocks);
-                    if user.source.is_some() {
-                        spool
-                            .defer(source, true)
-                            .map_err(|error| error.to_string())?;
-                    } else {
-                        // Results belong to this user entry, rather than to an added
-                        // entry, when there is user text immediately after them.
-                        user.source = Some(source);
-                        ready.push(Row::FlushDeferred);
-                    }
-                } else {
-                    self.user = Some(Entry {
-                        source: Some(source),
-                        role: Role::User,
-                        blocks,
-                        time_ms,
-                        model: None,
-                        cuts: Vec::new(),
-                    });
-                }
-                Ok(ready)
+                self.user(source, blocks, parts, time_ms, spool)
             }
             Some("assistant") => {
-                let (blocks, results, counted) = assistant(row, &source.mid, &mut rides, cuts)?;
-                if blocks.is_empty() {
-                    return self.discard(source, spool);
-                }
-                let mut ready = self.finish();
-                ready.push(Row::Entry(Entry {
-                    source: Some(source),
-                    role: Role::Assistant,
+                let (blocks, results, counted, parts) =
+                    assistant(row, &source.mid, &mut rides, cuts)?;
+                let reply = Reply {
                     blocks,
+                    parts,
                     time_ms,
                     model: row["model"]["id"].as_str().map(str::to_owned),
-                    cuts: Vec::new(),
-                }));
-                if !results.is_empty() {
-                    self.add_user_bytes(&results)?;
-                    self.user = Some(Entry {
-                        source: None,
-                        role: Role::User,
-                        blocks: results,
-                        time_ms: row["time"]["completed"].as_u64().unwrap_or(time_ms),
-                        model: None,
-                        cuts: counted,
-                    });
-                }
-                Ok(ready)
+                    provider: None,
+                    inline: results.len(),
+                    results,
+                    cuts: counted,
+                    answered_ms: row["time"]["completed"].as_u64().unwrap_or(time_ms),
+                };
+                self.reply(source, reply, spool)
             }
             // Host-only notes, activity markers and switches aren't conversation rows.
             _ => self.discard(source, spool),
         }
     }
 
-    fn discard(&self, source: Source, spool: &super::spool::Spool) -> Result<Vec<Row>, String> {
+    /// Take a user message whose `blocks` are in Anthropic's form.
+    pub(super) fn user(
+        &mut self,
+        source: Source,
+        mut blocks: Vec<Value>,
+        parts: Vec<BlockPart>,
+        time_ms: u64,
+        spool: &super::spool::Spool,
+    ) -> Result<Vec<Row>, String> {
+        if blocks.is_empty() {
+            return self.discard(source, spool);
+        }
+        let from = Blocks {
+            source: source.clone(),
+            blocks: 0..blocks.len(),
+            parts,
+        };
+        let mut ready = if self.apart {
+            self.finish()
+        } else {
+            Vec::new()
+        };
+        self.add_user_bytes(&blocks)?;
+        if let Some(user) = &mut self.user {
+            user.from.push(from.shifted(user.blocks.len()));
+            user.blocks.append(&mut blocks);
+            if user.source.is_some() {
+                spool
+                    .defer(source, true)
+                    .map_err(|error| error.to_string())?;
+            } else {
+                // Results belong to this user entry, rather than to an added
+                // entry, when there is user text immediately after them.
+                user.source = Some(source);
+                ready.push(Row::FlushDeferred);
+            }
+        } else {
+            self.user = Some(Entry {
+                source: Some(source),
+                role: Role::User,
+                blocks,
+                time_ms,
+                model: None,
+                provider: None,
+                cuts: Vec::new(),
+                from: vec![from],
+            });
+        }
+        Ok(ready)
+    }
+
+    /// Take a model's reply. The results of its calls follow it in an entry of their own.
+    pub(super) fn reply(
+        &mut self,
+        source: Source,
+        reply: Reply,
+        spool: &super::spool::Spool,
+    ) -> Result<Vec<Row>, String> {
+        if reply.blocks.is_empty() {
+            return self.discard(source, spool);
+        }
+        let mut ready = self.finish();
+        let answers = Blocks {
+            source: source.clone(),
+            blocks: 0..reply.inline,
+            parts: Vec::new(),
+        };
+        ready.push(Row::Entry(Entry {
+            from: vec![Blocks {
+                source: source.clone(),
+                blocks: 0..reply.blocks.len(),
+                parts: reply.parts,
+            }],
+            source: Some(source),
+            role: Role::Assistant,
+            blocks: reply.blocks,
+            time_ms: reply.time_ms,
+            model: reply.model,
+            provider: reply.provider,
+            cuts: Vec::new(),
+        }));
+        if !reply.results.is_empty() {
+            self.add_user_bytes(&reply.results)?;
+            self.answering = true;
+            self.user = Some(Entry {
+                source: None,
+                role: Role::User,
+                blocks: reply.results,
+                time_ms: reply.answered_ms,
+                model: None,
+                provider: None,
+                cuts: reply.cuts,
+                from: (reply.inline > 0).then_some(answers).into_iter().collect(),
+            });
+        }
+        Ok(ready)
+    }
+
+    /// Name `source` as the message that stores the results at `blocks` of the newest reply.
+    /// `false` when these results went out before: a message that came between them and this
+    /// one has an entry of its own by then.
+    pub(super) fn answered(&mut self, source: &Source, blocks: Range<usize>, time_ms: u64) -> bool {
+        let Some(user) = self.user.as_mut().filter(|_| self.answering) else {
+            return false;
+        };
+        if user.source.is_none() {
+            user.time_ms = time_ms;
+        }
+        user.from.push(Blocks {
+            source: source.clone(),
+            blocks,
+            parts: Vec::new(),
+        });
+        true
+    }
+
+    /// Take a message that becomes no entry.
+    pub(super) fn discard(
+        &self,
+        source: Source,
+        spool: &super::spool::Spool,
+    ) -> Result<Vec<Row>, String> {
         if self.user.is_some() {
             spool
                 .defer(source, false)
@@ -204,6 +327,7 @@ impl Mapping {
 
     pub fn finish(&mut self) -> Vec<Row> {
         self.user_bytes = 0;
+        self.answering = false;
         self.user
             .take()
             .map(Row::Entry)
@@ -213,9 +337,9 @@ impl Mapping {
     }
 }
 
-/// An assistant row's mapped blocks, the results entry its finished calls make, and the
-/// counted results among them.
-type Mapped = (Vec<Value>, Vec<Value>, Vec<MappedCut>);
+/// An assistant row's mapped blocks, the results entry its finished calls make, the
+/// counted results among them, and the row's parts the blocks were made from.
+type Mapped = (Vec<Value>, Vec<Value>, Vec<MappedCut>, Vec<BlockPart>);
 
 fn assistant(
     row: &Value,
@@ -227,9 +351,16 @@ fn assistant(
     let mut blocks = Vec::new();
     let mut results = Vec::new();
     let mut counted = Vec::new();
-    for part in array(&row["content"]) {
+    let mut parts = Vec::new();
+    for (index, part) in array(&row["content"]).iter().enumerate() {
+        let mapped = BlockPart::new(blocks.len(), index.to_string());
         match part["type"].as_str() {
-            Some("text") => blocks.extend(text_block(&part["text"])),
+            Some("text") => {
+                if let Some(text) = text_block(&part["text"]) {
+                    parts.push(mapped);
+                    blocks.push(text);
+                }
+            }
             Some("reasoning") if anthropic => {
                 if let (Some(thinking), Some(signature)) = (
                     part["text"].as_str(),
@@ -237,6 +368,7 @@ fn assistant(
                         !signature.trim().is_empty() && !signature.starts_with("cortexkit-")
                     }),
                 ) {
+                    parts.push(mapped);
                     blocks.push(
                         json!({"type": "thinking", "thinking": thinking, "signature": signature}),
                     );
@@ -246,6 +378,10 @@ fn assistant(
                 let call_id = part["id"].as_str().ok_or("tool call has no id")?;
                 let ride = rides.remove(&format!("{mid}/{call_id}"));
                 let (call, result) = tool(part, ride.as_deref())?;
+                parts.push(BlockPart {
+                    attachments: carried_files(&part["state"], result.as_ref()),
+                    ..mapped
+                });
                 blocks.push(call);
                 if let (Some(_), Some(bound)) = (&result, cuts.get(call_id)) {
                     counted.push(MappedCut {
@@ -264,7 +400,42 @@ fn assistant(
             "the tool-result ride on {key} has no carrying call"
         ));
     }
-    Ok((blocks, results, counted))
+    Ok((blocks, results, counted, parts))
+}
+
+/// The attachments of a finished call that its mapped `result` carries as files: each one's
+/// position in the stored content, which is its id, and in the result's. A file this mapping
+/// only names in words is no attachment there.
+fn carried_files(state: &Value, result: Option<&Value>) -> Vec<(String, usize)> {
+    let Some(content) = result.and_then(|result| result["content"].as_array()) else {
+        return Vec::new();
+    };
+    let stored = array(&state["content"]);
+    let failed = state["status"] == "error";
+    // A failed call's texts become one text before its files.
+    let mut at = if failed {
+        let files = stored.iter().filter(|block| block["type"] != "text");
+        content.len().saturating_sub(files.count())
+    } else {
+        0
+    };
+    let mut files = Vec::new();
+    for (index, block) in stored.iter().enumerate() {
+        if block["type"] == "text" {
+            if !failed && block["text"].is_string() {
+                at += 1;
+            }
+            continue;
+        }
+        if content
+            .get(at)
+            .is_some_and(|block| matches!(block["type"].as_str(), Some("image" | "document")))
+        {
+            files.push((index.to_string(), at));
+        }
+        at += 1;
+    }
+    files
 }
 
 fn tool(part: &Value, ride: Option<&str>) -> Result<(Value, Option<Value>), String> {
@@ -369,7 +540,7 @@ fn text_block(value: &Value) -> Option<Value> {
     Some(json!({"type": "text", "text": text}))
 }
 
-fn attachment(file: &Value) -> Value {
+pub(super) fn attachment(file: &Value) -> Value {
     let inline = inline_media(file);
     let mime = inline
         .as_ref()

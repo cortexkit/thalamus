@@ -19,6 +19,7 @@ mod cancelled_call;
 mod compaction_resume;
 mod early_checkpoint;
 mod kept_steps;
+mod neighbouring_steps;
 mod plain_feed;
 mod plan_changes;
 mod release_change;

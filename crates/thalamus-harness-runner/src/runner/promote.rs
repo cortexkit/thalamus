@@ -564,6 +564,7 @@ impl Runner {
             // of its own), or handed to the host when it was accepted.
             return Ok(Found::Answer(PromoteReply::Delivered));
         }
+        self.check_waiting_sends(session_ref)?;
         let active = self.store.read(session_ref, |tx| {
             Ok(tx
                 .live_runs::<super::read::RunMeta>()?
@@ -585,8 +586,12 @@ impl Runner {
 /// the session's current history line, accepted, not yet chosen for any boundary, and not
 /// being withdrawn.
 fn runner_held(send: &SendRecord, session: &SessionRecord) -> bool {
+    send.lineage == session.lineage && runner_holds(send)
+}
+
+/// [`runner_held`] on whatever history line the send was accepted.
+pub(super) fn runner_holds(send: &SendRecord) -> bool {
     send.state == SendState::Accepted
-        && send.lineage == session.lineage
         && send.delivery.is_empty()
         && send
             .ordered

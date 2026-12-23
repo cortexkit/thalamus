@@ -1365,18 +1365,61 @@ impl ClaudeCodeHost {
                     .whole(mid, rows)
             })
             .unwrap_or(!busy);
-        Ok(journal
+        let known = journal
             .known(with_reply, hashes)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        // The file counts from its own first message. The render plan names messages by
+        // their number in the chat, which is higher when the chat's closed messages were
+        // left behind at a harness switch.
+        let before = match self.runner() {
+            Some(runner) => runner
+                .messages_before(session_ref)
+                .map_err(|refusal| refusal.message)?,
+            None => 0,
+        };
+        Ok(known
             .into_iter()
             .map(|known| {
                 known.map(|known| KnownMessage {
                     mid: known.mid,
-                    ordinal: known.ordinal,
+                    // 0 marks a message that is no entry of the history.
+                    ordinal: if known.ordinal == 0 {
+                        0
+                    } else {
+                        before + known.ordinal
+                    },
                     parts: known.parts,
                 })
             })
             .collect())
+    }
+
+    /// For each of `hashes`, messages of a model request of `session_ref`, how many blocks
+    /// each message of the chat has that it holds, when it holds more than one
+    /// ([`Journal::moved_pieces`]). Only a chat that changed its harness has such messages,
+    /// so no other session's file is read for this.
+    pub(crate) async fn moved_pieces(
+        &self,
+        session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<Vec<usize>>>, String> {
+        let before = match self.runner() {
+            Some(runner) => runner
+                .messages_before(session_ref)
+                .map_err(|refusal| refusal.message)?,
+            None => 0,
+        };
+        if before == 0 {
+            return Ok(vec![None; hashes.len()]);
+        }
+        let session = self
+            .by_reference(session_ref)
+            .ok_or("the session is no longer hosted")?;
+        let journal = session
+            .refreshed_journal()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(journal.moved_pieces(hashes))
     }
 
     /// The estimated heap each structure of `session_ref`'s journal holds, largest first
@@ -1410,7 +1453,16 @@ impl ClaudeCodeHost {
         let mut cut = runner
             .compaction_cut(session_ref)
             .map_err(|refusal| refusal.message)?;
-        if cut.is_none() {
+        let uncut = match cut.as_deref() {
+            Some(cut) => runner
+                .is_border(session_ref, cut)
+                .map_err(|refusal| refusal.message)?,
+            None => false,
+        };
+        if uncut {
+            // The view leaves out nothing this file holds.
+            cut = None;
+        } else if cut.is_none() {
             // Until its first moved view applies, the translated boundary is already
             // a cut. There is no model request that may restore its older bodies.
             cut = runner
@@ -3637,6 +3689,14 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         hashes: &[String],
     ) -> Result<Vec<Option<KnownMessage>>, String> {
         ClaudeCodeHost::known_messages(self, session_ref, hashes).await
+    }
+
+    async fn moved_pieces(
+        &self,
+        session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<Vec<usize>>>, String> {
+        ClaudeCodeHost::moved_pieces(self, session_ref, hashes).await
     }
 
     /// The parts the session's signed floor leaves out as the runner plans them with no

@@ -1,0 +1,340 @@
+{
+  "entries": [
+    {
+      "digest": "78408e274da6690b70886bdecfac72398a9437fb7ad3cec1194359a74b9fa389",
+      "mid": "m0",
+      "ordinal": 1,
+      "parts": [
+        {
+          "digest": "409718f37696b9e4447e023f717452f349c82509056823dd77c9039ad3f400b8",
+          "id": "p1",
+          "kind": "text",
+          "tag": 30,
+          "text": "Earlier question."
+        }
+      ],
+      "role": "user",
+      "written_at": 1797760000000
+    },
+    {
+      "digest": "4c2f4fa841098437aca2e9ab09e5ddf703c620af5c7ffda6f36bbe77abd93f3d",
+      "host_parts": [
+        {
+          "part": "p2"
+        }
+      ],
+      "mid": "m1",
+      "ordinal": 2,
+      "parts": [
+        {
+          "digest": "b7d321a0acbed2386039b2e21df612c10f4f8cd95db7952d6ae33ad2dfd2d48a",
+          "id": "p1",
+          "kind": "text",
+          "tag": 32,
+          "text": "Check this file."
+        },
+        {
+          "digest": "c24d363e19c4532ec45152ae5fcd4e54546ed9ed8bacea38b24ff385d855ecda",
+          "id": "p2",
+          "kind": "text",
+          "tag": 33,
+          "text": "File attached."
+        },
+        {
+          "digest": "41567787274606faefa8f08823432fa3b608ab6697ce28e2328a2f0192dc6bc3",
+          "id": "p3",
+          "kind": "file",
+          "mime": "text/plain",
+          "size": 3,
+          "tag": 34,
+          "transport": "inline"
+        }
+      ],
+      "role": "user",
+      "written_at": 1797760000001
+    },
+    {
+      "digest": "67a5d55cfffa7ca0dca192fece1333a6dc0fd901ebb48c4ed830d1579e474b4e",
+      "mid": "m2",
+      "ordinal": 3,
+      "parts": [
+        {
+          "digest": "cfbf041aa9ec084eddee5b97ca296a77dc6d4d0ea628bb1adde33387d9002b47",
+          "id": "p1",
+          "kind": "reasoning",
+          "seal": "encrypted"
+        },
+        {
+          "call_id": "a",
+          "digest": "6a7e3d61203f0fbad68c3e472a9c02f037cc7ee20e4bee4ab30d966f3308e045",
+          "id": "p2",
+          "input": {
+            "path": "demo.txt"
+          },
+          "kind": "tool",
+          "name": "read",
+          "output": "abc\n[The runner cut this result: 1 more line (4 bytes) was left out.]",
+          "output_bytes": 69,
+          "seal": "signed",
+          "status": "completed",
+          "tag": 36
+        },
+        {
+          "call_id": "b",
+          "digest": "ff1e9750491aade22506d4c3bd4a0f8322107a8a99ce9f3932b28d5c280f4f00",
+          "id": "p3",
+          "input": {
+            "path": "missing.txt"
+          },
+          "kind": "tool",
+          "name": "read",
+          "output": "File not found",
+          "output_bytes": 14,
+          "status": "error",
+          "tag": 37
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1797760000002
+    },
+    {
+      "digest": "69af1a4e36365eadd24dd1712298472ccc613e81d6152a1e01ab4312c9ecafd8",
+      "mid": "m3",
+      "ordinal": 4,
+      "parts": [],
+      "role": "tool",
+      "written_at": 1797760000003
+    },
+    {
+      "digest": "b2c65741f736ba21c152afd1537628e5a2033638f44853bfab6b6c15b400b9e6",
+      "mid": "m4",
+      "ordinal": 5,
+      "parts": [
+        {
+          "call_id": "a",
+          "digest": "40edaa22393a627b367d9a39d3d15214e157e350c338f9b57e65162796770689",
+          "id": "p2",
+          "input": {
+            "path": "other.txt"
+          },
+          "kind": "tool",
+          "name": "read",
+          "output": "def",
+          "output_bytes": 3,
+          "status": "completed",
+          "tag": 40
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1797760000004
+    },
+    {
+      "digest": "69af1a4e36365eadd24dd1712298472ccc613e81d6152a1e01ab4312c9ecafd8",
+      "mid": "m5",
+      "ordinal": 6,
+      "parts": [],
+      "role": "tool",
+      "written_at": 1797760000005
+    }
+  ],
+  "positions": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+  ],
+  "result_slots": [
+    [
+      "m3",
+      0,
+      "m2",
+      "p3"
+    ],
+    [
+      "m3",
+      1,
+      "m2",
+      "p2"
+    ],
+    [
+      "m5",
+      0,
+      "m4",
+      "p2"
+    ]
+  ],
+  "rules": {
+    "history_edit_cost": "suffix",
+    "signed_parts": "none"
+  },
+  "tag_checkpoint": 41,
+  "view": {
+    "built_through": "m5",
+    "checksum": "f9e244f39a92b8c46e63717d32fec02df07edf4776e8fa5ade74357b92cf55ae",
+    "edits": [
+      {
+        "at": "start",
+        "message": {
+          "id": "magic-context:m0",
+          "role": "user",
+          "texts": [
+            "<session-history>\n## 1-1\nEarlier question.\n</session-history>"
+          ]
+        },
+        "op": "insert",
+        "since": 6
+      },
+      {
+        "at": "start",
+        "message": {
+          "id": "magic-context:m1",
+          "role": "user",
+          "texts": [
+            "<session-history-since>(no new content since last materialization)</session-history-since>"
+          ]
+        },
+        "op": "insert",
+        "since": 6
+      },
+      {
+        "op": "cut",
+        "since": 6,
+        "through": "m0"
+      },
+      {
+        "mid": "m1",
+        "op": "drop",
+        "part": "p2",
+        "since": 7
+      },
+      {
+        "mid": "m2",
+        "op": "drop",
+        "part": "p1",
+        "since": 7
+      },
+      {
+        "expect": "40edaa22393a627b367d9a39d3d15214e157e350c338f9b57e65162796770689",
+        "field": "output",
+        "mid": "m4",
+        "op": "replace",
+        "part": "p2",
+        "since": 7,
+        "value": "short result"
+      }
+    ],
+    "version": 7
+  },
+  "visible": [
+    {
+      "final_text": [],
+      "mid": "magic-context:m0",
+      "parts": [
+        {
+          "digest": "6d44302bd0339d8cc7f9fcbc1161d7adace955cd88e43bf4942506fdc392846a",
+          "id": "magic-context:m0:0",
+          "kind": "text",
+          "text": "<session-history>\n## 1-1\nEarlier question.\n</session-history>"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "final_text": [],
+      "mid": "magic-context:m1",
+      "parts": [
+        {
+          "digest": "a04b511da649bdd26f601ddab8ff78d56941d69ec61898d42aa7403f746259c4",
+          "id": "magic-context:m1:0",
+          "kind": "text",
+          "text": "<session-history-since>(no new content since last materialization)</session-history-since>"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "final_text": [],
+      "mid": "m1",
+      "parts": [
+        {
+          "digest": "b7d321a0acbed2386039b2e21df612c10f4f8cd95db7952d6ae33ad2dfd2d48a",
+          "id": "p1",
+          "kind": "text",
+          "tag": 32,
+          "text": "Check this file."
+        },
+        {
+          "digest": "41567787274606faefa8f08823432fa3b608ab6697ce28e2328a2f0192dc6bc3",
+          "id": "p3",
+          "kind": "file",
+          "mime": "text/plain",
+          "size": 3,
+          "tag": 34,
+          "transport": "inline"
+        }
+      ],
+      "role": "user"
+    },
+    {
+      "final_text": [],
+      "mid": "m2",
+      "parts": [
+        {
+          "call_id": "a",
+          "digest": "6a7e3d61203f0fbad68c3e472a9c02f037cc7ee20e4bee4ab30d966f3308e045",
+          "id": "p2",
+          "input": {
+            "path": "demo.txt"
+          },
+          "kind": "tool",
+          "name": "read",
+          "output": "abc\n[The runner cut this result: 1 more line (4 bytes) was left out.]",
+          "output_bytes": 69,
+          "seal": "signed",
+          "status": "completed",
+          "tag": 36
+        },
+        {
+          "call_id": "b",
+          "digest": "ff1e9750491aade22506d4c3bd4a0f8322107a8a99ce9f3932b28d5c280f4f00",
+          "id": "p3",
+          "input": {
+            "path": "missing.txt"
+          },
+          "kind": "tool",
+          "name": "read",
+          "output": "File not found",
+          "output_bytes": 14,
+          "status": "error",
+          "tag": 37
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "final_text": [
+        "p2"
+      ],
+      "mid": "m4",
+      "parts": [
+        {
+          "call_id": "a",
+          "digest": "6190e76d73fda8073332eac24e1fbffd8fa7549c3d68bcef454f95ba3fa92cf8",
+          "id": "p2",
+          "input": {
+            "path": "other.txt"
+          },
+          "kind": "tool",
+          "name": "read",
+          "output": "short result",
+          "output_bytes": 12,
+          "status": "completed",
+          "tag": 40
+        }
+      ],
+      "role": "assistant"
+    }
+  ]
+}

@@ -597,3 +597,180 @@ fn a_second_boundary_keeps_nothing_twice_and_a_foreign_one_names_no_marker() {
     assert_eq!(mids(&entries), expected);
     assert_eq!(journal.markers(), [MARKER, second]);
 }
+
+/// Claude Code puts its effort control after the first message it sends of a moved chat.
+/// The move's list numbers the messages on both sides of it without a gap, so the control is
+/// no entry there, with a marker in front of the first message or none. One that a later
+/// change of the effort adds is an entry, as in any chat.
+#[test]
+fn an_effort_control_between_messages_moved_after_a_border_is_no_entry() {
+    let moved = [
+        user(json!([text("first")])),
+        assistant(&[text("second")]),
+        user(json!([text("third")])),
+        assistant(&[text("fourth")]),
+    ];
+    for (marked, listed) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut file = SessionFile::default();
+        let mut first = moved[0].clone();
+        for message in &moved {
+            file.blob(message);
+        }
+        if marked {
+            file.compact("b1", MARKER);
+            first = merged(MARKER, "first");
+        }
+        let tail: Vec<String> = moved.iter().map(hash).collect();
+        let mut record = json!({"type": "api-request", "id": "move", "base": null, "keep": 0,
+            "tail": tail, "querySource": crate::claude_code::journal::MOVE_IN_REQUEST_SOURCE,
+            "timestamp": stamp(1)});
+        if listed {
+            record["movedAfterBorder"] = json!(true);
+        }
+        file.push(record);
+
+        let (prompt, next) = (
+            user(json!([text("a prompt")])),
+            user(json!([text("the next prompt")])),
+        );
+        file.user("p1", None, json!([text("a prompt")]));
+        for message in [&first, &system(), &prompt] {
+            file.blob(message);
+        }
+        file.request(
+            "r1",
+            None,
+            0,
+            &[&first, &system(), &moved[1], &moved[2], &moved[3], &prompt],
+        );
+        // The first prompt got no answer, so the next one follows right after what was sent.
+        file.user("p2", None, json!([text("the next prompt")]));
+        file.blob(&next);
+        file.request("r2", Some("r1"), 6, &[&next, &system()]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = file.journal(&dir);
+        let mut expected: Vec<String> = moved.iter().map(hash).collect();
+        expected.extend([&prompt, &next].map(hash));
+        let control = hash(&system());
+        if listed {
+            expected.push(control.clone());
+        } else {
+            expected.insert(1, control.clone());
+            expected.push(format!("{control}.1"));
+        }
+        assert_eq!(
+            mids(&journal.entries(false).unwrap()),
+            expected,
+            "marked {marked}, listed {listed}"
+        );
+        assert_eq!(
+            journal.landing("p2", "the next prompt", &[]).unwrap(),
+            Some(hash(&next)),
+            "marked {marked}, listed {listed}"
+        );
+        // Claude Code sends the compaction marker's text and the first message as one. The
+        // gateway takes the marker's text off before it asks, so this asks without it too.
+        let sent = [&moved[0], &system(), &moved[1], &moved[2]].map(hash);
+        let known = journal.known(false, &sent).unwrap();
+        let third = known[3].as_ref().unwrap();
+        assert_eq!(third.mid, hash(&moved[2]));
+        assert_eq!(third.ordinal, if listed { 3 } else { 4 });
+    }
+}
+
+/// A harness move writes user messages in a row as the one message that Claude Code makes of
+/// them. The history has each of them, also as the first message after the marker, and when
+/// Claude Code writes that message's blob only after the request that names it.
+#[test]
+fn messages_that_a_move_wrote_into_one_row_are_entries_of_their_own() {
+    let apart = [
+        user(json!([text("first")])),
+        user(json!([text("second"), text("and more")])),
+        user(json!([text("third")])),
+    ];
+    let one = user(json!([
+        text("first"),
+        text("second"),
+        text("and more"),
+        text("third")
+    ]));
+    let reply = assistant(&[text("fourth")]);
+    let prompt = user(json!([text("a prompt")]));
+    for late in [false, true] {
+        let mut file = SessionFile::default();
+        file.compact("b1", MARKER);
+        let pieces = json!([1, 2, 1]);
+        file.push(
+            json!({"parentUuid": null, "type": "user", "uuid": "m1", "timestamp": stamp(1),
+            "message": one, "movedPieces": pieces}),
+        );
+        file.push(
+            json!({"type": "api-request-blob", "hash": hash(&one), "message": one,
+            "movedPieces": pieces}),
+        );
+        file.push(
+            json!({"parentUuid": "m1", "type": "assistant", "uuid": "m2", "timestamp": stamp(1),
+            "message": reply}),
+        );
+        file.push(
+            json!({"type": "api-request", "id": "move", "base": null, "keep": 0,
+            "tail": [hash(&one), hash(&reply)], "movedAfterBorder": true,
+            "querySource": crate::claude_code::journal::MOVE_IN_REQUEST_SOURCE,
+            "timestamp": stamp(2)}),
+        );
+        let moved: Vec<String> = apart.iter().chain([&reply]).map(hash).collect();
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            mids(&file.journal(&dir).entries(false).unwrap()),
+            moved,
+            "late {late}"
+        );
+
+        let mut first = merged(MARKER, "first");
+        let blocks = first["content"].as_array_mut().unwrap();
+        blocks.extend(one["content"].as_array().unwrap()[1..].iter().cloned());
+        file.user("p1", None, json!([text("a prompt")]));
+        file.blob(&system());
+        if !late {
+            file.blob(&first);
+        }
+        file.request("r1", None, 0, &[&first, &system(), &reply, &prompt]);
+        if late {
+            file.blob(&first);
+        }
+        let mut journal = file.journal(&dir);
+        let mut expected = moved;
+        expected.push(hash(&prompt));
+        assert_eq!(
+            mids(&journal.entries(false).unwrap()),
+            expected,
+            "late {late}"
+        );
+        let rows = journal.transcript(false, None).unwrap().unwrap();
+        let read: Vec<_> = rows
+            .iter()
+            .filter(|row| row["type"] != "compaction")
+            .map(|row| row["message"]["content"].clone())
+            .collect();
+        let shown = apart.iter().chain([&reply, &prompt]);
+        let shown: Vec<_> = shown
+            .map(|message| served_form(message)["content"].clone())
+            .collect();
+        assert_eq!(read, shown, "late {late}");
+        assert_eq!(
+            journal.landing("p1", "a prompt", &[]).unwrap(),
+            Some(hash(&prompt)),
+            "late {late}"
+        );
+
+        let sent = [&one, &system(), &reply, &prompt].map(hash);
+        assert_eq!(
+            journal.moved_pieces(&sent),
+            [Some(vec![1, 2, 1]), None, None, None]
+        );
+        let known = journal.known(false, &sent).unwrap();
+        let ordinals: Vec<_> = known.iter().flatten().map(|entry| entry.ordinal).collect();
+        assert_eq!(ordinals, [1, 0, 4, 5], "late {late}");
+    }
+}

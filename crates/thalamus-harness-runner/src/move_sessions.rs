@@ -171,6 +171,32 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
             Local,
         ),
         (
+            "harness_runner_closed_part",
+            NotMoved("sealed files in the source module's folder"),
+            Local,
+        ),
+        // Without the source's sealed files the target can't read what they alone hold.
+        (
+            "harness_runner_closed_session",
+            Refused("its closed messages are in the source module's sealed files"),
+            Local,
+        ),
+        (
+            "harness_runner_sealed_move",
+            NotMoved("harness moves with sealed parts at the source module"),
+            Local,
+        ),
+        (
+            "harness_runner_sealed_package",
+            NotMoved("packages in the source module's folder"),
+            Local,
+        ),
+        (
+            "harness_runner_sealed_reply",
+            NotMoved("the source module's answers to move calls"),
+            Local,
+        ),
+        (
             "harness_runner_stopped_step",
             NotMoved("finalized facts for step events and payer rows owned by the source"),
             Local,

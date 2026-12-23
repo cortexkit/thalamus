@@ -418,7 +418,7 @@ impl MediaHistory {
     }
 }
 
-fn anthropic_bytes(block: &Value) -> Option<Vec<u8>> {
+pub(super) fn anthropic_bytes(block: &Value) -> Option<Vec<u8>> {
     let source = &block["source"];
     let data = source["data"].as_str()?;
     match source["type"].as_str()? {

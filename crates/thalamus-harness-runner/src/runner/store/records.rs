@@ -1201,6 +1201,10 @@ impl Tx<'_> {
     pub fn live_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
     }
+    /// [`Self::live_sends`] of every lineage, not only the current one.
+    pub(crate) fn unsettled_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+        self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
+    }
     /// Send and delivery IDs in flight across all lineages, oldest send first.
     pub(crate) fn in_flight_sends(&self) -> rusqlite::Result<Vec<(String, String)>> {
         let mut query = self.tx.prepare_cached(IN_FLIGHT_SENDS)?;

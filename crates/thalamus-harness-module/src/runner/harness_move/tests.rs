@@ -52,10 +52,14 @@ use uuid::Uuid;
 
 #[path = "tests/app_flow.rs"]
 mod app_flow;
+#[path = "tests/border.rs"]
+mod border;
 #[path = "tests/cut_counts.rs"]
 mod cut_counts;
 #[path = "tests/reset.rs"]
 mod reset;
+#[path = "tests/sealed_calls.rs"]
+mod sealed_calls;
 
 fn user(text: &str) -> Value {
     json!({"type":"user", "text":text, "time":{"created":1000}})
@@ -551,6 +555,8 @@ fn harness_move_resumes_partial_publication_without_replacing_an_occupied_path()
             preset: "head".into(),
             model: target_model(),
         },
+        border: None,
+        to: None,
     };
     let files = Files::new(&root, &intent, hosts());
     files.prepare().unwrap();
@@ -766,6 +772,7 @@ async fn harness_move_abort_requires_opencode_only_after_import_may_have_reached
             checkpoint: None,
             import_may_have_reached_host: ambiguous,
             list_info: None,
+            after_border: None,
         };
         assert_eq!(head.session.harness, HARNESS);
         f.store
@@ -1046,6 +1053,7 @@ async fn source_with_fixture(
                 .then(|| "ses_1234567890abcdef1234567890abcdef".into()),
             through_mid: newest,
             dry_run: false,
+            border: None,
         },
     )
 }
@@ -1286,6 +1294,7 @@ async fn harness_move_reverse_seeds_part_numbers_without_claiming_intake() {
         checkpoint: None,
         import_may_have_reached_host: false,
         list_info: None,
+        after_border: None,
     };
     f.runner.store.cuts.db.with_conn_fenced(|tx| {
         let args = rusqlite::params![intent.destination, newest];
@@ -1342,6 +1351,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
         checkpoint: None,
         import_may_have_reached_host: false,
         list_info: None,
+        after_border: None,
     };
     let base = WindowBase {
         through: cut.into(),
@@ -1379,6 +1389,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
                         through: cut.into(),
                         checkpoint: 19,
                     },
+                    border: None,
                     move_in_tag_floor: None,
                     newest: tail,
                     ordinal: 2,

@@ -4,7 +4,7 @@ use super::{
     Direction, Files, Translate, Value, ANTIGRAVITY, CLAUDE_CODE, FREEZE, INSTALL_VIEW, OPENCODE2,
     TRANSLATE,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -97,6 +97,17 @@ pub struct Intent {
     pub project: Option<String>,
     pub agent: String,
     pub setup: super::Setup,
+    /// The last message that stays in sealed files. A retry translates after this one, also
+    /// when the source has sealed more since. A build that doesn't know the member would
+    /// number the staged destination from 1: abort an open move with a border before rolling
+    /// back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<super::border::Border>,
+    /// The harness it moves to, when the caller named a destination other than Claude Code:
+    /// the destination's reference then doesn't tell it. A build that doesn't know the member
+    /// takes the move for one to Claude Code: abort it before rolling back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
 }
 
 impl Intent {
@@ -128,6 +139,10 @@ impl Intent {
                 Some(name) => super::route_session_ref(direction.target(), name),
                 None => direction.reference(id),
             },
+            to: session_name
+                .is_some()
+                .then(|| direction.target().to_owned())
+                .filter(|_| direction != Direction::ToClaude),
             session_name,
             folder,
             claude_project,
@@ -142,11 +157,15 @@ impl Intent {
                 .clone()
                 .expect("only a hosted agent can be translated"),
             setup,
+            border: None,
         })
     }
 
     pub(super) fn direction(&self) -> Direction {
-        if self.destination == Direction::ToOpenCode.reference(self.id) {
+        let named = self.to.as_deref().map(Direction::for_target);
+        if let Some(Ok(direction)) = named {
+            direction
+        } else if self.destination == Direction::ToOpenCode.reference(self.id) {
             Direction::ToOpenCode
         } else if self.destination == Direction::ToAntigravity.reference(self.id) {
             Direction::ToAntigravity
@@ -172,11 +191,7 @@ impl Intent {
     }
 
     fn op(&self) -> &'static str {
-        match self.direction() {
-            Direction::ToClaude => TRANSLATE,
-            Direction::ToOpenCode => REVERSE,
-            Direction::ToAntigravity => TO_ANTIGRAVITY,
-        }
+        op(self.direction())
     }
 
     pub(in crate::runner) fn check_setup(
@@ -197,6 +212,15 @@ impl Intent {
     }
 }
 
+/// The name a move in this direction is recorded under.
+fn op(direction: Direction) -> &'static str {
+    match direction {
+        Direction::ToClaude => TRANSLATE,
+        Direction::ToOpenCode => REVERSE,
+        Direction::ToAntigravity => TO_ANTIGRAVITY,
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Ready {
     pub journal: super::files::Seal,
@@ -212,6 +236,10 @@ pub struct Ready {
     pub import_may_have_reached_host: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_info: Option<ListInfo>,
+    /// Set for a move after a border. `cut` is then the message the marker stands after, or
+    /// the border's without a marker, and `checkpoint` the highest number up to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_border: Option<super::AfterBorder>,
 }
 
 impl Ready {
@@ -290,13 +318,21 @@ pub fn retiring_source<T>(
     Ok(result)
 }
 
-// The route ref, not the native UUID, identifies a caller-named Claude destination.
+fn claude_destination(tx: &Connection, reference: &str) -> rusqlite::Result<Option<Recorded>> {
+    named_destination(tx, Direction::ToClaude, reference)
+}
+
+// The route ref, not the native id, identifies a caller-named destination.
 // Older builds can decode the record but cannot adopt a pending move under the new
 // name. Abort that move before rolling back.
-fn claude_destination(tx: &Connection, reference: &str) -> rusqlite::Result<Option<Recorded>> {
+fn named_destination(
+    tx: &Connection,
+    direction: Direction,
+    reference: &str,
+) -> rusqlite::Result<Option<Recorded>> {
     tx.query_row(
         "SELECT reply FROM runner_move_reply WHERE op=?1 AND json_extract(reply,'$.intent.destination')=?2",
-        params![TRANSLATE, reference],
+        params![op(direction), reference],
         decode::<Recorded>,
     )
     .optional()
@@ -323,8 +359,7 @@ pub(super) fn destination_held(
         [reference],
         |row| row.get::<_, bool>(0),
     )?;
-    Ok(occupied
-        || (direction == Direction::ToClaude && claude_destination(tx, reference)?.is_some()))
+    Ok(occupied || named_destination(tx, direction, reference)?.is_some())
 }
 
 pub fn admission(
@@ -336,20 +371,25 @@ pub fn admission(
     let record = match harness {
         CLAUDE_CODE => claude_destination(tx, reference)?,
         OPENCODE2 | ANTIGRAVITY => {
-            let (id, op) = if harness == OPENCODE2 {
-                (id.strip_prefix("ses_"), REVERSE)
+            let (id, direction) = if harness == OPENCODE2 {
+                (id.strip_prefix("ses_"), Direction::ToOpenCode)
             } else {
-                (Some(id), TO_ANTIGRAVITY)
+                (Some(id), Direction::ToAntigravity)
             };
-            let Some(id) = id.and_then(|id| Uuid::parse_str(id).ok()) else {
-                return Ok(None);
+            let by_native = match id.and_then(|id| Uuid::parse_str(id).ok()) {
+                Some(id) => tx
+                    .query_row(
+                        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+                        params![id.simple().to_string(), op(direction)],
+                        decode::<Recorded>,
+                    )
+                    .optional()?,
+                None => None,
             };
-            tx.query_row(
-                "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
-                params![id.simple().to_string(), op],
-                decode::<Recorded>,
-            )
-            .optional()?
+            match by_native {
+                Some(record) => Some(record),
+                None => named_destination(tx, direction, reference)?,
+            }
         }
         _ => return Ok(None),
     };
@@ -429,6 +469,33 @@ pub(super) fn same_request(
     )
 }
 
+/// The move that staged a destination.
+pub(super) struct Staged {
+    pub source: String,
+    pub intent: Intent,
+    pub phase: Phase,
+    pub ready: Option<Ready>,
+}
+
+/// The move that staged `reference`.
+pub(super) fn at_destination(tx: &Connection, reference: &str) -> rusqlite::Result<Option<Staged>> {
+    tx.query_row(
+        "SELECT reply, json_extract(request,'$.session_ref') FROM runner_move_reply
+         WHERE op IN (?1,?2,?3) AND json_extract(reply,'$.intent.destination')=?4",
+        params![TRANSLATE, REVERSE, TO_ANTIGRAVITY, reference],
+        |row| {
+            let data: Recorded = decode(row)?;
+            Ok(Staged {
+                source: row.get(1)?,
+                intent: data.intent,
+                phase: data.phase,
+                ready: data.ready,
+            })
+        },
+    )
+    .optional()
+}
+
 pub(super) fn installed_view(tx: &Connection, cut: &str) -> rusqlite::Result<Option<Value>> {
     tx.query_row(
         "SELECT request FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
@@ -480,7 +547,7 @@ pub fn stage(
 
 /// A durable point of no return, in the same commit that makes the imported history a
 /// live runner session. Later expiry of the new head does not reopen the switch.
-pub fn commit(tx: &Connection, intent: &Intent) -> rusqlite::Result<()> {
+pub fn commit(tx: &Transaction<'_>, intent: &Intent) -> rusqlite::Result<()> {
     let record: Recorded = tx.query_row(
         "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
         params![intent.cut_id(), intent.op()],
@@ -490,7 +557,8 @@ pub fn commit(tx: &Connection, intent: &Intent) -> rusqlite::Result<()> {
         return Err(rusqlite::Error::InvalidQuery);
     }
     unclaim_open_code_tail(tx, intent, record.ready.as_ref())?;
-    stage(tx, intent, Phase::Committed, record.ready)
+    stage(tx, intent, Phase::Committed, record.ready)?;
+    super::left::mark(tx, intent)
 }
 
 pub fn unclaim_open_code_tail(

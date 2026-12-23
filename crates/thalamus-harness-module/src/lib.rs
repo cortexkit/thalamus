@@ -43,6 +43,7 @@ use thalamus_harness_runner::test_tracing;
 use thalamus_harness_runner::agent_data;
 pub mod agent_streams;
 pub mod antigravity;
+pub mod archive_key;
 mod billing_roots;
 pub use thalamus_harness_runner::bridge;
 pub mod claude_code;

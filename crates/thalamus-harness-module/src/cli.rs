@@ -739,6 +739,7 @@ mod tests {
                     ("thalamus_tool_result", 1_u32),
                     ("thalamus_call_recovery", 1_u32),
                     ("thalamus_idle_checks", 1_u32),
+                    ("thalamus_closed_parts", 1_u32),
                     ("thalamus_import", 1_u32),
                     ("thalamus_import_prepare", 1_u32),
                 ]

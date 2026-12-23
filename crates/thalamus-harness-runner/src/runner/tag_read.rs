@@ -20,11 +20,14 @@
 //! The history window removes the visibility check, not the render-time boundary.
 //! It includes numbered parts below cuts but still refuses numbers from another
 //! runner or parts no longer on the session's active path.
+use super::closed::read::{served, unreadable, Members, Named};
+use super::harness_move::border::Border;
 use super::*;
 use cortexkit_role_llm_runner::read::{
     MediaMode, ReadMessage, ReadMode, TagReadRequest, TagWindow,
 };
 use cortexkit_role_llm_runner::scope_admission::ScopeKind;
+use thalamus_harness_archive::{part_name, Numbered};
 
 /// Whether a `session.read` body is a tag selector rather than a page request: the
 /// contract parses a body carrying `tag` as the selector, and a body naming only
@@ -147,40 +150,54 @@ impl Runner {
         // session's history. The call's message is first numbered by the request after
         // the one that made the call; a message once numbered and now gone was removed
         // by an undo, and the call with it.
-        let (call_mid, call_id) = call_message(&session, key).ok_or_else(unknown_call)?;
-        let recorded_at = self
+        let first = self
             .store
-            .snapshot(&session_ref, |tx| {
-                let keys = super::call_identity::CallKeys::of(&session);
-                let index = super::call_identity::index_of(tx);
-                let keyed = if session.harness == crate::runner::host::PI {
-                    keys.pi_named(&index, call_mid, call_id)?
-                } else {
-                    keys.derived(&index, call_mid, key.to_owned())?
-                };
-                if keyed.carrier.is_some() || keyed.key != key {
-                    return Ok(None);
-                }
-                // The journal key is an internal lookup, not another accepted wire key.
-                keyed.recorded(|stored| {
-                    let record = tx.tool_call_record(stored)?;
-                    if history && record.is_some() {
-                        if let Some(at) = tx.call_times(stored)?.dispatched_at {
-                            return Ok(Some(at));
-                        }
-                    }
-                    Ok(record.and(tx.tool_call_changed_at(stored)?))
-                })
-            })?
-            .ok_or_else(unknown_call)?;
-        let call_numbered_at = sessions
-            .first_numbered_at(&session_ref, call_mid)
-            .map_err(|error| Refusal::transient(&error))?;
+            .snapshot(&session_ref, |tx| tx.window_first(&session.lineage))?;
+        let border = self.border_of(&session_ref, first)?;
+        let Some((call_mid, call_id)) = call_message(&session, key) else {
+            return match &border {
+                Some(border) => self.sealed_call_tag(&session_ref, border, &request).await,
+                None => Err(unknown_call()),
+            };
+        };
         let on_path = |mid: &str| -> Result<Option<u64>, Refusal> {
             Ok(self
                 .store
                 .snapshot(&session_ref, |tx| tx.entry_ordinal(&session.lineage, mid))?)
         };
+        let recorded_at = self.store.snapshot(&session_ref, |tx| {
+            let keys = super::call_identity::CallKeys::of(&session);
+            let index = super::call_identity::index_of(tx);
+            let keyed = if session.harness == crate::runner::host::PI {
+                keys.pi_named(&index, call_mid, call_id)?
+            } else {
+                keys.derived(&index, call_mid, key.to_owned())?
+            };
+            if keyed.carrier.is_some() || keyed.key != key {
+                return Ok(None);
+            }
+            // The journal key is an internal lookup, not another accepted wire key.
+            keyed.recorded(|stored| {
+                let record = tx.tool_call_record(stored)?;
+                if history && record.is_some() {
+                    if let Some(at) = tx.call_times(stored)?.dispatched_at {
+                        return Ok(Some(at));
+                    }
+                }
+                Ok(record.and(tx.tool_call_changed_at(stored)?))
+            })
+        })?;
+        let Some(recorded_at) = recorded_at else {
+            // The call may have been made in a message that is sealed now. An earlier part was
+            // written for another session, so its calls have keys of another shape.
+            return match &border {
+                Some(border) => self.sealed_call_tag(&session_ref, border, &request).await,
+                None => Err(unknown_call()),
+            };
+        };
+        let call_numbered_at = sessions
+            .first_numbered_at(&session_ref, call_mid)
+            .map_err(|error| Refusal::transient(&error))?;
         if on_path(call_mid)?.is_none() {
             // A message off the history is either a reply still being written, which
             // intake hasn't stored yet, or one an undo removed. A request that asked the
@@ -202,6 +219,12 @@ impl Runner {
             if call_numbered_at.is_some() || run_ended()? {
                 return Err(unknown_call());
             }
+        }
+
+        if let Some(border) = border.filter(|border| request.tag <= border.tag_checkpoint) {
+            return self
+                .sealed_tag(&session_ref, &border, request.tag, u64::MAX)
+                .await;
         }
 
         // When the request that made the call was rendered: at or before the call's
@@ -323,6 +346,64 @@ impl Runner {
             .await
     }
 
+    /// The part that a call in a sealed message named by its number: the call's request showed
+    /// only parts before the call's own message.
+    async fn sealed_call_tag(
+        &self,
+        session_ref: &str,
+        border: &Border,
+        request: &TagReadRequest,
+    ) -> Result<String, Refusal> {
+        let call = self
+            .closed_named(session_ref, border, Named::Call(&request.call_key))
+            .await?
+            .ok_or_else(unknown_call)?;
+        self.sealed_tag(session_ref, border, request.tag, call.closed.entry.ordinal)
+            .await
+    }
+
+    /// The sealed part with number `tag`, in a message before message `before`. Sealed messages
+    /// can't be undone, so their numbers still mean what every later request showed.
+    async fn sealed_tag(
+        &self,
+        session_ref: &str,
+        border: &Border,
+        tag: u64,
+        before: u64,
+    ) -> Result<String, Refusal> {
+        let row = match self.closed_tag(session_ref, border, tag).await? {
+            Numbered::Row(row) if row.closed.entry.ordinal < before => *row,
+            Numbered::Unknown => return Err(numbers_unknown_tag()),
+            _ => return Err(unknown_history_tag()),
+        };
+        // A sealed part's id is its position in the message.
+        let part = row
+            .closed
+            .entry
+            .parts
+            .iter()
+            .find(|part| part.tag == Some(tag))
+            .and_then(|part| part.id.parse::<u32>().ok())
+            .ok_or_else(unknown_history_tag)?;
+        let members = Members {
+            display_facts: true,
+            ..Members::default()
+        };
+        let entry = served(&row, members)
+            .map_err(|error| unreadable(border.ordinal, &error))?
+            .ok_or_else(unknown_history_tag)?;
+        let name = part_name(row.closed.entry.ordinal, part as usize);
+        let host = super::host_parts::tag_read_host(&entry, &name);
+        let mut answer = json!({"entry": entry, "part": part, "row_shape": "broca"});
+        if let Some(code) = host {
+            answer["host"] = json!(true);
+            if let Some(code) = code {
+                answer["host_code"] = json!(code);
+            }
+        }
+        Ok(answer.to_string())
+    }
+
     /// Use the render's assignment first. A historical assignment that is no longer
     /// on the line is not a license to look up its replacement in today's index.
     /// Where no request recorded an assignment, the indexed predecessor of a surviving
@@ -357,7 +438,7 @@ impl Runner {
             }) {
                 return Ok(Err(numbers_unknown_tag()));
             }
-            let mut first = 1;
+            let mut first = tx.window_first(lineage)?;
             if let Some(moved) = &views.moved {
                 if tag <= moved.checkpoint {
                     return Ok(Err(unknown_history_tag()));

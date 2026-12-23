@@ -689,6 +689,18 @@ pub trait GatewaySessions: Send + Sync {
         Ok(vec![None; hashes.len()])
     }
 
+    /// For each of a request's messages, named by its hash as in [`Self::known_messages`],
+    /// how many blocks each message of the chat has that it holds, when it holds more than
+    /// one. A harness move writes user messages in a row as the one message Claude Code
+    /// makes of them; the history numbers each.
+    async fn moved_pieces(
+        &self,
+        _session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<Vec<usize>>>, String> {
+        Ok(vec![None; hashes.len()])
+    }
+
     /// The messages Claude Code dropped from its history at `marker` that the session's
     /// view still renders: those after the cut of the view the marker was written for, up
     /// to the marker, oldest first. Each is given as the bytes Claude Code sends that

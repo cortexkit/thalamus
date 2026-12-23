@@ -5,11 +5,13 @@ use super::{
     result_cuts::CarriedCut,
     transcript::{MoveRow, Position},
 };
+use crate::runner_snapshot::display::Delivery;
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{ser::SerializeSeq, Serialize, Serializer};
 use std::{
+    collections::BTreeMap,
     io::{self, Write},
     path::Path,
     time::Instant,
@@ -434,6 +436,14 @@ impl Spool {
         Ok(())
     }
 
+    /// Start a new request record: the next one names the entries after these.
+    pub(super) fn clear_hashes(&self) -> io::Result<()> {
+        self.db
+            .execute("DELETE FROM prefix", [])
+            .map(drop)
+            .map_err(io_error)
+    }
+
     pub fn finish(&self, floor: u64, newest: &Option<Position>) -> io::Result<()> {
         self.db
             .execute(
@@ -455,6 +465,23 @@ impl Spool {
             })
             .map_err(io_error)?;
         let newest = serde_json::from_str::<Option<Position>>(&newest)?;
+        if let Some(after) = &ready.after_border {
+            let held: bool = self
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM moves WHERE mid=?1 AND entry IS NOT NULL)",
+                    [&ready.cut],
+                    |row| row.get(0),
+                )
+                .map_err(io_error)?;
+            return Ok(floor == ready.tag_floor
+                && newest.as_ref() == Some(&ready.tail)
+                && if after.marker.is_some() {
+                    held
+                } else {
+                    ready.cut == after.border.mid
+                });
+        }
         let Some(cut) = ready.tail.ordinal.checked_sub(1) else {
             return Ok(false);
         };
@@ -505,6 +532,99 @@ impl Spool {
             },
         )?;
         self.db.execute_batch("COMMIT")
+    }
+
+    /// [`Self::collect_facts`] for the source messages `moved` alone. The facts of a chat's
+    /// closed messages stay with their sealed files, and reading them would make a move
+    /// slower with every message the chat ever had.
+    pub(super) fn collect_facts_of(
+        &self,
+        tx: &Connection,
+        reference: &str,
+        moved: &[super::sealed_list::Read],
+        reply_method_enabled: bool,
+    ) -> rusqlite::Result<()> {
+        self.db.execute_batch("BEGIN")?;
+        let mut insert = self
+            .db
+            .prepare_cached("INSERT INTO facts(kind,source,value,element) VALUES (?,?,?,?)")?;
+        crate::runner_snapshot::display::visit_moved(
+            tx,
+            reference,
+            moved.iter(),
+            reply_method_enabled,
+            |kind, id, value, element| {
+                self.check_deadline()
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                insert.execute(params![kind, id, value, element])?;
+                Ok(())
+            },
+        )?;
+        self.db.execute_batch("COMMIT")
+    }
+
+    /// The sends that wrote source message `mid`, in their order.
+    pub(super) fn deliveries(&self, mid: &str) -> io::Result<Vec<Delivery>> {
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT value,element FROM facts WHERE kind='message' AND source=?1 ORDER BY seq",
+            )
+            .map_err(io_error)?;
+        let mut rows = statement.query([mid]).map_err(io_error)?;
+        let mut sends = Vec::new();
+        while let Some(row) = rows.next().map_err(io_error)? {
+            let value: String = row.get(0).map_err(io_error)?;
+            if row.get(1).map_err(io_error)? {
+                sends.push(serde_json::from_str(&value)?);
+            } else {
+                sends.extend(serde_json::from_str::<Vec<Delivery>>(&value)?);
+            }
+        }
+        Ok(sends)
+    }
+
+    /// Give one row of a message that became several the marks `sends`. `row` is a further
+    /// row's id: facts reach a row through the source id beside it, and the message's own id
+    /// stands beside its first row alone, so a further row stands beside its own.
+    pub(super) fn set_deliveries(
+        &self,
+        mid: &str,
+        row: Option<&str>,
+        sends: &[Delivery],
+    ) -> io::Result<()> {
+        if let Some(row) = row {
+            self.db
+                .execute(
+                    "UPDATE moves SET source_mid=?1 WHERE mid=?1 AND entry IS NOT NULL",
+                    [row],
+                )
+                .map_err(io_error)?;
+        }
+        let id = row.unwrap_or(mid);
+        self.db
+            .execute("DELETE FROM facts WHERE kind='message' AND source=?1", [id])
+            .map_err(io_error)?;
+        self.db
+            .execute(
+                "INSERT INTO facts(kind,source,value,element) VALUES ('message',?1,?2,0)",
+                params![id, serde_json::to_string(sends)?],
+            )
+            .map_err(io_error)?;
+        Ok(())
+    }
+
+    /// The sends each destination message will have been written by, as
+    /// [`Self::publish_display`] stores them.
+    pub(super) fn message_facts(&self) -> io::Result<BTreeMap<String, Vec<Delivery>>> {
+        let mut facts = BTreeMap::new();
+        self.display_pages(|page| {
+            for row in page.iter().filter(|row| row.kind == "message") {
+                facts.insert(row.id.clone(), serde_json::from_str(&row.value)?);
+            }
+            Ok(())
+        })?;
+        Ok(facts)
     }
 
     pub fn collect_reply_methods(&self, tx: &Connection, reference: &str) -> rusqlite::Result<()> {

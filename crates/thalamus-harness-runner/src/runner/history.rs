@@ -3,6 +3,8 @@
 //! a range of the runner's own index: the same entries, ordinals and bytes
 //! `session.read` serves, with backward navigation and opaque cursors. Bodies come from
 //! the harness's own store, through the same reader as `session.read`.
+use super::closed::read::{not_requested, Form, Members, Named, Span as ClosedSpan};
+use super::harness_move::border::Border;
 use super::read::{FRAME_HEADER, FRAME_LIMIT};
 use super::*;
 #[cfg(any(test, feature = "test-seams"))]
@@ -50,6 +52,18 @@ struct Anchor {
     ordinal: u64,
     mid: String,
     digest: String,
+}
+
+/// The digest of an anchor that stands for the chat's border: the cursor names closed messages,
+/// which never change, so it holds as long as the chat has this border.
+const SEALED: &str = "sealed";
+
+fn sealed_anchor(border: &Border) -> Anchor {
+    Anchor {
+        ordinal: border.ordinal,
+        mid: border.mid.clone(),
+        digest: SEALED.to_owned(),
+    }
 }
 
 /// An `older` or `newer` cursor: the page it names starts at `at` (forward) or ends
@@ -133,10 +147,11 @@ impl DisplayRows<'_> {
                 &entry,
                 self.limits,
             )
-            .map(|mut row| {
+            .and_then(|mut row| {
+                super::read::sealed::bind_display(reference, read, &mut row)?;
                 row.runner_entry.clone_from(&read.runner_entry);
                 row.reply_method = read.reply_method;
-                row
+                Ok(row)
             });
         self.projected.insert(read.ordinal, row);
     }
@@ -185,8 +200,9 @@ fn unwritten_history(
 
 impl Runner {
     pub async fn history(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
+        let (params, include_sealed) = self.include_sealed(params)?;
         let request: HistoryRequest = decode_strict(
-            params,
+            &params,
             &[
                 "cursor",
                 "from_mid",
@@ -210,7 +226,9 @@ impl Runner {
             // the attempt lets it go before it reads any entry.
             let mut guard = Some(self.lock(&reference).await);
             let version = self.session(&reference)?.map(|s| s.history_version);
-            let result = self.history_attempt(&reference, &request, &mut guard).await;
+            let result = self
+                .history_attempt(&reference, &request, include_sealed, &mut guard)
+                .await;
             drop(guard);
             if self.session(&reference)?.map(|s| s.history_version) == version {
                 return result;
@@ -231,6 +249,7 @@ impl Runner {
         &self,
         reference: &str,
         request: &HistoryRequest,
+        include_sealed: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<String, Refusal> {
         let mode = request.mode().map_err(Refusal::invalid)?;
@@ -265,13 +284,11 @@ impl Runner {
             .max_bytes
             .unwrap_or(MAX_BYTES_DEFAULT)
             .min(MAX_BYTES_MAXIMUM) as usize;
+        let border = self.border_of(reference, first)?;
         // An ordinal this runner assigned and still holds.
         let held = |ordinal: u64| ordinal >= first && ordinal < end;
-        let ordinal_of = |mid: &str| -> Result<u64, Refusal> {
-            self.store
-                .snapshot(reference, |tx| tx.entry_ordinal(&session.lineage, mid))?
-                .ok_or_else(unknown_mid)
-        };
+        // A closed message, or the place right after the newest one.
+        let closed = |ordinal: u64| border.as_ref().is_some_and(|b| ordinal <= b.ordinal);
         let span = match mode {
             HistoryMode::Newest => Span::Backward { end },
             HistoryMode::Cursor(text) => {
@@ -283,16 +300,24 @@ impl Runner {
                 // ordinal, unchanged. That is checked even at the history version it was
                 // minted under: a store restored from an older copy can be back at that
                 // version without the entry, and an empty page would wrongly answer it.
-                let current = self.store.snapshot(reference, |tx| {
-                    tx.entry_identity(&session.lineage, cursor.anchor.ordinal)
-                })?;
-                if current != Some((cursor.anchor.mid.clone(), cursor.anchor.digest.clone())) {
+                let sealed = cursor.anchor.digest == SEALED;
+                let holds = if sealed {
+                    border.as_ref().is_some_and(|border| {
+                        border.ordinal == cursor.anchor.ordinal && border.mid == cursor.anchor.mid
+                    })
+                } else {
+                    self.store.snapshot(reference, |tx| {
+                        tx.entry_identity(&session.lineage, cursor.anchor.ordinal)
+                    })? == Some((cursor.anchor.mid.clone(), cursor.anchor.digest.clone()))
+                };
+                if !holds {
                     return Err(expired_cursor());
                 }
                 // A rewrite since then may have changed an entry older than the anchor
                 // and left the anchor as it was. One that changed only newer entries, or
                 // nothing, leaves the cursor valid.
-                if cursor.history_version != session.history_version
+                if !sealed
+                    && cursor.history_version != session.history_version
                     && !self.store.snapshot(reference, |tx| {
                         tx.history_kept_through(
                             cursor.history_version,
@@ -309,13 +334,30 @@ impl Runner {
                     Span::Backward { end: cursor.at }
                 }
             }
-            HistoryMode::FromMid(mid) => Span::Forward {
-                from: ordinal_of(mid)?,
-            },
-            HistoryMode::BeforeMid(mid) => Span::Backward {
-                end: ordinal_of(mid)?,
-            },
+            HistoryMode::FromMid(mid) | HistoryMode::BeforeMid(mid) => {
+                let held = self
+                    .store
+                    .snapshot(reference, |tx| tx.entry_ordinal(&session.lineage, mid))?;
+                let at = match (held, &border) {
+                    (Some(ordinal), _) => ordinal,
+                    (None, None) => return Err(unknown_mid()),
+                    (None, Some(border)) => {
+                        self.closed_named(reference, border, Named::Mid(mid))
+                            .await?
+                            .ok_or_else(unknown_mid)?
+                            .closed
+                            .entry
+                            .ordinal
+                    }
+                };
+                if matches!(mode, HistoryMode::FromMid(_)) {
+                    Span::Forward { from: at }
+                } else {
+                    Span::Backward { end: at }
+                }
+            }
             // 0 aliases the first entry.
+            HistoryMode::FromOrdinal(n) if closed(n) => Span::Forward { from: n },
             HistoryMode::FromOrdinal(n) => {
                 let n = n.max(first);
                 if !held(n) {
@@ -323,6 +365,7 @@ impl Runner {
                 }
                 Span::Forward { from: n }
             }
+            HistoryMode::BeforeOrdinal(n) if closed(n) => Span::Backward { end: n },
             HistoryMode::BeforeOrdinal(n) => {
                 let n = n.max(first);
                 if !held(n) {
@@ -331,6 +374,29 @@ impl Runner {
                 Span::Backward { end: n }
             }
         };
+        if let Some(border) = &border {
+            let span = match span {
+                Span::Forward { from } if from <= border.ordinal => Some(ClosedSpan::From(from)),
+                Span::Backward { end } if end <= first => Some(ClosedSpan::Before(end)),
+                _ => None,
+            };
+            if let Some(span) = span {
+                if !include_sealed {
+                    return Err(not_requested(border));
+                }
+                return self
+                    .closed_history_page(
+                        reference,
+                        &session,
+                        border,
+                        span,
+                        end,
+                        (limit as usize, cap),
+                        request,
+                    )
+                    .await;
+            }
+        }
         let (from, to) = match span {
             Span::Forward { from } => (from.max(first), (from.max(first) + limit).min(end)),
             Span::Backward { end: before } => {
@@ -415,10 +481,26 @@ impl Runner {
             // from it; it has an older cursor only if something older exists.
             let mut page = new_page();
             if forward {
-                if from > first {
-                    if let Some(anchor) = self.anchor_at(reference, &session, from - 1)? {
-                        page.older = Some(cursor(false, from, anchor));
-                    }
+                // Below the first entry only sealed messages are older; the entry itself is
+                // then the anchor.
+                let beside = if from > first {
+                    Some(from - 1)
+                } else {
+                    border.is_some().then_some(from)
+                };
+                let anchor = match beside {
+                    Some(beside) => self.anchor_at(reference, &session, beside)?,
+                    None => None,
+                };
+                // With nothing after the border yet, the border itself is the anchor.
+                let anchor = anchor.or_else(|| {
+                    border
+                        .as_ref()
+                        .filter(|border| from == border.ordinal + 1)
+                        .map(sealed_anchor)
+                });
+                if let Some(anchor) = anchor {
+                    page.older = Some(cursor(false, from, anchor));
                 }
             } else if to < end {
                 if let Some(anchor) = self.anchor_at(reference, &session, to)? {
@@ -456,7 +538,8 @@ impl Runner {
             };
             let (oldest, newest) = (&kept[0].entry, &kept[k - 1].entry);
             let mut page = new_page();
-            if oldest.ordinal > first {
+            // Older messages also exist when the first entry follows a border.
+            if oldest.ordinal > first || border.is_some() {
                 page.older = Some(cursor(false, oldest.ordinal, identity(oldest)?));
             }
             if newest.ordinal + 1 < end {
@@ -484,6 +567,55 @@ impl Runner {
             }
             k -= 1;
         }
+    }
+
+    /// A page of closed rows, with cursors that also lead across the border. `end` is the number
+    /// after the session's newest message.
+    #[allow(clippy::too_many_arguments)]
+    async fn closed_history_page(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        border: &Border,
+        span: ClosedSpan,
+        end: u64,
+        bounds: (usize, usize),
+        request: &HistoryRequest,
+    ) -> Result<String, Refusal> {
+        let cursor = |forward: bool, at: u64| {
+            HistoryCursor {
+                session: reference.to_owned(),
+                history_version: session.history_version,
+                forward,
+                at,
+                anchor: sealed_anchor(border),
+            }
+            .encode()
+        };
+        self.closed_page_of(
+            reference,
+            session,
+            border,
+            span,
+            bounds,
+            match request.form() {
+                HistoryForm::Display => Form::Display(request.limits.as_ref()),
+                _ => Form::Rows(Members {
+                    media: request.media.unwrap_or_default(),
+                    ..Members::default()
+                }),
+            },
+            |page, answer| {
+                if page.first > 1 {
+                    answer["older"] = json!(cursor(false, page.first));
+                }
+                if page.next < end {
+                    answer["newer"] = json!(cursor(true, page.next));
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// The display row of history entry `entry`, whose role the index recorded as
@@ -1023,6 +1155,8 @@ mod tests {
         json!({"id": "photo", "type": "user", "time": {"created": 3}, "text": "A photo",
             "files": [{"data": data, "mime": "image/png", "name": "photo.png", "source": {"type": "inline"}}]})
     }
+
+    mod sealed_cards;
 
     #[tokio::test]
     async fn gemini_reader_cleans_by_ingest_scope_before_computing_all_page_forms() {

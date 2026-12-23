@@ -246,6 +246,7 @@ mod budget_release;
 pub(crate) mod call_identity;
 pub(crate) mod call_times;
 pub mod claude_paths;
+pub(crate) mod closed_parts;
 pub mod dead_lines;
 pub(crate) mod deleted_calls;
 pub(crate) mod display_rules;
@@ -278,6 +279,7 @@ pub(crate) mod provider_notice_keys;
 pub mod records;
 pub mod refusal_health;
 pub mod scenario_copies;
+pub(crate) mod sealed_moves;
 mod stopped_steps;
 
 /// A message a send delivered, with what its send says about who wrote it.
@@ -949,7 +951,8 @@ impl Tx<'_> {
             .as_str()
             .filter(|_| next["expired_at"].is_null())
         {
-            // A line's first entry takes ordinal 1 (`Tx::create_lineage`).
+            // A line's first entry takes ordinal 1, or the one after the session's border
+            // (`Tx::create_lineage`).
             let created = self.tx.execute(
                 "INSERT OR IGNORE INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,?2,1)",
                 params![self.session_ref, lineage],
@@ -959,6 +962,7 @@ impl Tx<'_> {
                     "INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,1)",
                     params![self.session_ref, lineage],
                 )?;
+                self.start_after_border(lineage)?;
             }
         }
         if let Some(handle) = self.high_water {

@@ -29,6 +29,11 @@
 //! own cut or later (rule MV7): one with no cut, or an earlier cut, is refused when it is
 //! handed over, when a ride brings it and at each step boundary, and the view in force
 //! stays ([`CUT_BEFORE_MOVE_REFUSAL`]).
+//!
+//! A session whose closed messages stayed in sealed files when it moved here
+//! ([`Views::border`]) is no such session: its messages from the border on are in use here
+//! as they were, under numbers its provider knows. Its views may cut at the border's own
+//! message, which leaves out nothing of the session's own history, or at any later one.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -40,7 +45,9 @@ use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::{ProviderRules, SignedParts};
 use cortexkit_role_compaction::view::{AppliedView, Edit, EditOp, InsertAt, View, ViewRefusal};
+use cortexkit_role_compaction::SealedThrough;
 use serde::{Deserialize, Serialize};
+use thalamus_harness_archive::SealedThrough as Border;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Views {
@@ -76,6 +83,12 @@ pub struct Views {
     /// The number before the first part of a chat imported from outside Thalamus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_tag_floor: Option<u64>,
+    /// Set when a harness switch left the chat's closed messages in sealed files: the last
+    /// of them. This session's own index starts at the number after it, and its first part
+    /// takes the number after its `tag`, which [`Self::import_tag_floor`] repeats so that a
+    /// build without this field still numbers the parts the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border: Option<Border>,
     /// The original cut and tail numbering on an imported cross-harness head, independent
     /// of the first view and of the source's local move record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -433,6 +446,39 @@ impl Views {
             ..Self::default()
         }
     }
+
+    /// The number of the first message the session's own history holds: 1, or the one
+    /// after its border.
+    pub fn first_ordinal(&self) -> u64 {
+        self.border.as_ref().map_or(1, |border| border.ordinal + 1)
+    }
+
+    /// Where the session's own history starts, as a window: after its border's message. A view
+    /// that cuts there leaves out only messages this session doesn't hold.
+    pub fn border_window(&self) -> Option<WindowBase> {
+        self.border.as_ref().map(|border| WindowBase {
+            through: border.mid.clone(),
+            ordinal: border.ordinal,
+            checkpoint: border.tag_checkpoint,
+        })
+    }
+
+    /// [`Self::border_window`] when `through` is the border's message.
+    pub fn window_at_border(&self, through: &str) -> Option<WindowBase> {
+        self.border_window().filter(|base| base.through == through)
+    }
+
+    /// The last message that this chat serves from sealed files, as Setup and notices name it.
+    /// Its parts, and those of every message before it, are named by their positions.
+    pub fn sealed_through(&self) -> Option<SealedThrough> {
+        let border = self.border.as_ref()?;
+        Some(SealedThrough::new(
+            border.ordinal,
+            &border.mid,
+            border.tag_checkpoint,
+        ))
+    }
+
     /// The applied view's name, as notices and Setup report it.
     pub fn applied_name(&self) -> Option<AppliedView> {
         self.applied.as_ref().map(View::applied)
@@ -592,8 +638,7 @@ impl Views {
         floor: Floor<'_>,
     ) -> Result<(), Fit> {
         self.admissible(&view)?;
-        fits(&view, entries, window, rules, floor)?;
-        self.reaches_the_move(&view, entries, window)?;
+        self.fits_here(&view, entries, window, rules, floor)?;
         self.pending = Some(view);
         self.pending_by = by.map(str::to_owned);
         Ok(())
@@ -610,8 +655,7 @@ impl Views {
         floor: Floor<'_>,
     ) -> Result<(), Fit> {
         current.admissible(&view)?;
-        fits(&view, entries, window, rules, floor)?;
-        current.reaches_the_move(&view, entries, window)?;
+        current.fits_here(&view, entries, window, rules, floor)?;
         let current = Arc::make_mut(current);
         current.pending = Some(view);
         current.pending_by = by.map(str::to_owned);
@@ -671,10 +715,39 @@ impl Views {
         }
         // A moved session's view always cuts (MV7); where its cut lies needs the
         // transcript ([`Self::reaches_the_move`]).
-        if let Some(moved) = self.moved.as_ref().filter(|_| cut_through(view).is_none()) {
-            return Err(CUT_BEFORE_MOVE_REFUSAL(moved));
+        if cut_through(view).is_none() {
+            if let Some(moved) = &self.moved {
+                return Err(CUT_BEFORE_MOVE_REFUSAL(moved));
+            }
+            if let Some(border) = &self.border {
+                return Err(cut_before_border(border));
+            }
         }
         check_carried(self.applied.as_ref(), view)
+    }
+
+    /// Whether `view` applies to `entries`, read as `window` says, on this session.
+    fn fits_here(
+        &self,
+        view: &View,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Result<(), Fit> {
+        // `entries` don't hold the border's message, so a cut there is read as the window
+        // it is: every message of the session's own.
+        let border = cut_through(view)
+            .filter(|_| window.is_none())
+            .and_then(|through| self.window_at_border(through));
+        let fit = fits(view, entries, window.or(border.as_ref()), rules, floor)
+            .and_then(|()| self.reaches_the_move(view, entries, window));
+        match fit {
+            Err(Fit::Outside(mid)) if border.is_some() => {
+                Err(Fit::Refused(ViewRefusal::UnknownMessage { mid }))
+            }
+            fit => fit,
+        }
     }
 
     /// Whether `view` keeps rule MV7 on a session moved here from another host: its cut
@@ -759,6 +832,9 @@ impl Views {
         {
             return self.base.clone();
         }
+        if let Some(base) = self.window_at_border(&through) {
+            return Some(base);
+        }
         // A window read after the applied view's own cut is that cut's window.
         if let Some(window) = window.filter(|window| window.through == through) {
             return Some(window.clone());
@@ -779,8 +855,23 @@ impl Views {
         through: &str,
         window: Option<&WindowBase>,
     ) -> Option<u64> {
-        checkpoint_through(entries, through, window, self.moved.as_ref())
-            .map(|checkpoint| checkpoint.max(self.import_tag_floor.unwrap_or(0)))
+        checkpoint_through(entries, through, window, self.moved.as_ref()).map(|checkpoint| {
+            checkpoint
+                .max(self.import_tag_floor.unwrap_or(0))
+                .max(self.resumes_above(through).unwrap_or(0))
+        })
+    }
+
+    /// The number the parts after message `through` start above, when it is the newest
+    /// message a move brought here after a border. The chat may have given higher numbers
+    /// than its messages still carry, to one an undo removed or to texts that became one
+    /// part here, and no new part may take one of them again.
+    pub fn resumes_above(&self, through: &str) -> Option<u64> {
+        self.border.as_ref()?;
+        self.translated_seed
+            .as_ref()
+            .filter(|seed| seed.tail_mid == through)
+            .map(TranslatedSeed::checkpoint_after_tail)
     }
 
     fn has_first_view(&self) -> bool {
@@ -827,6 +918,36 @@ impl Views {
             *self = checked;
         }
         self.import_tag_floor = Some(tag_floor);
+        Ok(())
+    }
+
+    /// Install `view`, the first view of a session whose closed messages stayed in sealed
+    /// files when it moved here, before its first step. `entries` are all its own messages.
+    /// They keep the numbers they have, so unlike [`Self::install_moved`] this starts no
+    /// numbering of its own, and later views may cut at any of them.
+    pub fn install_after_border(
+        &mut self,
+        view: View,
+        entries: &[Entry],
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Result<(), InstallRefusal> {
+        if self.has_first_view() {
+            return Err(InstallRefusal::HasView);
+        }
+        let mut checked = self.clone();
+        checked
+            .accept(view, entries, None, rules, floor)
+            .map_err(|fit| match fit {
+                Fit::Refused(refusal) => InstallRefusal::Refused(refusal),
+                Fit::Outside(mid) => InstallRefusal::Refused(ViewRefusal::UnknownMessage { mid }),
+            })?;
+        if let Some((_, refusal)) = checked.at_step_boundary(entries, None, rules, floor) {
+            return Err(InstallRefusal::Refused(refusal));
+        }
+        checked.rebase(entries, None);
+        checked.waiting_moved_view = None;
+        *self = checked;
         Ok(())
     }
 
@@ -907,8 +1028,7 @@ impl Views {
         floor: Floor<'_>,
     ) -> Option<(u64, ViewRefusal)> {
         let pending = self.pending.take()?;
-        let fit = fits(&pending, entries, window, rules, floor)
-            .and_then(|()| self.reaches_the_move(&pending, entries, window));
+        let fit = self.fits_here(&pending, entries, window, rules, floor);
         self.finish_boundary(pending, fit, rules)
     }
 
@@ -938,8 +1058,7 @@ impl Views {
         floor: Floor<'_>,
     ) -> Option<(u64, ViewRefusal)> {
         let pending = current.pending.as_ref()?;
-        let fit = fits(pending, entries, window, rules, floor)
-            .and_then(|()| current.reaches_the_move(pending, entries, window));
+        let fit = current.fits_here(pending, entries, window, rules, floor);
         if matches!(fit, Err(Fit::Outside(_))) {
             return None;
         }
@@ -1128,6 +1247,15 @@ pub fn first_outside(
 pub const CUT_BEFORE_MOVE_REFUSAL: fn(&Moved) -> ViewRefusal = |moved| ViewRefusal::CutBeforeMove {
     moved_through: moved.through.clone(),
 };
+
+/// The refusal of a view without a cut, or with one before `border`, on a session whose
+/// closed messages are in sealed files: `cut_before_move`, naming the border's message (the
+/// compaction contract's rule SH5).
+pub fn cut_before_border(border: &Border) -> ViewRefusal {
+    ViewRefusal::CutBeforeMove {
+        moved_through: border.mid.clone(),
+    }
+}
 
 /// The refusal of `view` when the session's history holds a stretch whose part numbers
 /// can't be placed, and the view doesn't cut through `unknown_through`, the newest message

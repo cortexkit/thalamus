@@ -578,8 +578,8 @@ impl Tx<'_> {
 
     /// A step up a moved session's moved history met a message it can't count: the moved
     /// history, from the line's first message up to the move's cut (`through`), becomes a
-    /// stretch with unknown numbers, bounded by the session's start and the checkpoint its
-    /// provider gave at the move. The fill then has nothing more to number there.
+    /// stretch with unknown numbers, bounded by the session's start (above the numbers of
+    /// its sealed messages, if it has any) and the checkpoint its provider gave at the move. The fill then has nothing more to number there.
     pub(crate) fn mark_moved_unknown(
         &self,
         lineage: &str,
@@ -597,7 +597,7 @@ impl Tx<'_> {
             Kind::Moved,
             first,
             cut,
-            0,
+            self.border()?.map_or(0, |border| border.tag_checkpoint),
             checkpoint,
             Some(through),
             Cause::Unreadable,

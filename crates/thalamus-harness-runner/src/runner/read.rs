@@ -4,6 +4,8 @@
 //! Each page entry has a runner envelope and a `message` body. The body uses the raw row
 //! when no read-time projection applies. A read can also render attachments, suppress
 //! Pi image notes, or replace payloads with references.
+use super::closed::read::{not_requested, ClosedRows, Form, Members, Span, Start};
+use super::harness_move::border::{self, Wanted};
 use super::*;
 use cortexkit_role_llm_runner::{
     read::{
@@ -17,6 +19,8 @@ use cortexkit_role_llm_runner::{
 };
 use serde_json::value::RawValue;
 use thalamus_harness::contract::DeliveryId;
+
+pub(super) mod sealed;
 
 /// The transport frame limit a complete reply must fit, header included.
 pub const FRAME_LIMIT: u64 = cortexkit_role_llm_runner::TRANSPORT_FRAME_LIMIT as u64;
@@ -1433,6 +1437,128 @@ impl Runner {
         Ok(Some(session))
     }
 
+    /// The `session.read` page of closed messages when `mode` starts at or before the chat's
+    /// border; `None` when the runner's own messages answer. A caller that didn't ask for
+    /// closed rows is refused by name: they have another form than this runner's own.
+    /// `limits` are the most messages and the most bytes of the page.
+    async fn closed_read_page(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mode: &ReadMode<'_>,
+        limits: (usize, usize),
+        include_sealed: bool,
+        members: Members,
+    ) -> Result<Option<String>, Refusal> {
+        let first = self
+            .store
+            .snapshot(session_ref, |tx| tx.window_first(&session.lineage))?;
+        let Some(border) = self.border_of(session_ref, first)? else {
+            return Ok(None);
+        };
+        let end = self
+            .store
+            .snapshot(session_ref, |tx| tx.entry_catalog(&session.lineage))?
+            .end;
+        let start = match mode {
+            ReadMode::Tail => Start::Tail,
+            ReadMode::Range { from_ordinal } => Start::Ordinal(*from_ordinal),
+            ReadMode::After { mid, .. } => Start::After(mid),
+        };
+        let Some(span) = self
+            .closed_start(session_ref, &session.lineage, &border, end, start)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !include_sealed {
+            return Err(not_requested(&border));
+        }
+        self.closed_page_of(
+            session_ref,
+            session,
+            &border,
+            span,
+            limits,
+            Form::Rows(members),
+            |page, answer| {
+                if page.next < end {
+                    answer["next_from_ordinal"] = json!(page.next);
+                }
+                if let Some(head) = self.store.last_cursor(session_ref)? {
+                    answer["head"] = Value::Object(head.to_head());
+                }
+                Ok(())
+            },
+        )
+        .await
+        .map(Some)
+    }
+
+    /// The page of closed rows of `span`, with what `finish` adds to it, small enough for one
+    /// transport frame. A single row that isn't is refused.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn closed_page_of(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        border: &border::Border,
+        span: Span,
+        (limit, mut cap): (usize, usize),
+        form: Form<'_>,
+        finish: impl Fn(&ClosedRows, &mut Value) -> Result<(), Refusal>,
+    ) -> Result<String, Refusal> {
+        loop {
+            let mut page = self
+                .closed_rows(session_ref, border, span, (limit, cap), form)
+                .await?;
+            let mut answer = json!({
+                "history_version": session.history_version,
+                "incarnation": session.incarnation(),
+            });
+            if matches!(form, Form::Rows(_)) {
+                answer["row_shape"] = json!("broca");
+            }
+            finish(&page, &mut answer)?;
+            let rows = page.rows.len();
+            let ordinal = page.rows.first().map(|row| row["ordinal"].clone());
+            answer["messages"] = Value::Array(std::mem::take(&mut page.rows));
+            let answer = answer.to_string();
+            let framed = crate::runner::runner_reply_body(&answer)
+                .map_err(|_| Refusal::transient("a page of closed messages cannot be encoded"))?
+                .len() as u64
+                + FRAME_HEADER;
+            if framed <= FRAME_LIMIT {
+                return Ok(answer);
+            }
+            if rows <= 1 {
+                return Err(Refusal::new(
+                    errors::REPLY_TOO_LARGE,
+                    "the message does not fit one transport frame",
+                    Some(
+                        json!({"bytes": framed, "limit": FRAME_LIMIT, "subject": {"kind": "message", "session": session.session, "ordinal": ordinal}}),
+                    ),
+                ));
+            }
+            cap = answer.len().min(cap) / 2;
+        }
+    }
+
+    /// `params` without `include_sealed`, and whether it was asked. A runner without sealed
+    /// files refuses the member, as any member it doesn't know.
+    pub(super) fn include_sealed(&self, params: &Value) -> Result<(Value, bool), Refusal> {
+        let mut params = params.clone();
+        let asked = params
+            .as_object_mut()
+            .filter(|_| self.closed_files().is_some())
+            .and_then(|object| object.remove("include_sealed"));
+        match asked {
+            None => Ok((params, false)),
+            Some(Value::Bool(asked)) => Ok((params, asked)),
+            Some(_) => Err(Refusal::invalid("include_sealed")),
+        }
+    }
+
     pub async fn read(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
         // A body carrying `tag` is the call-fixed tag selector (llm-runner `tag_read`),
         // never a page request.
@@ -1446,6 +1572,7 @@ impl Runner {
         if let Some(object) = params.as_object_mut() {
             object.remove("lineage_id");
         }
+        let (params, include_sealed) = self.include_sealed(&params)?;
         let params = &params;
         let request: ReadRequest = decode_strict(
             params,
@@ -1525,23 +1652,48 @@ impl Runner {
             // may have to wait for the host. Recheck the identity instead of holding
             // the lock during that I/O, as session.history does.
             drop(_guard.take());
-            let page = self
-                .page(
+            let closed = self
+                .closed_read_page(
                     &session_ref,
                     &session,
-                    mode.clone(),
-                    limit,
-                    cap,
-                    request.media.unwrap_or_default(),
-                    ReadOptions {
+                    &mode,
+                    (limit, cap),
+                    include_sealed,
+                    Members {
+                        display_facts: request.include_display_facts,
                         rich_ui: request.include_rich_ui,
                         reply_method: request.include_reply_method,
-                        display_facts: request.include_display_facts,
-                        tool_media_refs,
-                        ..ReadOptions::default()
+                        media: request.media.unwrap_or_default(),
+                        tool_media: tool_media_refs,
                     },
                 )
                 .await;
+            let closed = match closed {
+                Ok(None) => None,
+                Ok(Some(page)) => Some(Ok(page)),
+                Err(refusal) => Some(Err(refusal)),
+            };
+            let page = match closed {
+                Some(page) => page,
+                None => {
+                    self.page(
+                        &session_ref,
+                        &session,
+                        mode.clone(),
+                        limit,
+                        cap,
+                        request.media.unwrap_or_default(),
+                        ReadOptions {
+                            rich_ui: request.include_rich_ui,
+                            reply_method: request.include_reply_method,
+                            display_facts: request.include_display_facts,
+                            tool_media_refs,
+                            ..ReadOptions::default()
+                        },
+                    )
+                    .await
+                }
+            };
             let unchanged = self.session(&session_ref)?.is_some_and(|current| {
                 current.lineage == session.lineage
                     && current.history_version == session.history_version
@@ -1587,21 +1739,96 @@ impl Runner {
         cap: usize,
         media: MediaMode,
         options: ReadOptions,
+        display: Option<&mut super::history::DisplayRows<'_>>,
+    ) -> Result<String, Refusal> {
+        self.project_page(
+            session_ref,
+            session,
+            mode,
+            limit,
+            cap,
+            media,
+            options,
+            display,
+            None,
+        )
+        .await
+    }
+
+    /// Project the envelope of a body the archive producer has already verified. There
+    /// is no transport limit here: the archive takes the facts, not the native body.
+    pub(super) async fn closed_read_row(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        stored: &super::store::entries::Entry,
+    ) -> Result<String, Refusal> {
+        self.project_page(
+            session_ref,
+            session,
+            ReadMode::Range {
+                from_ordinal: stored.ordinal,
+            },
+            1,
+            0,
+            MediaMode::Inline,
+            ReadOptions {
+                rich_ui: true,
+                reply_method: super::reply_method::enabled(&session.harness),
+                display_facts: true,
+                // These switches change session.history or the body, not the read facts.
+                senders: false,
+                marks: false,
+                display_rows: false,
+                tool_media_refs: false,
+            },
+            None,
+            Some(stored),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn project_page(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mode: ReadMode<'_>,
+        limit: usize,
+        cap: usize,
+        media: MediaMode,
+        options: ReadOptions,
         mut display: Option<&mut super::history::DisplayRows<'_>>,
+        checked: Option<&super::store::entries::Entry>,
     ) -> Result<String, Refusal> {
         let started = std::time::Instant::now();
         // How long the page waited for message bodies the runner doesn't hold.
         let mut bodies = std::time::Duration::ZERO;
-        let head = self.store.last_cursor(session_ref)?;
-        let catalog = self
-            .store
-            .snapshot(session_ref, |tx| tx.entry_catalog(&session.lineage))?;
+        let (head, first, end) = if let Some(checked) = checked {
+            // The archive caller has already selected and verified this row by id; there is no
+            // cursor or transcript head to build for its envelope.
+            (None, checked.ordinal, checked.ordinal)
+        } else {
+            let head = self.store.last_cursor(session_ref)?;
+            let catalog = self
+                .store
+                .snapshot(session_ref, |tx| tx.entry_catalog(&session.lineage))?;
+            (head, catalog.first_ordinal, catalog.end)
+        };
         // Reads cover the whole active path from ordinal 1; a read from below its first
-        // stored entry (0 aliases the first) starts at that entry.
+        // stored entry (0 aliases the first) starts at that entry. The entries of a chat
+        // whose closed messages are sealed start after its border, and starting there
+        // unasked would make them look like the start of the chat.
+        let border = if checked.is_some() {
+            None
+        } else {
+            self.border_of(session_ref, first)?
+        };
         let mode = match mode {
-            ReadMode::Range { from_ordinal } if from_ordinal < catalog.first_ordinal => {
+            ReadMode::Range { from_ordinal } if from_ordinal < first => {
+                border::closed(border.as_ref(), Wanted::Ordinal(from_ordinal))?;
                 ReadMode::Range {
-                    from_ordinal: catalog.first_ordinal,
+                    from_ordinal: first,
                 }
             }
             other => other,
@@ -1685,29 +1912,44 @@ impl Runner {
             Refusal::transient("a transcript entry cannot be read right now")
         };
         let start = match mode {
-            ReadMode::Tail => None,
-            ReadMode::Range { from_ordinal } => Some(from_ordinal.min(catalog.end) as usize),
+            ReadMode::Tail => {
+                // With nothing after the border, the chat's newest message is the border's.
+                if border.is_some() && end == first {
+                    border::closed(border.as_ref(), Wanted::Ordinal(end - 1))?;
+                }
+                None
+            }
+            ReadMode::Range { from_ordinal } => Some(from_ordinal.min(end) as usize),
             ReadMode::After { mid, .. } => match self
                 .store
                 .read(session_ref, |tx| tx.entry_ordinal(&session.lineage, mid))?
             {
                 Some(index) => Some(index as usize + 1),
+                // The page after the border's own message starts at the first entry here.
+                None if border.as_ref().is_some_and(|border| border.mid == mid) => {
+                    Some(first as usize)
+                }
                 None => {
+                    border::closed(border.as_ref(), Wanted::Message(mid))?;
                     return Err(Refusal::new(
                         errors::UNKNOWN_MID,
                         "no such message in the lineage",
                         None,
-                    ))
+                    ));
                 }
             },
         };
-        let ordinals = self.store.snapshot(session_ref, |tx| {
-            tx.page_ordinals(
-                &session.lineage,
-                start.map(|start| start as u64),
-                limit.saturating_add(1),
-            )
-        })?;
+        let ordinals = if let Some(checked) = checked {
+            vec![checked.ordinal]
+        } else {
+            self.store.snapshot(session_ref, |tx| {
+                tx.page_ordinals(
+                    &session.lineage,
+                    start.map(|start| start as u64),
+                    limit.saturating_add(1),
+                )
+            })?
+        };
         let block_orders = self.read_block_order_page(
             session_ref,
             session,
@@ -1855,7 +2097,7 @@ impl Runner {
             } else {
                 None
             };
-            let entry = Entry {
+            let mut entry = Entry {
                 ordinal: index as u64,
                 mid: &row.id,
                 role: beside.role.unwrap_or(&row.role),
@@ -1912,11 +2154,15 @@ impl Runner {
                         .collect()
                 }),
             };
+            sealed::bind_read(session_ref, &mut entry)?;
             if let Some(display) = display.as_deref_mut() {
                 display.project(self, session_ref, session, &entry, message);
             }
             serde_json::to_string(&entry).map_err(|_| unreadable(index, "entry_not_json"))
         };
+        if let Some(checked) = checked {
+            return encode(checked);
+        }
         let mut picked: Vec<(usize, String)> = Vec::new();
         let mut bytes = 0;
         let fits =
@@ -2044,7 +2290,7 @@ impl Runner {
                 .last()
                 .map(|(index, _)| index + 1)
                 .or(start)
-                .filter(|next| *next < catalog.end as usize);
+                .filter(|next| *next < end as usize);
             let mut page = format!(
                 "{{\"history_version\":{},\"incarnation\":{},\"messages\":[{}]",
                 session.history_version,
@@ -2566,14 +2812,13 @@ impl Runner {
         session_ref: &str,
         mid: &str,
     ) -> Result<crate::bridge::shim_v4::StepFacts, Refusal> {
-        self.store
-            .snapshot(session_ref, |tx| {
-                tx.content_reader()?
-                    .entry_facts(&[mid])
-                    .map(|mut facts| facts.remove(mid).unwrap_or_default())
-                    .map_err(rusqlite::Error::InvalidParameterName)
+        let reader = self.store.snapshot(session_ref, |tx| tx.content_reader())?;
+        reader
+            .entry_facts(&[mid])
+            .map(|mut facts| facts.remove(mid).unwrap_or_default())
+            .map_err(|why| {
+                Refusal::from(Box::new(rusqlite::Error::InvalidParameterName(why)) as crate::Error)
             })
-            .map_err(Into::into)
     }
 
     /// Why each call of Claude Code answer `mid` that `facts` name ended with no tool
@@ -2608,11 +2853,10 @@ impl Runner {
         if asked.is_empty() {
             return Ok(unanswered);
         }
-        let results = self.store.snapshot(session_ref, |tx| {
-            tx.content_reader()?
-                .call_results(mid, &asked)
-                .map_err(rusqlite::Error::InvalidParameterName)
-        })?;
+        let reader = self.store.snapshot(session_ref, |tx| tx.content_reader())?;
+        let results = reader
+            .call_results(mid, &asked)
+            .map_err(|why| Box::new(rusqlite::Error::InvalidParameterName(why)) as crate::Error)?;
         for (call, result) in &results {
             if let Some(why) = super::tool_calls::gate_refusal(result) {
                 unanswered.insert(call.clone(), why);
@@ -2772,6 +3016,7 @@ impl Runner {
                     .collect(),
             ),
         };
+        sealed::bind_read(session_ref, &mut entry)?;
         let encoded = |entry: &Entry<'_>| {
             serde_json::to_string(entry).map_err(|_| unreadable("entry_not_json"))
         };

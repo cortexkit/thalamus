@@ -120,6 +120,8 @@ pub(crate) struct Deployment {
     format: u32,
     #[serde(default)]
     model_facts: ModelFactsDeployment,
+    #[serde(default)]
+    closed_history: ClosedHistory,
     #[serde(default, deserialize_with = "present")]
     opencode2: Option<OpenCodeDeployment>,
     #[serde(default, deserialize_with = "present")]
@@ -135,6 +137,17 @@ pub(crate) struct Deployment {
 struct ModelFactsDeployment {
     #[serde(default)]
     enabled: bool,
+}
+
+/// Whether closed messages are copied into sealed files in the background, and of which chats.
+#[derive(Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClosedHistory {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The harness's names of the chats to seal; without it, every agent's chat.
+    #[serde(default, deserialize_with = "present")]
+    pub sessions: Option<BTreeSet<String>>,
 }
 
 fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -411,6 +424,7 @@ fn deployment_objects(json: &serde_json::Value) -> Result<(), Problem> {
         "/claude_code",
         "/antigravity",
         "/model_facts",
+        "/closed_history",
     ] {
         let Some(value) = json.pointer(at) else {
             continue;
@@ -439,6 +453,7 @@ fn deployment_objects(json: &serde_json::Value) -> Result<(), Problem> {
 pub(crate) struct LaunchConfig {
     pub settings: Settings,
     pub model_facts_enabled: bool,
+    pub closed_history: ClosedHistory,
     pub opencode2: Option<crate::opencode2::Config>,
     pub pi: Option<PiConfig>,
     pub claude_code: Option<crate::claude_code::Config>,
@@ -455,6 +470,7 @@ impl LaunchConfig {
             && self.claude_code == other.claude_code
             && self.antigravity == other.antigravity
             && self.model_facts_enabled == other.model_facts_enabled
+            && self.closed_history == other.closed_history
     }
 
     pub(crate) fn read(deployment: &Path, user: &Path) -> Result<Self, FileProblem> {
@@ -558,6 +574,7 @@ impl LaunchConfig {
         Self {
             settings,
             model_facts_enabled: deployment.model_facts.enabled,
+            closed_history: deployment.closed_history,
             opencode2,
             pi,
             claude_code,

@@ -104,7 +104,7 @@ pub(super) fn not_delivered(
     events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
 }
 
-fn mark_not_delivered(send: &mut SendRecord, reason: &str) {
+pub(super) fn mark_not_delivered(send: &mut SendRecord, reason: &str) {
     send.prompt = None;
     send.reconcile_deadline_ms = None;
     send.delivered = Some(Delivered::new("not_sent"));
@@ -732,6 +732,7 @@ impl Runner {
             // The part numbers of old messages, filled in the background a few sessions at
             // a time; nothing waits for it.
             runner.start_number_fill();
+            runner.start_sealing();
             runner.wake.notify_waiters();
             // Rows earlier builds left in tables nothing reads. Deleting them comes after
             // recovery, in short transactions, so it holds up no session.
@@ -1364,6 +1365,9 @@ impl Runner {
         let mut newest_reply_due: Option<Option<bool>> = None;
         // The delivery modes the session's harness takes, as this runner names turn notes.
         let describe = self.delivery_describe(&session.harness);
+        // Read after the runs: a chat answers that it is idle only while no run is live, and
+        // a send joins a run only while the stored runs are the ones read above.
+        let kept_by_move = self.keeps_waiting_sends(session_ref)?;
         for (index, send) in sends.iter_mut().enumerate() {
             if send.lineage != session.lineage || send.state != SendState::Accepted {
                 continue;
@@ -1397,6 +1401,9 @@ impl Runner {
                     send.prompt = None;
                     changed_sends.push(index);
                     events.push(json!({"event": "send_expired", "send_id": send.send_id}));
+                    continue;
+                }
+                if kept_by_move {
                     continue;
                 }
                 let busy = state != host::HostState::Idle || starting.is_some();

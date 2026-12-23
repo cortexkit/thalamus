@@ -18,6 +18,7 @@ pub use cache_policy::claude_code_marker_ttl_ms;
 pub mod catalog_trust;
 pub mod effort_catalog;
 pub use crate::neutral::rides::ThinkingMode;
+pub mod closed;
 pub mod compaction;
 mod send_clock;
 // Test-only crash points for the conformance kit; see the module's doc.
@@ -1317,6 +1318,22 @@ fn harness_moves() -> cortexkit_role_llm_runner::harness_move::HarnessMove {
     ])
 }
 
+/// What `role.describe` adds while the deployment keeps sealed history: the store that this
+/// runner writes, and the operations of a move that leaves the sealed messages there. The
+/// harness pairs stay in `within`: a package for or from another runner isn't served.
+fn describe_sealed_history(description: &mut Value) {
+    use thalamus_harness_archive::HARNESSES as STORE;
+    let member =
+        cortexkit_role_llm_runner::sealed::SealedHistory::new(STORE, vec![STORE.to_owned()]);
+    description["sealed_history"] = json!(member);
+    if let Some(groups) = description["capabilities"].as_array_mut() {
+        groups.push(json!(groups::SEALED_HISTORY));
+    }
+    if let Some(ops) = description["majors"][0]["ops"].as_array_mut() {
+        ops.extend(harness_move::calls::SERVED.iter().map(|op| json!(op)));
+    }
+}
+
 /// The `role.describe` of the module serving OpenCode 2 sessions.
 pub fn describe_opencode2() -> Value {
     describe_opencode2_with(TURN_SYSTEM_CLEARED)
@@ -2404,6 +2421,10 @@ pub struct Runner {
     /// The background fill of the part numbers of each session's old messages
     /// ([`compaction::number_fill`]).
     number_fill: compaction::number_fill::Fills,
+    /// The job that copies closed messages into sealed files ([`closed::seal`]), and the
+    /// files. Not set: nothing is sealed.
+    seals: closed::seal::Seals,
+    closed_files: std::sync::OnceLock<closed::files::ClosedFiles>,
     /// The provider reads refused because the store or the host couldn't be read, tried
     /// again in the background ([`compaction::read_retry`]).
     read_retries: compaction::read_retry::ReadRetries,
@@ -2813,6 +2834,8 @@ impl Runner {
             message_numbers: Default::default(),
             hook_times: Default::default(),
             number_fill: Default::default(),
+            seals: Default::default(),
+            closed_files: std::sync::OnceLock::new(),
             read_retries: Default::default(),
             #[cfg(any(test, feature = "test-seams"))]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
@@ -3431,6 +3454,9 @@ impl Runner {
         if !params.is_object() {
             return Err(Refusal::invalid("params"));
         }
+        if let Ok(reference) = binding.session_ref() {
+            self.check_left(&reference, method)?;
+        }
         self.check_move_operation(binding, method)?;
         // A compaction provider's own route carries only its three ops, admitted to the
         // session's provider alone (compaction contract W2.5).
@@ -3695,6 +3721,9 @@ impl Runner {
             ops::ROLE_DESCRIBE => Box::pin(async move {
                 let describe = |description| {
                     let mut description = self.describe_restart_survival(binding, description);
+                    if self.serves_sealed_history() {
+                        describe_sealed_history(&mut description);
+                    }
                     self.serves.describe(&params, &mut description);
                     text(description)
                 };

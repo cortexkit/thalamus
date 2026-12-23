@@ -409,20 +409,41 @@ async fn check_tail(client: &Client, target: &OpenCodeMove<'_>) -> Result<(), Re
     Ok(())
 }
 
+/// Whether `row` is the newest message `target` moved, by its id and what it says.
+fn is_tail(row: &Value, target: &OpenCodeMove<'_>) -> bool {
+    let above = target.tail_numbers.map_or(0, |(low, _)| low - 1);
+    row["id"] == target.tail
+        && crate::neutral::mapping::map_numbered_rows(
+            crate::runner::host::OPENCODE2,
+            std::slice::from_ref(row),
+            &Default::default(),
+            1,
+            above,
+        )
+        .is_ok_and(|(entries, _)| {
+            entries
+                .first()
+                .is_some_and(|entry| Some(&entry.digest) == target.tail_digest)
+        })
+}
+
 async fn owns(client: &Client, target: &OpenCodeMove<'_>, info: &Value) -> Result<bool, Refusal> {
     let native = &target.native;
     if info["id"] != native.as_str() || info["location"]["directory"] != target.folder {
         return Ok(false);
     }
-    let Some(row) = client
-        .message(native, &target.marker)
-        .await
-        .map_err(unavailable)?
-    else {
+    let Some(marker) = &target.marker else {
+        let newest = client
+            .message(native, target.tail)
+            .await
+            .map_err(unavailable)?;
+        return Ok(newest.is_some_and(|row| is_tail(&row, target)));
+    };
+    let Some(row) = client.message(native, marker).await.map_err(unavailable)? else {
         return Ok(false);
     };
     let checkpoint = &row["metadata"]["cortexkit_checkpoint"];
-    Ok(row["id"] == target.marker
+    Ok(row["id"] == marker.as_str()
         && row["type"] == "compaction"
         && row["status"] == "completed"
         && checkpoint["session"] == native.as_str()

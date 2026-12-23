@@ -202,7 +202,11 @@ impl Runner {
             });
             // The window's rows are what the fill of the older messages counts down from;
             // a window from the session's first message leaves nothing older.
-            if entries.first().is_some_and(|entry| entry.ordinal > 1) {
+            let first = self
+                .store
+                .read(session_ref, |tx| tx.window_first(&session.lineage))
+                .unwrap_or(1);
+            if entries.first().is_some_and(|entry| entry.ordinal > first) {
                 self.queue_number_fill(session_ref, super::number_fill::Priority::Background);
             }
         }

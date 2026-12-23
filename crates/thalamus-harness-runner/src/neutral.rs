@@ -37,6 +37,7 @@ pub mod route;
 pub mod serve;
 pub mod session;
 pub mod setup;
+pub mod shared_history;
 pub mod store;
 pub mod views;
 

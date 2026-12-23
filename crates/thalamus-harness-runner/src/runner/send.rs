@@ -94,7 +94,7 @@ fn starting_model(session: &SessionRecord, named: Option<&RunModel>) -> Option<R
     })
 }
 
-fn can_start_run(ordered: Option<&delivery::OrderedSend>) -> bool {
+pub(super) fn can_start_run(ordered: Option<&delivery::OrderedSend>) -> bool {
     ordered.is_none_or(|order| {
         order
             .modes

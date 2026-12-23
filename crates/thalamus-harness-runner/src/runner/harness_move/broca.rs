@@ -185,7 +185,7 @@ impl Runner {
             }
         } else {
             if let Some(refusal) = self.store.snapshot(reference, |tx| {
-                self.busy_translation(tx.tx, reference, Some(&cut))
+                self.busy_translation(tx.tx, reference, Some(&cut), Waiting::Holds)
             })? {
                 return Err(refusal);
             }
@@ -251,7 +251,12 @@ impl Runner {
                 if let Some(refusal) = head.through_refusal(request.through_mid.as_deref()) {
                     return Ok(Err(refusal));
                 }
-                if let Some(refusal) = self.busy_translation(tx, reference, Some(&record.cut))? {
+                if head.first > 1 && self.store.reading(tx, reference).border()?.is_some() {
+                    return Ok(Err(super::border::required()));
+                }
+                if let Some(refusal) =
+                    self.busy_translation(tx, reference, Some(&record.cut), Waiting::Holds)?
+                {
                     return Ok(Err(refusal));
                 }
                 let Some(native) = &head.session.launch.native_id else {
@@ -400,7 +405,13 @@ impl Runner {
             .map_err(unavailable)?
             .for_broca();
             let translated = self
-                .map_translation(reference, &head, Destination::OpenCode(transcript), None)
+                .map_translation(
+                    reference,
+                    &head,
+                    Destination::OpenCode(transcript),
+                    None,
+                    None,
+                )
                 .await?;
             if let Some(refusal) = head.tail_refusal(&translated) {
                 return Err(refusal);

@@ -1,0 +1,399 @@
+//! What `session.read` serves beside a message, for the package's entry (the contract's
+//! `harness_move.entry_facts`), so that an app shows a moved message as it did before.
+//!
+//! The facts have the values of a closed row, but name parts as the package does: a word is a
+//! part id of the entry, and a number a position in the message that the package's result slots
+//! rebuild. A closed row counts otherwise where a harness keeps a result inside its call, as
+//! OpenCode 2 does: there the result is a block of its own after the call, in the package it
+//! isn't. The archive's own normal form gives the closed row's positions, and
+//! [`Places`] leads back from them.
+
+use crate::runner::closed::message_refusal;
+use crate::runner::Refusal;
+use cortexkit_role_compaction::part::PartBody;
+use cortexkit_role_compaction::read::Entry as NeutralEntry;
+use cortexkit_role_llm_runner::harness_move::EntryFacts;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use thalamus_harness_archive::{normalize, ClosedMessage, NeutralMessage};
+
+/// What the name of a frame's own mark has after the part's position.
+const FRAME_EDGE: &str = "#host_frame:";
+
+/// The longest file name a read serves, in bytes.
+const FILE_NAME_BYTES: usize = 1024;
+
+/// The message's facts, or `None` for a message that `session.read` doesn't list and for one
+/// without any.
+pub(super) fn of(source: &ClosedMessage) -> Result<Option<EntryFacts>, Refusal> {
+    if !source.listed {
+        return Ok(None);
+    }
+    let refuse = |why: &str| message_refusal(source.entry.ordinal, &source.entry.mid, why);
+    let wrong = || refuse("the message's facts name a part that it doesn't have");
+    let mut light = without_media(source);
+    // A frame's own marks, the host's words before and after a person's, follow from
+    // `host_frames` and name no part. The normal form knows only those beside a frame, so a mark
+    // of a whole part waits outside.
+    let framed = ["host_frame", "host_frames"]
+        .iter()
+        .any(|name| light.facts.contains_key(*name));
+    let marks = framed.then(|| light.facts.remove("host_parts")).flatten();
+    let whole: Vec<_> = marks
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|mark| {
+            !mark["part"]
+                .as_str()
+                .is_some_and(|part| part.contains(FRAME_EDGE))
+        })
+        .cloned()
+        .collect();
+    let closed = normalize(light).map_err(|error| refuse(&error.to_string()))?;
+    let places = Places::new(&source.entry, &closed);
+    let mut facts = closed.facts;
+    // The entry's own part ids.
+    facts.remove("part_keys");
+    if framed {
+        facts.remove("host_parts");
+    }
+    for name in ["host_parts", "part_orders"] {
+        for mark in items(&mut facts, name) {
+            let id = mark["part"].as_str().and_then(|part| places.id(part));
+            mark["part"] = json!(id.ok_or_else(wrong)?);
+        }
+    }
+    if framed {
+        let own = |mark: &Value| {
+            source
+                .entry
+                .parts
+                .iter()
+                .any(|part| mark["part"] == part.id)
+        };
+        if !whole.iter().all(own) {
+            return Err(wrong());
+        }
+        facts.insert("host_parts".into(), Value::Array(whole));
+    }
+    for name in ["host_frames", "notices"] {
+        for fact in items(&mut facts, name) {
+            let slot = fact["part"].as_u64().and_then(|block| places.slot(block));
+            fact["part"] = json!(slot.ok_or_else(wrong)?);
+        }
+    }
+    // The normal form leaves the numbers of these as the harness counts them.
+    let attribution = facts.get_mut("attribution").into_iter().collect::<Vec<_>>();
+    for fact in attribution {
+        fact["part"] = json!(places.own_slot(&fact["part"]).ok_or_else(wrong)?);
+    }
+    for fact in items(&mut facts, "reasoning_summaries") {
+        fact["part"] = json!(places.own_slot(&fact["part"]).ok_or_else(wrong)?);
+    }
+    let by_provider: Vec<bool> = closed
+        .entry
+        .parts
+        .iter()
+        .filter_map(|part| match &part.body {
+            PartBody::Tool(tool) => Some(tool.provider_executed),
+            _ => None,
+        })
+        .collect();
+    for (time, by_provider) in items(&mut facts, "tool_times").iter_mut().zip(by_provider) {
+        if by_provider {
+            time["provider_executed"] = json!(true);
+        }
+    }
+    // Beside another runner's messages a call without a carrier would be taken for theirs.
+    for name in ["tool_calls", "tool_times", "notices"] {
+        items(&mut facts, name).iter_mut().for_each(name_carrier);
+    }
+    if let Some(delivered) = facts.get_mut("delivered_as") {
+        name_carrier(delivered);
+    }
+    let names = places.file_names(&source.entry);
+    if !names.is_empty() {
+        facts.insert("file_names".into(), Value::Array(names));
+    }
+    facts.retain(|_, value| !value.as_array().is_some_and(Vec::is_empty));
+    if facts.is_empty() {
+        return Ok(None);
+    }
+    // The contract's type refuses a member it doesn't know, so none is lost in silence.
+    serde_json::from_value(Value::Object(facts))
+        .map(Some)
+        .map_err(|error| {
+            refuse(&format!(
+                "the move package can't express the message's facts: {error}"
+            ))
+        })
+}
+
+/// The message without the bytes of its files and without what was cut from its results, which
+/// the package keeps in its calls. The normal form checks both against the parts, and here only
+/// the positions and the facts matter.
+///
+/// A result's place loses the blocks before it that are neither a part nor a result, such as an
+/// empty text: neither the package nor the normal form counts them.
+fn without_media(source: &ClosedMessage) -> ClosedMessage {
+    let mut entry = source.entry.clone();
+    for part in &mut entry.parts {
+        match &mut part.body {
+            PartBody::File(_) => {
+                part.body = PartBody::Text {
+                    text: Default::default(),
+                }
+            }
+            PartBody::Tool(tool) => tool.set_attachments(Vec::new()),
+            _ => {}
+        }
+    }
+    let mut results = source.results.clone();
+    let mut facts = source.facts.clone();
+    for (nth, place) in results.iter_mut().enumerate() {
+        // A message that stores results of earlier calls makes none, so each of its part ids
+        // is the block's position.
+        let own = source.entry.parts.iter();
+        let before = own.filter(|part| part.id.parse().is_ok_and(|at: usize| at < place.index));
+        let slot = nth + before.count();
+        for notice in items(&mut facts, "notices") {
+            if notice["part"] == json!(place.index) {
+                notice["part"] = json!(slot);
+            }
+        }
+        place.index = slot;
+    }
+    let message = NeutralMessage {
+        entry,
+        tag_base: source.tag_base,
+        facts,
+        results,
+        results_inline: source.results_inline,
+        result_forms: source.result_forms.clone(),
+        media: Vec::new(),
+        signatures: Vec::new(),
+        listed: source.listed,
+    };
+    message
+}
+
+fn items<'a>(facts: &'a mut Map<String, Value>, name: &str) -> &'a mut [Value] {
+    match facts.get_mut(name) {
+        Some(Value::Array(items)) => items,
+        _ => &mut [],
+    }
+}
+
+fn name_carrier(call: &mut Value) {
+    if let Some(call) = call.as_object_mut().filter(|c| c.contains_key("call_key")) {
+        call.entry("call_carrier")
+            .or_insert_with(|| json!(thalamus_harness_support::MODULE_ID));
+    }
+}
+
+/// Where the blocks of a closed row stand in the package's message.
+struct Places<'a> {
+    /// The entry's part id and the block, for each part in order.
+    parts: Vec<(&'a str, u64)>,
+    by_block: HashMap<String, &'a str>,
+    /// The blocks of results that stand right after their call, which the package doesn't
+    /// count.
+    inline: Vec<u64>,
+}
+
+impl<'a> Places<'a> {
+    fn new(source: &'a NeutralEntry, closed: &NeutralMessage) -> Self {
+        let mut parts = Vec::with_capacity(source.parts.len());
+        let mut by_block = HashMap::new();
+        let mut inline = Vec::new();
+        for (own, sealed) in source.parts.iter().zip(&closed.entry.parts) {
+            let block = sealed.id.parse().expect("a closed part's id is its block");
+            parts.push((own.id.as_str(), block));
+            by_block.insert(sealed.id.clone(), own.id.as_str());
+            if let PartBody::Tool(tool) = &sealed.body {
+                if closed.results_inline && tool.output.is_some() {
+                    inline.push(block + 1);
+                }
+            }
+        }
+        Self {
+            parts,
+            by_block,
+            inline,
+        }
+    }
+
+    fn id(&self, block: &str) -> Option<&'a str> {
+        self.by_block.get(block).copied()
+    }
+
+    /// The package's position of `block`. A result inside its call is where the call is.
+    fn slot(&self, block: u64) -> Option<u64> {
+        let block = block.checked_sub(u64::from(self.inline.contains(&block)))?;
+        Some(block - self.inline.iter().filter(|&&result| result < block).count() as u64)
+    }
+
+    /// The package's position of the part that the harness counts as `position`: the id of such
+    /// a part is that number.
+    fn own_slot(&self, position: &Value) -> Option<u64> {
+        let id = position.as_u64()?.to_string();
+        let (_, block) = self.parts.iter().find(|(own, _)| *own == id)?;
+        self.slot(*block)
+    }
+
+    fn file_names(&self, source: &NeutralEntry) -> Vec<Value> {
+        let named = source.parts.iter().zip(&self.parts);
+        named
+            .filter_map(|(part, (_, block))| {
+                let PartBody::File(file) = &part.body else {
+                    return None;
+                };
+                let name = file.name.as_deref().filter(|name| !name.is_empty())?;
+                let mut end = name.len().min(FILE_NAME_BYTES);
+                while !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                Some(json!({"part": self.slot(*block)?, "name": &name[..end]}))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thalamus_harness_archive::ResultPlace;
+
+    fn message(role: &str, parts: Value, facts: Value) -> ClosedMessage {
+        let entry = json!({"ordinal":7,"mid":"m7","role":role,"written_at":1,"digest":"d",
+            "parts":parts});
+        let message = NeutralMessage {
+            entry: serde_json::from_value(entry).unwrap(),
+            tag_base: Some(0),
+            facts: facts.as_object().unwrap().clone(),
+            results: Vec::new(),
+            results_inline: false,
+            result_forms: Vec::new(),
+            media: Vec::new(),
+            signatures: Vec::new(),
+            listed: true,
+        };
+        message
+    }
+
+    fn call(id: &str, output: Option<&str>) -> Value {
+        let mut part = json!({"id":id,"digest":"d","kind":"tool","call_id":format!("call-{id}"),
+            "name":"echo","input":"{}","status":"completed"});
+        match output {
+            Some(output) => part["output"] = json!(output),
+            None => part["status"] = json!("running"),
+        }
+        part
+    }
+
+    fn text(id: &str) -> Value {
+        json!({"id":id,"digest":"d","kind":"text","text":"words"})
+    }
+
+    fn written(message: &ClosedMessage) -> Value {
+        serde_json::to_value(of(message).unwrap()).unwrap()
+    }
+
+    /// OpenCode 2 keeps a result inside its call. A closed row counts it as a block, the
+    /// package doesn't, so every fact after an answered call would name the next part.
+    #[test]
+    fn facts_name_the_parts_of_a_message_with_results_inside_its_calls() {
+        let notice = |part: u64, call: &str| {
+            json!({"part":part,"call_key":format!("m7/call-{call}"),"send_id":"s",
+                "sender":"module","text":"note","delivered_as":"tool_result"})
+        };
+        let mut source = message(
+            "assistant",
+            json!([text("0"), call("1", Some("a")), call("2", None), call("3", Some("b")),
+                text("4"), {"id":"5","digest":"d","kind":"file","mime":"image/png",
+                    "name":"photo.png","transport":"inline"}]),
+            json!({"notices":[notice(1, "1"), notice(3, "3")],
+                "reasoning_summaries":[{"part":4,"text":"short"}],
+                "part_orders":(0..6).map(|at| json!({"part":at.to_string(),"order":at * 2}))
+                    .collect::<Vec<_>>(),
+                "part_keys":["0","1","2","3","4","5"]}),
+        );
+        source.results_inline = true;
+        let facts = written(&source);
+        let parts = |name: &str| {
+            let items = facts[name].as_array().unwrap();
+            items
+                .iter()
+                .map(|item| item["part"].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parts("notices"), [1, 3]);
+        assert_eq!(parts("reasoning_summaries"), [4]);
+        assert_eq!(facts["file_names"], json!([{"part":5,"name":"photo.png"}]));
+        assert_eq!(parts("part_orders"), ["0", "1", "2", "3", "4", "5"]);
+        assert_eq!(facts.get("part_keys"), None);
+        assert_eq!(facts["tool_calls"].as_array().unwrap().len(), 3);
+    }
+
+    /// The other harnesses store a result in a later message. An empty text beside it is a
+    /// block of the harness, but no part, so the package doesn't count it.
+    #[test]
+    fn a_notice_names_the_result_among_the_blocks_that_the_package_has() {
+        let mut source = message(
+            "user",
+            json!([text("3")]),
+            json!({"notices":[{"part":2,"call_key":"m6/b","send_id":"s","sender":"module",
+                "text":"note","delivered_as":"tool_result"}]}),
+        );
+        source.results = [(1, "a"), (2, "b")]
+            .map(|(index, id)| ResultPlace {
+                call: 6,
+                call_id: id.into(),
+                index,
+            })
+            .into();
+        let facts = written(&source);
+        assert_eq!(facts["notices"][0]["part"], 1);
+        assert_eq!(facts["notices"][0]["call_carrier"], "thalamus-harness");
+    }
+
+    /// The marks of a host's words around a person's follow from the frame and name no part. A
+    /// text that the host wrote as a whole keeps its mark, or it would look like the person's.
+    #[test]
+    fn a_frame_travels_without_its_own_marks_and_other_marks_stay() {
+        let frame = json!({"part":0,"code":"claude_code_mid_turn","head_bytes":2,"tail_bytes":1});
+        let edges = ["head", "tail"].map(|edge| {
+            json!({"part":format!("0#host_frame:{edge}"),"host_code":"claude_code_mid_turn"})
+        });
+        let whole = json!({"part":"1","host_code":"interrupted"});
+        for (marks, kept) in [
+            (edges.to_vec(), None),
+            (
+                [&edges[..], std::slice::from_ref(&whole)].concat(),
+                Some(json!([whole])),
+            ),
+        ] {
+            let source = message(
+                "user",
+                json!([text("0"), text("1")]),
+                json!({"host_frame":frame,"host_parts":marks}),
+            );
+            let facts = written(&source);
+            assert_eq!(facts["host_frames"], json!([frame]));
+            assert_eq!(facts.get("host_parts").cloned(), kept);
+        }
+    }
+
+    #[test]
+    fn a_fact_that_the_contract_doesnt_know_is_refused_and_an_unlisted_message_has_none() {
+        let mut source = message("user", json!([text("0")]), json!({"mood":"good"}));
+        let error = of(&source).unwrap_err();
+        assert_eq!(error.code, "closed_message_unavailable");
+        assert_eq!(error.detail.unwrap()["ordinal"], 7);
+        source.facts.clear();
+        source.listed = false;
+        assert_eq!(of(&source).unwrap(), None);
+    }
+}

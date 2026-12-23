@@ -34,7 +34,7 @@ libc = { workspace = true }
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "9a1b4f3d900a76249fa4984ab555cabf23963f1b" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

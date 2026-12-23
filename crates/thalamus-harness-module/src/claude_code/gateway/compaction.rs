@@ -27,6 +27,8 @@ use super::{
     NEWEST_WAIT,
 };
 use crate::claude_code::journal::message_hash;
+use cortexkit_compaction_view::render::PlanItem;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// The record Claude Code 2.1.318 merges after a compaction marker, first: the caveat
@@ -330,7 +332,22 @@ pub(super) async fn messages(
     rendering: &Rendering,
 ) -> Result<Option<Compacted>, Refused> {
     let session = hosted.session_ref.as_str();
-    match restored(sessions, hosted, body, rendering.account.as_deref()).await {
+    let account = rendering.account.as_deref();
+    let mut restoring = restored(sessions, hosted, body, account).await;
+    if let Ok(Some(first)) = &mut restoring {
+        // The messages before a marker were put back for the view in force before this step.
+        // A view that applied at the step can cut earlier and keep more of them.
+        if first.marked && first.lacks_a_kept_entry() {
+            let (history, cache_expired) = (first.history.take(), first.cache_expired);
+            restoring = restored(sessions, hosted, body, account).await;
+            if let Ok(Some(again)) = &mut restoring {
+                // Only the step at which the view applied knows these.
+                again.history = again.history.take().or(history);
+                again.cache_expired |= cache_expired;
+            }
+        }
+    }
+    match restoring {
         Ok(Some(ready)) => rendered(sessions, session, ready, rendering).await,
         Ok(None) => Ok(None),
         Err(Unrestored::Refused(refused)) => Err(refused),
@@ -355,6 +372,9 @@ impl From<String> for Unrestored {
 /// messages as the model sees them, its messages walked, what the history knows of each,
 /// and the plan.
 struct Ready {
+    /// The request started with a compaction marker, and the messages before it that the view
+    /// keeps were put back.
+    marked: bool,
     body: Vec<u8>,
     span: Span,
     messages: Vec<Message>,
@@ -373,6 +393,49 @@ struct Ready {
     /// request numbered by counting on ([`compare_counted`]).
     #[cfg(test)]
     newest_unknown: Option<usize>,
+}
+
+impl Ready {
+    /// Whether the plan keeps a message of the history that the request doesn't hold.
+    fn lacks_a_kept_entry(&self) -> bool {
+        let known: HashSet<&str> = self.known.iter().map(|known| known.mid.as_str()).collect();
+        self.plan.items.iter().any(|item| match item {
+            PlanItem::Entry { mid, .. } => !known.contains(mid.as_str()),
+            PlanItem::Insert { .. } => false,
+        })
+    }
+}
+
+fn hashes_of(messages: &[Vec<u8>]) -> Result<Vec<String>, String> {
+    let hash = |message: &Vec<u8>| {
+        serde_json::from_slice(message)
+            .map(|message| message_hash(&message))
+            .map_err(|_| "a message of the request is not JSON".to_owned())
+    };
+    messages.iter().map(hash).collect()
+}
+
+/// `messages` with each one that holds several of the chat's messages taken apart into them:
+/// `pieces` says how many blocks each has ([`GatewaySessions::moved_pieces`]). The view names
+/// and numbers each of them. The provider reads user messages in a row as one turn again.
+fn apart(messages: Vec<Vec<u8>>, pieces: &[Option<Vec<usize>>]) -> Result<Vec<Vec<u8>>, String> {
+    let mut all = Vec::with_capacity(messages.len());
+    for (bytes, pieces) in messages.into_iter().zip(pieces) {
+        let Some(pieces) = pieces else {
+            all.push(bytes);
+            continue;
+        };
+        let message = Message::parse(bytes)?;
+        let mut rest = &message.blocks[..];
+        for blocks in pieces {
+            let (piece, after) = rest
+                .split_at_checked(*blocks)
+                .ok_or("a moved message has fewer blocks than the session file says")?;
+            all.push(message.with_blocks(piece)?);
+            rest = after;
+        }
+    }
+    Ok(all)
 }
 
 async fn restored(
@@ -425,14 +488,12 @@ async fn restored(
         }
     }
     // Each message's entry is named by Claude Code's hash of it as Claude Code sends it.
-    let hashes = sent
-        .iter()
-        .map(|message| {
-            serde_json::from_slice(message)
-                .map(|message| message_hash(&message))
-                .map_err(|_| "a message of the request is not JSON".to_owned())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut hashes = hashes_of(&sent)?;
+    let pieces = sessions.moved_pieces(session, &hashes).await?;
+    if pieces.iter().any(Option::is_some) {
+        sent = apart(sent, &pieces)?;
+        hashes = hashes_of(&sent)?;
+    }
     spent.hash = lap(&mut mark);
     let known = known(sessions, session, &hashes).await?;
     spent.known = lap(&mut mark);
@@ -476,6 +537,7 @@ async fn restored(
     };
     spent.step = lap(&mut mark);
     Ok(Some(Ready {
+        marked,
         body,
         span,
         messages,

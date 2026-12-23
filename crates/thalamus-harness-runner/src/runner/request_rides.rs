@@ -822,6 +822,10 @@ impl Runner {
                 (mid, part, call_key, Some(message))
             }
         };
+        // The lock is held from here to the write.
+        if self.keeps_waiting_sends(session_ref)? {
+            return Ok(false);
+        }
         // The key, and the carrier when another runner minted it, that the carrying call is
         // served under: the receipt and the notice name the call by it.
         let keys = super::call_identity::CallKeys::of(session);

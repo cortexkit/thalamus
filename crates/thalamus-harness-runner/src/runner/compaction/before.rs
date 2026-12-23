@@ -74,6 +74,9 @@ use serde_json::Value;
 use super::{span, tagged, Runner, SessionRecord};
 use crate::neutral::serve::{before_window, page_ends_within, Before};
 use crate::neutral::views::WindowBase;
+use crate::runner::closed::read::Named;
+use crate::runner::harness_move::border::Border;
+use thalamus_harness_archive::Numbered;
 
 /// How many entries an `after` read takes at most from the index at a time: one more
 /// than the read's own count, so the page knows whether another entry follows it, but
@@ -137,6 +140,9 @@ pub(super) enum NotRead {
     /// (`tags`), or would return an entry of the stretch to a provider that didn't
     /// declare it takes entries without their numbers.
     NumbersUnknown { tags: Option<Vec<u64>> },
+    /// The read needs a message at or below the border of a chat whose closed messages are in
+    /// sealed files, and they can't be read ([`crate::runner::closed::read`]).
+    Sealed(crate::runner::Refusal),
     /// The read doesn't decode as one this runner answers: the caller's error.
     Invalid(cortexkit_role_compaction::wire::Refusal),
 }
@@ -187,7 +193,7 @@ pub(super) fn passing(why: Why) -> bool {
 /// is served to a provider that takes such entries: its parts carry no number, its
 /// checksum is over the parts as served, and, when one of its parts is of a numbered kind,
 /// it is marked `numbers_unknown`. An entry with no such part is served as any other.
-fn marked(mut entry: Entry) -> Entry {
+pub(in crate::runner) fn marked(mut entry: Entry) -> Entry {
     if crate::neutral::numbered_parts(&entry) == 0 {
         crate::neutral::number(0, std::slice::from_mut(&mut entry));
         return entry;
@@ -208,7 +214,7 @@ fn marked(mut entry: Entry) -> Entry {
 /// served it: the module marks every part of such a message omitted, so none takes a
 /// number, and the entry is numbered only to set its checksum. One with a part to number
 /// is refused: no table keeps the numbers the window gave it.
-fn left_behind_numbered(mut entry: Entry) -> Result<Entry, Why> {
+pub(in crate::runner) fn left_behind_numbered(mut entry: Entry) -> Result<Entry, Why> {
     if crate::neutral::numbered_parts(&entry) != 0 {
         return Err("a message a restart left behind has parts the window numbered");
     }
@@ -236,7 +242,7 @@ pub(super) struct Waits {
 /// `entry`, mapped and not numbered yet, numbered from its row's `numbers`: its numbered
 /// parts take the numbers from the row's lowest on. `None` when their count isn't the
 /// row's span (a row with no numbers fits only a message none of whose parts takes one).
-fn numbered_by_row(
+pub(in crate::runner) fn numbered_by_row(
     mut entry: Entry,
     numbers: crate::runner::store::message_numbers::Numbers,
 ) -> Option<Entry> {
@@ -268,6 +274,8 @@ pub(in crate::runner) struct Line {
     written: Vec<u64>,
     /// The left-behind messages before the cut, in the host's order.
     left: Vec<LeftBehind>,
+    /// Point lookups made to distinguish actual messages from excluded control rows.
+    pub(in crate::runner) placement_probes: usize,
 }
 
 /// A message the host lists on the session's history, and the whole-transcript read and
@@ -322,7 +330,7 @@ impl Line {
     }
 
     /// The left-behind message the whole-transcript read gives ordinal `mapped`, if any.
-    fn left_at(&self, mapped: u64) -> Option<&str> {
+    pub(in crate::runner) fn left_at(&self, mapped: u64) -> Option<&str> {
         (0..self.left.len())
             .find(|&n| self.left_ordinal(n) == mapped)
             .map(|n| self.left[n].mid.as_str())
@@ -332,7 +340,7 @@ impl Line {
     /// `mapped`, at or before the cut's: each left-behind message before it moves it one
     /// back, and each runner-written entry at or before it one further on. `None` for a
     /// left-behind message, which the index doesn't hold.
-    pub(super) fn indexed(&self, mapped: u64) -> Option<u64> {
+    pub(in crate::runner) fn indexed(&self, mapped: u64) -> Option<u64> {
         if self.left_at(mapped).is_some() {
             return None;
         }
@@ -344,6 +352,24 @@ impl Line {
             at += 1;
         }
         Some(at)
+    }
+
+    /// The newest compaction ordinal, including leftovers after the last indexed row.
+    pub(in crate::runner) fn closed_end(&self, last: u64) -> u64 {
+        let written = self.written.partition_point(|&at| at <= last);
+        let left = self
+            .left
+            .partition_point(|item| item.before <= last.saturating_add(1));
+        last - written as u64 + left as u64
+    }
+
+    /// Runner-written rows have no compaction ordinal. Pair each one's index
+    /// ordinal with the compaction ordinal of the next message, if there is one.
+    pub(in crate::runner) fn written_positions(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.written.iter().enumerate().map(|(before, &indexed)| {
+            let left = self.left.partition_point(|left| left.before <= indexed);
+            (indexed - before as u64 + left as u64, indexed)
+        })
     }
 
     /// `mapped`, an ordinal the whole-transcript read gives, less the left-behind messages
@@ -372,11 +398,41 @@ impl Line {
         }
     }
 
+    /// The left-behind messages after ordinal `through`, in order: the index ordinal of the
+    /// entry each sits before, its own ordinal and its id.
+    pub(in crate::runner) fn left_after(&self, through: u64) -> Vec<(u64, u64, String)> {
+        (0..self.left.len())
+            .map(|n| {
+                let left = &self.left[n];
+                (left.before, self.left_ordinal(n), left.mid.clone())
+            })
+            .filter(|(_, ordinal, _)| *ordinal > through)
+            .collect()
+    }
+
+    /// The message the whole-transcript read gives ordinal `mapped`, and the index ordinal
+    /// of the first entry after it. `None` when the line holds no such message.
+    pub(in crate::runner) fn next_after(
+        &self,
+        tx: &crate::runner::store::Tx<'_>,
+        lineage: &str,
+        mapped: u64,
+    ) -> rusqlite::Result<Option<(String, u64)>> {
+        if let Some(n) = (0..self.left.len()).find(|&n| self.left_ordinal(n) == mapped) {
+            let left = &self.left[n];
+            return Ok(Some((left.mid.clone(), left.before)));
+        }
+        let Some(at) = self.indexed(mapped) else {
+            return Ok(None);
+        };
+        Ok(tx.entry_mid(lineage, at)?.map(|mid| (mid, at + 1)))
+    }
+
     /// The ordinal the whole-transcript read gives message `mid` on this line: a
     /// left-behind message's own, else the one its index ordinal maps to. `None` when the
     /// index doesn't hold it at or before the cut, or holds it only as an entry the runner
     /// wrote.
-    pub(super) fn ordinal_of(
+    pub(in crate::runner) fn ordinal_of(
         &self,
         tx: &crate::runner::store::Tx<'_>,
         lineage: &str,
@@ -408,6 +464,9 @@ struct Numbering {
     /// On a session that moved here: the ordinal of the move's cut, at or before the
     /// window's, and the checkpoint its provider gave.
     moved: Option<(u64, u64)>,
+    /// The highest number of the window's cut itself, when the parts after it start higher
+    /// still ([`crate::neutral::views::Views::resumes_above`]).
+    cut_high: Option<u64>,
 }
 
 impl Numbering {
@@ -427,7 +486,8 @@ impl Numbering {
             return Ok(entry);
         };
         let below = if entry.ordinal == self.cut && self.below_checkpoint(entry.ordinal) {
-            self.checkpoint
+            self.cut_high
+                .unwrap_or(self.checkpoint)
                 .checked_sub(count)
                 .ok_or("the window's checkpoint is below the cut message's own numbers")?
         } else {
@@ -503,6 +563,34 @@ impl Runner {
         let request = crate::neutral::read::within_page_limits(request);
         let wanted = before_window(&request, window.entries, base)
             .ok_or_else(|| invalid("this runner doesn't know that selector"))?;
+        // What the sealed files answer is read first; the index answers the rest.
+        let border = self.border(session_ref)?;
+        let (mut sealed, wanted) = match &border {
+            Some(border) => {
+                self.sealed_before(session_ref, session, border, &request, wanted, declared)
+                    .await?
+            }
+            None => (Vec::new(), Some(wanted)),
+        };
+        // A window that starts at the border has only sealed messages before it.
+        if let Some(border) = border.filter(|border| border.mid == base.through) {
+            if window.entries.is_empty()
+                && !sealed.iter().any(|entry| entry.ordinal == border.ordinal)
+            {
+                let newest = self
+                    .closed_named(session_ref, &border, Named::Mid(&border.mid))
+                    .await
+                    .map_err(NotRead::Sealed)?;
+                sealed.extend(newest.map(|row| row.closed.entry));
+            }
+            sealed.sort_by_key(|entry| entry.ordinal);
+            sealed.dedup_by_key(|entry| entry.ordinal);
+            sealed.extend(window.entries.iter().cloned());
+            return Ok(ReadBefore {
+                entries: sealed,
+                messages: 0,
+            });
+        }
         // The index numbers the messages before the cut as the mapping does, once the
         // entries the runner wrote itself are left out and the messages a restart left
         // behind are counted in ([`Line`]), only if that gives the cut the ordinal the
@@ -524,7 +612,8 @@ impl Runner {
         // When the read started waiting for a message's part numbers, if it did.
         let mut waits = Waits::default();
         let mut before = match wanted {
-            Before::Mids(mids) => {
+            None => Vec::new(),
+            Some(Before::Mids(mids)) => {
                 // A message the index holds nowhere before the cut isn't on the session's
                 // history there (or is one the runner wrote itself, which the host's
                 // history doesn't hold): the read leaves it out, as the whole transcript
@@ -536,7 +625,7 @@ impl Runner {
                 self.numbered_from_rows(session_ref, session, read, &line, &mut waits, declared)
                     .await?
             }
-            Before::Tags(tags) => {
+            Some(Before::Tags(tags)) => {
                 // A number of a stretch whose numbers can't be placed refuses the whole
                 // read by name, whatever else it names.
                 let lineage = session.lineage.clone();
@@ -563,7 +652,7 @@ impl Runner {
                 )
                 .await?
             }
-            Before::From(from) => {
+            Some(Before::From(from)) => {
                 self.range_before(
                     session_ref,
                     session,
@@ -590,6 +679,7 @@ impl Runner {
                     .await?,
             );
         }
+        before.extend(sealed);
         before.sort_by_key(|entry| entry.ordinal);
         before.dedup_by_key(|entry| entry.ordinal);
         before.extend(window.entries.iter().cloned());
@@ -599,13 +689,80 @@ impl Runner {
         })
     }
 
+    /// The sealed entries that a read before the window needs, and what is left for the index.
+    /// `None` when the sealed entries fill the page.
+    async fn sealed_before(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        border: &Border,
+        request: &ReadRequest,
+        wanted: Before,
+        declared: bool,
+    ) -> Result<(Vec<Entry>, Option<Before>), NotRead> {
+        let named = async |named| {
+            self.closed_named(session_ref, border, named)
+                .await
+                .map(|row| row.map(|row| row.closed.entry))
+                .map_err(NotRead::Sealed)
+        };
+        let mut sealed = Vec::new();
+        let rest = match wanted {
+            Before::From(from) if from > border.ordinal => Some(Before::From(from)),
+            Before::From(from) => {
+                sealed = self
+                    .closed_entries(session_ref, border, from, |read| {
+                        page_ends_within(request, read)
+                    })
+                    .await
+                    .map_err(NotRead::Sealed)?;
+                (!page_ends_within(request, &sealed)).then_some(Before::From(border.ordinal + 1))
+            }
+            Before::Tags(tags) => {
+                let (closed, open): (Vec<_>, Vec<_>) = tags
+                    .into_iter()
+                    .partition(|tag| *tag <= border.tag_checkpoint);
+                let mut unknown = Vec::new();
+                for tag in closed {
+                    let found = self.closed_tag(session_ref, border, tag).await;
+                    match found.map_err(NotRead::Sealed)? {
+                        Numbered::Row(row) => sealed.push(row.closed.entry),
+                        Numbered::Unknown => unknown.push(tag),
+                        Numbered::Nothing => {}
+                    }
+                }
+                if !unknown.is_empty() {
+                    return Err(NotRead::NumbersUnknown {
+                        tags: Some(unknown),
+                    });
+                }
+                Some(Before::Tags(open))
+            }
+            Before::Mids(mids) => {
+                let elsewhere = self.unindexed(session_ref, session, &mids)?;
+                for mid in &elsewhere {
+                    sealed.extend(named(Named::Mid(mid)).await?);
+                }
+                Some(Before::Mids(
+                    mids.into_iter()
+                        .filter(|mid| !elsewhere.contains(mid))
+                        .collect(),
+                ))
+            }
+        };
+        if !declared && sealed.iter().any(|entry| entry.numbers_unknown) {
+            return Err(NotRead::NumbersUnknown { tags: None });
+        }
+        Ok((sealed, rest))
+    }
+
     /// The session's line in the runner's index up to index ordinal `cut` ([`Line`]): the
     /// runner-written entries at or before it, and the messages a restart left behind
     /// before it that the host still lists as entries. Pass `u64::MAX` for the whole line.
     /// `Err` when the store or the host can't be read just now, or when a left-behind
     /// message the host holds was written well apart from the entries its id places it
     /// between ([`OUT_OF_PLACE`]).
-    pub(super) async fn index_line(
+    pub(in crate::runner) async fn index_line(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -691,7 +848,12 @@ impl Runner {
             });
         }
         left.sort_by(|a, b| (a.before, &a.mid).cmp(&(b.before, &b.mid)));
-        Ok(Line { cut, written, left })
+        Ok(Line {
+            cut,
+            written,
+            left,
+            placement_probes: mids.len(),
+        })
     }
 
     /// Messages `mids` of the session that the host holds, by id; one it doesn't hold is
@@ -719,6 +881,41 @@ impl Runner {
             }
         }
         Ok(rows)
+    }
+
+    /// The session's border, if its closed messages are in sealed files.
+    fn border(&self, session_ref: &str) -> Result<Option<Border>, Why> {
+        let compaction = self
+            .compaction()
+            .ok_or("this module holds no compaction state")?;
+        let views = compaction
+            .sessions
+            .views(session_ref)
+            .map_err(|_| "the session's compaction state is unreadable")?;
+        Ok(views.border.clone())
+    }
+
+    /// Those of `mids` the runner knows nothing about: neither in the index of the session's
+    /// line nor among the messages a restart left behind.
+    fn unindexed(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mids: &[String],
+    ) -> Result<Vec<String>, Why> {
+        self.store
+            .read(session_ref, |tx| {
+                let mut unindexed = Vec::new();
+                for mid in mids {
+                    if !session.excluded_message_ids.contains(mid)
+                        && tx.entry_ordinal(&session.lineage, mid)?.is_none()
+                    {
+                        unindexed.push(mid.clone());
+                    }
+                }
+                Ok(unindexed)
+            })
+            .map_err(|_| INDEX_UNREADABLE)
     }
 
     /// How the parts of the messages up to `base`'s cut are numbered ([`Numbering`]), with
@@ -755,10 +952,19 @@ impl Runner {
                 Some((at, moved.checkpoint))
             }
         };
+        let views = compaction
+            .sessions
+            .views(session_ref)
+            .map_err(|_| "the session's compaction state is unreadable")?;
         Ok(Numbering {
             cut: base.ordinal,
             checkpoint: base.checkpoint,
             moved,
+            cut_high: views
+                .resumes_above(&base.through)
+                .and(views.translated_seed.as_ref())
+                .and_then(|seed| seed.numbers)
+                .map(|(_, high)| high),
         })
     }
 
@@ -855,15 +1061,21 @@ impl Runner {
         }
         // Ordinals here are the index's, not the mapped transcript's. Part numbers
         // increase independently before and after a move's cut; the provider's
-        // checkpoint bounds only the numbers after it.
+        // checkpoint bounds only the numbers after it. The first stretch starts at the
+        // line's first entry: an ordinal below it has no row, and the search would wait for
+        // a fill that never writes one.
+        let first = self
+            .store
+            .read(session_ref, |tx| tx.window_first(&session.lineage))
+            .map_err(|_| INDEX_UNREADABLE)?;
         let stretches = match numbering.moved {
             Some((cut, checkpoint)) => {
                 let moved = line
                     .indexed(cut)
                     .ok_or("a moved session's own cut isn't a message the index holds")?;
-                vec![(1, moved, 0), (moved + 1, line.cut, checkpoint)]
+                vec![(first, moved, 0), (moved + 1, line.cut, checkpoint)]
             }
-            None => vec![(1, line.cut, 0)],
+            None => vec![(first, line.cut, 0)],
         };
         loop {
             let progress = self.number_fill.progress.notified();
@@ -1161,6 +1373,21 @@ impl Runner {
         session: &SessionRecord,
         through: &str,
     ) -> Result<Option<(Vec<super::Row>, Vec<Entry>, WindowBase)>, NotRead> {
+        let border = self
+            .border_window(session_ref, through)
+            .map_err(|_| "the session's compaction state is unreadable")?;
+        if let Some(base) = border {
+            let rows = self
+                .host_rows(session_ref, session, None)
+                .await
+                .map_err(|_| HOST_UNREADABLE)?
+                .unwrap_or_default();
+            let entries = self
+                .map_rows(session_ref, session, &rows, None)
+                .await
+                .map_err(|_| HOST_UNREADABLE)?;
+            return Ok(Some((rows, entries, base)));
+        }
         let cut = self
             .store
             .read(session_ref, |tx| {
@@ -1534,7 +1761,7 @@ impl Runner {
 /// right after the assistant. Each result found in the contiguous run after a call takes
 /// up one of those slots. Claude Code puts all results in the single following message,
 /// so that message must answer every call if it already exists.
-fn unanswered(
+pub(in crate::runner) fn unanswered(
     harness: &str,
     at: &[(u64, String)],
     order: &BTreeMap<u64, String>,
@@ -1574,13 +1801,13 @@ fn unanswered(
 
 /// The tool results among the messages read, by the call each answers, as the harness's
 /// whole-transcript mapping takes them from beside a call's message.
-enum Results<'a> {
+pub(in crate::runner) enum Results<'a> {
     /// Pi's, by assistant message and call id.
     Pi(crate::neutral::pi::Results<'a>),
     /// Claude Code's, by the call's key ([`crate::neutral::claude_code::call_key`]).
     ClaudeCode(HashMap<String, &'a Value>),
     /// The agent stores each function response as a separate step.
-    Antigravity(HashMap<&'a str, &'a Value>),
+    Antigravity(HashMap<(&'a str, &'a str), &'a Value>),
     /// None: the harness keeps a call's result in the call's own message.
     Within,
 }
@@ -1590,7 +1817,11 @@ impl<'a> Results<'a> {
     /// `order` gives it. Pi's are taken from each run of messages that follow one another
     /// with nothing left out between them: whether a call Pi closed without a result is
     /// closed shows only in the messages right after its own.
-    fn of(harness: &str, order: &BTreeMap<u64, String>, read: &'a [Value]) -> Self {
+    pub(in crate::runner) fn of(
+        harness: &str,
+        order: &BTreeMap<u64, String>,
+        read: &'a [Value],
+    ) -> Self {
         match harness {
             "pi" => {
                 let ordinals: Vec<u64> = order.keys().copied().collect();
@@ -1622,8 +1853,21 @@ impl<'a> Results<'a> {
             Self::ClaudeCode(results) => {
                 results.contains_key(&crate::neutral::claude_code::call_key(mid, call))
             }
-            Self::Antigravity(results) => results.contains_key(call),
+            Self::Antigravity(results) => results.contains_key(&(mid, call)),
             Self::Within => true,
+        }
+    }
+
+    /// The original result behind a `session.entries` tool part. Its native blocks
+    /// also tell the archive where the result occurred and hold any file bytes.
+    pub(in crate::runner) fn block(&self, mid: &str, call: &str) -> Option<&'a Value> {
+        match self {
+            Self::Pi(results) => results.get(&(mid, call)).copied(),
+            Self::ClaudeCode(results) => results
+                .get(&crate::neutral::claude_code::call_key(mid, call))
+                .copied(),
+            Self::Antigravity(results) => results.get(&(mid, call)).copied(),
+            Self::Within => None,
         }
     }
 }
@@ -1631,7 +1875,7 @@ impl<'a> Results<'a> {
 /// `row` as the entry that takes ordinal `ordinal`, mapped by its harness's mapping with
 /// the runner's facts `known` and `results`, the results among the messages read. `None`
 /// for a row that is no entry.
-fn map_one(
+pub(in crate::runner) fn map_one(
     harness: &str,
     row: &Value,
     ordinal: u64,
@@ -1719,6 +1963,7 @@ mod line_tests {
             cut: 10,
             written: vec![3],
             left: vec![left(6, "a"), left(6, "b"), left(9, "c")],
+            placement_probes: 3,
         };
         let mapped: Vec<Option<u64>> = (1..=11).map(|at| line.mapped(at)).collect();
         assert_eq!(

@@ -152,6 +152,11 @@ pub struct SetupState {
     /// itself applies either way. Omitted while false, as the members above.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub render_failed: bool,
+    /// Whether the provider declared `compaction-sealed-history/v1` at its latest Setup
+    /// (compaction contract A15): only then do Setup and notices name the last message of a
+    /// moved chat's sealed history. Omitted while false, as the members above.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed_history: bool,
     /// The model provider's latest length refusal of one of the session's requests, kept
     /// until a view newer than the one applied then applies ([`KeptRefusal`]). Kept here
     /// so it survives a restart of this module without a table of its own. Omitted while

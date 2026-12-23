@@ -79,7 +79,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::compaction_resume::real_antigravity_completes_a_compaction_managed_turn_after_a_restart",
     "thalamus-harness-module antigravity::host::tests_real::early_checkpoint::real_antigravity_checkpoint_before_the_first_cut_keeps_every_message",
     "thalamus-harness-module antigravity::host::tests_real::kept_steps::real_antigravity_keeps_the_steps_it_empties_readable",
-    "thalamus-harness-module antigravity::host::tests_real::thrown_away_reply::real_antigravity_goes_on_after_a_reply_it_threw_away",
+    "thalamus-harness-module antigravity::host::tests_real::neighbouring_steps::real_antigravity_takes_neighbouring_moved_prompts",
+    "thalamus-harness-module antigravity::host::tests_real::neighbouring_steps::real_antigravity_refuses_neighbouring_moved_replies",
     "thalamus-harness-module antigravity::host::tests_real::thrown_away_reply::real_antigravity_takes_back_a_reply_it_threw_away",
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_goes_on_after_a_cut_in_a_reply",
     "thalamus-harness-module antigravity::host::tests_real::restart::real_antigravity_goes_on_after_a_cut_before_the_first_answer",
@@ -829,6 +830,17 @@ LOCAL_HOST_BINARY = {
     # out of later requests; a call made after the cut gets unknown_tag.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tag_read_answers_a_person_message_through_a_cut",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_the_switch_on",
+    # A moved message with several texts becomes several prompts in a row, which the
+    # server's own chats never hold.
+    "thalamus-harness-module runner::tests_opencode2_real::neighbouring_prompts::real_opencode2_a_chat_with_prompts_in_a_row_opens_and_takes_a_turn",
+    # A switch that leaves the closed messages behind, there and back: the messages in use
+    # reach both models, and an earlier cut brings covered ones back.
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_there_and_back",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_between_two_prompts",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_from_claude_code",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::real_harness_move_after_a_border_to_antigravity",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::packaged::real_harness_move_after_a_border_from_antigravity",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move_border::packaged::real_harness_move_after_a_border_from_pi",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_harness_move_opencode_to_claude_and_abort",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_app_harness_move_opencode_to_claude",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move_agy::real_app_harness_move_opencode_to_antigravity",
@@ -1480,7 +1492,6 @@ REGISTERED = (
 # other platforms' listings by design. A new Linux-only module not named here shows up
 # on other platforms as VANISHED until the register is updated.
 LINUX_ONLY_MODULES = (
-    "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
     "harness-llm-runner-conformance::live ",
     "thalamus-harness-module pi_hosted::tests::identity::",
     "thalamus-harness-module runner::import::tests_real::opencode2::converted::",

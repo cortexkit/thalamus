@@ -21,6 +21,9 @@ normally safe. Runner windows are an exception. A build that knows `runner_windo
 a session's earliest message rows (pruning it); older runners require every row from the
 first, so they cannot open a store holding a pruned session. Such a store needs both the
 staged build and the rollback to report `runner_window` or `thalamus_ledger`.
+A harness move with sealed parts is another. A build without `thalamus_closed_parts` would start
+its destination numbering messages from 1 and lose the sealed ones, so an open move must be
+finished or aborted before such a build may run.
 A namespace only the store holds is a leftover of removed code, which the staged build
 ignores the same way. Both are listed rather than silently skipped.
 
@@ -48,7 +51,8 @@ After the human-readable report, a refused check prints one line per refusal,
 so a caller can match an approved exception against exactly one refusal. The codes are
 staged_below_store, rollback_below_staged, rollback_unknown (the staged build raises the
 chain and no measured rollback reaches it), removals_journal_missing, removals_journal_behind
-(namespace `removals`, version the applied removals sequence), and
+(namespace `removals`, version the applied removals sequence), staged_sealed_move_unsupported and
+rollback_sealed_move_unsupported (namespace `thalamus_closed_parts`, version 1), and
 staged_runner_window_unsupported and rollback_runner_window_unsupported (namespace
 `runner_window`, version 1).
 
@@ -176,18 +180,32 @@ def journal_records(path: str) -> int | None:
 
 def pruned_runner_sessions(path: str) -> bool:
     """Check the first ordinal and entry count, not just whether migration was installed."""
+    return store_holds(
+        path, "harness_runner_window",
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_window w "
+        "JOIN harness_runner_lineage l USING(session_ref,lineage) "
+        "WHERE w.first_ordinal>0 AND l.entry_count>0)",
+    )
+
+
+def open_sealed_moves(path: str) -> bool:
+    """Whether a harness move with sealed parts was frozen and neither started nor aborted."""
+    return store_holds(
+        path, "harness_runner_sealed_move",
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_sealed_move WHERE left_at IS NULL)",
+    )
+
+
+def store_holds(path: str, table: str, query: str) -> bool:
+    """The answer of `query`, False when the store has no `table`."""
     def read(uri: str) -> bool:
         conn = sqlite3.connect(uri, uri=True)
         try:
             if not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_window'"
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
             ).fetchone():
                 return False
-            return bool(conn.execute(
-                "SELECT EXISTS(SELECT 1 FROM harness_runner_window w "
-                "JOIN harness_runner_lineage l USING(session_ref,lineage) "
-                "WHERE w.first_ordinal>0 AND l.entry_count>0)"
-            ).fetchone()[0])
+            return bool(conn.execute(query).fetchone()[0])
         finally:
             conn.close()
 
@@ -223,6 +241,23 @@ def check_runner_window(
             "rollback_runner_window_unsupported: pruned runner sessions require a rollback reporting runner_window or thalamus_ledger",
         ))
     return ["  runner windows: pruned session content; older runners cannot open this store"], refusals
+
+
+def check_sealed_moves(
+    is_open: bool, staged: dict[str, int], rollback: dict[str, int] | None
+) -> tuple[list[str], list[Refusal]]:
+    if not is_open:
+        return [], []
+    refusals = [
+        Refusal(
+            "thalamus_closed_parts", 1, f"{name}_sealed_move_unsupported",
+            f"{name}_sealed_move_unsupported: finish or abort the open harness move with sealed "
+            "parts first",
+        )
+        for name, chains in (("staged", staged), ("rollback", rollback))
+        if chains is None or chains.get("thalamus_closed_parts", 0) < 1
+    ]
+    return ["  harness moves: one with sealed parts is open"], refusals
 
 
 def check_removals(applied: int, records: int | None) -> tuple[list[str], list[Refusal]]:
@@ -314,6 +349,7 @@ def main(argv: list[str]) -> int:
         store, applied = store_state(args.store)
         records = journal_records(args.store)
         pruned = pruned_runner_sessions(args.store)
+        moving = open_sealed_moves(args.store)
     except CannotMeasure as err:
         print(f"COULD NOT MEASURE: {err}")
         return 2
@@ -347,6 +383,9 @@ def main(argv: list[str]) -> int:
     refusals += removal_refusals
     lines += window_lines
     refusals += window_refusals
+    move_lines, move_refusals = check_sealed_moves(moving, staged, rollback)
+    lines += move_lines
+    refusals += move_refusals
     print("\n".join(lines))
     if refusals:
         print("REFUSED:")

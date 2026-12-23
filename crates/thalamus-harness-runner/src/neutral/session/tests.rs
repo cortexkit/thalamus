@@ -19,6 +19,7 @@ use crate::neutral::store::CompactionStore;
 use crate::neutral::{number, opencode2, Known};
 
 mod omitted_parts;
+mod sealed_history;
 
 /// A route that answers each method from its own queue, repeating the last answer, and
 /// records every call in order.
@@ -27,6 +28,7 @@ struct Provider {
     answers: Mutex<Vec<(&'static str, VecDeque<Value>)>>,
     calls: Mutex<Vec<Value>>,
     notes_tokens: bool,
+    sealed_history: bool,
 }
 
 impl Provider {
@@ -48,8 +50,12 @@ impl Provider {
 #[async_trait]
 impl Route for Provider {
     async fn provides(&self, capability: &str) -> Result<bool, String> {
-        Ok(self.notes_tokens
-            && capability == cortexkit_role_compaction::COMPACTION_NOTES_TOKENS_PROVIDES)
+        use cortexkit_role_compaction as role;
+        Ok(match capability {
+            role::COMPACTION_NOTES_TOKENS_PROVIDES => self.notes_tokens,
+            role::COMPACTION_SEALED_HISTORY_PROVIDES => self.sealed_history,
+            _ => false,
+        })
     }
 
     async fn call(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, CallError> {

@@ -40,6 +40,7 @@ mod move_verify;
 pub mod restart_continuation;
 pub(crate) use move_verify::verify as verify_move;
 
+use crate::runner::harness_move::transcript::MOVED_PIECES;
 use crate::runner::DispatchMark;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -99,6 +100,25 @@ enum Source {
     /// the command's records it merged in front ([`marker::split`]): the blocks of the
     /// `api-request-blob` line at `span`, whose hash is `blob`, from block `skip` on.
     Trimmed { blob: Hash, span: Span, skip: usize },
+    /// One of the chat's messages that a harness move wrote into one row with others
+    /// ([`Piece`]): blocks `from` to `to` of the message in the line at `span`, whose hash
+    /// is `whole`.
+    Piece {
+        whole: Hash,
+        span: Span,
+        from: usize,
+        to: usize,
+    },
+}
+
+/// A message that a harness move wrote into one user row with those next to it. Claude Code
+/// makes one message of user messages in a row whenever it sends them, so the move writes
+/// them as one. The chat still has each of them, with a number of its own, and so does the
+/// history here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Piece {
+    hash: Hash,
+    blocks: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -333,7 +353,7 @@ pub struct EntryRef {
 }
 
 /// The entry a message of a model request is ([`Journal::known`]): its id, its ordinal
-/// (its position in the session's history, from 1), and the part id of each of its blocks
+/// (its position in the file's history, from 1), and the part id of each of its blocks
 /// as served (`crate::neutral::claude_code::part_ids`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnownEntry {
@@ -557,8 +577,16 @@ pub struct Journal {
     /// Omit a standalone `/compact` marker and its command records ([`marker`]) from
     /// displayed history. The raw request path still counts it in `base` and `keep`.
     standalone_marker: Option<Hash>,
+    /// Whether the newest boundary was written by a harness move, whose request record names
+    /// the moved messages after it.
     translated_segment: bool,
     translated_effort: HashSet<Hash>,
+    /// Whether the messages since the newest boundary (or the start) are those a harness
+    /// move brought here after a border, whose numbers the move's list has already given.
+    moved_after_border: bool,
+    /// The messages of the chat that a moved user row holds, by the hash of the one message
+    /// Claude Code makes of them, for each row that holds more than one.
+    moved_pieces: HashMap<Hash, Vec<Piece>>,
     /// When a request first carried each message, in Unix milliseconds.
     carried_at: HashMap<Hash, u64>,
     /// The part id of each block of a message as served, by the message's hash, kept once
@@ -949,6 +977,8 @@ impl Journal {
             standalone_marker: None,
             translated_segment: false,
             translated_effort: HashSet::new(),
+            moved_after_border: false,
+            moved_pieces: HashMap::new(),
             carried_at: HashMap::new(),
             part_ids: HashMap::new(),
             marker_read: Default::default(),
@@ -1086,6 +1116,7 @@ impl Journal {
                 self.standalone_marker = None;
                 self.translated_segment = false;
                 self.translated_effort.clear();
+                self.moved_after_border = false;
                 self.run = None;
                 self.carried = None;
                 self.last_main_refusal = None;
@@ -1109,7 +1140,10 @@ impl Journal {
                         source: Source::Blob(span),
                     });
                     self.open_index.found(&hash);
-                    if self.translated_segment && is_effort_frame(&entry["message"]) {
+                    self.take_pieces(&entry, hash, span);
+                    if (self.translated_segment || self.moved_after_border)
+                        && is_effort_frame(&entry["message"])
+                    {
                         self.translated_effort.insert(hash);
                         self.reindex_hidden_prefix(hash, 1);
                     }
@@ -1235,9 +1269,12 @@ impl Journal {
                 .boundaries
                 .last()
                 .is_some_and(|boundary| boundary.marker.is_some())
-            && tail.as_ref().is_some_and(|tail| tail.len() == 1)
+            && tail.as_ref().is_some_and(|tail| !tail.is_empty())
         {
             self.translated_segment = true;
+        }
+        if entry["querySource"] == MOVE_IN_REQUEST_SOURCE && entry["movedAfterBorder"] == true {
+            self.moved_after_border = true;
         }
         let request = Request {
             id: id.to_owned(),
@@ -1309,7 +1346,7 @@ impl Journal {
                 let shown = self.shown(path, self.boundaries.len());
                 self.latest_mids =
                     self.segment_mids(&shown, self.reply_ids.get(id).map(String::as_str));
-                let kept = kept.saturating_sub(self.standalone_prefix(path));
+                let kept = self.shown_before(path, self.boundaries.len(), kept);
                 self.latest_mids[..kept].clone_from_slice(&previous[..kept]);
             }
             return;
@@ -1318,11 +1355,13 @@ impl Journal {
     }
 
     fn update_open_index(&mut self, keep: usize, id: &str) {
-        let skip = self
+        let hidden = self
             .latest
             .as_ref()
-            .map_or(0, |path| self.standalone_prefix(path));
-        let visible_keep = keep.saturating_sub(skip);
+            .map_or([false; 2], |path| self.hidden(path, self.boundaries.len()));
+        let visible_keep = self.latest.as_ref().map_or(keep, |path| {
+            self.shown_before(path, self.boundaries.len(), keep)
+        });
         self.open_index.truncate(visible_keep);
         #[cfg(test)]
         {
@@ -1332,17 +1371,28 @@ impl Journal {
         let Ok(path) = &self.latest else { return };
         let first = path.first().map(|hash| self.shown_first(*hash));
         let resume = &self.restart_continuations;
-        let start = keep.max(skip);
+        let moved = &self.moved_pieces;
+        let pieces = |hash: Hash| {
+            let pieces = moved.get(&hash);
+            let alone = pieces.is_none().then_some(hash);
+            alone
+                .into_iter()
+                .chain(pieces.into_iter().flatten().map(|piece| piece.hash))
+        };
         let suffix = || {
-            path[start..].iter().enumerate().map(|(offset, hash)| {
-                if start + offset == 0 {
-                    first.unwrap()
-                } else {
-                    resume
-                        .as_ref()
-                        .map_or(*hash, |aliases| aliases.original(*hash))
-                }
-            })
+            path.iter()
+                .enumerate()
+                .skip(keep)
+                .filter(|(at, _)| !hidden.get(*at).is_some_and(|hidden| *hidden))
+                .flat_map(|(at, hash)| {
+                    pieces(if at == 0 {
+                        first.unwrap()
+                    } else {
+                        resume
+                            .as_ref()
+                            .map_or(*hash, |aliases| aliases.original(*hash))
+                    })
+                })
         };
         // New names need the total multiplicity of their body in the new request, not
         // just the count up to their own position. Count only the portion being replaced.
@@ -1422,6 +1472,77 @@ impl Journal {
                 return;
             }
         }
+    }
+
+    /// The messages that `line`, a moved user row or its blob whose message has hash
+    /// `whole`, holds ([`MOVED_PIECES`]). A line without them, or with counts that don't add
+    /// up to its blocks, holds one.
+    fn take_pieces(&mut self, line: &Value, whole: Hash, span: Span) {
+        let Some(counts) = line[MOVED_PIECES].as_array() else {
+            return;
+        };
+        let blocks = as_blocks(&line["message"]["content"]);
+        let counts: Option<Vec<usize>> = counts
+            .iter()
+            .map(|count| usize::try_from(count.as_u64()?).ok())
+            .collect();
+        let Some(counts) = counts.filter(|counts| counts.iter().sum::<usize>() == blocks.len())
+        else {
+            return;
+        };
+        let mut from = 0;
+        let mut pieces = Vec::with_capacity(counts.len());
+        for count in counts {
+            let to = from + count;
+            let message = json!({"role": "user", "content": &blocks[from..to]});
+            let hash = unhex(&message_hash(&message)).expect("a message's hash is one");
+            if self.messages.get(&hash).is_some_and(
+                |known| !matches!(known.source, Source::Piece { whole: from, .. } if from == whole),
+            ) {
+                self.ambiguous.insert(hash);
+            }
+            self.messages.entry(hash).or_insert(Indexed {
+                role: "user".to_owned(),
+                source: Source::Piece {
+                    whole,
+                    span,
+                    from,
+                    to,
+                },
+            });
+            self.open_index.found(&hash);
+            pieces.push(Piece {
+                hash,
+                blocks: count,
+            });
+            from = to;
+        }
+        self.moved_pieces.insert(whole, pieces);
+    }
+
+    /// The messages of the chat that message `hash` of a request holds: itself, or those a
+    /// harness move wrote into one row.
+    fn pieces(&self, hash: Hash) -> impl Iterator<Item = Hash> + '_ {
+        let pieces = self.moved_pieces.get(&hash);
+        let alone = pieces.is_none().then_some(hash);
+        alone
+            .into_iter()
+            .chain(pieces.into_iter().flatten().map(|piece| piece.hash))
+    }
+
+    /// For each of `hashes`, messages of a request, how many blocks each message of the chat
+    /// has that it holds, when it holds more than one.
+    pub fn moved_pieces(&self, hashes: &[String]) -> Vec<Option<Vec<usize>>> {
+        if self.moved_pieces.is_empty() {
+            return vec![None; hashes.len()];
+        }
+        hashes
+            .iter()
+            .map(|hash| {
+                let pieces = self.moved_pieces.get(&unhex(hash)?)?;
+                Some(pieces.iter().map(|piece| piece.blocks).collect())
+            })
+            .collect()
     }
 
     fn take_row(&mut self, entry: &Value, span: Span) {
@@ -1561,6 +1682,7 @@ impl Journal {
         }
         let run = self.run.as_mut().expect("a run was opened above");
         let hash = run.take(message, span);
+        let starts = run.rows.len() == 1;
         if role == "user" && self.messages.contains_key(&hash) {
             self.ambiguous.insert(hash);
         }
@@ -1636,6 +1758,11 @@ impl Journal {
                         .or_insert_with(Instant::now);
                 }
             }
+        }
+        // Behind the marker's own rows `hash` is of all of them together. The move writes a
+        // blob for the message that follows them.
+        if role == "user" && starts {
+            self.take_pieces(entry, hash, span);
         }
     }
 
@@ -1814,7 +1941,14 @@ impl Journal {
         let Some(unmerged) = unhex(&message_hash(&trimmed)) else {
             return;
         };
-        if self.messages.contains_key(&unmerged) {
+        // A moved session's own request already names the message after its marker, which is
+        // this one and no second message of the same content.
+        let moved = self.translated_segment
+            && self
+                .requests
+                .last()
+                .is_some_and(|request| request.tail.first() == Some(&unmerged));
+        if self.messages.contains_key(&unmerged) && !moved {
             self.ambiguous.insert(unmerged);
         }
         self.messages.entry(unmerged).or_insert(Indexed {
@@ -1829,14 +1963,19 @@ impl Journal {
         self.unmerged.insert(hash, unmerged);
         // A blob may arrive after a request that already named it. Its first entry's
         // displayed hash changes then, but the assigned ids still belong to those entries.
-        // Only the occurrences of the old and new displayed hashes are renumbered.
+        // Only the occurrences of the old and new displayed hashes are renumbered, unless the
+        // one entry becomes several.
         if !self.boundaries.is_empty()
             && self
                 .latest
                 .as_ref()
                 .is_ok_and(|path| path.first() == Some(&hash))
         {
-            self.update_first_hash(unmerged);
+            if self.moved_pieces.contains_key(&unmerged) {
+                self.reindex_open();
+            } else {
+                self.update_first_hash(unmerged);
+            }
         }
     }
 
@@ -1844,11 +1983,16 @@ impl Journal {
         if self
             .latest
             .as_ref()
-            .is_ok_and(|path| self.standalone_prefix(path) > at && path[at] == hash)
+            .is_ok_and(|path| self.hidden(path, self.boundaries.len())[at] && path[at] == hash)
         {
-            if let Some(id) = self.requests.last().map(|request| request.id.clone()) {
-                self.update_open_index(0, &id);
-            }
+            self.reindex_open();
+        }
+    }
+
+    /// Index the newest request's messages anew, from the first on.
+    fn reindex_open(&mut self) {
+        if let Some(id) = self.requests.last().map(|request| request.id.clone()) {
+            self.update_open_index(0, &id);
         }
     }
 
@@ -1920,35 +2064,52 @@ impl Journal {
                 *hash = resume.original(*hash);
             }
         }
-        if segment > 0 {
-            let skip = self.standalone_prefix(path);
-            if skip > 0 {
-                shown.drain(..skip);
-                return shown;
-            }
+        let hidden = self.hidden(path, segment);
+        if segment > 0 && !hidden[0] {
             if let Some(first) = shown.first_mut() {
                 if let Some(unmerged) = self.unmerged.get(first) {
                     *first = *unmerged;
                 }
             }
         }
+        for at in (0..hidden.len()).rev().filter(|at| hidden[*at]) {
+            shown.remove(at);
+        }
+        if !self.moved_pieces.is_empty() {
+            shown = shown
+                .into_iter()
+                .flat_map(|hash| self.pieces(hash))
+                .collect();
+        }
         shown
     }
 
-    fn standalone_prefix(&self, path: &[Hash]) -> usize {
-        if self
-            .standalone_marker
-            .is_some_and(|hash| path.first() == Some(&hash))
-        {
-            // Claude Code 2.1.332 inserts its effort control between the command
-            // records and the kept assistant answer. It is not a conversation row.
-            1 + usize::from(
-                path.get(1)
-                    .is_some_and(|hash| self.translated_effort.contains(hash)),
-            )
-        } else {
-            0
+    /// Which of the first two messages of `path`, a request of the history after `segment`
+    /// boundaries, are no messages of the conversation: a standalone marker, and the effort
+    /// control Claude Code 2.1.332 inserts after the first message it sends of a moved
+    /// session. After a border more moved messages follow the control, and as an entry of
+    /// its own it would shift the numbers the move's list has given them.
+    fn hidden(&self, path: &[Hash], segment: usize) -> [bool; 2] {
+        let marker = segment > 0
+            && self
+                .standalone_marker
+                .is_some_and(|hash| path.first() == Some(&hash));
+        let moved = self.moved_after_border && segment == self.boundaries.len();
+        let control = (marker || moved)
+            && path
+                .get(1)
+                .is_some_and(|hash| self.translated_effort.contains(hash));
+        [marker, control]
+    }
+
+    /// How many messages of the history ([`Self::shown`]) the first `count` messages of
+    /// `path` are.
+    fn shown_before(&self, path: &[Hash], segment: usize, count: usize) -> usize {
+        if !self.moved_pieces.is_empty() {
+            return self.shown(&path[..count], segment).len();
         }
+        let hidden = self.hidden(path, segment);
+        count - hidden.iter().take(count).filter(|hidden| **hidden).count()
     }
 
     fn shown_first(&self, hash: Hash) -> Hash {
@@ -2157,7 +2318,7 @@ impl Journal {
         }
         match &self.messages.get(&hash)?.source {
             Source::Rows(spans) => Some(spans),
-            Source::Blob(_) | Source::Trimmed { .. } => None,
+            Source::Blob(_) | Source::Trimmed { .. } | Source::Piece { .. } => None,
         }
     }
 
@@ -2614,7 +2775,9 @@ impl Journal {
                     continue;
                 };
                 let spans = match &source.source {
-                    Source::Blob(span) | Source::Trimmed { span, .. } => std::slice::from_ref(span),
+                    Source::Blob(span)
+                    | Source::Trimmed { span, .. }
+                    | Source::Piece { span, .. } => std::slice::from_ref(span),
                     Source::Rows(spans) => spans.as_slice(),
                 };
                 for span in spans {
@@ -2675,7 +2838,9 @@ impl Journal {
             .get(hash)
             .copied()
             .or_else(|| match &self.messages.get(hash)?.source {
-                Source::Trimmed { blob, .. } => self.carried_at.get(blob).copied(),
+                Source::Trimmed { blob: carrier, .. } | Source::Piece { whole: carrier, .. } => {
+                    self.carried_at.get(carrier).copied()
+                }
                 _ => None,
             })
     }
@@ -2701,11 +2866,25 @@ impl Journal {
         with_reply: bool,
         hashes: &[String],
     ) -> Result<Vec<Option<KnownEntry>>, JournalError> {
+        if self.moved_pieces(hashes).iter().any(Option::is_some) {
+            // A message that holds several of the chat's is answered with the first of them.
+            let mut each = Vec::with_capacity(hashes.len());
+            let mut first = Vec::with_capacity(hashes.len());
+            for hash in hashes {
+                first.push(each.len());
+                match unhex(hash).filter(|hash| self.moved_pieces.contains_key(hash)) {
+                    Some(whole) => each.extend(self.pieces(whole).map(|hash| hex(&hash))),
+                    None => each.push(hash.clone()),
+                }
+            }
+            let known = self.known(with_reply, &each)?;
+            return Ok(first.into_iter().map(|at| known[at].clone()).collect());
+        }
         let hidden = self
             .latest
             .as_ref()
             .ok()
-            .and_then(|path| (self.standalone_prefix(path) == 2).then(|| hex(&path[1])))
+            .and_then(|path| self.hidden(path, self.boundaries.len())[1].then(|| hex(&path[1])))
             .and_then(|hash| {
                 hashes
                     .iter()
@@ -2809,7 +2988,9 @@ impl Journal {
                     .messages
                     .get(&kept.hash)
                     .map(|indexed| match &indexed.source {
-                        Source::Blob(span) | Source::Trimmed { span, .. } => span.offset,
+                        Source::Blob(span)
+                        | Source::Trimmed { span, .. }
+                        | Source::Piece { span, .. } => span.offset,
                         Source::Rows(spans) => spans.first().map_or(u64::MAX, |span| span.offset),
                     });
                 (kept.hash, offset.unwrap_or(u64::MAX))
@@ -2855,7 +3036,7 @@ impl Journal {
         };
         let role = Value::String(indexed.role.clone()).to_string();
         let (members, blocks) = match &indexed.source {
-            Source::Blob(span) | Source::Trimmed { span, .. } => {
+            Source::Blob(span) | Source::Trimmed { span, .. } | Source::Piece { span, .. } => {
                 let line = Self::read_text(file, *span)?;
                 let line: RawLine =
                     serde_json::from_str(&line).map_err(|_| changed(span.offset))?;
@@ -2869,11 +3050,13 @@ impl Journal {
                     .transpose()
                     .map_err(|_| changed(span.offset))?
                     .unwrap_or_default();
-                let skip = match &indexed.source {
-                    Source::Trimmed { skip, .. } => (*skip).min(content.len()),
-                    _ => 0,
+                let (from, to) = match &indexed.source {
+                    Source::Trimmed { skip, .. } => (*skip, content.len()),
+                    Source::Piece { from, to, .. } => (*from, *to),
+                    _ => (0, content.len()),
                 };
-                (members.0, content[skip..].to_vec())
+                let to = to.min(content.len());
+                (members.0, content[from.min(to)..to].to_vec())
             }
             Source::Rows(spans) => {
                 let mut blocks = Vec::new();
@@ -2965,8 +3148,11 @@ impl Journal {
             return Ok(None);
         }
         let segment = self.requests[index].segment;
-        let path = self.shown(&self.path_of(index)?, segment);
-        let first_new = self.requests[index].keep.min(path.len());
+        let sent = self.path_of(index)?;
+        let path = self.shown(&sent, segment);
+        // `keep` counts the messages as they were sent, hidden ones included.
+        let keep = self.requests[index].keep.min(sent.len());
+        let first_new = self.shown_before(&sent, segment, keep).min(path.len());
         let mut file = self.open()?;
         if text.is_empty() {
             if media.is_empty() {
@@ -3349,6 +3535,16 @@ impl Journal {
                 }
                 let blocks = whole["content"].as_array().map_or(&[][..], Vec::as_slice);
                 json!({"role": "user", "content": blocks[(*skip).min(blocks.len())..].to_vec()})
+            }
+            Source::Piece { span, from, to, .. } => {
+                let line = self.read_line(file, *span)?;
+                let blocks = as_blocks(&line["message"]["content"]);
+                let blocks = blocks.get(*from..*to).unwrap_or_default();
+                if traced {
+                    // Claude Code wrote none of a moved row's blocks itself.
+                    origins = vec![None; blocks.len()];
+                }
+                json!({"role": "user", "content": blocks})
             }
         };
         if message_hash(&message) != hex(hash) {

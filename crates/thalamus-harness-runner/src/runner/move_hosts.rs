@@ -12,9 +12,14 @@ use uuid::Uuid;
 pub struct OpenCodeMove<'a> {
     pub native: String,
     pub folder: &'a str,
-    pub marker: String,
+    /// The marker the import holds. A move whose messages all stay in use writes none, and
+    /// its import is then recognised by its newest message.
+    pub marker: Option<String>,
     pub cut: &'a str,
     pub tail: &'a str,
+    /// The digest of the newest message, and the part numbers it covers.
+    pub tail_digest: Option<&'a cortexkit_role_compaction::Digest>,
+    pub tail_numbers: Option<(u64, u64)>,
     pub checkpoint: u64,
     pub import_may_have_reached_host: bool,
 }

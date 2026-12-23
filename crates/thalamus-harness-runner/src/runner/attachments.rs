@@ -280,63 +280,142 @@ impl Runner {
         // record); upload digests were accumulated as the bytes arrived. A read looks
         // the digest up, then reads one stored data URL or the upload chunks that
         // overlap the requested range, and hashes nothing.
-        let found = match self.store.snapshot(&key, |tx| {
-            tx.indexed_media(&session.lineage, &request.sha256)
-        })? {
-            Some((mid, path, mime, size)) => Some((Source::Stored { mid, path }, mime, size)),
-            None => match self.sent_upload(&key, &session, &request.sha256)? {
-                Some(original) => Some(original),
-                None => self
-                    .store
-                    .snapshot(&key, |tx| {
-                        tx.imported_media(&session.lineage, &request.sha256)
-                    })?
-                    .map(|(mime, size)| (Source::Imported, mime, size)),
-            },
+        let (source, mime, size) = match self.media_source(&key, &session, &request.sha256) {
+            Err(unknown) if unknown.code == errors::UNKNOWN_MEDIA => {
+                drop(_guard.take());
+                return self
+                    .closed_media_read(&key, &session, &request, unknown)
+                    .await;
+            }
+            source => source?,
         };
-        let (source, mime, size) = found.ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
         request.check(size).map_err(Refusal::invalid)?;
         let mut reply = wire::MediaReadReply::new(size, mime);
         if request.length > 0 {
             let start = request.offset;
             let end = start.saturating_add(request.length).min(size);
-            let bytes = match source {
-                Source::Stored { mid, path } => {
-                    let held = self.store.snapshot(&key, |tx| {
-                        tx.held_entry_value(&session.lineage, &mid, &path)
-                    })?;
-                    let url = match held {
-                        Some(value) => value,
-                        // The harness holds the message: its body is read back with no
-                        // store connection held, checked against its intake digest, and
-                        // the one value is taken from it.
-                        None => match self
-                            .store
-                            .entry_later(&key, false, |tx| {
-                                tx.entry_index_by_mid(&session.lineage, &mid)
-                            })
-                            .await?
-                        {
-                            Some(entry) => self
-                                .store
-                                .snapshot(&key, |tx| tx.json_value(&entry.raw, &path))?,
-                            None => None,
-                        },
-                    }
-                    .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
-                    data_url_range(&url, start, end)
-                        .ok_or_else(|| Refusal::transient("stored media is not base64 data"))?
-                }
-                Source::Upload { id } => self
-                    .store
-                    .snapshot(&key, |tx| tx.upload_range(&id, start, end))?,
-                Source::Imported => self.store.snapshot(&key, |tx| {
-                    tx.imported_media_range(&request.sha256, start, end.saturating_sub(start))
-                })?,
-            };
+            let bytes = self
+                .media_bytes(&key, &session, &request.sha256, source, start, end)
+                .await?;
             reply = reply.with_data(STANDARD.encode(bytes));
         }
         Ok(json!(reply))
+    }
+
+    /// [`Self::media_read`] of a picture or file that only a sealed message shows; `unknown`
+    /// when none does.
+    async fn closed_media_read(
+        &self,
+        key: &str,
+        session: &SessionRecord,
+        request: &wire::MediaReadRequest,
+        unknown: Refusal,
+    ) -> Result<Value, Refusal> {
+        let first = self
+            .store
+            .snapshot(key, |tx| tx.window_first(&session.lineage))?;
+        let Some(border) = self.border_of(key, first)? else {
+            return Err(unknown);
+        };
+        let (mime, bytes) = self
+            .closed_medium(key, &border, &request.sha256)
+            .await?
+            .ok_or(unknown)?;
+        let size = bytes.len() as u64;
+        request.check(size).map_err(Refusal::invalid)?;
+        let mut reply = wire::MediaReadReply::new(size, mime);
+        if request.length > 0 {
+            let end = request.offset.saturating_add(request.length).min(size);
+            let range = request.offset.min(end) as usize..end as usize;
+            reply = reply.with_data(STANDARD.encode(&bytes[range]));
+        }
+        Ok(json!(reply))
+    }
+
+    fn media_source(
+        &self,
+        key: &str,
+        session: &SessionRecord,
+        sha256: &str,
+    ) -> Result<(Source, String, u64), Refusal> {
+        if let Some((mid, path, mime, size)) = self
+            .store
+            .snapshot(key, |tx| tx.indexed_media(&session.lineage, sha256))?
+        {
+            return Ok((Source::Stored { mid, path }, mime, size));
+        }
+        if let Some(original) = self.sent_upload(key, session, sha256)? {
+            return Ok(original);
+        }
+        self.store
+            .snapshot(key, |tx| tx.imported_media(&session.lineage, sha256))?
+            .map(|(mime, size)| (Source::Imported, mime, size))
+            .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))
+    }
+
+    /// Resolve a byte-addressed attachment using the same index and original-upload
+    /// sources as `session.media_read`, without taking the session's management lock.
+    pub(super) async fn closed_media_bytes(
+        &self,
+        key: &str,
+        session: &SessionRecord,
+        sha256: &str,
+    ) -> Result<(String, Vec<u8>), Refusal> {
+        let (source, mime, size) = self.media_source(key, session, sha256)?;
+        let bytes = self
+            .media_bytes(key, session, sha256, source, 0, size)
+            .await?;
+        if cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes) != sha256 {
+            return Err(Refusal::transient(
+                "the stored media no longer matches its digest",
+            ));
+        }
+        Ok((mime, bytes))
+    }
+
+    async fn media_bytes(
+        &self,
+        key: &str,
+        session: &SessionRecord,
+        sha256: &str,
+        source: Source,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, Refusal> {
+        Ok(match source {
+            Source::Stored { mid, path } => {
+                let held = self
+                    .store
+                    .snapshot(key, |tx| tx.held_entry_value(&session.lineage, &mid, &path))?;
+                let url = match held {
+                    Some(value) => value,
+                    // The harness holds the message: its body is read back with no
+                    // store connection held, checked against its intake digest, and
+                    // the one value is taken from it.
+                    None => match self
+                        .store
+                        .entry_later(key, false, |tx| {
+                            tx.entry_index_by_mid(&session.lineage, &mid)
+                        })
+                        .await?
+                    {
+                        Some(entry) => self
+                            .store
+                            .snapshot(key, |tx| tx.json_value(&entry.raw, &path))?,
+                        None => None,
+                    },
+                }
+                .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
+                data_url_range(&url, start, end)
+                    .ok_or_else(|| Refusal::transient("stored media is not base64 data"))?
+            }
+            Source::Upload { id } => self
+                .store
+                .snapshot(key, |tx| tx.upload_range(&id, start, end))?,
+            Source::Imported => self.store.snapshot(key, |tx| {
+                tx.imported_media_range(sha256, start, end.saturating_sub(start))
+            })?,
+        })
     }
 
     /// An upload with digest `sha256` that a send named, while the message that send

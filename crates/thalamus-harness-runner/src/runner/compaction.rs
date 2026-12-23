@@ -507,6 +507,7 @@ impl Runner {
                     "a part number before the window couldn't be looked up");
                 Ok(PartNumbered::Absent)
             }
+            Err(before::NotRead::Sealed(refusal)) => Err(refusal),
             Err(before::NotRead::Invalid(refusal)) => {
                 tracing::warn!(target: "compaction", session = %session_ref, tag,
                     reason = %refusal.message,
@@ -650,6 +651,7 @@ impl Runner {
                             // reopen a window at: it stays with the ordinary window.
                             let ordinal = match (&line, tx.entry_ordinal(&session.lineage, cut)?) {
                                 (Some(line), Some(at)) => line.mapped(at),
+                                (_, None) => views.window_at_border(cut).map(|base| base.ordinal),
                                 _ => None,
                             };
                             Ok((cut.clone(), ordinal))
@@ -687,10 +689,21 @@ impl Runner {
                 }
             }
             if found.is_none() {
-                match self
+                let read = self
                     .host_rows(session_ref, session, Some(&base.through))
-                    .await?
+                    .await?;
+                // An undo of every message after the border leaves such a window empty, where
+                // another cut would be gone from the host. The chat goes on with its next message.
+                if views.window_at_border(&base.through).is_some()
+                    && read.as_ref().is_none_or(|rows| rows.is_empty())
                 {
+                    if let Some(refusal) =
+                        self.undone_past_border(session_ref, views.border.as_ref())?
+                    {
+                        return Err(refusal);
+                    }
+                }
+                match read {
                     Some(rows) => found = Some(Found::Rows(rows, Some(base.clone()))),
                     None if !unindexed.is_empty() => {
                         return Err(self.unindexed_refused(session_ref, &unindexed))
@@ -754,9 +767,11 @@ impl Runner {
                     .moved_cut_window(session_ref, session, &moved.through, moved.checkpoint)
                     .await?
                 else {
-                    return Err(unavailable(
-                        "a moved session's own cut is no longer on its path",
-                    ));
+                    return Err(self
+                        .undone_past_border(session_ref, views.border.as_ref())?
+                        .unwrap_or_else(|| {
+                            unavailable("a moved session's own cut is no longer on its path")
+                        }));
                 };
                 Found::Mapped(rows, entries, base)
             } else {
@@ -766,7 +781,16 @@ impl Runner {
                     .host_rows(session_ref, session, None)
                     .await?
                     .unwrap_or_default();
-                Found::Rows(rows, None)
+                if rows.is_empty() {
+                    if let Some(refusal) =
+                        self.undone_past_border(session_ref, views.border.as_ref())?
+                    {
+                        return Err(refusal);
+                    }
+                }
+                // A session with sealed history starts after its border: a read that asks
+                // for more finds those messages in the sealed files, not nowhere.
+                Found::Rows(rows, views.border_window())
             });
         }
         let (rows, mut entries, window, mut sizes) =
@@ -852,6 +876,7 @@ impl Runner {
                     "a view before the window was refused: its part numbers can't be placed");
                 numbers_unknown(tags)
             }
+            before::NotRead::Sealed(refusal) => refusal,
             before::NotRead::Invalid(refusal) => {
                 Refusal::new(&refusal.code, &refusal.message, refusal.detail)
             }
@@ -992,6 +1017,12 @@ impl Runner {
         let Some(compaction) = self.compaction() else {
             return Ok(None);
         };
+        if views.window_at_border(through).is_some() {
+            return self
+                .earlier_view_window(session_ref, session, through)
+                .await
+                .map_err(|why| self.view_read_refused(session_ref, &[through.to_owned()], why));
+        }
         let line = self.whole_line(session_ref, session).await?;
         let ordinal = self.indexed_ordinal(session_ref, session, &line, through)?;
         let Some(rows) = self.host_rows(session_ref, session, Some(through)).await? else {
@@ -1067,6 +1098,11 @@ impl Runner {
             .host
             .as_ref()
             .ok_or_else(|| unavailable("the session's host isn't running"))?;
+        // After the border means from the host's first message on.
+        let after = match after {
+            Some(mid) if self.border_window(session_ref, mid)?.is_some() => None,
+            after => after,
+        };
         let _span = span("host_read");
         #[cfg(any(test, feature = "test-seams"))]
         self.transcript_reads
@@ -1099,7 +1135,8 @@ impl Runner {
 
     /// `rows` as numbered entries. Read as `window` says: the window's entries continue
     /// its cut's ordinals and numbers; the whole transcript is numbered from the first
-    /// entry, above the import floor if it has one.
+    /// entry, above the import floor if it has one. The first entry is message 1, or the
+    /// one after the session's border: the host holds nothing from before it.
     pub async fn map_rows(
         &self,
         session_ref: &str,
@@ -1121,7 +1158,10 @@ impl Runner {
             .as_ref()
             .and_then(|views| views.import_tag_floor)
             .unwrap_or(0);
-        let first = window.map_or(1, |base| base.ordinal + 1);
+        let first = match window {
+            Some(base) => base.ordinal + 1,
+            None => views.as_ref().map_or(1, |views| views.first_ordinal()),
+        };
         let checkpoint = window.map_or(floor, |base| base.checkpoint);
         let (mut entries, _) = map_numbered_rows(&session.harness, rows, &known, first, checkpoint)
             .map_err(|error| match error {
@@ -1178,15 +1218,15 @@ impl Runner {
             view,
         };
         let mapped = compaction.sessions.mapped();
-        let first = base.map_or(1, |base| base.ordinal + 1);
-        let checkpoint = match base {
-            Some(base) => base.checkpoint,
-            None => compaction
-                .sessions
-                .views(session_ref)
-                .map_err(unavailable)?
-                .import_tag_floor
-                .unwrap_or(0),
+        let (first, checkpoint) = match base {
+            Some(base) => (base.ordinal + 1, base.checkpoint),
+            None => {
+                let views = compaction
+                    .sessions
+                    .views(session_ref)
+                    .map_err(unavailable)?;
+                (views.first_ordinal(), views.import_tag_floor.unwrap_or(0))
+            }
         };
         let entries = match session.harness.as_str() {
             crate::runner::host::OPENCODE2 => mapped.entries_sized(
@@ -1765,7 +1805,8 @@ impl Runner {
 
     /// The id of the last message the session's applied view cuts, `None` when it has no
     /// view applied or its view cuts nothing: where the messages a host's compaction
-    /// marker cut off start being kept again.
+    /// marker cut off start being kept again. See [`Self::is_border`]
+    /// for a cut that the host holds no message up to.
     pub fn compaction_cut(&self, session_ref: &str) -> Result<Option<String>, Refusal> {
         let compaction = self
             .compaction()
@@ -2459,6 +2500,10 @@ impl Runner {
                 .as_ref()
                 .map(|floor| floor.through_mid.clone()),
         );
+        // A new view can have moved the cut: what it closed is sealed in the background.
+        if step.history.is_some() {
+            self.queue_sealing(session_ref, false);
+        }
         Ok(Some(step))
     }
 
@@ -2509,7 +2554,12 @@ impl Runner {
             super::harness_move::seed(tx.tx, session_ref, &session.lineage)
         })?;
         let seeded = translated.is_some() && views.applied.is_none() && views.base.is_none();
-        if views.moved.is_none() || seeded {
+        if let (Some(border), Some(seed)) = (&views.border, &translated) {
+            if views.applied.is_none() && views.base.is_none() {
+                self.install_view_after_border(session_ref, session, facts, &waiting, border, seed)
+                    .await?;
+            }
+        } else if views.moved.is_none() || seeded {
             // Check the view over the window after its own cut without reading moved
             // history. Refuse it and leave it waiting if its cut is gone or it names
             // a message outside that window.
@@ -2638,6 +2688,83 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    /// Install the first view of a session whose closed messages stayed in sealed files when
+    /// it moved here. Its own messages are the ones in use, so they are all read.
+    async fn install_view_after_border(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        facts: &Facts,
+        waiting: &crate::moved_view::Waiting,
+        border: &thalamus_harness_archive::SealedThrough,
+        seed: &crate::neutral::views::TranslatedSeed,
+    ) -> Result<(), Refusal> {
+        let version = waiting.view.version;
+        // The provider counts on from this number for what the chat says next, so a
+        // different one would let its edits name the wrong parts.
+        let above = seed.checkpoint_after_tail();
+        if waiting.tag_checkpoint != above {
+            return Err(unavailable(format!(
+                "the moved view's checkpoint {} isn't {above}, the number this session's new parts start above",
+                waiting.tag_checkpoint
+            )));
+        }
+        let rows = self
+            .host_rows(session_ref, session, None)
+            .await?
+            .unwrap_or_default();
+        let entries = self.map_rows(session_ref, session, &rows, None).await?;
+        let compaction = self
+            .compaction()
+            .ok_or_else(|| unavailable("this module holds no compaction state"))?;
+        let installed = if self
+            .cuts_closed_history(session_ref, session, border, &waiting.view)
+            .await?
+        {
+            Err(crate::neutral::views::InstallRefusal::Refused(
+                crate::neutral::views::cut_before_border(border),
+            ))
+        } else {
+            compaction
+                .sessions
+                .install_after_border(session_ref, facts, waiting.view.clone(), &entries)
+                .await
+        };
+        if let Err(refusal) = installed {
+            tracing::warn!(target: "runner", session = %session_ref, version,
+                refusal = ?refusal, "a moved session's first view was refused; its steps are refused until one installs");
+            return Err(unavailable(format!(
+                "the moved session's first view was refused: {refusal:?}"
+            )));
+        }
+        tracing::info!(target: "runner", session = %session_ref, version,
+            "installed the first view of a session with sealed history");
+        Ok(())
+    }
+
+    /// Whether `view` cuts at a message before `border`, which this session serves from
+    /// sealed files. A cut its own index holds, or at the border, is none; one that neither
+    /// holds is left to the check of the view, which refuses it as unknown.
+    async fn cuts_closed_history(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        border: &thalamus_harness_archive::SealedThrough,
+        view: &cortexkit_role_compaction::view::View,
+    ) -> Result<bool, Refusal> {
+        let Some(cut) = crate::neutral::views::cut_through(view) else {
+            return Ok(true);
+        };
+        let line = self.whole_line(session_ref, session).await?;
+        if self
+            .indexed_ordinal(session_ref, session, &line, cut)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        self.holds_closed(session_ref, border, cut).await
     }
 
     /// A model request of the session goes out under plan `generation`: kept, with the
@@ -3250,6 +3377,24 @@ impl Runner {
             }
         }
         let applying = method == cortexkit_role_compaction::ops::SESSION_APPLY_VIEW;
+        if let Some(view) = view.as_ref().filter(|view| view.verify()) {
+            let views = compaction
+                .sessions
+                .views(&session_ref)
+                .map_err(unavailable)?;
+            if let Some(border) = &views.border {
+                if self
+                    .cuts_closed_history(&session_ref, &session, border, view)
+                    .await?
+                {
+                    return Ok(self.view_refused_answer(
+                        &session_ref,
+                        view.version,
+                        crate::neutral::views::cut_before_border(border),
+                    ));
+                }
+            }
+        }
         let move_activity = applying
             .then(|| self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write))
             .transpose()?;
@@ -3329,6 +3474,7 @@ impl Runner {
                     return Err(self.read_failed(&session_ref, &selection, why, &params));
                 }
                 Err(before::NotRead::Invalid(refusal)) => return Err(wire(refusal)),
+                Err(before::NotRead::Sealed(refusal)) => return Err(refusal),
                 Err(before::NotRead::NumbersUnknown { tags }) => {
                     tracing::info!(target: "compaction", session = %session_ref, method,
                         select = selection.kind, named = selection.named,
@@ -3466,7 +3612,7 @@ pub(super) fn length_refusal_of(error: Option<&Value>) -> Option<Option<u64>> {
 /// or an app did for the person, and otherwise a notice of the module that sent it. A
 /// provider leaves notices out of its summaries as the person's words, so a person's message
 /// must never become one.
-fn notice_origins(
+pub(super) fn notice_origins(
     owner: Option<&str>,
     delivered: Vec<super::store::DeliveredMessage>,
 ) -> HashMap<String, cortexkit_role_compaction::read::NoticeOrigin> {
@@ -3614,7 +3760,7 @@ mod notice_tests {
     }
 }
 
-mod before;
+pub(super) mod before;
 #[cfg(test)]
 mod before_tests;
 #[cfg(test)]

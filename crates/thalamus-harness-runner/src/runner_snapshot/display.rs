@@ -3,6 +3,7 @@ use super::{
     *,
 };
 use crate::runner::{
+    harness_move::sealed_list::Read,
     reply_method::{self, Recorded, ReplyMethod},
     store::records::SendFacts,
 };
@@ -18,6 +19,19 @@ const DELIVERIES: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json
         json_extract(s.record,'$.ordered.template'), COALESCE(json_extract(s.record,'$.notice_maps'),0)
     FROM harness_runner_send s JOIN harness_delivery d ON d.id=json_extract(s.record,'$.delivery_id')
     WHERE s.session_ref=?1 AND json_type(d.receipt,'$.host_metadata.message_id')='text'";
+
+/// [`DELIVERIES`] for message `?2`, found from the delivery that wrote it: the other order
+/// walks every send of the session. `+d.id` lets SQLite match the send index's expression.
+const DELIVERIES_OF: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')),
+        json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'),
+        json_extract(s.record,'$.send_id'), json_extract(d.receipt,'$.request.text'),
+        json_extract(s.record,'$.delivered.as'), json_extract(d.receipt,'$.request.text_sha256'),
+        json_extract(d.receipt,'$.host_metadata.message_id'),
+        json_extract(s.record,'$.ordered.template'), COALESCE(json_extract(s.record,'$.notice_maps'),0)
+    FROM harness_delivery d INDEXED BY harness_delivery_message
+    CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery
+    WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2
+      AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id ORDER BY d.rowid";
 
 fn delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
     let facts = SendFacts::from_delivery(row)?;
@@ -38,7 +52,7 @@ fn delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
     })
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Delivery {
     pub sender: Option<String>,
@@ -229,6 +243,125 @@ pub(crate) fn visit_translation(
         visit_reply_methods(tx, reference, |mid, method| {
             add("reply_method", mid, encode_method(method)?, true, false)
         })?;
+    }
+    Ok(())
+}
+
+/// [`visit_translation`] for the messages `moved` alone, each looked up by its id: the work
+/// follows these messages, not everything the chat ever had. `add` gets a fact's kind, its
+/// source id, its value and whether the value is one element of an array.
+pub(crate) fn visit_moved<'a>(
+    tx: &Connection,
+    reference: &str,
+    moved: impl Iterator<Item = &'a Read>,
+    reply_method_enabled: bool,
+    mut add: impl FnMut(&str, &str, String, bool) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let json = |error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+    let mut imported = tx.prepare(
+        "SELECT CASE WHEN length(CAST(facts AS BLOB)) <= ?4 THEN facts END
+         FROM harness_runner_imported_display WHERE session_ref=?1 AND kind=?2 AND id=?3",
+    )?;
+    let mut imported = |kind: &str, id: &str| -> rusqlite::Result<Option<String>> {
+        let found: Option<Option<String>> = imported
+            .query_row(params![reference, kind, id, FACT_BYTES as i64], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        match found {
+            Some(None) => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::other("imported display facts exceed the move byte limit"),
+            ))),
+            found => Ok(found.flatten()),
+        }
+    };
+    let mut sends = tx.prepare(DELIVERIES_OF)?;
+    let mut cuts = tx.prepare(
+        "SELECT run_id,tool_call_id,json_extract(record,'$.cut_cause')
+         FROM harness_runner_call WHERE session_ref=?1 AND native_mid=?2
+           AND json_type(record,'$.cut_cause')='text' ORDER BY run_id,slot",
+    )?;
+    let mut runs = tx.prepare(
+        "SELECT CASE WHEN json_type(record,'$.rich_ui')='object'
+                     THEN json_extract(record,'$.rich_ui') END, summary
+         FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
+    )?;
+    let mut run: Option<(String, Option<Recorded>)> = None;
+    let mut stamped = std::collections::BTreeSet::new();
+    for read in moved {
+        let (mid, run_id) = (read.mid.as_str(), read.run.as_deref());
+        // A message's own records take the place of what an earlier move brought for it.
+        let mut own = sends.query(params![reference, mid])?;
+        let mut sent = false;
+        while let Some(row) = own.next()? {
+            sent = true;
+            let value = serde_json::to_string(&delivery(row)?).map_err(json)?;
+            add("message", mid, value, true)?;
+        }
+        if !sent {
+            if let Some(facts) = imported("message", mid)? {
+                add("message", mid, facts, false)?;
+            }
+        }
+        let mut own = cuts.query(params![reference, mid])?;
+        let mut cut = false;
+        while let Some(row) = own.next()? {
+            cut = true;
+            let call = CutCall {
+                run: row.get(0)?,
+                call: row.get(1)?,
+                cause: row.get(2)?,
+            };
+            add(
+                "cut_calls",
+                mid,
+                serde_json::to_string(&call).map_err(json)?,
+                true,
+            )?;
+        }
+        if !cut {
+            if let Some(facts) = imported("cut_calls", mid)? {
+                add("cut_calls", mid, facts, false)?;
+            }
+        }
+        if let Some(run_id) = run_id {
+            if run.as_ref().is_none_or(|(id, _)| id != run_id) {
+                let found: Option<(Option<String>, Option<String>)> = runs
+                    .query_row(params![reference, run_id], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .optional()?;
+                let (stamp, summary) = found.unwrap_or_default();
+                if stamped.insert(run_id.to_owned()) {
+                    let stamp = match stamp {
+                        Some(stamp) => Some(stamp),
+                        None => imported("rich_ui", run_id)?,
+                    };
+                    if let Some(stamp) = stamp {
+                        add("rich_ui", run_id, stamp, false)?;
+                    }
+                }
+                let recorded = summary
+                    .map(|raw| serde_json::from_str(&raw))
+                    .transpose()
+                    .map_err(json)?;
+                run = Some((run_id.to_owned(), recorded));
+            }
+        }
+        if !reply_method_enabled || !read.reply {
+            continue;
+        }
+        let method = match imported("reply_method", mid)? {
+            Some(method) => {
+                reply_method::known(&serde_json::from_str::<String>(&method).map_err(json)?)
+            }
+            None => run_id
+                .and(run.as_ref())
+                .and_then(|(_, run)| run.as_ref()?.at(read.ordinal)),
+        };
+        if let Some(method) = method {
+            add("reply_method", mid, encode_method(method)?, false)?;
+        }
     }
     Ok(())
 }

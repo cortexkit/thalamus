@@ -91,16 +91,21 @@ pub(super) fn expected_version(snapshot: &Snapshot) -> Result<u64, Error> {
             continue;
         };
         let views: crate::neutral::views::Views = serde_json::from_str(raw)?;
+        // With a border the marker can stand after the newest message, or nowhere, and the
+        // session has no numbering of a moved history.
+        let bordered = views.border.is_some();
+        let first = views.first_ordinal();
         if let Some(seed) = views.translated_seed {
             if seed.cut.is_empty()
                 || seed.tail_mid.is_empty()
-                || seed.tail_mid == seed.cut
-                || seed.tail_ordinal < 2
+                || (!bordered && seed.tail_mid == seed.cut)
+                || seed.tail_ordinal < first + u64::from(!bordered)
                 || seed.tail_ordinal >= i64::MAX as u64
-                || views
-                    .moved
-                    .as_ref()
-                    .is_none_or(|moved| moved.checkpoint < seed.tag_floor)
+                || (!bordered
+                    && views
+                        .moved
+                        .as_ref()
+                        .is_none_or(|moved| moved.checkpoint < seed.tag_floor))
                 || seed
                     .numbers
                     .is_some_and(|(low, high)| low == 0 || high < low)

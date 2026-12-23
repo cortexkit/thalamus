@@ -138,6 +138,46 @@ impl Tx<'_> {
         Ok(self.tx.query_row("SELECT first_ordinal FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2", params![self.session_ref,lineage], |r| read_u64(r, 0)).optional()?.unwrap_or(1))
     }
 
+    /// The last message a harness switch left behind in sealed files, when this session was
+    /// created by such a switch (`Views::border`).
+    pub(crate) fn border(
+        &self,
+    ) -> rusqlite::Result<Option<thalamus_harness_archive::SealedThrough>> {
+        let raw: Option<String> = self
+            .tx
+            .prepare_cached(
+                "SELECT json_extract(views,'$.border') FROM runner_compaction_session
+                 WHERE session_ref=?1 AND json_valid(views)",
+            )?
+            .query_row([self.session_ref], |row| row.get(0))
+            .optional()?
+            .flatten();
+        raw.map(|raw| {
+            serde_json::from_str(&raw)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+        })
+        .transpose()
+    }
+
+    /// Let the still empty line `lineage` start after the session's border. Without this, a
+    /// destination that loses all its messages to an undo would count from 1 again, and new
+    /// messages would take numbers that sealed ones already have.
+    pub(super) fn start_after_border(&self, lineage: &str) -> rusqlite::Result<()> {
+        let Some(border) = self.border()? else {
+            return Ok(());
+        };
+        let first = sql_i64(border.ordinal + 1)?;
+        self.tx.execute(
+            "UPDATE harness_runner_lineage SET entry_count=?3 WHERE session_ref=?1 AND lineage=?2",
+            params![self.session_ref, lineage, first],
+        )?;
+        self.tx.execute(
+            "UPDATE harness_runner_window SET first_ordinal=?3 WHERE session_ref=?1 AND lineage=?2",
+            params![self.session_ref, lineage, first],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn window_len(&self, lineage: &str) -> rusqlite::Result<u64> {
         self.tx.query_row(
             "SELECT row_count FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2",

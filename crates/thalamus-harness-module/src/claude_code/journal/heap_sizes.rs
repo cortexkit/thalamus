@@ -55,12 +55,18 @@ owns_nothing!(
     DispatchMark
 );
 
+impl Owned for Piece {
+    fn owned(&self) -> usize {
+        0
+    }
+}
+
 impl Owned for Indexed {
     fn owned(&self) -> usize {
         self.role.owned()
             + match &self.source {
                 Source::Rows(spans) => spans.owned(),
-                Source::Blob(_) | Source::Trimmed { .. } => 0,
+                Source::Blob(_) | Source::Trimmed { .. } | Source::Piece { .. } => 0,
             }
     }
 }
@@ -233,6 +239,11 @@ impl Journal {
             ),
             ("boundaries", self.boundaries.owned(), self.boundaries.len()),
             ("unmerged", table(&self.unmerged), self.unmerged.len()),
+            (
+                "moved_pieces",
+                table(&self.moved_pieces),
+                self.moved_pieces.len(),
+            ),
             ("carried_at", table(&self.carried_at), self.carried_at.len()),
             ("part_ids", table(&self.part_ids), self.part_ids.len()),
             ("unhanded", self.unhanded.owned(), self.unhanded.len()),

@@ -3,6 +3,7 @@
 use super::{
     mapping::{Entry, Role, Row, Source},
     move_hosts::{ClaudeJournalFormat, MoveHosts},
+    sealed_list::{Detail, Placed, Share},
     spool::{self, Spool},
 };
 use serde::{Deserialize, Serialize};
@@ -62,7 +63,21 @@ pub struct MoveList {
     #[serde(serialize_with = "spool::messages")]
     pub messages: Spool,
     pub newest: Option<Position>,
+    /// The number of the destination's first entry: 1, or the one after the border.
+    #[serde(skip)]
+    pub(super) first: u64,
+    /// Tells whether an id already names a message at or before the border.
+    #[serde(skip)]
+    closed: Option<ClosedIds>,
+    /// The first entry id that repeats a closed message's.
+    #[serde(skip)]
+    pub(super) repeated: Option<String>,
+    /// What a move after a border collects for its list of version 2.
+    #[serde(skip)]
+    pub(super) detail: Option<Box<Detail>>,
 }
+
+pub(super) type ClosedIds = Box<dyn Fn(&str) -> io::Result<bool> + Send + Sync>;
 
 impl MoveList {
     pub fn new(tag_floor: u64, messages: Spool) -> Self {
@@ -71,7 +86,81 @@ impl MoveList {
             tag_floor,
             messages,
             newest: None,
+            first: 1,
+            closed: None,
+            repeated: None,
+            detail: None,
         }
+    }
+
+    /// Number the entries after the border at `ordinal`. `closed` tells whether an id
+    /// already names a message at or before it: message ids are unique in the whole chat.
+    pub(super) fn after_border(mut self, ordinal: u64, closed: ClosedIds, detail: Detail) -> Self {
+        self.first = ordinal + 1;
+        self.closed = Some(closed);
+        self.detail = Some(Box::new(detail));
+        self
+    }
+
+    /// Whether the move's list names each part's origin. A message's texts then stay apart:
+    /// a joined text has no number and no edit of its own any more, and dropping one of the
+    /// texts would drop them all.
+    pub(super) fn detailed(&self) -> bool {
+        self.detail.is_some()
+    }
+
+    /// Keep what the newest entry is and what it took, for a list that names it: the row as
+    /// the destination's harness will serve it, and its shares of the source's messages.
+    pub(super) fn row(&mut self, row: impl FnOnce() -> (Value, Vec<Share>)) {
+        if let Some(detail) = &mut self.detail {
+            let (row, shares) = row();
+            detail.row(row, shares);
+        }
+    }
+
+    /// The number the next entry takes.
+    pub(super) fn next(&self) -> u64 {
+        self.newest
+            .as_ref()
+            .map_or(self.first, |newest| newest.ordinal + 1)
+    }
+
+    /// The highest part number up to the border, 0 without one.
+    pub(super) fn first_tag(&self) -> u64 {
+        self.detail.as_ref().map_or(0, |detail| detail.tag())
+    }
+
+    /// Whether the newest entry is the only one.
+    pub(super) fn single(&self) -> bool {
+        self.newest
+            .as_ref()
+            .is_none_or(|newest| newest.ordinal == self.first)
+    }
+
+    /// Where the marker of a move after a border stands and how its rows are numbered, with
+    /// the row it stands after. The newest entry takes its digest from it.
+    pub(super) fn place(&mut self) -> io::Result<Option<(Placed, Option<Position>)>> {
+        let Some(detail) = &mut self.detail else {
+            return Ok(None);
+        };
+        let placed = detail
+            .place()
+            .map_err(|refusal| io::Error::other(refusal.message))?;
+        Ok(placed.map(|placed| {
+            let cut = placed.marker.map(|at| Position {
+                mid: detail.mid(at).to_owned(),
+                ordinal: self.first + at as u64,
+                digest: None,
+            });
+            if let Some(newest) = &mut self.newest {
+                newest.digest = Some(placed.digest.clone());
+            }
+            (placed, cut)
+        }))
+    }
+
+    pub(super) fn is_closed(&self, mid: &str) -> io::Result<bool> {
+        self.closed.as_ref().map_or(Ok(false), |closed| closed(mid))
     }
 
     pub fn checkpoint(&self, numbers: super::Numbers) -> u64 {
@@ -105,7 +194,10 @@ impl MoveList {
     }
 
     pub fn entry(&mut self, source: Option<&Source>, mid: String) -> io::Result<Option<Position>> {
-        let ordinal = self.newest.as_ref().map_or(1, |newest| newest.ordinal + 1);
+        let ordinal = self.next();
+        if self.repeated.is_none() && self.is_closed(&mid)? {
+            self.repeated = Some(mid.clone());
+        }
         self.messages.record(MoveRow {
             source_entry: source.and_then(|s| s.ordinal),
             entry: Some(ordinal),
@@ -135,13 +227,30 @@ pub struct MoveRow {
     pub(super) added: bool,
 }
 
+/// How a translation after a border ended ([`super::sealed_list::Placed`]).
+pub struct Settled {
+    /// The id of the marker the destination's harness will find in its history.
+    pub marker: Option<String>,
+    /// The highest part number up to the marker, or up to the border without one.
+    pub checkpoint: u64,
+    /// The newest row's numbers, and the highest one of all rows.
+    pub numbers: super::Numbers,
+    pub high: u64,
+}
+
 pub struct Finished {
+    /// Set by a translation after a border. `cut` is then the row its marker stands after.
+    pub after_border: Option<Settled>,
     pub list: MoveList,
     pub cut: Option<Position>,
     pub tail_source: Option<Source>,
     pub tail_role: Option<Role>,
     pub tail_has_tools: bool,
 }
+
+/// The member of a user row, and of its blob, that says how many blocks each message has
+/// that the row holds, when it holds more than one ([`Transcript::finish_placed`]).
+pub const MOVED_PIECES: &str = "movedPieces";
 
 pub struct Transcript<'a, W> {
     out: W,
@@ -155,6 +264,11 @@ pub struct Transcript<'a, W> {
     list: MoveList,
     cut: Option<Position>,
     pending: Option<Pending>,
+    /// The entries before `pending` of a move after a border: where the marker stands
+    /// between them is known only once the last one is in.
+    held: Vec<Pending>,
+    /// Whether a move after a border has written its marker.
+    after_marker: bool,
     /// The destination id of the entry pushed last when it was an assistant entry: the
     /// entry whose calls a tool-results entry pushed next answers.
     calls_from: Option<String>,
@@ -163,9 +277,17 @@ pub struct Transcript<'a, W> {
 struct Pending {
     entry: Entry,
     hash: String,
+    /// How many blocks each message of the chat has that this row holds, for a row that
+    /// holds more than one.
+    pieces: Vec<usize>,
 }
 
 impl<'a, W: Write> Transcript<'a, W> {
+    /// What a move after a border collects for its list.
+    pub(super) fn detail(&mut self) -> Option<&mut super::sealed_list::Detail> {
+        self.list.detail.as_deref_mut()
+    }
+
     pub fn spool(&self) -> &Spool {
         &self.list.messages
     }
@@ -183,6 +305,8 @@ impl<'a, W: Write> Transcript<'a, W> {
             list,
             cut: None,
             pending: None,
+            held: Vec::new(),
+            after_marker: false,
             calls_from: None,
         }
     }
@@ -211,17 +335,11 @@ impl<'a, W: Write> Transcript<'a, W> {
             }
             Row::Entry(entry) => {
                 if let Some(pending) = self.pending.take() {
-                    self.write_entry(&pending.entry)?;
-                    if self.prefix_count == 0 {
-                        // The journal doesn't index the first conversation group by
-                        // its rows, so the first request must name a blob for it.
-                        self.blob(&pending)?;
+                    if self.list.detailed() {
+                        self.held.push(pending);
+                    } else {
+                        self.write_carried(&pending)?;
                     }
-                    if self.prefix_count == (self.format.line_limit - 4096) / 67 {
-                        return Err(io::Error::other("Claude Code's translated request record exceeds the journal line limit"));
-                    }
-                    self.list.messages.push_hash(&pending.hash)?;
-                    self.prefix_count += 1;
                 }
                 let hash = self.hosts.claude_message_hash(&entry.message());
                 let mid = self.list.messages.identify(&hash)?;
@@ -229,11 +347,149 @@ impl<'a, W: Write> Transcript<'a, W> {
                     self.record_cuts(&entry, &mid)?;
                 }
                 self.calls_from = (entry.role == Role::Assistant).then(|| mid.clone());
-                self.cut = self.list.entry(entry.source.as_ref(), mid)?;
-                self.pending = Some(Pending { entry, hash });
+                self.cut = self.list.entry(entry.source.as_ref(), mid.clone())?;
+                let hosts = self.hosts;
+                self.list.row(|| {
+                    let message = entry.message();
+                    let ids = crate::neutral::claude_code::part_ids(&message);
+                    let shares = entry.from.iter().map(|from| from.share(&ids)).collect();
+                    let role = entry.role.as_str();
+                    let row =
+                        hosts.claude_transcript_message(&mid, role, &message, Some(entry.time_ms));
+                    (row, shares)
+                });
+                self.pending = Some(Pending {
+                    entry,
+                    hash,
+                    pieces: Vec::new(),
+                });
             }
         }
         Ok(())
+    }
+
+    /// Write an entry that a later request record names.
+    fn write_carried(&mut self, pending: &Pending) -> io::Result<()> {
+        self.write_entry(&pending.entry, &pending.pieces)?;
+        // The journal doesn't index the first conversation group by its rows, so the first
+        // request must name a blob for it. After a marker that group is the marker's own rows
+        // and a user message that follows them; a reply there is found by its rows, which
+        // alone say when it was written.
+        if self.prefix_count == 0 && (!self.after_marker || pending.entry.role == Role::User) {
+            self.blob(pending)?;
+        }
+        if self.prefix_count == (self.format.line_limit - 4096) / 67 {
+            return Err(io::Error::other(
+                "Claude Code's translated request record exceeds the journal line limit",
+            ));
+        }
+        self.list.messages.push_hash(&pending.hash)?;
+        self.prefix_count += 1;
+        Ok(())
+    }
+
+    /// Write the request record over the entries written since the last one.
+    fn write_request(&mut self, at: u64) -> io::Result<()> {
+        if self.prefix_count != 0 {
+            Self::request(
+                &mut self.out,
+                self.id,
+                at,
+                &spool::Prefix(&self.list.messages),
+                &self.format,
+                self.list.detailed(),
+            )?;
+        }
+        self.prefix_count = 0;
+        self.list.messages.clear_hashes()
+    }
+
+    /// The row for `held`, user messages in a row. Claude Code makes one message of them
+    /// whenever it sends them, and changes the text between two of them when it does. So they
+    /// are written as the one message already, which it then sends as it is, and the row says
+    /// where each one ends. The reader of this file gives each its own number.
+    fn joined(&self, held: &[Pending]) -> Pending {
+        let mut entry = held[0].entry.clone();
+        entry.blocks = held
+            .iter()
+            .flat_map(|pending| pending.entry.blocks.iter().cloned())
+            .collect();
+        Pending {
+            hash: self.hosts.claude_message_hash(&entry.message()),
+            entry,
+            pieces: held
+                .iter()
+                .map(|pending| pending.entry.blocks.len())
+                .collect(),
+        }
+    }
+
+    /// Write the entries of a move after a border with the marker between them, and a request
+    /// record for each side: Claude Code sends only what follows its newest marker.
+    fn finish_placed(mut self) -> io::Result<Finished> {
+        let placed = self.list.place()?;
+        self.held.extend(self.pending.take());
+        let held = std::mem::take(&mut self.held);
+        let (tail_source, tail_role, tail_has_tools) = match held.last() {
+            Some(newest) => (
+                newest.entry.source.clone(),
+                Some(newest.entry.role),
+                newest.entry.has_tools(),
+            ),
+            None => (None, None, false),
+        };
+        let mut cut = None;
+        let mut settled = None;
+        if let Some((placed, through)) = placed {
+            let mut marker = None;
+            let mut from = 0;
+            for (at, pending) in held.iter().enumerate() {
+                let last = at + 1 == held.len();
+                let cut = placed.marker == Some(at);
+                let goes_on = !last
+                    && !cut
+                    && pending.entry.role == Role::User
+                    && held[at + 1].entry.role == Role::User;
+                if goes_on {
+                    continue;
+                }
+                if from == at {
+                    self.write_carried(pending)?;
+                } else {
+                    let joined = self.joined(&held[from..=at]);
+                    self.write_carried(&joined)?;
+                }
+                from = at + 1;
+                if !cut && !last {
+                    continue;
+                }
+                let time = pending.entry.time_ms;
+                self.write_request(time)?;
+                if cut {
+                    marker = Some(self.write_boundary(time, placed.checkpoint)?);
+                    self.after_marker = true;
+                }
+            }
+            cut = through;
+            settled = Some(Settled {
+                marker,
+                checkpoint: placed.checkpoint,
+                numbers: placed.numbers,
+                high: placed.high,
+            });
+        }
+        self.out.flush()?;
+        self.list
+            .messages
+            .finish(self.list.tag_floor, &self.list.newest)?;
+        Ok(Finished {
+            after_border: settled,
+            list: self.list,
+            cut,
+            tail_source,
+            tail_role,
+            tail_has_tools,
+        })
     }
 
     /// Keep, for each counted result tool-results entry `entry` (destination id `mid`)
@@ -277,6 +533,9 @@ impl<'a, W: Write> Transcript<'a, W> {
     }
 
     pub fn finish(mut self, numbers: super::Numbers) -> io::Result<Finished> {
+        if self.list.detailed() {
+            return self.finish_placed();
+        }
         let checkpoint = self.list.checkpoint(numbers);
         let mut tail_source = None;
         let mut tail_role = None;
@@ -290,14 +549,22 @@ impl<'a, W: Write> Transcript<'a, W> {
                     at,
                     &spool::Prefix(&self.list.messages),
                     &self.format,
+                    self.list.detailed(),
                 )?;
             }
             self.write_boundary(at, checkpoint)?;
-            self.write_entry(&pending.entry)?;
+            self.write_entry(&pending.entry, &[])?;
             // A user tail can share a physical row run with the marker records, so
             // its standalone body needn't have a matching conversation-row hash.
             self.blob(&pending)?;
-            Self::request(&mut self.out, self.id, at, &[pending.hash], &self.format)?;
+            Self::request(
+                &mut self.out,
+                self.id,
+                at,
+                &[pending.hash],
+                &self.format,
+                false,
+            )?;
             let newest = self
                 .list
                 .newest
@@ -330,6 +597,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             .messages
             .finish(self.list.tag_floor, &self.list.newest)?;
         Ok(Finished {
+            after_border: None,
             list: self.list,
             cut: self.cut,
             tail_source,
@@ -354,8 +622,12 @@ impl<'a, W: Write> Transcript<'a, W> {
     }
 
     fn blob(&mut self, pending: &Pending) -> io::Result<()> {
-        self.line(&json!({"type": "api-request-blob", "sessionId": self.id,
-            "hash": pending.hash, "message": pending.entry.message()}))
+        let mut row = json!({"type": "api-request-blob", "sessionId": self.id,
+            "hash": pending.hash, "message": pending.entry.message()});
+        if !pending.pieces.is_empty() {
+            row[MOVED_PIECES] = json!(pending.pieces);
+        }
+        self.line(&row)
     }
 
     fn request(
@@ -364,6 +636,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         at: u64,
         tail: &impl Serialize,
         format: &ClaudeJournalFormat,
+        moved_after_border: bool,
     ) -> io::Result<()> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -378,6 +651,10 @@ impl<'a, W: Write> Transcript<'a, W> {
             base: Option<Uuid>,
             keep: u8,
             tail: &'a T,
+            /// Tells the reader of this file that the move's list numbers these messages.
+            /// Claude Code puts an effort control among them, which must take no number.
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            moved_after_border: bool,
         }
         let row = Request {
             kind: "api-request",
@@ -389,17 +666,21 @@ impl<'a, W: Write> Transcript<'a, W> {
             base: None,
             keep: 0,
             tail,
+            moved_after_border,
         };
         bounded_json(&mut *out, &row, format.line_limit - 1)?;
         out.write_all(b"\n")
     }
 
-    fn write_entry(&mut self, entry: &Entry) -> io::Result<()> {
+    fn write_entry(&mut self, entry: &Entry, pieces: &[usize]) -> io::Result<()> {
         match entry.role {
             Role::User => {
                 let mut row = self.base("user", entry.time_ms);
                 row["promptId"] = json!(Uuid::new_v4());
                 row["message"] = entry.message();
+                if !pieces.is_empty() {
+                    row[MOVED_PIECES] = json!(pieces);
+                }
                 if entry.has_tools() {
                     row["sourceToolAssistantUUID"] = json!(self.tool_assistant);
                 }
@@ -430,7 +711,8 @@ impl<'a, W: Write> Transcript<'a, W> {
         }
     }
 
-    fn write_boundary(&mut self, time_ms: u64, checkpoint: u64) -> io::Result<()> {
+    /// Write a compaction marker, and answer its id.
+    fn write_boundary(&mut self, time_ms: u64, checkpoint: u64) -> io::Result<String> {
         let logical_parent = self.parent.take();
         let mut row = self.base("system", time_ms);
         row["subtype"] = json!("compact_boundary");
@@ -467,7 +749,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             }
             self.line(&row)?;
         }
-        Ok(())
+        Ok(id)
     }
 }
 

@@ -27,7 +27,7 @@ use cortexkit_role_agent_data::{
 };
 use rusqlite::Connection;
 use serde_json::Value;
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 // Its gate-edge hooks are reached from the runner's own code in a test-seams build.
 #[cfg(any(test, feature = "test-seams"))]
@@ -995,6 +995,17 @@ pub(super) fn durable_reason(
     conn: &Connection,
     session: &str,
 ) -> rusqlite::Result<(Option<BusyReason>, Option<String>)> {
+    durable_reason_beside(conn, session, &BTreeSet::new())
+}
+
+/// [`durable_reason`] without the sends `beside`, which the caller found in this same
+/// transaction to wait for a turn that the session doesn't start.
+pub(super) fn durable_reason_beside(
+    conn: &Connection,
+    session: &str,
+    beside: &BTreeSet<String>,
+) -> rusqlite::Result<(Option<BusyReason>, Option<String>)> {
+    let beside = serde_json::to_string(beside).expect("send ids are JSON");
     let (reason, run_id): (u8, Option<String>) = conn.query_row(
         &format!("WITH current_run AS (
             SELECT run_id FROM harness_runner_run WHERE session_ref=?1
@@ -1013,12 +1024,13 @@ pub(super) fn durable_reason(
               OR EXISTS(SELECT 1 FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending') THEN 1
             WHEN EXISTS(SELECT 1 FROM current_run) OR EXISTS(SELECT 1 FROM current_fork) THEN 2
             WHEN EXISTS(SELECT 1 FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted'
-               AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)) THEN 3
+               AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)
+               AND send_id NOT IN (SELECT value FROM json_each(?2))) THEN 3
             WHEN EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL) THEN 4
             ELSE 0 END, COALESCE((SELECT run_id FROM current_run), (SELECT run_id FROM current_fork))",
             live_call_run_open = super::store::records::live_call_run_open()
         ),
-        [session], |row| Ok((row.get(0)?, row.get(1)?)),
+        [session, &beside], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let reason = match reason {
         1 => Some(TOOL_BUSY),

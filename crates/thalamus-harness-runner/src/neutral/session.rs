@@ -620,6 +620,12 @@ pub struct Compaction {
 }
 
 impl Compaction {
+    /// The version of the view that the request behind the reply at `ordinal` was rendered
+    /// with, 0 for none. `None` when this process didn't answer that request's step.
+    pub(crate) fn request_view(&self, session_ref: &str, ordinal: u64) -> Option<u64> {
+        self.steps.of(session_ref).view_of(ordinal)
+    }
+
     pub fn new(store: CompactionStore) -> Self {
         Self {
             store,
@@ -986,17 +992,27 @@ impl Compaction {
             )
             .await
             .unwrap_or(false);
+        let sealed_history = self
+            .declares(
+                &facts.provider,
+                route,
+                cortexkit_role_compaction::COMPACTION_SEALED_HISTORY_PROVIDES,
+            )
+            .await
+            .unwrap_or(false);
         let omission_setup = self.omitted.token(session_ref);
         let omitted_parts = self.omitted.project(session_ref, entries);
         let named = Named::of(&omitted_parts);
         let newest = named.newest().cloned();
-        let (applied, statement_seq) = {
+        let (applied, sealed_through, statement_seq) = {
             let _guard = self.lock(session_ref).lock_owned().await;
-            let applied = self.read(session_ref)?.views.applied_name();
+            let views = &self.read(session_ref)?.views;
+            let applied = views.applied_name();
+            let sealed_through = views.sealed_through().filter(|_| sealed_history);
             let statement_seq = stamped
                 .then(|| self.next_statement_seq(session_ref))
                 .transpose()?;
-            (applied, statement_seq)
+            (applied, sealed_through, statement_seq)
         };
         let signed_floor = route
             .provides(cortexkit_role_compaction::COMPACTION_SIGNED_FLOOR_PROVIDES)
@@ -1013,6 +1029,9 @@ impl Compaction {
         let mut request =
             super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms);
         request = request.with_media_limits(facts.media.clone(), media_declared);
+        if let Some(through) = sealed_through {
+            request = request.with_sealed_through(through);
+        }
         if let Some(seq) = statement_seq {
             request = request.with_statement_order(generation.clone(), seq, true)?;
         }
@@ -1055,6 +1074,7 @@ impl Compaction {
             .expect("numbers unknown")
             .insert(session_ref.to_owned(), numbers_unknown);
         stored.setup.signed_floor = signed_floor;
+        stored.setup.sealed_history = sealed_history;
         stored.setup.notes_tokens = notes_declared.unwrap_or_else(|error| {
             tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
                 "the catalog couldn't say whether the provider takes separate note counts; they stay in the system count until the next Setup");
@@ -1160,6 +1180,12 @@ impl Compaction {
             {
                 return None;
             }
+            // The host holds nothing up to the border, so there is nothing to mark.
+            stored
+                .views
+                .window_at_border(through)
+                .is_none()
+                .then_some(())?;
             Some((
                 view.version,
                 through.clone(),
@@ -2088,6 +2114,9 @@ impl Compaction {
                 notice.conditions.statement_epoch = Some(epoch);
                 notice.conditions.statement_seq = Some(seq);
             }
+            if stored.setup.sealed_history {
+                notice.sealed_through = stored.views.sealed_through();
+            }
             (notice, wake)
         };
         let (notice, woke) = notice;
@@ -2808,6 +2837,21 @@ impl Compaction {
         Ok(self.read(session_ref)?.views.moved.clone())
     }
 
+    /// The compact form `session.entries` serves an entry in, for what the session's provider
+    /// declared at its last Setup, without the token counts, which only a page can carry.
+    pub fn compact_form(
+        &self,
+        session_ref: &str,
+    ) -> Result<impl Fn(&Entry) -> Entry + Send + Sync + 'static, String> {
+        let speaks_for = self.read(session_ref)?.setup.entry_speaks_for;
+        let host_parts = self.host_parts_declared(session_ref);
+        Ok(move |entry: &Entry| {
+            let entry = super::host_parts_as_declared(std::slice::from_ref(entry), host_parts);
+            let compact = cortexkit_role_compaction::read::Detail::Compact;
+            super::read::form(&entry[0], &compact, None, speaks_for)
+        })
+    }
+
     /// Where the session's window starts: a step reads only the entries after it.
     /// `None` reads the whole transcript.
     pub fn window_base(&self, session_ref: &str) -> Result<Option<WindowBase>, String> {
@@ -3027,6 +3071,28 @@ impl Compaction {
             .map_err(InstallRefusal::Store)
     }
 
+    /// Install the first view of a session moved here after a border
+    /// ([`super::views::Views::install_after_border`]).
+    pub async fn install_after_border(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        view: cortexkit_role_compaction::view::View,
+        entries: &[Entry],
+    ) -> Result<(), InstallRefusal> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref).map_err(InstallRefusal::Store)?;
+        Arc::make_mut(&mut stored.views).install_after_border(
+            view,
+            entries,
+            &facts.rules(),
+            facts.check_floor_for_view(&facts.rules()),
+        )?;
+        stored.promote_floor = facts.promoted_floor(&facts.rules());
+        self.save(session_ref, &mut stored)
+            .map_err(InstallRefusal::Store)
+    }
+
     /// Serve the provider's call on the session's `compaction-runner/v1` route.
     /// `entries` are the session's numbered entries on the active path: its whole
     /// transcript when `window` is `None`, else the window after `window`'s cut. A call
@@ -3049,22 +3115,20 @@ impl Compaction {
         let mut stored = self
             .load(session_ref)
             .map_err(|e| Refusal::new("internal", e, None))?;
-        let entries = super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
-        let entries =
-            super::host_frames_as_declared(entries, self.host_frames_declared(session_ref));
-        let entries = self.omitted.project(session_ref, &entries);
-        let Some(served) = super::serve::serve(
-            caller,
-            method,
-            request,
-            &entries,
-            window,
-            &facts.rules(),
-            facts.check_floor_for_view(&facts.rules()),
-            facts.unknown_through.as_deref(),
-            &mut stored,
-            Some(&self.counts.counting(&facts.model)),
-        )?
+        let Some(served) = self.with_read_entries(session_ref, entries, |entries| {
+            super::serve::serve(
+                caller,
+                method,
+                request,
+                entries,
+                window,
+                &facts.rules(),
+                facts.check_floor_for_view(&facts.rules()),
+                facts.unknown_through.as_deref(),
+                &mut stored,
+                Some(&self.counts.counting(&facts.model)),
+            )
+        })?
         else {
             return Ok(None);
         };
@@ -3092,6 +3156,42 @@ impl Compaction {
                 .map_err(|e| Refusal::new("internal", e, None))?;
         }
         Ok(Some(served.answer))
+    }
+
+    fn with_read_entries<T>(
+        &self,
+        session_ref: &str,
+        entries: &[Entry],
+        project: impl FnOnce(&[Entry]) -> T,
+    ) -> T {
+        let entries = super::host_parts_as_declared(entries, self.host_parts_declared(session_ref));
+        let entries =
+            super::host_frames_as_declared(entries, self.host_frames_declared(session_ref));
+        let entries = self.omitted.project(session_ref, &entries);
+        project(&entries)
+    }
+
+    /// Full `session.entries` projection of an already checked, indexed message. The
+    /// same declaration gates and token counts apply without loading the other messages
+    /// in the model's current request.
+    pub(crate) fn full_read_entry(
+        &self,
+        session_ref: &str,
+        entry: &Entry,
+        model: Option<&ModelRef>,
+    ) -> Result<Entry, String> {
+        let stored = self.load(session_ref)?;
+        let counting = model.map(|model| self.counts.counting(model));
+        Ok(
+            self.with_read_entries(session_ref, std::slice::from_ref(entry), |entries| {
+                super::read::form(
+                    &entries[0],
+                    &cortexkit_role_compaction::read::Detail::Full,
+                    counting.as_ref(),
+                    stored.setup.entry_speaks_for,
+                )
+            }),
+        )
     }
 }
 
@@ -3180,7 +3280,7 @@ pub fn is_withheld(error: &str) -> bool {
 /// are refused until the provider's next view applies.
 fn withheld(views: &super::views::Views) -> Option<&'static str> {
     if views.rendered().is_none() {
-        if views.moved.is_some() {
+        if views.moved.is_some() || views.border.is_some() {
             return Some(
                 "the session moved here from another host, and no compaction view of its history is applied",
             );

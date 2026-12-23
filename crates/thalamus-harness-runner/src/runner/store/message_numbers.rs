@@ -187,9 +187,16 @@ impl Tx<'_> {
     /// `None` when no row has one: the highest number a request of the line can have
     /// shown, whether or not that request asked the module.
     pub fn highest_given(&self) -> rusqlite::Result<Option<u64>> {
+        self.highest_given_from(0)
+    }
+
+    /// [`Self::highest_given`] over the messages from ordinal `first` on. It reads only
+    /// their rows: a switch whose closed messages stay in sealed files must not get slower
+    /// with their count.
+    pub(crate) fn highest_given_from(&self, first: u64) -> rusqlite::Result<Option<u64>> {
         let high: Option<i64> = self.tx.query_row(
-            "SELECT max(high) FROM harness_runner_message_numbers WHERE session_ref=?1",
-            params![self.session_ref],
+            "SELECT max(high) FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>=?2",
+            params![self.session_ref, sql_i64(first)?],
             |r| r.get(0),
         )?;
         Ok(high.map(|high| u64::try_from(high).unwrap_or(0)))
@@ -198,8 +205,9 @@ impl Tx<'_> {
     /// The highest part number given through the message at `ordinal` on the session's
     /// line, as the table says, or `None` when the table can't say. `mid` is that
     /// message's id when the caller knows it (the line's newest entry); without it, the
-    /// row's own id must be the one the lifetime index puts at `ordinal`. Ordinal 0 is
-    /// before the line's first message, where no number is given yet.
+    /// row's own id must be the one the lifetime index puts at `ordinal`. The ordinal
+    /// before the line's first message (0, or a border's) has no row: the numbers given
+    /// through it are the ones the line starts above.
     ///
     /// A message without numbered parts says nothing of the count, so the rows before
     /// it are read back to the newest one with a number, which must follow it with no
@@ -210,7 +218,10 @@ impl Tx<'_> {
         mid: Option<&str>,
     ) -> rusqlite::Result<Option<u64>> {
         if ordinal == 0 {
-            return self.numbering_floor().map(Some);
+            return Ok(Some(self.numbering_start()?.1));
+        }
+        if let Some(above) = self.numbers_resume_above(ordinal, mid)? {
+            return Ok(Some(above));
         }
         let row: Option<(String, Option<u64>)> = self
             .tx
@@ -221,7 +232,8 @@ impl Tx<'_> {
             )
             .optional()?;
         let Some((stored, high)) = row else {
-            return Ok(None);
+            let (before, floor) = self.numbering_start()?;
+            return Ok((ordinal == before).then_some(floor));
         };
         let names_it = match mid {
             Some(mid) => stored == mid,
@@ -247,7 +259,7 @@ impl Tx<'_> {
                 |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?)),
             )
             .optional()?
-            .map_or_else(|| self.numbering_floor().map(|floor| (0, floor)), Ok)?;
+            .map_or_else(|| self.numbering_start(), Ok)?;
         let held: u64 = self.tx.query_row(
             "SELECT COUNT(*) FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>?2 AND ordinal<=?3",
             params![self.session_ref, sql_i64(from)?, sql_i64(ordinal)?],
@@ -256,17 +268,51 @@ impl Tx<'_> {
         Ok((held == ordinal - from).then_some(through))
     }
 
-    fn numbering_floor(&self) -> rusqlite::Result<u64> {
+    /// The number the parts after the message at `ordinal` start above when it is still the
+    /// newest one a move brought after a border: it can be higher than that message's own
+    /// ([`crate::neutral::views::Views::resumes_above`]).
+    fn numbers_resume_above(
+        &self,
+        ordinal: u64,
+        mid: Option<&str>,
+    ) -> rusqlite::Result<Option<u64>> {
+        let above: Option<Option<u64>> = self
+            .tx
+            .prepare_cached(
+                "SELECT json_extract(c.views,'$.translated_seed.tag_floor')
+                 FROM runner_compaction_session c JOIN harness_runner_message_numbers n
+                   ON n.session_ref=c.session_ref AND n.ordinal=?2
+                 WHERE c.session_ref=?1 AND json_valid(c.views)
+                   AND json_type(c.views,'$.border')='object'
+                   AND json_extract(c.views,'$.translated_seed.tail_ordinal')=?2
+                   AND json_extract(c.views,'$.translated_seed.tail_mid')=n.mid
+                   AND (?3 IS NULL OR n.mid=?3)",
+            )?
+            .query_row(params![self.session_ref, sql_i64(ordinal)?, mid], |row| {
+                read_optional_u64(row, 0)
+            })
+            .optional()?;
+        Ok(above.flatten())
+    }
+
+    /// Where the session's numbering starts: the ordinal just before its first message, and
+    /// the highest part number given up to there. Both are 0 unless the chat was imported
+    /// or its closed messages are in sealed files.
+    fn numbering_start(&self) -> rusqlite::Result<(u64, u64)> {
         Ok(self
             .tx
             .prepare_cached(
-                "SELECT json_extract(views,'$.import_tag_floor') FROM runner_compaction_session
-                 WHERE session_ref=?1 AND json_valid(views)",
+                "SELECT json_extract(views,'$.border.ordinal'), json_extract(views,'$.import_tag_floor')
+                 FROM runner_compaction_session WHERE session_ref=?1 AND json_valid(views)",
             )?
-            .query_row([self.session_ref], |row| read_optional_u64(row, 0))
+            .query_row([self.session_ref], |row| {
+                Ok((
+                    read_optional_u64(row, 0)?.unwrap_or(0),
+                    read_optional_u64(row, 1)?.unwrap_or(0),
+                ))
+            })
             .optional()?
-            .flatten()
-            .unwrap_or(0))
+            .unwrap_or_default())
     }
 
     /// Store the numbers of message `mid`, taken in at `ordinal`: its `count` numbered

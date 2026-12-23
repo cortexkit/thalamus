@@ -275,6 +275,9 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Subscription, Refusal> {
+        if let Ok(reference) = binding.session_ref() {
+            self.check_left(&reference, ops::SESSION_SUBSCRIBE)?;
+        }
         self.admit_session(binding, ops::SESSION_SUBSCRIBE)?;
         if let Some(name) = params.as_object().and_then(|p| {
             p.keys()

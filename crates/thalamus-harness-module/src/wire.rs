@@ -1538,6 +1538,12 @@ async fn run_inner(
                     signal.clone(),
                 )?;
                 runner.set_carry_containment(carry_containment);
+                if config.closed_history.enabled {
+                    let keys = crate::archive_key::ArchiveKeys::new(resolver.clone());
+                    let files =
+                        crate::runner::closed::files::ClosedFiles::new(&root, Arc::new(keys));
+                    runner.set_closed_files(files.only(config.closed_history.sessions.clone()));
+                }
                 drain.set_runner(&runner);
                 observe(&runner, &serving);
                 #[cfg(any(unix, windows))]
@@ -2250,6 +2256,15 @@ fn reply(request: &Frame, ty: FrameType, value: serde_json::Value) -> Result<Fra
         serde_json::to_vec(&value)?,
     )?)
 }
+/// What a request for an operation that this module doesn't serve is told.
+fn unknown_method(request: &Frame) -> &'static str {
+    if request.body.len() <= MAX_REQUEST_BYTES {
+        "unknown management method"
+    } else {
+        "request exceeds 64 KiB"
+    }
+}
+
 fn error(request: &Frame, code: &str, message: &str) -> Result<Frame, Error> {
     reply(
         request,
@@ -3021,6 +3036,53 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
+                    // The move calls of a deployment that keeps sealed history. Only the runner
+                    // knows whether it does; without it the answer is the one for an operation
+                    // that this module doesn't know.
+                    if let Some(operation) = (!frame.header.flags.is_binary())
+                        .then(|| crate::runner::harness_move::calls::operation(&frame.body))
+                        .flatten()
+                    {
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let principal = binding.as_ref().and_then(|(principal, ..)| principal.clone());
+                        let move_binding = binding.as_ref().and_then(|(principal, _, stamp, identity)| {
+                            Some(crate::runner::Binding {
+                                principal: principal.clone(),
+                                identity: identity.clone()?,
+                                stamp: stamp.clone(),
+                                role_versions: None,
+                            })
+                        });
+                        let (runner, egress) = (serving.clone(), tx.clone());
+                        event_jobs.spawn(async move {
+                            let response = match served_once_started(runner).await {
+                                Ok((runner, _, _)) if !runner.serves_sealed_history() => {
+                                    error(&frame, "invalid_request", unknown_method(&frame))
+                                }
+                                Ok((runner, _, _)) => match crate::runner::harness_move::calls::serve(
+                                    &runner,
+                                    operation,
+                                    principal.as_ref(),
+                                    move_binding.as_ref(),
+                                    &frame.body,
+                                )
+                                .await
+                                {
+                                    Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
+                                    Err(refusal) => refusal_frame(&frame, &refusal),
+                                },
+                                Err(why) => error(&frame, "unavailable", &why),
+                            };
+                            if let Ok(response) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
                     if frame.body.len() <= MAX_REQUEST_BYTES
                         && crate::scenario_copy::is_copy(&frame.body)
                     {
@@ -3248,10 +3310,8 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             Err(error) => format!("malformed framed body: {error}"),
                             Ok(_) => "unknown management method".into(),
                         }
-                    } else if frame.body.len() <= MAX_REQUEST_BYTES {
-                        "unknown management method".into()
                     } else {
-                        "request exceeds 64 KiB".into()
+                        unknown_method(&frame).into()
                     };
                     send(tx, error(&frame, "invalid_request", &message)?).await?;
                 }

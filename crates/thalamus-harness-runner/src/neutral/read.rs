@@ -49,6 +49,23 @@ pub fn within_page_limits(mut request: ReadRequest) -> ReadRequest {
     request
 }
 
+pub(super) fn form(
+    entry: &Entry,
+    detail: &Detail,
+    counting: Option<&Counting<'_>>,
+    speaks_for: bool,
+) -> Entry {
+    let mut formed = match detail {
+        Detail::Full => entry.clone(),
+        Detail::Compact => super::compact(entry),
+    };
+    super::speaks_for_as_declared(&mut formed, speaks_for);
+    if let Some(counting) = counting {
+        counting.add(entry, &mut formed);
+    }
+    formed
+}
+
 /// Answer `request` from `entries`, the session's entries on the active path in
 /// transcript order, numbered. `applied_view` is the view the runner renders with now.
 /// With `counting`, the page's entries get their token counts, and a page carrying any
@@ -70,17 +87,7 @@ pub fn read(
     counting: Option<&Counting<'_>>,
     speaks_for: bool,
 ) -> ReadPage {
-    let form = |entry: &Entry| {
-        let mut formed = match request.detail {
-            Detail::Full => entry.clone(),
-            Detail::Compact => super::compact(entry),
-        };
-        super::speaks_for_as_declared(&mut formed, speaks_for);
-        if let Some(counting) = counting {
-            counting.add(entry, &mut formed);
-        }
-        formed
-    };
+    let form = |entry: &Entry| form(entry, &request.detail, counting, speaks_for);
     let mut head = Head::new();
     if let Some(entry) = entries.last() {
         head = head.with_newest(Cursor::new(

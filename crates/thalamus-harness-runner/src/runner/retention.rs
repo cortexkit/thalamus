@@ -374,6 +374,10 @@ impl Runner {
         if self.now() < deadline.wall_due(session_ref) {
             return None;
         }
+        // Its chat went on in another session and still reads the messages it wrote.
+        if self.is_left_and_kept(session_ref) {
+            return None;
+        }
         if !self
             .store
             .snapshot(session_ref, |tx| tx.deferred_interrupts())

@@ -1,7 +1,7 @@
 use super::{
-    invalid, source_ref, state, unavailable, Body, Files, Intent, Phase, Ready, Refusal, Runner,
-    SessionRecord, Value, ABORT, CLAUDE_CODE, FREEZE, INSTALL_VIEW, LIST_PAGE, OPENCODE2,
-    RESET_DESTINATION, TRANSLATE,
+    invalid, source_ref, state, unavailable, waiting::Waiting, Body, Files, Intent, Phase, Ready,
+    Refusal, Runner, SessionRecord, Value, ABORT, CLAUDE_CODE, FREEZE, INSTALL_VIEW, LIST_PAGE,
+    OPENCODE2, RESET_DESTINATION, TRANSLATE,
 };
 use crate::{
     moved_view,
@@ -66,6 +66,13 @@ fn forbidden() -> Refusal {
     )
 }
 
+/// The binding of a call that acts on one session.
+pub(super) fn admit_session_route(binding: Option<&Binding>) -> Result<&Binding, Refusal> {
+    binding
+        .filter(|binding| !binding.identity.session.is_empty())
+        .ok_or_else(open_move_route)
+}
+
 fn open_move_route() -> Refusal {
     Refusal::transient("open the old chat's session route and retry")
 }
@@ -113,6 +120,10 @@ pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<
     };
     let reference = binding.session_ref()?;
     let Body { method, mut params } = serde_json::from_slice(bytes).map_err(invalid)?;
+    if let Some(answer) = super::calls::with_move_id(runner, &binding, &method, &params).await {
+        return answer;
+    }
+    runner.check_left(&reference, &method)?;
     match method.as_str() {
         FREEZE | ABORT => {
             let _: Empty = serde_json::from_value(params).map_err(invalid)?;
@@ -292,6 +303,24 @@ impl Runner {
         reference: &str,
         binding: &Binding,
     ) -> Result<Value, Refusal> {
+        self.hold_harness_source(reference, binding, Waiting::Holds, false, |_, _, _| Ok(()))
+            .await
+            .map(freeze_reply)
+    }
+
+    /// Close the source to new messages, and answer what still keeps it from being idle.
+    /// `packaged` says that the move can carry the messages in a package, so that a chat on any
+    /// harness can go; without one, only two harnesses' own messages can be read.
+    /// `record` runs in the write that takes the hold or finds it, with the hold's cut and
+    /// whether it is new.
+    pub(super) async fn hold_harness_source(
+        &self,
+        reference: &str,
+        binding: &Binding,
+        waiting: Waiting,
+        packaged: bool,
+        record: impl FnOnce(&rusqlite::Connection, &str, bool) -> rusqlite::Result<()>,
+    ) -> Result<Option<Value>, Refusal> {
         source_ref(reference)?;
         self.move_root()?;
         let _source = self.send_gate(reference).await;
@@ -305,10 +334,11 @@ impl Runner {
                     let Some(cut) = state::hold_at_source(tx.tx, reference)? else {
                         return Ok(None);
                     };
-                    self.freeze_blocker(tx.tx, reference, Some(&cut)).map(Some)
+                    self.freeze_blocker(tx.tx, reference, Some(&cut), waiting)
+                        .map(Some)
                 })?
                 .ok_or_else(|| Refusal::from(frozen))?;
-            return Ok(freeze_reply(blocker));
+            return Ok(blocker);
         }
         let (blocker, reservation) = self
             .store
@@ -322,7 +352,7 @@ impl Runner {
                         None,
                     )));
                 };
-                if !matches!(session.harness.as_str(), CLAUDE_CODE | OPENCODE2) {
+                if !packaged && !matches!(session.harness.as_str(), CLAUDE_CODE | OPENCODE2) {
                     return Ok(Err(super::unsupported(
                         "only OpenCode 2 and Claude Code heads can be moved",
                     )));
@@ -343,17 +373,18 @@ impl Runner {
                     )?;
                     (cut, Some(reservation))
                 };
+                record(tx.tx, &cut, reservation.is_some())?;
                 if cuts.gate.blocked(reference, Some(&cut)).is_none() {
                     withdraw_unused_status(tx, binding, &session)?;
                 }
-                let blocker = self.freeze_blocker(tx.tx, reference, Some(&cut))?;
+                let blocker = self.freeze_blocker(tx.tx, reference, Some(&cut), waiting)?;
                 Ok(Ok((blocker, reservation)))
             })
             .map_err(unavailable)??;
         if let Some(reservation) = reservation {
             reservation.committed();
         }
-        Ok(freeze_reply(blocker))
+        Ok(blocker)
     }
 
     async fn harness_move_list_page(
@@ -473,35 +504,56 @@ impl Runner {
                         "session_id_new does not name this translation's destination",
                     )));
                 }
-                if let Some(installed) = state::installed_view(tx, &intent.cut_id())? {
-                    return Ok(if installed == receipt {
-                        Ok(json!({"installed": true}))
-                    } else {
-                        Err(defect("a different moved view is already installed"))
-                    });
-                }
-                let Some(ready) = ready.filter(|_| matches!(phase, Phase::Pending)) else {
-                    return Ok(Err(defect("the translation is not pending")));
-                };
-                let cut = crate::neutral::views::cut_through(&waiting.view)
-                    .expect("moved view has a cut");
-                if waiting.tag_checkpoint < ready.tag_floor
-                    || (cut != &ready.cut && cut != &ready.tail.mid)
-                {
+                if intent.border.is_some() {
                     return Ok(Err(defect(
-                        "the moved view must cover the recorded cut and checkpoint",
+                        "the new session takes its first view on its own route",
                     )));
                 }
-                match crate::runner_snapshot::stage_moved_view(tx, &intent.destination, waiting) {
-                    Ok(()) => (),
-                    Err(crate::runner_snapshot::Error::Sql(error)) => return Err(error),
-                    Err(error) => return Ok(Err(defect(error))),
-                }
-                state::install_view(tx, &intent.cut_id(), &receipt)?;
-                Ok(Ok(json!({"installed": true})))
+                let placed = place_view(tx, &intent, phase, ready, waiting, &receipt)?;
+                Ok(placed.map(|()| json!({"installed": true})).map_err(defect))
             })
             .map_err(|error| Refusal::transient(&error.to_string()))?
     }
+}
+
+/// Put a move's first view on its staged destination, once. The same view again changes
+/// nothing. The caller has checked the view of a move after a border; any other has to cut
+/// where the translation did or at its last message. The error says what is wrong.
+pub(super) fn place_view(
+    tx: &rusqlite::Transaction<'_>,
+    intent: &Intent,
+    phase: Phase,
+    ready: Option<Ready>,
+    waiting: moved_view::Waiting,
+    receipt: &Value,
+) -> rusqlite::Result<Result<(), String>> {
+    if let Some(installed) = state::installed_view(tx, &intent.cut_id())? {
+        return Ok(if installed == *receipt {
+            Ok(())
+        } else {
+            Err("a different moved view is already installed".into())
+        });
+    }
+    let Some(ready) = ready.filter(|_| matches!(phase, Phase::Pending)) else {
+        return Ok(Err("the translation is not pending".into()));
+    };
+    let cut = crate::neutral::views::cut_through(&waiting.view)
+        .expect("a checked moved view has a cut")
+        .as_str();
+    if intent.border.is_none()
+        && (waiting.tag_checkpoint < ready.tag_floor || (cut != ready.cut && cut != ready.tail.mid))
+    {
+        return Ok(Err(
+            "the moved view must cover the recorded cut and checkpoint".into(),
+        ));
+    }
+    match crate::runner_snapshot::stage_moved_view(tx, &intent.destination, waiting) {
+        Ok(()) => (),
+        Err(crate::runner_snapshot::Error::Sql(error)) => return Err(error),
+        Err(error) => return Ok(Err(error.to_string())),
+    }
+    state::install_view(tx, &intent.cut_id(), receipt)?;
+    Ok(Ok(()))
 }
 
 fn read_page(mut file: impl Read + Seek, page: ListPage, total: u64) -> Result<Value, Refusal> {

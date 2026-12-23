@@ -51,6 +51,34 @@ Code to Antigravity. Its `exports` and `imports` lists are empty, because no mov
 goes through another runner's package. Agent Coordination offers a destination harness
 only when the pair is listed.
 
+While the deployment keeps sealed history (`closed_history.enabled`), the description
+also carries `sealed_history: {store: "thalamus-harness", reads: ["thalamus-harness"]}`
+with its group, and lists `harness_move.freeze`, `harness_move.export`,
+`harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
+`harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
+`sealed_history.release_part` and `session.install_view`. They serve the pairs in `within`,
+and also Antigravity to OpenCode 2 or Claude Code and Pi to all three, which `within` doesn't
+list yet;
+see [the module surface](module-surface.md#moves-that-leave-sealed-messages-behind).
+
+A freeze with a `move_id` answers `idle: true` once nothing runs any more. An accepted send
+whose delivery list has no `idle_start` doesn't keep the chat from it (llm-runner §9.29.3,
+`waiting_sends`): such a send only rides on a turn that something else starts. It is counted
+in `queued`.
+
+- From `idle: true` on it stays `pending`, and it isn't handed to the harness, also not on a
+  turn that the harness starts by itself. A `session.promote` of it is refused
+  `session_moving`. `session.send_status` and `session.retract` answer as before; from
+  `harness_move.import` on, a retract is refused `session_moving` until an abort.
+- After `harness_move.abort` it waits on for the next turn. An expiry ends it as usual.
+- When the destination starts, the write that marks the chat as left ends it `not_delivered`
+  with reason `session_moved`, or `expired` if its expiry has passed. The sender gets the
+  notice, and `session.send_status` on the left session keeps that answer.
+
+A send that lists `idle_start` holds the chat while it is queued. So does one whose handover
+to the harness has begun, until its outcome is known, and one that a `session.promote`
+moved into a turn. A freeze without a `move_id` waits for every queued send.
+
 Antigravity sessions declare much less. Their ops are `role.describe`,
 `session.baseline`, `session.send`, `session.send_status`, `send.status`,
 `session.read`, `session.plan_view`, `session.history`, `session.head`,

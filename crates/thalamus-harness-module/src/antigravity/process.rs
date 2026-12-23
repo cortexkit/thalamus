@@ -283,7 +283,7 @@ pub(super) struct Process {
 
 impl Process {
     /// For tests that end the agent from outside.
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn outside(&self) -> identity::OwnedProcess {
         self.child.process()
     }

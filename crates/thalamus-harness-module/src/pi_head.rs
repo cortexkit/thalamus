@@ -297,6 +297,7 @@ impl crate::runner::pi_attach::PiAttachment for PiHeadHost {
     }
 }
 
+pub mod active_rows;
 pub(crate) mod attachments;
 pub mod core_plan;
 mod export;

@@ -41,6 +41,14 @@ impl HarnessContent for ClaudeCodeJournal {
             .transcript_rows_bounded(true, mids, max_bytes)
             .map_err(|error| error.to_string())
     }
+    fn transcript(&self) -> Result<Vec<Value>, String> {
+        let mut journal = self.journal.lock().map_err(|_| "journal mutex poisoned")?;
+        journal.refresh().map_err(|error| error.to_string())?;
+        journal
+            .transcript(true, None)
+            .map(Option::unwrap_or_default)
+            .map_err(|error| error.to_string())
+    }
     fn entry_facts(
         &self,
         mids: &[&str],
