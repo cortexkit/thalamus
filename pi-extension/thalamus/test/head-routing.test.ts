@@ -137,6 +137,15 @@ test("continuation_and_reports_forward_request_evidence_and_omit_malformed_field
   assert.deepEqual(r.requests[4].payload, { op: "report", sequence: 2, report: served });
 });
 
+test("a_refusal_names_the_limit_that_is_used_up_and_a_malformed_name_is_left_out", async () => {
+  const refused = { code: "account_limit_exhausted", routing_code: "account_pool_exhausted" };
+  for (const [limit_window, told] of [["credit", { limit_window: "credit" }], ["Used up!", {}], [7, {}]] as const) {
+    rig(() => ({ choice: null, refused: { ...refused, limit_window } }));
+    assert.deepEqual(await routing("attached")!.accountFor({ provider: "openai-platform", modelId: "m", refusals: true }),
+      { refused: { ...refused, ...told } });
+  }
+});
+
 test("an_attached_head_relays_a_backoff_report_verbatim", () => {
   const r = rig(() => ({}));
   const report = { kind: "transient_backoff", account_id: "a", credential_id: "c", retry_at_ms: 1_900_000_000_000, provider_code: "TryAgain" };

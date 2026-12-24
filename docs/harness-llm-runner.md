@@ -1123,7 +1123,8 @@ there is one, and otherwise places the note according to the provider's message-
   429 (`five_hour`, `seven_day` or `credit`), or an OpenCode Go limit that OpenCode 2
   reports with Console's `limitName` (`5 hour`, `weekly` or `monthly`, as `five_hour`,
   `seven_day` or `monthly`). Absent means the window is unknown. Routing's window on a
-  refusal that maps to another code stays out of the run error. An event synthesized from
+  refusal that maps to another code stays out of the run error. An auth plugin that asked
+  to be told of refusals gets the same `limit_window` in its `refused` answer. An event synthesized from
   those sources has one fixed sentence per code. An OpenCode Go limit error that no
   routing or account report replaces instead keeps the host's message, any HTTP status it
   supplied, and class `provider_unavailable`; its provider code is

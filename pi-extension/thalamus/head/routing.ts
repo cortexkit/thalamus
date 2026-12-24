@@ -118,8 +118,10 @@ function valid(choice: RoutingChoice | null | undefined): choice is RoutingChoic
 // Routing's refusal of an account request, for a plugin that asked with `refusals: true`.
 // `code` is one of the runner contract's three account codes; `routing_code` is routing's
 // own code and reason; the times say when to ask again and when the account's limit resets.
+// `limit_window` names the limit that is used up (`five_hour`, `seven_day`, or `credit` for
+// an API key's balance), when routing named one.
 export type RoutingRefusal = {
-  refused: { code: string; routing_code?: string; reason?: string; retry_after_secs?: number; resets_at_ms?: number };
+  refused: { code: string; routing_code?: string; reason?: string; retry_after_secs?: number; resets_at_ms?: number; limit_window?: string };
 };
 const REFUSAL_CODES = ["account_limit_exhausted", "account_selection_refused", "account_selection_final", "concurrency_full"];
 
@@ -128,7 +130,7 @@ const REFUSAL_CODES = ["account_limit_exhausted", "account_selection_refused", "
 // (routing's capacity cap is full) always carries `resets_at_ms`, when to ask again.
 function refusal(refused: unknown): RoutingRefusal | null {
   if (typeof refused !== "object" || refused === null) return null;
-  const { code, routing_code, reason, retry_after_secs, resets_at_ms } = refused as Record<string, unknown>;
+  const { code, routing_code, reason, retry_after_secs, resets_at_ms, limit_window } = refused as Record<string, unknown>;
   if (typeof code !== "string" || !REFUSAL_CODES.includes(code)) return null;
   const told: RoutingRefusal["refused"] = { code };
   if (typeof routing_code === "string") told.routing_code = routing_code;
@@ -139,6 +141,7 @@ function refusal(refused: unknown): RoutingRefusal | null {
   if (typeof resets_at_ms === "number" && Number.isSafeInteger(resets_at_ms) && resets_at_ms >= 0) {
     told.resets_at_ms = resets_at_ms;
   }
+  if (typeof limit_window === "string" && /^[a-z0-9._-]{1,64}$/.test(limit_window)) told.limit_window = limit_window;
   return { refused: told };
 }
 

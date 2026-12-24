@@ -1002,7 +1002,9 @@ impl Selection {
 
     /// Routing's refusal of the request, for an auth plugin that asked to be told of one
     /// (the shared `askRouting` helper's `refusals: true`): `{code, routing_code,
-    /// reason?, retry_after_secs?, resets_at_ms?}`. Only a plugin that waits for capacity
+    /// reason?, retry_after_secs?, resets_at_ms?, limit_window?}`. The window names the limit
+    /// that is used up, as the run error does, so that a plugin can say "the balance of this
+    /// API key" and not just that there is no account. Only a plugin that waits for capacity
     /// gets a capacity wait code. Older plugins must see a refusal they recognize so they
     /// withhold the request. A named reset replaces the seconds in the plugin's answer.
     ///
@@ -1050,6 +1052,11 @@ impl Selection {
             json!({"code": self.provider_code(code, waits_for_capacity), "routing_code": code});
         if let Some(reason) = &self.refusal_reason {
             refused["reason"] = json!(reason);
+        }
+        if refused["code"] == cortexkit_role_llm_runner::errors::ACCOUNT_LIMIT_EXHAUSTED {
+            if let Some(window) = &self.limit_window {
+                refused["limit_window"] = json!(window);
+            }
         }
         // Routing's `reset_at_ms` is its time to ask again, and a `retry_after_s` beside it
         // is only a hint that can be later. A plugin turns these into one Retry-After and

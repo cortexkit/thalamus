@@ -121,6 +121,15 @@ test("a continuation and its reports forward request evidence and omit malformed
   assert.deepEqual(bodies[4], { session_id: "ses_a", op: "report", sequence: 2, report: served });
 });
 
+test("a refusal names the limit that is used up, and a malformed name is left out", async () => {
+  const refused = { code: "account_limit_exhausted", routing_code: "account_pool_exhausted" };
+  for (const [limit_window, told] of [["credit", { limit_window: "credit" }], ["Used up!", {}], [7, {}]] as const) {
+    installRouting(fake<ModuleCall>(async () => ({ choice: null, refused: { ...refused, limit_window } })));
+    assert.deepEqual(await handleFor("ses_a").accountFor({ provider: "openai-platform", modelId: "m", refusals: true }),
+      { refused: { ...refused, ...told } });
+  }
+});
+
 test("a transient backoff report is passed through verbatim", () => {
   const calls: Recorded[] = [];
   installRouting(fake<ModuleCall>(async (path: string, body: Record<string, unknown>) => {

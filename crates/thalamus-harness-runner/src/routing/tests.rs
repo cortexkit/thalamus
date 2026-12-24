@@ -4837,6 +4837,38 @@ fn refusal_timing_reads_each_spelling_into_its_own_member() {
     assert_eq!(refusal_timing(&json!({}), 100), (None, None));
 }
 
+/// The refusal that a sign-in plugin gets names the limit that is used up, as the run error
+/// does. A refusal for another reason names none.
+#[tokio::test]
+async fn a_plugins_refusal_names_the_limit_that_is_used_up() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    for (code, detail, told) in [
+        (
+            "account_pool_exhausted",
+            json!({"limit_window": "credit"}),
+            json!({"code": "account_limit_exhausted", "routing_code": "account_pool_exhausted",
+                "limit_window": "credit"}),
+        ),
+        (
+            "account_pool_exhausted",
+            json!({}),
+            json!({"code": "account_limit_exhausted", "routing_code": "account_pool_exhausted"}),
+        ),
+        (
+            "auth_required",
+            json!({"limit_window": "credit"}),
+            json!({"code": "account_selection_final", "routing_code": "auth_required"}),
+        ),
+    ] {
+        *fake.answer.lock().unwrap() = Err(json!({"code": code, "detail": detail}));
+        let selection = relay
+            .select("s", "r", "openai-platform", "m", None, None, None, || 100)
+            .await;
+        assert_eq!(selection.refusal(true), Some(told), "{code}");
+    }
+}
+
 /// What the relay keeps of a run's account answers, and when it builds a run's error from
 /// one: a refusal or an unreachable router only when the request was withheld; a usage
 /// limit always. A later account chosen, a `served` report for the session (even one that
