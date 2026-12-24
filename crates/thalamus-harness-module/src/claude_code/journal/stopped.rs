@@ -197,9 +197,15 @@ impl Journal {
         }))
     }
 
-    /// The file holds a marker row that belongs to the newest turn.
-    pub(crate) fn stop_is_written(&self) -> bool {
-        self.newest_stop(|_| true).is_some()
+    /// The file holds the marker row of the turn that ended last. While the next turn already
+    /// runs (`next_runs`), its first request may carry that row.
+    pub(crate) fn stop_is_written(&self, next_runs: bool) -> bool {
+        let requests = self.index.request_count();
+        let carried = || {
+            let mut rows = self.stops.rows.values();
+            rows.any(|row| row.requests + 1 == requests)
+        };
+        self.newest_stop(|_| true).is_some() || (next_runs && carried())
     }
 
     /// Whether Claude Code wrote answer `mid` without the reason it ended for: it was stopped

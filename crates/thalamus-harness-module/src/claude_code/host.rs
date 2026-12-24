@@ -2125,7 +2125,7 @@ impl ClaudeCodeHost {
         // expected while a running turn's next request already carries all earlier ones.
         let pass = Pass {
             busy,
-            stop_written: journal.stop_is_written(),
+            stop_written: journal.stop_is_written(busy),
             taken: journal.latest_answered() == with_reply,
         };
         let restart_exclusions = journal.restart_exclusions();

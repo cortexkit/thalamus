@@ -697,11 +697,12 @@ fn stop_noted() -> Pass {
     }
 }
 
-/// A pass begun while a turn ran that took in every answer when `taken`.
+/// A pass begun while a turn ran that took in every answer, and the row of a stop, when
+/// `taken`.
 fn running(taken: bool) -> Pass {
     Pass {
         busy: true,
-        stop_written: false,
+        stop_written: taken,
         taken,
     }
 }

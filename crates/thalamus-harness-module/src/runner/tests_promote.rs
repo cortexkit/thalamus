@@ -722,7 +722,7 @@ async fn pi_promotion_and_later_native_turn_in_one_batch_have_separate_runs() {
                 .lineage;
             Ok((
                 tx.entry_index_by_mid(lineage, &mid)?.unwrap(),
-                tx.entry_index_by_mid(lineage, PI_ABORTED_ENTRY)?.unwrap(),
+                tx.entry_index_by_mid(lineage, PI_ABORTED_ENTRY)?,
                 tx.entry_index_by_mid(lineage, "final")?.unwrap(),
                 tx.mid_owner(&mid)?.unwrap(),
                 tx.run_state::<RunRecord>(&successor)?.unwrap(),
@@ -735,7 +735,10 @@ async fn pi_promotion_and_later_native_turn_in_one_batch_have_separate_runs() {
         "Pi's final reply must belong to the successor; the original is {original}; binding after stale observation: {owner_after_stale:?}"
     );
     assert_eq!(prompt.run_id.as_deref(), original.as_str());
-    assert_eq!(aborted.run_id.as_deref(), original.as_str());
+    assert!(
+        aborted.is_none(),
+        "what a stop left unfinished is no message"
+    );
     assert_eq!(
         owner_after_stale.unwrap().0,
         successor,

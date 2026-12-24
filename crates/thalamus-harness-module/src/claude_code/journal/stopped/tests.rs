@@ -158,7 +158,7 @@ fn an_answer_stopped_half_way_and_the_sentence_about_it_are_no_messages() {
             reply: Some("msg_2".into())
         })
     );
-    assert!(live.stop_is_written());
+    assert!(live.stop_is_written(false));
     assert!(live.leave_out(["msg_2".to_owned(), "m2".to_owned()]));
     assert_eq!(live.undecided_stop().unwrap(), None);
     assert_eq!(ids(&live), before);
@@ -179,9 +179,13 @@ fn an_answer_stopped_half_way_and_the_sentence_about_it_are_no_messages() {
         (&vec![1], &vec![])
     );
 
+    assert!(live.stop_is_written(true));
     file.request(3, &[half, whole]);
     live.refresh().unwrap();
     assert_eq!(texts(&live), ["first", "one", "second", "third"]);
+    // The next turn carries the row now. The end of its own stop would still need one.
+    assert!(live.stop_is_written(true));
+    assert!(!live.stop_is_written(false));
     file.answer("msg_3", text("three"), Some("end_turn"));
     file.user("u4", json!("fourth"));
     file.request(
