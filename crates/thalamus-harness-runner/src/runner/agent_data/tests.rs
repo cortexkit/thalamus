@@ -1454,17 +1454,29 @@ async fn describe_leaves_out_every_ref_kind_whose_host_is_not_enabled_here() {
     assert_eq!(reply["formats"], json!({"writes": {}, "reads": []}));
 }
 
+/// Entorhinal asks this module before each move, also of an agent whose chat isn't here. A
+/// harness that isn't installed must not stop the others.
 #[tokio::test]
-async fn describe_is_unavailable_while_the_opencode_version_is_unknown() {
+async fn describe_leaves_out_a_harness_whose_version_is_unknown_and_names_the_others() {
+    use crate::agent_data::receive::Kind;
     let f = fixture();
     let opencode = OpenCodeVersions::new(Err(()));
-    describe_with(&f, Some(opencode.clone()), &[]);
+    describe_with(&f, Some(opencode.clone()), &[Kind::ClaudeCode]);
     for probes in [1, 2] {
-        let refused = describe(&f).await.unwrap_err();
-        assert_eq!(refused.code, RefusalCode::Unavailable);
-        // A failed probe is not remembered, so Entorhinal's retry asks again.
+        let reply = describe(&f).await.unwrap();
+        assert_eq!(reply["ref_kinds"], json!(["claude-code-session"]));
+        assert_eq!(
+            reply["formats"]["writes"],
+            json!({"claude-code-session": "claude-code/2.1.335/1"})
+        );
+        // A failed probe is not remembered, so a program installed since is named.
         assert_eq!(opencode.probes(), probes);
     }
+    let nothing = fixture();
+    describe_with(&nothing, Some(OpenCodeVersions::new(Err(()))), &[]);
+    let reply = describe(&nothing).await.unwrap();
+    assert_eq!(reply["ref_kinds"], json!([]));
+    assert_eq!(reply["formats"], json!({"writes": {}, "reads": []}));
 }
 
 #[tokio::test]

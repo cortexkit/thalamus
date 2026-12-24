@@ -1405,22 +1405,30 @@ fn release(version: &str) -> Option<Vec<u64>> {
 /// executable, or the configured Pi or Claude Code executable if that release supports
 /// moves, or the Antigravity a chat would be started with now. `reads` holds what each of
 /// them reads ([`read_formats`]).
-pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, ErrorBody> {
+///
+/// A harness that names no version, because it isn't installed or can't start, is left out.
+/// Entorhinal asks this module before every move, also of an agent on another runner, and a
+/// refusal here would stop them all.
+pub(crate) async fn formats(receiver: Option<&Receiver>) -> Formats {
     let mut versions = Vec::new();
+    let mut take = |kind: Kind, version: Result<Option<String>, ErrorBody>| match version {
+        Ok(version) => versions.extend(version.map(|version| (kind, version))),
+        Err(error) => tracing::info!(
+            harness = kind.harness(),
+            reason = %error.message,
+            "chats of this harness can't move here now: its version isn't known"
+        ),
+    };
     if let Some(receiver) = receiver {
-        if let Some(version) = receiver.opencode_version().await? {
-            versions.push((Kind::OpenCode, version));
-        }
+        take(Kind::OpenCode, receiver.opencode_version().await);
         if let Some(pi) = &receiver.pi {
-            versions.push((Kind::Pi, pi.version().await?));
+            take(Kind::Pi, pi.version().await.map(Some));
         }
         if let Some(claude) = &receiver.claude_code {
-            versions.push((Kind::ClaudeCode, claude.version().await?));
+            take(Kind::ClaudeCode, claude.version().await.map(Some));
         }
         if let Some(chats) = &receiver.chats {
-            if let Some(version) = chats.installed().await? {
-                versions.push((Kind::Antigravity, version));
-            }
+            take(Kind::Antigravity, chats.installed().await);
         }
     }
     // In the order of `writes`, so each kind's formats stand together.
@@ -1435,7 +1443,7 @@ pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, Erro
             Some((kind.ref_kind().to_owned(), write_format(kind, &version)?))
         })
         .collect();
-    Ok(Formats::new(writes, reads))
+    Formats::new(writes, reads)
 }
 
 /// Refuse a cut whose `format` this computer can't read with the host version it runs

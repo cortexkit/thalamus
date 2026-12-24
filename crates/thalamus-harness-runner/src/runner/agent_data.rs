@@ -329,7 +329,7 @@ impl Runner {
         let cuts = &self.store.cuts;
         match &request {
             Request::Describe(_) => {
-                let formats = data::receive::formats(self.move_receiver.get()).await?;
+                let formats = data::receive::formats(self.move_receiver.get()).await;
                 return Ok(data::value(data::describe(formats)));
             }
             Request::Busy(req) => return self.move_busy(&req.refs),
