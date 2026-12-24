@@ -265,9 +265,18 @@ async fn the_last_request_counts_only_under_the_view_that_applies() {
             .last_request_under_applied(&reference)
             .unwrap()
     };
-    let step = || {
-        f.runner
+    // Plans a request and says that it went out, and which view it went out under.
+    let request = async || {
+        let plan = f
+            .runner
             .compaction_step(&reference, "unchanged", None, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let compaction = f.runner.compaction().unwrap();
+        let sent = compaction.sessions.rendered(&reference, 1, None, None);
+        sent.await.unwrap();
+        plan.view_version
     };
     let set_view = async |version: u64| {
         let view = View::seal(version, Vec::new());
@@ -277,11 +286,11 @@ async fn the_last_request_counts_only_under_the_view_that_applies() {
             .unwrap();
         assert_eq!(answer["answer"], "accepted", "{answer}");
     };
-    step().await.unwrap().unwrap();
+    request().await;
     assert!(!counts(), "no view applies");
     set_view(1).await;
     assert!(!counts(), "the first view waits");
-    assert_eq!(step().await.unwrap().unwrap().view_version, Some(1));
+    assert_eq!(request().await, Some(1));
     assert!(counts());
     set_view(2).await;
     assert!(!counts(), "the second view waits");
@@ -293,7 +302,7 @@ async fn the_last_request_counts_only_under_the_view_that_applies() {
     views.applied = views.pending.take();
     store.put(&reference, &stored).unwrap();
     assert!(!counts(), "the last request had the first view");
-    assert_eq!(step().await.unwrap().unwrap().view_version, Some(2));
+    assert_eq!(request().await, Some(2));
     assert!(counts());
 }
 

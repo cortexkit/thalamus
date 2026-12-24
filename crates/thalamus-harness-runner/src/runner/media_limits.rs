@@ -1080,15 +1080,17 @@ mod tests {
     /// The items left out of a chat of images with these longest sides, whose last
     /// `unanswered` the model hasn't seen.
     fn left_out(edges: &[u64], unanswered: usize, more: Value) -> Vec<usize> {
-        let over = json!({"limit": "long_edge_above", "value": 3000,
-            "actual": edges.iter().max()});
-        let mut media_over = vec![over];
-        media_over.extend(more.as_array().unwrap().clone());
+        let mut media_over = more.as_array().unwrap().clone();
+        let widest = edges.iter().max().unwrap();
+        if *widest > 3000 {
+            media_over.push(json!({"limit": "long_edge_above", "value": 3000,
+                "actual": widest}));
+        }
         let inventory: Vec<Value> = (0..edges.len())
             .map(|at| json!({"mid": at.to_string(), "part": "media:0", "wire_bytes": 1000}))
             .collect();
         let ask = Ask::parse(&json!({"ask": REASON, "phase": "fallback",
-            "request_bytes": 9000, "media_over": media_over, "inventory": inventory}))
+            "request_bytes": 200_000, "media_over": media_over, "inventory": inventory}))
         .unwrap();
         let candidates = ask.inventory.iter().zip(edges).enumerate();
         let candidates = candidates.map(|(at, (item, edge))| Candidate {
@@ -1152,13 +1154,13 @@ mod tests {
         for (items, gone) in [(101, 25), (125, 25), (126, 50)] {
             assert_eq!(small(items, "count", 100, items), gone, "{items}");
         }
-        // 9,000 bytes are 1,000 too many, a quarter of 8,000 is 2,000. A step that isn't
+        // 200,000 bytes are 1,000 too many, a quarter of the limit is 49,750. A step that isn't
         // complete is fine once the newest image, which must stay, is the only one left.
         let note = json!({"type": "text", "text": render_media_note(
             "image/png", 75, &[0; 32], MediaNoteReason::RequestCap)});
         let saved = 1000 - note.to_string().len() as u64;
-        let gone = small(40, "request_bytes", 8000, 9000) as u64;
-        assert_eq!(gone, 2000_u64.div_ceil(saved));
-        assert_eq!(small(3, "request_bytes", 8000, 9000), 2);
+        let gone = small(101, "request_bytes", 199_000, 200_000) as u64;
+        assert_eq!(gone, 49_750_u64.div_ceil(saved));
+        assert_eq!(small(3, "request_bytes", 199_000, 200_000), 2);
     }
 }
