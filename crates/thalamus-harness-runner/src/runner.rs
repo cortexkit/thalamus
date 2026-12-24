@@ -125,6 +125,7 @@ pub mod step_events;
 pub mod test_queue;
 pub use step_events::causes::Facts as StepCauseFacts;
 mod step_transform;
+pub use step_transform::pre_tool;
 pub mod steps;
 mod stop_all;
 pub mod store;
@@ -173,6 +174,8 @@ mod tests_head_tools;
 mod tests_message_marks;
 #[cfg(test)]
 mod tests_notices;
+#[cfg(test)]
+mod tests_pre_tool;
 #[cfg(test)]
 mod tests_protocol_gaps;
 #[cfg(all(test, feature = "test-support"))]
@@ -1426,6 +1429,9 @@ fn host_groups(harness: &str) -> Vec<String> {
             groups::SERVES,
             cortexkit_role_agent_data::PROVIDES,
             groups::HARNESS_MOVE,
+            // Every harness's plan tool calls pass one lane, which runs the hooks of a call
+            // in the order of their phases.
+            groups::ORDERED_HOOK_PHASES,
         ])
         .map(str::to_owned)
         .collect()
@@ -1620,6 +1626,7 @@ fn describe_antigravity_contract(
     .with_session_retention(retention::describe_limits(release_expect))
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
+    .with_step_hooks(ANTIGRAVITY_STEP_HOOKS.iter().copied())
 }
 
 /// The description send admission checks a delivery list against for a session on
@@ -1672,7 +1679,10 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
 }
 
 /// The step-transform hooks this runner calls (`role.describe.step_hooks`).
-pub const STEP_HOOKS: &[&str] = &["pre_user"];
+pub const STEP_HOOKS: &[&str] = &["pre_user", "pre_tool"];
+/// Those that Antigravity's `role.describe` lists. A planner doesn't add an item with a
+/// `pre_user` hook to a plan for it.
+const ANTIGRAVITY_STEP_HOOKS: &[&str] = &["pre_tool"];
 
 /// The `role.describe` answer: a build-level description, the same for every session.
 pub fn describe() -> Value {
@@ -1702,6 +1712,7 @@ fn describe_contract(
     capabilities.push(groups::SERVES.to_owned());
     capabilities.push(cortexkit_role_agent_data::PROVIDES.to_owned());
     capabilities.push(groups::HARNESS_MOVE.to_owned());
+    capabilities.push(groups::ORDERED_HOOK_PHASES.to_owned());
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
@@ -1723,7 +1734,8 @@ fn describe_contract(
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
     // The step-transform hooks this runner calls for every session: `pre_user`, on every
-    // prompt it writes and every message a person types into its host. A planner adds
+    // prompt it writes and every message a person types into its host, and `pre_tool`, on
+    // every plan tool call before it goes to its provider. A planner adds
     // a step item only when each hook it subscribes is listed here.
     .with_step_hooks(STEP_HOOKS.iter().copied())
 }

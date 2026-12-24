@@ -24,6 +24,11 @@ impl Profile {
         self.counts.get(name).copied().unwrap_or(0)
     }
 
+    /// How many reads of the store were made.
+    pub(super) fn read_calls(&self) -> usize {
+        self.reads.values().map(|(calls, _)| calls).sum()
+    }
+
     pub(super) fn work_calls(&self, name: &str) -> usize {
         self.work.get(name).map_or(0, |(calls, _)| *calls)
     }

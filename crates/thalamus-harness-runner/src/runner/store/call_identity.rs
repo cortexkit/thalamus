@@ -50,4 +50,31 @@ impl Tx<'_> {
     pub fn call_dispatch(&self, key: &str) -> rusqlite::Result<Option<(String, String)>> {
         self.tx.query_row("SELECT module_id,schema_pin FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key=?2", params![self.session_ref,key], |row| Ok((row.get(0)?,row.get(1)?))).optional()
     }
+
+    /// Where call `key` was dispatched and the schema pin it ran under, or why the plan's
+    /// checks kept it from being dispatched. `None` for a call this session doesn't know.
+    pub(crate) fn dispatch_or_refusal(&self, key: &str) -> rusqlite::Result<Option<Dispatched>> {
+        self.tx
+            .prepare_cached(&format!(
+                "SELECT d.module_id,d.schema_pin,{} FROM (SELECT 1)
+                 LEFT JOIN harness_runner_call_dispatch d ON d.session_ref=?1 AND d.call_key=?2",
+                super::pre_tool::REFUSED
+            ))?
+            .query_row(params![self.session_ref, key], |row| {
+                let to: Option<String> = row.get(0)?;
+                Ok(match (to, row.get::<_, Option<String>>(2)?) {
+                    (Some(module), _) => Some(Dispatched::To(module, row.get(1)?)),
+                    (None, Some(why)) => Some(Dispatched::Refused(why)),
+                    (None, None) => None,
+                })
+            })
+    }
+}
+
+/// What became of a call on its way to its provider.
+pub(crate) enum Dispatched {
+    /// Sent to this module under this schema pin.
+    To(String, String),
+    /// Refused by a check for this reason, and never sent.
+    Refused(String),
 }

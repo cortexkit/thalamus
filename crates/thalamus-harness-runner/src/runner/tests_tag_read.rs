@@ -77,6 +77,7 @@ impl Seeded {
             provider_key: key.into(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: None,
         };
         self.f
             .runner
@@ -691,6 +692,7 @@ async fn unknown_calls_and_numbers_are_refused_by_name() {
                     provider_key: "msg_foreign/call_1".into(),
                     dispatches: 1,
                     withdrawal: None,
+                    pre_tool: None,
                 },
                 1_500,
             )

@@ -8,6 +8,7 @@
 //! on the provider's late-results feed. A tool declared `pure` when sent may be sent
 //! again under a new key. A kept host can wait on a declared feed for any other
 //! unanswered dispatch instead of asking its provider to withdraw it.
+use super::checks::{CheckTime, CheckedCall, Starting};
 use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::result_intake::{Format, Intake, Policy, TerminalReply};
@@ -17,6 +18,7 @@ use crate::native_tools::{
     withdraw_result, CallLog, HandedBack, LateSource, NoticeDone, OpenedRoute, Provider,
     RouteOpenError, RouteSource, RELAY_MARGIN_MS, WITHDRAW_BUDGET, WITHDRAW_GRACE,
 };
+use crate::runner::store::pre_tool::PreTool;
 use crate::runner::store::tool_call_records::{AwaitedCall, CallState, ToolCallRecord};
 use crate::runner::{daemon_upgrade, CallAnswer};
 use cortexkit_role_tool_provider::withdraw::{
@@ -142,6 +144,8 @@ pub(super) struct KeyedEntry {
     /// The call it is, so a request naming its key for another call is refused.
     fingerprint: Fingerprint,
     cancelled: Arc<Mutex<bool>>,
+    /// How long the call's `pre_tool` hooks have been out.
+    pub(super) checks: Arc<CheckTime>,
 }
 
 /// What a request for a recorded key must match to be the same call: its tool and the
@@ -444,7 +448,7 @@ impl Sending {
 /// and its notice target) and on the call's lane and its provider routes: a module
 /// instance that stops is let go at once, not [`UNCOLLECTED`] after its last plan tool
 /// call, so its store can be opened again in the same process.
-fn forget_keyed_answer(
+pub(super) fn forget_keyed_answer(
     keyed: Keyed,
     map_key: (String, String),
     settled: watch::Sender<Option<Value>>,
@@ -459,6 +463,13 @@ fn forget_keyed_answer(
             keyed.remove(&map_key);
         }
     });
+}
+
+/// Whether a new call went out ([`HeadTools::send_new`]).
+pub(super) enum Sent {
+    Out,
+    /// It wasn't sent. The host gets this answer, or the one another request's record holds.
+    Not(Option<Value>),
 }
 
 /// How sending a lost call again went.
@@ -527,7 +538,7 @@ impl HeadTools {
         if op == ToolOp::Cancel {
             return self.keyed_cancel(reference, session, key).await;
         }
-        let until = Instant::now() + Duration::from_millis(WAIT_SLICE_MS.load(Ordering::Relaxed));
+        let until = Instant::now() + wait_slice();
         let asked = (op == ToolOp::Execute).then(|| Fingerprint::of(value));
         for _ in 0..LOOKS {
             let record = match self.runner.tool_call_record(reference, key) {
@@ -579,15 +590,30 @@ impl HeadTools {
                 }
             };
             if let Some(answer) = answer {
+                // Nothing of a call whose hooks are out is stored yet. The host is told to ask
+                // for it again with its arguments, not to wait: another module instance then
+                // starts the hooks again, where it would answer a bare wait `unknown_call`.
+                if asked.is_some() && answer["pending"] == true && self.checking(reference, key) {
+                    return Err(crate::runner::steps::RECOVERING);
+                }
                 return Ok(answer);
             }
         }
         Ok(json!({"pending": true}))
     }
 
-    /// A new key: the checks before a call starts, then the call's record, then the call.
-    /// Answers `None` when another request recorded the key first, whose record then
-    /// answers this one.
+    /// Whether the hooks of the call `key` names are out.
+    fn checking(&self, reference: &str, key: &str) -> bool {
+        let map_key = (reference.to_owned(), key.to_owned());
+        let keyed = self.keyed.lock().unwrap();
+        keyed
+            .get(&map_key)
+            .is_some_and(|entry| entry.checks.running())
+    }
+
+    /// A new key: the checks before a call starts, the plan's hooks for the call if it has
+    /// any, then the call's record, then the call. Answers `None` when another request
+    /// recorded the key first, whose record then answers this one.
     #[allow(clippy::too_many_arguments)]
     async fn start_keyed(
         self: &Arc<Self>,
@@ -601,7 +627,7 @@ impl HeadTools {
         until: Instant,
         slot: Option<&crate::runner::ResultJoin>,
     ) -> Result<Option<Value>, &'static str> {
-        let move_activity = self.begin_tool_write(reference)?;
+        let activity = self.begin_tool_write(reference)?;
         let map_key = (reference.to_owned(), key.to_owned());
         // The key is claimed before anything below waits, so a repeated `execute` that
         // comes while this one is still being checked waits on this call's answer.
@@ -609,7 +635,7 @@ impl HeadTools {
             Ok(claimed) => claimed,
             Err((_, claimed)) if claimed != *asked => return Err(KEY_CONFLICT),
             Err((already, _)) => {
-                drop(move_activity);
+                drop(activity);
                 return Ok(self.answer_of_wait(&map_key, already, until).await);
             }
         };
@@ -633,8 +659,13 @@ impl HeadTools {
                 return Err("shim_unavailable");
             }
         }
-        let (lane, tool, handle) = match self.admit(reference, session, value).await {
-            Ok(Admitted::Run { lane, tool, handle }) => (lane, tool, handle),
+        let (lane, tool, handle, hooks) = match self.admit(reference, session, value).await {
+            Ok(Admitted::Run {
+                lane,
+                tool,
+                handle,
+                hooks,
+            }) => (lane, tool, handle, hooks),
             Ok(Admitted::Answer(reply)) => {
                 self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
                 return Ok(Some(reply));
@@ -646,40 +677,116 @@ impl HeadTools {
                 return Err(reason);
             }
         };
+        let checks = self
+            .keyed
+            .lock()
+            .unwrap()
+            .get(&map_key)
+            .map(|entry| entry.checks.clone());
+        let starting = Starting {
+            target,
+            reference: reference.to_owned(),
+            session: session.to_owned(),
+            call: call.to_owned(),
+            key: key.to_owned(),
+            value: value.clone(),
+            args_digest: asked.args_digest.clone(),
+            slot: slot.cloned(),
+            settled,
+            answer: answer.clone(),
+            cancelled,
+            checks: checks.unwrap_or_default(),
+            activity,
+        };
+        // A call of a step that a restart cut is refused below, so no provider is asked.
+        let hooks = hooks.filter(|_| !self.runner.cut_step(reference, starting.reply()));
+        if let Some(hooks) = hooks {
+            // The hooks may change the arguments, so a repetition is told by those the model
+            // wrote. A call that ends its run for repeating is refused before any hook.
+            let loop_ticket =
+                match self.begin_loop_call(reference, &tool, &value["args"], starting.step()) {
+                    Ok(ticket) => ticket,
+                    Err(reply) => {
+                        self.unclaim_keyed(
+                            &map_key,
+                            starting.settled,
+                            &answer,
+                            Some(reply.clone()),
+                        );
+                        return Ok(Some(reply));
+                    }
+                };
+            self.check_keyed(starting, lane, tool, hooks, loop_ticket);
+            return Ok(self.answer_of_wait(&map_key, answer, until).await);
+        }
+        match self.send_new(starting, lane, tool, handle, None).await? {
+            Sent::Out => Ok(self.answer_of_wait(&map_key, answer, until).await),
+            Sent::Not(reply) => Ok(reply),
+        }
+    }
+
+    /// Record a claimed call and send it, with the arguments the model wrote or those its
+    /// hooks left (`checked`).
+    pub(super) async fn send_new(
+        self: &Arc<Self>,
+        starting: Starting,
+        lane: Arc<Lane>,
+        tool: String,
+        handle: thalamus_harness::contract::SessionHandle,
+        checked: Option<CheckedCall>,
+    ) -> Result<Sent, &'static str> {
+        let map_key = starting.map_key();
+        let reference = starting.reference.as_str();
+        let asked_args = &starting.value["args"];
+        let input = checked
+            .as_ref()
+            .map_or(asked_args, |checked| &checked.input);
         let crate::native_tools::tool_routes::Dispatch {
             facts,
             args,
             choice,
-        } = match lane.resolve_dispatch(&tool, &value["args"]) {
+        } = match lane.resolve_dispatch(&tool, input) {
             Ok(dispatch) => dispatch,
             Err(outcome) => {
                 let reply = json!({"result": outcome});
-                self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
-                return Ok(Some(reply));
+                self.unclaim_keyed(
+                    &map_key,
+                    starting.settled,
+                    &starting.answer,
+                    Some(reply.clone()),
+                );
+                return Ok(Sent::Not(Some(reply)));
             }
         };
-        let mode = self.execution_mode(session, &facts.module_id, &tool).await;
+        let mode = self
+            .execution_mode(&starting.session, &facts.module_id, &tool)
+            .await;
         let pure_call = mode == Some(ExecutionMode::Pure);
-        let step = key
-            .strip_suffix(call)
-            .and_then(|prefix| prefix.strip_suffix('/'));
-        let loop_ticket = match self.begin_loop_call(reference, &tool, &args, step) {
-            Ok(ticket) => ticket,
-            Err(reply) => {
-                self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
-                return Ok(Some(reply));
-            }
+        let (changes, loop_ticket) = match checked {
+            Some(checked) => (checked.changes, checked.loop_ticket),
+            None => match self.begin_loop_call(reference, &tool, &args, starting.step()) {
+                Ok(ticket) => (Vec::new(), ticket),
+                Err(reply) => {
+                    self.unclaim_keyed(
+                        &map_key,
+                        starting.settled,
+                        &starting.answer,
+                        Some(reply.clone()),
+                    );
+                    return Ok(Sent::Not(Some(reply)));
+                }
+            },
         };
         let record = ToolCallRecord {
-            call_key: key.to_owned(),
-            tool_call_id: call.to_owned(),
+            call_key: starting.key.clone(),
+            tool_call_id: starting.call.clone(),
             incarnation: self.incarnation.clone(),
             provider: facts.module_id.clone(),
             tool_route: choice,
             tool: tool.clone(),
             schema_pin: facts.schema_pin.clone(),
-            args_digest: asked.args_digest.clone(),
-            args: (pure_call || args != value["args"]).then(|| args.clone()),
+            args_digest: starting.args_digest.clone(),
+            args: (pure_call || args != *asked_args).then(|| args.clone()),
             execution_mode: mode
                 .and_then(|mode| serde_json::to_value(mode).ok())
                 .and_then(|mode| mode.as_str().map(str::to_owned)),
@@ -687,52 +794,58 @@ impl HeadTools {
             deadline_at: crate::now().0 + facts.deadline_ms + RELAY_MARGIN_MS,
             state: CallState::Dispatched,
             outcome: None,
-            provider_key: key.to_owned(),
+            provider_key: starting.key.clone(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: (!changes.is_empty()).then(|| PreTool {
+                args: Some(args.clone()),
+                changes,
+                refused: None,
+            }),
         };
-        // Pi's call key prefixes the reply id with the native session; OpenCode's
-        // starts with the reply id itself. The restart exclusion set names replies.
-        let reply = step.map(|step| {
-            step.strip_prefix(session)
-                .and_then(|tail| tail.strip_prefix('/'))
-                .unwrap_or(step)
-        });
-        let dispatch = match self
-            .runner
-            .record_new_tool_call(reference, &record, reply, slot)
-        {
+        let dispatch = match self.runner.record_new_tool_call(
+            reference,
+            &record,
+            // The restart exclusion set names replies.
+            starting.reply(),
+            starting.slot.as_ref(),
+        ) {
             Ok(crate::runner::NewCall::Recorded(dispatch)) => dispatch,
             Ok(crate::runner::NewCall::AlreadyRecorded) => {
-                self.unclaim_keyed(&map_key, settled, &answer, None);
-                return Ok(None);
+                self.unclaim_keyed(&map_key, starting.settled, &starting.answer, None);
+                return Ok(Sent::Not(None));
             }
             Ok(crate::runner::NewCall::CutByRestart) => {
                 let reply = cut_by_restart();
-                self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
-                return Ok(Some(reply));
+                self.unclaim_keyed(
+                    &map_key,
+                    starting.settled,
+                    &starting.answer,
+                    Some(reply.clone()),
+                );
+                return Ok(Sent::Not(Some(reply)));
             }
             Err(_) => {
                 let reply = json!({"accepted": false, "reason": "shim_unavailable"});
-                self.unclaim_keyed(&map_key, settled, &answer, Some(reply));
+                self.unclaim_keyed(&map_key, starting.settled, &starting.answer, Some(reply));
                 return Err("shim_unavailable");
             }
         };
         // The dispatched record now supplies the busy reason, even if nobody is waiting.
-        drop(move_activity);
+        drop(starting.activity);
         self.send_keyed(
-            target,
+            starting.target,
             Sending {
                 dispatch,
-                reference: reference.to_owned(),
-                key: key.to_owned(),
-                call: call.to_owned(),
-                provider_key: key.to_owned(),
+                reference: starting.reference,
+                key: starting.key.clone(),
+                call: starting.call,
+                provider_key: starting.key,
                 incarnation: self.incarnation.clone(),
                 dispatches: 1,
                 deadline: instant_at(record.deadline_at - RELAY_MARGIN_MS),
                 prior: None,
-                cancelled,
+                cancelled: starting.cancelled,
                 loop_ticket,
                 remote: record
                     .remote_route()
@@ -744,9 +857,9 @@ impl HeadTools {
             tool,
             handle,
             args,
-            settled,
+            starting.settled,
         );
-        Ok(self.answer_of_wait(&map_key, answer, until).await)
+        Ok(Sent::Out)
     }
 
     /// A `wait` for a key with no record: the call is still being checked, or unknown.
@@ -859,7 +972,7 @@ impl HeadTools {
 
     /// Release the key a call claimed but never sent: a request waiting on `answer` gets
     /// `reply`, or reads the key's record again when there is none.
-    fn unclaim_keyed(
+    pub(super) fn unclaim_keyed(
         &self,
         map_key: &(String, String),
         settled: watch::Sender<Option<Value>>,
@@ -901,6 +1014,7 @@ impl HeadTools {
                 answer: answer.clone(),
                 fingerprint,
                 cancelled: cancelled.clone(),
+                checks: Arc::default(),
             },
         );
         Ok((settled, answer, cancelled))

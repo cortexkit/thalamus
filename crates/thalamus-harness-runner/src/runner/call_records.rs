@@ -420,6 +420,32 @@ impl Runner {
         step: Option<&str>,
         slot: Option<&ResultJoin>,
     ) -> Result<NewCall, Error> {
+        self.record_call(session_ref, record, step, slot, None)
+    }
+
+    /// Record a new call that the plan's checks refused, with its error result, unless its
+    /// key is already recorded or a restart cut its step, as for
+    /// [`Self::record_new_tool_call`]. One write: a call is never seen as sent and unanswered
+    /// when no provider has it.
+    pub(crate) fn record_refused_tool_call(
+        &self,
+        session_ref: &str,
+        record: &ToolCallRecord,
+        step: Option<&str>,
+        slot: Option<&ResultJoin>,
+        answer: CallAnswer<'_>,
+    ) -> Result<NewCall, Error> {
+        self.record_call(session_ref, record, step, slot, Some(answer))
+    }
+
+    fn record_call(
+        &self,
+        session_ref: &str,
+        record: &ToolCallRecord,
+        step: Option<&str>,
+        slot: Option<&ResultJoin>,
+        answer: Option<CallAnswer<'_>>,
+    ) -> Result<NewCall, Error> {
         let resume = self.resume_after_restart();
         self.store.write(session_ref, |tx| {
             let Some(dispatch) = self.shutdown_tools.admit(Some(session_ref)) else {
@@ -440,11 +466,40 @@ impl Runner {
                     }
                     tx.reserve_result_part(slot)?;
                 }
+                if let Some(answer) = answer {
+                    self.settle_call_in(
+                        tx,
+                        &record.call_key,
+                        &record.incarnation,
+                        record.dispatches,
+                        answer,
+                        crate::now().0,
+                    )?;
+                }
                 NewCall::Recorded(dispatch)
             } else {
                 NewCall::AlreadyRecorded
             })
         })
+    }
+
+    /// Whether a restart cut the step that made a new call, whose host message is `step`: the
+    /// call will be refused when it is recorded. An unreadable store says no.
+    pub(crate) fn cut_step(&self, session_ref: &str, step: Option<&str>) -> bool {
+        self.resume_after_restart()
+            && self
+                .store
+                .snapshot(session_ref, |tx| super::restart::fences_new_call(tx, step))
+                .unwrap_or_default()
+    }
+
+    /// Whether run `run` ended or was asked to stop. An unreadable store says no.
+    pub(crate) fn run_stopping(&self, session_ref: &str, run: &str) -> bool {
+        self.store
+            .snapshot(session_ref, |tx| tx.run_state::<RunRecord>(run))
+            .ok()
+            .flatten()
+            .is_some_and(|run| run.terminal() || run.cancel_requested)
     }
 
     /// The provider holds call `key` ([`store::Tx::tool_call_held`]).
@@ -926,6 +981,7 @@ mod tests {
             provider_key: key.into(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: None,
         }
     }
 

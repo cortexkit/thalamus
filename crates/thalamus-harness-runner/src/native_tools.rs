@@ -3194,6 +3194,22 @@ impl Lane {
             })
             .map(|absent| absent.module_id.as_str())
     }
+    /// The schema the model was offered for tool `name`, with the argument that chooses a
+    /// computer when it has one, or `None` when the lane offers no such tool.
+    pub(crate) fn input_schema(&self, name: &str) -> Option<Value> {
+        let mut tools = self.entries.iter().flat_map(|entry| &entry.tools);
+        let schema = &tools.find(|tool| tool.name == name)?.input_schema;
+        Some(match self.routes.get(name) {
+            Some(offered) => offered.routes.offer(schema),
+            None => schema.clone(),
+        })
+    }
+
+    pub(crate) fn offers(&self, name: &str) -> bool {
+        let mut tools = self.entries.iter().flat_map(|entry| &entry.tools);
+        tools.any(|tool| tool.name == name)
+    }
+
     /// What a call of `name` with `args` is sent under, from the frozen catalog: the
     /// module serving it, its schema pin, its reply budget and the session's scope.
     /// `None` when the lane offers no such tool.

@@ -133,8 +133,10 @@ impl Endpoint {
         reply["session_token"] = json!(credential);
         reply["watch_session_token"] = json!(true);
         reply["store_epoch"] = json!(self.runner.store_epoch_token());
-        reply["system_text"] = json!(surface.system_text);
-        reply["tools"] = json!(surface.tools);
+        let mut served = json!(surface);
+        crate::runner::pre_tool::serve_waits(&mut served);
+        reply["system_text"] = served["system_text"].take();
+        reply["tools"] = served["tools"].take();
         reply["surface_generation"] = json!(surface.generation);
         super::declare_block_order(&self.runner, &mut reply);
         Ok(reply)

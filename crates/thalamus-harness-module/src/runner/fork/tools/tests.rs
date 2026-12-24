@@ -429,6 +429,7 @@ async fn fork_call_route_advertises_only_tool_result_v1() {
         provider: "read-provider".into(),
         bind: BindIdentity::new(HARNESS, "ses_host"),
         scope: native_tools::tests::scope(),
+        pre_tool: None,
     };
     let (opened, _peer, body, _connection) =
         native_tools::tests::sdk::opened_with(|provider| async move {
@@ -550,6 +551,65 @@ async fn frozen_catalog_controls_dispatch_and_leaves_the_head_untouched() {
         .lock()
         .unwrap()
         .contains_key(&rig.fork.session_ref));
+}
+
+/// A fork's tool calls pass the checks that the head's plan names: they run with the arguments
+/// a check left, and a denied one is never sent. Neither can make the fork's call choose a
+/// computer.
+#[tokio::test]
+async fn a_forks_calls_pass_the_checks_of_the_heads_plan() {
+    let rig = Rig::new(false).await;
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&rig.runner, &rig._fixture.store, &mc);
+    let mut head = serde_json::to_value(rig.head()).unwrap();
+    let hook = |phase: &str| {
+        json!({"hook": "pre_tool", "phase": phase, "ops": [],
+        "on_unavailable": "refuse", "budget_ms": 1000})
+    };
+    head["step_items"] = json!([{"provider": "rules", "params": {},
+        "subscriptions": [hook("mutate"), hook("validate")]}]);
+    rig.write_head(&serde_json::from_value(head).unwrap());
+    let answers = |mutate: Value, validate: Value| {
+        *mc.phase_answers.lock().unwrap() =
+            BTreeMap::from([("mutate".into(), mutate), ("validate".into(), validate)]);
+    };
+    let pass = json!({"answer": "pass"});
+    let (_claim, flight) = rig.with_tools("run-a");
+    rig.freeze(&flight, Some(GENERATION));
+    assert_eq!(rig.step(&flight).await["step"], 1);
+
+    // A call that the fork may not make asks nobody.
+    let refused = rig.call(&flight, 1, "write", json!({})).await;
+    assert_eq!(refused, completed(UNAVAILABLE));
+    assert!(mc.calls_to("transform.hook").is_empty());
+
+    answers(json!({"answer": "mutate", "input": {"path": "b"}}), pass);
+    let ran = rig.call(&flight, 1, "read", json!({"path": "a"})).await;
+    assert_eq!(ran, completed("snapshot read"));
+    let sent = || {
+        let requests = rig.probe.requests.lock().unwrap();
+        requests
+            .iter()
+            .map(|r| r["arguments"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sent(), [json!({"path": "b"})]);
+    let asked = mc.calls_to("transform.hook");
+    assert_eq!(asked[0]["params"]["input"], json!({"path": "a"}));
+    assert_eq!(asked[1]["params"]["input"], json!({"path": "b"}));
+    assert_eq!(asked[0]["session"], rig.head().session);
+
+    answers(
+        json!({"answer": "pass"}),
+        json!({"answer": "deny", "text": "Not this file."}),
+    );
+    let denied = rig.call(&flight, 1, "read", json!({"path": "a"})).await;
+    let Outcome::Completed { result } = denied else {
+        panic!("{denied:?}")
+    };
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], "Not this file.");
+    assert_eq!(sent().len(), 1, "a denied call was sent");
 }
 
 #[tokio::test]

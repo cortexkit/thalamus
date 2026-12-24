@@ -119,6 +119,8 @@ const ANSWERS_KEPT: usize = 16;
 struct Surface {
     system: String,
     tools: Vec<Value>,
+    /// The longest time that the plan's own checks of a call may take before it runs.
+    check_wait: Duration,
     /// The session was started without tools (`tools: []`), so `tools` is empty but for the
     /// tool a run hands in its structured output with.
     no_tools: bool,
@@ -504,6 +506,7 @@ impl AntigravityHost {
             id: launch_id,
             system: &surface.system,
             tools: &surface.tools,
+            check_wait: surface.check_wait,
             no_tools: surface.no_tools,
             mcp_url: &url,
             mcp_token: &mcp.token,
@@ -695,9 +698,10 @@ impl AntigravityHost {
         let change = offer["install"] == true;
         let generation = offer["generation"].as_u64().unwrap_or_default();
         let tools = offer["tools"].as_array().cloned().unwrap_or_default();
+        let wait = crate::runner::pre_tool::longest_wait(&offer);
         let previous = live.gate.listing();
-        if let Err(why) = self.list(live, tools).await {
-            if let Err(error) = self.list(live, previous).await {
+        if let Err(why) = self.list(live, tools, wait).await {
+            if let Err(error) = self.list(live, previous, wait).await {
                 tracing::warn!(target: "antigravity", session = %reference, %error,
                     "Antigravity did not list its earlier tools again either");
             }
@@ -717,8 +721,9 @@ impl AntigravityHost {
             .map_err(|refusal| refusal.message)?;
         // A newer change can replace the one offered while it was put on the agent; the
         // runner then answers the surface in effect, whose tools the agent must list.
+        let wait = crate::runner::pre_tool::longest_wait(&applied);
         let applied = applied["tools"].as_array().cloned().unwrap_or_default();
-        self.list(live, applied).await?;
+        self.list(live, applied, wait).await?;
         tracing::info!(target: "antigravity", session = %reference, generation,
             "a plan change is in effect from this run's start, on the running agent");
         Ok(())
@@ -727,13 +732,19 @@ impl AntigravityHost {
     /// Have the running agent list `tools`: served from now on, named in its tool files,
     /// and announced on each MCP connection, waiting for every connection to list them
     /// again and then [`TOOLS_SETTLE`]. An agent that lists them already is told nothing.
-    async fn list(&self, live: &Live, tools: Vec<Value>) -> Result<(), String> {
+    async fn list(
+        &self,
+        live: &Live,
+        tools: Vec<Value>,
+        check_wait: Duration,
+    ) -> Result<(), String> {
         if tools == live.gate.listing() {
             return Ok(());
         }
         process::write_tool_config(
             &live.folder,
             &tools,
+            check_wait,
             live.no_tools,
             &live.mcp_url,
             &live.mcp.token,
@@ -854,6 +865,7 @@ impl Surface {
         Ok(Self {
             system: surface["system_text"].as_str().unwrap_or_default().into(),
             tools: surface["tools"].as_array().cloned().unwrap_or_default(),
+            check_wait: crate::runner::pre_tool::longest_wait(&surface),
             no_tools: limits.map_err(|error| error.message)?.no_tools,
         })
     }
@@ -1374,6 +1386,7 @@ impl Host for AntigravityHost {
                 Surface {
                     system: surface.system_text.clone().unwrap_or_default(),
                     tools: surface.tools.clone(),
+                    check_wait: crate::runner::pre_tool::longest_wait(&json!(surface)),
                     no_tools: launch.no_tools,
                 }
             } else if let Some(runner) = self.runner().filter(|_| native.is_some()) {
@@ -1382,6 +1395,7 @@ impl Host for AntigravityHost {
                 Surface {
                     system: launch.bootstrap.system.clone().unwrap_or_default(),
                     tools: Vec::new(),
+                    check_wait: Duration::ZERO,
                     no_tools: launch.no_tools,
                 }
             };

@@ -20,6 +20,7 @@ mod on_demand;
 mod on_demand_restart;
 mod ordered_pace;
 mod plan_view;
+mod pre_tool;
 mod read_tool;
 #[cfg(unix)]
 mod release;

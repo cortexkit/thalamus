@@ -163,6 +163,7 @@ impl Rig {
             provider_key: key.into(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: None,
         };
         assert!(self
             .runner

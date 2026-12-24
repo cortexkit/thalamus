@@ -686,7 +686,13 @@ fn add_unreported_calls(
         add("schema_pin", pin.map(Value::from));
         add("started_at", recorded.dispatched_at.map(Value::from));
         add("finished_at", recorded.answered_at.map(Value::from));
-        add("unanswered", stopped.then(|| json!(CANCELLED)));
+        let refused = recorded.refused.as_deref();
+        let refused = refused.map(|why| json!(crate::runner::store::pre_tool::unanswered(why)));
+        add(
+            "unanswered",
+            refused.or_else(|| stopped.then(|| json!(CANCELLED))),
+        );
+        add("reason", recorded.refused.map(Value::from));
         if time.is_empty() {
             continue;
         }

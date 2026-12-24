@@ -9,7 +9,7 @@ pub(super) fn recorded(
     key: &str,
 ) -> rusqlite::Result<store::call_times::CallTimes> {
     let times = tx.call_times(key)?;
-    if times.dispatched_at.is_none() {
+    if times.dispatched_at.is_none() && times.refused.is_none() {
         if let Some(journal_key) = super::super::call_identity::PiNames::in_tx(tx)?
             .and_then(|names| names.journal_key(key))
         {

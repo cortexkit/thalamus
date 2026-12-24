@@ -338,7 +338,7 @@ impl Endpoint {
             .as_str()
             .filter(|reason| reason.len() <= 256 && !reason.chars().any(char::is_control))
             .unwrap_or("install_not_verified");
-        let answer = self
+        let mut answer = self
             .runner
             .confirm_surface_with_order(
                 reference,
@@ -352,6 +352,7 @@ impl Endpoint {
         if verified {
             self.tools.forget(session);
         }
+        crate::runner::pre_tool::serve_waits(&mut answer);
         Ok(answer)
     }
 
@@ -703,6 +704,14 @@ impl Endpoint {
             }
             result
         };
+        if result == Err(crate::pi_head::RECOVERING) && path == shim_v4::PI_TOOLS_EXECUTE {
+            // Nothing of the call is stored yet, so the extension asks for it again
+            // (`crate::head_tools`). Not an outage: nothing is logged.
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": crate::pi_head::RECOVERING}),
+            );
+        }
         if result == Err(crate::pi_head::RECOVERING) {
             // A held Pi this module instance hasn't adopted yet: not a refusal, its
             // extension waits and attaches again.
@@ -892,6 +901,7 @@ impl Endpoint {
                 }
                 self.runner
                     .record_answered_output(reference, &surface["limits"]);
+                crate::runner::pre_tool::serve_waits(&mut surface);
                 return Ok(surface);
             }
             shim_v4::PI_SURFACE_CONFIRM => {
@@ -1643,7 +1653,7 @@ impl Endpoint {
         {
             return Err("invalid_request");
         }
-        let (reference, surface) = match self
+        let (reference, mut surface) = match self
             .runner
             .open_pi_head(&self.host, self.source.as_ref(), &request)
             .await
@@ -1682,6 +1692,7 @@ impl Endpoint {
             .transport
             .request(&reference, shim_v4::OPEN, json!({}))
             .await?;
+        crate::runner::pre_tool::serve_waits(&mut surface);
         reply["system_text"] = surface["system_text"].clone();
         reply["tools"] = surface["tools"].clone();
         reply["surface_generation"] = surface["generation"].clone();

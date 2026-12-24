@@ -146,6 +146,7 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
             groups::SERVES,
             cortexkit_role_agent_data::PROVIDES,
             groups::HARNESS_MOVE,
+            groups::ORDERED_HOOK_PHASES,
         ])
         .collect();
     assert_eq!(decoded.capabilities, expected);
@@ -178,7 +179,7 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     );
     assert_eq!(decoded.steer_receipt(), "confirm");
     assert_eq!(value["extensions"], json!(["harness.host_start"]));
-    assert_eq!(value["step_hooks"], json!(["pre_user"]));
+    assert_eq!(value["step_hooks"], json!(["pre_user", "pre_tool"]));
     // Every op listed is one this module answers, and every op a declared group needs
     // is listed.
     for (group, ops) in cortexkit_role_llm_runner::capabilities::GROUPS {

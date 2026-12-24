@@ -189,6 +189,7 @@ async fn a_turn_reaches_a_subscriber_in_order_whatever_order_its_parts_come_in()
         provider_key: key.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     };
     rig.runner
         .store
@@ -768,6 +769,7 @@ async fn a_sealed_runs_later_rows_are_served_and_publish_nothing() {
                     provider_key: key.into(),
                     dispatches: 1,
                     withdrawal: None,
+                    pre_tool: None,
                 }
             )
             .unwrap());

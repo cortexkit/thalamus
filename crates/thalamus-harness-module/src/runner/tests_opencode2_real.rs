@@ -54,6 +54,7 @@ mod plan_note_undo;
 pub(crate) mod plan_view_record;
 mod plugin_loader;
 mod plugin_loader_versions;
+mod pre_tool;
 mod promote;
 mod provider;
 mod quick_session_direct;

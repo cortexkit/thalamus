@@ -831,10 +831,11 @@ impl Runner {
         // The child session is offered the tools of the head's plan in force, so that
         // OpenCode has each of them registered there; the fork's request itself goes out
         // with the tools the head's request carried, which the plugin kept.
-        let surface = session
+        let mut surface = session
             .as_ref()
             .map(crate::runner::session_change::surface)
             .unwrap_or_default();
+        crate::runner::pre_tool::serve_waits(&mut surface);
         let tools = json!({
             "managed": true,
             "system_text": surface["system_text"],
@@ -1003,6 +1004,7 @@ impl Runner {
             ));
         }
         let mut surface = self.surface_in_effect(head).await?;
+        crate::runner::pre_tool::serve_waits(&mut surface);
         surface["managed"] = json!(true);
         if session.harness == crate::runner::host::PI {
             self.answer_message_exclusions(head, &mut surface)?;

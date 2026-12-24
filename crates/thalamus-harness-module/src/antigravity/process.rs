@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use thalamus_harness::process_identity as identity;
 
 use super::hook;
@@ -84,6 +85,8 @@ pub(super) struct Spec<'a> {
     pub id: uuid::Uuid,
     pub system: &'a str,
     pub tools: &'a [Value],
+    /// The longest time that the plan's own checks of a call may take before it runs.
+    pub check_wait: Duration,
     /// The session was started without tools (`tools: []`).
     pub no_tools: bool,
     pub mcp_url: &'a str,
@@ -146,6 +149,7 @@ impl Spec<'_> {
         let mcp_config = write_tool_config(
             self.folder,
             self.tools,
+            self.check_wait,
             self.no_tools,
             self.mcp_url,
             self.mcp_token,
@@ -167,7 +171,7 @@ impl Spec<'_> {
                 if tokio::time::Instant::now() >= deadline {
                     return Err("the previous Antigravity launch has not exited".into());
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
         let (mcp_config, start_text) = self.prepare().map_err(|error| error.to_string())?;
@@ -238,6 +242,7 @@ impl Spec<'_> {
 pub(super) fn write_tool_config(
     folder: &Path,
     tools: &[Value],
+    check_wait: Duration,
     no_tools: bool,
     mcp_url: &str,
     mcp_token: &str,
@@ -255,7 +260,8 @@ pub(super) fn write_tool_config(
         .map(|name| (name, json!({"eager": true})))
         .collect();
     // Thalamus never waits past reply.max_ms for a declared tool, even when
-    // an argument sets the wait. Leave time for the result to reach the agent.
+    // an argument sets the wait. The plan's checks of a call come before that. Leave time
+    // for the result to reach the agent.
     let longest_ms = tools
         .iter()
         .map(|tool| {
@@ -264,7 +270,8 @@ pub(super) fn write_tool_config(
                 .unwrap_or(UNDECLARED_REPLY_MS)
         })
         .max()
-        .unwrap_or(UNDECLARED_REPLY_MS);
+        .unwrap_or(UNDECLARED_REPLY_MS)
+        .saturating_add(check_wait.as_millis() as u64);
     let timeout_seconds = (longest_ms.div_ceil(1_000) + 30).max(600);
     let registration = json!({"mcpServers": {"thalamus": {
         "serverUrl": mcp_url,
@@ -345,6 +352,7 @@ mod tests {
             id: uuid::Uuid::nil(),
             system: "Test plan\n\nDo not read project customizations.",
             tools: &[json!({"name": "submit_answer"})],
+            check_wait: Duration::ZERO,
             no_tools: false,
             mcp_url: "http://127.0.0.1:99/mcp",
             mcp_token: "test-only-token",
@@ -391,6 +399,7 @@ mod tests {
                 json!({"name": "long", "reply": {"max_ms": 650_001,
                     "hold_argument": {"name": "wait_ms", "default_ms": 120_000, "grace_ms": 1_000}}}),
             ],
+            check_wait: Duration::from_secs(60),
             no_tools: false,
             mcp_url: "http://127.0.0.1:99/mcp",
             mcp_token: "test-only-token",
@@ -420,7 +429,7 @@ mod tests {
             json!({"mcpServers": {"thalamus": {
                 "serverUrl": "http://127.0.0.1:99/mcp",
                 "headers": {"x-thalamus-session-token": "test-only-token"},
-                "timeoutSeconds": 681,
+                "timeoutSeconds": 741,
                 "tools": {"undeclared": {"eager": true}, "short": {"eager": true}, "long": {"eager": true}},
             }}})
         );
@@ -440,6 +449,7 @@ mod tests {
             id: uuid::Uuid::nil(),
             system,
             tools,
+            check_wait: Duration::ZERO,
             no_tools: false,
             mcp_url: "http://127.0.0.1:99/mcp",
             mcp_token: "test-only-token",

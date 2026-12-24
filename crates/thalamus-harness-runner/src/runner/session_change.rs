@@ -455,6 +455,25 @@ fn tools_not_listed(definitions: &Value, answer: &Value) -> Option<Value> {
     (!added.is_empty()).then_some(Value::Array(added))
 }
 
+/// The definitions `tools` as a host gets them in a surface of a plan with `items`. A host that
+/// registers a tool ahead compares it with the one its request then names.
+fn as_served(tools: Value, items: &[super::step_transform::StepItem]) -> Value {
+    let mut surface = json!({ "tools": tools });
+    super::pre_tool::note_waits(items, &mut surface);
+    super::pre_tool::serve_waits(&mut surface);
+    surface["tools"].take()
+}
+
+#[test]
+fn a_tool_registered_ahead_has_the_reply_limit_its_surface_will_name() {
+    let tools = json!([{"name": "notes", "reply": {"max_ms": 5_000}}]);
+    let hook = json!({"provider": "rules", "params": {}, "subscriptions": [{"hook": "pre_tool",
+        "phase": "validate", "ops": [], "on_unavailable": "refuse", "budget_ms": 2_000}]});
+    let items = [serde_json::from_value(hook).unwrap()];
+    assert_eq!(as_served(tools.clone(), &[]), tools);
+    assert_eq!(as_served(tools, &items)[0]["reply"]["max_ms"], 7_000);
+}
+
 #[test]
 fn only_tools_the_answer_does_not_list_are_registered_ahead() {
     let answer = json!({"tools": [{"name": "board", "description": "old"}]});
@@ -473,6 +492,7 @@ fn install_offer(session: &SessionRecord, pending: &PendingPlan) -> Value {
     let mut offer = session.clone();
     offer.baseline.applied_generation = pending.generation;
     offer.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
+    offer.step_items.clone_from(&pending.step_items);
     if let Some(definitions) = &pending.tool_definitions {
         offer
             .frozen
@@ -496,11 +516,13 @@ pub(crate) fn surface(session: &SessionRecord) -> Value {
     } else {
         session.frozen.get(HOST_TOOLS).cloned().unwrap_or(json!([]))
     };
-    json!({
+    let mut surface = json!({
         "generation": session.baseline.applied_generation,
         "system_text": session.launch.bootstrap.system,
         "tools": tools,
-    })
+    });
+    super::pre_tool::note_waits(&session.step_items, &mut surface);
+    surface
 }
 
 /// What a plan change does to the session's compaction item, measured against the plan
@@ -2528,12 +2550,12 @@ impl Runner {
         if session.launch.no_tools {
             return Ok(None);
         }
-        let definitions = session
-            .change
-            .pending
-            .as_ref()
-            .and_then(|pending| pending.tool_definitions.as_deref());
-        Ok(definitions.and_then(|definitions| tools_not_listed(definitions, answer)))
+        let Some(pending) = session.change.pending.as_ref() else {
+            return Ok(None);
+        };
+        let definitions = pending.tool_definitions.as_deref();
+        let added = definitions.and_then(|all| tools_not_listed(all, answer));
+        Ok(added.map(|added| as_served(added, &pending.step_items)))
     }
 
     /// [`Self::surface_in_effect`] read from the session's record without taking its lock:

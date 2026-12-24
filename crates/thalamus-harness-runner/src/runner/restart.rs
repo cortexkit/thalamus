@@ -1534,6 +1534,7 @@ mod tests {
             provider_key: key.into(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: None,
         };
         let uncut = fixture();
         let (_, reference, _) = started(&uncut).await;
@@ -1768,6 +1769,7 @@ mod tests {
             provider_key: "old-step/call-unknown".into(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: None,
         };
         assert!(f.runner.record_tool_call(&reference, &call).unwrap());
         let held = ToolCallRecord {

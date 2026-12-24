@@ -365,6 +365,11 @@ impl PlanTools for SessionLane {
         self.keys.dispatched(key);
     }
 
+    fn check_time(&self, call: &Value) -> std::time::Duration {
+        let key = call["call_key"].as_str().unwrap_or_default();
+        self.lane.tools.check_time(&self.reference, key)
+    }
+
     async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str> {
         // A provider's notices reach the session through its host key, which can change when
         // the session is relaunched, so the key is read for each call.

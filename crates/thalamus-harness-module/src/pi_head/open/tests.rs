@@ -162,6 +162,7 @@ const TEST_SESSION_FILE: &str = "C:/must-not-be-opened/pi.jsonl";
 mod loader;
 mod not_delivered;
 mod payer_refusal_fallback;
+mod pre_tool;
 pub(crate) fn fixture() -> Fixture {
     fixture_with(|handle| Arc::new(handle))
 }

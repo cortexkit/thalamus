@@ -1895,7 +1895,7 @@ impl PlanTools for Unreachable {
 
 /// Run one keyed call of `echo` to its end in a lane `tools`, within `bound`, and the
 /// text of the response stream Claude Code reads.
-async fn run_keyed(tools: Arc<Unreachable>, bound: Duration) -> String {
+async fn run_keyed(tools: Arc<dyn PlanTools>, bound: Duration) -> String {
     let server = Server::new();
     let token = server.admit("s1", tools);
     let admission = server.admitted(&token).unwrap();
@@ -1976,6 +1976,69 @@ async fn a_call_still_recovering_at_its_bound_says_to_call_again() {
         "{steps:?}"
     );
     assert_eq!(steps.last(), Some(&CallStep::Stop));
+}
+
+/// A tool lane whose call spends `checks` on the plan's own checks before its tool runs. Until
+/// they are done the lane asks for the call again, as it does for every host.
+struct Checking {
+    checks: Duration,
+    since: Mutex<Option<Instant>>,
+    answers: bool,
+}
+
+#[async_trait::async_trait]
+impl PlanTools for Checking {
+    async fn list(&self) -> Result<Vec<Value>, &'static str> {
+        Ok(vec![echo_tool()])
+    }
+    async fn step(&self, step: CallStep, _call: &Value) -> Result<Value, &'static str> {
+        if step == CallStep::Stop {
+            return Ok(json!({"accepted": true}));
+        }
+        let since = *self.since.lock().unwrap().get_or_insert_with(Instant::now);
+        if since.elapsed() < self.checks {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return Err(crate::runner::steps::RECOVERING);
+        }
+        if self.answers {
+            return Ok(completed("echo: back"));
+        }
+        // A wait of the lane's own takes a while too.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        Ok(json!({"pending": true}))
+    }
+    fn check_time(&self, _call: &Value) -> Duration {
+        let since = *self.since.lock().unwrap();
+        since.map_or(Duration::ZERO, |since| since.elapsed().min(self.checks))
+    }
+}
+
+/// How long the plan's checks of a call take is no part of the time its tool may take. The
+/// call's response keeps sending bytes during them, so the agent doesn't give up on it, and
+/// after them the tool's own bound still ends the call.
+#[tokio::test]
+async fn the_plans_checks_do_not_use_up_the_time_a_tool_may_take() {
+    set_keepalive_for_test(TEST_KEEPALIVE);
+    let checks = Duration::from_millis(1_500);
+    let run = |answers| {
+        let since = Mutex::default();
+        let tools = Arc::new(Checking {
+            checks,
+            since,
+            answers,
+        });
+        run_keyed(tools, Duration::from_millis(1_200))
+    };
+    let response = run(true).await;
+    let answer = events(&response).pop().unwrap();
+    let text = &answer["result"]["content"][0]["text"];
+    assert_eq!(text, "echo: back", "{response}");
+    assert!(response.matches(": running").count() > 10, "{response}");
+
+    let started = Instant::now();
+    let response = run(false).await;
+    assert!(started.elapsed() >= checks + Duration::from_millis(1_200));
+    assert!(response.contains("deadline"), "{response}");
 }
 
 /// One of the session's two providers can't be reached when its tool lane opens: a call

@@ -130,7 +130,6 @@ const GROUPS_NOT_DECLARED: &[(&str, &str, &str)] = &[
 
 /// Step hooks that no harness serves. `STEP_HOOKS` is one list for all of them.
 const HOOKS_NOT_SERVED: &[(&str, &str)] = &[
-    ("pre_tool", TO_BUILD),
     ("post_tool", TO_BUILD),
     (
         "post_assistant",

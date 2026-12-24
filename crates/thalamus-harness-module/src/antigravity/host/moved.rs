@@ -12,6 +12,7 @@ use crate::management::OpenModel;
 use crate::runner::move_hosts::AntigravityStep;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use thalamus_harness::ledger::RunModel;
 use uuid::Uuid;
 
@@ -71,6 +72,7 @@ impl AntigravityHost {
         let surface = Surface {
             system: Self::moved_marker(id),
             tools: Vec::new(),
+            check_wait: Duration::ZERO,
             no_tools: false,
         };
         let reference = format!("antigravity-move:{id}");

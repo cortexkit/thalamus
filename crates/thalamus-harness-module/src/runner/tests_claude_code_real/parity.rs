@@ -98,7 +98,7 @@ async fn real_claude_code_pre_user_runs_on_first_and_later_sends() {
     sample("pre-user-read", &read);
     let description = rig.call(&binding, "role.describe", json!({})).await;
     let checked = cortexkit_role_llm_runner::describe::check_describe(&description).unwrap();
-    assert!(checked.serves_step_hooks(["pre_user"]));
+    assert!(checked.serves_step_hooks(["pre_user", "pre_tool"]));
     for group in ["send_ids", "call_yield", "notice_yield"] {
         assert!(checked.declares(group), "{description}");
     }

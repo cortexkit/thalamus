@@ -8,7 +8,7 @@ use super::*;
 use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
 use store::tool_call_records::{CallState, ToolCallRecord, TOMBSTONE_KEPT_MS};
 
-fn record(key: &str, call: &str) -> ToolCallRecord {
+pub(super) fn record(key: &str, call: &str) -> ToolCallRecord {
     ToolCallRecord {
         tool_route: None,
         call_key: key.into(),
@@ -27,6 +27,7 @@ fn record(key: &str, call: &str) -> ToolCallRecord {
         provider_key: key.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     }
 }
 

@@ -399,6 +399,7 @@ impl Tx<'_> {
                 // the keys from `<mid>/` up to, not including, `<mid>0` ('0' follows '/').
                 "DELETE FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
                 "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
+                "DELETE FROM harness_runner_pre_tool WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
                 // A removed result's counts go, so a result stored later under the same
                 // id never shows them. A call still waiting for a late reply keeps the
                 // format that reply needs.
@@ -416,17 +417,20 @@ impl Tx<'_> {
                 for sql in [
                     "DELETE FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
                     "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
+                    "DELETE FROM harness_runner_pre_tool WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
                 ] {
                     self.cut_execute(sql, params![self.session_ref,stem])?;
                 }
             }
-            // The counts of calls keyed under the session's own name (Pi's
+            // The counts and checks of calls keyed under the session's own name (Pi's
             // `<session>/<mid>/<call id>`), by the same exact key range.
             for stem in call_keys.named_stems(mid) {
-                self.cut_execute(
+                for sql in [
                     "DELETE FROM harness_runner_tool_result WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
-                    params![self.session_ref, stem],
-                )?;
+                    "DELETE FROM harness_runner_pre_tool WHERE session_ref=?1 AND call_key>=?2||'/' AND call_key<?2||'0'",
+                ] {
+                    self.cut_execute(sql, params![self.session_ref, stem])?;
+                }
             }
         }
         let mids: Vec<&str> = removed.iter().map(|entry| entry.mid.as_str()).collect();

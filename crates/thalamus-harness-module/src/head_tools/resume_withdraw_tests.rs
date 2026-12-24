@@ -26,6 +26,7 @@ fn seed(hosted: &Hosted, call: &Value, scope: &crate::management::SessionScope) 
         provider_key: key,
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     };
     assert!(hosted
         .runner

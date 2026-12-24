@@ -1013,6 +1013,7 @@ async fn a_failed_tool_changed_insert_rolls_back_the_call_outcome() {
         provider_key: REFUSED_KEY.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     };
     assert!(hosted
         .runner

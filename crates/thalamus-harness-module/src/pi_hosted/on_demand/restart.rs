@@ -196,6 +196,7 @@ impl Supervisor {
                         launch: launch.clone(),
                         // An adopted process only opens from the stored session.
                         surface: OpenSurface {
+                            pre_tool_wait_ms: Default::default(),
                             generation: 0,
                             system_text: None,
                             tools: Vec::new(),

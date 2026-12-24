@@ -1048,6 +1048,7 @@ async fn a_handed_back_calls_result_reaches_the_session_after_a_restart() {
         provider_key: key.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     };
     assert!(f.runner.record_tool_call(&reference, &record).unwrap());
     let handed_back = crate::native_tools::HandedBack {

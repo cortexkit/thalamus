@@ -567,6 +567,7 @@ async fn held_ends_a_parked_steer_whose_turn_ended_starts_its_own_run() {
                 provider_key: call_key.into(),
                 dispatches: 1,
                 withdrawal: None,
+                pre_tool: None,
             }
         )
         .unwrap());

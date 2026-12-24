@@ -140,6 +140,7 @@ pub const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_tool_result", SessionRef, Keep),
         ("harness_runner_call_times", SessionRef, Keep),
         ("harness_runner_tool_call", SessionRef, Local),
+        ("harness_runner_pre_tool", SessionRef, Local),
         ("harness_runner_yielded_call", SessionRef, Local),
         ("harness_runner_signed_floor", SessionRef, Keep),
         // The provider notices the session already took, so a moved session isn't told of

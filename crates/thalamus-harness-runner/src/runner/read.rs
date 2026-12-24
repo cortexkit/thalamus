@@ -4,6 +4,7 @@
 //! Each page entry has a runner envelope and a `message` body. The body uses the raw row
 //! when no read-time projection applies. A read can also render attachments, suppress
 //! Pi image notes, or replace payloads with references.
+use super::call_identity::Dispatched;
 use super::closed::read::{not_requested, ClosedRows, Form, Members, Span, Start};
 use super::harness_move::border::{self, Wanted};
 use super::*;
@@ -989,6 +990,7 @@ pub(super) struct Beside {
     notice: bool,
     keep: bool,
     pub(super) tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+    /// Why each call that was never sent wasn't, by its id.
     cut_calls: BTreeMap<String, String>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
     host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
@@ -1106,7 +1108,7 @@ pub(super) struct DisplayToolTime {
     #[serde(flatten)]
     time: cortexkit_role_llm_runner::read::ToolTime,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<&'static str>,
+    reason: Option<String>,
 }
 
 fn display_tool_times(
@@ -1122,15 +1124,14 @@ fn display_tool_times(
         .into_iter()
         .map(|mut time| {
             let cause = cut_calls.get(&time.tool_call_id);
-            if cause.is_some() {
-                time.unanswered =
-                    Some(cortexkit_role_llm_runner::tool_calls::outcomes::NOT_EXECUTED.into());
+            if let Some(cause) = cause {
+                time.unanswered = Some(store::pre_tool::unanswered(cause).to_owned());
             }
             DisplayToolTime {
                 time,
                 reason: cause
-                    .is_some_and(|cause| cause == super::cut_steps::INCOMPLETE)
-                    .then_some(super::cut_steps::INCOMPLETE),
+                    .filter(|cause| super::cut_steps::tells_reason(cause))
+                    .cloned(),
             }
         })
         .collect()
@@ -2764,6 +2765,8 @@ impl Runner {
             beside.host_parts =
                 self.host_parts_of(session_ref, session, mid, role, message, sent)?;
         }
+        // The calls that the plan's checks refused, with the reason.
+        let refused = std::cell::RefCell::new(BTreeMap::new());
         if session.harness == super::host::ANTIGRAVITY {
             // Each call has the same key as its attribution and display row,
             // and carries the tool definition version and the times the lane recorded
@@ -2792,10 +2795,12 @@ impl Runner {
                         {
                             call = call.with_name(plan);
                         }
-                        if let Some((_, pin)) =
-                            super::call_identity::dispatch_of(tx, &keyed, id, false)?
-                        {
-                            call = call.with_schema_pin(pin);
+                        match super::call_identity::dispatch_or_refusal_of(tx, &keyed, id, false)? {
+                            Some(Dispatched::To(_, pin)) => call = call.with_schema_pin(pin),
+                            Some(Dispatched::Refused(why)) => {
+                                refused.borrow_mut().insert(id.to_owned(), why);
+                            }
+                            None => {}
                         }
                         if let Some(carrier) = &keyed.carrier {
                             call = call.with_call_carrier(carrier);
@@ -2804,6 +2809,7 @@ impl Runner {
                     })
                     .collect::<rusqlite::Result<_>>()
             })?;
+            beside.cut_calls.append(&mut refused.into_inner());
             beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
             return Ok(beside);
         }
@@ -2855,9 +2861,13 @@ impl Runner {
                     if let Some(why) = unanswered.get(&call.call_id) {
                         time = time.with_unanswered(*why);
                     }
+                    if let Some(why) = times.refused {
+                        refused.borrow_mut().insert(call.call_id.clone(), why);
+                    }
                     Ok(time)
                 })
                 .collect::<Result<_, Refusal>>()?;
+            beside.cut_calls.append(&mut refused.into_inner());
             self.mark_stopped(session_ref, run_id, &mut beside.tool_times)?;
             if super::declares_group(&session.harness, groups::NOTICES) {
                 beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
@@ -2874,15 +2884,21 @@ impl Runner {
             message,
             &served,
             &|keyed, id| {
-                Ok(self
-                    .store
-                    .snapshot(session_ref, |tx| {
-                        super::call_identity::dispatch_of(tx, keyed, id, pi)
-                    })?
-                    .map(|(_, pin)| pin))
+                let dispatched = self.store.snapshot(session_ref, |tx| {
+                    super::call_identity::dispatch_or_refusal_of(tx, keyed, id, pi)
+                })?;
+                Ok(match dispatched {
+                    Some(Dispatched::To(_, pin)) => Some(pin),
+                    Some(Dispatched::Refused(why)) => {
+                        refused.borrow_mut().insert(id.to_owned(), why);
+                        None
+                    }
+                    None => None,
+                })
             },
             &|keyed| Ok(self.store.snapshot(session_ref, |tx| keyed.times(tx))?),
         )?;
+        beside.cut_calls.append(&mut refused.into_inner());
         if session.harness == crate::runner::host::OPENCODE2 {
             self.mark_stopped(session_ref, run_id, &mut beside.tool_times)?;
         }
@@ -3886,6 +3902,7 @@ mod loop_tests {
                 store::call_times::CallTimes {
                     dispatched_at: Some(100),
                     answered_at: Some(200),
+                    refused: None,
                 }
             } else {
                 Default::default()

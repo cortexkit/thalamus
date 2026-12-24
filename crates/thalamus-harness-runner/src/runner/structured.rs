@@ -184,14 +184,25 @@ fn compile(schema: &Value) -> Result<jsonschema::Validator, String> {
 /// JSON Pointer in URI fragment form (`#` is the whole value). Empty when it passes.
 fn errors(schema: &Value, value: &Value) -> Vec<String> {
     match compile(schema) {
-        Ok(validator) => validator
-            .iter_errors(value)
-            .map(|error| format!("#{}: {error}", error.instance_path().as_str()))
-            .collect(),
+        Ok(validator) => validation_errors(&validator, value),
         // Admission compiled this exact schema; only a validator change in between can
         // get here. Report it rather than claim a pass.
         Err(error) => vec![format!("#: the frozen schema no longer compiles: {error}")],
     }
+}
+
+fn validation_errors(validator: &jsonschema::Validator, value: &Value) -> Vec<String> {
+    validator
+        .iter_errors(value)
+        .map(|error| format!("#{}: {error}", error.instance_path().as_str()))
+        .collect()
+}
+
+/// Each way `value` fails `schema`, or `None` when the schema can't be compiled: nobody
+/// compiled a tool provider's schema before the model was offered it.
+pub(super) fn misfits(schema: &Value, value: &Value) -> Option<Vec<String>> {
+    let validator = compile(schema).ok()?;
+    Some(validation_errors(&validator, value))
 }
 
 /// What the model produced for a run that ended, by mode.

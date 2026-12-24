@@ -339,6 +339,13 @@ impl PlanTools for Gate {
             .check_new_dispatch(key)
     }
 
+    fn check_time(&self, call: &Value) -> std::time::Duration {
+        let ready = self.ready.get();
+        ready
+            .map(|ready| ready.lane.check_time(call))
+            .unwrap_or_default()
+    }
+
     async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str> {
         self.ready
             .get()

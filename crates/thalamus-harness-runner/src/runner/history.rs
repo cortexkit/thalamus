@@ -731,9 +731,10 @@ impl Runner {
                     // The pin of the definition the lane dispatched the call against, as
                     // its tool time on `session.read` carries it; none for a call the lane
                     // never ran.
-                    call.schema_pin =
-                        super::call_identity::dispatch_of(tx, &keyed, &call.tool_call_id, false)?
-                            .map(|(_, pin)| pin);
+                    let id = call.tool_call_id.clone();
+                    let dispatched =
+                        super::call_identity::dispatch_or_refusal_of(tx, &keyed, &id, false)?;
+                    super::call_identity::show_dispatch(call, dispatched);
                     call.call_carrier = keyed.carrier;
                     call.call_key = Some(keyed.key);
                 }
@@ -796,6 +797,9 @@ impl Runner {
                 call.call_key = Some(keyed.key);
                 call.started_at = times.dispatched_at;
                 call.finished_at = times.answered_at;
+                if let Some(why) = &times.refused {
+                    call.unanswered = Some(store::pre_tool::unanswered(why).to_owned());
+                }
                 if call.unanswered.is_none() {
                     call.unanswered = unanswered
                         .get(&call.tool_call_id)

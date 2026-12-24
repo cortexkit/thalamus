@@ -55,6 +55,7 @@ async fn seeded() -> (Rig, CompactionStore, String) {
         provider_key: KEY.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     };
     rig.runner
         .store

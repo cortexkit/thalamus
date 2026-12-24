@@ -16,11 +16,18 @@ const LIMIT: u8 = 3;
 const OUTPUT_LIMIT_MESSAGE: &str =
     "Three consecutive model steps reached the output limit with incomplete tool arguments.";
 
+/// Say on a call's end that it was never sent, because of `cause`.
 pub(super) fn annotate_finish(event: &mut Value, cause: &str) {
     event["outcome"] = json!(cortexkit_role_llm_runner::live::tool_outcomes::DENIED);
-    if cause == INCOMPLETE {
-        event["reason"] = json!(INCOMPLETE);
+    if tells_reason(cause) {
+        event["reason"] = json!(cause);
     }
+}
+
+/// Whether readers are told `cause`, why a call was never sent. A call that went with its
+/// run's end at the output limit has no reason of its own: the run says it.
+pub(super) fn tells_reason(cause: &str) -> bool {
+    cause == INCOMPLETE || store::pre_tool::is_reason(cause)
 }
 
 #[derive(Default, Deserialize, Serialize)]

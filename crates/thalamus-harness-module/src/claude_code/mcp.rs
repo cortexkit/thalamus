@@ -166,6 +166,11 @@ pub trait PlanTools: Send + Sync {
     /// asks again with [`CallStep::Wait`]), or `{"accepted": false, "reason": ..}` when it
     /// was refused.
     async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str>;
+    /// How long the plan's own checks of the call `call` names have taken so far. The time
+    /// isn't the tool's, so it doesn't count against how long the call may run.
+    fn check_time(&self, _call: &Value) -> Duration {
+        Duration::ZERO
+    }
     /// The call `key` names, which has no record yet, passed the server's checks and is
     /// about to run.
     fn dispatched(&self, _key: &str) {}
@@ -1143,6 +1148,7 @@ impl Admitted {
         // its first byte.
         let _ = frames.try_send(Bytes::from_static(b": running\n\n"));
         let deadline = tokio::time::Instant::now() + bound;
+        let mut until = deadline;
         let every = keepalive();
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         let mut sent = 0u64;
@@ -1157,7 +1163,13 @@ impl Admitted {
             tokio::select! {
                 biased;
                 _ = &mut stopped => break End::Stopped,
-                _ = tokio::time::sleep_until(deadline) => break End::Bound,
+                _ = tokio::time::sleep_until(until) => {
+                    let extended = deadline + self.tools.check_time(&call);
+                    if extended <= tokio::time::Instant::now() {
+                        break End::Bound;
+                    }
+                    until = extended;
+                }
                 reply = &mut step => match reply {
                     Ok(reply) if reply["pending"] == true => {
                         may_have_run = keyed;

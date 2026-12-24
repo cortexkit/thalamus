@@ -1,11 +1,12 @@
 //! Step-transform providers (`step-transform-provider/v2`): the plan's
 //! `step_transform_items`, checked against each provider's current declaration when
-//! the plan is admitted, and their `pre_user` hooks, called on a prompt before the
-//! record holding it is written. A hook is called on the provider's route bound to the
-//! session under its scope, so the request names only the subject and the item.
+//! the plan is admitted, and their hooks: `pre_user`, called on a prompt before the record
+//! holding it is written, and `pre_tool` ([`pre_tool`]), called on a tool call before it
+//! goes to its provider. A hook is called on the provider's route bound to the session under
+//! its scope, so the request names only the subject and the item.
 //!
-//! Only `pre_user` is served. A plan subscribing any other hook is refused by name, so
-//! a provider never believes a hook runs that this runner doesn't call.
+//! A plan subscribing any other hook, or a `pre_tool` phase that asks a person, is refused by
+//! name, so a provider never believes a hook runs that this runner doesn't call.
 use super::Refusal;
 use crate::compaction::client::Client;
 use crate::neutral::provider::Route;
@@ -14,13 +15,15 @@ use cortexkit_role_step_transform_provider::{
     answer::{apply_ops, check_answer, HookAnswer},
     hook::{HookCall, Subject},
     subscription::{
-        check_item_with_optional_preset, Declaration, DeclareRequest, Hook, OnUnavailable,
+        check_item_with_optional_preset, Declaration, DeclareRequest, Hook, OnUnavailable, Phase,
         Subscription,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
+
+pub mod pre_tool;
 
 /// Cap on each hook request attempt, excluding time waiting for daemon reconnection.
 const ENGINE_HOOK_CAP_MS: u64 = 5_000;
@@ -64,8 +67,21 @@ pub(crate) fn decode(plan: &Map<String, Value>) -> Result<Vec<StepItem>, Refusal
             return Err(invalid_item(index, ".provider"));
         }
         for (at, subscription) in item.subscriptions.iter().enumerate() {
-            if subscription.hook != Hook::PreUser {
-                return Err(invalid_item(index, &format!(".subscriptions[{at}].hook")));
+            let refused = match subscription.hook {
+                Hook::PreUser => None,
+                // Nobody here can put an `approve` question to a person.
+                Hook::PreTool
+                    if !matches!(subscription.phase, Some(Phase::Mutate | Phase::Validate)) =>
+                {
+                    Some("phase")
+                }
+                Hook::PreTool if !subscription.ops.is_empty() => Some("ops"),
+                Hook::PreTool => None,
+                _ => Some("hook"),
+            };
+            if let Some(member) = refused {
+                let member = format!(".subscriptions[{at}].{member}");
+                return Err(invalid_item(index, &member));
             }
         }
         out.push(item);
@@ -262,16 +278,16 @@ impl super::Runner {
         }
     }
 
-    /// A session's routes to its step-transform providers, for hooks. None for a
-    /// session without a scope: a hook route must be bound to the session under it.
+    /// The routes of session `id` on `harness` to its step-transform providers, for hooks.
+    /// None for a session without a scope: a hook route must be bound to the session under it.
     fn hook_routes(
         &self,
-        session: &super::SessionRecord,
+        harness: &str,
+        id: &str,
+        scope: Option<crate::management::SessionScope>,
     ) -> impl Fn(&str) -> Option<Box<dyn Route>> {
         let compaction = self.compaction();
-        let scope = session.launch.scope.clone();
-        let harness = session.harness.clone();
-        let id = session.session.clone();
+        let (harness, id) = (harness.to_owned(), id.to_owned());
         move |provider| {
             Some(
                 compaction
@@ -313,7 +329,11 @@ impl super::Runner {
         }
         let blocks = pre_user(
             &session.step_items,
-            self.hook_routes(session),
+            self.hook_routes(
+                &session.harness,
+                &session.session,
+                session.launch.scope.clone(),
+            ),
             &self.daemon_upgrade,
             PreUser {
                 session: &session.session,
@@ -343,7 +363,11 @@ impl super::Runner {
         }
         let transformed = pre_user(
             &session.step_items,
-            self.hook_routes(&session),
+            self.hook_routes(
+                &session.harness,
+                &session.session,
+                session.launch.scope.clone(),
+            ),
             &self.daemon_upgrade,
             PreUser {
                 session: &session.session,
@@ -527,5 +551,55 @@ mod tests {
         );
         let plan = json!({"step_transform_items": [item("pass")]});
         assert_eq!(decode(plan.as_object().unwrap()).unwrap(), [item("pass")]);
+    }
+
+    /// `pre_tool` is taken with the two phases that need no person. Everything else about it is
+    /// refused with the exact member that is wrong.
+    #[test]
+    fn a_plan_may_name_rewrites_and_guards_of_tool_calls_and_nothing_else() {
+        let decoded = |subscription: Value| {
+            let plan = json!({"step_transform_items": [{"provider": "p", "params": {},
+                "subscriptions": [subscription]}]});
+            decode(plan.as_object().unwrap())
+                .map(|items| items[0].subscriptions[0].phase.clone())
+                .map_err(|refusal| refusal.detail.unwrap()["field"].clone())
+        };
+        let hook = |phase: Value, ops: Value| {
+            let mut hook = json!({"hook": "pre_tool", "ops": ops, "tools": ["write"],
+                "on_unavailable": "refuse", "budget_ms": 100});
+            if !phase.is_null() {
+                hook["phase"] = phase;
+            }
+            hook
+        };
+        assert_eq!(
+            decoded(hook(json!("mutate"), json!([]))),
+            Ok(Some(Phase::Mutate))
+        );
+        assert_eq!(
+            decoded(hook(json!("validate"), json!([]))),
+            Ok(Some(Phase::Validate))
+        );
+        let field = |member: &str| {
+            Err(json!(format!(
+                "plan.step_transform_items[0].subscriptions[0].{member}"
+            )))
+        };
+        for phase in [json!("approve"), json!("later"), Value::Null] {
+            assert_eq!(
+                decoded(hook(phase.clone(), json!([]))),
+                field("phase"),
+                "{phase}"
+            );
+        }
+        assert_eq!(
+            decoded(hook(json!("mutate"), json!(["append"]))),
+            field("ops")
+        );
+        for other in ["post_tool", "post_assistant", "on_start"] {
+            let subscription = json!({"hook": other, "ops": ["append"],
+                "on_unavailable": "pass", "budget_ms": 100});
+            assert_eq!(decoded(subscription), field("hook"), "{other}");
+        }
     }
 }

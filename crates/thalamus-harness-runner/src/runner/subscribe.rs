@@ -1,4 +1,5 @@
 //! Durable session controls and the best-effort display lane share a subscription.
+use super::call_identity::Dispatched;
 use super::events::RECOVERY_WAIT;
 use super::*;
 use cortexkit_role_llm_runner::display::Limits;
@@ -1657,6 +1658,13 @@ pub(super) fn record_stored_opencode2(
         }
         if let Some(key) = &key {
             finished["call_key"] = json!(key);
+            // The host stores a refusal like any other tool error, so only the runner's own
+            // record tells that the call was never sent.
+            if outcome == "error" {
+                if let Some(Dispatched::Refused(why)) = tx.dispatch_or_refusal(key)? {
+                    super::cut_steps::annotate_finish(&mut finished, &why);
+                }
+            }
         }
         message_control(tx, finished);
     }
@@ -2153,7 +2161,9 @@ fn record_canonical(
             }
             if let (Some(key), Some(mut finished)) = (call_key.as_deref(), finish) {
                 let times = call_times::recorded(tx, key)?;
-                if pi && finished["outcome"] == "error" && times.dispatched_at.is_none() {
+                if let Some(why) = &times.refused {
+                    super::cut_steps::annotate_finish(&mut finished, why);
+                } else if pi && finished["outcome"] == "error" && times.dispatched_at.is_none() {
                     let recorded = tx.cut_cause_of(mid, call)?;
                     let cause = match recorded.as_deref() {
                         Some(cause) => Some(cause),
@@ -2380,6 +2390,9 @@ pub(super) fn record_anthropic(
             let mut finished = json!({"type": "tool_finished", "mid": call["mid"],
                 "tool_call_id": id, "outcome": outcome, "output_bytes": output_bytes,
                 "call_key": key});
+            if let Some(why) = record.as_ref().and_then(|record| record.refused()) {
+                super::cut_steps::annotate_finish(&mut finished, why);
+            }
             if let Some(at) = tx.call_times(key)?.answered_at {
                 finished["finished_at"] = json!(at);
             }
@@ -3637,6 +3650,7 @@ mod display_state_tests {
             provider_key: "reply/call".into(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: None,
         }
     }
 

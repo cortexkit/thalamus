@@ -28,6 +28,7 @@ mod notes;
 mod parity;
 mod plain_feed;
 mod plan_changes;
+mod pre_tool;
 mod release_change;
 mod restart;
 mod side_questions;

@@ -4005,6 +4005,7 @@ async fn a_stored_result_tombstones_only_a_record_that_agrees_with_it() {
             provider_key: key.clone(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: None,
         };
         assert!(rig.runner.record_tool_call(&reference, &record).unwrap());
         if id == "toolu_lost" {
@@ -4086,6 +4087,7 @@ async fn a_withdrawn_calls_record_is_kept_beside_the_result_claude_code_stored()
         provider_key: key.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     };
     assert!(rig.runner.record_tool_call(&reference, &record).unwrap());
     assert!(rig
@@ -4163,6 +4165,7 @@ async fn an_interrupt_marks_an_earlier_runs_open_call_as_possibly_run() {
         provider_key: key.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     };
     assert!(rig.runner.record_tool_call(&reference, &record).unwrap());
     assert!(rig

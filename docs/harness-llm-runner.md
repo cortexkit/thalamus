@@ -36,7 +36,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 | the same; a listed head refuses a send's `retention` |
 | `fork_idle_s` | 600 | 600 |
 | `step_events` | `{granularity: "per_completed_step", history_key: "harness"}` (see [Step hints](harness-session-events.md#step-hints-stepfinishedv1)) | the same |
-| `step_hooks` | `["pre_user"]` | `["pre_user"]` |
+| `step_hooks` | `["pre_user", "pre_tool"]`, with the capability `ordered_hook_phases` | the same |
 | `extensions` | `["harness.host_start"]` | none |
 
 Claude Code has the OpenCode 2 base declaration above with three fewer operations
@@ -112,8 +112,8 @@ and a reader may not send. The delivery modes are `tool_result`, `steer` and
 `idle_start`. `max_bytes`,
 `session_capabilities_from`, `retention` and `session_retention` are as above. Its
 `extensions` are `["harness.host_start"]`, which with `session.adopt` starts a head moved
-here. Its `step_events` and `fork_idle_s` are as above. Antigravity declares no
-`step_hooks`.
+here. Its `step_events` and `fork_idle_s` are as above. Its `step_hooks` are
+`["pre_tool"]`: it doesn't declare `pre_user`. It declares `ordered_hook_phases`.
 
 These work as on the other hosts, with what is particular to Antigravity:
 
@@ -460,7 +460,9 @@ A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_item
    route's scope, and checks the answer against the composition;
 3. fetches the system-text items and joins them in plan order;
 4. checks each step-transform item against its provider's declaration
-   (`transform.declare`); only the `pre_user` hook is served;
+   (`transform.declare`). The hooks `pre_user` and `pre_tool` are served, and of
+   `pre_tool` the phases `mutate` and `validate`. Any other hook or phase, and `ops` on
+   `pre_tool`, are refused with the member's place in `plan.step_transform_items`;
 5. refuses a `compaction_item` unless the host renders each step from a compaction view.
 
 The frozen tools are the session's whole tool surface: the host's built-in tools are
@@ -670,6 +672,8 @@ there is one, and otherwise places the note according to the provider's message-
   `turn_system_cleared` before a declared mode is admitted and stored without that name.
 - **Hooks.** The plan's `pre_user` hooks run in plan order on every prompt the runner
   writes, and on every message a person types into the host, before it is stored.
+  Its `pre_tool` hooks run on every call of a plan tool; see
+  [Checks before a tool call](#checks-before-a-tool-call).
 - **Receipts.** Each send is a delivery in the module's ledger (see the
   [delivery receipt contract](delivery-receipt-contract.md)). `delivered` reports `turn`
   for a send that started its own run and `step` for one that joined a running turn;
@@ -2327,6 +2331,45 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   `blocking_limit`), and that synthetic answer never reads as the model's. The kit's
   `media_descriptors_frame_budget` ends this way on Claude Code: its step carries 4.4 MB of
   tool arguments, so its second turn is never asked.
+## Checks before a tool call
+
+A plan can name a step-transform provider for the hook `pre_tool`. It is asked about each
+call of a plan tool before the call goes to the tool's provider: a `mutate` subscription may
+replace the arguments, and a `validate` subscription may refuse the call with a text for the
+model. A subscription's `tools` limits it to those tools. This works the same on all four
+harnesses and for the calls of a fork that may use tools. It covers plan tools only, not a
+host's own tools or `submit_result`.
+
+- **Order.** Every `mutate` in plan order, each with the arguments the one before left. Then
+  arguments that were changed are checked against the tool's schema. Then every `validate` in
+  plan order, with the final arguments. A denial wins over a check that couldn't be made.
+  Each call goes through its own hooks when the host starts it; calls of one reply don't wait
+  for each other. The `machine` argument, which picks the computer, is read from the final
+  arguments.
+- **A call that isn't sent** ends with an error result, and the run goes on. No dispatch is
+  recorded, so `run.tool_calls` has no `dispatched_to` for it.
+
+  | Reason | When | Text for the model | `run.tool_calls` | Display and `tool_times` | `tool_finished` |
+  |---|---|---|---|---|---|
+  | `pre_tool_denied` | A provider refused the call. | The provider's text | `refused` | `denied` | `denied` |
+  | `pre_tool_unavailable` | A provider didn't answer in time, failed, or answered what its phase doesn't allow, and its subscription says `refuse`. With `pass` the call goes on with the arguments it had. | `pre_tool_unavailable: <provider>; the tool was not executed` | `not_executed` | `not_executed` | `denied` |
+  | `invalid_arguments` | A rewrite no longer fits the tool's schema. | The provider and what doesn't fit | `not_executed` | `not_executed` | `denied` |
+
+- **What readers see.** `session.read`, `session.history` and `session.entries` keep the
+  arguments the model wrote, as every later model request does. `run.tool_calls` gives the
+  arguments that ran in `args`. The provider's `note` is stored and served nowhere.
+- **Once per call.** The final arguments are stored in the write that says the call goes out,
+  and a refusal in the write that ends the call. A host that asks again, also after a restart
+  of the module, gets what was stored, and no provider is asked again. Before that write
+  nothing is stored, so a restart asks the hooks again.
+- **Time.** A hook gets its `budget_ms`, at most 30 seconds. That time is not part of what the
+  tool may take: the surface a host gets has the hooks' budgets added to the tool's
+  `reply.max_ms`. While the hooks are out, a host's request is answered within the usual wait
+  slice with `recovering`, and the host asks again.
+- **Stop.** A call whose run is stopped while a hook is out is not sent.
+
+Samples: [`pre-tool-hooks-v1`](../crates/thalamus-harness-module/test-vectors/pre-tool-hooks-v1/),
+recorded on OpenCode 2.
 
 ## Refusals
 

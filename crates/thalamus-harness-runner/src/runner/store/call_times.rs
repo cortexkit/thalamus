@@ -3,10 +3,12 @@
 use super::*;
 use crate::sqlite_integer::{read_optional_u64, sql_i64};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallTimes {
     pub dispatched_at: Option<u64>,
     pub answered_at: Option<u64>,
+    /// Why the plan's checks kept the call from being sent. Such a call has no times.
+    pub refused: Option<String>,
 }
 
 impl Tx<'_> {
@@ -29,19 +31,18 @@ impl Tx<'_> {
     }
 
     pub fn call_times(&self, key: &str) -> rusqlite::Result<CallTimes> {
-        Ok(self
-            .tx
-            .query_row(
-                "SELECT dispatched_at,answered_at FROM harness_runner_call_times WHERE session_ref=?1 AND call_key=?2",
-                params![self.session_ref, key],
-                |row| {
-                    Ok(CallTimes {
-                        dispatched_at: read_optional_u64(row, 0)?,
-                        answered_at: read_optional_u64(row, 1)?,
-                    })
-                },
-            )
-            .optional()?
-            .unwrap_or_default())
+        self.tx
+            .prepare_cached(&format!(
+                "SELECT t.dispatched_at,t.answered_at,{} FROM (SELECT 1)
+                 LEFT JOIN harness_runner_call_times t ON t.session_ref=?1 AND t.call_key=?2",
+                super::pre_tool::REFUSED
+            ))?
+            .query_row(params![self.session_ref, key], |row| {
+                Ok(CallTimes {
+                    dispatched_at: read_optional_u64(row, 0)?,
+                    answered_at: read_optional_u64(row, 1)?,
+                    refused: row.get(2)?,
+                })
+            })
     }
 }

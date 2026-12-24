@@ -48,7 +48,7 @@ pub(super) fn answer(entry: &mut Entry<'_>, beside: &Beside, options: ReadOption
             reason: beside
                 .incomplete_calls
                 .contains(&time.tool_call_id)
-                .then_some(INCOMPLETE),
+                .then(|| INCOMPLETE.to_owned()),
             time,
         })
         .collect();

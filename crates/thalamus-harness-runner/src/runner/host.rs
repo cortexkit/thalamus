@@ -186,6 +186,10 @@ pub struct OpenSurface {
     pub generation: u64,
     pub system_text: Option<String>,
     pub tools: Vec<Value>,
+    /// How much longer each tool may take to answer because of its checks
+    /// ([`super::pre_tool::serve_waits`]). Not a part of the tools the plan offers.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub pre_tool_wait_ms: serde_json::Map<String, Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

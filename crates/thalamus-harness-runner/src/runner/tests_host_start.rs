@@ -223,7 +223,7 @@ fn a_describe_advertises_host_start_exactly_when_its_harness_serves_it() {
         assert_eq!(advertises_host_start(&checked), served, "{harness}");
         assert_eq!(served, harness != crate::runner::host::PI, "{harness}");
         assert!(
-            checked.serves_step_hooks([step_hooks::PRE_USER]),
+            checked.serves_step_hooks([step_hooks::PRE_USER, step_hooks::PRE_TOOL]),
             "{harness}"
         );
     }

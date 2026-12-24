@@ -1511,6 +1511,8 @@ impl Endpoint {
                 }
                 self.runner
                     .record_answered_output(reference, &surface["limits"]);
+                // After everything above that reads the tools as the plan offers them.
+                crate::runner::pre_tool::serve_waits(&mut surface);
                 Ok(surface)
             }
             OUTBOX => self.outbox(reference, session, &value).await,
@@ -1521,7 +1523,7 @@ impl Endpoint {
                     .as_str()
                     .filter(|reason| reason.len() <= 256 && !reason.chars().any(char::is_control))
                     .unwrap_or("install_not_verified");
-                let answer = self
+                let mut answer = self
                     .runner
                     .confirm_surface(reference, generation, verified, reason)
                     .await
@@ -1532,6 +1534,7 @@ impl Endpoint {
                 // A confirmation, verified or not, comes once the offered request has been
                 // rendered to go out.
                 self.stepped_out(reference);
+                crate::runner::pre_tool::serve_waits(&mut answer);
                 Ok(answer)
             }
             TOOLS_EXECUTE | TOOLS_WAIT | TOOLS_CANCEL => {
@@ -2231,6 +2234,8 @@ pub(crate) mod continuation_bridge_test;
 
 #[cfg(test)]
 mod tests {
+    mod pre_tool;
+
     use super::*;
     use super::{bring_in_failure, runs_first_request, BUSY_PASS};
     use crate::runner::stand_in::{fixture, owner, Fixture};

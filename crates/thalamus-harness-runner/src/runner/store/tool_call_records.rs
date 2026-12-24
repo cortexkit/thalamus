@@ -101,9 +101,18 @@ pub struct ToolCallRecord {
     /// with no final answer is `{"unanswered": <why>}`, which proves nothing about whether
     /// the call stopped. `withdraw_pending` also records the next retry's epoch milliseconds.
     pub withdrawal: Option<Value>,
+    /// What the plan's checks before the call changed or refused, or `None` when the call
+    /// went out as the model wrote it.
+    pub pre_tool: Option<super::pre_tool::PreTool>,
 }
 
 impl ToolCallRecord {
+    /// Why the plan's checks kept the call from being sent, when they did. The record then
+    /// holds the call's error result, and no provider has the call.
+    pub fn refused(&self) -> Option<&str> {
+        self.pre_tool.as_ref()?.refused.as_deref()
+    }
+
     pub fn remote_route(&self) -> Option<&cortexkit_role_llm_runner::tool_routes::ToolRoute> {
         self.tool_route.as_ref()?.remote()
     }
@@ -190,14 +199,27 @@ impl ToolCallRecord {
                             Box::new(error),
                         )
                     })?,
+                pre_tool: json(row.get(18)?)?
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            18,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
             },
         ))
     }
 }
 
-const COLUMNS: &str = "session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,withdrawal,tool_route";
+const COLUMNS: &str = "session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,withdrawal,tool_route,\
+     (SELECT p.record FROM harness_runner_pre_tool p WHERE p.session_ref=harness_runner_tool_call.session_ref \
+      AND p.call_key=harness_runner_tool_call.call_key)";
 
-// A routed call's identity is needed for reads as long as its history is kept.
+// A routed call's identity, and what a check made of a call, are needed for reads as long
+// as its history is kept.
 const PRUNABLE_TOMBSTONE: &str = "state='tombstone' AND NOT EXISTS (
     SELECT 1 FROM harness_runner_yielded_call y
     WHERE y.session_ref=harness_runner_tool_call.session_ref
@@ -205,7 +227,10 @@ const PRUNABLE_TOMBSTONE: &str = "state='tombstone' AND NOT EXISTS (
     tool_route IS NULL OR json_extract(tool_route,'$.remote') != 1 OR NOT EXISTS (
         SELECT 1 FROM harness_runner_call_dispatch d
         WHERE d.session_ref=harness_runner_tool_call.session_ref
-          AND d.call_key=harness_runner_tool_call.call_key))";
+          AND d.call_key=harness_runner_tool_call.call_key))
+    AND NOT EXISTS (SELECT 1 FROM harness_runner_pre_tool p
+        WHERE p.session_ref=harness_runner_tool_call.session_ref
+          AND p.call_key=harness_runner_tool_call.call_key)";
 
 /// The provider-side identity of a call still owed a terminal result at retirement.
 pub struct AwaitedCall {
@@ -215,22 +240,43 @@ pub struct AwaitedCall {
     pub scope: String,
 }
 
+/// What a call's record adds to the host's message that made the call.
+#[derive(Default)]
+pub(crate) struct RecordedDispatch {
+    /// Where the call went, when its arguments chose it.
+    pub route: Option<(String, crate::native_tools::tool_routes::RecordedRoute)>,
+    /// What the plan's checks changed or refused.
+    pub pre_tool: Option<super::pre_tool::PreTool>,
+}
+
 impl Tx<'_> {
-    /// Read the route selection only if the lane attempted delivery.
+    /// The provider and route selection of call `key`, if the lane attempted delivery.
     pub(crate) fn dispatched_route(
         &self,
         key: &str,
     ) -> rusqlite::Result<Option<(String, crate::native_tools::tool_routes::RecordedRoute)>> {
+        Ok(self.recorded_dispatch(key)?.and_then(|call| call.route))
+    }
+
+    /// What reads of call `key` need of its record beside the host's own message, or `None`
+    /// when the record says nothing that the message doesn't.
+    pub(crate) fn recorded_dispatch(
+        &self,
+        key: &str,
+    ) -> rusqlite::Result<Option<RecordedDispatch>> {
         let Some(record) = self.tool_call_record(key)? else {
             return Ok(None);
         };
-        let Some(route) = record.tool_route else {
-            return Ok(None);
+        let route = match record.tool_route {
+            Some(route) if self.call_dispatch(key)?.is_some() => Some((record.provider, route)),
+            _ => None,
         };
-        if self.call_dispatch(key)?.is_none() {
-            return Ok(None);
-        }
-        Ok(Some((record.provider, route)))
+        Ok(
+            (route.is_some() || record.pre_tool.is_some()).then_some(RecordedDispatch {
+                route,
+                pre_tool: record.pre_tool,
+            }),
+        )
     }
 
     pub(crate) fn awaited_at_retirement(&self) -> rusqlite::Result<Vec<AwaitedCall>> {
@@ -370,6 +416,9 @@ impl Tx<'_> {
         )?;
         if changed == 1 {
             self.forget_result_cut(&record.call_key)?;
+            if let Some(checked) = &record.pre_tool {
+                self.put_pre_tool(&record.call_key, checked)?;
+            }
         }
         Ok(changed == 1)
     }

@@ -136,6 +136,7 @@ pub(super) async fn chat_with_a_dispatched_call(harness: &'static str, reported:
         provider_key: key.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     };
     let outcome = json!({"outcome": "completed", "result": {"content": []}});
     chat.runner

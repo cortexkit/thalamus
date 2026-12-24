@@ -224,6 +224,7 @@ fn tool_record(key: &str, call: &str) -> ToolCallRecord {
         provider_key: key.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     }
 }
 

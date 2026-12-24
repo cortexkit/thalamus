@@ -76,6 +76,8 @@ mod tests_pi_identity;
 #[cfg(test)]
 mod tests_pi_step_cost;
 #[cfg(test)]
+pub(crate) mod tests_pre_tool_real;
+#[cfg(test)]
 mod tests_server_fallback;
 
 pub mod export {

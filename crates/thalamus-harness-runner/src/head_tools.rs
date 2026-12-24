@@ -34,6 +34,27 @@ pub fn set_wait_slice_for_test(slice: Duration) {
     WAIT_SLICE_MS.store(slice.as_millis() as u64, Ordering::Relaxed);
 }
 
+#[cfg(any(test, feature = "test-seams"))]
+thread_local! {
+    static THREAD_WAIT_SLICE_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`set_wait_slice_for_test`] for the calls of one test on a runtime of its own thread. Tests
+/// that run beside it keep theirs.
+#[cfg(any(test, feature = "test-seams"))]
+pub fn set_thread_wait_slice_for_test(slice: Duration) {
+    THREAD_WAIT_SLICE_MS.set(Some(slice.as_millis() as u64));
+}
+
+/// How long one request waits for its call.
+fn wait_slice() -> Duration {
+    #[cfg(any(test, feature = "test-seams"))]
+    if let Some(slice) = THREAD_WAIT_SLICE_MS.get() {
+        return Duration::from_millis(slice);
+    }
+    Duration::from_millis(WAIT_SLICE_MS.load(Ordering::Relaxed))
+}
+
 /// What a host asks of a plan tool call.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToolOp {
@@ -255,11 +276,11 @@ impl HeadTools {
         let harness = self.interrupts_fenced.get()?;
         match self.runner.pending_interrupt(reference, harness) {
             Ok(None) => None,
-            Ok(Some(_)) => Some(json!({"result": Outcome::ProviderError {
-                code: "call_not_run".into(),
-                message: "The turn was stopped before the call ran.".into(),
-                detail: Value::Null,
-            }, "step_asks": "interrupt"})),
+            Ok(Some(_)) => {
+                let mut answer = checks::turn_stopped();
+                answer["step_asks"] = json!("interrupt");
+                Some(answer)
+            }
             Err(_) => Some(json!({"accepted": false, "reason": "shim_unavailable"})),
         }
     }
@@ -686,8 +707,13 @@ impl HeadTools {
             self.unclaim(&running_key, &settled, &answer, reply.clone());
             return Ok(reply);
         }
-        let (lane, tool, handle) = match self.admit(reference, session, value).await {
-            Ok(Admitted::Run { lane, tool, handle }) => (lane, tool, handle),
+        let (lane, tool, handle, hooks) = match self.admit(reference, session, value).await {
+            Ok(Admitted::Run {
+                lane,
+                tool,
+                handle,
+                hooks,
+            }) => (lane, tool, handle, hooks),
             Ok(Admitted::Answer(reply)) => {
                 self.unclaim(&running_key, &settled, &answer, reply.clone());
                 return Ok(reply);
@@ -702,7 +728,54 @@ impl HeadTools {
                 return Err(reason);
             }
         };
-        let args = match lane.resolve_dispatch(&tool, &value["args"]) {
+        let starting = checks::Unkeyed {
+            target,
+            reference: reference.to_owned(),
+            session: session.to_owned(),
+            key: key.to_owned(),
+            args: value["args"].clone(),
+            settled,
+            answer: answer.clone(),
+            cancelled,
+            activity: move_activity,
+        };
+        match hooks {
+            Some(hooks) => {
+                let loop_ticket = match self.begin_loop_call(reference, &tool, &starting.args, None)
+                {
+                    Ok(ticket) => ticket,
+                    Err(reply) => {
+                        self.unclaim(&running_key, &starting.settled, &answer, reply.clone());
+                        return Ok(reply);
+                    }
+                };
+                self.check_unkeyed(starting, lane, tool, handle, hooks, loop_ticket);
+            }
+            None => {
+                let args = starting.args.clone();
+                self.send_unkeyed(starting, lane, tool, handle, args, None);
+            }
+        }
+        Ok(self.settle(running_key, answer).await)
+    }
+
+    /// Send a claimed call that has no durable key with `args`. A call that can't go out is
+    /// answered through its claim. `loop_ticket` is the call's place among the turn's repeated
+    /// calls, when it was taken before.
+    fn send_unkeyed(
+        self: &Arc<Self>,
+        starting: checks::Unkeyed,
+        lane: Arc<Lane>,
+        tool: String,
+        handle: thalamus_harness::contract::SessionHandle,
+        args: Value,
+        loop_ticket: Option<Option<loops::Ticket>>,
+    ) {
+        let running_key = starting.running_key();
+        let not_sent = |reply: Value| {
+            self.unclaim(&running_key, &starting.settled, &starting.answer, reply);
+        };
+        let args = match lane.resolve_dispatch(&tool, &args) {
             Ok(dispatch) if !dispatch.choice.as_ref().is_some_and(|choice| choice.remote) => {
                 dispatch.args
             }
@@ -712,30 +785,33 @@ impl HeadTools {
                     message: "This call needs a durable key to run on another computer.".into(),
                     detail: Value::Null,
                 });
-                let reply = json!({"result":outcome});
-                self.unclaim(&running_key, &settled, &answer, reply.clone());
-                return Ok(reply);
+                return not_sent(json!({"result":outcome}));
             }
         };
-        let loop_ticket = match self.begin_loop_call(reference, &tool, &args, None) {
-            Ok(ticket) => ticket,
-            Err(reply) => {
-                self.unclaim(&running_key, &settled, &answer, reply.clone());
-                return Ok(reply);
-            }
+        let loop_ticket = match loop_ticket {
+            Some(ticket) => ticket,
+            None => match self.begin_loop_call(&starting.reference, &tool, &args, None) {
+                Ok(ticket) => ticket,
+                Err(reply) => return not_sent(reply),
+            },
         };
         let Some(dispatch_guard) = self.runner.admit_unkeyed_call() else {
-            let reply = durable::cut_by_restart();
-            self.unclaim(&running_key, &settled, &answer, reply.clone());
-            return Ok(reply);
+            return not_sent(durable::cut_by_restart());
         };
         let transport = self.transport.clone();
         let running = self.running.clone();
         let runner = self.runner.clone();
-        let reference = reference.to_owned();
-        let (call, key) = (call.to_owned(), key.to_owned());
-        let forget = running_key.clone();
-        let calling = self.calling(session, &key, &lane);
+        let checks::Unkeyed {
+            target,
+            reference,
+            session,
+            key,
+            settled,
+            cancelled,
+            activity,
+            ..
+        } = starting;
+        let calling = self.calling(&session, &key, &lane);
         // From here the call is out, and the session's next model request carries its
         // result, which decides how a queued send may go out (`runner::dispatched_calls`).
         runner.plan_call_dispatched(&reference, &key);
@@ -753,7 +829,7 @@ impl HeadTools {
                     &tool,
                     CallIdentity {
                         step: None,
-                        tool_call_id: &call,
+                        tool_call_id: &key,
                         call_key: &key,
                         record: Some(&dispatch),
                         log: None,
@@ -781,7 +857,7 @@ impl HeadTools {
             }
             // This token belongs to the call, not the host's execute/wait request or
             // the answer kept around in case the host has not collected it yet.
-            drop(move_activity);
+            drop(activity);
             let known = crate::runner::shutdown_tools::known(&result);
             let _ = settled.send(Some(json!({"result": result})));
             late_published.send_replace(true);
@@ -789,9 +865,8 @@ impl HeadTools {
             dispatch_guard.finished(known, false);
             // The host collects the answer with its next request; one it never asks for
             // again is dropped after a while, unless the key now names a newer call.
-            forget_uncollected_call(running, forget, settled);
+            forget_uncollected_call(running, running_key, settled);
         });
-        Ok(self.settle(running_key, answer).await)
     }
 
     fn begin_tool_write(
@@ -828,7 +903,7 @@ impl HeadTools {
         running_key: (String, String),
         mut answer: tokio::sync::watch::Receiver<Option<Value>>,
     ) -> Value {
-        let slice = Duration::from_millis(WAIT_SLICE_MS.load(Ordering::Relaxed));
+        let slice = wait_slice();
         let settled = match tokio::time::timeout(slice, answer.wait_for(Option::is_some)).await {
             Err(_) => return json!({"pending": true}),
             Ok(Ok(value)) => value.clone().unwrap_or(Value::Null),
@@ -932,7 +1007,16 @@ impl HeadTools {
                 "a call's provider is unreachable and the call can't wait for it; it is refused");
             return Ok(Admitted::Answer(tools_unavailable(Some(module))));
         }
-        Ok(Admitted::Run { lane, tool, handle })
+        // A tool the lane doesn't offer is refused before it goes out, so no hook is asked.
+        let hooks = crate::runner::pre_tool::ToolHooks::of(&record)
+            .filter(|hooks| hooks.cover(&tool) && lane.offers(&tool))
+            .map(Box::new);
+        Ok(Admitted::Run {
+            lane,
+            tool,
+            handle,
+            hooks,
+        })
     }
 
     /// Release the key a call claimed but never started. A request that came for the call
@@ -982,11 +1066,14 @@ enum Admitted {
         lane: Arc<Lane>,
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
+        /// The plan's hooks for this call, when it names any.
+        hooks: Option<Box<crate::runner::pre_tool::ToolHooks>>,
     },
     /// Don't run it: the host is answered this.
     Answer(Value),
 }
 
+mod checks;
 pub mod durable;
 mod loops;
 pub(crate) use durable::withdraw_retiring_calls;

@@ -233,7 +233,7 @@ fn unavailable_target(provider: &str) -> Outcome {
     }
 }
 
-pub(super) fn not_selected() -> Outcome {
+pub(crate) fn not_selected() -> Outcome {
     Outcome::ProviderError {
         code: "tool_not_selected".into(),
         message: "tool not selected at open".into(),

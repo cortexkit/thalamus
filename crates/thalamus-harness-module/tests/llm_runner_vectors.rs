@@ -87,7 +87,7 @@ fn role_describe_reply_is_pinned() {
                 "session.output_refs", "session.output_ref_read", "role.describe", "session.baseline", "session.send", "session.send_status", "send.status", "session.read", "session.history", "session.head", "run.result", "run.status", "run.cancel", "session.retract", "session.subscribe", "run.tool_calls", "session.user_command", "session.user_command_status", "session.upload_begin", "session.upload_append", "session.upload_status", "session.upload_commit", "session.media_read", "session.adopt", "session.refresh", "session.refresh_policy", "session.flush_prefix"
             ], "stability": "alpha"}],
             "implementation_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": ["output_refs", "app_readers", "sender_succession", "read_display_facts", "call_identity", "transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "run_cancel_by_interrupt", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "system_text_default", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "user_commands", "attachments", "adopt", "session_usage", "head_sender", "session_change", "refresh_relaunch", "rich_ui_stamp", "finish_reason", "message_senders", "message_marks", "serves", "agent-data/v1", "harness_move"],
+            "capabilities": ["output_refs", "app_readers", "sender_succession", "read_display_facts", "call_identity", "transcript_reads", "host_history", "history_display", "client_message_id", "run_ops", "run_status", "held_calls", "run_cancel", "run_cancel_by_interrupt", "queue", "steer", "interrupt", "retract", "streaming", "live_events", "plans", "system_text_default", "retention", "delivery_order", "send_status", "run_tool_calls", "run_usage", "turn_directives", "interrupt_reason", "user_commands", "attachments", "adopt", "session_usage", "head_sender", "session_change", "refresh_relaunch", "rich_ui_stamp", "finish_reason", "message_senders", "message_marks", "serves", "agent-data/v1", "harness_move", "ordered_hook_phases"],
             "harness_move": {"format": "harness-move/v1", "exports": [], "imports": [], "within": [
                 {"from": "opencode2", "to": "claude-code"},
                 {"from": "claude-code", "to": "opencode2"},
@@ -100,7 +100,7 @@ fn role_describe_reply_is_pinned() {
             "steer_receipt": "confirm",
             "retention": {"max_seconds": 31536000, "delete_within_ms": 300000},
             "extensions": ["harness.host_start"],
-            "step_hooks": ["pre_user"]
+            "step_hooks": ["pre_user", "pre_tool"]
         })
     );
 }

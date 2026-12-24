@@ -61,6 +61,7 @@ impl Retirement {
             provider_key: key.into(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: None,
         };
         let runner = &self.f.runner;
         assert!(runner.record_tool_call(&self.reference, &record).unwrap());

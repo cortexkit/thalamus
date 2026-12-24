@@ -1,6 +1,7 @@
 //! Neutral tool-call pages backed by the runner's ingested host records.
 use super::store::entry_codec::{CallState, EntryCodec, StoredCall};
-use super::store::tool_call_records::ToolCallRecord;
+use super::store::pre_tool::PreTool;
+use super::store::tool_call_records::{RecordedDispatch, ToolCallRecord};
 use super::*;
 use cortexkit_role_llm_runner::tool_calls::{
     outcomes, RunToolCall, ToolCallsPage, ToolCallsRequest,
@@ -150,6 +151,32 @@ fn refusal_of(text: &str) -> Option<&'static str> {
     [TOOL_NOT_SELECTED, AMBIGUOUS, NOT_FOUND]
         .contains(&text)
         .then_some(cortexkit_role_llm_runner::live::tool_outcomes::DENIED)
+}
+
+/// Why calls of a rebuilt list were refused, by the ordinal of the message and the call's id.
+type Refusals = BTreeMap<(u64, String), String>;
+
+/// List `call` as the plan's checks left it: with the arguments it was sent with, or as never
+/// sent, with the reason kept in `refusals`. A refused call keeps the arguments the model wrote.
+fn apply_checks(call: &mut RunToolCall, checked: &PreTool, refusals: &mut Refusals) {
+    use cortexkit_role_llm_runner::errors::tool_result_reasons::PRE_TOOL_DENIED;
+    if let Some(args) = &checked.args {
+        call.args = args.clone();
+    }
+    if let Some(why) = &checked.refused {
+        let refused = if why == PRE_TOOL_DENIED {
+            outcomes::REFUSED
+        } else {
+            outcomes::NOT_EXECUTED
+        };
+        // An open call takes its outcome from the host's stored result, as every call does.
+        if call.outcome != outcomes::INDETERMINATE && call.outcome != "pending" {
+            call.outcome = refused.to_owned();
+        }
+        call.dispatched_to = None;
+        call.tool_route = None;
+        refusals.insert((call.ordinal, call.tool_call_id.clone()), why.clone());
+    }
 }
 
 /// The size of what a call's record holds as its answer, in the record's own encoding:
@@ -464,6 +491,7 @@ impl Runner {
         Ok(self
             .store
             .snapshot(session_ref, |tx| tx.tool_call_record(key))?
+            .filter(|record| record.refused().is_none())
             .map(|record| record.schema_pin)
             .filter(|pin| !pin.is_empty()))
     }
@@ -483,6 +511,7 @@ impl Runner {
         session: &SessionRecord,
         run: &RunRecord,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        refusals: &mut Refusals,
     ) -> Result<Vec<RunToolCall>, Refusal> {
         let held = self.run_window(session_ref, session, run, guard).await?;
         let mut uses = Vec::new();
@@ -609,6 +638,9 @@ impl Runner {
                 }
                 None => None,
             };
+            if let Some(checked) = record.as_ref().and_then(|record| record.pre_tool.as_ref()) {
+                apply_checks(&mut listed, checked, refusals);
+            }
             calls.push(listed);
         }
         let mut out: Vec<(String, u32, RunToolCall)> = Vec::new();
@@ -642,6 +674,9 @@ impl Runner {
             .with_position(position)
             .with_call_key(record.call_key.as_str());
             listed.dispatched_to = Some(record.provider.clone());
+            if let Some(checked) = &record.pre_tool {
+                apply_checks(&mut listed, checked, refusals);
+            }
             out.push((mid.to_owned(), position, listed));
         }
         out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
@@ -662,6 +697,7 @@ impl Runner {
         session: &SessionRecord,
         run: &RunRecord,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        refusals: &mut Refusals,
     ) -> Result<Vec<RunToolCall>, Refusal> {
         let held = self.run_window(session_ref, session, run, guard).await?;
         let keys = super::call_identity::CallKeys::of(session);
@@ -734,6 +770,9 @@ impl Runner {
                         }
                         None => None,
                     };
+                    if let Some(checked) = record.as_ref().and_then(|r| r.pre_tool.as_ref()) {
+                        apply_checks(&mut call, checked, refusals);
+                    }
                     call.call_key = Some(keyed.key);
                     calls.push(call);
                 }
@@ -764,6 +803,7 @@ impl Runner {
         session: &SessionRecord,
         run: &RunRecord,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        refusals: &mut Refusals,
     ) -> Result<Vec<RunToolCall>, Refusal> {
         let held = self.run_window(session_ref, session, run, guard).await?;
         let mut stored = Vec::new();
@@ -794,11 +834,12 @@ impl Runner {
                 let id = block["id"].as_str().unwrap_or_default();
                 let name = block["name"].as_str().unwrap_or_default();
                 let keyed = keys.pi(&index, message, id)?;
-                let route = keyed
+                let RecordedDispatch { route, pre_tool } = keyed
                     .as_ref()
-                    .map(|keyed| super::call_identity::route_of(tx, keyed))
+                    .map(|keyed| keyed.recorded(|key| tx.recorded_dispatch(key)))
                     .transpose()?
-                    .flatten();
+                    .flatten()
+                    .unwrap_or_default();
                 let dispatched_to = match &keyed {
                     _ if route.is_some() => route.as_ref().map(|(provider, _)| provider.clone()),
                     Some(keyed) => super::call_identity::dispatch_of(tx, keyed, id, true)?
@@ -838,6 +879,9 @@ impl Runner {
                         args.remove(&choice.selected.argument);
                     }
                 }
+                if let Some(checked) = &pre_tool {
+                    apply_checks(&mut call, checked, refusals);
+                }
                 call.call_key = keyed.map(|keyed| keyed.key);
                 calls.push(call);
             }
@@ -849,12 +893,18 @@ impl Runner {
                     call.dispatched_to =
                         super::call_identity::dispatch_of(tx, &keyed, &call.tool_call_id, true)?
                             .map(|(module, _)| module);
-                    if let Some((provider, choice)) = super::call_identity::route_of(tx, &keyed)? {
+                    let RecordedDispatch { route, pre_tool } = keyed
+                        .recorded(|key| tx.recorded_dispatch(key))?
+                        .unwrap_or_default();
+                    if let Some((provider, choice)) = route {
                         call.dispatched_to = Some(provider);
                         call.tool_route = choice.remote().cloned();
                         if let Some(args) = call.args.as_object_mut() {
                             args.remove(&choice.selected.argument);
                         }
+                    }
+                    if let Some(checked) = &pre_tool {
+                        apply_checks(&mut call, checked, refusals);
                     }
                     call.call_key = Some(keyed.key);
                 }
@@ -1001,16 +1051,21 @@ impl Runner {
         // A Pi run's calls are rebuilt from what Pi's journal and the runner hold at each
         // read, and a Claude Code or Antigravity run's from what that agent and the runner
         // hold, never kept with the run; only the cursors handed out are kept.
+        let mut refusals = Refusals::new();
         let rebuilt = if session.harness == crate::runner::host::PI {
-            run.calls = self.pi_calls(&session_ref, &session, &run, guard).await?;
+            run.calls = self
+                .pi_calls(&session_ref, &session, &run, guard, &mut refusals)
+                .await?;
             true
         } else if session.harness == crate::runner::host::CLAUDE_CODE {
             run.calls = self
-                .anthropic_calls(&session_ref, &session, &run, guard)
+                .anthropic_calls(&session_ref, &session, &run, guard, &mut refusals)
                 .await?;
             true
         } else if session.harness == crate::runner::host::ANTIGRAVITY {
-            run.calls = self.step_calls(&session_ref, &session, &run, guard).await?;
+            run.calls = self
+                .step_calls(&session_ref, &session, &run, guard, &mut refusals)
+                .await?;
             true
         } else {
             false
@@ -1029,7 +1084,7 @@ impl Runner {
                 let key = format!("{mid}/{}", call.tool_call_id);
                 if self
                     .store
-                    .snapshot(&session_ref, |tx| tx.dispatched_route(&key))?
+                    .snapshot(&session_ref, |tx| tx.recorded_dispatch(&key))?
                     .is_some()
                 {
                     call.call_key = Some(key);
@@ -1044,7 +1099,7 @@ impl Runner {
         // changed, the whole page is refused `served_bytes_changed`, naming the first one
         // in page order: never a partial page, never a call with missing arguments. A
         // record from an older build that has no part id gets it the same way.
-        let (places, cut_calls, routes) = self.store.snapshot(&session_ref, |tx| {
+        let (places, cut_calls, routes, checks) = self.store.snapshot(&session_ref, |tx| {
             let places = if rebuilt {
                 Vec::new()
             } else {
@@ -1057,21 +1112,29 @@ impl Runner {
                 }
             }
             let mut routes = BTreeMap::new();
+            let mut checks = BTreeMap::new();
             for (index, call) in run.calls.iter().enumerate().skip(start).take(limit) {
                 let own = places
                     .get(index)
                     .map(|(mid, _)| format!("{mid}/{}", call.tool_call_id));
                 for key in call.call_key.iter().chain(&own) {
                     if let Some(record) = tx.tool_call_record(key)? {
+                        let checked = record.pre_tool.is_some();
+                        if let Some(checked) = record.pre_tool {
+                            checks.insert(index, checked);
+                        }
                         if let Some(choice) = record.tool_route {
                             let provider = tx.call_dispatch(key)?.map(|(module, _)| module);
                             routes.insert(index, (provider, choice));
                             break;
                         }
+                        if checked {
+                            break;
+                        }
                     }
                 }
             }
-            Ok((places, cut_calls, routes))
+            Ok((places, cut_calls, routes, checks))
         })?;
         let page = start..(start + limit).min(run.calls.len());
         let wanted: Vec<&str> = page
@@ -1127,15 +1190,21 @@ impl Runner {
                     }
                 }
             }
+            if let Some(checked) = checks.get(&index) {
+                apply_checks(&mut call, checked, &mut refusals);
+            }
             let reason = cut_calls.get(&(call.ordinal, call.tool_call_id.clone()));
             if reason.is_some() {
                 call.outcome = outcomes::NOT_EXECUTED.to_owned();
                 call.dispatched_to = None;
                 call.tool_route = None;
             }
-            let reason = reason.filter(|cause| cause.as_str() == super::cut_steps::INCOMPLETE);
+            let reason = reason
+                .or_else(|| refusals.get(&(call.ordinal, call.tool_call_id.clone())))
+                .filter(|cause| super::cut_steps::tells_reason(cause))
+                .cloned();
             let size = serde_json::to_vec(&call).expect("call is JSON").len()
-                + reason.map_or(0, |reason| reason.len() + 12);
+                + reason.as_ref().map_or(0, |reason| reason.len() + 12);
             if !picked.is_empty() && bytes + size > MAX_BYTES_DEFAULT as usize {
                 break;
             }

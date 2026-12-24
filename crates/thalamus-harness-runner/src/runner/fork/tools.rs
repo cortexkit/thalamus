@@ -37,6 +37,8 @@ use crate::management::SessionScope;
 use crate::native_tools::{self, OpenedRoute, Outcome, Provider, Route};
 use crate::payer::report::Row;
 use crate::runner::host::ToolPosition;
+use crate::runner::pre_tool::{refusal_result, Asked, Checked, ToolHooks};
+use crate::runner::store::pre_tool::PreTool;
 use cortexkit_role_llm_runner::run::StepUsage;
 use cortexkit_role_tool_provider::{
     catalog::CatalogTool, result::ResultFormat, withdraw::WithdrawArguments,
@@ -117,6 +119,9 @@ pub struct CallRoute {
     pub provider: String,
     pub bind: subc_protocol::BindIdentity,
     pub scope: SessionScope,
+    /// What the plan's checks changed in the call before it was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_tool: Option<PreTool>,
 }
 
 pub(super) fn decode(
@@ -158,6 +163,8 @@ pub struct FrozenCatalog {
     pub(super) bind: subc_protocol::BindIdentity,
     pub(super) scope: SessionScope,
     pub tools: HashMap<String, FrozenTool>,
+    /// The checks that the head's plan names for its tool calls. A fork's calls pass them too.
+    hooks: Option<ToolHooks>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +174,8 @@ pub struct FrozenTool {
     pub(super) read_only: bool,
     pub routing_arg: Option<String>,
     pub(super) schema_pin: String,
+    /// The schema the model was offered, kept only when a check may change a call of the tool.
+    schema: Option<Value>,
     tool_result_v1: bool,
 }
 
@@ -201,6 +210,7 @@ impl FrozenCatalog {
             .frozen
             .get(super::session_change::HOST_TOOLS)?
             .as_array()?;
+        let hooks = ToolHooks::of(session);
         let mut tools = HashMap::new();
         for definition in definitions {
             let tool: CatalogTool = serde_json::from_value(definition.clone()).ok()?;
@@ -218,6 +228,10 @@ impl FrozenCatalog {
                     .get(&tool.name)
                     .map(|route| route.routes.argument.clone()),
                 schema_pin,
+                schema: hooks
+                    .as_ref()
+                    .filter(|hooks| hooks.cover(&tool.name))
+                    .map(|_| tool.input_schema.clone()),
                 tool_result_v1: tool.result_format == Some(ResultFormat::ToolResultV1),
             };
             if tools.insert(tool.name, tool_facts).is_some() {
@@ -228,6 +242,7 @@ impl FrozenCatalog {
             bind: session.session_bind().identity,
             scope,
             tools,
+            hooks,
         })
     }
 }
@@ -262,6 +277,9 @@ pub struct Call {
     runner: Weak<Runner>,
     flight: Weak<Flight>,
     pub withdrawal: Mutex<Option<Value>>,
+    /// The checks to run before the call is sent, and the schema their result must fit.
+    hooks: Option<(ToolHooks, Option<Value>)>,
+    checked: Mutex<Option<PreTool>>,
 }
 
 pub struct ToolRun {
@@ -561,7 +579,9 @@ impl Call {
         Ok(runner.store.write(&flight.session_ref, |tx| {
             tx.update_fork_flight(&flight, |_, record| {
                 if pending {
-                    record.calls.insert(self.key.clone(), self.route.clone());
+                    let mut route = self.route.clone();
+                    route.pre_tool.clone_from(&self.checked.lock().unwrap());
+                    record.calls.insert(self.key.clone(), route);
                     Ok(true)
                 } else {
                     Ok(record.calls.remove(&self.key).is_some())
@@ -577,7 +597,65 @@ impl Call {
         }
     }
 
+    /// Run the plan's checks of the call. Answers whether `body` may be sent, with the
+    /// arguments they left in it; otherwise the call has its result, or its run is over.
+    async fn check(&self, run: &ToolRun, step: u64, body: &mut Value) -> bool {
+        let Some((hooks, schema)) = &self.hooks else {
+            return true;
+        };
+        let Some(runner) = self.runner.upgrade() else {
+            return false;
+        };
+        let tool = body["name"].as_str().unwrap_or_default().to_owned();
+        let asked = Asked {
+            step_id: self
+                .position
+                .as_ref()
+                .map_or(&run.run_id, |position| &position.message_id),
+            tool: &tool,
+            tool_call_id: &self.model_id,
+            call_key: Some(&self.key),
+            schema: schema.as_ref(),
+        };
+        let checked = tokio::select! {
+            biased;
+            _ = run.stopped() => return false,
+            checked = runner.check_tool_call(hooks, asked, body["arguments"].clone()) => checked,
+        };
+        match checked {
+            Checked::Send { input, changes } => {
+                // A fork's call never chooses a computer, whoever wrote the argument for it.
+                if run.admitted_tool(step, &tool, &input).is_none() {
+                    run.result(&run.fork_id, &run.run_id, &self.key, refused_tool());
+                    return false;
+                }
+                if !changes.is_empty() {
+                    body["arguments"] = input.clone();
+                    *self.checked.lock().unwrap() = Some(PreTool {
+                        args: Some(input),
+                        changes,
+                        refused: None,
+                    });
+                }
+                true
+            }
+            Checked::Refuse { text, .. } => {
+                let result = refusal_result(&text);
+                run.result(
+                    &run.fork_id,
+                    &run.run_id,
+                    &self.key,
+                    Outcome::Completed { result },
+                );
+                false
+            }
+        }
+    }
+
     async fn dispatch(self: Arc<Self>, run: Arc<ToolRun>, step: u64, mut body: Value) {
+        if !self.check(&run, step, &mut body).await {
+            return;
+        }
         let opened = tokio::select! {
             biased;
             _ = run.stopped() => return,
@@ -916,6 +994,7 @@ impl Runner {
                 provider: tool.provider,
                 bind: catalog.bind.clone(),
                 scope: catalog.scope.clone(),
+                pre_tool: None,
             },
             preset: tool.preset,
             tool_result_v1: tool.tool_result_v1,
@@ -925,6 +1004,12 @@ impl Runner {
             runner: self.self_ref.clone(),
             flight: Arc::downgrade(&flight),
             withdrawal: Mutex::new(None),
+            hooks: catalog
+                .hooks
+                .clone()
+                .filter(|hooks| hooks.cover(name))
+                .map(|hooks| (hooks, tool.schema)),
+            checked: Mutex::default(),
         });
         if !run.register(&flight, step, call.clone()) {
             return Outcome::Cancelled;

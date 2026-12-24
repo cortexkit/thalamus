@@ -21,6 +21,10 @@ pub struct Mc {
     pub declaration: Mutex<Option<Value>>,
     /// The answer to every `transform.hook`.
     pub hook_answer: Mutex<Option<Value>>,
+    /// The answer to a `pre_tool` hook, by its phase, in place of `hook_answer`.
+    pub phase_answers: Mutex<BTreeMap<String, Value>>,
+    /// Hold the next hook's answer after the provider received the request.
+    pub hook_gate: Mutex<Option<NoticeGate>>,
     /// Lose the next hook's reply after the test closes its daemon route.
     pub hook_cut: Mutex<Option<NoticeGate>>,
     /// While set, every call fails.
@@ -60,7 +64,11 @@ impl Mc {
         }
         let answer = match call["method"].as_str() {
             Some("transform.declare") => self.declaration.lock().unwrap().clone(),
-            Some("transform.hook") => self.hook_answer.lock().unwrap().clone(),
+            Some("transform.hook") => {
+                let phase = call["params"]["phase"].as_str().unwrap_or_default();
+                let by_phase = self.phase_answers.lock().unwrap().get(phase).cloned();
+                by_phase.or_else(|| self.hook_answer.lock().unwrap().clone())
+            }
             Some("compaction.setup") => Some(json!({"answer": "ready"})),
             Some("compaction.notice") => Some(json!({"answer": "received"})),
             Some("compaction.ride") => Some(match self.ride_view.lock().unwrap().clone() {
@@ -144,9 +152,18 @@ impl Route for SessionRoute {
         {
             return Err(error);
         }
-        self.mc
+        let answer = self
+            .mc
             .answer(&body, &self.harness, &self.session)
-            .map_err(|_| CallError::Failed("scripted provider unavailable".into()))
+            .map_err(|_| CallError::Failed("scripted provider unavailable".into()));
+        if call["method"] == "transform.hook" {
+            let gate = self.mc.hook_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+        answer
     }
 
     async fn provides(&self, capability: &str) -> Result<bool, String> {

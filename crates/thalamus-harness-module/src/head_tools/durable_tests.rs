@@ -163,6 +163,7 @@ impl Fixture {
             provider_key: KEY.into(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: None,
         };
         assert!(self
             .runner

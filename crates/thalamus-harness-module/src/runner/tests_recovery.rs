@@ -607,6 +607,7 @@ fn answered_call(f: &Fixture, reference: &str, key: &str, call: &str) {
         provider_key: key.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     };
     assert!(f.runner.record_tool_call(reference, &record).unwrap());
     f.runner

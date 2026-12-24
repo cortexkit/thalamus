@@ -1,6 +1,7 @@
 //! One identity projection for attribution, call pages, display rows and live events.
 use super::*;
 use cortexkit_role_llm_runner::read::ToolCallAttribution;
+pub(crate) use store::call_identity::Dispatched;
 
 /// The durable key of an OpenCode 2 tool call, once it was handed to execution:
 /// `<message id>/<call id>`. OpenCode 2 keeps no id of its own for a call: a tool item's
@@ -137,7 +138,8 @@ impl Keyed {
         Ok(self
             .recorded(|key| {
                 let times = tx.call_times(key)?;
-                Ok(times.dispatched_at.is_some().then_some(times))
+                let known = times.dispatched_at.is_some() || times.refused.is_some();
+                Ok(known.then_some(times))
             })?
             .unwrap_or_default())
     }
@@ -435,13 +437,42 @@ pub(crate) fn dispatch_of(
     call: &str,
     pi: bool,
 ) -> rusqlite::Result<Option<(String, String)>> {
-    if let Some(found) = keyed.recorded(|key| tx.call_dispatch(key))? {
+    Ok(match dispatch_or_refusal_of(tx, keyed, call, pi)? {
+        Some(Dispatched::To(module, pin)) => Some((module, pin)),
+        _ => None,
+    })
+}
+
+/// [`dispatch_of`], or why the plan's checks refused the call.
+pub(crate) fn dispatch_or_refusal_of(
+    tx: &store::Tx<'_>,
+    keyed: &Keyed,
+    call: &str,
+    pi: bool,
+) -> rusqlite::Result<Option<Dispatched>> {
+    if let Some(found) = keyed.recorded(|key| tx.dispatch_or_refusal(key))? {
         return Ok(Some(found));
     }
     if pi {
-        return tx.call_dispatch(call);
+        let found = tx.call_dispatch(call)?;
+        return Ok(found.map(|(module, pin)| Dispatched::To(module, pin)));
     }
     Ok(None)
+}
+
+/// Put on a display row's call the schema pin it ran under, or that a check refused it.
+pub(super) fn show_dispatch(
+    call: &mut cortexkit_role_llm_runner::display::ToolCallPart,
+    dispatched: Option<Dispatched>,
+) {
+    call.schema_pin = match dispatched {
+        Some(Dispatched::To(_, pin)) => Some(pin),
+        Some(Dispatched::Refused(why)) => {
+            call.unanswered = Some(store::pre_tool::unanswered(&why).to_owned());
+            None
+        }
+        None => None,
+    };
 }
 
 pub(super) fn route_of(
@@ -600,15 +631,16 @@ pub(super) fn display(
             if id.is_empty() {
                 continue;
             }
-            call.schema_pin = match &keyed {
+            let dispatched = match &keyed {
                 Some(keyed) => {
                     let times = keyed.times(tx)?;
                     call.started_at = times.dispatched_at;
                     call.finished_at = times.answered_at;
-                    dispatch_of(tx, keyed, &id, true)?.map(|(_, pin)| pin)
+                    dispatch_or_refusal_of(tx, keyed, &id, true)?
                 }
                 None => None,
             };
+            show_dispatch(call, dispatched);
             call.call_carrier = keyed.as_ref().and_then(|keyed| keyed.carrier.clone());
             call.call_key = keyed.map(|keyed| keyed.key);
         }
@@ -629,10 +661,11 @@ pub(super) fn display(
             // The call's times are the ones its tool time on `session.read` carries: those
             // OpenCode stored on the item, each absent when OpenCode recorded none.
             (call.started_at, call.finished_at) = super::read::opencode2_tool_times(item);
-            call.schema_pin = match &keyed {
-                Some(keyed) => dispatch_of(tx, keyed, &id, false)?.map(|(_, pin)| pin),
+            let dispatched = match &keyed {
+                Some(keyed) => dispatch_or_refusal_of(tx, keyed, &id, false)?,
                 None => None,
             };
+            show_dispatch(call, dispatched);
             // The call's result sits in the same stored part, so the part's durable call
             // key names the call whose counts it shows.
             if let Some(keyed) = &keyed {
@@ -686,6 +719,7 @@ mod gemini_tests {
             provider_key: key.into(),
             dispatches: 1,
             withdrawal: None,
+            pre_tool: None,
         }
     }
 

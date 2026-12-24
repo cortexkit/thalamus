@@ -47,13 +47,18 @@ async fn an_agent_that_lists_the_runs_tools_already_is_told_nothing() {
         },
     };
     let files = process::home(&folder).join(".gemini/config");
-    host.list(&live, echo.clone()).await.unwrap();
+    host.list(&live, echo.clone(), Duration::ZERO)
+        .await
+        .unwrap();
     assert!(!files.exists());
 
     process::private_dir(&files).unwrap();
     let submit = json!({"name": "submit_result", "input_schema": {"type": "object"}});
     let more = [echo, vec![submit]].concat();
-    let told = host.list(&live, more.clone()).await.unwrap_err();
+    let told = host
+        .list(&live, more.clone(), Duration::ZERO)
+        .await
+        .unwrap_err();
     assert!(told.contains("did not list the run's tools"), "{told}");
     assert_eq!(live.gate.listing(), more);
 }

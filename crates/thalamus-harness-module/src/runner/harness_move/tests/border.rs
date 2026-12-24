@@ -869,6 +869,7 @@ pub(super) fn called(rig: &Rig, key: &str, at: u64) {
         provider_key: key.into(),
         dispatches: 1,
         withdrawal: None,
+        pre_tool: None,
     };
     rig.runner
         .store

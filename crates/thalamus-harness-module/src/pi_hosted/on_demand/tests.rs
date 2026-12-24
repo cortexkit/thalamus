@@ -169,6 +169,7 @@ impl Rig {
             }))
             .unwrap(),
             surface: OpenSurface {
+                pre_tool_wait_ms: Default::default(),
                 generation: 7,
                 system_text: Some("the frozen text".into()),
                 tools: vec![json!({"name":"one"}), json!({"name":"two"})],
