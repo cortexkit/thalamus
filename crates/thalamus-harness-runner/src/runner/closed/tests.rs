@@ -81,15 +81,27 @@ impl HarnessContent for Journal {
             .into_iter()
             .filter_map(|(mid, row)| {
                 let mut blocks = row["message"]["content"].as_array()?.iter();
-                let call = blocks.find(|block| block["type"] == "tool_use")?;
-                let call = if call["name"] == "denied" {
-                    json!({"call_id":call["id"],"started_at_ms":1010,
-                        "permission_decision":{"decision":"deny"}})
-                } else {
+                let call = blocks.find(|block| block["type"] == "tool_use");
+                let call = call.and_then(|call| {
+                    if call["name"] == "denied" {
+                        return Some(json!({"call_id":call["id"],"started_at_ms":1010,
+                            "permission_decision":{"decision":"deny"}}));
+                    }
                     // What Claude Code's hooks reported, which a test puts beside the message.
-                    json!({"call_id":call["id"],"started_at_ms":row["reported_start"].as_u64()?})
-                };
-                let facts = json!({"mid":mid,"tool_calls":[call]});
+                    let started = row["reported_start"].as_u64()?;
+                    Some(json!({"call_id":call["id"],"started_at_ms":started}))
+                });
+                let mut facts = json!({"mid":mid});
+                if let Some(call) = &call {
+                    facts["tool_calls"] = json!([call]);
+                }
+                // Claude Code's own rows name the model of each reply.
+                if let Some(model) = row["model"].as_str() {
+                    facts["provider"] = json!("anthropic");
+                    facts["model"] = json!(model);
+                } else if call.is_none() {
+                    return None;
+                }
                 Some((mid, serde_json::from_value(facts).unwrap()))
             })
             .collect())
