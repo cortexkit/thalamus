@@ -83,6 +83,15 @@ impl crate::native_tools::Provider for Pushing {
         Ok(opened)
     }
 
+    async fn open_release(
+        &self,
+        module_id: &str,
+        bind: Option<&BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<crate::native_tools::OpenedRoute, crate::native_tools::RouteOpenError> {
+        self.inner.open_release(module_id, bind, scope).await
+    }
+
     async fn open_catalog(
         &self,
         module_id: &str,

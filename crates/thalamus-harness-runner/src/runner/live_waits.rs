@@ -169,13 +169,11 @@ impl Runner {
     ) -> Result<T, Error> {
         let waits = self.waits_of(session_ref);
         let (changed, status) = self.store.write(session_ref, |tx| {
-            let before = tx.held_calls()?;
             let changed = change(tx)?;
-            let after = tx.held_calls()?;
-            let status = if before == after {
-                None
-            } else {
+            let status = if tx.held_changed.get() {
                 self.log_status_in(tx, session_ref, &waits)?
+            } else {
+                None
             };
             Ok((changed, status))
         })?;

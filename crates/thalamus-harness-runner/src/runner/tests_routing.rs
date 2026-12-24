@@ -100,6 +100,11 @@ async fn run_endings_share_stable_awaits_on_reads_and_replay() {
         ("cancelled", "auth_required", json!({}), None),
     ];
     for (state, code, mut error, expected) in cases {
+        // Once the time has passed, the wait is told without it.
+        let mut later = expected.clone();
+        if let Some(wait) = &mut later {
+            wait.as_object_mut().unwrap().remove("next_ms");
+        }
         let (f, binding, session, _) = started(false).await;
         let id = f.runner.active_run_id(&session).unwrap();
         // A diagnostic class does not say who acts next, and a cancelled run can
@@ -121,7 +126,8 @@ async fn run_endings_share_stable_awaits_on_reads_and_replay() {
             })
             .unwrap();
 
-        let reads = || async {
+        let reads = |expected: Option<Value>| async {
+            let expected = &expected;
             let mut replies = Vec::new();
             for method in ["run.status", "run.result", "session.head"] {
                 let params = if method == "session.head" {
@@ -165,9 +171,16 @@ async fn run_endings_share_stable_awaits_on_reads_and_replay() {
             replies.push(frame.to_string());
             replies
         };
-        let first = reads().await;
+        let first = reads(expected.clone()).await;
         f.clock.store(FAILED_AT + 90_000, SeqCst);
-        assert_eq!(reads().await, first, "{state}: {code}");
+        let mut replayed = first;
+        if later != expected {
+            for reply in &mut replayed {
+                let next = expected.as_ref().unwrap()["next_ms"].to_string();
+                *reply = reply.replace(&format!("\"next_ms\":{next},"), "");
+            }
+        }
+        assert_eq!(reads(later).await, replayed, "{state}: {code}");
     }
 }
 

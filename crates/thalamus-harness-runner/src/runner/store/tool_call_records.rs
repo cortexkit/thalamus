@@ -465,11 +465,11 @@ impl Tx<'_> {
         now: u64,
     ) -> rusqlite::Result<bool> {
         let reply = reply.map(|reply| serde_json::json!({ "held": reply }).to_string());
-        Ok(self.tx.execute(
+        Ok(self.moved_hold(self.tx.execute(
             "UPDATE harness_runner_tool_call SET state='held', outcome=?6, changed_at=?5 \
              WHERE session_ref=?1 AND call_key=?2 AND state='dispatched' AND incarnation=?3 AND dispatches=?4",
             params![self.session_ref, key, incarnation, dispatches as i64, now as i64, reply],
-        )? == 1)
+        )?))
     }
 
     /// The session's calls that their providers hold, the longest held first, each with the
@@ -535,11 +535,17 @@ impl Tx<'_> {
         outcome: &Value,
         now: u64,
     ) -> rusqlite::Result<bool> {
-        let changed = self.tx.execute(
-            "UPDATE harness_runner_tool_call SET state='done', outcome=?5, args=NULL, changed_at=?6 \
-             WHERE session_ref=?1 AND call_key=?2 AND state IN ('dispatched','held','unknown') AND incarnation=?3 AND dispatches=?4",
-            params![self.session_ref, key, incarnation, dispatches as i64, outcome.to_string(), now as i64],
-        )? == 1;
+        let text = outcome.to_string();
+        let settle = |from: &str| {
+            self.tx.execute(
+                &format!(
+                    "UPDATE harness_runner_tool_call SET state='done', outcome=?5, args=NULL, changed_at=?6 \
+                     WHERE session_ref=?1 AND call_key=?2 AND state IN ({from}) AND incarnation=?3 AND dispatches=?4"
+                ),
+                params![self.session_ref, key, incarnation, dispatches as i64, text, now as i64],
+            )
+        };
+        let changed = settle("'dispatched','unknown'")? == 1 || self.moved_hold(settle("'held'")?);
         if changed {
             // A federation refusal that proves non-delivery supersedes the dispatch
             // marker written before forwarding. Keep earlier attempts of a pure retry.
@@ -632,11 +638,25 @@ impl Tx<'_> {
         dispatches: u64,
         now: u64,
     ) -> rusqlite::Result<bool> {
-        Ok(self.tx.execute(
-            "UPDATE harness_runner_tool_call SET state='unknown', outcome=NULL, args=NULL, changed_at=?5 \
-             WHERE session_ref=?1 AND call_key=?2 AND state IN ('dispatched','held') AND incarnation=?3 AND dispatches=?4",
-            params![self.session_ref, key, incarnation, dispatches as i64, now as i64],
-        )? == 1)
+        let lose = |from: &str| {
+            self.tx.execute(
+                &format!(
+                    "UPDATE harness_runner_tool_call SET state='unknown', outcome=NULL, args=NULL, changed_at=?5 \
+                     WHERE session_ref=?1 AND call_key=?2 AND state='{from}' AND incarnation=?3 AND dispatches=?4"
+                ),
+                params![self.session_ref, key, incarnation, dispatches as i64, now as i64],
+            )
+        };
+        Ok(lose("dispatched")? == 1 || self.moved_hold(lose("held")?))
+    }
+
+    /// Whether a write that puts a call on hold, or takes one off, changed it. The run then
+    /// waits for other calls than before ([`Self::held_changed`]).
+    fn moved_hold(&self, rows: usize) -> bool {
+        if rows == 1 {
+            self.held_changed.set(true);
+        }
+        rows == 1
     }
 
     /// Send call `key` again, from `incarnation`, when its result was lost as sent the
