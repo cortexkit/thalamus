@@ -344,9 +344,9 @@ pub const COMMANDS: &[HelpCommand] = &[
             HelpSubcommand {
                 name: "install",
                 summary: "Install an agent program and show the progress.",
-                synopsis: "harness install claude-code|antigravity|opencode [--json] [--subc <connection-file>]",
+                synopsis: "harness install claude-code|antigravity|opencode|pi [--json] [--subc <connection-file>]",
                 options: &[
-                    HelpOption { spec: "claude-code|antigravity|opencode", description: "The program to install or remove." },
+                    HelpOption { spec: "claude-code|antigravity|opencode|pi", description: "The program to install or remove." },
                     HelpOption { spec: "--json", description: "Print the replies as JSON, one per line, and nothing else." },
                     HelpOption { spec: "--subc <connection-file>", description: "The connection file of the CortexKit service, if not the usual one." },
                     HELP_FLAG,
@@ -355,9 +355,9 @@ pub const COMMANDS: &[HelpCommand] = &[
             HelpSubcommand {
                 name: "remove",
                 summary: "Remove the copies of an agent program that CortexKit installed.",
-                synopsis: "harness remove claude-code|antigravity|opencode [--json] [--subc <connection-file>]",
+                synopsis: "harness remove claude-code|antigravity|opencode|pi [--json] [--subc <connection-file>]",
                 options: &[
-                    HelpOption { spec: "claude-code|antigravity|opencode", description: "The program to install or remove." },
+                    HelpOption { spec: "claude-code|antigravity|opencode|pi", description: "The program to install or remove." },
                     HelpOption { spec: "--json", description: "Print the replies as JSON, one per line, and nothing else." },
                     HelpOption { spec: "--subc <connection-file>", description: "The connection file of the CortexKit service, if not the usual one." },
                     HELP_FLAG,

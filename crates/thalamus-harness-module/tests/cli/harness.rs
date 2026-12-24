@@ -211,7 +211,7 @@ fn the_second_name_runs_harness_and_other_names_need_the_word() {
     };
     let second = help(&second_name(&folder), &["install", "--help"]);
     assert!(
-        second.starts_with("Usage: ck harness install claude-code|antigravity|opencode"),
+        second.starts_with("Usage: ck harness install claude-code|antigravity|opencode|pi"),
         "{second}"
     );
     let first = help(&super::staged_harness(), &["harness", "install", "--help"]);
@@ -231,7 +231,7 @@ fn wrong_arguments_exit_with_two_and_a_missing_service_with_one() {
     let folder = super::scratch::scratch("harness-arguments");
     let program = second_name(&folder);
     let missing = folder.join("no-connection.json");
-    for args in [&[][..], &["install"], &["install", "pi"], &["update"]] {
+    for args in [&[][..], &["install"], &["install", "codex"], &["update"]] {
         let output = Command::new(&program).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty());

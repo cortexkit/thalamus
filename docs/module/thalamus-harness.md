@@ -39,6 +39,7 @@ OpenCode: not installed. To install it, run `ck harness install opencode`.
 ck harness install claude-code
 ck harness install antigravity
 ck harness install opencode
+ck harness install pi
 ```
 
 CortexKit asks you to confirm that it's you, then downloads the program and shows how far it is. Claude Code comes from npm and is about 160 MB; Antigravity comes from Google's release on GitHub and is about 100 to 130 MB. CortexKit installs only a version on a list it has signed, and throws a download away if it isn't exactly the listed file. A copy of your own that works is left as it is, and nothing is downloaded. For your own OpenCode or Pi, see [below](#use-the-opencode-or-pi-you-have).
@@ -53,6 +54,7 @@ If you press Ctrl-C, only the command ends. The install goes on, and `ck harness
 ck harness remove claude-code
 ck harness remove antigravity
 ck harness remove opencode
+ck harness remove pi
 ```
 
 A copy you installed yourself stays. If chats are still using CortexKit's copy, end them first. You can still read old chats after the program is gone.
