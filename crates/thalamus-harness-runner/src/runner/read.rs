@@ -2361,7 +2361,14 @@ impl Runner {
                     }
                 }
                 _ => match self
-                    .fetch(session_ref, session, media, index, &mut prefetched)
+                    .fetch(
+                        session_ref,
+                        session,
+                        media,
+                        index,
+                        sizes.get(position).and_then(|(_, size)| *size),
+                        &mut prefetched,
+                    )
                     .await
                 {
                     Ok(stored) => encode(&stored, true),
@@ -2444,7 +2451,7 @@ impl Runner {
             if picked.len() == 1 && std::mem::take(&mut with_reasoning) {
                 let (index, entry) = &mut picked[0];
                 let stored = self
-                    .fetch(session_ref, session, media, *index, &mut prefetched)
+                    .fetch(session_ref, session, media, *index, None, &mut prefetched)
                     .await?;
                 *entry = encode(&stored, false)?;
                 continue;
@@ -2471,25 +2478,35 @@ impl Runner {
     /// descriptors): from the page's batch (`prefetched`) when it holds the entry, else
     /// read on its own, with no store connection held while the harness answers. An entry
     /// too large for one transport frame is refused, unless an inline or media_refs page
-    /// can serve it with its media replaced by markers or references.
+    /// can serve it with its media replaced by markers or references. `size` is its stored
+    /// size where the caller has it.
     async fn fetch(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         media: MediaMode,
         index: usize,
+        size: Option<usize>,
         prefetched: &mut std::collections::HashMap<usize, super::store::entries::Entry>,
     ) -> Result<super::store::entries::Entry, Refusal> {
         let unreadable = |problem: &str| {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal = index, problem, "session.read page refused");
             Refusal::transient("a transcript entry cannot be read right now")
         };
-        let size = self
-            .store
-            .read(session_ref, |tx| {
-                tx.entry_size(&session.lineage, index as u64)
-            })?
-            .ok_or_else(|| unreadable("entry_missing"))?;
+        // A page asked for all its sizes at once: another read for each message made a page of
+        // 100 wait up to a second for the store on a busy computer.
+        let size = match size {
+            Some(size) => size,
+            None => {
+                #[cfg(any(test, feature = "test-seams"))]
+                super::tests_sweep_cost::count("one message's size", 1);
+                self.store
+                    .read(session_ref, |tx| {
+                        tx.entry_size(&session.lineage, index as u64)
+                    })?
+                    .ok_or_else(|| unreadable("entry_missing"))?
+            }
+        };
         let mut entry = prefetched.remove(&index);
         if size as u64 + FRAME_HEADER > FRAME_LIMIT {
             // A marker read, and a media_refs read, is bounded by the rendered bytes, not a

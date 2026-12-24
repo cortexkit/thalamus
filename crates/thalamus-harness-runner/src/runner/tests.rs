@@ -29,6 +29,9 @@ mod host_start_tests;
 #[path = "tests_no_surface.rs"]
 mod no_surface;
 #[cfg(test)]
+#[path = "tests_page_cost.rs"]
+mod page_cost;
+#[cfg(test)]
 #[path = "tests_pending_endings.rs"]
 mod pending_endings;
 #[cfg(test)]
