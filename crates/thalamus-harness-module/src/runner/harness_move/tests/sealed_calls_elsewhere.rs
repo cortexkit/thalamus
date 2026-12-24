@@ -989,6 +989,9 @@ fn made_by_hand(package: &Package) -> Package {
                 "run": {"run_id": "run-2", "episode": "episode-1", "final": role == "assistant"}}}),
         );
     }
+    // Reasoning that no other model may take: its words, and a summary for hidden ones.
+    entries[9]["parts"] = json!([{"kind": "reasoning", "id": "r", "text": "Blue is missing."},
+        {"kind": "reasoning", "id": "s", "summary": "Looked at the list"}, entries[9]["parts"][0]]);
     entries[8]["facts"].as_object_mut().unwrap().remove("run");
     entries[9]["facts"]
         .as_object_mut()
@@ -1064,6 +1067,19 @@ async fn a_package_made_by_hand_goes_to_every_harness_with_its_facts() {
         assert_eq!(
             last["run"],
             json!({"run_id": "run-2", "episode": "episode-1", "final": true})
+        );
+        let thinking = last["display_reasoning"].as_array().unwrap();
+        let thinking: Vec<_> = thinking
+            .iter()
+            .map(|block| (&block["before"], &block["text"]))
+            .collect();
+        assert_eq!(
+            thinking,
+            [
+                (&json!(0), &json!("Blue is missing.")),
+                (&json!(0), &json!("Looked at the list"))
+            ],
+            "{to}"
         );
         assert_eq!(rows.last().unwrap(), last, "{to}");
     }

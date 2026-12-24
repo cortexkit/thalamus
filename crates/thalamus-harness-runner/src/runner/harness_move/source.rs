@@ -16,7 +16,7 @@ use super::{
     mapping::{attachment, Mapping, Reply, Row, Source},
     package::{
         self,
-        facts::{Slot, Told},
+        facts::{Slot, Thought, Told},
     },
     result_cuts::MappedCut,
     sealed_list::BlockPart,
@@ -710,10 +710,12 @@ impl FromPackage {
         if let Some(at) = told.and_then(|facts| facts.written_at).or(at) {
             self.written_at = at;
         }
+        let thoughts = thoughts(entry);
         beside::Source {
             written_at: self.written_at,
             results_at: None,
-            told: told.map(|facts| {
+            told: (told.is_some() || !thoughts.is_empty()).then(|| {
+                let facts = told.cloned().unwrap_or_default();
                 let slots = slots.iter().map(|slot| match slot {
                     OriginalSlot::Part(at) => Slot::Part(entry.parts[*at].id().to_owned()),
                     OriginalSlot::Result(call) => {
@@ -725,14 +727,47 @@ impl FromPackage {
                     _ => Slot::Part(String::new()),
                 });
                 Told {
-                    facts: named_carrier(facts.clone(), &self.runner_module),
+                    facts: named_carrier(facts, &self.runner_module),
                     incomplete_calls: Vec::new(),
                     slots: slots.collect(),
                     calls: own,
+                    parts: entry
+                        .parts
+                        .iter()
+                        .map(|part| (part.id().to_owned(), matches!(part, Part::Text(_))))
+                        .collect(),
+                    thoughts,
                 }
             }),
         }
     }
+}
+
+/// The words of the reasoning of `entry`, a reply, or the summary that stands for them (runner
+/// contract `harness_move.display_reasoning`). What the harness itself wrote into a reasoning
+/// part isn't the model's thinking.
+fn thoughts(entry: &Entry) -> Vec<Thought> {
+    if entry.role != Role::Assistant {
+        return Vec::new();
+    }
+    let by_host = |id: &str| {
+        let marks = entry.facts.iter().flat_map(|facts| &facts.host_parts);
+        marks.into_iter().any(|mark| mark.part == id)
+    };
+    let parts = entry.parts.iter().enumerate();
+    let words = parts.filter_map(|(before, part)| {
+        let Part::Reasoning(part) = part else {
+            return None;
+        };
+        let words = [&part.text, &part.summary].into_iter().flatten();
+        let text = words.into_iter().find(|text| !text.is_empty())?;
+        (!by_host(&part.id)).then(|| Thought {
+            part: Some(part.id.clone()),
+            before,
+            text: text.clone(),
+        })
+    });
+    words.collect()
 }
 
 /// Name the runner that made a call's key wherever its own rows leave it out: beside this
