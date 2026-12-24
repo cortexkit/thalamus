@@ -274,6 +274,35 @@ impl StatusReader {
         reader
     }
 
+    /// A reader of the signed list with `harnesses`, on a Windows computer with `folders` as
+    /// its PATH and `app_data` as `%APPDATA%`.
+    #[cfg(all(test, windows))]
+    pub(crate) fn on_windows(
+        root: PathBuf,
+        harnesses: serde_json::Value,
+        folders: Vec<PathBuf>,
+        app_data: Option<PathBuf>,
+    ) -> Self {
+        use crate::harness_versions::{list_tests, ListState};
+        std::fs::write(root.join("config.json"), "{\"format\":2}").unwrap();
+        let trust = Arc::new(list_tests::active());
+        let bundle = list_tests::signed_bundle(harnesses);
+        let list = ListState::open(&root, Some(&trust), list_tests::now(), Some(&bundle));
+        let list = ListClient::new(list, move || (Some(trust.clone()), list_tests::now()));
+        let mut reader = Self::new(root.clone(), InstallStore::new(root), Arc::new(list));
+        reader.search = Some(SearchEnvironment {
+            platform: SearchPlatform::Windows,
+            path_dirs: folders,
+            home: None,
+            local_app_data: None,
+            app_data,
+            program_files: None,
+            data_home: None,
+            login_dirs: Vec::new(),
+        });
+        reader
+    }
+
     /// The module's own reader, which also keeps the list fresh. Needs a Tokio runtime.
     pub(crate) fn refreshing(root: PathBuf) -> Self {
         Self::with_list(root, |list| {

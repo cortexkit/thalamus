@@ -1,9 +1,9 @@
 use std::process::Command;
 
-use ed25519_dalek::{Signer, SigningKey};
 use tokio::net::TcpStream;
 
 use super::*;
+pub(super) use crate::harness_versions::list_tests::{signed_bundle, signed_list};
 use crate::{harness_install::download_tests, harness_versions::HARNESS_LIST_LEVEL};
 
 const CC: DiscoverableHarness = DiscoverableHarness::ClaudeCode;
@@ -87,27 +87,6 @@ pub(super) fn seed(rig: &Rig, active: &str, rollback: Option<&str>) -> PathBuf {
 
 fn disk_state(rig: &Rig) -> Value {
     serde_json::from_slice(&fs::read(rig.path(STATE)).unwrap()).unwrap()
-}
-
-pub(super) fn signed_bundle(harnesses: Value) -> Vec<u8> {
-    signed_list(1, harnesses)
-}
-
-pub(super) fn signed_list(seq: u64, harnesses: Value) -> Vec<u8> {
-    // Reuse the public RFC 8032 example signer already trusted by the list fixtures.
-    let signer = SigningKey::from_bytes(b"\x4c\xcd\x08\x9b\x28\xff\x96\xda\x9d\xb6\xc3\x46\xec\x11\x4e\x0f\x5b\x8a\x31\x9f\x35\xab\xa6\x24\xda\x8c\xf6\xed\x4f\xb8\xa6\xfb");
-    let document = json!({
-        "format":"harness-versions/v1", "seq":seq, "issued_at":fixture::now().to_string(),
-        "valid_until":fixture::expired().to_string(), "harnesses":harnesses,
-    })
-    .to_string();
-    let digest = Sha256::digest(&document);
-    let sig = signer.sign(&[b"harness-versions/v1\0".as_slice(), &digest].concat());
-    let signature: String = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
-    serde_json::to_vec(
-        &json!({"document":document,"key_id":"3d4017c3e843895a","signature":signature}),
-    )
-    .unwrap()
 }
 
 pub(crate) fn listed(version: &str, min_level: u64, artifacts: Value) -> Value {

@@ -250,7 +250,10 @@ impl Endpoint {
                         .as_ref()
                         .filter(|_| host.settled_retry(&reference).is_some())
                     {
-                        let _ = endpoint.take_in(&reference, false).await;
+                        let read = endpoint.take_in(&reference, false);
+                        #[cfg(test)]
+                        let read = crate::runner::store::harness_content::catching_up(read);
+                        let _ = read.await;
                         return;
                     }
                     if let Err(error) = runner.recover_pi_handoffs(&host, &reference).await {
@@ -264,7 +267,10 @@ impl Endpoint {
                     // text went out; this read is for a call of its that was lost.
                     if let Some(endpoint) = endpoint {
                         tokio::time::sleep(SETTLED_READ_AFTER).await;
-                        let _ = endpoint.take_in(&reference, false).await;
+                        let read = endpoint.take_in(&reference, false);
+                        #[cfg(test)]
+                        let read = crate::runner::store::harness_content::catching_up(read);
+                        let _ = read.await;
                     }
                 });
             }));
@@ -312,7 +318,10 @@ impl Endpoint {
         let reference = reference.to_owned();
         tokio::spawn(async move {
             // A failure is logged where it happens; the next read tries again.
-            let _ = this.take_in(&reference, false).await;
+            let read = this.take_in(&reference, false);
+            #[cfg(test)]
+            let read = crate::runner::store::harness_content::catching_up(read);
+            let _ = read.await;
             this.stored_by_pi(&reference, false).await;
         });
     }

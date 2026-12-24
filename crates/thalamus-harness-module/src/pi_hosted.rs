@@ -100,8 +100,9 @@ pub(crate) fn start_for_import_test(
     supervise::start_with(settings)
 }
 
-/// [`start_for_import_test`] for the Pi a person installed. Its models are listed too.
-#[cfg(all(unix, test))]
+/// The hosted heads behind a test's endpoint, for the Pi a person installed. Its models are
+/// listed too.
+#[cfg(all(any(unix, windows), test))]
 pub(crate) fn start_persons_for_test(
     fixture: &crate::pi_head::open::tests::Fixture,
     data: &std::path::Path,
@@ -156,7 +157,7 @@ pub(crate) fn start_for_move_test(
     supervise::start_with_catalog(settings, Some(std::sync::Arc::new(serves)))
 }
 
-#[cfg(all(unix, test))]
+#[cfg(all(any(unix, windows), test))]
 #[allow(clippy::too_many_arguments)]
 fn settings_for_test(
     endpoint: &std::sync::Arc<crate::pi_head::open::Endpoint>,

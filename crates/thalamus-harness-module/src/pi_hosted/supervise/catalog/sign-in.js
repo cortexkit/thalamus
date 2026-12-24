@@ -31,6 +31,7 @@ export default async function signIn(pi) {
       contextWindow: 8192, maxTokens: 1024 }],
   });
   if (process.env.CATALOG_TEST_STALL) {
-    pi.on("session_start", () => new Promise(resolve => setTimeout(resolve, 30_000)));
+    // Never answers, however long the module waits. The timer keeps Pi running.
+    pi.on("session_start", () => new Promise(() => setInterval(() => {}, 60_000)));
   }
 }

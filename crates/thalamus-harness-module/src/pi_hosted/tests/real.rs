@@ -689,16 +689,25 @@ impl Rig {
             .await;
     }
 
+    /// Adopts the session as its owner does, who repeats a `transient` refusal: a Pi's
+    /// extension attaches a moment before Pi answers its first command, and until that answer
+    /// the runner says that the host is recovering.
     async fn adopt_plan(&self, runner: &crate::runner::Runner, plan: Value) {
         let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
-        open_tests::call_as(
-            runner,
-            &self.core(),
-            "session.adopt",
-            json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
-        )
-        .await
-        .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+        let request = json!({"send_id": format!("adopt:{identity}"), "plan": plan});
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let core = self.core();
+            let adopted =
+                open_tests::call_as(runner, &core, "session.adopt", request.clone()).await;
+            match adopted {
+                Ok(_) => return,
+                Err(refusal) if refusal.code == "transient" && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(refusal) => panic!("session.adopt refused: {refusal:?}"),
+            }
+        }
     }
 
     /// Waits until the stand-in model service has a request holding `text`.

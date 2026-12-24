@@ -1,22 +1,22 @@
 //! A chat on the Pi a person installed with npm, on a computer without `config.json`: the
 //! real program, the four published sign-in plugins, and a loopback model.
 
-use std::{collections::BTreeMap, mem::MaybeUninit, os::unix::fs::MetadataExt, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, time::SystemTime};
 
-use rustix::fs::inotify;
-
-use super::{pi::journal, *};
+use super::*;
 use crate::{
-    config::HostedHeadsConfig, harness_install::download_tests::Registry,
-    harness_ops::tests::Rig as Search, harness_programs::Programs,
+    config::HostedHeadsConfig, harness_ops::StatusReader, harness_programs::Programs,
     pi_head::open::tests as open_tests, pi_hosted, runtime_trees::RuntimeTree,
 };
+#[cfg(target_os = "linux")]
+use crate::{harness_install::download_tests::Registry, harness_ops::tests::Rig as Search};
 use std::{fs, sync::Arc};
 
 const CHAT: &str = "052216c3-ef7e-41bc-8be3-000000000001";
 const EMPTY: &[Row<'_>] = &[];
 
 /// Serve the packages of the set that `probes/pi-sign-ins/set.mjs` wrote to `folder`.
+#[cfg(target_os = "linux")]
 fn serve(npm: &Registry, folder: &Path) -> Value {
     let mut set: Value =
         serde_json::from_slice(&fs::read(folder.join("set.json")).unwrap()).unwrap();
@@ -40,7 +40,7 @@ fn serve(npm: &Registry, folder: &Path) -> Value {
 }
 
 /// A home folder as a person who uses Pi has it. The extension says when it is loaded.
-fn persons_home(home: &Path) -> BTreeMap<PathBuf, (Vec<u8>, i64)> {
+fn persons_home(home: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
     let agent = home.join(".pi/agent");
     let extension = agent.join("extensions/mine.ts");
     fs::create_dir_all(extension.parent().unwrap()).unwrap();
@@ -58,7 +58,7 @@ fn persons_home(home: &Path) -> BTreeMap<PathBuf, (Vec<u8>, i64)> {
     files(home)
 }
 
-fn files(home: &Path) -> BTreeMap<PathBuf, (Vec<u8>, i64)> {
+fn files(home: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
     let mut found = BTreeMap::new();
     let mut waiting = vec![home.join(".pi")];
     while let Some(dir) = waiting.pop() {
@@ -68,7 +68,8 @@ fn files(home: &Path) -> BTreeMap<PathBuf, (Vec<u8>, i64)> {
             if metadata.is_dir() {
                 waiting.push(path);
             } else {
-                found.insert(path.clone(), (fs::read(&path).unwrap(), metadata.mtime()));
+                let changed = metadata.modified().unwrap();
+                found.insert(path.clone(), (fs::read(&path).unwrap(), changed));
             }
         }
     }
@@ -76,10 +77,13 @@ fn files(home: &Path) -> BTreeMap<PathBuf, (Vec<u8>, i64)> {
 }
 
 /// Sees every file that is opened, read, written, made or deleted in the person's `.pi`.
+#[cfg(target_os = "linux")]
 struct Watch(std::os::fd::OwnedFd);
 
+#[cfg(target_os = "linux")]
 impl Watch {
     fn on(home: &Path) -> Self {
+        use rustix::fs::inotify;
         let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
         let mut waiting = vec![home.join(".pi")];
         while let Some(dir) = waiting.pop() {
@@ -98,13 +102,166 @@ impl Watch {
     }
 
     fn events(&self) -> Vec<String> {
-        let mut buffer = [MaybeUninit::uninit(); 4096];
+        use rustix::fs::inotify;
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
         let mut reader = inotify::Reader::new(&self.0, &mut buffer);
         let mut seen = Vec::new();
         while let Ok(event) = reader.next() {
             seen.push(format!("{:?} {:?}", event.events(), event.file_name()));
         }
         seen
+    }
+}
+
+/// Windows tells nobody which files were read, so there the test only compares them at the end.
+#[cfg(windows)]
+struct Watch;
+
+#[cfg(windows)]
+impl Watch {
+    fn on(_home: &Path) -> Self {
+        Self
+    }
+
+    fn events(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Copy what npm installed to `to`, its links included.
+#[cfg(unix)]
+fn copy_prefix(from: &Path, to: &Path) {
+    let copied = process::Command::new("cp")
+        .args(["-R", "--reflink=auto"])
+        .args([from, to])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+}
+
+/// Copy what npm installed to `to`. On Windows it makes no links.
+#[cfg(windows)]
+fn copy_prefix(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_prefix(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// What a computer has around the search for programs. Dropping it ends the search.
+struct Computer {
+    reader: Arc<StatusReader>,
+    #[cfg(target_os = "linux")]
+    _kept: (Registry, Search),
+    #[cfg(windows)]
+    _kept: (Files, tempfile::TempDir),
+}
+
+/// Python serving a folder's files on a loopback address.
+#[cfg(windows)]
+struct Files(process::Child, String);
+
+#[cfg(windows)]
+impl Files {
+    fn of(folder: &Path) -> Self {
+        let mut child = process::Command::new("python3")
+            .args([
+                "-u",
+                "-m",
+                "http.server",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--directory",
+            ])
+            .arg(folder)
+            .stdout(process::Stdio::piped())
+            .stderr(process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        // "Serving HTTP on 127.0.0.1 port 54321 (http://127.0.0.1:54321/) ..."
+        let port = line.split(' ').nth(5).unwrap_or_else(|| panic!("{line}"));
+        let address = format!("http://127.0.0.1:{port}");
+        Self(child, address)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn listed(set: Value) -> Value {
+    json!({"pi": {"default": "1.11.0", "sign_ins": [set],
+        "versions": [{"version": "1.11.0", "label": "verified"}]}})
+}
+
+/// A computer whose `PATH` has npm's folder and Node, and whose npm registry is this process.
+#[cfg(target_os = "linux")]
+async fn computer(sign_ins: &Path, prefix: &Path, node: &Path) -> Computer {
+    let npm = Registry::start().await;
+    let set = serve(&npm, sign_ins);
+    let bin = prefix.join("bin");
+    let search = Search::searching(
+        listed(set),
+        &[bin.to_str().unwrap(), node.to_str().unwrap()],
+    );
+    Computer {
+        reader: computer.reader.clone(),
+        _kept: (npm, search),
+    }
+}
+
+/// A Windows computer whose `PATH` has only Node, so Pi is found in npm's own folder. That it
+/// is found through `PATH` as well is checked first.
+#[cfg(windows)]
+async fn computer(sign_ins: &Path, prefix: &Path, node: &Path) -> Computer {
+    let mut set: Value =
+        serde_json::from_slice(&fs::read(sign_ins.join("set.json")).unwrap()).unwrap();
+    let files = Files::of(sign_ins);
+    for plugin in set["plugins"].as_array_mut().unwrap() {
+        for package in plugin["packages"].as_array_mut().unwrap() {
+            let name = package["url"].as_str().unwrap().rsplit('/').next();
+            package["url"] = json!(format!("{}/{}", files.1, name.unwrap()));
+        }
+    }
+    let find = |folders: Vec<PathBuf>, app_data: Option<PathBuf>| {
+        let data = tempfile::tempdir().unwrap();
+        let reader = StatusReader::on_windows(
+            data.path().to_owned(),
+            listed(set.clone()),
+            folders,
+            app_data,
+        );
+        (data, Arc::new(reader))
+    };
+    let in_path = find(vec![prefix.to_owned(), node.to_owned()], None);
+    let in_npms_folder = find(vec![node.to_owned()], prefix.parent().map(Path::to_owned));
+    for (_, reader) in [&in_path, &in_npms_folder] {
+        let (found, _) = reader
+            .persons_pi()
+            .await
+            .unwrap_or_else(|why| panic!("{}", why.reason()));
+        assert_eq!(found.version, "1.11.0");
+        println!("found {}", found.entry.display());
+    }
+    let (data, reader) = in_npms_folder;
+    Computer {
+        reader,
+        _kept: (files, data),
     }
 }
 
@@ -134,7 +291,11 @@ fn assert_the_copy_loads_what_theirs_does(node: &Path, theirs: &Path, ours: &Pat
     "#;
     let loaded = |root: &Path| -> Vec<String> {
         let scratch = tempfile::tempdir().unwrap();
-        let output = process::Command::new(node)
+        let mut command = process::Command::new(node);
+        command.env_clear();
+        #[cfg(windows)]
+        command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        let output = command
             .args([
                 "--experimental-import-meta-resolve",
                 "--input-type=module",
@@ -142,7 +303,6 @@ fn assert_the_copy_loads_what_theirs_does(node: &Path, theirs: &Path, ours: &Pat
                 LOAD,
             ])
             .arg(root)
-            .env_clear()
             .env("HOME", scratch.path())
             .env("PI_CODING_AGENT_DIR", scratch.path())
             .stdin(process::Stdio::null())
@@ -169,30 +329,21 @@ async fn scenario(source: PathBuf) {
             .expect("THALAMUS_TEST_PI_SIGN_INS holds a set"),
     );
     // Its own prefix, because this test takes it away.
-    let prefix = source.join("prefix");
-    let copied = process::Command::new("cp")
-        .args(["-R", "--reflink=auto"])
-        .args([&installed, &prefix])
-        .status()
-        .unwrap();
-    assert!(copied.success());
-    let node = process::Command::new("which").arg("node").output().unwrap();
-    let node = PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
+    let prefix = source.join("npm");
+    copy_prefix(&installed, &prefix);
+    let modules = if cfg!(windows) {
+        prefix.join("node_modules")
+    } else {
+        prefix.join("lib/node_modules")
+    };
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join(format!("node{}", std::env::consts::EXE_SUFFIX)))
+        .find(|node| node.is_file())
+        .expect("node on PATH");
 
-    let npm = Registry::start().await;
-    let set = serve(&npm, &sign_ins);
-    let listed = json!({"pi": {"default": "1.11.0", "sign_ins": [set],
-        "versions": [{"version": "1.11.0", "label": "verified"}]}});
-    let bin = prefix.join("bin");
-    let search = Search::searching(
-        listed,
-        &[
-            bin.to_str().unwrap(),
-            node.parent().unwrap().to_str().unwrap(),
-        ],
-    );
-    let data = search.reader.root().to_owned();
-    let programs = Programs::new(search.reader.clone());
+    let computer = computer(&sign_ins, &prefix, node.parent().unwrap()).await;
+    let data = computer.reader.root().to_owned();
+    let programs = Programs::new(computer.reader.clone());
     programs.pi.clean_up_from_now().await;
 
     let model = Model::start("pi");
@@ -234,11 +385,9 @@ async fn scenario(source: PathBuf) {
     fs::create_dir(&folder).unwrap();
     let sessions = source.join("sessions/project");
     fs::create_dir_all(&sessions).unwrap();
-    fs::write(
-        sessions.join(format!("{CHAT}.jsonl")),
-        journal(&folder, CHAT, true),
-    )
-    .unwrap();
+    let empty = json!({"type":"session","version":3,"id":CHAT,"cwd":folder,
+        "timestamp":"2026-01-01T00:00:00Z"});
+    fs::write(sessions.join(format!("{CHAT}.jsonl")), format!("{empty}\n")).unwrap();
     let watch = Watch::on(&home);
     let started = std::time::Instant::now();
     let chat = Chat::install(&runner, &folder, "pi", CHAT, EMPTY, 0).await;
@@ -259,9 +408,9 @@ async fn scenario(source: PathBuf) {
                 .starts_with("own-1.11.0-")
         })
         .expect("the copy");
-    let package = Path::new("node_modules").join(crate::pi_program::find::PACKAGE);
-    let theirs = prefix.join("lib").join(&package);
-    assert_the_copy_loads_what_theirs_does(&node, &theirs, &own.join(&package));
+    let package = Path::new(crate::pi_program::find::PACKAGE);
+    let ours = own.join("node_modules").join(package);
+    assert_the_copy_loads_what_theirs_does(&node, &modules.join(package), &ours);
 
     // The person updates Pi in the middle of an answer, which takes the files away under it.
     // The answer ends, and the next message is answered as well.
@@ -270,7 +419,7 @@ async fn scenario(source: PathBuf) {
         while model.captures().len() == asked {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        fs::rename(prefix.join("lib"), prefix.join("away")).unwrap();
+        fs::rename(&modules, prefix.join("away")).unwrap();
         open_tests::release_held_reply(model.port);
     };
     let (second, ()) = tokio::join!(

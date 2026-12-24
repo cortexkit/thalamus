@@ -2097,7 +2097,11 @@ async fn start_real_pi_binary(
     // Pi makes its session file itself here, so the launch names none in advance.
     let _attach = f.endpoint.host.host_pi(&token, PathBuf::new(), rpc.clone());
     let mut events: Vec<Value> = Vec::new();
-    let state = rpc.get_state().await.expect("Pi answers get_state");
+    // Pi answers once it has started, which takes a slow computer longer than any command.
+    let state = rpc
+        .call(json!({"type": "get_state"}), Duration::from_secs(60))
+        .await
+        .expect("Pi answers get_state");
     let session = state["sessionId"]
         .as_str()
         .expect("get_state names the session")

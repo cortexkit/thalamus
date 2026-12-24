@@ -245,3 +245,19 @@ impl Journal {
 fn bytes(rows: &[Row]) -> Vec<String> {
     rows.iter().map(|row| row.to_string()).collect()
 }
+
+/// A chat's start must not read its host's history. The guard that tests hold over a start
+/// refuses the read that follows an attach as well, but doesn't blame the start for it.
+#[tokio::test]
+async fn the_history_guard_does_not_count_a_read_that_catches_up() {
+    let _guard = HistoryReadGuard::arm("catches-up");
+    let read = catching_up(async { check_history_read("catches-up") }).await;
+    assert!(read.is_err());
+}
+
+#[tokio::test]
+#[should_panic(expected = "host history reads during admission: admission-reads")]
+async fn the_history_guard_counts_a_read_of_the_admission() {
+    let _guard = HistoryReadGuard::arm("admission-reads");
+    let _ = check_history_read("admission-reads");
+}

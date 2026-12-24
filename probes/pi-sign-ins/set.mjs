@@ -45,7 +45,9 @@ for (const spec of wanted) {
   try {
     writeFileSync(join(work, "package.json"), JSON.stringify({ private: true, dependencies: { [name]: version } }));
     execFileSync("npm", ["install", "--package-lock-only", "--ignore-scripts", "--omit=peer", "--legacy-peer-deps", "--no-audit", "--no-fund",
-      "--cache", join(work, "cache")], { cwd: work, stdio: ["ignore", "ignore", "inherit"] });
+      "--cache", "cache"], { cwd: work, stdio: ["ignore", "ignore", "inherit"],
+      // On Windows npm is a script for the command prompt.
+      shell: process.platform === "win32" });
     const { packages } = JSON.parse(readFileSync(join(work, "package-lock.json"), "utf8"));
     const listed = [];
     for (const [path, entry] of Object.entries(packages)) {

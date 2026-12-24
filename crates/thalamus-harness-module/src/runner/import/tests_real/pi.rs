@@ -57,7 +57,7 @@ pub(super) fn assert_list_rows(actual: &Value, mut expected: Vec<Value>) {
     assert_eq!(*actual, json!(expected));
 }
 
-pub(super) fn journal(folder: &Path, id: &str, empty: bool) -> String {
+fn journal(folder: &Path, id: &str, empty: bool) -> String {
     let mut entries =
         vec![json!({"type":"session","version":3,"id":id,"cwd":folder,"timestamp":AT})];
     if !empty {

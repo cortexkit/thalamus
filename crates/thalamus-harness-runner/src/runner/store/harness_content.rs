@@ -23,6 +23,17 @@ use std::sync::{Arc, Mutex};
 static BLOCKED_HISTORY: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(any(test, feature = "test-seams"))]
+tokio::task_local! { static CATCHING_UP: (); }
+
+/// Run `read`, which reads a journal on a task of its own because its host attached or changed
+/// its state. No admission waits for it, so a [`HistoryReadGuard`] refuses it without counting
+/// it, and the next read makes up for it.
+#[cfg(any(test, feature = "test-seams"))]
+pub async fn catching_up<F: std::future::Future>(read: F) -> F::Output {
+    CATCHING_UP.scope((), read).await
+}
+
 /// A test can forbid module-side host history reads for one native session.
 #[cfg(any(test, feature = "test-seams"))]
 pub struct HistoryReadGuard(String);
@@ -56,7 +67,9 @@ impl Drop for HistoryReadGuard {
 #[cfg(any(test, feature = "test-seams"))]
 pub fn check_history_read(native: &str) -> Result<(), String> {
     if let Some(attempted) = BLOCKED_HISTORY.lock().unwrap().get_mut(native) {
-        *attempted += 1;
+        if CATCHING_UP.try_with(|()| ()).is_err() {
+            *attempted += 1;
+        }
         return Err(format!("test forbids a host history read for {native}"));
     }
     Ok(())

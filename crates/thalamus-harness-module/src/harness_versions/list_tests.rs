@@ -87,6 +87,28 @@ pub(crate) fn expired() -> Timestamp {
     "2040-01-02T00:00:00Z".parse().unwrap()
 }
 
+/// A list with `harnesses`, signed by the key that [`active`] trusts.
+pub(crate) fn signed_bundle(harnesses: Value) -> Vec<u8> {
+    signed_list(1, harnesses)
+}
+
+pub(crate) fn signed_list(seq: u64, harnesses: Value) -> Vec<u8> {
+    // Reuse the public RFC 8032 example signer already trusted by the list fixtures.
+    let signer = SigningKey::from_bytes(b"\x4c\xcd\x08\x9b\x28\xff\x96\xda\x9d\xb6\xc3\x46\xec\x11\x4e\x0f\x5b\x8a\x31\x9f\x35\xab\xa6\x24\xda\x8c\xf6\xed\x4f\xb8\xa6\xfb");
+    let document = json!({
+        "format":"harness-versions/v1", "seq":seq, "issued_at":now().to_string(),
+        "valid_until":expired().to_string(), "harnesses":harnesses,
+    })
+    .to_string();
+    let digest = Sha256::digest(&document);
+    let sig = signer.sign(&[b"harness-versions/v1\0".as_slice(), &digest].concat());
+    let signature: String = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    serde_json::to_vec(
+        &json!({"document":document,"key_id":"3d4017c3e843895a","signature":signature}),
+    )
+    .unwrap()
+}
+
 /// OpenCode's four sign-in plugins as the list names them. `file` gives the download of each
 /// package, by its name and version. Plugins share some packages, and one has a package of
 /// its own inside another.

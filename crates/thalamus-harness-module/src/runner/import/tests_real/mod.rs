@@ -1,7 +1,7 @@
 //! Import through the management and runner handlers, with real hosts and a loopback model.
 
 mod opencode2;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), windows))]
 mod persons_pi;
 #[cfg(unix)]
 mod pi;
@@ -478,6 +478,12 @@ fn assert_list_rows(harness: &str, actual: &Value, expected: Vec<Value>) {
     #[cfg(unix)]
     if harness == "pi" {
         pi::assert_list_rows(actual, expected);
+        return;
+    }
+    #[cfg(windows)]
+    if harness == "pi" {
+        assert!(expected.is_empty(), "only an empty chat is imported here");
+        assert_eq!(*actual, json!([]));
         return;
     }
 
