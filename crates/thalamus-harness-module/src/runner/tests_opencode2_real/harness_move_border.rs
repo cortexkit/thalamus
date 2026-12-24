@@ -1245,8 +1245,10 @@ async fn real_harness_move_after_a_border_to_antigravity() {
     turn(&runner, &moved.binding, "AGY-TURN-2").await;
     let next = contents_with("AGY-TURN-2");
     assert_eq!(next.matches(SMALL_PNG).count(), 1, "{next}");
-    let (_, read) = read_through(&runner, &moved.binding, border.ordinal + 1_000).await;
-    let read = json!(read).to_string();
+    let in_use = json!({"from_ordinal": border.ordinal + 1, "limit": 100,
+        "media": "media_refs", "tool_media": "refs"});
+    let read = ask(&runner, &moved.binding, "session.read", in_use).await;
+    let read = read.unwrap().to_string();
     assert!(
         read.contains("\"media_ref\"") && !read.contains("file://"),
         "{read}"

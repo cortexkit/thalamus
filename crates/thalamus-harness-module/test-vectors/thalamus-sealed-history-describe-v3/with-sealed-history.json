@@ -194,6 +194,56 @@
     "max_seconds": 31536000
   },
   "sealed_history": {
+    "formats": {
+      "broca": [
+        "record-fields/v1",
+        "record-fields/v2",
+        "record-fields/v3",
+        "record-fields/v4",
+        "record-fields/v5",
+        "record-fields/v6",
+        "record-fields/v7",
+        "record-fields/v8",
+        "record-fields/v9",
+        "record-fields/v10",
+        "record-fields/v11",
+        "record-fields/v12",
+        "record-fields/v13",
+        "record-fields/v14",
+        "record-fields/v15",
+        "record-fields/v16",
+        "record-fields/v17",
+        "record-fields/v18",
+        "sealed-import/v1",
+        "sealed-import/v2",
+        "session-storage/v1",
+        "tool-routes/v1"
+      ],
+      "thalamus-harness": [
+        "record-fields/v1",
+        "record-fields/v2",
+        "record-fields/v3",
+        "record-fields/v4",
+        "record-fields/v5",
+        "record-fields/v6",
+        "record-fields/v7",
+        "record-fields/v8",
+        "record-fields/v9",
+        "record-fields/v10",
+        "record-fields/v11",
+        "record-fields/v12",
+        "record-fields/v13",
+        "record-fields/v14",
+        "record-fields/v15",
+        "record-fields/v16",
+        "record-fields/v17",
+        "record-fields/v18",
+        "sealed-import/v1",
+        "sealed-import/v2",
+        "session-storage/v1",
+        "tool-routes/v1"
+      ]
+    },
     "reads": [
       "thalamus-harness",
       "broca"

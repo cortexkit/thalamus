@@ -245,7 +245,7 @@ async fn real_antigravity_shows_the_pictures_of_people_and_tools() {
     let rows = messages(&before, "session-history-display");
     let files: Vec<&Value> = rows
         .iter()
-        .flat_map(|row| row["parts"].as_array().unwrap())
+        .flat_map(|row| row["row"]["parts"].as_array().unwrap())
         .flat_map(|part| match part["type"].as_str() {
             Some("file") => vec![part],
             _ => part["files"].as_array().into_iter().flatten().collect(),

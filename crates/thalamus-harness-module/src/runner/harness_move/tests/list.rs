@@ -197,7 +197,7 @@ async fn harness_move_list_names_where_every_part_came_from() {
                     [
                         ["0", []],
                         ["1", ["0"]],
-                        ["2", ["call_pictures"], [["1", []], ["2", []]]],
+                        ["2", ["call_pictures"], [["1", ["0"]], ["2", ["1"]]]],
                         ["3", ["call_words"]]
                     ]
                 ]]
@@ -218,7 +218,11 @@ async fn harness_move_list_names_where_every_part_came_from() {
                     [
                         ["0", []],
                         ["1", ["0"]],
-                        ["call_pictures", ["call_pictures"], [["1", []], ["2", []]]],
+                        [
+                            "call_pictures",
+                            ["call_pictures"],
+                            [["1", ["0"]], ["2", ["1"]]]
+                        ],
                         ["call_words", ["call_words"]]
                     ]
                 ]]

@@ -9,7 +9,7 @@ The answers of `role.describe` for OpenCode 2 sessions, recorded from the module
 
 What the second one adds:
 
-- `sealed_history`: the store that this module writes, and the two that it reads. `broca` is Model Runner's.
+- `sealed_history`: the store that this module writes, and the two that it reads. `broca` is Model Runner's. New since v2: `formats`, every format name that this module can read in each of them. `session.head` names what a chat needs, as `sealed_formats`.
 - `harness_move.exports` and `harness_move.imports`: the harnesses whose chats go to another runner as a package, and those that take one.
 - the pairs to Pi in `harness_move.within`, which exist only with sealed files.
 - the operations of these moves, and the group `sealed_history`.

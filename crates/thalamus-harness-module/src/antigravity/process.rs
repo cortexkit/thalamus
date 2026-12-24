@@ -474,7 +474,8 @@ mod tests {
         assert!(!cwd(&folder).to_str().unwrap().contains(r"\\?\"));
         let module = folder.join("ck-thalamus-harness.exe");
         private_dir(&home(&folder).join(".gemini/config")).unwrap();
-        write_tool_config(&folder, &[], false, "http://127.0.0.1:99/mcp", "t", &module).unwrap();
+        let mcp = "http://127.0.0.1:99/mcp";
+        write_tool_config(&folder, &[], Duration::ZERO, false, mcp, "t", &module).unwrap();
         let hooks = home(&folder).join(".gemini/config/hooks.json");
         let hooks: Value = serde_json::from_slice(&std::fs::read(hooks).unwrap()).unwrap();
         let command = &hooks["thalamus-tool-gate"]["PreToolUse"][0]["hooks"][0]["command"];

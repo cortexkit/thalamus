@@ -44,7 +44,7 @@ impl Runner {
             return Ok(None);
         };
         let refused = |refusal: super::super::Refusal| refusal.message;
-        if self.has_left(reference) || !self.may_seal(files, reference).map_err(refused)? {
+        if !self.may_seal(files, reference).map_err(refused)? {
             return Ok(None);
         }
         let closed = self.store.read(reference, |tx| tx.closed_session());

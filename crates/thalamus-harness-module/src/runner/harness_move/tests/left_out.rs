@@ -38,8 +38,18 @@ fn started(world: &mut World, source: &Rig, to: &'static str, moved: &Moved) -> 
             let steps = world.moves.antigravity.lock().unwrap()[&moved.intent.id].clone();
             let names = StepNames::after_border(moved.intent.id);
             let rows = steps.iter().enumerate().map(|(at, step)| {
+                let media = step["media"].clone();
                 let step = serde_json::from_value(step.clone()).unwrap();
                 let mut row = agy::body(&names.mid(at as i64), &step);
+                // The agent has the pictures beside the body, and the runner keeps rows of them.
+                if media.is_array() {
+                    let parts = row["parts"].as_array_mut().unwrap();
+                    parts.retain(|part| part.get("inlineData").is_none());
+                    if let Some(result) = parts[0].get_mut("functionResponse") {
+                        result.as_object_mut().unwrap().remove("parts");
+                    }
+                    row["pictures"] = media;
+                }
                 // The agent's journal has these on every step.
                 row["stepDigest"] = json!(format!("moved-{at}"));
                 row["status"] = json!(3);

@@ -953,28 +953,6 @@ struct Moved {
     view: View,
 }
 
-/// A coordinator offers a move by the chat's own names, before anything stops, and compares them
-/// again once the chat is frozen.
-async fn says_its_formats(runner: &Runner, owner: &Binding, before: &Value, frozen: &Value) {
-    use cortexkit_role_llm_runner::sealed::{
-        check_formats, missing_format, Formats, SealedHistory,
-    };
-    let describe = call(runner, owner, "role.describe", json!({}))
-        .await
-        .unwrap();
-    let member: SealedHistory = serde_json::from_value(describe["sealed_history"].clone()).unwrap();
-    let needed: Formats = serde_json::from_value(before["sealed_formats"].clone()).unwrap();
-    check_formats(&needed).unwrap();
-    assert_eq!(
-        missing_format(Some(&needed), member.formats.as_ref()),
-        Ok(())
-    );
-    assert_eq!(frozen["sealed"]["formats"], before["sealed_formats"]);
-    for part in frozen["sealed"]["parts"].as_array().unwrap() {
-        assert!(needed.contains_key(part["store"].as_str().unwrap()));
-    }
-}
-
 /// Freeze, export, import and start, each on a runner of its own.
 async fn move_chat(world: &mut World, rig: &mut Rig, move_id: &str, to: &str) -> Moved {
     move_chat_cut(world, rig, move_id, to, FirstCut::Translated).await
@@ -988,10 +966,7 @@ async fn move_chat_cut(
     first_cut: FirstCut,
 ) -> Moved {
     let owner = owner_of(rig);
-    let before = call(&rig.runner, &owner, "session.head", json!({}));
-    let before = before.await.unwrap();
     let frozen = freeze(&rig.runner, &owner, move_id, to).await.unwrap();
-    says_its_formats(&rig.runner, &owner, &before, &frozen).await;
     rig.runner = world.runner();
     let again = freeze(&rig.runner, &owner, move_id, to).await.unwrap();
     assert_eq!(again, frozen, "the kept answer");
@@ -1907,9 +1882,11 @@ async fn without_sealed_history_a_move_id_is_an_unknown_member() {
     assert_ne!(with, describe);
     let sealed_describe = with.clone();
     cortexkit_role_llm_runner::describe::check_describe(&with).unwrap();
+    let readable = thalamus_harness_archive::readable_formats();
     assert_eq!(
         with["sealed_history"],
-        json!({"store": "thalamus-harness", "reads": ["thalamus-harness", "broca"]})
+        json!({"store": "thalamus-harness", "reads": ["thalamus-harness", "broca"],
+            "formats": {"thalamus-harness": readable, "broca": readable}})
     );
     // Without sealed history no chat goes to another runner or comes from one.
     let four = json!([OPENCODE2, CLAUDE_CODE, PI, ANTIGRAVITY]);
@@ -1944,12 +1921,12 @@ fn record_describes(without: &Value, with: &Value) {
         (
             "without-sealed-history.json",
             without,
-            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v2/without-sealed-history.json"),
+            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v3/without-sealed-history.json"),
         ),
         (
             "with-sealed-history.json",
             with,
-            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v2/with-sealed-history.json"),
+            include_str!("../../../../test-vectors/thalamus-sealed-history-describe-v3/with-sealed-history.json"),
         ),
     ];
     for (name, answer, recorded) in samples {
@@ -2025,7 +2002,10 @@ async fn the_answers_have_the_contracts_recorded_members() {
     let frozen = freeze(&rig.runner, &owner, "one", CLAUDE_CODE)
         .await
         .unwrap();
-    assert_same_members(&frozen, "freeze-does-not-fit");
+    let mut without_formats = frozen.clone();
+    let sealed = without_formats["sealed"].as_object_mut().unwrap();
+    assert!(sealed.remove("formats").is_some());
+    assert_same_members(&without_formats, "freeze-does-not-fit");
     let package = call(
         &rig.runner,
         &owner,
@@ -2454,6 +2434,8 @@ mod beside;
 
 #[path = "sealed_calls_elsewhere.rs"]
 mod elsewhere;
+#[path = "sealed_formats.rs"]
+mod formats;
 #[path = "left_out.rs"]
 mod left_out;
 #[path = "packaged.rs"]

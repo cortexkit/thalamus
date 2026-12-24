@@ -28,6 +28,13 @@ struct Daemon {
     connection: PathBuf,
     methods: Arc<Mutex<Vec<String>>>,
     /// The program's own port of the connection each request came on.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            dead_code,
+            reason = "only the Linux test finds the process that holds the port"
+        )
+    )]
     asked: mpsc::Receiver<u16>,
     /// Lets the request that `asked` told about be answered.
     answer: tokio::sync::mpsc::UnboundedSender<()>,

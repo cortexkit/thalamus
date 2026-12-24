@@ -404,7 +404,7 @@ async fn reads_name_pictures_without_reading_them() {
     }
     assert!(result(&plain).get("parts").is_none(), "{plain}");
     assert_eq!(
-        rows["messages"][6]["parts"][0]["files"][0]["media"]["sha256"],
+        rows["messages"][6]["row"]["parts"][0]["files"][0]["media"]["sha256"],
         digest(BLUE)
     );
     let calls = entries["entries"][5]["parts"].as_array().unwrap();

@@ -53,9 +53,13 @@ package. Agent Coordination offers a destination harness only when the pair is l
 
 While the deployment keeps sealed history (`closed_history.enabled`), the description
 also carries `sealed_history: {store: "thalamus-harness", reads: ["thalamus-harness", "broca"]}`
-with its group: it also opens the sealed files that Model Runner wrote. `exports` and
+with its group: it also opens the sealed files that Model Runner wrote. Its `formats` names
+every format that this version can read in each store, and `session.head` (`sealed_formats`)
+and the freeze answer name those that a chat's own files need. They leave the names out when
+the files can't be read just now, and Agent Coordination then offers no move to another
+runner. `exports` and
 `imports` then name OpenCode 2, Claude Code, Pi and Antigravity
-([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v2/)).
+([both answers as recorded](../crates/thalamus-harness-module/test-vectors/thalamus-sealed-history-describe-v3/)).
 It lists `harness_move.freeze`, `harness_move.export`,
 `harness_move.import`, `harness_move.abort`, `harness_move.package_page`,
 `harness_move.media_page`, `harness_move.release_package`, `sealed_history.leave`,
