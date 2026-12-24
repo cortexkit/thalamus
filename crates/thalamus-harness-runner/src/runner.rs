@@ -85,6 +85,7 @@ pub mod reattach_evidence;
 mod record_patch;
 pub mod recovery;
 pub(crate) mod reply_method;
+mod reply_model;
 mod restart;
 mod service_tier;
 #[cfg(any(test, feature = "test-seams"))]

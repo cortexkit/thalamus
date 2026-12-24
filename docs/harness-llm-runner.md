@@ -1670,6 +1670,14 @@ before Pi gives it an id; its entry and its display row name the provisional id 
 `live_id`, also after a restart. Sealed files and move packages carry neither
 `joined_sends` nor `live_id`.
 
+An assistant entry names the model that wrote it as `reply_model: {provider, model}`, on
+`session.read` with `include_display_facts`. OpenCode 2, Pi and Claude Code store it with the
+reply. Antigravity's journal names no model, so there it is the run's. When the provider answered
+with another model than the one asked for, it is the one that answered. A reply that no model
+wrote, or whose id the contract doesn't allow, has none; the session's selection is never put
+in its place. Sealed files and move packages carry it, so a reply keeps it when its session
+changes harness.
+
 The runner marks supported parts of a user message that the host wrote rather than the
 person. A Claude Code session marks its interrupt markers (`host_code`
 `interrupted` or `interrupted_for_tool_use`; Claude Code 2.1.318 writes them as

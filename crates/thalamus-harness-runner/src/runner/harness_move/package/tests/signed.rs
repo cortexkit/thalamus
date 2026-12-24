@@ -251,7 +251,7 @@ pub(super) fn record(harness: &str, rows: &[Value], package: &[u8], folder: &Pat
         return;
     }
     let published = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../thalamus-harness-module/test-vectors/thalamus-move-package-v1.1")
+        .join("../thalamus-harness-module/test-vectors/thalamus-move-package-v1.2")
         .join(harness);
     for (name, content) in [
         ("package.jsonl", &package),

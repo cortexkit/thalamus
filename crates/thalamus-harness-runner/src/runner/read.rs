@@ -995,6 +995,7 @@ pub(super) struct Beside {
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
     host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
     model_fallback: Option<cortexkit_role_llm_runner::display::ModelFallback>,
+    reply_model: Option<cortexkit_role_llm_runner::read::ReplyModel>,
     host_frame: Option<cortexkit_role_llm_runner::attribution::HostFrame>,
     host_frames: Vec<cortexkit_role_llm_runner::attribution::HostFrame>,
     joined_sends: Vec<cortexkit_role_llm_runner::read::JoinedSend>,
@@ -1057,8 +1058,8 @@ pub(super) struct Entry<'a> {
     /// The model handoff a stored assistant boundary identifies, also on the display row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_fallback: Option<cortexkit_role_llm_runner::display::ModelFallback>,
-    /// The model that wrote a reply which came here with a change of harness, when the source
-    /// told it. A session's own replies name theirs inside the stored message.
+    /// The model that wrote a reply, as its harness recorded it. For a reply that came here with a
+    /// change of harness it is the model that the other harness named, if it named one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_model: Option<cortexkit_role_llm_runner::read::ReplyModel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2217,7 +2218,9 @@ impl Runner {
                 tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
                 host_parts: beside.host_parts,
                 model_fallback: beside.model_fallback,
-                reply_model: None,
+                reply_model: beside
+                    .reply_model
+                    .filter(|_| stored.runner_entry().is_none()),
                 part_orders: self.read_part_orders(
                     session_ref,
                     session,
@@ -2889,6 +2892,14 @@ impl Runner {
             let facts = self.stored_server_fallback_facts(session_ref, session, role, message)?;
             beside.host_parts = facts.host_parts;
             beside.model_fallback = facts.model_fallback;
+            beside.reply_model = self.reply_model(
+                session_ref,
+                session,
+                mid,
+                message,
+                run_id,
+                beside.model_fallback.as_ref(),
+            )?;
         } else if beside.host_frame.is_none() && beside.host_frames.is_empty() {
             beside.host_parts =
                 self.host_parts_of(session_ref, session, mid, role, message, sent)?;
@@ -3262,7 +3273,9 @@ impl Runner {
             tool_times: display_tool_times(beside.tool_times, &beside.cut_calls),
             host_parts: beside.host_parts,
             model_fallback: beside.model_fallback,
-            reply_model: None,
+            reply_model: beside
+                .reply_model
+                .filter(|_| stored.runner_entry().is_none()),
             part_orders: self.read_part_orders(
                 session_ref,
                 session,
