@@ -246,7 +246,7 @@ async fn a_package_that_cannot_be_used_ends_the_install_and_leaves_nothing() {
         .as_str()
         .unwrap()
         .contains("@cortexkit/opencode-openai-auth"));
-    assert_eq!(failed["received_bytes"].is_u64(), true);
+    assert!(failed["received_bytes"].is_u64());
     assert!(versions(&rig).is_empty());
 }
 
