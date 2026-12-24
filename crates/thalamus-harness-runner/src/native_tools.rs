@@ -4041,7 +4041,7 @@ impl OwnerLane {
                                 call_id,
                                 name,
                                 &self.module_id,
-                                reason,
+                                reason.clone(),
                                 crate::now().0,
                             ),
                         );
