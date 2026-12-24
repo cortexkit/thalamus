@@ -219,7 +219,7 @@ fn signature_and_purpose_are_checked_before_the_product_is_parsed() {
         Some(&active),
         "document must be a JSON object",
     );
-    reject(&mut list, BUNDLE, None, "no verified trust list");
+    reject(&mut list, BUNDLE, None, "no key is trusted");
     reject(
         &mut list,
         &invalid_signature(),

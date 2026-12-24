@@ -32,12 +32,21 @@ impl Trust {
     /// somebody holds the list back. This build can't read such a list yet, so it then trusts
     /// nobody.
     pub fn of_this_build(root: &Path) -> Option<Self> {
-        let keys = root.parent()?.join(FLEET_KEYS);
         // Only a clear "there is none" counts: a folder that can't be looked at may be there.
-        match std::fs::symlink_metadata(keys) {
-            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Some(Self::BuiltIn),
-            _ => None,
+        // Each level is looked at by itself, because Windows also says "not found" for a path
+        // through something that is no folder.
+        let mut at = root.parent()?.to_owned();
+        for level in Path::new(FLEET_KEYS) {
+            at.push(level);
+            match std::fs::symlink_metadata(&at) {
+                Ok(found) if found.is_dir() => {}
+                Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(Self::BuiltIn)
+                }
+                _ => return None,
+            }
         }
+        None
     }
 }
 
