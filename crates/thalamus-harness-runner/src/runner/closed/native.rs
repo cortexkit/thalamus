@@ -506,7 +506,22 @@ impl<'a> Rows<'a> {
 /// Move onto the message what only its facts can say after a change of harness: the names of its
 /// files, for which the new harness's file can have no place, and which calls the model provider
 /// ran itself. The sealed form keeps both on the parts.
+///
+/// It keeps one answer to whose words the message has, and to whether a provider may drop it.
+/// The facts and the entry can differ on a message of several sends, where each names one of
+/// them. The facts name the agent. `keep` stays the entry's, because its digest covers it.
 fn told_by_facts(entry: &mut Entry, facts: &mut Map<String, Value>) {
+    if entry.speaks_for.is_some() && !facts.is_empty() {
+        let named = facts.get("speaks_for").cloned();
+        entry.speaks_for = named.and_then(|named| serde_json::from_value(named).ok());
+    }
+    if let Some(notice) = entry.notice.as_ref().filter(|_| !facts.is_empty()) {
+        if notice.keep {
+            facts.insert("keep".into(), json!(true));
+        } else {
+            facts.remove("keep");
+        }
+    }
     let positions = super::part_positions(entry);
     for named in facts
         .remove("file_names")

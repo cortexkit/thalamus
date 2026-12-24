@@ -9,7 +9,7 @@
 //!
 //! Rule ids such as W1.3a or W2.5 name rules of that crate's CONTRACT.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use cortexkit_role_compaction::read::Entry;
@@ -1441,10 +1441,14 @@ impl Runner {
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
         // Every stored mark counts, a send's from before entries carried it included: the
         // mark is in no checksum, so serving it moves no digest, history version or view.
+        // A message that holds several sends has the mark of the one handed over first, or none
+        // when that one has none, as `session.read` serves it (llm-runner `joined_sends`).
         let (delivered, speakers): (Vec<_>, Vec<_>) = delivered.into_iter().unzip();
+        let mut told = HashSet::new();
         known.speaks_for = delivered
             .iter()
             .zip(speakers)
+            .filter(|(message, _)| told.insert(message.mid.as_str()))
             .filter_map(|(message, speaks_for)| Some((message.mid.clone(), speaks_for?)))
             .collect();
         known.notices = notice_origins(owner, delivered);

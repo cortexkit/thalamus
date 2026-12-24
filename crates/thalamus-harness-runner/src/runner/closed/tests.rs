@@ -28,6 +28,7 @@ use thalamus_harness_archive::SealedThrough as Border;
 mod notes;
 mod part_names;
 mod samples;
+mod speakers;
 
 pub(in crate::runner) const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
