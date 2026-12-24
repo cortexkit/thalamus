@@ -100,7 +100,7 @@ fn role_describe_reply_is_pinned() {
             "steer_receipt": "confirm",
             "retention": {"max_seconds": 31536000, "delete_within_ms": 300000},
             "extensions": ["harness.host_start"],
-            "step_hooks": ["pre_user", "pre_tool"]
+            "step_hooks": ["pre_user", "pre_tool", "post_tool"]
         })
     );
 }

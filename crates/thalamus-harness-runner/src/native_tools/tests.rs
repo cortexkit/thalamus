@@ -47,6 +47,7 @@ impl Lane {
                 kept_restart: None,
                 dispatch: None,
                 cut: crate::native_tools::result_intake::CutSettings::shared(),
+                hooks: Default::default(),
             },
             args,
         )

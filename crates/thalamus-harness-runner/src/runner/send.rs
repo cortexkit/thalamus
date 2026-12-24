@@ -2086,6 +2086,7 @@ impl Runner {
         let mut serving_facts = None;
         let limits = super::run_params::parse(&object)?;
         let mut step_items = Vec::new();
+        let mut user_grants = Vec::new();
         // The plan's display-only end-of-turn word, kept with the plan in force.
         let mut turn_end_word = None;
         let mut reply_method = None;
@@ -2214,6 +2215,7 @@ impl Runner {
                 .await??;
                 clock.step("step_declare");
                 step_items = spec.step_items.clone();
+                user_grants = spec.user_grants.clone();
                 turn_end_word = spec.turn_end_word.clone();
                 reply_method = spec.reply_method;
                 bootstrap.system = admitted.system.clone();
@@ -2621,6 +2623,7 @@ impl Runner {
                 ..Default::default()
             }),
             step_items,
+            user_grants,
             imported_calls: Vec::new(),
             excluded_message_ids: Default::default(),
             // Set by the store when it writes a new record (`Tx::put_session`).

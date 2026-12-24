@@ -11,7 +11,7 @@ use std::time::Duration;
 use store::tool_call_records::{CallState, ToolCallRecord};
 use tokio::sync::oneshot;
 
-const KEY: &str = "msg_a/call_1";
+pub(super) const KEY: &str = "msg_a/call_1";
 
 /// One subscription to `phase`, of provider `module`, for every tool.
 fn item(module: &str, phase: &str, on_unavailable: &str) -> Value {
@@ -19,12 +19,13 @@ fn item(module: &str, phase: &str, on_unavailable: &str) -> Value {
         "phase": phase, "ops": [], "on_unavailable": on_unavailable, "budget_ms": 20_000}]})
 }
 
-struct Rig {
-    f: Fixture,
-    mc: Arc<Mc>,
-    reference: String,
-    native: String,
-    tools: Arc<HeadTools>,
+/// Shared with the tests of the `post_tool` hooks.
+pub(super) struct Rig {
+    pub f: Fixture,
+    pub mc: Arc<Mc>,
+    pub reference: String,
+    pub native: String,
+    pub tools: Arc<HeadTools>,
 }
 
 /// The module's plan tool calls for the fixture's host, as the module starts them.
@@ -45,7 +46,7 @@ impl Rig {
     }
 
     /// A session with a running turn, whose plan names the hooks `items`.
-    async fn with(items: Vec<Value>, change: impl FnOnce(&Fixture, &mut Value)) -> Self {
+    pub async fn with(items: Vec<Value>, change: impl FnOnce(&Fixture, &mut Value)) -> Self {
         let f = fixture();
         let mc = Arc::new(Mc::default());
         attach_to_runner(&f.runner, &f.store, &mc);
@@ -96,14 +97,14 @@ impl Rig {
 
     /// Hold the next hook after its provider got the request: `.0` tells that it did, and `.1`
     /// lets it answer.
-    fn hold_hook(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub fn hold_hook(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, arrived) = oneshot::channel();
         let (release, released) = oneshot::channel();
         *self.mc.hook_gate.lock().unwrap() = Some((entered, released));
         (arrived, release)
     }
 
-    async fn ask(&self, op: ToolOp, request: Value) -> Result<Value, &'static str> {
+    pub async fn ask(&self, op: ToolOp, request: Value) -> Result<Value, &'static str> {
         let target = self.tools.notice_target(&self.reference);
         self.tools
             .call(target, &self.reference, &self.native, op, &request)
@@ -115,11 +116,11 @@ impl Rig {
     }
 
     /// Ask for the call until it has its answer, as a host does.
-    async fn settled(&self) -> Value {
+    pub async fn settled(&self) -> Value {
         self.settle(written()).await
     }
 
-    async fn settle(&self, request: Value) -> Value {
+    pub async fn settle(&self, request: Value) -> Value {
         for _ in 0..100 {
             match self.ask(ToolOp::Execute, request.clone()).await {
                 Ok(answer) if answer["pending"] != true => return answer,
@@ -131,19 +132,19 @@ impl Rig {
     }
 
     /// Another module instance over the same store and host.
-    fn restart(&mut self) {
+    pub fn restart(&mut self) {
         self.f.restart();
         attach_to_runner(&self.f.runner, &self.f.store, &self.mc);
         self.tools = lane(&self.f);
     }
 
-    fn record(&self) -> Option<ToolCallRecord> {
+    pub fn record(&self) -> Option<ToolCallRecord> {
         let runner = &self.f.runner;
         runner.tool_call_record(&self.reference, KEY).unwrap()
     }
 
     /// The arguments of each call that reached `module`'s tool.
-    fn sent(&self, module: &str) -> Vec<Value> {
+    pub fn sent(&self, module: &str) -> Vec<Value> {
         let requests = self.f.provider.requests.lock().unwrap();
         requests
             .iter()
@@ -152,14 +153,14 @@ impl Rig {
             .collect()
     }
 
-    fn hooks(&self) -> Vec<Value> {
+    pub fn hooks(&self) -> Vec<Value> {
         let calls = self.mc.calls_to("transform.hook");
         calls.into_iter().map(|c| c["params"].clone()).collect()
     }
 
     /// The host stores the reply that made the call, with the arguments the model wrote and
     /// `state` as what the host kept of its end, and the turn finishes.
-    async fn store_reply(&self, state: Value) {
+    pub async fn store_reply(&self, state: Value) {
         let mut state = state;
         state["input"] = written()["args"].clone();
         self.f.host.push(
@@ -171,11 +172,11 @@ impl Rig {
         self.f.observe(&self.reference).await;
     }
 
-    async fn read(&self, op: &str, params: Value) -> Value {
+    pub async fn read(&self, op: &str, params: Value) -> Value {
         self.f.call(&owner(), op, params).await.unwrap()
     }
 
-    async fn run_calls(&self) -> Value {
+    pub async fn run_calls(&self) -> Value {
         let run = self.f.runner.store.read(&self.reference, |tx| {
             Ok(tx.runs::<RunRecord>()?.first().unwrap().run_id.clone())
         });
@@ -203,7 +204,7 @@ impl Rig {
 }
 
 /// The host's request for the call, with the arguments the model wrote.
-fn written() -> Value {
+pub(super) fn written() -> Value {
     json!({"call_id": "call_1", "call_key": KEY, "tool": "bash",
         "args": {"command": "rm -r build"}})
 }
@@ -389,7 +390,7 @@ async fn a_call_whose_check_could_not_be_made_is_not_executed_or_goes_on_as_plan
 }
 
 impl Rig {
-    fn run(&self) -> String {
+    pub fn run(&self) -> String {
         self.f.runner.active_run_id(&self.reference).unwrap()
     }
 }

@@ -91,6 +91,10 @@ const PRE_TOOL_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/pre_tool.sql"),
 }];
+const POST_TOOL_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/post_tool.sql"),
+}];
 const STEP_PICTURE_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/step_pictures.sql"),
@@ -117,7 +121,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub const CHAINS: [(&str, &[Migration]); 27] = [
+pub const CHAINS: [(&str, &[Migration]); 28] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -155,6 +159,7 @@ pub const CHAINS: [(&str, &[Migration]); 27] = [
     ("thalamus_closed_parts", CLOSED_PART_MIGRATIONS),
     ("thalamus_client_messages", CLIENT_MESSAGE_MIGRATIONS),
     ("thalamus_pre_tool", PRE_TOOL_MIGRATIONS),
+    ("thalamus_post_tool", POST_TOOL_MIGRATIONS),
     ("thalamus_step_pictures", STEP_PICTURE_MIGRATIONS),
     ("thalamus_journal_position", JOURNAL_POSITION_MIGRATIONS),
 ];

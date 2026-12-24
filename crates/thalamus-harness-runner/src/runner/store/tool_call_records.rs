@@ -667,6 +667,9 @@ impl Tx<'_> {
                 now as i64,
             ],
         )?;
+        if changed == 1 {
+            self.resend_post_tool(key, &provider_key)?;
+        }
         Ok((changed == 1).then_some(provider_key))
     }
 

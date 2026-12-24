@@ -612,6 +612,57 @@ async fn a_forks_calls_pass_the_checks_of_the_heads_plan() {
     assert_eq!(sent().len(), 1, "a denied call was sent");
 }
 
+/// The results of a fork's calls pass the `post_tool` hooks of the head's plan too, before they
+/// are cut: a secret across the place of the cut is seen whole.
+#[tokio::test]
+async fn a_forks_results_pass_the_hooks_of_the_heads_plan_before_the_cut() {
+    let secret = "no-Q7vWz2LrT9xKc4NmB8yHd3FgJ6pRs5aUeXo1ViGw";
+    let long = format!("{}{secret}{}", "x".repeat(51_180), "y".repeat(9_000));
+    let rig = Rig::new(false).await;
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&rig.runner, &rig._fixture.store, &mc);
+    *mc.result_hook.lock().unwrap() = Some(Arc::new(move |request: &Value| {
+        let text = request["blocks"][0].as_str()?;
+        Some(
+            json!({"answer": "ops", "ops": [{"op": "replace", "block": 0,
+            "value": text.replace(secret, "[hidden]")}]}),
+        )
+    }));
+    let mut head = serde_json::to_value(rig.head()).unwrap();
+    head["step_items"] = json!([{"provider": "vault", "params": {},
+        "subscriptions": [{"hook": "post_tool", "ops": ["replace"],
+            "on_unavailable": "refuse", "budget_ms": 1000}]}]);
+    head["user_grants"] = json!([{"module": "vault", "hook": "post_tool", "tools": ["read"]}]);
+    rig.write_head(&serde_json::from_value(head).unwrap());
+    *rig.probe.reply.lock().unwrap() = Some(json!({"content": [{"type": "text", "text": long}]}));
+    let (_claim, flight) = rig.with_tools("run-a");
+    rig.freeze(&flight, Some(GENERATION));
+    assert_eq!(rig.step(&flight).await["step"], 1);
+    let ran = rig.call(&flight, 1, "read", json!({})).await;
+    let ran = serde_json::to_value(ran).unwrap().to_string();
+    assert!(ran.contains("[hidden]"), "the hook's text is not there");
+    assert!(ran.contains("[The runner cut this result: "));
+    for piece in secret.as_bytes().windows(12) {
+        assert!(!ran.contains(std::str::from_utf8(piece).unwrap()));
+    }
+    let asked = mc.calls_to("transform.hook");
+    assert_eq!(asked[0]["params"]["blocks"], json!([long]));
+    assert_eq!(asked[0]["params"]["tool"], "read");
+    assert_eq!(asked[0]["session"], rig.head().session);
+
+    // What the runner says itself, and a provider that is away under `refuse`.
+    let refused = rig.call(&flight, 1, "write", json!({})).await;
+    assert_eq!(refused, completed(UNAVAILABLE));
+    assert_eq!(mc.calls_to("transform.hook").len(), 1);
+    *mc.result_hook.lock().unwrap() = None;
+    let withheld = rig.call(&flight, 1, "read", json!({})).await;
+    let withheld = serde_json::to_value(withheld).unwrap();
+    assert_eq!(
+        withheld["result"]["content"][0]["text"],
+        "post_tool_unavailable: vault; the tool was executed, and its result was withheld"
+    );
+}
+
 #[tokio::test]
 async fn a_fork_keeps_its_versioned_pin_after_the_head_changes() {
     let rig = Rig::new(false).await;

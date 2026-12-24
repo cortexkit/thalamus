@@ -45,7 +45,11 @@ impl Route for ScriptedRoute {
             "input_schema":{"type":"object"},"reply":{"max_ms":self.0.max_ms}}]}),
         )
     }
-    async fn request_model_tool(&self, body: Value, _: Duration) -> Result<Value, ToolFailure> {
+    async fn request_model_tool(
+        &self,
+        body: Value,
+        _: Duration,
+    ) -> Result<ProviderReply, ToolFailure> {
         let reply = self
             .0
             .replies
@@ -61,12 +65,13 @@ impl Route for ScriptedRoute {
         match reply {
             Sent::Done => {
                 self.0.received.lock().unwrap().push(body);
-                Ok(json!({"content":[{"type":"text","text":"DONE"}]}))
+                Ok(ProviderReply::new(
+                    json!({"content":[{"type":"text","text":"DONE"}]}),
+                ))
             }
-            Sent::ClosedBefore => Err(ToolFailure {
-                unsent: true,
-                ..Outcome::unavailable_for("aft").into()
-            }),
+            Sent::ClosedBefore => {
+                Err(ToolFailure::from(Outcome::unavailable_for("aft")).unsent(true))
+            }
             Sent::Reloading => Err(reloading().into()),
             Sent::LostAfter => {
                 self.0.received.lock().unwrap().push(body);
@@ -590,8 +595,8 @@ async fn the_sdk_route_tells_closed_before_writing_from_lost_after() {
             .await
             .err()
             .unwrap();
-        assert!(failure.unsent, "{:?}", failure.outcome);
-        assert_eq!(json!(failure.outcome), unavailable());
+        assert!(failure.unsent, "{:?}", failure.outcome_for_test());
+        assert_eq!(json!(failure.outcome_for_test()), unavailable());
         while let Ok(Some(frame)) = read_frame(&mut owner).await {
             assert_ne!(frame.header.ty, FrameType::Request, "the call was written");
         }
@@ -607,8 +612,8 @@ async fn the_sdk_route_tells_closed_before_writing_from_lost_after() {
         while read_frame(&mut owner).await.unwrap().unwrap().header.ty != FrameType::Request {}
         write_frame(&mut owner, &goodbye()).await.unwrap();
         let failure = call.await.unwrap().err().unwrap();
-        assert!(!failure.unsent, "{:?}", failure.outcome);
-        assert!(matches!(failure.outcome, Outcome::OutcomeUnknown { .. }));
+        assert!(!failure.unsent, "{:?}", failure.outcome_for_test());
+        assert!(failure.unknown().is_some());
     })
     .await
     .expect("the stand-in daemon stalled");

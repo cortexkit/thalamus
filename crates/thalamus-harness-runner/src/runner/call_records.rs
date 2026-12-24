@@ -12,11 +12,17 @@ use store::tool_result::ResultDispatch;
 pub(crate) struct CallAnswer<'a> {
     pub outcome: &'a Value,
     pub cut: Option<ResultCut>,
+    /// What the result's `post_tool` hooks did, when it has any.
+    pub hooked: Option<&'a store::post_tool::PostTool>,
 }
 
 impl<'a> From<&'a Value> for CallAnswer<'a> {
     fn from(outcome: &'a Value) -> Self {
-        Self { outcome, cut: None }
+        Self {
+            outcome,
+            cut: None,
+            hooked: None,
+        }
     }
 }
 
@@ -250,6 +256,33 @@ impl Runner {
             .unwrap_or_default()
     }
 
+    /// The hooks that the result of call `key` passes, as they were written down when it was
+    /// sent.
+    pub(crate) fn result_hooks(&self, reference: &str, key: &str) -> post_tool::ResultHooks {
+        let hooks = self.store.snapshot(reference, |tx| tx.post_tool_hooks(key));
+        match hooks {
+            Ok(hooks) => post_tool::ResultHooks::new(self, reference, hooks),
+            Err(error) => {
+                tracing::warn!(target: "runner", session = %reference, %key, %error,
+                    "a call's hooks could not be read; its result will be withheld");
+                post_tool::ResultHooks::unreadable()
+            }
+        }
+    }
+
+    /// Write down the hooks of a call that has no record of its own ([`Self::record_call`]
+    /// does it for every other), sent to a provider under a key.
+    pub(crate) fn note_result_hooks(
+        &self,
+        reference: &str,
+        key: &str,
+        sent: (&str, &str),
+        hooks: &post_tool::CallHooks,
+    ) -> Result<(), Error> {
+        self.store
+            .write(reference, |tx| tx.put_post_tool(key, sent, hooks))
+    }
+
     /// Whether this runner cuts provider results (llm-runner §11.3.1): the shipped
     /// switch, unless a test set it for this runner.
     pub(crate) fn cut_tool_results(&self) -> bool {
@@ -412,15 +445,17 @@ impl Runner {
     /// ([`super::restart::fences_new_call`]). `step` is
     /// the host message the call's key names, when it names one. The check and the record
     /// are one write, so a seal of the run lands either before the check, which then
-    /// refuses the call, or after the record, which the seal then finds in flight.
+    /// refuses the call, or after the record, which the seal then finds in flight. `hooks`
+    /// are the `post_tool` hooks that the call's result will pass.
     pub(crate) fn record_new_tool_call(
         &self,
         session_ref: &str,
         record: &ToolCallRecord,
         step: Option<&str>,
         slot: Option<&ResultJoin>,
+        hooks: Option<&post_tool::CallHooks>,
     ) -> Result<NewCall, Error> {
-        self.record_call(session_ref, record, step, slot, None)
+        self.record_call(session_ref, record, step, (slot, hooks), None)
     }
 
     /// Record a new call that the plan's checks refused, with its error result, unless its
@@ -435,7 +470,7 @@ impl Runner {
         slot: Option<&ResultJoin>,
         answer: CallAnswer<'_>,
     ) -> Result<NewCall, Error> {
-        self.record_call(session_ref, record, step, slot, Some(answer))
+        self.record_call(session_ref, record, step, (slot, None), Some(answer))
     }
 
     fn record_call(
@@ -443,7 +478,7 @@ impl Runner {
         session_ref: &str,
         record: &ToolCallRecord,
         step: Option<&str>,
-        slot: Option<&ResultJoin>,
+        (slot, hooks): (Option<&ResultJoin>, Option<&post_tool::CallHooks>),
         answer: Option<CallAnswer<'_>>,
     ) -> Result<NewCall, Error> {
         let resume = self.resume_after_restart();
@@ -465,6 +500,10 @@ impl Runner {
                         return Err(rusqlite::Error::InvalidQuery);
                     }
                     tx.reserve_result_part(slot)?;
+                }
+                if let Some(hooks) = hooks {
+                    let sent = (&*record.provider, &*record.provider_key);
+                    tx.put_post_tool(&record.call_key, sent, hooks)?;
                 }
                 if let Some(answer) = answer {
                     self.settle_call_in(
@@ -591,6 +630,7 @@ impl Runner {
         let answer = CallAnswer {
             outcome,
             cut: Some(cut),
+            hooked: None,
         };
         self.settle_tool_answer(session_ref, key, incarnation, dispatches, answer)
     }
@@ -724,6 +764,9 @@ impl Runner {
             // counts, cleanup would delete the reserved result slot too.
             if let Some(cut) = answer.cut {
                 tx.record_result_cut(key, cut)?;
+            }
+            if let Some(hooked) = answer.hooked {
+                tx.settle_post_tool(key, hooked)?;
             }
             // A lost reply can still arrive as a notice and needs its negotiated format.
             // A known answer cannot be replaced by a duplicate from the provider feed.
@@ -929,6 +972,9 @@ impl Runner {
             // session only as notice text and never changes them.
             if let (true, Some(cut)) = (settled, answer.cut) {
                 tx.record_result_cut(key, cut)?;
+            }
+            if let (true, Some(hooked)) = (settled, answer.hooked) {
+                tx.settle_post_tool(key, hooked)?;
             }
             Ok(settled)
         })

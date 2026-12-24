@@ -36,7 +36,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 | the same; a listed head refuses a send's `retention` |
 | `fork_idle_s` | 600 | 600 |
 | `step_events` | `{granularity: "per_completed_step", history_key: "harness"}` (see [Step hints](harness-session-events.md#step-hints-stepfinishedv1)) | the same |
-| `step_hooks` | `["pre_user", "pre_tool"]`, with the capability `ordered_hook_phases` | the same |
+| `step_hooks` | `["pre_user", "pre_tool", "post_tool"]`, with the capability `ordered_hook_phases` | the same |
 | `extensions` | `["harness.host_start"]` | none |
 
 Claude Code has the OpenCode 2 base declaration above with three fewer operations
@@ -119,7 +119,7 @@ run's status, result and tool calls, and its subscription; any other module is r
 `session_capabilities_from`, `retention` and `session_retention` are as above. Its
 `extensions` are `["harness.host_start"]`, which with `session.adopt` starts a head moved
 here. Its `step_events` and `fork_idle_s` are as above. Its `step_hooks` are
-`["pre_tool"]`: it doesn't declare `pre_user`. It declares `ordered_hook_phases`.
+`["pre_tool", "post_tool"]`: it doesn't declare `pre_user`. It declares `ordered_hook_phases`.
 
 These work as on the other hosts, with what is particular to Antigravity:
 
@@ -518,9 +518,11 @@ A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_item
    route's scope, and checks the answer against the composition;
 3. fetches the system-text items and joins them in plan order;
 4. checks each step-transform item against its provider's declaration
-   (`transform.declare`). The hooks `pre_user` and `pre_tool` are served, and of
-   `pre_tool` the phases `mutate` and `validate`. Any other hook or phase, and `ops` on
-   `pre_tool`, are refused with the member's place in `plan.step_transform_items`;
+   (`transform.declare`). The hooks `pre_user`, `pre_tool` and `post_tool` are served, and
+   of `pre_tool` the phases `mutate` and `validate`. Any other hook or phase, and `ops` on
+   `pre_tool`, are refused with the member's place in `plan.step_transform_items`. The
+   user's grants are read from `plan.user_grants` and nowhere else; a malformed list is
+   refused `invalid_params` naming that member;
 5. refuses a `compaction_item` unless the host renders each step from a compaction view.
 
 The frozen tools are the session's whole tool surface: the host's built-in tools are
@@ -731,7 +733,8 @@ there is one, and otherwise places the note according to the provider's message-
 - **Hooks.** The plan's `pre_user` hooks run in plan order on every prompt the runner
   writes, and on every message a person types into the host, before it is stored.
   Its `pre_tool` hooks run on every call of a plan tool; see
-  [Checks before a tool call](#checks-before-a-tool-call).
+  [Checks before a tool call](#checks-before-a-tool-call). Its `post_tool` hooks run on
+  every result of a plan tool; see [Hooks on a tool's result](#hooks-on-a-tools-result).
 - **Receipts.** Each send is a delivery in the module's ledger (see the
   [delivery receipt contract](delivery-receipt-contract.md)). `delivered` reports `turn`
   for a send that started its own run and `step` for one that joined a running turn;
@@ -884,8 +887,8 @@ there is one, and otherwise places the note according to the provider's message-
   bytes for successful results on Antigravity. Those limits apply to results made only of
   text. Antigravity can still shorten long text beside an image a second time.
 
-  The cut is made once, when the reply arrives, and the cut result is what the session
-  stores and every later request repeats. Late results, results of handed-back calls and
+  The cut is made once, when the reply arrives and the plan's `post_tool` hooks have seen
+  all of it, and the cut result is what the session stores and every later request repeats. Late results, results of handed-back calls and
   results in a fork follow the same rules. Results stored before a runner had these rules
   keep their text. Display rows report what was left out as
   [`cut`](data-model.md#stored-data).
@@ -2478,6 +2481,64 @@ host's own tools or `submit_result`.
 
 Samples: [`pre-tool-hooks-v1`](../crates/thalamus-harness-module/test-vectors/pre-tool-hooks-v1/),
 recorded on OpenCode 2.
+
+## Hooks on a tool's result
+
+A plan can name a step-transform provider for the hook `post_tool`. It is asked about each
+result of a plan tool before the model gets the result and before anything of it is written,
+for example to hide secrets. It may add text before or after a block of the result's text
+(`prepend`, `append`). With the user's grant for this provider and this tool in
+`plan.user_grants` it may also `replace` a block. A subscription's `tools` limits it to those
+tools. This works the same on all four harnesses and for the calls of a fork that may use
+tools.
+
+- **The whole text first, then the cut.** A hook gets all of the result's text, and the runner
+  cuts what the hooks left to [the limits for the model](#sends-and-runs). Several hooks
+  run in plan order, each on what the one before left. Pictures and other parts stay as they
+  are. A result without any text asks nobody.
+- **What a hook adds** is not counted and never cut. It stands before or after what the cut
+  leaves of its block, and the runner's note comes last. What a `replace` puts in is the
+  block's text: it is counted and can be cut, together with what earlier hooks had added to
+  the block. Under a harness's own limit added text counts, and the cut makes room for it.
+  Only when the added text is over such a limit alone does the harness shorten it itself.
+- **The largest hook call.** `blocks` is at most 1,048,576 bytes as compact JSON. When a
+  result is longer, its end is left out first and `cut` tells the hook how many lines and
+  bytes are missing. The final note counts them too. When what earlier hooks added is over
+  that size alone, the next hook isn't asked and counts as unavailable.
+- **Which results.** Every answer of a tool's provider: at once, after a wait, for a call that
+  was handed back (its interim content, and its final result before it becomes a notice), kept
+  by the provider over a restart, on a withdrawal, and a provider's refusal, of which the hook
+  gets the message with `is_error: true`. What the runner says itself is not given to a hook:
+  a call that `pre_tool` denied, an unknown tool, a call that didn't run, a lost result.
+- **A hook that gives no usable answer** in time, fails, or answers what it may not (a
+  `replace` without a grant, an operation the plan or the tool's `result_ops` doesn't name).
+  With `on_unavailable: "pass"` the result goes on without it. With `"refuse"` the result is
+  withheld, and the model gets an error instead:
+
+  | Of | Text for the model |
+  |---|---|
+  | A result | `post_tool_unavailable: <provider>; the tool was executed, and its result was withheld` |
+  | Interim content | `post_tool_unavailable: <provider>; the tool is still running, and its interim result was withheld` |
+  | A refusal | `post_tool_unavailable: <provider>; the tool answered with an error, and the error's text was withheld` |
+
+- **Nothing is kept from before the hooks.** While a hook is asked, the result is in memory
+  only, and no reader sees it. After a `replace` every other member of the result is left out
+  of what is stored, except `isError`, `errorCode`, `held` and `output_refs`: the same text
+  could stand in `structuredContent`. The call's record names who changed the result or
+  missed it, without any text, and nothing serves it. Two copies are not covered: what the
+  tool's provider keeps itself, and the live output of a running command.
+- **Late results.** A result on a provider's late-results feed whose call has such hooks is
+  not stored as it came. The provider keeps it, unacknowledged, until the call is settled.
+  Other calls' results are taken in meanwhile. At most 64 MiB of such results wait in memory
+  for one provider; then its feed is not read on until one of them is settled. A provider that
+  lets go of an unacknowledged result says so, and the call ends `outcome_unknown`.
+- **A restart while a hook is out.** The next instance asks the tool's provider for the result
+  again and asks the hook again. When the provider kept nothing, the call ends
+  `outcome_unknown` and is not run again, except for a read-only tool, as after any lost
+  reply. The hooks are those of the plan the call was sent under.
+- **Time.** A hook gets its `budget_ms`, at most 30 seconds. As with `pre_tool`, the budgets
+  are added to every limit a harness is given for the call, so no plan is refused for them.
+- **Stop.** A call whose run is stopped while a hook is out ends as a stopped call.
 
 ## Refusals
 

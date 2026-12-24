@@ -111,7 +111,7 @@ The module:
   (`route.account_for`). By default it reuses an eligible choice
   for the same provider and model for the life of the run;
 - calls tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls,
-  step-transform providers for `pre_user` and `pre_tool` hooks, and Fusiform (`catalog.get`,
+  step-transform providers for `pre_user`, `pre_tool` and `post_tool` hooks, and Fusiform (`catalog.get`,
   `catalog.status`) for whether a model keeps its prompt cache across effort changes
   and whether its provider checks earlier reasoning against everything sent before it,
   so that reasoning must be left out once that earlier part changes;

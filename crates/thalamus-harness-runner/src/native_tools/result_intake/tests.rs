@@ -386,12 +386,12 @@ fn invalid_negotiated_tool_result_is_unknown_while_opaque_data_stays_data() {
         json!({"content":[{"type":"image","mimeType":"image/png","data":"not base64","width":1,"height":1}]}),
         json!({"content":[{"type":"text","text":"x"}], "structuredContent":{"blob":"x".repeat(result::MAX_RESULT_BYTES)}}),
     ] {
-        let invalid = TerminalReply::Payload(body.clone()).intake(policy(true, Format::V1));
+        let invalid = TerminalReply::payload(body.clone()).without_hooks(policy(true, Format::V1));
         assert_eq!(invalid.cut, None);
         assert_eq!(json!(invalid.outcome)["code"], "invalid_provider_reply");
         assert!(matches!(
-            TerminalReply::Payload(body)
-                .intake(policy(true, Format::Legacy))
+            TerminalReply::payload(body)
+                .without_hooks(policy(true, Format::Legacy))
                 .outcome,
             Outcome::Completed { .. }
         ));
@@ -458,13 +458,13 @@ fn tool_result_controls_are_not_cut_and_only_provider_errors_are_refusals() {
     let on = policy(true, Format::Legacy);
     let body = json!({"code":"a_data_field","message":"data",
         "content":[{"type":"text","text":"x".repeat(51_201)}]});
-    let data = TerminalReply::Payload(body).intake(on);
+    let data = TerminalReply::payload(body).without_hooks(on);
     assert!(data.cut.is_some());
     assert!(matches!(data.outcome, Outcome::Completed { .. }));
-    let status = TerminalReply::Status(Outcome::Completed {
+    let status = TerminalReply::status(Outcome::Completed {
         result: json!("x".repeat(65_537)),
     });
-    assert_eq!(status.intake(on).cut, None);
+    assert_eq!(status.without_hooks(on).cut, None);
     let refusal = Outcome::ProviderError {
         code: "own_code".into(),
         message: "x".repeat(51_201),
@@ -503,7 +503,8 @@ fn negotiated_tool_result_without_a_cut_ignores_only_conflicting_output() {
 
 #[tokio::test]
 async fn withdrawal_tool_result_cuts_only_a_retained_payload() {
-    let on = Some(policy(true, Format::Legacy));
+    let on = policy(true, Format::Legacy);
+    let hooks = Default::default();
     let retained = super::super::finish_withdrawal(
         Ok(json!({"result": {
             "answer":"completed", "result_retained":true,
@@ -511,6 +512,7 @@ async fn withdrawal_tool_result_cuts_only_a_retained_payload() {
         }})),
         None,
         on,
+        &hooks,
     )
     .await;
     assert!(matches!(retained.outcome, Outcome::Completed { .. }));
@@ -521,7 +523,8 @@ async fn withdrawal_tool_result_cuts_only_a_retained_payload() {
             "answer":"completed", "result_retained":false, "outcome":"succeeded"
         })),
         None,
-        Some(policy(true, Format::V1)),
+        policy(true, Format::V1),
+        &hooks,
     )
     .await;
     assert_eq!(without_result.cut, None);
@@ -531,7 +534,7 @@ async fn withdrawal_tool_result_cuts_only_a_retained_payload() {
     );
 
     let withdrawn =
-        super::super::finish_withdrawal(Ok(json!({"answer":"withdrawn"})), None, on).await;
+        super::super::finish_withdrawal(Ok(json!({"answer":"withdrawn"})), None, on, &hooks).await;
     assert_eq!(withdrawn.cut, None);
     assert_eq!(withdrawn.outcome, Outcome::Cancelled);
 }

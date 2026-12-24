@@ -315,6 +315,9 @@ pub struct PendingPlan {
     /// The new plan's step-transform items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_items: Vec<super::step_transform::StepItem>,
+    /// The new plan's user grants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_grants: Vec<cortexkit_role_step_transform_provider::grant::UserGrant>,
     /// Whether applying it changes the tool surface or its registrations.
     pub tools_changed: bool,
     /// The new plan's `Admitted::tools_digest`.
@@ -856,7 +859,10 @@ impl Runner {
         {
             return skip("needs_relaunch");
         }
-        if pending.step_items != session.step_items || pending.compaction_added.is_some() {
+        if pending.step_items != session.step_items
+            || pending.user_grants != session.user_grants
+            || pending.compaction_added.is_some()
+        {
             return skip("changes_more_than_tools_and_system_text");
         }
         // A request is inside its run once the newest message it carries is newer than
@@ -1315,6 +1321,7 @@ impl Runner {
             turn_end_word: spec.turn_end_word.clone(),
             reply_method: spec.reply_method,
             step_items: spec.step_items.clone(),
+            user_grants: spec.user_grants.clone(),
             tools_changed,
             tools_digest: Some(admitted.tools_digest.clone()),
             failure: None,
@@ -1487,6 +1494,7 @@ impl Runner {
                 turn_end_word: session.turn_end_word.clone(),
                 reply_method: session.reply_method,
                 step_items: session.step_items.clone(),
+                user_grants: session.user_grants.clone(),
                 tools_changed: false,
                 tools_digest: session.change.tools_digest.clone(),
                 failure: None,
@@ -2162,6 +2170,7 @@ impl Runner {
         session.turn_end_word = pending.turn_end_word.clone();
         session.reply_method = pending.reply_method;
         session.step_items = pending.step_items.clone();
+        session.user_grants = pending.user_grants.clone();
         // A host that installs the plan's tools itself runs each on the provider whose
         // catalog answered it, as at admission; one that registers its tools at launch
         // had its registrations replaced by its restart, or kept them with tools that

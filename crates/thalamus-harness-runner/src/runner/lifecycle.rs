@@ -445,6 +445,7 @@ impl Runner {
                         ..Default::default()
                     }),
                     step_items: spec.step_items.clone(),
+                    user_grants: spec.user_grants.clone(),
                     imported_calls: Vec::new(),
                     excluded_message_ids: Default::default(),
                     // Set by the store when it writes a new record (`Tx::put_session`).

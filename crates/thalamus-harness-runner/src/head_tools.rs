@@ -6,6 +6,7 @@
 use crate::bridge::shim_v4::Transport;
 use crate::management::SharedLedger;
 use crate::native_tools::{CallIdentity, Lane, LanePlan, NoticeTarget, OfferedTools, Outcome};
+use crate::runner::post_tool::{CallHooks, Called, ResultHooks};
 use crate::runner::{Runner, SessionRecord, HOST_TOOLS};
 use cortexkit_role_tool_provider::catalog::CatalogTool;
 use serde_json::{json, Value};
@@ -707,13 +708,15 @@ impl HeadTools {
             self.unclaim(&running_key, &settled, &answer, reply.clone());
             return Ok(reply);
         }
-        let (lane, tool, handle, hooks) = match self.admit(reference, session, value).await {
+        let (lane, tool, handle, hooks, record) = match self.admit(reference, session, value).await
+        {
             Ok(Admitted::Run {
                 lane,
                 tool,
                 handle,
                 hooks,
-            }) => (lane, tool, handle, hooks),
+                record,
+            }) => (lane, tool, handle, hooks, record),
             Ok(Admitted::Answer(reply)) => {
                 self.unclaim(&running_key, &settled, &answer, reply.clone());
                 return Ok(reply);
@@ -749,11 +752,11 @@ impl HeadTools {
                         return Ok(reply);
                     }
                 };
-                self.check_unkeyed(starting, lane, tool, handle, hooks, loop_ticket);
+                self.check_unkeyed(starting, lane, tool, handle, hooks, record, loop_ticket);
             }
             None => {
                 let args = starting.args.clone();
-                self.send_unkeyed(starting, lane, tool, handle, args, None);
+                self.send_unkeyed(starting, lane, tool, handle, &record, args, None);
             }
         }
         Ok(self.settle(running_key, answer).await)
@@ -762,12 +765,14 @@ impl HeadTools {
     /// Send a claimed call that has no durable key with `args`. A call that can't go out is
     /// answered through its claim. `loop_ticket` is the call's place among the turn's repeated
     /// calls, when it was taken before.
+    #[allow(clippy::too_many_arguments)]
     fn send_unkeyed(
         self: &Arc<Self>,
         starting: checks::Unkeyed,
         lane: Arc<Lane>,
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
+        record: &SessionRecord,
         args: Value,
         loop_ticket: Option<Option<loops::Ticket>>,
     ) {
@@ -775,9 +780,9 @@ impl HeadTools {
         let not_sent = |reply: Value| {
             self.unclaim(&running_key, &starting.settled, &starting.answer, reply);
         };
-        let args = match lane.resolve_dispatch(&tool, &args) {
+        let (args, provider) = match lane.resolve_dispatch(&tool, &args) {
             Ok(dispatch) if !dispatch.choice.as_ref().is_some_and(|choice| choice.remote) => {
-                dispatch.args
+                (dispatch.args, dispatch.facts.module_id)
             }
             result => {
                 let outcome = result.err().unwrap_or_else(|| Outcome::ProviderError {
@@ -795,6 +800,28 @@ impl HeadTools {
                 Err(reply) => return not_sent(reply),
             },
         };
+        let hooks = CallHooks::of(
+            record,
+            Called {
+                step_id: &starting.key,
+                tool: &tool,
+                tool_call_id: &starting.key,
+                call_key: &starting.key,
+                result_ops: lane.result_ops(&tool),
+            },
+        );
+        // Written before the call goes out: its provider may answer it on the late-results
+        // feed, whose reader must know then that the result has hooks to pass.
+        if let Some(hooks) = &hooks {
+            let sent = (&*provider, &*starting.key);
+            let noted =
+                self.runner
+                    .note_result_hooks(&starting.reference, &starting.key, sent, hooks);
+            if noted.is_err() {
+                return not_sent(json!({"accepted": false, "reason": "shim_unavailable"}));
+            }
+        }
+        let hooks = ResultHooks::new(&self.runner, &starting.reference, hooks);
         let Some(dispatch_guard) = self.runner.admit_unkeyed_call() else {
             return not_sent(durable::cut_by_restart());
         };
@@ -839,6 +866,7 @@ impl HeadTools {
                         kept_restart: None,
                         dispatch: Some(&dispatch_guard),
                         cut: runner.cut_settings(&reference),
+                        hooks,
                     },
                     args,
                 )
@@ -1016,6 +1044,7 @@ impl HeadTools {
             tool,
             handle,
             hooks,
+            record: Box::new(record),
         })
     }
 
@@ -1066,14 +1095,17 @@ enum Admitted {
         lane: Arc<Lane>,
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
-        /// The plan's hooks for this call, when it names any.
+        /// The plan's `pre_tool` hooks for this call, when it names any.
         hooks: Option<Box<crate::runner::pre_tool::ToolHooks>>,
+        /// The session as it was admitted, whose plan the call is sent under.
+        record: Box<SessionRecord>,
     },
     /// Don't run it: the host is answered this.
     Answer(Value),
 }
 
 mod checks;
+pub(crate) use checks::CheckTime;
 pub mod durable;
 mod loops;
 pub(crate) use durable::withdraw_retiring_calls;

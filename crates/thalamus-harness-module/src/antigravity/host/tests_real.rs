@@ -31,6 +31,7 @@ mod parity;
 mod pictures;
 mod plain_feed;
 mod plan_changes;
+mod post_tool;
 mod pre_tool;
 mod process_tree;
 mod release_change;

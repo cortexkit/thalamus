@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+type ResultHook = Arc<dyn Fn(&Value) -> Option<Value> + Send + Sync>;
+
 pub(crate) type NoticeGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[derive(Default)]
@@ -23,6 +25,8 @@ pub struct Mc {
     pub hook_answer: Mutex<Option<Value>>,
     /// The answer to a `pre_tool` hook, by its phase, in place of `hook_answer`.
     pub phase_answers: Mutex<BTreeMap<String, Value>>,
+    /// The answer to a `post_tool` hook, made from its request; none fails the hook.
+    pub result_hook: Mutex<Option<ResultHook>>,
     /// Hold the next hook's answer after the provider received the request.
     pub hook_gate: Mutex<Option<NoticeGate>>,
     /// Lose the next hook's reply after the test closes its daemon route.
@@ -64,6 +68,10 @@ impl Mc {
         }
         let answer = match call["method"].as_str() {
             Some("transform.declare") => self.declaration.lock().unwrap().clone(),
+            Some("transform.hook") if call["params"]["hook"] == "post_tool" => {
+                let hook = self.result_hook.lock().unwrap().clone();
+                hook.and_then(|hook| hook(&call["params"]))
+            }
             Some("transform.hook") => {
                 let phase = call["params"]["phase"].as_str().unwrap_or_default();
                 let by_phase = self.phase_answers.lock().unwrap().get(phase).cloned();

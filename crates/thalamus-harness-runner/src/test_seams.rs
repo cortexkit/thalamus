@@ -27,3 +27,49 @@ pub fn switch_on() {
     #[cfg(not(test))]
     ON.store(true, std::sync::atomic::Ordering::SeqCst);
 }
+
+/// Where `store` holds any twelve characters of `secret` in a row: the name of a table, or one
+/// of its files, whose free pages and log frames keep what no table shows any more. `None` when
+/// it holds none.
+#[cfg(any(test, feature = "test-seams"))]
+pub fn holds_a_piece(store: &cortexkit_store::SqliteStore, secret: &str) -> Option<String> {
+    use rusqlite::types::ValueRef;
+    let found = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        let mut pieces = secret.as_bytes().windows(12);
+        pieces.any(|piece| text.contains(std::str::from_utf8(piece).expect("a plain secret")))
+    };
+    let search = |conn: &rusqlite::Connection| -> rusqlite::Result<Option<String>> {
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(tables.len() > 50, "{tables:?}");
+        for table in tables {
+            let mut rows = conn.prepare(&format!("SELECT * FROM \"{table}\""))?;
+            let columns = rows.column_count();
+            let mut rows = rows.query([])?;
+            while let Some(row) = rows.next()? {
+                for at in 0..columns {
+                    if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) = row.get_ref(at)? {
+                        if found(bytes) {
+                            return Ok(Some(format!("table {table}, column {at}")));
+                        }
+                    }
+                }
+            }
+        }
+        let main = "SELECT file FROM pragma_database_list WHERE name='main'";
+        let file: String = conn.query_row(main, [], |row| row.get(0))?;
+        for ending in ["", "-wal"] {
+            let path = format!("{file}{ending}");
+            let bytes = std::fs::read(&path).expect("the store has this file");
+            assert!(!bytes.is_empty(), "{path}");
+            if found(&bytes) {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    };
+    store.with_read(search).expect("the store can be read")
+}

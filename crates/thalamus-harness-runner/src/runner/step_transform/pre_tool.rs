@@ -7,7 +7,7 @@
 //! before left. The arguments they leave are checked against the tool's schema, and then
 //! every `validate` sees them. The caller holds no session lock and no store transaction here:
 //! a provider may take its whole budget.
-use super::{hook, StepItem};
+use super::{budget_ms, covers, hook, StepItem, HOOK_CAP_MS};
 use crate::management::SessionScope;
 use crate::neutral::provider::Route;
 use crate::runner::daemon_upgrade::Upgrade;
@@ -19,48 +19,31 @@ use cortexkit_role_llm_runner::errors::tool_result_reasons::{
 use cortexkit_role_step_transform_provider::{
     answer::{check_answer, HookAnswer},
     hook::{HookCall, Subject},
-    subscription::{Hook, OnUnavailable, Phase, Subscription},
+    subscription::{Hook, OnUnavailable, Phase},
 };
 use serde_json::Value;
 use std::time::Duration;
 
-/// The most time one hook may take, whatever its subscription allows.
-const HOOK_CAP_MS: u64 = 30_000;
 /// The reason of a call refused because one of its hooks couldn't be asked.
 pub(crate) const UNAVAILABLE: &str = PRE_TOOL_UNAVAILABLE;
 /// The most bytes of schema errors a refusal quotes. A model needs the first few to see what
 /// was wrong, and one error can repeat a whole argument.
 const SCHEMA_ERRORS_SHOWN: usize = 2_000;
 
-/// Whether `subscription` asks about calls of `tool`.
-fn covers(subscription: &Subscription, tool: &str) -> bool {
-    subscription.hook == Hook::PreTool
-        && subscription
-            .tools
-            .as_ref()
-            .is_none_or(|tools| tools.iter().any(|name| name == tool))
-}
-
-/// How long the hooks of a call of `tool` may take together.
-fn budget_ms(items: &[StepItem], tool: &str) -> u64 {
-    items
-        .iter()
-        .flat_map(|item| &item.subscriptions)
-        .filter(|subscription| covers(subscription, tool))
-        .map(|subscription| subscription.budget_ms.min(HOOK_CAP_MS))
-        .sum()
-}
-
 /// The member of a surface that says how much longer each of its tools may take to answer,
-/// because of its hooks. It is a member beside the tools: everything that compares tools or
+/// because of the hooks before and after it. It is a member beside the tools: everything that compares tools or
 /// takes their digest reads the tools as the plan offers them. [`serve_waits`] takes it out.
+/// It is named for the first of the two hooks, because stored launches carry the name.
 const WAITS: &str = "pre_tool_wait_ms";
 
 /// Note on `surface` how long the hooks of each of its tools may take. A plan without such
 /// hooks leaves it as it is.
 pub(in crate::runner) fn note_waits(items: &[StepItem], surface: &mut Value) {
     let subscriptions = items.iter().flat_map(|item| &item.subscriptions);
-    if !subscriptions.into_iter().any(|s| s.hook == Hook::PreTool) {
+    if !subscriptions
+        .into_iter()
+        .any(|s| matches!(s.hook, Hook::PreTool | Hook::PostTool))
+    {
         return;
     }
     let tools = surface["tools"].as_array().into_iter().flatten();
@@ -140,7 +123,7 @@ impl ToolHooks {
     /// Whether any of them asks about calls of `tool`.
     pub(crate) fn cover(&self, tool: &str) -> bool {
         let mut subscriptions = self.items.iter().flat_map(|item| &item.subscriptions);
-        subscriptions.any(|subscription| covers(subscription, tool))
+        subscriptions.any(|subscription| covers(subscription, &Hook::PreTool, tool))
     }
 }
 
@@ -221,7 +204,9 @@ pub(crate) async fn check(
     for phase in [Phase::Mutate, Phase::Validate] {
         for item in items {
             for subscription in &item.subscriptions {
-                if !covers(subscription, call.tool) || subscription.phase.as_ref() != Some(&phase) {
+                if !covers(subscription, &Hook::PreTool, call.tool)
+                    || subscription.phase.as_ref() != Some(&phase)
+                {
                     continue;
                 }
                 let subject = Subject::PreTool {

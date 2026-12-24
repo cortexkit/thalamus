@@ -22,7 +22,7 @@ impl crate::native_tools::Route for ToolRoute {
         &self,
         body: Value,
         timeout: std::time::Duration,
-    ) -> Result<Value, crate::native_tools::ToolFailure> {
+    ) -> Result<crate::native_tools::ProviderReply, crate::native_tools::ToolFailure> {
         self.inner.request_model_tool(body, timeout).await
     }
     fn declares_tool_result_v1(&self) -> bool {

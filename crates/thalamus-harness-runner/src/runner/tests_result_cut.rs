@@ -52,6 +52,7 @@ fn settle(
             CallAnswer {
                 outcome: &completed("kept"),
                 cut,
+                hooked: None,
             },
         )
         .unwrap()
@@ -111,7 +112,7 @@ async fn a_reserved_step_shows_counts_only_after_settlement_and_journal_confirma
     let call = record(key, "c/1");
     assert!(matches!(
         f.runner
-            .record_new_tool_call(&reference, &call, Some("step-4"), Some(&slot))
+            .record_new_tool_call(&reference, &call, Some("step-4"), Some(&slot), None)
             .unwrap(),
         NewCall::Recorded(_)
     ));
@@ -121,7 +122,7 @@ async fn a_reserved_step_shows_counts_only_after_settlement_and_journal_confirma
     };
     assert!(matches!(
         f.runner
-            .record_new_tool_call(&reference, &call, Some("step-4"), Some(&other))
+            .record_new_tool_call(&reference, &call, Some("step-4"), Some(&other), None)
             .unwrap(),
         NewCall::AlreadyRecorded
     ));
@@ -828,6 +829,7 @@ async fn an_undo_removes_the_counts_of_removed_pi_calls_and_results() {
             CallAnswer {
                 outcome: &completed("interim"),
                 cut: Some(ResultCut::new(2, 2)),
+                hooked: None,
             },
             &handed_back(&pb_key),
         )
@@ -972,6 +974,7 @@ async fn cut_fact_write_failure_rolls_back_the_answer_and_a_replayed_duplicate_c
             CallAnswer {
                 outcome: &completed(text),
                 cut: Some(cut),
+                hooked: None,
             },
         )
     };
@@ -1086,6 +1089,7 @@ async fn a_yielded_calls_first_answer_owns_its_counts() {
                     CallAnswer {
                         outcome: &interim,
                         cut,
+                        hooked: None,
                     },
                     &handed_back(key),
                 )

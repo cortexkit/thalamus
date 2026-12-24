@@ -28,6 +28,7 @@ pub(crate) fn carry_concurrent_writes(
         turn_end_word: _,
         reply_method: _,
         step_items: _,
+        user_grants: _,
         launch: _,
         frozen: _,
         registrations: _,
@@ -106,6 +107,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(turn_end_word);
     carry!(reply_method);
     carry!(step_items);
+    carry!(user_grants);
     carry!(launch);
     carry!(frozen);
     carry!(registrations);

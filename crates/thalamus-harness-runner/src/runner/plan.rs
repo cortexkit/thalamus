@@ -28,6 +28,9 @@ use cortexkit_role_llm_runner::{
     errors,
     tool_routes::{self, ToolRoutes},
 };
+use cortexkit_role_step_transform_provider::grant::{
+    plan_user_grants, UserGrant, USER_GRANTS_FIELD,
+};
 use cortexkit_role_tool_provider::catalog::{composition_digest, CatalogRequest, SystemTextItem};
 use serde_json::{json, Map, Value};
 use std::{
@@ -103,6 +106,8 @@ pub struct PlanSpec {
     pub interactive: bool,
     /// The plan's step-transform items, checked against their providers at admission.
     pub(crate) step_items: Vec<super::step_transform::StepItem>,
+    /// What the user allows step-transform providers beyond their declarations.
+    pub(crate) user_grants: Vec<UserGrant>,
     /// The modules the plan names as readers (llm-runner `app_readers`): with a list,
     /// only they, the owner and the compaction provider read the session.
     pub readers: Option<Vec<String>>,
@@ -389,6 +394,7 @@ impl PlanSpec {
             "system_text_items",
             "compaction_item",
             "step_transform_items",
+            USER_GRANTS_FIELD,
             "composition",
             "composition_digest",
             "senders",
@@ -445,6 +451,7 @@ impl PlanSpec {
             return Err(invalid(PLAN_COMPACTION_ITEM_FIELD));
         }
         let step_items = super::step_transform::decode(plan)?;
+        let user_grants = plan_user_grants(plan).map_err(|_| invalid("plan.user_grants"))?;
         // `tool-provider/v1` §3 takes a catalog request's `preset` as optional, so items
         // name one or none. A preset-less `system_text` item is checked against the daemon
         // catalog before any fetch ([`fetch`]).
@@ -501,6 +508,7 @@ impl PlanSpec {
             compaction,
             interactive,
             step_items,
+            user_grants,
             readers,
             cache,
             turn_end_word,

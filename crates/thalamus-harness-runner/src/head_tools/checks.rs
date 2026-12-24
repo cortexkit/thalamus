@@ -21,9 +21,17 @@ use tokio::time::Instant;
 /// answers sooner than this.
 const STOP_LOOK: Duration = Duration::from_millis(250);
 
+/// How long the hooks of a call have been out, before it was sent and after its tool
+/// answered.
+#[derive(Clone, Default)]
+pub(super) struct HookTimes {
+    pub before: Arc<CheckTime>,
+    pub after: Arc<CheckTime>,
+}
+
 /// How long a call's hooks have been out.
 #[derive(Default)]
-pub(super) struct CheckTime(Mutex<Clock>);
+pub(crate) struct CheckTime(Mutex<Clock>);
 
 #[derive(Default)]
 struct Clock {
@@ -33,7 +41,7 @@ struct Clock {
 
 impl CheckTime {
     /// Count from now until the returned guard is dropped.
-    fn begin(self: &Arc<Self>) -> Checking {
+    pub(crate) fn begin(self: &Arc<Self>) -> Checking {
         self.0.lock().unwrap().since = Some(Instant::now());
         Checking(self.clone())
     }
@@ -48,7 +56,7 @@ impl CheckTime {
     }
 }
 
-struct Checking(Arc<CheckTime>);
+pub(crate) struct Checking(Arc<CheckTime>);
 
 impl Drop for Checking {
     fn drop(&mut self) {
@@ -74,7 +82,7 @@ pub(super) struct Starting {
     pub settled: watch::Sender<Option<Value>>,
     pub answer: watch::Receiver<Option<Value>>,
     pub cancelled: Arc<Mutex<bool>>,
-    pub checks: Arc<CheckTime>,
+    pub hook_times: HookTimes,
     /// Keeps the session from moving until the call's record supplies the reason.
     pub activity: crate::agent_data::freeze::Activity,
 }
@@ -125,15 +133,17 @@ pub(super) fn turn_stopped() -> Value {
 }
 
 impl HeadTools {
-    /// How long the hooks of call `key` have been out. The time isn't the tool's, so a host
-    /// that ends a call at the tool's limit adds it.
+    /// How long the hooks of call `key` have been out, before and after its tool ran. The time
+    /// isn't the tool's, so a host that ends a call at the tool's limit adds it.
     pub fn check_time(&self, reference: &str, key: &str) -> Duration {
         let map_key = (reference.to_owned(), key.to_owned());
         self.keyed
             .lock()
             .unwrap()
             .get(&map_key)
-            .map(|entry: &KeyedEntry| entry.checks.spent())
+            .map(|entry: &KeyedEntry| {
+                entry.hook_times.before.spent() + entry.hook_times.after.spent()
+            })
             .unwrap_or_default()
     }
 
@@ -212,7 +222,7 @@ impl HeadTools {
         loop_ticket: Option<Ticket>,
     ) {
         // Counted from here, so that a request waiting on the claim sees the hooks out.
-        let checking = starting.checks.begin();
+        let checking = starting.hook_times.before.begin();
         let tools = self.clone();
         tokio::spawn(async move {
             tools
@@ -255,13 +265,17 @@ impl HeadTools {
         // The hooks may have taken a while: the session, its plan and its providers are looked
         // at again. In particular, a hook that failed because this module is being replaced
         // refuses nothing: the host asks again, and the next instance asks the hooks.
-        let (lane, tool, handle) = match self
+        let (lane, tool, handle, record) = match self
             .admit(&reference, &starting.session, &starting.value)
             .await
         {
             Ok(Admitted::Run {
-                lane, tool, handle, ..
-            }) => (lane, tool, handle),
+                lane,
+                tool,
+                handle,
+                record,
+                ..
+            }) => (lane, tool, handle, record),
             Ok(Admitted::Answer(reply)) => return self.end_unsent(starting, Some(reply)),
             Err(crate::runner::steps::RECOVERING) => return self.end_unsent(starting, None),
             Err(reason) => {
@@ -278,7 +292,7 @@ impl HeadTools {
                 };
                 // The answer reaches the waiting request through the claim.
                 let _ = self
-                    .send_new(starting, lane, tool, handle, Some(checked))
+                    .send_new(starting, lane, tool, handle, &record, Some(checked))
                     .await;
             }
             Decided::Refuse { reason, .. }
@@ -320,7 +334,8 @@ impl HeadTools {
         let mut result = refusal_result(text);
         // Kept with the call's record. A host gets only the text.
         result["errorCode"] = json!(reason);
-        let intake = Policy::with(Format::Legacy, settings).payload(result);
+        // The runner's own words: no tool ran, so there is nothing for a `post_tool` hook.
+        let intake = Policy::with(Format::Legacy, settings).runner_made(result);
         let mut outcome = intake.recorded();
         if let Some(ticket) = loop_ticket {
             ticket.answered_within(&mut outcome, |noted| settings.host_passes(noted));
@@ -376,6 +391,7 @@ impl HeadTools {
             CallAnswer {
                 outcome: &outcome,
                 cut,
+                hooked: None,
             },
         );
         match recorded {
@@ -396,6 +412,7 @@ impl HeadTools {
 
     /// Run the hooks of a call the host gave no durable key, then send or refuse it. Nothing of
     /// such a call is stored.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn check_unkeyed(
         self: &Arc<Self>,
         starting: Unkeyed,
@@ -403,6 +420,7 @@ impl HeadTools {
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
         hooks: Box<ToolHooks>,
+        record: Box<SessionRecord>,
         loop_ticket: Option<Ticket>,
     ) {
         let tools = self.clone();
@@ -432,7 +450,15 @@ impl HeadTools {
                     json!({"result": outcome})
                 }
                 Decided::Send { input, .. } => {
-                    tools.send_unkeyed(starting, lane, tool, handle, input, Some(loop_ticket));
+                    tools.send_unkeyed(
+                        starting,
+                        lane,
+                        tool,
+                        handle,
+                        &record,
+                        input,
+                        Some(loop_ticket),
+                    );
                     return;
                 }
             };

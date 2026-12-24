@@ -21,6 +21,14 @@ impl Tx<'_> {
                 params![call.provider, call.key, now as i64],
             )?;
         }
+        // The provider also keeps a copy of a result it answered directly. What would hold it
+        // back until its hooks answered goes with the session, so it is skipped by its key.
+        self.tx.execute(
+            "INSERT INTO harness_runner_deleted_call
+             SELECT provider,provider_key,?2 FROM harness_runner_post_tool WHERE session_ref=?1
+             ON CONFLICT(provider,call_key) DO UPDATE SET deleted_at=excluded.deleted_at",
+            params![self.session_ref, now as i64],
+        )?;
         self.tx.execute(
             "DELETE FROM harness_late_result WHERE (provider,call_key) IN (
                 SELECT provider,provider_key FROM harness_runner_tool_call WHERE session_ref=?1

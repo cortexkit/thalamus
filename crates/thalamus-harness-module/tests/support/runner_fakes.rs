@@ -7,7 +7,8 @@
 use super::hm::{
     management::SessionScope,
     native_tools::{
-        LateResultsDeclaration, OpenedRoute, Outcome, Provider, Route, RouteOpenError, ToolFailure,
+        LateResultsDeclaration, OpenedRoute, Outcome, Provider, ProviderReply, Route,
+        RouteOpenError, ToolFailure,
     },
 };
 use async_trait::async_trait;
@@ -729,7 +730,7 @@ impl Route for FakeRoute {
         &self,
         body: Value,
         timeout: Duration,
-    ) -> Result<Value, ToolFailure> {
+    ) -> Result<ProviderReply, ToolFailure> {
         let refusal = body["name"].as_str().and_then(|name| {
             self.provider
                 .tool_refusals
@@ -744,14 +745,11 @@ impl Route for FakeRoute {
                 .lock()
                 .unwrap()
                 .push((self.module.clone(), body));
-            return Err(ToolFailure {
-                outcome,
-                provider_refusal: true,
-                unsent: false,
-            });
+            return Err(ToolFailure::refused(outcome));
         }
         self.request_tool(body, timeout)
             .await
+            .map(ProviderReply::new)
             .map_err(ToolFailure::from)
     }
 

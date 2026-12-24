@@ -372,6 +372,7 @@ impl Rig {
                     kept_restart: Some(&kept),
                     dispatch: None,
                     cut: crate::native_tools::result_intake::CutSettings::shared(),
+                    hooks: Default::default(),
                 },
                 json!({}),
             )
@@ -447,6 +448,7 @@ async fn tool_result_dispatch_uses_the_frozen_catalog_and_the_bind_that_received
                     kept_restart: None,
                     dispatch: None,
                     cut: crate::native_tools::result_intake::CutSettings::shared(),
+                    hooks: Default::default(),
                 },
                 json!({}),
             )

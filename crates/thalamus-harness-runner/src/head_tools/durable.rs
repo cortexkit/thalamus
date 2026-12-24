@@ -8,17 +8,18 @@
 //! on the provider's late-results feed. A tool declared `pure` when sent may be sent
 //! again under a new key. A kept host can wait on a declared feed for any other
 //! unanswered dispatch instead of asking its provider to withdraw it.
-use super::checks::{CheckTime, CheckedCall, Starting};
+use super::checks::{CheckedCall, HookTimes, Starting};
 use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::held_release::{list_held, HeldCall, HeldPlace};
 use crate::native_tools::result_intake::{Format, Intake, Policy, TerminalReply};
 use crate::native_tools::{
     deliver_late_notice, deliver_uncertain_notice, finish_withdrawal, late_waiter, read_late_once,
-    request_withdraw, stored_late_result, withdraw_answer_body, withdraw_body, withdraw_once,
-    withdraw_result, CallLog, HandedBack, LateSource, NoticeDone, OpenedRoute, Provider,
-    RouteOpenError, RouteSource, RELAY_MARGIN_MS, WITHDRAW_BUDGET, WITHDRAW_GRACE,
+    release_late, request_withdraw, stored_late_result, withdraw_answer_body, withdraw_body,
+    withdraw_once, withdraw_result, CallLog, HandedBack, LateSource, NoticeDone, OpenedRoute,
+    Provider, RouteOpenError, RouteSource, RELAY_MARGIN_MS, WITHDRAW_BUDGET, WITHDRAW_GRACE,
 };
+use crate::runner::post_tool::{CallHooks, Called, ResultHooks, ResultKind};
 use crate::runner::store::pre_tool::PreTool;
 use crate::runner::store::tool_call_records::{AwaitedCall, CallState, ToolCallRecord};
 use crate::runner::{daemon_upgrade, CallAnswer};
@@ -145,8 +146,8 @@ pub(super) struct KeyedEntry {
     /// The call it is, so a request naming its key for another call is refused.
     fingerprint: Fingerprint,
     cancelled: Arc<Mutex<bool>>,
-    /// How long the call's `pre_tool` hooks have been out.
-    pub(super) checks: Arc<CheckTime>,
+    /// How long the call's hooks have been out.
+    pub(super) hook_times: HookTimes,
 }
 
 /// What a request for a recorded key must match to be the same call: its tool and the
@@ -342,6 +343,7 @@ impl CallLog for RecordLog {
                     CallAnswer {
                         outcome: body,
                         cut: outcome.and_then(|intake| intake.cut),
+                        hooked: outcome.and_then(|intake| intake.hooked.as_ref()),
                     },
                 )
             } else {
@@ -366,6 +368,7 @@ impl CallLog for RecordLog {
             CallAnswer {
                 outcome: &intake.recorded(),
                 cut: intake.cut,
+                hooked: intake.hooked.as_ref(),
             },
         ) {
             tracing::warn!(target: "head_tools", key = %self.key, %error, "a held call's late result was not recorded");
@@ -383,6 +386,7 @@ impl CallLog for RecordLog {
                 CallAnswer {
                     outcome: &outcome,
                     cut: intake.cut,
+                    hooked: intake.hooked.as_ref(),
                 },
                 call,
             )
@@ -433,6 +437,8 @@ struct Sending {
     loop_ticket: Option<super::loops::Ticket>,
     remote: Option<(String, cortexkit_role_llm_runner::tool_routes::ToolRoute)>,
     pure: bool,
+    /// The hooks that the call's result passes.
+    hooks: ResultHooks,
 }
 
 impl Sending {
@@ -610,7 +616,7 @@ impl HeadTools {
         let keyed = self.keyed.lock().unwrap();
         keyed
             .get(&map_key)
-            .is_some_and(|entry| entry.checks.running())
+            .is_some_and(|entry| entry.hook_times.before.running())
     }
 
     /// A new key: the checks before a call starts, the plan's hooks for the call if it has
@@ -661,13 +667,15 @@ impl HeadTools {
                 return Err("shim_unavailable");
             }
         }
-        let (lane, tool, handle, hooks) = match self.admit(reference, session, value).await {
+        let (lane, tool, handle, hooks, record) = match self.admit(reference, session, value).await
+        {
             Ok(Admitted::Run {
                 lane,
                 tool,
                 handle,
                 hooks,
-            }) => (lane, tool, handle, hooks),
+                record,
+            }) => (lane, tool, handle, hooks, record),
             Ok(Admitted::Answer(reply)) => {
                 self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
                 return Ok(Some(reply));
@@ -679,12 +687,12 @@ impl HeadTools {
                 return Err(reason);
             }
         };
-        let checks = self
+        let hook_times = self
             .keyed
             .lock()
             .unwrap()
             .get(&map_key)
-            .map(|entry| entry.checks.clone());
+            .map(|entry| entry.hook_times.clone());
         let starting = Starting {
             target,
             reference: reference.to_owned(),
@@ -697,7 +705,7 @@ impl HeadTools {
             settled,
             answer: answer.clone(),
             cancelled,
-            checks: checks.unwrap_or_default(),
+            hook_times: hook_times.unwrap_or_default(),
             activity,
         };
         // A call of a step that a restart cut is refused below, so no provider is asked.
@@ -721,20 +729,24 @@ impl HeadTools {
             self.check_keyed(starting, lane, tool, hooks, loop_ticket);
             return Ok(self.answer_of_wait(&map_key, answer, until).await);
         }
-        match self.send_new(starting, lane, tool, handle, None).await? {
+        let sent = self.send_new(starting, lane, tool, handle, &record, None);
+        match sent.await? {
             Sent::Out => Ok(self.answer_of_wait(&map_key, answer, until).await),
             Sent::Not(reply) => Ok(reply),
         }
     }
 
     /// Record a claimed call and send it, with the arguments the model wrote or those its
-    /// hooks left (`checked`).
+    /// hooks left (`checked`). `session` holds the plan the call is sent under, whose
+    /// `post_tool` hooks its result will pass.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn send_new(
         self: &Arc<Self>,
         starting: Starting,
         lane: Arc<Lane>,
         tool: String,
         handle: thalamus_harness::contract::SessionHandle,
+        session: &SessionRecord,
         checked: Option<CheckedCall>,
     ) -> Result<Sent, &'static str> {
         let map_key = starting.map_key();
@@ -779,6 +791,19 @@ impl HeadTools {
                 }
             },
         };
+        let hooks = CallHooks::of(
+            session,
+            Called {
+                step_id: starting.reply().unwrap_or(&starting.call),
+                tool: &tool,
+                tool_call_id: &starting.call,
+                call_key: &starting.key,
+                result_ops: lane.result_ops(&tool),
+            },
+        );
+        // The time that the hooks take after the tool answered belongs to the call.
+        let deadline_ms =
+            facts.deadline_ms + hooks.as_ref().map(CallHooks::budget_ms).unwrap_or_default();
         let record = ToolCallRecord {
             call_key: starting.key.clone(),
             tool_call_id: starting.call.clone(),
@@ -793,7 +818,7 @@ impl HeadTools {
                 .and_then(|mode| serde_json::to_value(mode).ok())
                 .and_then(|mode| mode.as_str().map(str::to_owned)),
             scope: serde_json::to_string(&facts.scope).expect("a scope is JSON"),
-            deadline_at: crate::now().0 + facts.deadline_ms + RELAY_MARGIN_MS,
+            deadline_at: crate::now().0 + deadline_ms + RELAY_MARGIN_MS,
             state: CallState::Dispatched,
             outcome: None,
             provider_key: starting.key.clone(),
@@ -811,6 +836,7 @@ impl HeadTools {
             // The restart exclusion set names replies.
             starting.reply(),
             starting.slot.as_ref(),
+            hooks.as_ref(),
         ) {
             Ok(crate::runner::NewCall::Recorded(dispatch)) => dispatch,
             Ok(crate::runner::NewCall::AlreadyRecorded) => {
@@ -835,11 +861,14 @@ impl HeadTools {
         };
         // The dispatched record now supplies the busy reason, even if nobody is waiting.
         drop(starting.activity);
+        let clock = Some(starting.hook_times.after.clone());
+        let hooks = ResultHooks::with_clock(&self.runner, reference, hooks, clock);
         self.send_keyed(
             starting.target,
             Sending {
                 dispatch,
-                reference: starting.reference,
+                hooks,
+                reference: starting.reference.clone(),
                 key: starting.key.clone(),
                 call: starting.call,
                 provider_key: starting.key,
@@ -1033,7 +1062,7 @@ impl HeadTools {
                 answer: answer.clone(),
                 fingerprint,
                 cancelled: cancelled.clone(),
-                checks: Arc::default(),
+                hook_times: HookTimes::default(),
             },
         );
         Ok((settled, answer, cancelled))
@@ -1108,7 +1137,9 @@ impl HeadTools {
         tokio::spawn(async move {
             let loop_ticket = sending.loop_ticket.take();
             let sent = &sending;
-            let prior_outcome = Mutex::new(None);
+            // Filled by the check below, which runs while the lane is polled and can't wait
+            // for the result's hooks.
+            let prior_result = Mutex::new(None);
             let dispatch = |module: &str, pin: &str, format: Format| -> Result<(), ()> {
                 if let Some((prior_key, scope, prior_format)) = &sent.prior {
                     if let Some(result) =
@@ -1116,9 +1147,7 @@ impl HeadTools {
                     {
                         // The provider kept the earlier sending's result after all: it is
                         // the call's outcome, and the call isn't sent again.
-                        *prior_outcome.lock().unwrap() = Some(
-                            result.intake(Policy::with(*prior_format, sent.cut_settings(&runner))),
-                        );
+                        *prior_result.lock().unwrap() = Some((result, *prior_format));
                         return Err(());
                     }
                 }
@@ -1188,6 +1217,7 @@ impl HeadTools {
                     kept_restart: Some(&kept_restart),
                     dispatch: Some(&sent.dispatch),
                     cut: sent.cut_settings(&runner),
+                    hooks: sent.hooks.clone(),
                 };
                 match &sent.remote {
                     Some((provider, route)) => {
@@ -1216,11 +1246,18 @@ impl HeadTools {
                     Some(deadline),
                 ),
             };
-            drop(calling);
             // A stored result found just before dispatch replaces the lane's refusal.
             // Keep it until recording the outcome and taking the provider's stored
             // late result can commit together.
-            let intake = prior_outcome.into_inner().unwrap().unwrap_or(outcome);
+            let prior = prior_result.into_inner().unwrap();
+            let intake = match prior {
+                Some((result, format)) => {
+                    let policy = Policy::with(format, sent.cut_settings(&runner));
+                    result.settle(policy, &sent.hooks, ResultKind::Result).await
+                }
+                None => outcome,
+            };
+            drop(calling);
             let cut = intake.cut;
             if matches!(
                 &intake.outcome,
@@ -1295,10 +1332,16 @@ impl HeadTools {
                     CallAnswer {
                         outcome: &outcome,
                         cut,
+                        hooked: intake.hooked.as_ref(),
                     },
                 )
             })
             .await;
+            if sent.hooks.any() {
+                if let Ok(Some(record)) = runner.tool_call_record(&sent.reference, &sent.key) {
+                    release_late(&ledger, &record.provider);
+                }
+            }
             let recorded = recorded_answer(&runner, &sent.reference, &sent.key);
             let known = recorded
                 .as_ref()
@@ -1402,7 +1445,7 @@ impl HeadTools {
             };
             if !upgrade.wait_clear(sent.deadline).await {
                 settle_recovered(
-                    &self.runner,
+                    (&self.runner, &self.ledger),
                     &sent.reference,
                     &record,
                     &settled,
@@ -1451,7 +1494,7 @@ impl HeadTools {
                     .await;
                 if taken_up != Some(true) {
                     settle_recovered(
-                        &self.runner,
+                        (&self.runner, &self.ledger),
                         &sent.reference,
                         &record,
                         &settled,
@@ -1535,6 +1578,7 @@ impl HeadTools {
                 .cut_settings(&reference)
                 .for_route(record.remote_route()),
         );
+        let hooks = self.runner.result_hooks(&reference, &record.call_key);
         let deadline = instant_at(record.deadline_at.saturating_sub(RELAY_MARGIN_MS));
         let until = instant_at(record.deadline_at);
         let log = RecordLog {
@@ -1576,7 +1620,7 @@ impl HeadTools {
                     Some(outcome.into())
                 };
                 settle_recovered(
-                    &self.runner,
+                    (&self.runner, &self.ledger),
                     &reference,
                     &record,
                     &settled,
@@ -1608,7 +1652,8 @@ impl HeadTools {
         };
         if pending && matches!(recovery, Recovery::Restart) {
             if let Some(reply) = reply {
-                let intake = finish_withdrawal(reply, Some(&log), Some(policy)).await;
+                let intake = finish_withdrawal(reply, Some(&log), policy, &hooks).await;
+                release_late(&self.ledger, &record.provider);
                 let answer = recorded_answer(&self.runner, &reference, &record.call_key)
                     .unwrap_or_else(|| json!({"result": intake.recorded()}));
                 let _ = settled.send(Some(answer));
@@ -1642,7 +1687,7 @@ impl HeadTools {
             None
         });
         let outcome = match answer.map(withdraw_result) {
-            Some(Ok(outcome)) => Some(outcome.intake(policy)),
+            Some(Ok(outcome)) => Some(outcome.settle(policy, &hooks, ResultKind::Result).await),
             Some(Err(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. })) => Some(
                 Outcome::ProviderError {
                     code: "call_not_run".into(),
@@ -1664,7 +1709,7 @@ impl HeadTools {
             }
         };
         settle_recovered(
-            &runner,
+            (&runner, &ledger),
             &reference,
             &record,
             &settled,
@@ -1798,6 +1843,7 @@ impl HeadTools {
             read_late_once(&self.ledger, &record.provider, source, LATE_CHECK).await;
         }
         let prior_format = self.runner.result_dispatch_format(reference, record);
+        let hooks = self.runner.result_hooks(reference, &record.call_key);
         if let Some(result) = stored_late_result(
             &self.ledger,
             &record.provider,
@@ -1805,13 +1851,14 @@ impl HeadTools {
             &scope,
             self.carrier,
         ) {
-            let intake = result.intake(Policy::with(
+            let policy = Policy::with(
                 prior_format,
                 self.runner
                     .cut_settings(reference)
                     .for_route(record.remote_route()),
-            ));
-            return match self.runner.settle_tool_answer(
+            );
+            let intake = result.settle(policy, &hooks, ResultKind::Result).await;
+            let committed = self.runner.settle_tool_answer(
                 reference,
                 &record.call_key,
                 &record.incarnation,
@@ -1819,8 +1866,11 @@ impl HeadTools {
                 CallAnswer {
                     outcome: &intake.recorded(),
                     cut: intake.cut,
+                    hooked: intake.hooked.as_ref(),
                 },
-            ) {
+            );
+            release_late(&self.ledger, &record.provider);
+            return match committed {
                 Ok(true) => {
                     let _ =
                         settled.send(recorded_answer(&self.runner, reference, &record.call_key));
@@ -1847,7 +1897,7 @@ impl HeadTools {
         ) else {
             return Resend::Impossible(settled);
         };
-        let deadline_ms = facts.deadline_ms;
+        let deadline_ms = facts.deadline_ms + hooks.budget_ms();
         // The caller already waits on the call here, so a request that reads the record
         // naming this instance finds the wait. Should the record have moved on, `settled`
         // is dropped unsent and the request reads the record again.
@@ -1865,6 +1915,7 @@ impl HeadTools {
             target,
             Sending {
                 dispatch,
+                hooks,
                 reference: reference.to_owned(),
                 key: record.call_key.clone(),
                 call: record.tool_call_id.clone(),
@@ -2166,6 +2217,9 @@ impl HeadTools {
                 waiting.call_key.clone(),
             );
             let ledger = self.ledger.clone();
+            let hooks = self
+                .runner
+                .result_hooks(&waiting.session_ref, &waiting.call_key);
             let key = (waiting.session_ref, waiting.call_key);
             let flights = self.restart_notices.clone();
             if self.runner.resume_after_restart()
@@ -2183,6 +2237,7 @@ impl HeadTools {
                 target,
                 Some(done),
                 Policy::with(waiting.format, self.runner.notice_cut_settings()),
+                hooks,
             );
             tokio::spawn(async move {
                 deliver.await;
@@ -2198,7 +2253,7 @@ impl HeadTools {
 /// Write the recovered answer before waking the waiter. Return whether this task
 /// committed it, rather than finding the answer already recorded by another task.
 async fn settle_recovered(
-    runner: &Runner,
+    (runner, ledger): (&Runner, &SharedLedger),
     reference: &str,
     record: &ToolCallRecord,
     settled: &watch::Sender<Option<Value>>,
@@ -2209,6 +2264,7 @@ async fn settle_recovered(
     let answer = body.as_ref().map(|body| CallAnswer {
         outcome: body,
         cut: outcome.and_then(|intake| intake.cut),
+        hooked: outcome.and_then(|intake| intake.hooked.as_ref()),
     });
     let committed = write_outcome(
         &record.call_key,
@@ -2228,6 +2284,7 @@ async fn settle_recovered(
         },
     )
     .await;
+    release_late(ledger, &record.provider);
     let recorded = recorded_answer(runner, reference, &record.call_key);
     if matches!(recovery, Recovery::KeptHost) {
         // A kept host can retry its wait. Never hand it an outcome that isn't durable.
@@ -2346,14 +2403,16 @@ pub async fn await_late(
     }
     let missing = result.is_none();
     let outcome = match result {
-        Some(outcome) => Some(
-            outcome.intake(Policy::with(
+        Some(outcome) => {
+            let policy = Policy::with(
                 runner.result_dispatch_format(&reference, &record),
                 runner
                     .cut_settings(&reference)
                     .for_route(record.remote_route()),
-            )),
-        ),
+            );
+            let hooks = runner.result_hooks(&reference, &record.call_key);
+            Some(outcome.settle(policy, &hooks, ResultKind::Result).await)
+        }
         None if record.state == CallState::Held && matches!(recovery, Recovery::Restart) => Some(
             Outcome::unknown(
                 "deadline_exceeded",
@@ -2364,7 +2423,7 @@ pub async fn await_late(
         None => None,
     };
     let committed = settle_recovered(
-        &runner,
+        (&runner, &ledger),
         &reference,
         &record,
         &settled,
@@ -2454,5 +2513,6 @@ fn watch_recovered_late(
             runner.result_dispatch_format(reference, record),
             runner.notice_cut_settings(),
         ),
+        runner.result_hooks(reference, &record.call_key),
     ));
 }

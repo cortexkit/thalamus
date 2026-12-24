@@ -39,6 +39,19 @@ pub fn migrate(store: &SqliteStore) -> Result<()> {
 /// erased session.
 pub const LATE_RESULT_KEPT_MS: u64 = 60 * 60 * 1000;
 
+/// What may be done with a late result, by the call it belongs to ([`Ledger::late_call`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateCall {
+    /// It is stored as it came until its call takes it.
+    Stored,
+    /// It may not be stored as it came, and the call or a notice waits for it.
+    Awaited,
+    /// It may not be stored as it came, and the call already has its result.
+    Answered,
+    /// It may not be stored as it came, and nothing recorded says whether anyone wants it.
+    Unsure,
+}
+
 /// Drop `provider`'s stored late-results entries for `call_key` in the caller's
 /// transaction, so a caller that records what it took from them commits both at once.
 pub fn forget_late_in(
@@ -456,6 +469,9 @@ pub struct Ledger {
     /// A condition on a `harness_late_result` row under which it is kept past
     /// [`LATE_RESULT_KEPT_MS`] ([`Ledger::keep_late_results_while`]).
     late_kept_while: Option<&'static str>,
+    /// The query that says which late results must not be stored
+    /// ([`Ledger::hold_late_results_of`]).
+    late_hooked: Option<&'static str>,
     #[cfg(feature = "test-support")]
     receipts_read: std::sync::atomic::AtomicUsize,
 }
@@ -475,6 +491,7 @@ impl Ledger {
             receipt_commit_hook: None,
             high_water: None,
             late_kept_while: None,
+            late_hooked: None,
             #[cfg(feature = "test-support")]
             receipts_read: Default::default(),
         })
@@ -487,6 +504,32 @@ impl Ledger {
     /// whose waiters may be away for longer than an hour (the module was stopped).
     pub fn keep_late_results_while(&mut self, condition: &'static str) {
         self.late_kept_while = Some(condition);
+    }
+
+    /// Have [`Ledger::late_call`] answer from `query`, which gets a provider and a call key
+    /// and gives no row for a call whose late results may be stored as they come, or one of
+    /// `awaited`, `answered` and `unsure` for a call whose results may not.
+    pub fn hold_late_results_of(&mut self, query: &'static str) {
+        self.late_hooked = Some(query);
+    }
+
+    /// Whether the late results of call `call_key` of `provider` may be stored as they come.
+    pub fn late_call(&self, provider: &str, call_key: &str) -> Result<LateCall> {
+        let Some(query) = self.late_hooked else {
+            return Ok(LateCall::Stored);
+        };
+        let found: Option<String> = self.read(|connection| {
+            Ok(connection
+                .prepare_cached(query)?
+                .query_row([provider, call_key], |row| row.get(0))
+                .optional()?)
+        })?;
+        Ok(match found.as_deref() {
+            None => LateCall::Stored,
+            Some("awaited") => LateCall::Awaited,
+            Some("answered") => LateCall::Answered,
+            Some(_) => LateCall::Unsure,
+        })
     }
 
     /// Install the module's checked reservations before a sweep or adapter can write.
@@ -824,6 +867,26 @@ impl Ledger {
                 &prune,
                 params![provider, now_ms.saturating_sub(LATE_RESULT_KEPT_MS) as i64],
             )?;
+            Ok(())
+        })
+    }
+
+    /// Store entries of `provider`'s late-results feed without moving the cursor: the page
+    /// they came on also holds a result that may not be stored, so the provider has to give
+    /// the page again after a restart.
+    pub fn store_late_entries(
+        &mut self,
+        provider: &str,
+        entries: &[(String, String, String)],
+        now_ms: u64,
+    ) -> Result<()> {
+        self.fenced(|tx| {
+            for (event, call_key, entry) in entries {
+                tx.execute(
+                    "INSERT OR IGNORE INTO harness_late_result VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![provider, event, call_key, entry, now_ms as i64],
+                )?;
+            }
             Ok(())
         })
     }

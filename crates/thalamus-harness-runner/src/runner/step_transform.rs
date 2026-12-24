@@ -1,9 +1,10 @@
 //! Step-transform providers (`step-transform-provider/v2`): the plan's
 //! `step_transform_items`, checked against each provider's current declaration when
 //! the plan is admitted, and their hooks: `pre_user`, called on a prompt before the record
-//! holding it is written, and `pre_tool` ([`pre_tool`]), called on a tool call before it
-//! goes to its provider. A hook is called on the provider's route bound to the session under
-//! its scope, so the request names only the subject and the item.
+//! holding it is written, `pre_tool` ([`pre_tool`]), called on a tool call before it goes to
+//! its provider, and `post_tool` ([`post_tool`]), called on a tool's result before it is cut
+//! and written. A hook is called on the provider's route bound to the session under its
+//! scope, so the request names only the subject and the item.
 //!
 //! A plan subscribing any other hook, or a `pre_tool` phase that asks a person, is refused by
 //! name, so a provider never believes a hook runs that this runner doesn't call.
@@ -23,10 +24,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
+pub(crate) mod post_tool;
 pub mod pre_tool;
 
 /// Cap on each hook request attempt, excluding time waiting for daemon reconnection.
 const ENGINE_HOOK_CAP_MS: u64 = 5_000;
+/// The most time one hook of a tool call may take, whatever its subscription allows.
+const HOOK_CAP_MS: u64 = 30_000;
 /// How long admission waits for one provider's `transform.declare`.
 const DECLARE_BUDGET: Duration = Duration::from_secs(5);
 
@@ -40,6 +44,28 @@ pub struct StepItem {
     #[serde(default)]
     pub params: Map<String, Value>,
     pub subscriptions: Vec<Subscription>,
+}
+
+/// Whether `subscription` asks `hook` about calls of `tool`.
+fn covers(subscription: &Subscription, hook: &Hook, tool: &str) -> bool {
+    subscription.hook == *hook
+        && subscription
+            .tools
+            .as_ref()
+            .is_none_or(|tools| tools.iter().any(|name| name == tool))
+}
+
+/// How long the hooks of a call of `tool` may take together, before and after it runs.
+fn budget_ms(items: &[StepItem], tool: &str) -> u64 {
+    items
+        .iter()
+        .flat_map(|item| &item.subscriptions)
+        .filter(|subscription| {
+            covers(subscription, &Hook::PreTool, tool)
+                || covers(subscription, &Hook::PostTool, tool)
+        })
+        .map(|subscription| subscription.budget_ms.min(HOOK_CAP_MS))
+        .sum()
 }
 
 /// Whether a hook of `items` can change the text of a prompt before its host gets it.
@@ -77,6 +103,7 @@ pub(crate) fn decode(plan: &Map<String, Value>) -> Result<Vec<StepItem>, Refusal
                 }
                 Hook::PreTool if !subscription.ops.is_empty() => Some("ops"),
                 Hook::PreTool => None,
+                Hook::PostTool => None,
                 _ => Some("hook"),
             };
             if let Some(member) = refused {
@@ -225,7 +252,7 @@ pub(crate) async fn pre_user(
 /// come bare or as the role reply `{"result": answer}`.
 async fn hook(
     route: &dyn Route,
-    call: &HookCall,
+    call: &impl Serialize,
     budget: Duration,
     upgrade: &super::daemon_upgrade::Upgrade,
 ) -> Option<HookAnswer> {
@@ -553,10 +580,11 @@ mod tests {
         assert_eq!(decode(plan.as_object().unwrap()).unwrap(), [item("pass")]);
     }
 
-    /// `pre_tool` is taken with the two phases that need no person. Everything else about it is
-    /// refused with the exact member that is wrong.
+    /// `pre_tool` is taken with the two phases that need no person, and `post_tool` with its
+    /// operations. Everything else about the first is refused with the exact member that is
+    /// wrong.
     #[test]
-    fn a_plan_may_name_rewrites_and_guards_of_tool_calls_and_nothing_else() {
+    fn a_plan_may_name_rewrites_and_guards_of_tool_calls_and_hooks_on_results() {
         let decoded = |subscription: Value| {
             let plan = json!({"step_transform_items": [{"provider": "p", "params": {},
                 "subscriptions": [subscription]}]});
@@ -596,7 +624,10 @@ mod tests {
             decoded(hook(json!("mutate"), json!(["append"]))),
             field("ops")
         );
-        for other in ["post_tool", "post_assistant", "on_start"] {
+        let result = json!({"hook": "post_tool", "ops": ["append", "replace"],
+            "tools": ["read"], "on_unavailable": "refuse", "budget_ms": 100});
+        assert_eq!(decoded(result), Ok(None));
+        for other in ["post_assistant", "on_start"] {
             let subscription = json!({"hook": other, "ops": ["append"],
                 "on_unavailable": "pass", "budget_ms": 100});
             assert_eq!(decoded(subscription), field("hook"), "{other}");

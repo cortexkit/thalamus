@@ -37,6 +37,7 @@ use crate::management::SessionScope;
 use crate::native_tools::{self, OpenedRoute, Outcome, Provider, Route};
 use crate::payer::report::Row;
 use crate::runner::host::ToolPosition;
+use crate::runner::post_tool::{CallHooks, Called, ResultHooks, ResultKind};
 use crate::runner::pre_tool::{refusal_result, Asked, Checked, ToolHooks};
 use crate::runner::store::pre_tool::PreTool;
 use cortexkit_role_llm_runner::run::StepUsage;
@@ -177,6 +178,8 @@ pub struct FrozenTool {
     /// The schema the model was offered, kept only when a check may change a call of the tool.
     schema: Option<Value>,
     tool_result_v1: bool,
+    /// The hooks that the head's plan names for the tool's results. A fork's pass them too.
+    result_hooks: Option<CallHooks>,
 }
 
 #[derive(Debug)]
@@ -220,6 +223,17 @@ impl FrozenCatalog {
                 .iter()
                 .find(|entry| entry.names.contains(&tool.name))?;
             let schema_pin = tool.schema_pin().encode().ok()?;
+            let result_hooks = CallHooks::of(
+                session,
+                Called {
+                    tool: &tool.name,
+                    result_ops: tool.result_ops.as_deref(),
+                    // Named for each call when it is made.
+                    step_id: "",
+                    tool_call_id: "",
+                    call_key: "",
+                },
+            );
             let tool_facts = FrozenTool {
                 provider: registration.module_id.clone(),
                 preset: registration.preset.clone(),
@@ -233,6 +247,7 @@ impl FrozenCatalog {
                     .filter(|hooks| hooks.cover(&tool.name))
                     .map(|_| tool.input_schema.clone()),
                 tool_result_v1: tool.result_format == Some(ResultFormat::ToolResultV1),
+                result_hooks,
             };
             if tools.insert(tool.name, tool_facts).is_some() {
                 return None;
@@ -280,6 +295,8 @@ pub struct Call {
     /// The checks to run before the call is sent, and the schema their result must fit.
     hooks: Option<(ToolHooks, Option<Value>)>,
     checked: Mutex<Option<PreTool>>,
+    /// The hooks that the call's result passes.
+    result_hooks: Option<CallHooks>,
 }
 
 pub struct ToolRun {
@@ -562,10 +579,9 @@ impl CallRoute {
             Ok(reply) => native_tools::withdraw_answer_body(reply).clone(),
             Err(why) => json!({"unanswered": why}),
         };
-        let result = native_tools::finish_withdrawal(answer, None, None)
-            .await
-            .outcome;
-        tracing::debug!(target: "runner", call_key = %key, outcome = ?result,
+        // Nobody takes what the provider still answers: only its kind is logged, and no hook
+        // is asked about its text.
+        tracing::debug!(target: "runner", call_key = %key, answer = %recorded["answer"],
             "a stopped fork tool call's withdrawal settled");
         recorded
     }
@@ -673,6 +689,15 @@ impl Call {
         let format =
             native_tools::result_intake::Format::at_dispatch(route.as_ref(), declared.as_ref());
         let policy = native_tools::result_intake::Policy::current(format);
+        let hooks = self.runner.upgrade().map(|runner| {
+            let reference = self
+                .flight
+                .upgrade()
+                .map(|flight| flight.session_ref.clone());
+            let reference = reference.unwrap_or_default();
+            ResultHooks::new(&runner, &reference, self.result_hooks.clone())
+        });
+        let hooks = hooks.unwrap_or_default();
         let mut pushes = opened.pushes;
         // Forks neither subscribe to head events nor opt in to provider Push results.
         let drain = tokio::spawn(async move { while pushes.recv().await.is_some() {} });
@@ -729,30 +754,28 @@ impl Call {
         drain.abort();
         if let Some(reply) = reply {
             let result = match reply {
-                Ok(value) => {
-                    let result = if policy.cut {
-                        value
-                    } else {
-                        value.get("result").cloned().unwrap_or(value)
-                    };
-                    match policy.validate(&result) {
-                        Err(invalid) => invalid,
-                        // A fork cannot read the late-results feed to finish a hold.
-                        Ok(decoded)
-                            if decoded.as_ref().is_some_and(|reply| reply.held().is_some())
-                                || (!policy.cut
-                                    && self.tool_result_v1
-                                    && result["held"]["reason"].is_string()) =>
-                        {
-                            refused_tool()
-                        }
-                        Ok(decoded) => policy.validated(result, decoded).for_model(),
+                Ok(reply) => match reply.unwrapped(policy).read(policy) {
+                    Err(invalid) => invalid,
+                    // A fork cannot read the late-results feed to finish a hold.
+                    Ok(result) if result.holds(self.tool_result_v1) => refused_tool(),
+                    Ok(result) => {
+                        let settled = result.settle(&hooks, ResultKind::Result);
+                        let settled = tokio::select! {
+                            biased;
+                            settled = settled => settled,
+                            _ = run.stopped() => return,
+                        };
+                        settled.for_model()
                     }
-                }
+                },
                 Err(failure) => {
-                    policy
-                        .failure(failure.outcome, failure.provider_refusal, &self.key)
-                        .outcome
+                    let settled = failure.settle(policy, &hooks, &self.key);
+                    let settled = tokio::select! {
+                        biased;
+                        settled = settled => settled,
+                        _ = run.stopped() => return,
+                    };
+                    settled.outcome
                 }
             };
             run.result(&run.fork_id, &run.run_id, &self.key, result);
@@ -1000,7 +1023,6 @@ impl Runner {
             tool_result_v1: tool.tool_result_v1,
             key: key.clone(),
             model_id: tool_call_id.to_owned(),
-            position,
             runner: self.self_ref.clone(),
             flight: Arc::downgrade(&flight),
             withdrawal: Mutex::new(None),
@@ -1010,6 +1032,11 @@ impl Runner {
                 .filter(|hooks| hooks.cover(name))
                 .map(|hooks| (hooks, tool.schema)),
             checked: Mutex::default(),
+            result_hooks: tool.result_hooks.map(|hooks| {
+                let step = position.as_ref().map(|at| &*at.message_id);
+                hooks.for_call(step.unwrap_or(run_id), tool_call_id, &key)
+            }),
+            position,
         });
         if !run.register(&flight, step, call.clone()) {
             return Outcome::Cancelled;

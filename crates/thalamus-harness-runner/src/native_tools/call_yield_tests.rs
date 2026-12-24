@@ -399,6 +399,7 @@ impl Rig {
                         cut,
                         ..result_intake::CutSettings::shared()
                     },
+                    hooks: Default::default(),
                 },
                 json!({}),
             )

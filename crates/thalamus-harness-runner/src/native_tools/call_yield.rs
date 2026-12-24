@@ -540,6 +540,7 @@ pub(crate) async fn deliver_late_notice(
     target: NoticeTarget,
     done: Option<NoticeDone>,
     policy: Policy,
+    hooks: ResultHooks,
 ) {
     let key = call.call.call_key.clone();
     let waiter = late_waiter(&ledger, &call.provider, &key, source);
@@ -556,15 +557,14 @@ pub(crate) async fn deliver_late_notice(
         waiter.woken().await;
     };
     drop(waiter);
+    let result = result.into_notice(policy, &hooks).await;
     let notice = ProviderNotice {
         send_id: format!("call_yield:{key}"),
-        text: handed_back_text(&call.tool, &key, notice_reply(result, policy)),
+        text: handed_back_text(&call.tool, &key, result),
         wakes: true,
     };
     if target.send(&call.provider, &notice).await {
-        if let Ok(mut ledger) = ledger.lock() {
-            let _ = ledger.forget_late(&call.provider, &key);
-        }
+        super::unstored::forget_late(&ledger, &call.provider, &key);
         if let Some(done) = done {
             done();
         }
@@ -584,6 +584,7 @@ pub(crate) async fn deliver_uncertain_notice(
     ready: Option<tokio::sync::watch::Receiver<bool>>,
     withdrawal: impl std::future::Future<Output = TerminalReply>,
     policy: Policy,
+    hooks: ResultHooks,
 ) {
     const NOTICE_WINDOW: Duration = Duration::from_secs(300);
     let key = &call.call.call_key;
@@ -628,16 +629,14 @@ pub(crate) async fn deliver_uncertain_notice(
                 return;
             }
         }
-        let (_, body) = notice_reply(outcome, policy);
+        let (_, body) = outcome.into_notice(policy, &hooks).await;
         let notice = ProviderNotice {
             send_id: format!("late_tool_result:{key}"),
             text: format!("[LATE TOOL RESULT]\nThe `{}` call {key} was answered as outcome_unknown. The provider later reported:\n\n{body}", call.tool),
             wakes: true,
         };
         if target.send(&call.provider, &notice).await {
-            if let Ok(mut ledger) = ledger.lock() {
-                let _ = ledger.forget_late(&call.provider, key);
-            }
+            super::unstored::forget_late(&ledger, &call.provider, key);
         } else {
             tracing::warn!(target: "native_tools", provider = %call.provider, call_key = %key,
                 "the session refused the late tool result notice");
@@ -671,16 +670,7 @@ fn handed_back_text(tool: &str, call_key: &str, (failed, body): (bool, String)) 
     )
 }
 
-fn notice_reply(reply: TerminalReply, policy: Policy) -> (bool, String) {
-    let outcome = if policy.cut {
-        reply.intake(policy).for_model()
-    } else {
-        bounded_as(reply.into_outcome(), tool_result::notice_text_bytes)
-    };
-    notice_content(&outcome, policy.cut)
-}
-
-fn notice_content(outcome: &Outcome, bare: bool) -> (bool, String) {
+pub(super) fn notice_content(outcome: &Outcome, bare: bool) -> (bool, String) {
     match outcome {
         Outcome::Completed { result } if bare => tool_result::render_notice_body(result),
         Outcome::Completed { result } => tool_result::render_notice_result(result),
@@ -692,37 +682,41 @@ fn notice_content(outcome: &Outcome, bare: bool) -> (bool, String) {
     }
 }
 
-#[test]
-fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_member() {
+#[tokio::test]
+async fn tool_result_late_notice_reads_negotiated_content_not_an_opaque_result_member() {
     let reply = json!({
         "content":[{"type":"text","text":"model text"}],
         "result":{"content":[{"type":"text","text":"not an envelope"}]},
         "output":"x".repeat(55_000),
     });
     assert_eq!(
-        notice_reply(
-            TerminalReply::Payload(reply.clone()),
-            Policy {
-                cut: true,
-                format: Format::V1,
-                failed: None,
-                succeeded: None,
-                reserve: 0,
-            }
-        ),
+        TerminalReply::payload(reply.clone())
+            .into_notice(
+                Policy {
+                    cut: true,
+                    format: Format::V1,
+                    failed: None,
+                    succeeded: None,
+                    reserve: 0,
+                },
+                &ResultHooks::default(),
+            )
+            .await,
         (false, "model text".into())
     );
     assert_eq!(
-        notice_reply(
-            TerminalReply::Payload(reply),
-            Policy {
-                cut: false,
-                format: Format::V1,
-                failed: None,
-                succeeded: None,
-                reserve: 0,
-            }
-        ),
+        TerminalReply::payload(reply)
+            .into_notice(
+                Policy {
+                    cut: false,
+                    format: Format::V1,
+                    failed: None,
+                    succeeded: None,
+                    reserve: 0,
+                },
+                &ResultHooks::default(),
+            )
+            .await,
         (false, "not an envelope".into())
     );
 }

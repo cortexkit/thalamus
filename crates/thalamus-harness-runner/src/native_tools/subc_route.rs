@@ -417,14 +417,18 @@ impl Route for Transport {
         &self,
         body: Value,
         budget: Duration,
-    ) -> Result<Value, super::ToolFailure> {
+    ) -> Result<super::ProviderReply, super::ToolFailure> {
         let mut failure = Failure::default();
         self.request_body(body, budget, true, &mut failure)
             .await
-            .map_err(|outcome| super::ToolFailure {
-                outcome,
-                provider_refusal: failure.provider_refusal,
-                unsent: failure.unsent,
+            .map(super::ProviderReply::new)
+            .map_err(|outcome| {
+                let lost = if failure.provider_refusal {
+                    super::ToolFailure::refused(outcome)
+                } else {
+                    outcome.into()
+                };
+                lost.unsent(failure.unsent)
             })
     }
     async fn close(&self) {

@@ -254,35 +254,21 @@ pub trait Route: Send + Sync {
     fn declares_tool_result_v1(&self) -> bool {
         false
     }
+    /// Execute a tool for a model. The answer still has to pass the result's hooks and the
+    /// cut ([`result_intake`]).
     async fn request_model_tool(
         &self,
         body: Value,
         timeout: Duration,
-    ) -> Result<Value, ToolFailure> {
+    ) -> Result<ProviderReply, ToolFailure> {
         self.request_tool(body, timeout)
             .await
+            .map(ProviderReply::new)
             .map_err(ToolFailure::from)
     }
     async fn close(&self);
     fn is_closed(&self) -> bool {
         false
-    }
-}
-pub struct ToolFailure {
-    pub outcome: Outcome,
-    pub provider_refusal: bool,
-    /// The route was closed before the request was written to it, so the provider can't have
-    /// got the call. Set only on proof: a request lost after it was written may have run.
-    pub unsent: bool,
-}
-
-impl From<Outcome> for ToolFailure {
-    fn from(outcome: Outcome) -> Self {
-        Self {
-            outcome,
-            provider_refusal: false,
-            unsent: false,
-        }
     }
 }
 pub struct OpenedRoute {
@@ -638,10 +624,15 @@ impl SubcProvider {
 }
 mod provider_wait;
 pub(crate) mod result_intake;
+mod unstored;
+pub(crate) use unstored::release_late;
 pub mod subc_route;
 pub mod tool_routes;
+use crate::runner::post_tool::{ResultHooks, ResultKind};
 use provider_wait::{ProviderWait, WaitEnd};
-pub use result_intake::{claude_code_failed_results, HostFailedResults, Intake};
+pub use result_intake::{
+    claude_code_failed_results, HostFailedResults, Intake, ProviderReply, ToolFailure,
+};
 use result_intake::{Format, Policy, TerminalReply};
 
 /// Module tests and the conformance adapter check the compiled policy independently
@@ -666,7 +657,7 @@ pub fn cut_reply_for_test(
         succeeded,
         reserve: 0,
     };
-    let intake = Policy::with(Format::V1, settings).payload(reply);
+    let intake = Policy::with(Format::V1, settings).runner_made(reply);
     (intake.outcome, intake.cut)
 }
 
@@ -949,6 +940,8 @@ pub(crate) struct CallIdentity<'a> {
     pub dispatch: Option<&'a crate::runner::shutdown_tools::Dispatch>,
     /// How the runner's cut applies to this call's answer on its session's host.
     pub cut: result_intake::CutSettings,
+    /// The `post_tool` hooks that see the call's result before anything of it is kept.
+    pub hooks: ResultHooks,
 }
 
 /// A call's durable record, as the lane running the call updates it.
@@ -1088,13 +1081,13 @@ pub(crate) fn withdraw_result(answer: WithdrawAnswer) -> Result<TerminalReply, W
     match answer {
         WithdrawAnswer::Completed {
             result: CompletedResult::Retained(result),
-        } => Ok(TerminalReply::Payload(result)),
+        } => Ok(TerminalReply::payload(result)),
         WithdrawAnswer::Completed {
             result: CompletedResult::OutcomeOnly(code),
         }
         | WithdrawAnswer::AlreadyStarted {
             outcome: StartedOutcome::Known(code),
-        } => Ok(TerminalReply::Status(Outcome::Completed {
+        } => Ok(TerminalReply::status(Outcome::Completed {
             result: json!({"content":[{"type":"text","text":format!("The provider retained only the call outcome: {code}.")}]}),
         })),
         answer => Err(answer),
@@ -1106,16 +1099,14 @@ pub(crate) fn withdraw_result(answer: WithdrawAnswer) -> Result<TerminalReply, W
 pub(crate) async fn finish_withdrawal(
     reply: Result<Value, String>,
     log: Option<&dyn CallLog>,
-    policy: Option<Policy>,
+    policy: Policy,
+    hooks: &ResultHooks,
 ) -> Intake {
     let (recorded, outcome) = match reply {
         Ok(reply) => {
             let answer = withdraw_answer_body(&reply);
             let outcome = match WithdrawAnswer::decode(answer).map(withdraw_result) {
-                Ok(Ok(outcome)) => match policy {
-                    Some(policy) => outcome.intake(policy),
-                    None => outcome.into_outcome().into(),
-                },
+                Ok(Ok(outcome)) => outcome.settle(policy, hooks, ResultKind::Result).await,
                 Ok(Err(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. })) => {
                     Outcome::Cancelled.into()
                 }
@@ -1127,7 +1118,15 @@ pub(crate) async fn finish_withdrawal(
                 }
                 _ => Outcome::unknown("withdraw_unclassified", Value::Null).into(),
             };
-            (answer.clone(), outcome)
+            let mut recorded = answer.clone();
+            if hooks.any() {
+                // The provider's result as no hook has seen it. The call's outcome holds what
+                // they left of it.
+                if let Some(answer) = recorded.as_object_mut() {
+                    answer.remove("result");
+                }
+            }
+            (recorded, outcome)
         }
         Err(why) => (
             json!({"unanswered": why}),
@@ -1446,18 +1445,21 @@ struct LatePage {
 
 /// Read one page of `provider`'s late-results feed for this module, store every entry in
 /// the ledger with the cursor after it, and then acknowledge the page, so the provider
-/// can erase it. The feed holds every session's late results (and people's command
+/// can erase it. A result whose call has `post_tool` hooks is kept in memory instead, and
+/// the stored cursor and the acknowledgement wait for it ([`unstored`]). The feed holds every session's late results (and people's command
 /// results), so this reads it from the module's one cursor for the provider and keeps
 /// each entry until the call or command it belongs to takes it: acknowledging never
 /// erases an entry another session still waits for. A page without entries changes
 /// nothing, so it is not acknowledged, and not stored unless it moves the cursor. Only
 /// the feed's one poller ([`LateFeed`]) reads it, a page at a time, so two reads never
-/// move the cursor at once. `request` sends one tool call to the provider.
+/// move the cursor at once. `request` sends one tool call to the provider, and `waiting`
+/// says whether someone in this module waits for a call's entries.
 async fn pull_late<F, Fut>(
     ledger: &SharedLedger,
     provider: &str,
     health: &StreamHealth,
     request: F,
+    waiting: impl Fn(&str) -> bool,
 ) -> Result<LatePage, LateReadError>
 where
     F: Fn(Value) -> Fut,
@@ -1466,21 +1468,31 @@ where
     use cortexkit_role_tool_provider::late_results::{
         Cursor, LateResultsRequest, CURSOR_INCARNATION_CHANGED,
     };
+    let read_on = unstored::catch_up(ledger, provider, health, &waiting)?;
     let stored = ledger
         .lock()
         .map_err(|_| Outcome::Cancelled)?
         .late_cursor(provider)
         .map_err(|_| Outcome::Cancelled)?;
-    let mut ask = LateResultsRequest::new().with_limit(100);
-    ask.since = stored
-        .as_deref()
-        .and_then(|cursor| serde_json::from_str::<Cursor>(cursor).ok());
+    let cursor = |text: &str| serde_json::from_str::<Cursor>(text).ok();
     // A previous process may have committed its final page but stopped before its ACK.
     // The saved intake cursor covers only committed entries. The provider checks its
     // incarnation, while the current route checks this custodian's authority.
-    if health.seed_ack(ask.since.as_ref()) {
+    if health.seed_ack(stored.as_deref().and_then(cursor).as_ref()) {
         health.ack_due(provider, &request).await;
     }
+    if !read_on {
+        // Too much waits in memory for its hooks: nothing more is read until some of it is
+        // settled, which asks for the next read.
+        health.ack_due(provider, &request).await;
+        return Ok(LatePage {
+            keys: Vec::new(),
+            more: false,
+        });
+    }
+    let stored = unstored::read_from(health).or(stored);
+    let mut ask = LateResultsRequest::new().with_limit(100);
+    ask.since = stored.as_deref().and_then(cursor);
     let wire = match request(json!({"name": "late_results", "arguments": ask})).await {
         Ok(wire) => wire,
         // The provider's feed started over (it lost its state): read it from the start.
@@ -1489,7 +1501,9 @@ where
             ledger
                 .store_late_page(provider, &[], "null", crate::now().0)
                 .map_err(|_| Outcome::Cancelled)?;
+            drop(ledger);
             health.set_ack(None);
+            health.unstored().start_over();
             return Ok(LatePage {
                 keys: Vec::new(),
                 more: true,
@@ -1549,20 +1563,14 @@ where
             more,
         });
     }
-    ledger
-        .lock()
-        .map_err(|_| Outcome::Cancelled)?
-        .store_late_page(provider, &entries, &cursor, crate::now().0)
-        .map_err(|_| Outcome::Cancelled)?;
+    let keys = entries.iter().map(|(_, key, _)| key.clone()).collect();
+    let committed = unstored::take_in(ledger, provider, health, entries, &cursor, &waiting)?;
     // A new committed page can acknowledge the earlier pending range cumulatively.
-    if !page.is_empty() {
+    if committed && !page.is_empty() {
         health.set_ack(Some(next.clone()));
     }
     health.ack_due(provider, &request).await;
-    Ok(LatePage {
-        keys: entries.into_iter().map(|(_, key, _)| key).collect(),
-        more,
-    })
+    Ok(LatePage { keys, more })
 }
 
 /// While a held call waits on a provider's late-results feed, the feed is read again
@@ -1792,6 +1800,7 @@ struct StreamHealth {
     invalid_page: std::sync::atomic::AtomicBool,
     last_ack_warning: std::sync::Mutex<Option<tokio::time::Instant>>,
     ack: std::sync::Mutex<AckState>,
+    unstored: std::sync::Mutex<unstored::Unstored>,
 }
 
 #[derive(Default)]
@@ -1807,6 +1816,10 @@ enum AckState {
 }
 
 impl StreamHealth {
+    fn unstored(&self) -> std::sync::MutexGuard<'_, unstored::Unstored> {
+        self.unstored.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn seed_ack(
         &self,
         cursor: Option<&cortexkit_role_tool_provider::late_results::Cursor>,
@@ -2368,6 +2381,13 @@ impl LateFeed {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Whether someone in this module waits for the entries of call `call_key`.
+    fn waits_for(&self, call_key: &str) -> bool {
+        let state = self.state();
+        let mut waiters = state.waiters.values();
+        waiters.any(|(waiting, _)| waiting == call_key)
+    }
+
     fn log_pace(&self, state: &FeedState) {
         tracing::info!(target: "native_tools", provider = %self.provider,
             pace = if state.waiters.is_empty() { "idle" } else { "waiting" },
@@ -2658,9 +2678,13 @@ impl LateFeed {
             }
             let read = match self.route_for(&key, &source, offers.idle, no_cursor).await {
                 Ok(Some(route)) => {
-                    pull_late(&self.ledger, &self.provider, &self.stream, |body| {
-                        self.page_request(&key, &source, &route, body)
-                    })
+                    pull_late(
+                        &self.ledger,
+                        &self.provider,
+                        &self.stream,
+                        |body| self.page_request(&key, &source, &route, body),
+                        |call_key| self.waits_for(call_key),
+                    )
                     .await
                 }
                 Ok(None) => continue,
@@ -2910,15 +2934,15 @@ fn held_result(
 ) -> Option<TerminalReply> {
     match entry.kind.as_str() {
         "result" => Some(match &entry.result {
-            Some(result) => TerminalReply::Payload(result.clone()),
-            None => TerminalReply::Status(Outcome::Completed {
+            Some(result) => TerminalReply::payload(result.clone()),
+            None => TerminalReply::status(Outcome::Completed {
                 result: json!({"content":[{"type":"text","text":format!("The provider retained only the call outcome: {}.", entry.outcome.as_deref().unwrap_or("unknown"))}]}),
             }),
         }),
-        "not_started" => Some(TerminalReply::Status(Outcome::Completed {
+        "not_started" => Some(TerminalReply::status(Outcome::Completed {
             result: json!({"content":[{"type":"text","text":"The call never ran."}],"isError":true}),
         })),
-        "expired" => Some(TerminalReply::Status(Outcome::OutcomeUnknown {
+        "expired" => Some(TerminalReply::status(Outcome::OutcomeUnknown {
             code: "result_lost".into(),
             message: ANSWER_EXPIRED_MESSAGE.into(),
             detail: json!({"cause": "expired"}),
@@ -2928,7 +2952,7 @@ fn held_result(
     }
 }
 
-/// The late result stored for held call `call_key` from `provider`, if one is: only that
+/// The late result stored, or kept in memory for its hooks, for held call `call_key` from `provider`, if one is: only that
 /// call's own result, in the custody of `carrier` (the module that sent the call: a
 /// provider names its caller's attested module as the custodian), under `scope`'s owner,
 /// ref and epoch, and not a person's command.
@@ -2939,11 +2963,13 @@ pub(crate) fn stored_late_result(
     scope: &crate::management::SessionScope,
     carrier: &str,
 ) -> Option<TerminalReply> {
-    let stored = ledger
+    let mut stored = ledger
         .lock()
         .ok()
         .and_then(|ledger| ledger.late_entries(provider, call_key).ok())
         .unwrap_or_default();
+    let feed = late_feed(ledger, provider);
+    stored.extend(unstored::entries_of(&feed.stream, call_key));
     matching_late_result(&stored, scope, carrier)
 }
 
@@ -3054,7 +3080,7 @@ struct SlotRoute {
 }
 
 struct ToolReply {
-    result: Result<Value, ToolFailure>,
+    result: Result<ProviderReply, ToolFailure>,
     stopped: bool,
     asked: bool,
 }
@@ -3252,6 +3278,13 @@ impl Lane {
         })
     }
 
+    /// The operations that tool `name` accepts on its result, when it doesn't accept all.
+    pub(crate) fn result_ops(&self, name: &str) -> Option<&[String]> {
+        let mut tools = self.entries.iter().flat_map(|entry| &entry.tools);
+        let tool = tools.find(|tool| tool.name == name)?;
+        tool.result_ops.as_deref()
+    }
+
     pub(crate) fn offers(&self, name: &str) -> bool {
         let mut tools = self.entries.iter().flat_map(|entry| &entry.tools);
         tools.any(|tool| tool.name == name)
@@ -3326,7 +3359,7 @@ impl OwnerLane {
     ) -> Value {
         let result = self.await_held_result(route, session, call_id).await;
         self.forget_late(call_id);
-        match result.into_outcome() {
+        match result.raw_for_test() {
             Outcome::Completed { result } => result,
             other => json!(other),
         }
@@ -3390,7 +3423,7 @@ impl OwnerLane {
         };
         let call_id = identity.call_key;
         let log = identity.log.as_deref();
-        let outcome = finish_withdrawal(reply, log, Some(policy)).await;
+        let outcome = finish_withdrawal(reply, log, policy, &identity.hooks).await;
         let unknown = matches!(outcome.outcome, Outcome::OutcomeUnknown { .. });
         if unknown {
             self.watch_late(route, session, tool, identity, target, None, policy);
@@ -3408,9 +3441,7 @@ impl OwnerLane {
     }
     /// Drop the late results stored for held call `call_id`, once it took its result.
     fn forget_late(&self, call_id: &str) {
-        if let Ok(mut ledger) = self.ledger.lock() {
-            let _ = ledger.forget_late(&self.module_id, call_id);
-        }
+        unstored::forget_late(&self.ledger, &self.module_id, call_id);
     }
     /// Wait for held call `call_id`'s late result. The provider's one feed poller reads
     /// the feed for every waiting call, through this call's route among others, and
@@ -3510,6 +3541,7 @@ impl OwnerLane {
             identity.late_ready.clone(),
             withdrawal_result,
             policy,
+            identity.hooks.clone(),
         ));
     }
     fn freeze(
@@ -3729,13 +3761,12 @@ impl OwnerLane {
             }
         };
         let result = match result {
-            Err(ToolFailure {
-                outcome: Outcome::OutcomeUnknown { .. },
-                ..
-            }) if identity
-                .upgrade
-                .zip(generation)
-                .is_some_and(|(upgrade, sent)| upgrade.cut_off(sent)) =>
+            Err(failure)
+                if failure.unknown().is_some()
+                    && identity
+                        .upgrade
+                        .zip(generation)
+                        .is_some_and(|(upgrade, sent)| upgrade.cut_off(sent)) =>
             {
                 Err(Outcome::UpgradeCutoff.into())
             }
@@ -3895,12 +3926,14 @@ impl OwnerLane {
                     Err(failure) if failure.unsent && !federated => {
                         (RouteRefusal::closed_route(), true)
                     }
-                    Err(ToolFailure {
-                        outcome: Outcome::ProviderError { code, .. },
-                        provider_refusal,
-                        ..
-                    }) if code == "module_reloading" && (!policy.cut || !provider_refusal) => {
-                        (RouteRefusal::reloading(), !provider_refusal && !federated)
+                    Err(failure)
+                        if failure.code() == Some("module_reloading")
+                            && (!policy.cut || !failure.provider_refusal()) =>
+                    {
+                        (
+                            RouteRefusal::reloading(),
+                            !failure.provider_refusal() && !federated,
+                        )
                     }
                     _ => break reply,
                 };
@@ -3966,29 +3999,17 @@ impl OwnerLane {
                 wait.log(&self.module_id, name, resent - refused, WaitEnd::Sent);
             }
             match result {
-                Ok(result) => {
-                    let decoded = match policy.validate(&result) {
-                        Ok(decoded) => decoded,
+                Ok(reply) => {
+                    let result = match reply.read(policy) {
+                        Ok(result) => result,
                         Err(outcome) => return outcome.into(),
                     };
-                    let value = if policy.cut {
-                        &result
-                    } else {
-                        result.get("result").unwrap_or(&result)
-                    };
-                    let held = if policy.cut {
-                        decoded
-                            .as_ref()
-                            .and_then(|reply| reply.held())
-                            .map(|held| held.reason.as_str())
-                    } else {
-                        held_reason(tool, value)
-                    };
-                    if asked && held.is_some() && call_yield::is_yielded_reply(value) {
+                    let held = result.held_reason(tool).map(str::to_owned);
+                    if asked && held.is_some() && result.yielded() {
                         // Yield closes the call on its interim content. Only a still
                         // pending reply keeps its held marker through intake.
-                        let interim = call_yield::interim(result, policy.content_only());
-                        let interim = policy.validated(interim, decoded);
+                        let interim = result.into_interim();
+                        let interim = interim.settle(&identity.hooks, ResultKind::Interim).await;
                         self.handed_back(
                             target,
                             &route,
@@ -3998,6 +4019,7 @@ impl OwnerLane {
                             identity.log.as_deref(),
                             interim,
                             policy,
+                            identity.hooks.clone(),
                         )
                         .await
                     } else if stopped {
@@ -4042,21 +4064,26 @@ impl OwnerLane {
                                 },
                             )
                         });
+                        // The provider keeps the result until its hooks have answered, so a
+                        // stop that comes while they are out is still a withdrawal.
+                        let settled = async {
+                            let result = self.await_held_result(&route, &session, call_id).await;
+                            drop(place);
+                            result
+                                .settle(policy, &identity.hooks, ResultKind::Result)
+                                .await
+                        };
                         tokio::select! {
                             biased;
                             // The held reply ended the request, so a CANCEL no longer
                             // reaches the call: it is withdrawn.
-                            _ = &mut cancelled => {
-                                drop(place);
-                                self.withdraw(&route, &session, tool, &identity, deadline, target, policy).await
-                            }
+                            _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy).await,
                             // A held call's answer is the provider's terminal late entry
                             // (a result, `not_started` or `expired`), and the provider owns
                             // when it comes: a person may take minutes to consent. The
                             // reply deadline was met by the held reply itself, so the wait
                             // here has no deadline of its own.
-                            outcome = self.await_held_result(&route, &session, call_id) => {
-                                 let outcome = outcome.intake(policy);
+                            outcome = settled => {
                                 match &identity.log {
                                     Some(log) => log.late(&outcome),
                                     None => self.forget_late(call_id),
@@ -4065,60 +4092,75 @@ impl OwnerLane {
                             }
                         }
                     } else {
-                        policy.validated(result, decoded)
+                        tokio::select! {
+                            // A result without hooks is settled at once, before a stop
+                            // could be looked at.
+                            biased;
+                            settled = result.settle(&identity.hooks, ResultKind::Result) => settled,
+                            // Stopped while the hooks are out: nobody gets the result, as
+                            // for a call stopped before its tool answered.
+                            _ = &mut cancelled => Outcome::Cancelled.into(),
+                        }
                     }
                 }
                 Err(_) if stopped => Outcome::Cancelled.into(),
-                Err(ToolFailure {
-                    mut outcome,
-                    provider_refusal,
-                    ..
-                }) => {
+                Err(mut failure) => {
                     if let Some((choice, pure)) = routed {
                         // Check the reply itself: a lost read's refusal is synthesized below.
-                        if matches!(&outcome, Outcome::ProviderError { code, .. }
-                            if !code.starts_with("fed_") && code != "module_reloading")
-                        {
+                        if failure.code().is_some_and(|code| {
+                            !code.starts_with("fed_") && code != "module_reloading"
+                        }) {
                             answered_route = Some(choice);
                         }
                         if self.module_id.starts_with("fed:") {
-                            outcome = tool_routes::federation_outcome(outcome, pure);
+                            failure = failure.across_federation(pure);
                         }
                     }
-                    if self.custody_survives(tool, &outcome, &identity) {
+                    if self.custody_survives(tool, failure.unknown(), &identity) {
                         // The route opted into reply custody, so the provider keeps the
                         // call running past the route's close and also writes its outcome
                         // to its late-results feed: wait there for it, under the call's
                         // own key and scope, until the call's reply deadline. Without it
                         // by then the call ends unknown, as before, and its later entry
                         // still reaches the session as a notice.
+                        let settled = async {
+                            let late = self.await_held_result(&route, &session, call_id);
+                            let late = tokio::time::timeout_at(deadline, late).await.ok()?;
+                            Some(
+                                late.settle(policy, &identity.hooks, ResultKind::Result)
+                                    .await,
+                            )
+                        };
                         tokio::select! {
                             biased;
                             // The request ended with its route, so a CANCEL no longer
                             // reaches the call: it is withdrawn, as a held call is.
                             _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy).await,
-                            late = tokio::time::timeout_at(deadline, self.await_held_result(&route, &session, call_id)) => match late {
-                                Ok(late) => {
-                                    let late = late.intake(policy);
+                            late = settled => match late {
+                                Some(late) => {
                                     match &identity.log {
                                         Some(log) => log.late(&late),
                                         None => self.forget_late(call_id),
                                     }
                                     late
                                 }
-                                Err(_) => {
+                                None => {
                                     self.watch_late(&route, &session, tool, &identity, target, None, policy);
-                                    outcome.into()
+                                    failure.settle(policy, &identity.hooks, call_id).await
                                 }
                             },
                         }
                     } else {
-                        if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+                        if failure.unknown().is_some() {
                             self.watch_late(
                                 &route, &session, tool, &identity, target, None, policy,
                             );
                         }
-                        policy.failure(outcome, provider_refusal, call_id)
+                        tokio::select! {
+                            biased;
+                            settled = failure.settle(policy, &identity.hooks, call_id) => settled,
+                            _ = &mut cancelled => Outcome::Cancelled.into(),
+                        }
                     }
                 }
             }
@@ -4142,13 +4184,13 @@ impl OwnerLane {
     fn custody_survives(
         &self,
         tool: &CatalogTool,
-        outcome: &Outcome,
+        outcome: Option<&Outcome>,
         identity: &CallIdentity<'_>,
     ) -> bool {
         use subc_client_rs::{consumer::RouteEndReason, RouteCloseReason};
-        let Outcome::OutcomeUnknown {
+        let Some(Outcome::OutcomeUnknown {
             detail, route_end, ..
-        } = outcome
+        }) = outcome
         else {
             return false;
         };
@@ -4188,6 +4230,7 @@ impl OwnerLane {
         log: Option<&dyn CallLog>,
         outcome: Intake,
         policy: Policy,
+        hooks: ResultHooks,
     ) -> Intake {
         let call = HandedBack {
             call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(&self.carrier, call_id),
@@ -4212,7 +4255,7 @@ impl OwnerLane {
         });
         let ledger = self.ledger.clone();
         tokio::spawn(deliver_late_notice(
-            ledger, call, source, target, done, policy,
+            ledger, call, source, target, done, policy, hooks,
         ));
         outcome
     }

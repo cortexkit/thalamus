@@ -1,14 +1,27 @@
 //! Intake of model-facing provider answers. Control replies and already recorded
 //! outcomes do not pass through this boundary.
+//!
+//! A provider's answer comes in as a [`ProviderReply`], a [`ToolFailure`] or a
+//! [`TerminalReply`]. None of them gives its text away: the store, the events and the hosts
+//! take an [`Intake`], and the only way from one to the other asks the result's `post_tool`
+//! hooks first and then cuts what they left ([`UncutResult::settle`],
+//! [`ToolFailure::settle`], [`TerminalReply::settle`]). So a new path that forgets either
+//! step does not compile.
 
-use super::{bounded, tool_result, Outcome, Route};
+use super::{bounded, bounded_as, tool_result, Outcome, Route};
+use crate::runner::post_tool::{ResultHooks, ResultKind, Verdict};
+use crate::runner::store::post_tool::PostTool;
+use cortexkit_role_llm_runner::errors::tool_result_reasons::POST_TOOL_UNAVAILABLE;
 use cortexkit_role_llm_runner::tool_result_limit::{self as limit, HostErrorLimit, ResultCut};
 use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
+use cortexkit_role_tool_provider::catalog::CatalogTool;
 use cortexkit_role_tool_provider::result::{
     self, ContentPart, ImageContent, ResultFormat, ToolResult,
 };
 use serde_json::{json, Value};
 use std::cell::RefCell;
+
+pub(crate) mod hooked;
 
 pub(crate) const CUT_TOOL_RESULTS: bool = true;
 
@@ -169,7 +182,13 @@ impl Policy {
             .map(|limit| holding_back(limit, self.reserve))
     }
 
-    pub(crate) fn validate(self, body: &Value) -> Result<Option<ToolResult>, Outcome> {
+    /// The cut of a result the runner made itself, such as the error of a call that a
+    /// `pre_tool` hook refused. No tool's output is in it, so no `post_tool` hook sees it.
+    pub(crate) fn runner_made(self, result: Value) -> Intake {
+        self.payload(result)
+    }
+
+    fn validate(self, body: &Value) -> Result<Option<ToolResult>, Outcome> {
         if !self.content_only() {
             return Ok(None);
         }
@@ -193,18 +212,18 @@ impl Policy {
         Ok(Some(decoded))
     }
 
-    pub(crate) fn content_only(self) -> bool {
+    fn content_only(self) -> bool {
         self.cut && self.format == Format::V1
     }
 
-    pub(crate) fn payload(self, body: Value) -> Intake {
+    fn payload(self, body: Value) -> Intake {
         match self.validate(&body) {
             Ok(decoded) => self.validated(body, decoded),
             Err(outcome) => outcome.into(),
         }
     }
 
-    pub(crate) fn validated(self, mut result: Value, decoded: Option<ToolResult>) -> Intake {
+    fn validated(self, mut result: Value, decoded: Option<ToolResult>) -> Intake {
         // Only a legacy response can supply an output string instead of content.
         if self.format == Format::V1 && result["output"].is_string() {
             result.as_object_mut().unwrap().remove("output");
@@ -235,6 +254,7 @@ impl Policy {
             outcome,
             cut,
             negotiated,
+            hooked: None,
         }
     }
 
@@ -268,12 +288,7 @@ impl Policy {
     }
 
     /// `call` names the call in a warning when a refusal can't be fitted to the host.
-    pub(crate) fn failure(
-        self,
-        mut outcome: Outcome,
-        provider_refusal: bool,
-        call: &str,
-    ) -> Intake {
+    fn failure(self, mut outcome: Outcome, provider_refusal: bool, call: &str) -> Intake {
         if !self.cut {
             return bounded(outcome).into();
         }
@@ -400,6 +415,8 @@ pub struct Intake {
     /// The completed reply can be read only as `tool-result/v1`
     /// ([`tool_result::needs_format`]).
     pub(crate) negotiated: bool,
+    /// What the result's `post_tool` hooks did, for the call's record. Never any text.
+    pub(crate) hooked: Option<PostTool>,
 }
 
 impl From<Outcome> for Intake {
@@ -408,6 +425,7 @@ impl From<Outcome> for Intake {
             outcome,
             cut: None,
             negotiated: false,
+            hooked: None,
         }
     }
 }
@@ -438,26 +456,340 @@ impl Intake {
     }
 }
 
+/// A provider's reply to a call, as it came in. Its text is read only through
+/// [`Self::read`].
+pub struct ProviderReply(Value);
+
+impl ProviderReply {
+    pub fn new(body: Value) -> Self {
+        Self(body)
+    }
+
+    /// The reply taken out of the `result` a relay may have wrapped it in, for a fork's call
+    /// while a test has the cut turned off.
+    pub(crate) fn unwrapped(self, policy: Policy) -> Self {
+        match self.0 {
+            Value::Object(mut body) if !policy.cut && body.contains_key("result") => {
+                Self(body.remove("result").unwrap_or_default())
+            }
+            body => Self(body),
+        }
+    }
+
+    /// The reply as a result still to be hooked and cut, or the outcome of a call whose
+    /// provider answered something that isn't a result.
+    pub(crate) fn read(self, policy: Policy) -> Result<UncutResult, Outcome> {
+        let decoded = policy.validate(&self.0)?;
+        Ok(UncutResult {
+            body: self.0,
+            decoded,
+            policy,
+        })
+    }
+}
+
+/// A tool's result before its `post_tool` hooks and before the cut. It has no way to be
+/// written or shown: [`Self::settle`] is the only way on.
+pub(crate) struct UncutResult {
+    body: Value,
+    decoded: Option<ToolResult>,
+    policy: Policy,
+}
+
+impl UncutResult {
+    /// Why the provider holds the call, when this reply says that it does.
+    pub(crate) fn held_reason(&self, tool: &CatalogTool) -> Option<&str> {
+        if self.policy.cut {
+            let held = self.decoded.as_ref()?.held()?;
+            return Some(&held.reason);
+        }
+        super::held_reason(tool, self.inner())
+    }
+
+    /// Whether this reply holds the call of a tool that answers in `tool-result/v1` or not.
+    pub(crate) fn holds(&self, tool_result_v1: bool) -> bool {
+        let held = self.decoded.as_ref().and_then(|reply| reply.held());
+        held.is_some()
+            || (!self.policy.cut && tool_result_v1 && self.body["held"]["reason"].is_string())
+    }
+
+    /// Whether this is the held reply of a provider that handed the call back.
+    pub(crate) fn yielded(&self) -> bool {
+        super::call_yield::is_yielded_reply(if self.policy.cut {
+            &self.body
+        } else {
+            self.inner()
+        })
+    }
+
+    /// The body, taken out of the `result` a relay may have wrapped it in.
+    fn inner(&self) -> &Value {
+        self.body.get("result").unwrap_or(&self.body)
+    }
+
+    /// A yielded reply as the call's result ([`super::call_yield::interim`]).
+    pub(crate) fn into_interim(self) -> Self {
+        Self {
+            body: super::call_yield::interim(self.body, self.policy.content_only()),
+            ..self
+        }
+    }
+
+    /// Ask the result's hooks, then cut what they left.
+    pub(crate) async fn settle(self, hooks: &ResultHooks, kind: ResultKind) -> Intake {
+        let Self {
+            mut body,
+            mut decoded,
+            mut policy,
+        } = self;
+        if !hooks.any() {
+            return policy.validated(body, decoded);
+        }
+        if !policy.cut {
+            // Only a test turns the cut off. A hooked result is cut anyway: there is one way
+            // to put hooked text back together, and it cuts.
+            policy.cut = true;
+            if let Some(inner) = body.get_mut("result").map(Value::take) {
+                body = inner;
+            }
+            decoded = match policy.validate(&body) {
+                Ok(decoded) => decoded,
+                Err(outcome) => return outcome.into(),
+            };
+        }
+        if policy.format == Format::V1 && body["output"].is_string() {
+            body.as_object_mut().unwrap().remove("output");
+        }
+        // A result without any text gives a hook nothing to see or change.
+        let Some(mut text) = hooked::HookedText::of_result(&body, decoded.as_ref()) else {
+            return policy.validated(body, decoded);
+        };
+        let failed = match &decoded {
+            Some(typed) => typed.is_error == Some(true),
+            None => tool_result::failed(&body),
+        };
+        let (verdict, record) = hooks.ask(&mut text, failed, kind).await;
+        let mut intake = match verdict {
+            Verdict::Withheld(text) => {
+                // Its own reason, so that readers of the record don't have to parse the text.
+                policy.completed(
+                    Outcome::Completed {
+                        result: json!({
+                            "content": [{"type": "text", "text": text}],
+                            "isError": true,
+                            "errorCode": POST_TOOL_UNAVAILABLE,
+                        }),
+                    },
+                    None,
+                )
+            }
+            Verdict::Answered if !text.changed() => policy.validated(body, decoded),
+            Verdict::Answered => {
+                let host = if failed {
+                    policy.failed_limit()
+                } else {
+                    policy.succeeded_limit()
+                };
+                let replaced = text.replaced();
+                let (content, cut) = text.finish(host.as_ref());
+                let result = hooked::rebuilt(body, content, failed, replaced);
+                policy.completed(Outcome::Completed { result }, cut)
+            }
+        };
+        intake.hooked = record;
+        intake
+    }
+}
+
+/// A request for a tool call that brought no reply. A provider's refusal carries the
+/// provider's own text, so it passes the hooks as a result does.
+pub struct ToolFailure {
+    outcome: Outcome,
+    provider_refusal: bool,
+    /// The route was closed before the request was written to it, so the provider can't have
+    /// got the call. Set only on proof: a request lost after it was written may have run.
+    pub unsent: bool,
+}
+
+impl From<Outcome> for ToolFailure {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            provider_refusal: false,
+            unsent: false,
+        }
+    }
+}
+
+impl ToolFailure {
+    /// The provider itself refused the call with `outcome`.
+    pub fn refused(outcome: Outcome) -> Self {
+        Self {
+            provider_refusal: true,
+            ..outcome.into()
+        }
+    }
+
+    pub fn unsent(self, unsent: bool) -> Self {
+        Self { unsent, ..self }
+    }
+
+    pub(crate) fn provider_refusal(&self) -> bool {
+        self.provider_refusal
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn outcome_for_test(&self) -> &Outcome {
+        &self.outcome
+    }
+
+    /// The refusal's code, of the provider or of the transport.
+    pub(crate) fn code(&self) -> Option<&str> {
+        match &self.outcome {
+            Outcome::ProviderError { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// What became of the call when nobody can say what: never a provider's text.
+    pub(crate) fn unknown(&self) -> Option<&Outcome> {
+        matches!(self.outcome, Outcome::OutcomeUnknown { .. }).then_some(&self.outcome)
+    }
+
+    /// Read the outcome as one that the federation link between computers gave.
+    pub(super) fn across_federation(self, pure: bool) -> Self {
+        Self {
+            outcome: super::tool_routes::federation_outcome(self.outcome, pure),
+            ..self
+        }
+    }
+
+    /// Whether the refusal is the tool provider's own and not one of the link that should
+    /// have carried the call to it: those hold no tool's text.
+    fn tools_own(&self) -> bool {
+        self.provider_refusal
+            && self
+                .code()
+                .is_some_and(|code| !code.starts_with("fed_") && code != "module_reloading")
+    }
+
+    /// Ask the hooks about a provider's refusal, then cut its message. `call` names the call
+    /// in a warning.
+    pub(crate) async fn settle(self, policy: Policy, hooks: &ResultHooks, call: &str) -> Intake {
+        if !hooks.any() || !self.tools_own() {
+            return policy.failure(self.outcome, self.provider_refusal, call);
+        }
+        let Outcome::ProviderError {
+            code,
+            message,
+            detail,
+        } = self.outcome
+        else {
+            return policy.failure(self.outcome, self.provider_refusal, call);
+        };
+        let policy = Policy {
+            cut: true,
+            ..policy
+        };
+        let mut text = hooked::HookedText::of_message(message.clone());
+        let (verdict, record) = hooks.ask(&mut text, true, ResultKind::Refusal).await;
+        let refusal = |code, message, detail| Outcome::ProviderError {
+            code,
+            message,
+            detail,
+        };
+        let mut intake = match verdict {
+            Verdict::Withheld(text) => {
+                refusal(POST_TOOL_UNAVAILABLE.to_owned(), text, Value::Null).into()
+            }
+            Verdict::Answered if !text.changed() => {
+                policy.failure(refusal(code, message, detail), true, call)
+            }
+            Verdict::Answered => {
+                // The detail can repeat the message a hook replaced.
+                let detail = if text.replaced() { Value::Null } else { detail };
+                if let Some(message) = text.plain_message() {
+                    policy.failure(refusal(code, message.to_owned(), detail), true, call)
+                } else {
+                    let host = policy.failed.zip(policy.failed_limit());
+                    let (outcome, cut) = text.finish_refusal(code, detail, host, call);
+                    Intake {
+                        cut,
+                        ..outcome.into()
+                    }
+                }
+            }
+        };
+        intake.hooked = record;
+        intake
+    }
+}
+
 /// A terminal provider report, with the payload distinguished from any status
 /// text the runner supplied in its place.
-pub enum TerminalReply {
+pub struct TerminalReply(Terminal);
+
+enum Terminal {
     Payload(Value),
     Status(Outcome),
 }
 
 impl TerminalReply {
-    pub(crate) fn into_outcome(self) -> Outcome {
-        match self {
-            Self::Payload(result) => Outcome::Completed { result },
-            Self::Status(outcome) => outcome,
+    pub(crate) fn payload(result: Value) -> Self {
+        Self(Terminal::Payload(result))
+    }
+
+    pub(crate) fn status(outcome: Outcome) -> Self {
+        Self(Terminal::Status(outcome))
+    }
+
+    /// Ask the hooks about the provider's payload, then cut it.
+    pub(crate) async fn settle(
+        self,
+        policy: Policy,
+        hooks: &ResultHooks,
+        kind: ResultKind,
+    ) -> Intake {
+        match self.0 {
+            Terminal::Payload(result) => match ProviderReply(result).read(policy) {
+                Ok(result) => result.settle(hooks, kind).await,
+                Err(outcome) => outcome.into(),
+            },
+            Terminal::Status(outcome) if !policy.cut => bounded(outcome).into(),
+            Terminal::Status(outcome) => outcome.into(),
         }
     }
 
-    pub(crate) fn intake(self, policy: Policy) -> Intake {
-        match self {
-            Self::Payload(result) => policy.payload(result),
-            Self::Status(outcome) if !policy.cut => bounded(outcome).into(),
-            Self::Status(outcome) => outcome.into(),
+    /// The late result as the text of a notice, and whether the call failed.
+    pub(super) async fn into_notice(self, policy: Policy, hooks: &ResultHooks) -> (bool, String) {
+        if policy.cut || hooks.any() {
+            let intake = self.settle(policy, hooks, ResultKind::Result).await;
+            return super::call_yield::notice_content(&intake.for_model(), true);
+        }
+        let outcome = match self.0 {
+            Terminal::Payload(result) => Outcome::Completed { result },
+            Terminal::Status(outcome) => outcome,
+        };
+        let outcome = bounded_as(outcome, tool_result::notice_text_bytes);
+        super::call_yield::notice_content(&outcome, false)
+    }
+
+    /// The cut alone, for tests of the cut.
+    #[cfg(test)]
+    fn without_hooks(self, policy: Policy) -> Intake {
+        match self.0 {
+            Terminal::Payload(result) => policy.payload(result),
+            Terminal::Status(outcome) if !policy.cut => bounded(outcome).into(),
+            Terminal::Status(outcome) => outcome.into(),
+        }
+    }
+
+    /// The reply as the provider sent it, for tests of the feed itself.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub(crate) fn raw_for_test(self) -> Outcome {
+        match self.0 {
+            Terminal::Payload(result) => Outcome::Completed { result },
+            Terminal::Status(outcome) => outcome,
         }
     }
 }

@@ -129,6 +129,7 @@ pub mod step_pictures;
 pub mod test_queue;
 pub use step_events::causes::Facts as StepCauseFacts;
 mod step_transform;
+pub(crate) use step_transform::post_tool;
 pub use step_transform::pre_tool;
 pub mod steps;
 mod stop_all;
@@ -183,6 +184,8 @@ mod tests_live_waits;
 mod tests_message_marks;
 #[cfg(test)]
 mod tests_notices;
+#[cfg(test)]
+mod tests_post_tool;
 #[cfg(test)]
 mod tests_pre_tool;
 #[cfg(test)]
@@ -1744,10 +1747,10 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
 }
 
 /// The step-transform hooks this runner calls (`role.describe.step_hooks`).
-pub const STEP_HOOKS: &[&str] = &["pre_user", "pre_tool"];
+pub const STEP_HOOKS: &[&str] = &["pre_user", "pre_tool", "post_tool"];
 /// Those that Antigravity's `role.describe` lists. A planner doesn't add an item with a
 /// `pre_user` hook to a plan for it.
-const ANTIGRAVITY_STEP_HOOKS: &[&str] = &["pre_tool"];
+const ANTIGRAVITY_STEP_HOOKS: &[&str] = &["pre_tool", "post_tool"];
 
 /// The `role.describe` answer: a build-level description, the same for every session.
 pub fn describe() -> Value {
@@ -1799,9 +1802,10 @@ fn describe_contract(
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
     // The step-transform hooks this runner calls for every session: `pre_user`, on every
-    // prompt it writes and every message a person types into its host, and `pre_tool`, on
-    // every plan tool call before it goes to its provider. A planner adds
-    // a step item only when each hook it subscribes is listed here.
+    // prompt it writes and every message a person types into its host, `pre_tool`, on every
+    // plan tool call before it goes to its provider, and `post_tool`, on every result of a
+    // plan tool before it is cut and written. A planner adds a step item only when each hook
+    // it subscribes is listed here.
     .with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
@@ -2232,6 +2236,12 @@ pub struct SessionRecord {
     /// hooks before it is written. Absent when the plan has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) step_items: Vec<step_transform::StepItem>,
+    /// The user's own permissions in the plan in effect (`plan.user_grants`): which
+    /// step-transform provider may replace the results of which tools. Without its grant
+    /// here a `replace` is refused, so a record that lost them takes nothing away from the
+    /// user's protection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) user_grants: Vec<cortexkit_role_step_transform_provider::grant::UserGrant>,
     /// The calls whose keys another runner minted, imported with the session by
     /// `ck-thalamus-harness move-sessions` ([`call_identity::ImportedCalls`]). Empty for a
     /// session this module has always hosted.
@@ -2980,10 +2990,11 @@ impl Runner {
         let restart_display_gaps = subscribe::restart_display_gaps(&store)?;
         // A late result of a call whose record still waits for it is kept however old it
         // gets, since the record takes it only once the module runs again.
-        ledger
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .keep_late_results_while(store::tool_call_records::LATE_KEPT_WHILE);
+        {
+            let mut ledger = ledger.lock().unwrap_or_else(|p| p.into_inner());
+            ledger.keep_late_results_while(store::tool_call_records::LATE_KEPT_WHILE);
+            ledger.hold_late_results_of(store::post_tool::LATE_HOOKED);
+        }
         // Incomplete transfers do not survive a runner lifetime. Keep their ids
         // as gone so a sender cannot mistake discarded bytes for a resumable upload.
         store.lose_open_uploads()?;
