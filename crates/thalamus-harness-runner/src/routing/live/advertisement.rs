@@ -115,7 +115,9 @@ pub(super) fn read(live: &Live, module: &str, now: Instant) -> Option<BTreeSet<S
         let advertisement = &mut cached.advertisement;
         advertisement.fetching = None;
         if let Some(names) = result {
-            tracing::info!(target: "routing", module, capabilities = ?names, "routing capabilities learned");
+            if advertisement.known.as_ref() != Some(&names) {
+                tracing::info!(target: "routing", module, capabilities = ?names, "routing capabilities learned");
+            }
             advertisement.known = Some(names);
         } else if advertisement.warned.insert(module.clone()) {
             tracing::warn!(target: "routing", module, "routing capabilities could not be read; keeping the last answer, if any");
