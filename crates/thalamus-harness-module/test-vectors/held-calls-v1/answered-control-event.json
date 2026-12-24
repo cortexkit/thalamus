@@ -1,0 +1,12 @@
+{
+  "cursor": {
+    "session": "0000000000000001",
+    "sub_index": 0,
+    "wal_seq": 5
+  },
+  "kind": "control",
+  "run_id": "run_000000000000000000000001",
+  "runner_event": "run_status",
+  "seq": 3,
+  "state": "active"
+}

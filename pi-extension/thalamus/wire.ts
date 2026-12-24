@@ -262,7 +262,7 @@ export type SurfaceAnswer = {
   media_limits?: import("./head/media.ts").MediaLimits;
 };
 // A run's limits as the module answers them.
-export type RunLimits = { max_output_tokens?: number | null; final_step?: boolean };
+export type RunLimits = { max_output_tokens?: number | null; final_step?: boolean; temperature?: number };
 export type ConfirmBody = { generation: number; verified: boolean; reason?: string; tool_names?: string[] };
 // The surface in effect after the confirmation. `abort` names why the run must stop
 // before any model request, such as `host_relaunch_failed`.
@@ -282,7 +282,8 @@ export type ToolOutcome =
   | { outcome: "cancelled" }
   | { outcome: "outcome_unknown"; code: string }
   | { outcome: "session_scope_missing" };
-export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome; run_over?: true;
+// `held` beside `pending`: the call's provider holds it and answers when it can.
+export type ToolReply = { pending?: boolean; held?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome; run_over?: true;
   // For a call that settled: why the model request that follows must ask the module, when
   // something waits that only a step's answer delivers (the module's `Runner::step_asks`).
   step_asks?: string };

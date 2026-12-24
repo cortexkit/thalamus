@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { DEFAULT_MAX_OUTPUT_TOKENS, withOutputCap } from "../limits.ts";
+import { DEFAULT_MAX_OUTPUT_TOKENS, withOutputCap, withTemperature } from "../limits.ts";
 
 // Runner contract §9.3.1: every model request carries an output cap.
 test("a request OpenCode sends with no cap gets the runner's default", () => {
@@ -35,4 +35,12 @@ test("a cap routing resolved is the request's output exactly, above OpenCode's o
   // Exact without a valid cap changes nothing: OpenCode's own cap, or the default.
   assert.deepEqual(withOutputCap({ maxTokens: 1024 }, undefined, true), { maxTokens: 1024 });
   assert.deepEqual(withOutputCap({}, 0, true), { maxTokens: DEFAULT_MAX_OUTPUT_TOKENS });
+});
+
+test("the run's temperature replaces OpenCode's own, and a run without one changes nothing", () => {
+  const options = { maxTokens: 1024, temperature: 1 };
+  assert.deepEqual(withTemperature(options, 0.2), { maxTokens: 1024, temperature: 0.2 });
+  assert.deepEqual(withTemperature({ maxTokens: 1024 }, 0), { maxTokens: 1024, temperature: 0 });
+  assert.equal(options.temperature, 1);
+  for (const none of [undefined, null, "0.2", Number.NaN]) assert.equal(withTemperature(options, none), options);
 });

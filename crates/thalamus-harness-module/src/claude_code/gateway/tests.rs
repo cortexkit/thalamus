@@ -149,6 +149,7 @@ struct Sessions {
     /// What the session's requests are rendered from; `None` sends them as written.
     rendering: Mutex<Option<Rendering>>,
     exact_output_limit: Mutex<Option<u64>>,
+    temperature: Mutex<Option<f64>>,
     /// The run's exact limit from the next question after a usage limit on, as routing's
     /// answer to it can lower the limit.
     limit_of_next_account: Mutex<Option<u64>>,
@@ -457,6 +458,10 @@ impl GatewaySessions for Sessions {
 
     async fn wrote_boundary(&self, _session_ref: &str) -> bool {
         !self.no_boundary.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn run_temperature(&self, _session_ref: &str, _run_id: &str) -> Result<Option<f64>, String> {
+        Ok(*self.temperature.lock().unwrap())
     }
 
     fn exact_output_limit(&self, _session_ref: &str, run_id: &str) -> Result<Option<u64>, String> {
@@ -2276,6 +2281,75 @@ async fn a_limited_request_goes_out_again_with_the_next_accounts_reply_limit() {
     assert_eq!(limits, [41_000, 23_000]);
     assert_eq!(sent[0]["messages"], sent[1]["messages"]);
     assert_eq!(sent[0]["system"], sent[1]["system"]);
+}
+
+/// A run's temperature goes into its request, unless the request lets the model think. The
+/// rest of the request stays as it was, and without a temperature so does all of it.
+#[tokio::test]
+async fn a_runs_temperature_goes_into_a_request_that_does_not_think() {
+    let captured = &main_requests()[0];
+    let thinking: Value = serde_json::from_str(&captured.body).unwrap();
+    assert_eq!(thinking["thinking"]["type"], "adaptive");
+    let mut plain = thinking.clone();
+    plain.as_object_mut().unwrap().remove("thinking");
+    let mut own = plain.clone();
+    own["temperature"] = json!(1);
+    let plan_text = thinking["system"][2]["text"].as_str().unwrap().to_owned();
+    // What the last request without a run's temperature became. Each body starts with one.
+    let mut unset = Value::Null;
+    for (body, temperature, expected) in [
+        (&thinking, None, None),
+        (&thinking, Some(0.2), None),
+        (&plain, None, None),
+        (&plain, Some(0.2), Some(0.2)),
+        (&own, None, Some(1.0)),
+        (&own, Some(0.2), Some(0.2)),
+    ] {
+        let rig = rig().await;
+        *rig.sessions.rendering.lock().unwrap() = Some(Rendering {
+            plan_text: plan_text.clone(),
+            plan_text_from: "the test",
+            claude_version: None,
+            system: plan_text.clone(),
+            tools: Vec::new(),
+            notes: Vec::new(),
+            sends: Vec::new(),
+            answers: Vec::new(),
+            max_tokens: None,
+            generation: Some(7),
+            effort_keeps_cache: false,
+            media_limits: None,
+            cache_ttl: None,
+            account: None,
+        });
+        *rig.sessions.temperature.lock().unwrap() = temperature;
+        let request = Captured {
+            kind: captured.kind.clone(),
+            path: captured.path.clone(),
+            headers: captured.headers.clone(),
+            body: body.to_string(),
+        };
+        let length = request.body.len().to_string();
+        let answer = rig
+            .send_captured(&request, |headers| {
+                for (name, value) in headers.iter_mut() {
+                    if name == "content-length" {
+                        value.clone_from(&length);
+                    }
+                }
+            })
+            .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        let received = rig.provider.received.lock().unwrap();
+        let mut sent: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(sent["temperature"].as_f64(), expected, "{temperature:?}");
+        sent.as_object_mut().unwrap().remove("temperature");
+        if temperature.is_none() {
+            unset = sent;
+        } else {
+            assert_eq!(sent, unset, "only the temperature differs");
+        }
+    }
 }
 
 /// Without an account to go on with, Claude Code gets the provider's own refusal, reported

@@ -232,6 +232,16 @@ async fn answer(
     if class == RequestClass::Planner {
         limit_output(state, session, &mut body).await?;
     }
+    // The run's own requests carry its temperature. The request that is kept for a question
+    // about the chat goes without it.
+    // Claude takes none while it thinks; Google's own models do.
+    let takes = !(rendered.model.contains("claude") && run_limits::thinks(&body));
+    let temperature = if class == RequestClass::Planner && takes {
+        let asked = deps.render.temperature(session).await;
+        asked.map_err(|why| record_unread(session, &why))?
+    } else {
+        None
+    };
     let mut receipt = receipt(state, &account, ReceiptRead::Current).await?;
     let mut refreshed = false;
     // Whether the request took its step in the chat, and whether the host knows it went out.
@@ -253,11 +263,16 @@ async fn answer(
         if class == RequestClass::Planner {
             keeping.sending(state, session, started_at_ms);
         }
+        let warmed = temperature.map(|temperature| {
+            let mut body = Value::clone(&body);
+            run_limits::set_temperature(&mut body, temperature);
+            body
+        });
         let send = deps.forward.send(ForwardCall {
             session_ref: &session.session_ref,
             project: &receipt.project,
             route_id: &rendered.model,
-            body: &body,
+            body: warmed.as_ref().unwrap_or(&body),
             account: &account,
             record_version: receipt.record_version,
             user_agent,

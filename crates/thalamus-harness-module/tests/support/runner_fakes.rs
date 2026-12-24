@@ -115,6 +115,9 @@ pub struct FakeProvider {
     pub execution_modes_failing: std::sync::atomic::AtomicUsize,
     /// Modules whose manifest declares `call-yield/v1`: they serve `tool.yield`.
     pub call_yield: Mutex<BTreeSet<String>>,
+    /// Per module whose manifest also declares `held-release/v1`, the result it gives a held
+    /// call that it lets go.
+    pub held_release: Mutex<BTreeMap<String, Value>>,
     /// Modules whose manifest declares `stop-session/v1`: they serve `tool.stop_session`.
     pub stop_session: Mutex<BTreeSet<String>>,
     /// Modules whose catalog declares the `late_results` session capability.
@@ -637,6 +640,8 @@ struct FakeRoute {
     closed: std::sync::atomic::AtomicBool,
     /// Whether the route opted into reply custody at bind.
     custody: bool,
+    /// Whether the route opted into letting held calls go.
+    release: bool,
     scope: SessionScope,
 }
 
@@ -665,11 +670,16 @@ impl FakeRoute {
         if !self.custody {
             return;
         }
+        let key = body["call_key"].as_str().unwrap();
+        let entry = self.late_result(key, &format!("custody-{key}"), result);
+        self.provider.custody_running.lock().unwrap().push(entry);
+    }
+
+    fn late_result(&self, key: &str, event: &str, result: Value) -> Value {
         let owner = match &self.scope.owner {
             subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
             other => panic!("unexpected owner: {other:?}"),
         };
-        let key = body["call_key"].as_str().unwrap();
         let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
             "result",
             owner,
@@ -677,15 +687,11 @@ impl FakeRoute {
             self.scope.epoch,
             format!("reserved:{}", super::hm::MODULE_ID),
             key,
-            format!("custody-{key}"),
+            event,
             1,
         )
         .with_result(result);
-        self.provider
-            .custody_running
-            .lock()
-            .unwrap()
-            .push(serde_json::to_value(entry).unwrap());
+        serde_json::to_value(entry).unwrap()
     }
 
     fn major_refusal(&self, body: &Value) -> Option<Outcome> {
@@ -866,6 +872,19 @@ impl Route for FakeRoute {
                 .get(&self.module)
                 .cloned()
                 .unwrap_or_else(|| json!({"answer": "accepted"}));
+            if self.release {
+                let result = (self.provider.held_release.lock().unwrap())
+                    .get(&self.module)
+                    .cloned();
+                let (Some(result), Some(key)) = (result, arguments["call_key"].as_str()) else {
+                    return Ok(json!({"answer": "unknown_call"}));
+                };
+                if answer["answer"] == "accepted" {
+                    let entry = self.late_result(key, &format!("released-{key}"), result);
+                    self.provider.late.lock().unwrap().push(entry);
+                }
+                return Ok(answer);
+            }
             if answer["answer"] == "accepted" {
                 if let Some(key) = arguments["call_key"].as_str() {
                     self.provider
@@ -1181,6 +1200,16 @@ impl Provider for ProviderHandle {
         let declared = match capability {
             cortexkit_role_tool_provider::CALL_YIELD_V1 => &self.0.call_yield,
             cortexkit_role_tool_provider::STOP_SESSION_V1 => &self.0.stop_session,
+            cortexkit_role_tool_provider::HELD_RELEASE_V1 => {
+                return Ok(self
+                    .0
+                    .held_release
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect())
+            }
             _ => return Ok(Vec::new()),
         };
         Ok(declared.lock().unwrap().iter().cloned().collect())
@@ -1216,8 +1245,22 @@ impl Provider for ProviderHandle {
             bind.map(|bind| bind.session.as_str()),
             scope,
             false,
+            false,
         )
         .await
+    }
+
+    async fn open_release(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        let scope = scope.ok_or(Outcome::SessionScopeMissing)?;
+        let session = bind.map(|bind| bind.session.as_str());
+        self.open_route(module_id, session, scope, false, true)
+            .await
+            .map_err(Into::into)
     }
 
     async fn open_catalog(
@@ -1226,7 +1269,7 @@ impl Provider for ProviderHandle {
         _bind: &subc_protocol::BindIdentity,
         scope: &SessionScope,
     ) -> Result<OpenedRoute, RouteOpenError> {
-        self.open_route(module_id, None, scope, false)
+        self.open_route(module_id, None, scope, false, false)
             .await
             .map_err(Into::into)
     }
@@ -1248,6 +1291,7 @@ impl Provider for ProviderHandle {
             bind.map(|bind| bind.session.as_str()),
             scope,
             true,
+            false,
         )
         .await
         .map_err(Into::into)
@@ -1261,6 +1305,7 @@ impl ProviderHandle {
         dispatch_session: Option<&str>,
         scope: &SessionScope,
         custody: bool,
+        release: bool,
     ) -> Result<OpenedRoute, Outcome> {
         if !self.0.unrecorded.load(std::sync::atomic::Ordering::Relaxed) {
             self.0.opened.lock().unwrap().push((
@@ -1282,6 +1327,7 @@ impl ProviderHandle {
                 provider: self.0.clone(),
                 closed: Default::default(),
                 custody,
+                release,
                 scope: scope.clone(),
             }),
             pushes,

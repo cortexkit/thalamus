@@ -58,6 +58,24 @@ impl CallState {
     }
 }
 
+/// What the runner keeps of the provider's held reply while the call waits for its late
+/// result. It sits in the record's `outcome` column, which an open call doesn't use, and
+/// gives way to the outcome. A call an older build held has none.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HeldReply {
+    /// The provider's own word for why it holds the call.
+    pub reason: String,
+    /// When the runner received the held reply, in milliseconds since the epoch.
+    pub at_ms: u64,
+    /// The run the call belongs to, when one was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Whether the tool and its provider can let the held call go for a message, by the
+    /// catalog the run was started with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub releasable: bool,
+}
+
 /// One recorded call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCallRecord {
@@ -170,6 +188,7 @@ impl ToolCallRecord {
                     )
                 })
         };
+        let state = CallState::parse(&row.get::<_, String>(12)?)?;
         Ok((
             row.get(0)?,
             Self {
@@ -184,8 +203,13 @@ impl ToolCallRecord {
                 execution_mode: row.get(9)?,
                 scope: row.get(10)?,
                 deadline_at: row.get::<_, i64>(11)? as u64,
-                state: CallState::parse(&row.get::<_, String>(12)?)?,
-                outcome: json(row.get(13)?)?,
+                state,
+                // An open call's column holds its held reply ([`HeldReply`]), if anything.
+                outcome: if state.open() {
+                    None
+                } else {
+                    json(row.get(13)?)?
+                },
                 provider_key: row.get(14)?,
                 dispatches: row.get::<_, i64>(15)? as u64,
                 withdrawal: json(row.get(16)?)?,
@@ -231,6 +255,14 @@ const PRUNABLE_TOMBSTONE: &str = "state='tombstone' AND NOT EXISTS (
     AND NOT EXISTS (SELECT 1 FROM harness_runner_pre_tool p
         WHERE p.session_ref=harness_runner_tool_call.session_ref
           AND p.call_key=harness_runner_tool_call.call_key)";
+
+/// A call its provider holds ([`Tx::held_calls`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HeldRow {
+    pub call: cortexkit_role_llm_runner::run::HeldCall,
+    pub run_id: Option<String>,
+    pub releasable: bool,
+}
 
 /// The provider-side identity of a call still owed a terminal result at retirement.
 pub struct AwaitedCall {
@@ -429,13 +461,59 @@ impl Tx<'_> {
         key: &str,
         incarnation: &str,
         dispatches: u64,
+        reply: Option<&HeldReply>,
         now: u64,
     ) -> rusqlite::Result<bool> {
+        let reply = reply.map(|reply| serde_json::json!({ "held": reply }).to_string());
         Ok(self.tx.execute(
-            "UPDATE harness_runner_tool_call SET state='held', changed_at=?5 \
+            "UPDATE harness_runner_tool_call SET state='held', outcome=?6, changed_at=?5 \
              WHERE session_ref=?1 AND call_key=?2 AND state='dispatched' AND incarnation=?3 AND dispatches=?4",
-            params![self.session_ref, key, incarnation, dispatches as i64, now as i64],
+            params![self.session_ref, key, incarnation, dispatches as i64, now as i64, reply],
         )? == 1)
+    }
+
+    /// The session's calls that their providers hold, the longest held first, each with the
+    /// run it belongs to when that was known and whether it can be let go for a message.
+    pub(crate) fn held_calls(&self) -> rusqlite::Result<Vec<HeldRow>> {
+        let mut held = self
+            .tx
+            .prepare_cached(
+                "SELECT call_key,tool,provider,outcome,changed_at FROM harness_runner_tool_call
+                 INDEXED BY harness_runner_tool_call_recovery
+                 WHERE session_ref=?1 AND state != 'tombstone' AND state='held'",
+            )?
+            .query_map([self.session_ref], |row| {
+                let reply = row
+                    .get::<_, Option<String>>(3)?
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .and_then(|mut stored| serde_json::from_value(stored["held"].take()).ok());
+                let reply = match reply {
+                    Some(reply) => reply,
+                    // An older build kept only when the record changed.
+                    None => HeldReply {
+                        reason: "held".into(),
+                        at_ms: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                        run_id: None,
+                        releasable: false,
+                    },
+                };
+                Ok(HeldRow {
+                    call: cortexkit_role_llm_runner::run::HeldCall::new(
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        reply.reason,
+                        reply.at_ms,
+                    ),
+                    run_id: reply.run_id,
+                    releasable: reply.releasable,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        held.sort_by(|a, b| {
+            (a.call.held_at_ms(), a.call.call_key()).cmp(&(b.call.held_at_ms(), b.call.call_key()))
+        });
+        Ok(held)
     }
 
     /// Record call `key`'s outcome, when it still waits for one as sent the
@@ -555,7 +633,7 @@ impl Tx<'_> {
         now: u64,
     ) -> rusqlite::Result<bool> {
         Ok(self.tx.execute(
-            "UPDATE harness_runner_tool_call SET state='unknown', args=NULL, changed_at=?5 \
+            "UPDATE harness_runner_tool_call SET state='unknown', outcome=NULL, args=NULL, changed_at=?5 \
              WHERE session_ref=?1 AND call_key=?2 AND state IN ('dispatched','held') AND incarnation=?3 AND dispatches=?4",
             params![self.session_ref, key, incarnation, dispatches as i64, now as i64],
         )? == 1)

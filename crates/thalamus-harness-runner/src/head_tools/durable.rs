@@ -11,6 +11,7 @@
 use super::checks::{CheckTime, CheckedCall, Starting};
 use super::*;
 use crate::management::SessionScope;
+use crate::native_tools::held_release::{list_held, HeldCall, HeldPlace};
 use crate::native_tools::result_intake::{Format, Intake, Policy, TerminalReply};
 use crate::native_tools::{
     deliver_late_notice, deliver_uncertain_notice, finish_withdrawal, late_waiter, read_late_once,
@@ -232,7 +233,7 @@ fn answer_of(record: &ToolCallRecord) -> Option<Value> {
         CallState::Done => {
             let mut outcome = record.outcome.clone().unwrap_or(Value::Null);
             if outcome["outcome"] == "outcome_unknown" {
-                outcome["message"] = json!(LOST);
+                outcome["message"] = json!(crate::native_tools::unknown_message_of(&outcome));
             }
             crate::native_tools::tool_routes::annotate(&mut outcome, record.remote_route());
             Some(json!({"result": outcome}))
@@ -296,8 +297,8 @@ fn late_source(
 enum Settled {
     /// The call's answer.
     Answer(Value),
-    /// Nothing yet.
-    Pending,
+    /// Nothing yet; `held` when the call's provider holds it.
+    Pending { held: bool },
     /// The call's task ended without an answer: its record says what became of it.
     Ended,
 }
@@ -316,12 +317,13 @@ pub struct RecordLog {
 
 #[async_trait::async_trait]
 impl CallLog for RecordLog {
-    fn held(&self) {
-        if let Err(error) = self.runner.tool_call_held(
+    fn held(&self, reason: &str, releasable: bool) {
+        if let Err(error) = self.runner.hold_tool_call(
             &self.reference,
             &self.key,
             &self.incarnation,
             self.dispatches,
+            Some((reason, releasable)),
         ) {
             tracing::warn!(target: "head_tools", key = %self.key, %error, "a held call's record was not updated");
         }
@@ -937,7 +939,9 @@ impl HeadTools {
     }
 
     /// Wait up to `until` for a keyed call's answer: the answer, collected, or
-    /// `{"pending": true}`; `None` when the call's task ended without one.
+    /// `{"pending": true}`; `None` when the call's task ended without one. `held: true`
+    /// beside `pending` says that the call waits for its provider's late result. The tool's
+    /// own time limit no longer counts then, so the host must go on asking.
     async fn answer_of_wait(
         &self,
         map_key: &(String, String),
@@ -946,23 +950,38 @@ impl HeadTools {
     ) -> Option<Value> {
         match self.settle_keyed(map_key, answer, until).await {
             Settled::Answer(answer) => Some(answer),
-            Settled::Pending => Some(json!({"pending": true})),
+            Settled::Pending { held: true } => Some(json!({"pending": true, "held": true})),
+            Settled::Pending { held: false } => Some(json!({"pending": true})),
             Settled::Ended => None,
         }
     }
 
-    /// Wait up to `until` for a keyed call's answer. A collected answer stays in memory
-    /// for [`UNCOLLECTED`] in case its durable write failed.
+    /// Wait up to `until` for a keyed call's answer, or until its provider holds it: the
+    /// host learns at once that the call's time limit no longer counts. A collected answer
+    /// stays in memory for [`UNCOLLECTED`] in case its durable write failed.
     async fn settle_keyed(
         &self,
         map_key: &(String, String),
         mut answer: watch::Receiver<Option<Value>>,
         until: Instant,
     ) -> Settled {
-        let settled = match tokio::time::timeout_at(until, answer.wait_for(Option::is_some)).await {
-            Err(_) => return Settled::Pending,
-            Ok(Ok(value)) => value.clone(),
-            Ok(Err(_)) => None,
+        let (reference, key) = map_key;
+        // Subscribe before the check, so a hold in between is not missed.
+        let mut holds = self.runner.holds.subscribe();
+        let held = answer.borrow().is_none() && self.runner.call_is_held(reference, key);
+        let settled = loop {
+            tokio::select! {
+                biased;
+                settled = answer.wait_for(Option::is_some) => {
+                    break settled.ok().and_then(|value| value.clone());
+                }
+                _ = tokio::time::sleep_until(until) => return Settled::Pending { held },
+                Ok(()) = holds.changed(), if !held => {
+                    if self.runner.call_is_held(reference, key) {
+                        return Settled::Pending { held: true };
+                    }
+                }
+            }
         };
         if settled.is_none() {
             self.release(map_key, &answer);
@@ -1367,9 +1386,8 @@ impl HeadTools {
                 }
             };
             let upgrade = &self.runner.daemon_upgrade;
-            let _held = upgrade.hold(
+            let _held = self.runner.hold_for_upgrade(
                 &sent.reference,
-                self.runner.active_run_id(&sent.reference),
                 cortexkit_role_llm_runner::run::HeldCall::new(
                     &record.call_key,
                     &record.tool,
@@ -2299,6 +2317,7 @@ pub async fn await_late(
         }
         (Some(scope), Some(source)) => {
             let waiter = late_waiter(&ledger, &record.provider, &record.provider_key, source);
+            let _place = held_place(&runner, &ledger, &reference, &record, &scope, carrier);
             loop {
                 if let Some(result) = stored(&scope) {
                     break Some(result);
@@ -2372,6 +2391,34 @@ pub async fn await_late(
             std::future::pending(),
         );
     }
+}
+
+/// List a held call that an earlier wait left, so that a message can still let it go, when
+/// the call was held as one that can be.
+fn held_place(
+    runner: &Runner,
+    ledger: &SharedLedger,
+    reference: &str,
+    record: &ToolCallRecord,
+    scope: &SessionScope,
+    carrier: &str,
+) -> Option<HeldPlace> {
+    if !runner.held_call_is_releasable(reference, &record.call_key) {
+        return None;
+    }
+    let session = runner.session(reference).ok().flatten()?;
+    Some(list_held(
+        &session.host.as_ref()?.id.0,
+        HeldCall {
+            provider: runner.plan_provider()?,
+            ledger: ledger.clone(),
+            module_id: record.provider.clone(),
+            call_key: record.provider_key.clone(),
+            bind: session.session_bind().identity,
+            scope: scope.clone(),
+            carrier: carrier.to_owned(),
+        },
+    ))
 }
 
 fn watch_recovered_late(

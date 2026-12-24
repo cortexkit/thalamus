@@ -17,6 +17,7 @@ use cortexkit_role_compaction::ops;
 use super::Runner;
 use crate::logging::ProviderWaits;
 use crate::neutral::provider::{CallError, Route};
+use crate::runner::live_waits::REPORT_AFTER;
 
 /// What each session's step in flight has waited on its provider so far, by session.
 ///
@@ -83,7 +84,23 @@ struct OrderedRide {
 #[async_trait]
 impl Route for OrderedRide {
     async fn call(&self, body: Vec<u8>, deadline: Duration) -> Result<Vec<u8>, CallError> {
-        self.inner.call(body, deadline).await
+        let is_ride = serde_json::from_slice::<Method<'_>>(&body)
+            .is_ok_and(|call| call.method == ops::COMPACTION_RIDE);
+        let runner = self.runner.upgrade().filter(|_| is_ride);
+        let Some(runner) = runner else {
+            return self.inner.call(body, deadline).await;
+        };
+        let since = runner.now();
+        let call = self.inner.call(body, deadline);
+        tokio::pin!(call);
+        tokio::select! {
+            biased;
+            answer = &mut call => return answer,
+            _ = tokio::time::sleep(REPORT_AFTER) => {}
+        }
+        let until = since.saturating_add(deadline.as_millis() as u64);
+        let _shown = runner.report_ride_wait(&self.session_ref, since, until);
+        call.await
     }
 
     async fn provides(&self, capability: &str) -> Result<bool, String> {
@@ -154,5 +171,96 @@ impl Route for Timed {
 
     async fn provides_omitted_parts(&self) -> Result<bool, String> {
         self.inner.provides_omitted_parts().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::stand_in::{fixture, owner};
+    use serde_json::json;
+
+    struct Slow(Duration);
+
+    #[async_trait]
+    impl Route for Slow {
+        async fn call(&self, _: Vec<u8>, _: Duration) -> Result<Vec<u8>, CallError> {
+            tokio::time::sleep(self.0).await;
+            Ok(b"{}".to_vec())
+        }
+    }
+
+    /// A step that waits for its compaction provider's view tells its run's wait, with its
+    /// end, once it has lasted a second, and no longer than the view takes. A quick view and
+    /// a call that is no ride tell nothing.
+    #[tokio::test]
+    async fn a_ride_longer_than_a_second_is_the_runs_wait_until_it_ends() {
+        let f = fixture();
+        let owner = owner();
+        let session = owner.session_ref().unwrap();
+        let sent = f
+            .call(
+                &owner,
+                "session.send",
+                json!({"prompt": "go", "send_id": "one",
+                    "model": {"provider": "anthropic", "model": "opus"}}),
+            )
+            .await
+            .unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+        let status = async || {
+            f.call(&owner, "run.status", json!({"run_id": sent["run_id"]}))
+                .await
+                .unwrap()
+        };
+        let mut live = f.runner.subscribe(&owner, &json!({})).await.unwrap();
+        let ride = json!({"method": ops::COMPACTION_RIDE}).to_string();
+        let setup = json!({"method": ops::COMPACTION_SETUP}).to_string();
+        for (body, takes, told) in [
+            (&ride, 1_600, true),
+            (&ride, 200, false),
+            (&setup, 1_600, false),
+        ] {
+            let route = f
+                .runner
+                .ordered_ride_route(&session, Box::new(Slow(Duration::from_millis(takes))));
+            let since = f.runner.now();
+            let call = route.call(body.clone().into_bytes(), Duration::from_secs(30));
+            tokio::pin!(call);
+            let seen = tokio::select! {
+                _ = &mut call => None,
+                _ = tokio::time::sleep(Duration::from_millis(1_300)) => Some(status().await),
+            };
+            if told {
+                let seen = seen.unwrap();
+                assert_eq!(seen["state"], "active", "{seen}");
+                assert_eq!(seen["reason"], "compaction_wait", "{seen}");
+                assert_eq!(seen["deadline_ms"], since + 30_000, "{seen}");
+                assert_eq!(
+                    seen["awaits"],
+                    json!({"party": "runner", "reason": "compaction_wait", "since_ms": since,
+                        "deadline_ms": since + 30_000})
+                );
+                call.await.unwrap();
+            } else if let Some(seen) = seen {
+                assert!(seen.get("awaits").is_none(), "{seen}");
+                call.await.unwrap();
+            }
+            let after = status().await;
+            assert!(after.get("awaits").is_none() && after.get("reason").is_none());
+            let events: Vec<_> = f
+                .runner
+                .poll(&mut live)
+                .unwrap()
+                .into_iter()
+                .filter(|frame| frame["runner_event"] == "run_status")
+                .collect();
+            assert_eq!(events.len(), if told { 2 } else { 0 }, "{events:?}");
+            if told {
+                assert_eq!(events[0]["deadline_ms"], since + 30_000);
+                assert!(events[1].get("awaits").is_none());
+            }
+        }
     }
 }

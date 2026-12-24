@@ -280,6 +280,7 @@ pub struct RunLimitSupport {
     pub no_tools: bool,
     pub max_output_tokens: bool,
     pub max_steps: bool,
+    pub temperature: bool,
 }
 
 /// What a host's own gate recorded when it refused a call of a run's last allowed step

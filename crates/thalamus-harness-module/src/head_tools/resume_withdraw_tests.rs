@@ -158,7 +158,7 @@ async fn withdraw_pending_stays_open_until_the_provider_confirms_it() {
     let call = bash("withdraw_pending", json!({"command":"touch notes"}));
     let key = call["call_key"].as_str().unwrap();
     let execute = hosted.execute(call.clone()).await.unwrap();
-    assert_eq!(execute, json!({"pending": true}));
+    assert_eq!(execute, json!({"pending": true, "held": true}));
     assert_eq!(hosted.record(key).unwrap().state, CallState::Held);
     assert_eq!(
         hosted.call_on(&hosted.tools, ToolOp::Cancel, &call).await,

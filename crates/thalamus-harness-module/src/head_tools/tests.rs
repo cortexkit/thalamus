@@ -264,6 +264,15 @@ impl Hosted {
         self.call_on(&self.tools, ToolOp::Execute, &value).await
     }
 
+    /// The call's answer, asked for again while its provider holds it, as each harness does.
+    async fn execute_held(&self, value: Value) -> Result<Value, &'static str> {
+        let mut answer = self.execute(value.clone()).await?;
+        while answer["held"] == true {
+            answer = self.call_on(&self.tools, ToolOp::Wait, &value).await?;
+        }
+        Ok(answer)
+    }
+
     async fn call_on(
         &self,
         tools: &Arc<HeadTools>,
@@ -1244,7 +1253,7 @@ async fn a_held_calls_late_result_is_recorded_before_it_is_answered() {
         .unwrap()
         .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
     let call = bash("call_16", json!({"command": "deploy"}));
-    let (answer, ()) = tokio::join!(hosted.execute(call.clone()), async {
+    let (answer, ()) = tokio::join!(hosted.execute_held(call.clone()), async {
         tokio::time::timeout(Duration::from_secs(10), async {
             while hosted
                 .record("msg_1/call_16")
@@ -1342,7 +1351,7 @@ async fn a_stopped_held_call_is_withdrawn_and_the_answer_recorded() {
         json!({"answer": "withdrawn"}),
     );
     let call = bash("call_18", json!({"command": "deploy"}));
-    let (answer, ()) = tokio::join!(hosted.execute(call.clone()), async {
+    let (answer, ()) = tokio::join!(hosted.execute_held(call.clone()), async {
         tokio::time::timeout(Duration::from_secs(10), async {
             while hosted
                 .record("msg_1/call_18")
@@ -1428,7 +1437,7 @@ async fn a_withdrawal_that_finds_the_call_ran_or_gets_no_answer_does_not_claim_i
         let key = format!("msg_1/call_w{n}");
         let call = json!({"call_id": format!("call_w{n}"), "call_key": key, "tool": "bash",
             "args": {"command": "deploy"}});
-        let (answer, ()) = tokio::join!(hosted.execute(call.clone()), async {
+        let (answer, ()) = tokio::join!(hosted.execute_held(call.clone()), async {
             tokio::time::timeout(Duration::from_secs(10), async {
                 while hosted
                     .record(&key)

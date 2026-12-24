@@ -1151,7 +1151,7 @@ pub(super) struct RunMeta {
     #[serde(default)]
     pub applied_tier: Option<super::service_tier::ServiceTier>,
     #[serde(default)]
-    pub held_calls: Vec<cortexkit_role_llm_runner::run::HeldCall>,
+    pub temperature: Option<super::temperature::Temperature>,
     #[serde(default)]
     restart: Option<super::restart::Restart>,
     pub run_id: String,
@@ -1208,12 +1208,17 @@ impl RunMeta {
         serde_json::from_value(self.error.clone()?).ok()
     }
 
-    pub(super) fn ending_awaits(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
+    pub(super) fn ending_awaits(
+        &self,
+        now: u64,
+    ) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
         if self.state != "error" {
             return None;
         }
         // Anchor relative delays to the stored end, so polling and replay agree.
-        Some(errors::ending_awaits(&self.run_error()?, self.ended_at?))
+        let mut wait = errors::ending_awaits(&self.run_error()?, self.ended_at?);
+        wait.next_ms = wait.next_ms.filter(|&next| next > now);
+        Some(wait)
     }
 
     pub(super) fn pause_wait(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
@@ -3525,18 +3530,16 @@ impl Runner {
             } else {
                 run.state.clone()
             };
-            let (paused, reason, wait) = if let Some(wait) = run.pause_wait() {
-                (true, wait.reason.clone().map(String::from), Some(wait))
-            } else if run.terminal() {
-                (false, run.reason.clone(), run.ending_awaits())
+            let (paused, reason, wait) = if run.terminal() {
+                (false, run.reason.clone(), run.ending_awaits(self.now()))
             } else {
-                let (paused, wait) = self.run_wait(session_ref, &run.run_id);
-                let reason = if paused {
-                    Some(RunReason::ConcurrencyFull.into())
-                } else {
-                    run.reason.clone()
-                };
-                (paused, reason, wait)
+                let live = self.live_run(session_ref, &run)?;
+                let reason = live.reason.map(String::from);
+                (
+                    live.paused,
+                    reason.or_else(|| run.reason.clone()),
+                    live.awaits,
+                )
             };
             meta = meta.with_last_run_state(LastRunState {
                 run_id: run.run_id.clone(),
@@ -3720,37 +3723,31 @@ impl Runner {
         };
         let mut status = RunStatus::new(state);
         status.context_ceiling = run.context_ceiling.clone();
-        let mut held = run.held_calls.clone();
-        if !run.terminal() {
-            held.extend(self.daemon_upgrade.held_calls(session_ref, &run.run_id));
-        }
-        status = status.with_held_calls(held);
         if let Some(reason) = &run.reason {
             status = status.with_reason(RunReason::from(reason.clone()));
         }
-        if let Some(wait) = run.pause_wait() {
-            status.state = "paused".into();
-            if let Some(detail) = run.spend_limit() {
-                status = status
-                    .with_reason(RunReason::SpendLimit)
-                    .with_spend_limit(detail.clone());
-            } else {
-                status = status.with_reason(RunReason::from(super::restart::REASON.to_owned()));
-            }
-            status = status.with_awaits(wait);
-        } else if run.terminal() {
-            if let Some(wait) = run.ending_awaits() {
+        if run.terminal() {
+            if let Some(wait) = run.ending_awaits(self.now()) {
                 status = status.with_awaits(wait);
             }
         } else {
-            let (paused, wait) = self.run_wait(session_ref, &run.run_id);
-            if paused {
+            let live = self.live_run(session_ref, run)?;
+            if live.paused {
                 status.state = "paused".into();
-                status = status.with_reason(RunReason::ConcurrencyFull);
             }
-            if let Some(wait) = wait {
+            if let Some(deadline) = live.deadline_ms() {
+                status = status.with_deadline_ms(deadline);
+            }
+            if let Some(reason) = live.reason {
+                status = status.with_reason(reason);
+            }
+            if let Some(wait) = live.awaits {
                 status = status.with_awaits(wait);
             }
+            if let Some(detail) = run.spend_limit() {
+                status = status.with_spend_limit(detail.clone());
+            }
+            status = status.with_held_calls(live.held_calls);
         }
         if let Some(error) = run.run_error() {
             status = status.with_error(error);
@@ -3829,7 +3826,13 @@ impl Runner {
         session: &SessionRecord,
         run: &RunMeta,
     ) -> Result<Value, Refusal> {
-        let pause = run.pause_wait();
+        let live = if run.terminal() {
+            None
+        } else {
+            Some(self.live_run(session_ref, run)?)
+        };
+        // Only the run's status says what an unfinished run waits for.
+        let pause = live.filter(|live| live.paused);
         let state = if pause.is_some() {
             "paused"
         } else if run.state == "pending" {
@@ -3839,20 +3842,18 @@ impl Runner {
         };
         let mut result = RunResult::new(&run.run_id, state);
         result.context_ceiling = run.context_ceiling.clone();
-        if let (Some(wait), Some(detail)) = (pause.as_ref(), run.spend_limit()) {
-            result = result
-                .with_reason(cortexkit_role_llm_runner::live::run_reasons::SPEND_LIMIT)
-                .with_spend_limit(detail.clone())
-                .with_awaits(wait.clone());
-        } else if pause.is_some() {
-            result = result.with_reason(super::restart::REASON);
+        if let Some(reason) = pause.and_then(|pause| pause.reason) {
+            result = result.with_reason(String::from(reason));
+            if let Some(detail) = run.spend_limit() {
+                result = result.with_spend_limit(detail.clone());
+            }
         } else if let Some(reason) = &run.reason {
             result = result.with_reason(reason);
         }
         if let Some(error) = run.run_error() {
             result = result.with_error(error);
         }
-        if let Some(wait) = run.ending_awaits() {
+        if let Some(wait) = run.ending_awaits(self.now()) {
             result = result.with_awaits(wait);
         }
         let facts = self.run_facts(session_ref, session, &run.run_id)?;

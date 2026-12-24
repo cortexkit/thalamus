@@ -58,6 +58,8 @@ pub(super) struct WaitSources {
     /// A wait on routing: a capacity pause, or a wait for routing to answer at all.
     account: Option<AccountPause>,
     retry: Option<RunAwaits>,
+    /// A wait for the compaction provider's view, once it has lasted a second.
+    ride: Option<RunAwaits>,
 }
 
 pub(super) type RunWaits = BTreeMap<String, BTreeMap<String, WaitSources>>;
@@ -65,12 +67,12 @@ pub(super) type RunWaits = BTreeMap<String, BTreeMap<String, WaitSources>>;
 impl WaitSources {
     /// Whether the run reads `paused`, and the wait its status shows. A wait on routing
     /// hides a host retry while it lasts: the held request hasn't gone to the provider.
-    fn visible(&self, now: u64) -> (bool, Option<RunAwaits>) {
+    pub(super) fn visible(&self, now: u64) -> (bool, Option<RunAwaits>) {
         match self.account {
             Some(pause) => (pause.pauses_run(), Some(pause.awaits(now))),
             None => (
                 false,
-                self.retry.as_ref().map(|wait| {
+                self.retry.as_ref().or(self.ride.as_ref()).map(|wait| {
                     let mut wait = wait.clone();
                     wait.next_ms = wait.next_ms.filter(|&next| next > now);
                     wait
@@ -109,6 +111,8 @@ impl Runner {
         }
     }
 
+    /// The run's wait on routing, its host or its compaction provider, and whether the run
+    /// is paused for it. What readers are told of the run is [`Runner::live_run`].
     pub(super) fn run_wait(&self, session: &str, run: &str) -> (bool, Option<RunAwaits>) {
         self.run_waits
             .lock()
@@ -152,6 +156,32 @@ impl Runner {
         for run in retrying {
             self.change_run_wait(&mut waits, session, &run, |sources, _| sources.retry = None);
         }
+    }
+
+    /// The step in flight began or ended a reported wait for its compaction provider's
+    /// view. Answers whether a run of the session is concerned.
+    pub(super) fn ride_wait_changed(&self, session: &str, wait: Option<RunAwaits>) -> bool {
+        {
+            let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
+            let run = if wait.is_some() {
+                self.admitted_run(session)
+                    .ok()
+                    .flatten()
+                    .map(|run| run.run_id)
+            } else {
+                waits.get(session).and_then(|runs| {
+                    runs.iter()
+                        .find(|(_, sources)| sources.ride.is_some())
+                        .map(|(run, _)| run.clone())
+                })
+            };
+            let Some(run) = run else {
+                return false;
+            };
+            self.change_run_wait(&mut waits, session, &run, |sources, _| sources.ride = wait);
+        }
+        self.log_live_status(session);
+        true
     }
 
     pub(super) fn finish_run_wait(&self, session: &str, run: &str) {

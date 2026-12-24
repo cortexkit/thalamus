@@ -695,25 +695,25 @@ impl Runner {
                     }
                     "run_ended" => {
                         let mut finished = json!({"type":"run_finished","run_id":event["run_id"],"reason":event.get("reason").filter(|r| !r.is_null()).unwrap_or(&event["state"])});
+                        // A completed run has neither a wait nor a reason of its own.
                         if let Some(run_id) = event["run_id"]
                             .as_str()
-                            .filter(|_| event["state"] == "error")
+                            .filter(|_| event["state"] != "completed")
                         {
                             // Read the same end as run.status, including errors already in the log.
                             let run: Option<super::read::RunMeta> = self
                                 .store
                                 .snapshot(&subscription.session_ref, |tx| tx.run_summary(run_id))?;
-                            if let Some((run, wait)) =
-                                run.and_then(|run| run.ending_awaits().map(|wait| (run, wait)))
+                            if let Some(run) =
+                                run.filter(|run| event["state"] == run.state.as_str())
                             {
-                                finished["awaits"] = json!(wait);
-                                // The contract's frame for this code carries the wait beside
-                                // the run's state. The others keep the shape their readers
-                                // know.
-                                if run.error.is_some_and(|error| {
-                                    error["provider_code"]
-                                        == cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN
-                                }) {
+                                if event["reason"].is_null() {
+                                    if let Some(reason) = &run.reason {
+                                        event["reason"] = json!(reason);
+                                    }
+                                }
+                                if let Some(wait) = run.ending_awaits(self.now()) {
+                                    finished["awaits"] = json!(wait);
                                     event["awaits"] = json!(wait);
                                 }
                             }

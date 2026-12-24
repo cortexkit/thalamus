@@ -77,7 +77,7 @@ async fn applying_each_late_kind_drops_the_held_call() {
     for (kind, expected) in [
         ("result", "late answer"),
         ("not_started", "never ran"),
-        ("expired", OUTCOME_UNKNOWN_MESSAGE),
+        ("expired", ANSWER_EXPIRED_MESSAGE),
     ] {
         let (_root, ledger) = tests::freeze_ledger();
         let lane = Lane::freeze(

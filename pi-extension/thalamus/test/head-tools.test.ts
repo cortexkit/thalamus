@@ -472,6 +472,18 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
   assert.deepEqual((await registered.get("read").execute("c1", {}, undefined, undefined, ctx)).content, unknownContent);
   assert.deepEqual(cancels, [{ call_id: "c1", call_key: "s/r1/c1" }],
     "the call was cancelled by its key without waiting for the cancel reply");
+  // A call that its provider holds has no limit, however many hours pass.
+  waits = 0;
+  cancels.length = 0;
+  reachable.waitTool = async () => {
+    waits += 1;
+    if (waits === 1) return { pending: true, held: true };
+    clock += 3_600_000;
+    return waits < 5 ? { pending: true } : { result: { outcome: "completed", result: "approved" } };
+  };
+  assert.deepEqual((await registered.get("read").execute("c1", {}, undefined, undefined, ctx)).content,
+    [{ type: "text", text: "approved" }]);
+  assert.equal(cancels.length, 0);
 });
 
 test("tool_wait_names_a_running_plan_tool_call_until_the_module_answers_it", async () => {

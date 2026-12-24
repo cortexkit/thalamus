@@ -2782,6 +2782,7 @@ impl Runner {
             client_message_id(&object)?,
             route_decision_id(&object)?,
             tier,
+            super::temperature::OwnTerms::parse(&object)?,
             binding.spend_agent(),
             first_model,
             structured,
@@ -2973,6 +2974,7 @@ impl Runner {
         }
         self.follow_scope(session_ref, &mut session, binding);
         let structured = self.structured_admit(binding, &object, Some(&session))?;
+        let own = super::temperature::OwnTerms::parse(&object)?;
         self.accept_boxed(
             session_ref,
             session,
@@ -2987,6 +2989,7 @@ impl Runner {
             client_message_id(&object)?,
             route_decision_id(&object)?,
             super::service_tier::parse(&object)?,
+            own,
             binding.spend_agent(),
             send_model,
             structured,
@@ -3021,6 +3024,7 @@ impl Runner {
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
         tier: Option<super::service_tier::ServiceTier>,
+        own: super::temperature::OwnTerms,
         agent_id: Option<String>,
         send_model: Option<RunModel>,
         structured_request: Option<super::structured::Frozen>,
@@ -3045,6 +3049,7 @@ impl Runner {
             client_message_id,
             route_decision_id,
             tier,
+            own,
             agent_id,
             send_model,
             structured_request,
@@ -3242,6 +3247,7 @@ impl Runner {
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
         tier: Option<super::service_tier::ServiceTier>,
+        own: super::temperature::OwnTerms,
         agent_id: Option<String>,
         send_model: Option<RunModel>,
         structured_request: Option<super::structured::Frozen>,
@@ -3428,7 +3434,10 @@ impl Runner {
             .as_ref()
             .filter(|_| may_join || super::service_tier::has_joining_mode(ordered.as_ref()))
         {
-            Some(run) => super::service_tier::joining(tier, run.requested_tier)?,
+            Some(run) => {
+                own.join(run)?;
+                super::service_tier::joining(tier, run.requested_tier)?
+            }
             None if first => tier.unwrap_or_else(|| session.head_selection.default_tier()),
             None if ordered.is_some() && tier.is_none() => Default::default(),
             None => {
@@ -3520,6 +3529,7 @@ impl Runner {
             client_message_id,
             route_decision_id: route_decision_id.clone(),
             requested_tier: tier,
+            temperature: own.temperature,
             agent_id,
             structured_request: structured_request.clone(),
             routing_checked: None,
@@ -3663,6 +3673,7 @@ impl Runner {
                         route_decision_id: route_decision_id.clone(),
                         requested_tier,
                         applied_tier: Default::default(),
+                        temperature: super::temperature::starting(&send),
                         routed_limits: None,
                         model: run_model.clone(),
                         effort_change_cache: None,
@@ -3714,6 +3725,7 @@ impl Runner {
                         route_decision_id: route_decision_id.clone(),
                         requested_tier,
                         applied_tier: Default::default(),
+                        temperature: super::temperature::starting(&send),
                         routed_limits: None,
                         model: run_model.clone(),
                         effort_change_cache: None,

@@ -1387,7 +1387,7 @@ impl Runner {
                 }
                 let busy = state != host::HostState::Idle || starting.is_some();
                 if busy
-                    && send.requested_tier.is_some()
+                    && super::temperature::Terms::named_by(send)
                     && runs
                         .iter()
                         .rev()
@@ -1396,9 +1396,7 @@ impl Runner {
                                 && (run.state == "active"
                                     || starting.as_ref().is_some_and(|(_, id)| id == &run.run_id))
                         })
-                        .is_some_and(|run| {
-                            !super::service_tier::may_join(send.requested_tier, run.requested_tier)
-                        })
+                        .is_some_and(|run| !super::temperature::Terms::of_record(run).admit(send))
                 {
                     // This run cannot take any joining mode in the list. An idle start
                     // still gets its chance when the running turn ends.
@@ -1556,6 +1554,7 @@ impl Runner {
                         route_decision_id: send.route_decision_id.clone(),
                         requested_tier: super::service_tier::starting(send, &session),
                         applied_tier: Default::default(),
+                        temperature: super::temperature::starting(send),
                         routed_limits: None,
                         model: send.model.clone(),
                         effort_change_cache: None,
@@ -3705,6 +3704,7 @@ impl Runner {
                 route_decision_id: send.route_decision_id.clone(),
                 requested_tier: super::service_tier::starting(send, &session),
                 applied_tier: Default::default(),
+                temperature: super::temperature::starting(send),
                 routed_limits: None,
                 model: send.model.clone(),
                 effort_change_cache: None,
@@ -4686,6 +4686,7 @@ pub(super) fn pending_ordered_run(
         route_decision_id: send.route_decision_id.clone(),
         requested_tier: super::service_tier::starting(send, session),
         applied_tier: Default::default(),
+        temperature: super::temperature::starting(send),
         routed_limits: None,
         model: send.model.clone(),
         effort_change_cache: None,

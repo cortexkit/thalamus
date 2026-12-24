@@ -36,8 +36,22 @@ pub const DISCOVERY_MS: u64 = 30_000;
 pub const OUTCOME_UNKNOWN_MESSAGE: &str =
     "this call may have run; check its effects before repeating it";
 
+/// What the model reads when the provider kept a held call's answer no longer than it had
+/// promised and the runner came too late for it.
+pub const ANSWER_EXPIRED_MESSAGE: &str =
+    "this call's answer expired before it could be read; the call may have run, so check its effects before repeating it";
+
 fn unknown_message() -> String {
     OUTCOME_UNKNOWN_MESSAGE.into()
+}
+
+/// The message of the unknown outcome `outcome`, by the cause it was recorded with.
+pub fn unknown_message_of(outcome: &Value) -> &'static str {
+    if outcome["detail"]["cause"] == "expired" {
+        ANSWER_EXPIRED_MESSAGE
+    } else {
+        OUTCOME_UNKNOWN_MESSAGE
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -457,6 +471,16 @@ pub trait Provider: Send + Sync {
         self.open_detailed(module_id, bind, scope).await
     }
 
+    /// [`Self::open_detailed`], for one request that asks the module to let a held call go
+    /// (tool-provider `held-release/v1`).
+    async fn open_release(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        self.open_detailed(module_id, bind, scope).await
+    }
     /// Open a fork route, which cannot accept held or yielded replies. The default
     /// is for stand-ins that advertise no opt-ins. A daemon-backed provider must
     /// override it so the route-open request does not advertise support for held
@@ -771,6 +795,15 @@ impl Provider for SubcProvider {
         self.open_capabilities(module_id, bind, scope, subc_route::CUSTODY_CAPABILITIES)
             .await
     }
+    async fn open_release(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        self.open_capabilities(module_id, bind, scope, subc_route::RELEASE_CAPABILITIES)
+            .await
+    }
     async fn open_fork(
         &self,
         module_id: &str,
@@ -790,6 +823,7 @@ pub struct ProviderNotice {
     pub wakes: bool,
 }
 mod call_yield;
+pub(crate) mod held_release;
 pub mod late_events;
 pub mod step;
 pub(crate) use call_yield::{deliver_late_notice, deliver_uncertain_notice};
@@ -921,7 +955,7 @@ pub(crate) struct CallIdentity<'a> {
 #[async_trait]
 pub trait CallLog: Send + Sync {
     /// The provider holds the call: its result comes on the provider's late-results feed.
-    fn held(&self);
+    fn held(&self, reason: &str, releasable: bool);
     /// The held call's late result arrived as `outcome`. Record it in the transaction
     /// that takes the provider's stored feed entries for the call, so the result is never
     /// lost between the two.
@@ -2884,10 +2918,12 @@ fn held_result(
         "not_started" => Some(TerminalReply::Status(Outcome::Completed {
             result: json!({"content":[{"type":"text","text":"The call never ran."}],"isError":true}),
         })),
-        "expired" => Some(TerminalReply::Status(Outcome::unknown(
-            "result_lost",
-            json!({"cause": "expired"}),
-        ))),
+        "expired" => Some(TerminalReply::Status(Outcome::OutcomeUnknown {
+            code: "result_lost".into(),
+            message: ANSWER_EXPIRED_MESSAGE.into(),
+            detail: json!({"cause": "expired"}),
+            route_end: None,
+        })),
         _ => None,
     }
 }
@@ -3988,13 +4024,32 @@ impl OwnerLane {
                             ),
                         );
                         if let Some(log) = &identity.log {
-                            log.held();
+                            log.held(reason, call_yield::can_hand_back(tool, self.late_results));
                         }
+                        // Until its result is here, a message can ask its provider to let
+                        // the call go.
+                        let place = call_yield::can_hand_back(tool, self.late_results).then(|| {
+                            held_release::list_held(
+                                &session.id.0,
+                                held_release::HeldCall {
+                                    provider: self.provider.clone(),
+                                    ledger: self.ledger.clone(),
+                                    module_id: self.module_id.clone(),
+                                    call_key: call_id.to_owned(),
+                                    bind: tool_bind(&session.native_id.0, Some(&self.bind)),
+                                    scope: self.scope.clone(),
+                                    carrier: self.carrier.clone(),
+                                },
+                            )
+                        });
                         tokio::select! {
                             biased;
                             // The held reply ended the request, so a CANCEL no longer
                             // reaches the call: it is withdrawn.
-                            _ = &mut cancelled => self.withdraw(&route, &session, tool, &identity, deadline, target, policy).await,
+                            _ = &mut cancelled => {
+                                drop(place);
+                                self.withdraw(&route, &session, tool, &identity, deadline, target, policy).await
+                            }
                             // A held call's answer is the provider's terminal late entry
                             // (a result, `not_started` or `expired`), and the provider owns
                             // when it comes: a person may take minutes to consent. The

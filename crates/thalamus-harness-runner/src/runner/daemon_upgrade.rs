@@ -137,6 +137,14 @@ impl Upgrade {
         Held { upgrade: self, key }
     }
 
+    pub(super) fn holds(&self, session: &str, key: &str) -> bool {
+        self.held
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(reference, call, _)| reference == session && call == key)
+    }
+
     pub(super) fn held_calls(&self, session: &str, run: &str) -> Vec<HeldCall> {
         let mut calls: Vec<_> = self
             .held

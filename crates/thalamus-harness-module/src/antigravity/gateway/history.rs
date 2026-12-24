@@ -1184,6 +1184,10 @@ impl super::Render for HistoryRender {
         self.compaction.output_limit(session).await
     }
 
+    async fn temperature(&self, session: &super::Session) -> Result<Option<f64>, String> {
+        self.compaction.temperature(session).await
+    }
+
     async fn left_out(
         &self,
         session: &super::Session,

@@ -792,6 +792,7 @@ impl host::Host for StandInHost {
             no_tools: true,
             max_output_tokens: true,
             max_steps: true,
+            temperature: true,
         }
     }
     async fn launch(

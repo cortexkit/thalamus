@@ -1923,6 +1923,39 @@ async fn run_keyed(tools: Arc<dyn PlanTools>, bound: Duration) -> String {
     response
 }
 
+/// A provider can hold a call until a person approves it, which can take longer than the
+/// tool itself may: the call then ends with the provider's answer, not at the tool's limit.
+#[tokio::test]
+async fn a_call_that_its_provider_holds_outlasts_the_tools_own_limit() {
+    struct Held(AtomicU64);
+    #[async_trait::async_trait]
+    impl PlanTools for Held {
+        async fn list(&self) -> Result<Vec<Value>, &'static str> {
+            Ok(vec![echo_tool()])
+        }
+        async fn step(&self, step: CallStep, _call: &Value) -> Result<Value, &'static str> {
+            assert_ne!(step, CallStep::Stop, "the held call was given up");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => json!({"pending": true, "held": true}),
+                1..=9 => json!({"pending": true}),
+                _ => completed("approved"),
+            })
+        }
+    }
+    set_keepalive_for_test(TEST_KEEPALIVE);
+    let response = run_keyed(
+        Arc::new(Held(AtomicU64::new(0))),
+        Duration::from_millis(300),
+    )
+    .await;
+    let answer = events(&response).pop().unwrap();
+    assert_eq!(
+        answer["result"]["content"][0]["text"], "approved",
+        "{response}"
+    );
+}
+
 /// The lane answers `recovering` for a call whose provider it waits for, as it answers
 /// the OpenCode 2 plugin and the Pi extension, which ask again. Claude Code and
 /// Antigravity reach the lane through this server, which asks again the same way: the

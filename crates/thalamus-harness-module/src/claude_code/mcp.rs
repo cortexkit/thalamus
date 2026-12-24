@@ -168,7 +168,7 @@ pub trait PlanTools: Send + Sync {
     /// One step of the call `call` names (`call_id`, the `call_key` [`Self::key`] gave,
     /// and for [`CallStep::Start`] `tool` and `args`). Answers the call's settled reply,
     /// `{"result": <outcome>}`, or `{"pending": true}` while it still runs (the server then
-    /// asks again with [`CallStep::Wait`]), or `{"accepted": false, "reason": ..}` when it
+    /// asks again with [`CallStep::Wait`], without a time limit once `held` is true), or `{"accepted": false, "reason": ..}` when it
     /// was refused.
     async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str>;
     /// How long the plan's own checks of the call `call` names have taken so far. The time
@@ -1174,6 +1174,9 @@ impl Admitted {
         let _ = frames.try_send(Bytes::from_static(b": running\n\n"));
         let deadline = tokio::time::Instant::now() + bound;
         let mut until = deadline;
+        // A call its provider holds waits for as long as that takes: a person may still
+        // have to approve it.
+        let mut held = false;
         let every = keepalive();
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         let mut sent = 0u64;
@@ -1188,7 +1191,7 @@ impl Admitted {
             tokio::select! {
                 biased;
                 _ = &mut stopped => break End::Stopped,
-                _ = tokio::time::sleep_until(until) => {
+                _ = tokio::time::sleep_until(until), if !held => {
                     let extended = deadline + self.tools.check_time(&call);
                     if extended <= tokio::time::Instant::now() {
                         break End::Bound;
@@ -1198,6 +1201,7 @@ impl Admitted {
                 reply = &mut step => match reply {
                     Ok(reply) if reply["pending"] == true => {
                         may_have_run = keyed;
+                        held |= reply["held"] == true;
                         step = self.step(CallStep::Wait, &call);
                     }
                     Ok(reply) if may_have_run && reply["reason"] == "unknown_call" => {

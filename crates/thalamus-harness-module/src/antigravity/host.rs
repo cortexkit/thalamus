@@ -1329,6 +1329,7 @@ impl Host for AntigravityHost {
     /// session started without tools (`gateway/run_limits.rs`).
     fn run_limit_support(&self) -> crate::runner::host::RunLimitSupport {
         crate::runner::host::RunLimitSupport {
+            temperature: true,
             max_steps: true,
             max_output_tokens: true,
             no_tools: true,

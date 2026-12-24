@@ -293,6 +293,45 @@ async fn real_claude_code_caps_each_request_at_the_sessions_output_cap() {
     }
 }
 
+/// A send's temperature is in each request of its own run, and in none of the next run's. A
+/// model that Claude Code lets think in every request gets none, and its run completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_a_sends_temperature_reaches_its_own_run_only() {
+    let rig = Rig::start("real-claude-code-temperature").await;
+    let _gateway = rig.through_gateway().await;
+    for (session, model, thinks) in [
+        ("cc-warm", "claude-3-5-haiku-20241022", false),
+        ("cc-thinks", "claude-haiku-5-5", true),
+    ] {
+        let from = rig.requests().len();
+        let binding = rig.binding(session);
+        let first = json!({"prompt": "[[script:cc-echo]] call echo please", "send_id": "first",
+            "model": {"provider": "anthropic", "model": model}, "plan": default_text_plan(),
+            "generation": {"temperature": 0.2}});
+        let second = json!({"prompt": "[[script:plain]] SECOND_RUN", "send_id": "second"});
+        for send in [first, second] {
+            let status = rig.turn(&binding, send).await;
+            assert_eq!(status["state"], "completed", "{session}: {status}");
+        }
+        let requests = &rig.requests()[from..];
+        assert_eq!(requests.len(), 3, "{session}");
+        for (index, request) in requests.iter().enumerate() {
+            let thinking = !matches!(
+                request["thinking"]["type"].as_str(),
+                None | Some("disabled")
+            );
+            assert_eq!(
+                thinking, thinks,
+                "{session} {index}: {}",
+                request["thinking"]
+            );
+            let carries = request["temperature"] == 0.2;
+            assert_eq!(carries, !thinks && index < 2, "{session} {index}");
+        }
+    }
+}
+
 /// A session admitted with `tools: []` is offered no tool: two runs in a row and a run
 /// after a module restart each go to the model (the gateway refuses none of them) with
 /// no tool, and complete.

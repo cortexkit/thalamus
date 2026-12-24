@@ -2961,6 +2961,11 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         // the final text, with calls emitted after the submit answered skipped.
         "structured_output",
         "submit_streamed_siblings",
+        // What a run waits for, a call its provider holds included, and that call giving
+        // way to a message.
+        "held_calls",
+        "run_awaits",
+        "held_release",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
@@ -2970,10 +2975,6 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
     assert_eq!(
         value["step_events"],
         json!({"granularity": "per_completed_step", "history_key": "harness"})
-    );
-    assert!(
-        !capabilities.iter().any(|c| c == "held_calls"),
-        "declares held_calls"
     );
     assert_eq!(
         value["delivery_order_modes"],

@@ -1,9 +1,10 @@
 //! The limits a send can name under llm-runner §9.3.1: `tools: []` (no tools),
 //! `generation.max_output_tokens` (an output cap per model request), and
 //! `stop_when.max_steps` (a cap on model steps per run). Each host declares and
-//! enforces the limits it supports.
+//! enforces the limits it supports. The fourth run parameter, `generation.temperature`,
+//! is read here too, but belongs to one run ([`super::temperature`]).
 //!
-//! All three are fixed when the session is admitted. `tools: []` is accepted only on
+//! These three are fixed when the session is admitted. `tools: []` is accepted only on
 //! the admitting send, with or without a plan: the model is then offered no tools at
 //! all, the plan's included. A later send carrying `tools` is refused regardless of
 //! its value. `generation` and `stop_when`
@@ -17,21 +18,28 @@ pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 
 /// The run limits a single send asks for: an output-token cap and a maximum number of
 /// model steps. Absent fields mean the send asks for no such limit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RunParams {
     /// `tools: []`: the session is created with every tool denied.
     pub no_tools: bool,
     pub max_output_tokens: Option<u64>,
     pub max_steps: Option<u64>,
+    /// `generation.temperature`, for the send's own run.
+    pub temperature: Option<f64>,
 }
 
-/// Refuse any member of `group` (`generation`, `stop_when`) other than the one limit
-/// this runner honours there, by its full name: `generation.temperature`, say.
-fn only_member(object: &Map<String, Value>, group: &str, name: &str) -> Result<(), Refusal> {
+/// Refuse any member of `group` (`generation`, `stop_when`) other than those this runner
+/// honours there, by its full name: `generation.top_p`, say.
+fn only_members(object: &Map<String, Value>, group: &str, names: &[&str]) -> Result<(), Refusal> {
     let other = object
         .get(group)
         .and_then(Value::as_object)
-        .and_then(|members| members.keys().find(|k| k.as_str() != name).cloned());
+        .and_then(|members| {
+            members
+                .keys()
+                .find(|k| !names.contains(&k.as_str()))
+                .cloned()
+        });
     match other {
         Some(other) => Err(Refusal::invalid(format!("{group}.{other}"))),
         None => Ok(()),
@@ -59,12 +67,15 @@ pub(super) fn parse(object: &Map<String, Value>) -> Result<RunParams, Refusal> {
     };
     let max_output_tokens = request.max_output_tokens().map_err(Refusal::invalid)?;
     let max_steps = request.max_steps().map_err(Refusal::invalid)?;
-    only_member(&request.runner_params, "generation", "max_output_tokens")?;
-    only_member(&request.runner_params, "stop_when", "max_steps")?;
+    let temperature = request.temperature().map_err(Refusal::invalid)?;
+    let generation = ["max_output_tokens", "temperature"];
+    only_members(&request.runner_params, "generation", &generation)?;
+    only_members(&request.runner_params, "stop_when", &["max_steps"])?;
     Ok(RunParams {
         no_tools,
         max_output_tokens,
         max_steps,
+        temperature,
     })
 }
 
@@ -88,6 +99,9 @@ pub(super) fn check_support(
     }
     if (sent.max_steps.is_some() || session.max_steps.is_some()) && !support.max_steps {
         return Err(Refusal::invalid("stop_when.max_steps"));
+    }
+    if sent.temperature.is_some() && !support.temperature {
+        return Err(Refusal::invalid(super::temperature::FIELD));
     }
     Ok(())
 }
@@ -115,6 +129,7 @@ pub fn of_session(frozen: &Map<String, Value>) -> RunParams {
         max_steps: frozen
             .get("stop_when")
             .and_then(|s| s["max_steps"].as_u64()),
+        temperature: None,
     }
 }
 
@@ -303,6 +318,7 @@ impl Runner {
             no_tools: false,
             max_output_tokens,
             max_steps,
+            temperature: None,
         }));
         self.store
             .write(session_ref, |tx| tx.put_session(&session, self.now()))
@@ -339,8 +355,9 @@ impl Runner {
         // The run a request belongs to: the active one, or else the newest still pending,
         // whose prompt the host may have started on before the runner saw it land.
         let tool_loop = cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP;
-        let (run_id, steps, cut, three_cuts, loop_stopped, exact_output) =
+        let (own, (run_id, steps, cut, three_cuts, loop_stopped, exact_output)) =
             self.store.read(session_ref, |tx| {
+                let own = self.request_terms_in(tx)?;
                 let runs = tx.live_runs::<RunRecord>()?;
                 let newest =
                     |state: &str| runs.iter().rev().find(|run| run.state == state).cloned();
@@ -380,7 +397,7 @@ impl Runner {
                 let Some(run_id) = run_id else {
                     let exact =
                         routed_limits(tx, &session, None)?.exact_output(limits.max_output_tokens);
-                    return Ok((None, 0, false, false, false, exact));
+                    return Ok((own, (None, 0, false, false, false, exact)));
                 };
                 let facts = tx.run_facts(&session.lineage, &run_id)?;
                 let (three_cuts, cut) = super::cut_steps::decision(tx, &session.lineage, &run_id)?;
@@ -391,18 +408,22 @@ impl Runner {
                         .is_some_and(|error| error["provider_code"] == tool_loop)
                 });
                 Ok((
-                    Some(run_id),
-                    facts.map_or(0, |facts| facts.completed_steps),
-                    cut,
-                    three_cuts,
-                    loop_stopped,
-                    routed_limits(tx, &session, run.as_ref())?
-                        .exact_output(limits.max_output_tokens),
+                    own,
+                    (
+                        Some(run_id),
+                        facts.map_or(0, |facts| facts.completed_steps),
+                        cut,
+                        three_cuts,
+                        loop_stopped,
+                        routed_limits(tx, &session, run.as_ref())?
+                            .exact_output(limits.max_output_tokens),
+                    ),
                 ))
             })?;
         let max_output_tokens = exact_output.or(limits.max_output_tokens);
         if max_output_tokens.is_none()
             && limits.max_steps.is_none()
+            && own == Default::default()
             && !cut
             && !three_cuts
             && !loop_stopped
@@ -413,7 +434,10 @@ impl Runner {
         let mut answer = json!({
             "max_output_tokens": max_output_tokens,
             "max_steps": max,
-            "every_step": max.is_some() || limits.max_output_tokens.is_some(),
+            // What only one run has, each of its requests asks for.
+            "every_step": max.is_some()
+                || limits.max_output_tokens.is_some()
+                || own != Default::default(),
             "run_id": run_id,
             "completed_steps": steps,
             "final_step": max.is_some_and(|max| steps + 1 >= max),
@@ -424,6 +448,9 @@ impl Runner {
         });
         if exact_output.is_some() {
             answer["output_exact"] = json!(true);
+        }
+        if let Some(temperature) = own.temperature {
+            answer["temperature"] = json!(temperature);
         }
         Ok(answer)
     }
@@ -511,7 +538,9 @@ pub(super) fn check_follow(
     }
     let sent = parse(object)?;
     let session = of_session(frozen);
-    if object.get("generation").is_some_and(|v| !v.is_null())
+    if object
+        .get("generation")
+        .is_some_and(|generation| generation.get("max_output_tokens").is_some())
         && sent.max_output_tokens != session.max_output_tokens
     {
         return Err(Refusal::invalid("generation.max_output_tokens"));
@@ -582,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn decodes_the_three_limits_and_refuses_anything_else_by_name() {
+    fn decodes_each_parameter_and_refuses_anything_else_by_name() {
         let params = parse(&object(json!({
             "tools": [], "generation": {"max_output_tokens": 300}, "stop_when": {"max_steps": 1}
         })))
@@ -592,16 +621,31 @@ mod tests {
             RunParams {
                 no_tools: true,
                 max_output_tokens: Some(300),
-                max_steps: Some(1)
+                max_steps: Some(1),
+                temperature: None,
             }
         );
+        for temperature in [json!(0), json!(0.7), json!(2)] {
+            let params =
+                parse(&object(json!({"generation": {"temperature": temperature}}))).unwrap();
+            assert_eq!(params.temperature, temperature.as_f64());
+        }
         for (value, field) in [
             (json!({"tools": [{"name": "read"}]}), "tools"),
             (json!({"tools": "none"}), "tools"),
             (
-                json!({"generation": {"temperature": 0.2}}),
+                json!({"generation": {"temperature": 2.1}}),
                 "generation.temperature",
             ),
+            (
+                json!({"generation": {"temperature": -0.1}}),
+                "generation.temperature",
+            ),
+            (
+                json!({"generation": {"temperature": "0.2"}}),
+                "generation.temperature",
+            ),
+            (json!({"generation": {"top_p": 0.2}}), "generation.top_p"),
             (
                 json!({"generation": {"max_output_tokens": 0}}),
                 "generation.max_output_tokens",
@@ -648,6 +692,9 @@ mod tests {
             let refusal = check_follow(&object(value.clone()), &frozen).unwrap_err();
             assert_eq!(refusal.detail, Some(json!({"field": field})), "{value}");
         }
+        // A temperature is the run's own, so it leaves the frozen cap as it is.
+        let own = json!({"generation": {"temperature": 0.2}});
+        assert!(check_follow(&object(own), &frozen).is_ok());
         // A session that froze no cap refuses one added later.
         let refusal = check_follow(
             &object(json!({"generation": {"max_output_tokens": 300}})),

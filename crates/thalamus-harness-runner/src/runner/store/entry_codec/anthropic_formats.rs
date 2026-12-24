@@ -1,4 +1,4 @@
-use crate::native_tools::OUTCOME_UNKNOWN_MESSAGE;
+use crate::native_tools::unknown_message_of;
 use crate::tool_result::{visible_parts, Content, Part};
 use cortexkit_role_llm_runner::attribution::host_frames::{
     CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
@@ -127,7 +127,7 @@ pub fn outcome_result(outcome: &Value, provider: Option<&str>) -> Value {
         Some("completed") => completed(&outcome["result"]),
         Some("outcome_unknown") => {
             let mut outcome = outcome.clone();
-            outcome["message"] = json!(OUTCOME_UNKNOWN_MESSAGE);
+            outcome["message"] = json!(unknown_message_of(&outcome));
             refusal(&outcome.to_string())
         }
         Some("provider_unavailable") => {

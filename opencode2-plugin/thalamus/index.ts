@@ -42,7 +42,7 @@ import { conversionFor, restoreRow } from "./restore.ts";
 import type { Conversion } from "./restore.ts";
 import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
-import { withOutputCap } from "./limits.ts";
+import { withOutputCap, withTemperature } from "./limits.ts";
 import { clearChosenTier } from "./service-tier.ts";
 import { createTrustCheck } from "./catalog-trust.ts";
 import type { TrustCheck } from "./catalog-trust.ts";
@@ -968,11 +968,13 @@ export function createThalamus({
           posted = true;
           let reply = await call("/oc2/tools/execute",
             { session_id, call_id, call_key, tool: tool.name, args: input ?? {} }, TOOL_REQUEST_MS);
-          // The call still runs in the module (a provider may hold it until a person
-          // consents): ask again until it settles or its own limit passes.
+          // The call still runs in the module: ask again until it settles or its own limit
+          // passes. One that its provider holds (until a person consents, say) has no limit.
+          let held = false;
           while (reply?.pending === true) {
             if (context?.signal?.aborted) throw failure("cancelled");
-            const remaining = until + ((call.outageMs?.() ?? 0) - away) - now();
+            held ||= reply.held === true;
+            const remaining = held ? Infinity : until + ((call.outageMs?.() ?? 0) - away) - now();
             if (remaining <= 0) {
               cancel();
               if (call_key !== undefined) return toolResult(TOOL_OUTCOME_UNKNOWN);
@@ -1453,7 +1455,9 @@ export function createThalamus({
     // Every request's output cap (runner contract §9.3.1): the run's, never above the
     // model's own limit, which OpenCode puts here first; the runner's default where
     // OpenCode puts none.
-    event.options = withOutputCap(event.options, surface.limits?.max_output_tokens, surface.limits?.output_exact === true);
+    event.options = withTemperature(
+      withOutputCap(event.options, surface.limits?.max_output_tokens, surface.limits?.output_exact === true),
+      surface.limits?.temperature);
     event.tools = planned;
     lap("tools");
     // Images an earlier last resort replaced go out as their notes again, as they did
@@ -1510,7 +1514,9 @@ export function createThalamus({
     event.messages = asRequestMessages(messages);
     // A note whose message is among those already sent was placed when that one was.
     timing.missing = missing.filter((after) => !prepared.holds(after));
-    event.options = withOutputCap(event.options, surface.limits?.max_output_tokens, surface.limits?.output_exact === true);
+    event.options = withTemperature(
+      withOutputCap(event.options, surface.limits?.max_output_tokens, surface.limits?.output_exact === true),
+      surface.limits?.temperature);
     // The media measure is the kept request's plus that of the messages appended to it.
     const limits = mediaLimits.get(event.sessionID);
     const joined = limits !== undefined && prepared.media?.key === limitsKey(limits)

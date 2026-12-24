@@ -211,7 +211,8 @@ async fn a_subscription_names_the_account_only_to_those_who_may_see_it() {
                     }
                 }
             });
-            assert_eq!(waits.len(), 3, "{waits:?}");
+            // Each of the two frames names its wait beside the run's state and in its event.
+            assert_eq!(waits.len(), 4, "{waits:?}");
             for wait in &waits {
                 assert_eq!(named(wait), sees, "a frame for the {name}: {wait}");
             }

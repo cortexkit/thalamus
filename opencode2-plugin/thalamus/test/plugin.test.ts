@@ -1420,6 +1420,30 @@ test("a held call waits as long as its own session's plan allows, whichever sess
   assert.ok(waits.ses_2!.length === 2 && waits.ses_2!.every((ms) => ms <= 31_000), JSON.stringify(waits.ses_2));
 });
 
+test("a call that its provider holds outlasts the tool's own limit", async () => {
+  const ctx = context();
+  const quick = { ...plan, tools: [{ ...plan.tools[0]!, reply: { max_ms: 1_000 } }] };
+  let clock = 0;
+  let waits = 0;
+  const endpoint = module({
+    "/oc2/surface": quick,
+    "/oc2/tools/execute": { pending: true },
+    // An hour passes with each wait. Only the first answer says that the call is held.
+    "/oc2/tools/wait": () => {
+      waits += 1;
+      if (waits === 1) return { pending: true, held: true };
+      clock += 3_600_000;
+      return waits < 5 ? { pending: true } : { result: { outcome: "completed", result: "approved" } };
+    },
+  });
+  await createThalamus({ call: endpoint.call, now: () => clock }).prompt(ctx, delivered());
+  const board = ctx.registered.get(registryKey("board"))!;
+  const result = await board.execute({}, { sessionID: "ses_1", id: "call_1", messageID: "msg_1" });
+  assert.deepEqual(result, { content: "approved" });
+  assert.equal(waits, 5);
+  assert.ok(!endpoint.calls.some((c) => c.path === "/oc2/tools/cancel"));
+});
+
 // Under the loader, a version takes over a folder's running sessions (`hydrate`): their
 // plan tools are registered under the loader's permission action, so a call already in
 // flight finds its tool, and the gate lets each session's own tools through.

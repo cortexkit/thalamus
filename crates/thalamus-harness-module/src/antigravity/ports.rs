@@ -543,6 +543,13 @@ impl Compaction for HistoryPort {
         limits().map_err(|refusal: crate::runner::Refusal| refusal.message)
     }
 
+    async fn temperature(&self, session: &Session) -> Result<Option<f64>, String> {
+        let runner = self.runner.upgrade().ok_or("the runner isn't attached")?;
+        runner
+            .run_temperature(&session.session_ref, &session.run.run_id)
+            .map_err(|refusal| refusal.message)
+    }
+
     async fn only_tools(&self, session: &Session) -> Result<Option<Vec<String>>, String> {
         let runner = self.runner.upgrade().ok_or("the runner isn't attached")?;
         let reference = &session.session_ref;

@@ -760,6 +760,7 @@ fn hand_over_withdrawn(
                     route_decision_id: send.route_decision_id.clone(),
                     requested_tier: super::service_tier::starting(send, session),
                     applied_tier: Default::default(),
+                    temperature: super::temperature::starting(send),
                     routed_limits: None,
                     model: send.model.clone(),
                     effort_change_cache: None,

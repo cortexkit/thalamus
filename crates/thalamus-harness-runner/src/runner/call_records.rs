@@ -510,9 +510,57 @@ impl Runner {
         incarnation: &str,
         dispatches: u64,
     ) -> Result<bool, Error> {
-        self.store.write(session_ref, |tx| {
-            tx.tool_call_held(key, incarnation, dispatches, crate::now().0)
+        self.hold_tool_call(session_ref, key, incarnation, dispatches, None)
+    }
+
+    /// [`Self::tool_call_held`], with the reason in the provider's held reply and whether
+    /// the provider can let the call go for a message.
+    pub fn hold_tool_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        reply: Option<(&str, bool)>,
+    ) -> Result<bool, Error> {
+        let now = crate::now().0;
+        self.write_calls(session_ref, |tx| {
+            let reply = match reply {
+                Some((reason, releasable)) => Some(store::tool_call_records::HeldReply {
+                    reason: reason.to_owned(),
+                    at_ms: self.now(),
+                    run_id: self.admitted_run_in(tx)?.map(|run| run.run_id),
+                    releasable,
+                }),
+                None => None,
+            };
+            tx.tool_call_held(key, incarnation, dispatches, reply.as_ref(), now)
         })
+        .inspect(|_| {
+            self.holds
+                .send_modify(|holds| *holds = holds.wrapping_add(1))
+        })
+    }
+
+    /// Whether call `key` is held by a provider that can let it go for a message.
+    pub(crate) fn held_call_is_releasable(&self, session_ref: &str, key: &str) -> bool {
+        self.store
+            .read(session_ref, |tx| tx.held_calls())
+            .is_ok_and(|held| {
+                held.iter()
+                    .any(|row| row.releasable && row.call.call_key() == key)
+            })
+    }
+
+    /// Whether call `key` waits for its provider's late result, or for what became of it in
+    /// a daemon upgrade. An unreadable store says no.
+    pub(crate) fn call_is_held(&self, session_ref: &str, key: &str) -> bool {
+        self.daemon_upgrade.holds(session_ref, key)
+            || self
+                .tool_call_record(session_ref, key)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.state == store::tool_call_records::CallState::Held)
     }
 
     /// Record call `key`'s outcome and take its stored late results, in one transaction
@@ -624,7 +672,7 @@ impl Runner {
         answer: CallAnswer<'_>,
         publishing_shutdown_result: bool,
     ) -> Result<bool, Error> {
-        self.store.write(session_ref, |tx| {
+        self.write_calls(session_ref, |tx| {
             // A lost route alone doesn't prove the host can store the unknown result.
             // Only publish it during the accepting drain's result window, while the
             // host can still record it. Otherwise leave the call unanswered for shutdown
@@ -712,7 +760,7 @@ impl Runner {
         answer: &Value,
         outcome: CallAnswer<'_>,
     ) -> Result<bool, Error> {
-        self.store.write(session_ref, |tx| {
+        self.write_calls(session_ref, |tx| {
             let now = crate::now().0;
             if !tx.record_withdrawal(key, incarnation, dispatches, answer, now)? {
                 return Ok(false);
@@ -778,7 +826,7 @@ impl Runner {
         incarnation: &str,
         dispatches: u64,
     ) -> Result<bool, Error> {
-        self.store.write(session_ref, |tx| {
+        self.write_calls(session_ref, |tx| {
             // An accepted withdrawal is still reachable after restart and must stay open.
             if tx
                 .tool_call_record(key)?
@@ -1194,7 +1242,7 @@ mod tests {
         store
             .write("s", |tx| {
                 assert!(tx.record_tool_call(&record("m/held", "held"), 1)?);
-                assert!(tx.tool_call_held("m/held", "run-1", 1, 2)?);
+                assert!(tx.tool_call_held("m/held", "run-1", 1, None, 2)?);
                 assert!(
                     !tx.tool_call_unknown("m/held", "run-2", 1, 3)?,
                     "another instance's sending"

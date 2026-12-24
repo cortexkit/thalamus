@@ -165,7 +165,7 @@ export type Surface = {
   ride_plan?: RidePlan;
   // `limits.max_output_tokens` is the run's output cap (`Endpoint::step_limits`), and
   // `output_exact` says routing resolved it, so the request asks for exactly that.
-  limits?: { max_output_tokens?: number | null; output_exact?: boolean; final_step?: boolean };
+  limits?: { max_output_tokens?: number | null; output_exact?: boolean; final_step?: boolean; temperature?: number };
   turn_notes?: TurnNote[];
   plan_notes?: PlanNote[];
   // A fork's model request (`runner::fork`): which request of the head it is based on.
@@ -238,7 +238,8 @@ export type ToolOutcome =
 // `rides`, on a settled call's answer, lists the sends the module delivered with this
 // call's result, as a plan lists them on the call's tool part: the request that carries
 // the result appends each one's text to it, whether or not that request asks.
-export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome; step_asks?: string; rides?: Ride[]; run_over?: true };
+// `held` beside `pending`: the call's provider holds it and answers when it can.
+export type ToolReply = { pending?: boolean; held?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome; step_asks?: string; rides?: Ride[]; run_over?: true };
 
 // One live session of a project folder, as `/oc2/registrations` answers it: its plan tools
 // as `/oc2/surface` gives them, and the names its gate lets through.

@@ -2695,6 +2695,7 @@ impl Host for PiHeadHost {
         launch: Option<&Launch>,
     ) -> crate::runner::host::RunLimitSupport {
         crate::runner::host::RunLimitSupport {
+            temperature: true,
             no_tools: match launch {
                 Some(launch) => launch.private_host_paths.is_some(),
                 // The shape of a first send doesn't change when the supervisor is

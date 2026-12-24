@@ -1,6 +1,6 @@
 //! What the person or module that started a session allows its model (llm-runner contract
 //! 9.3.1), in each request the agent sends: a session started without tools is offered none,
-//! and a reply is no longer than asked for.
+//! and a reply is no longer than asked for. A run's temperature goes in here too.
 
 use serde_json::Value;
 
@@ -56,6 +56,16 @@ pub(super) fn set_output_limit(body: &mut Value, limit: u64) {
     body["generationConfig"][LIMIT] = limit.into();
 }
 
+/// Whether `body` lets its model think before it answers.
+pub(super) fn thinks(body: &Value) -> bool {
+    let thinking = &body["generationConfig"]["thinkingConfig"];
+    thinking.is_object() && thinking["thinkingBudget"] != 0
+}
+
+pub(super) fn set_temperature(body: &mut Value, temperature: f64) {
+    body["generationConfig"]["temperature"] = temperature.into();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +96,19 @@ mod tests {
             json!([{"functionDeclarations": [{"name": "mcp_thalamus_submit_result"}]}])
         );
         assert_eq!(submit["toolConfig"], request()["toolConfig"]);
+    }
+
+    #[test]
+    fn only_a_request_with_room_to_think_thinks() {
+        for (config, expected) in [
+            (json!({}), false),
+            (json!({"thinkingConfig": {"thinkingBudget": 0}}), false),
+            (json!({"thinkingConfig": {"thinkingBudget": 1024}}), true),
+            (json!({"thinkingConfig": {"thinkingLevel": "HIGH"}}), true),
+        ] {
+            let body = json!({ "generationConfig": config });
+            assert_eq!(thinks(&body), expected, "{body}");
+        }
     }
 
     #[test]

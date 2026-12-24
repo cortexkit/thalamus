@@ -1404,6 +1404,7 @@ fn person_run(
         route_decision_id: None,
         requested_tier: Default::default(),
         applied_tier: Default::default(),
+        temperature: None,
         routed_limits: None,
         model: None,
         effort_change_cache,

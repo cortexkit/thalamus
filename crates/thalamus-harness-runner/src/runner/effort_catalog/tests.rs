@@ -15,7 +15,9 @@ fn expected_prefixes() -> Value {
         IMAGE_EDGE,
         REQUEST_BYTES,
         IMAGE_BYTES,
-        IMAGE_FORMATS
+        IMAGE_FORMATS,
+        "capability.temperature",
+        "limit.temperature_"
     ])
 }
 
@@ -694,4 +696,49 @@ async fn effort_change_fact_survives_resuming_a_run_on_a_new_runner() {
         1,
         "resuming never reads Fusiform again"
     );
+}
+
+/// What the catalog says of the run's model is fixed when the run starts, and moves the
+/// temperature its send asked for into the model's range.
+#[tokio::test]
+async fn a_runs_temperature_goes_out_in_its_models_range() {
+    for (facts, sent) in [
+        (
+            json!({"capability.temperature": true, "limit.temperature_min": 0,
+            "limit.temperature_max": 1}),
+            json!(1.0),
+        ),
+        (
+            json!({"capability.temperature": true, "limit.temperature_min": 0,
+            "limit.temperature_max": 2}),
+            json!(1.6),
+        ),
+        (json!({"capability.temperature": false}), Value::Null),
+        (json!({}), json!(1.0)),
+    ] {
+        let f = stand_in::fixture();
+        let fusiform = Arc::new(Fusiform::default());
+        *fusiform.media.lock().unwrap() = facts.as_object().unwrap().clone();
+        f.runner.set_effort_catalog(Catalog::new(fusiform.clone()));
+        let owner = stand_in::owner();
+        let reference = owner.session_ref().unwrap();
+        let send = json!({"prompt": "hello", "send_id": "first",
+            "generation": {"temperature": 1.6},
+            "model": {"provider": "anthropic", "model": "claude-opus-5-5"}});
+        f.call(&owner, "session.send", send).await.unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        // A later catalog doesn't reach a run that has started.
+        *fusiform.media.lock().unwrap() = Default::default();
+        fusiform.version.fetch_add(1, Ordering::SeqCst);
+        let limits = f.runner.step_limits(&reference).unwrap();
+        assert_eq!(
+            limits.get("temperature").unwrap_or(&Value::Null),
+            &sent,
+            "{facts}"
+        );
+        let run = f.runner.active_run_id(&reference).unwrap();
+        let own = f.runner.run_temperature(&reference, &run).unwrap();
+        assert_eq!(json!(own), sent, "{facts}");
+    }
 }

@@ -83,6 +83,7 @@ struct ModelFacts {
     effort_change_cache: bool,
     preserved_reasoning: Option<bool>,
     media: MediaFacts,
+    temperature: super::temperature::Range,
 }
 
 #[derive(Clone)]
@@ -94,6 +95,13 @@ enum ModelRead {
 impl ModelRead {
     fn effort(&self) -> bool {
         matches!(self, Self::Answered(facts) if facts.effort_change_cache)
+    }
+
+    fn temperature(&self) -> super::temperature::Range {
+        match self {
+            Self::Answered(facts) => facts.temperature,
+            Self::Unanswered { .. } => Default::default(),
+        }
     }
 
     fn reasoning(&self) -> Option<bool> {
@@ -577,7 +585,8 @@ impl Catalog {
                 "catalog.get",
                 json!({
                     "provider_id": provider, "model_id": model,
-                    "fact_prefixes": &[FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS][..],
+                    "fact_prefixes": &[FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS,
+                        super::temperature::SUPPORTED, super::temperature::BOUNDS][..],
                 }),
             )
             .await
@@ -600,6 +609,7 @@ impl Catalog {
             effort_change_cache: fact(FACT) == Some(true),
             preserved_reasoning: fact(PRESERVED_REASONING),
             media: MediaFacts::from_catalog(facts),
+            temperature: super::temperature::Range::from_catalog(facts),
         };
         let mut state = self.state();
         if !self.read_under(&mut state, reply.trust_id.as_deref()) {
@@ -970,6 +980,9 @@ impl Runner {
             if current.effort_change_cache.is_none() || current.catalog != period {
                 current.catalog = period.clone();
                 current.effort_change_cache = Some(read.as_ref().is_some_and(ModelRead::effort));
+                if let (Some(temperature), Some(read)) = (&mut current.temperature, &read) {
+                    temperature.range = Some(read.temperature());
+                }
                 tx.put_run(&current.run_id, &current)?;
             }
             if let (Some((provider, model)), Some(read), Some(mut latest)) =

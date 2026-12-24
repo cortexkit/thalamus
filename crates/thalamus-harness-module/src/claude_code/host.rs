@@ -3107,6 +3107,13 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             .map_err(|refusal| refusal.message)
     }
 
+    fn run_temperature(&self, session_ref: &str, run_id: &str) -> Result<Option<f64>, String> {
+        self.runner()
+            .ok_or_else(|| "the runner isn't attached".to_owned())?
+            .run_temperature(session_ref, run_id)
+            .map_err(|refusal| refusal.message)
+    }
+
     async fn render_plan(
         &self,
         session_ref: &str,
@@ -4290,6 +4297,7 @@ impl Host for ClaudeCodeHost {
     /// request after it ([`RunSteps`]).
     fn run_limit_support(&self) -> crate::runner::host::RunLimitSupport {
         crate::runner::host::RunLimitSupport {
+            temperature: true,
             no_tools: true,
             max_output_tokens: true,
             max_steps: true,

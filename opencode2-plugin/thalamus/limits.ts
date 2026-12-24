@@ -29,3 +29,10 @@ export function withOutputCap(options: Options, runCap: unknown, exact = false):
     cap === undefined ? own ?? DEFAULT_MAX_OUTPUT_TOKENS : exact || own === undefined ? cap : Math.min(own, cap);
   return bound === options?.maxTokens ? options : { ...options, maxTokens: bound };
 }
+
+// The request's options with the run's temperature (runner contract §9.3.1), which the module
+// names only when the run's send asked for one and its model takes one. Every other request
+// keeps the options it had.
+export function withTemperature(options: Options, temperature: unknown): Options {
+  return typeof temperature === "number" && Number.isFinite(temperature) ? { ...options, temperature } : options;
+}

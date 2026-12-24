@@ -189,6 +189,11 @@ pub trait Compaction: Send + Sync {
         Ok(None)
     }
 
+    /// See [`super::Render::temperature`].
+    async fn temperature(&self, _session: &Session) -> Result<Option<f64>, String> {
+        Ok(None)
+    }
+
     /// The only tools a model request of the session may offer, by their names in the plan,
     /// when the session was started without tools (`tools: []`): none, or the one a run hands
     /// in its structured output with. `None` for any other session.

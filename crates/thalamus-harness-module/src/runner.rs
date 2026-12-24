@@ -70,6 +70,8 @@ pub(crate) use crate::runner_tests::runner_daemon_upgrade_tests as daemon_upgrad
 #[cfg(test)]
 pub(crate) use crate::runner_tests::runner_tests_call_yield as tests_call_yield;
 #[cfg(test)]
+pub(crate) use crate::runner_tests::runner_tests_held_calls as tests_held_calls;
+#[cfg(test)]
 mod tests_pi_head_input;
 #[cfg(test)]
 mod tests_pi_history;

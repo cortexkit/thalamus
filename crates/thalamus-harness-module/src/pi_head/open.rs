@@ -133,10 +133,14 @@ pub struct Endpoint {
     this: std::sync::Weak<Self>,
 }
 
-/// Use the same wire limits on the run's surface and its model requests. Uncapped
-/// sessions have no limits member, which tells the auth plugin to clear a held cap.
+/// Use the same wire limits on the run's surface and its model requests. A run without
+/// any has no limits member, which tells the extension to clear a held cap or temperature.
 fn answer_limits(answer: &mut Value, limits: &Value) {
-    if !limits["max_steps"].is_u64() && !limits["max_output_tokens"].is_u64() {
+    let temperature = &limits["temperature"];
+    if !limits["max_steps"].is_u64()
+        && !limits["max_output_tokens"].is_u64()
+        && !temperature.is_number()
+    {
         return;
     }
     answer["limits"] = json!({
@@ -145,6 +149,9 @@ fn answer_limits(answer: &mut Value, limits: &Value) {
     });
     if limits["output_exact"] == true {
         answer["limits"]["output_exact"] = json!(true);
+    }
+    if temperature.is_number() {
+        answer["limits"]["temperature"] = temperature.clone();
     }
 }
 

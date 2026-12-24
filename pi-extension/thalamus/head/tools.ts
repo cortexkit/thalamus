@@ -271,11 +271,13 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
             const remainingMs = () => until + (current.connection.outageMs() - away) - now();
             let reply = await current.connection.tool({ ...ids, tool: tool.name, args: params ?? {} },
               TOOL_REQUEST_MS);
-            // The call still runs in the module (a provider may hold it until a person
-            // consents): ask again until it settles or its own limit passes.
+            // The call still runs in the module: ask again until it settles or its own limit
+            // passes. One that its provider holds (until a person consents, say) has no limit.
+            let held = false;
             while (reply?.pending === true) {
               if (signal?.aborted) throw new Error("cancelled");
-              const remaining = remainingMs();
+              held ||= reply.held === true;
+              const remaining = held ? Infinity : remainingMs();
               if (remaining <= 0) {
                 cancel();
                 if (key !== undefined) return piResult(TOOL_OUTCOME_UNKNOWN);

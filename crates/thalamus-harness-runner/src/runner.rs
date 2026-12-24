@@ -64,6 +64,7 @@ mod host_wait;
 pub mod io_phase;
 mod lifecycle;
 pub mod lineage;
+mod live_waits;
 pub mod media;
 pub mod media_limits;
 pub mod move_hosts;
@@ -133,6 +134,7 @@ pub mod steps;
 mod stop_all;
 pub mod store;
 mod tag_read;
+mod temperature;
 pub use store::session_parts::Shared;
 mod block_order;
 #[cfg(any(test, feature = "test-seams"))]
@@ -176,6 +178,8 @@ mod tests_fill_reading;
 #[cfg(test)]
 mod tests_head_tools;
 #[cfg(test)]
+mod tests_live_waits;
+#[cfg(test)]
 mod tests_message_marks;
 #[cfg(test)]
 mod tests_notices;
@@ -191,6 +195,8 @@ mod tests_result_cut;
 mod tests_steer_before_start;
 #[cfg(test)]
 mod tests_tag_read;
+#[cfg(test)]
+mod tests_temperature;
 #[cfg(test)]
 mod tests_turn_end_word;
 #[cfg(all(test, feature = "test-support"))]
@@ -418,6 +424,9 @@ pub const GROUPS_PI: &[&str] = &[
     // the routing handle, which lowers the request's `max_tokens` before signing.
     groups::MAX_STEPS,
     groups::MAX_OUTPUT_TOKENS,
+    // `generation.temperature` holds for the run of the send that names it
+    // (`runner::temperature`).
+    groups::TEMPERATURE,
     // A session its first send starts with `tools: []` is offered an empty surface, on
     // every run and across plan changes: the extension switches every tool off and stops a
     // request that would declare one (`head/tools.ts`). A listed head is started by its
@@ -437,6 +446,10 @@ pub const GROUPS_PI: &[&str] = &[
     groups::MEDIA_REFS,
     groups::SEND_STATUS,
     groups::RUN_STATUS,
+    // What a run waits for, calls that providers hold included, reads the same on
+    // `run.status`, `session.head` and the stream (`runner::live_waits`).
+    groups::RUN_AWAITS,
+    groups::HELD_CALLS,
     groups::RUN_OPS,
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
@@ -547,6 +560,9 @@ pub const GROUPS_PI: &[&str] = &[
     // An urgent message (`yield: true` from a sender entry the scope owner's plan
     // marks `yields`) hands them back the same way, with reason `urgent_notice`.
     groups::NOTICE_YIELD,
+    // Either message also lets go a call that its provider holds, for example until a person
+    // approves it (`native_tools::held_release`).
+    groups::HELD_RELEASE,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -714,6 +730,10 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::RETRACT_OWN_SEND,
     groups::SEND_STATUS,
     groups::RUN_STATUS,
+    // What a run waits for, calls that providers hold included, reads the same on
+    // `run.status`, `session.head` and the stream (`runner::live_waits`).
+    groups::RUN_AWAITS,
+    groups::HELD_CALLS,
     groups::RUN_OPS,
     groups::RUN_USAGE,
     groups::SESSION_USAGE,
@@ -782,6 +802,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // past the limit and doesn't run the last allowed step's tool calls.
     groups::MAX_STEPS,
     groups::MAX_OUTPUT_TOKENS,
+    // `generation.temperature` holds for the run of the send that names it
+    // (`runner::temperature`).
+    groups::TEMPERATURE,
     groups::NO_TOOLS,
     groups::TURN_DIRECTIVES,
     groups::USER_COMMANDS,
@@ -848,6 +871,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // An urgent message (`yield: true` from a sender entry the scope owner's plan
     // marks `yields`) hands them back the same way, with reason `urgent_notice`.
     groups::NOTICE_YIELD,
+    // Either message also lets go a call that its provider holds, for example until a person
+    // approves it (`native_tools::held_release`).
+    groups::HELD_RELEASE,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -934,6 +960,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::SEND_IDS,
     groups::CALL_YIELD,
     groups::NOTICE_YIELD,
+    // Either message also lets go a call that its provider holds, for example until a person
+    // approves it (`native_tools::held_release`).
+    groups::HELD_RELEASE,
     groups::STRUCTURED_OUTPUT,
     groups::SUBMIT_STREAMED_SIBLINGS,
     groups::PLANS,
@@ -942,6 +971,10 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::STEER,
     groups::SEND_STATUS,
     groups::RUN_STATUS,
+    // What a run waits for, calls that providers hold included, reads the same on
+    // `run.status`, `session.head` and the stream (`runner::live_waits`).
+    groups::RUN_AWAITS,
+    groups::HELD_CALLS,
     groups::RUN_OPS,
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
@@ -1059,6 +1092,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // plan's text like any other.
     groups::MAX_STEPS,
     groups::MAX_OUTPUT_TOKENS,
+    // `generation.temperature` holds for the run of the send that names it
+    // (`runner::temperature`).
+    groups::TEMPERATURE,
     groups::NO_TOOLS,
     groups::SYSTEM_TEXT_DEFAULT,
     // `session.stop_all` ends the running turn as an immediate Stop does: Claude Code's
@@ -1162,6 +1198,10 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     groups::STEER,
     groups::SEND_STATUS,
     groups::RUN_STATUS,
+    // What a run waits for, calls that providers hold included, reads the same on
+    // `run.status`, `session.head` and the stream (`runner::live_waits`).
+    groups::RUN_AWAITS,
+    groups::HELD_CALLS,
     groups::RUN_OPS,
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
@@ -1233,6 +1273,9 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // result, as it does for Claude Code, and the late result comes as a notice.
     groups::CALL_YIELD,
     groups::NOTICE_YIELD,
+    // Either message also lets go a call that its provider holds, for example until a person
+    // approves it (`native_tools::held_release`).
+    groups::HELD_RELEASE,
     groups::CLIENT_MESSAGE_ID,
     // The shared runner serves these on every host; each is proven on the real agent
     // (`antigravity::host::tests_real::parity`).
@@ -1274,6 +1317,9 @@ pub const GROUPS_ANTIGRAVITY: &[&str] = &[
     // the agent as one that ended normally, since the agent throws away any other; the run
     // says `finish: "length"` from Google's reason (`antigravity::gateway::stream`).
     groups::MAX_OUTPUT_TOKENS,
+    // `generation.temperature` holds for the run of the send that names it
+    // (`runner::temperature`).
+    groups::TEMPERATURE,
     // The agent declares three tools of its own in every request. The gateway takes them out
     // of every request of a session started with `tools: []`, its tool server lists none to
     // the agent, and a call the model makes anyway is refused unrun. A run that asks for
@@ -2264,6 +2310,9 @@ pub struct SendRecord {
     /// An explicit tier. An absent request stays unresolved until a waiting send lands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_tier: Option<service_tier::ServiceTier>,
+    /// The temperature that the run this send starts gets (`generation.temperature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
     /// The agent the daemon attributed this send to, even if it starts a run later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -2428,6 +2477,9 @@ pub struct RunRecord {
     /// means routing chose no upgrade, rather than that it has not answered yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_tier: Option<service_tier::ServiceTier>,
+    /// The temperature that the run's send asked for ([`temperature`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<temperature::Temperature>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed_limits: Option<run_params::RoutedLimits>,
     /// The run's model, fixed at admission on a `head_selection` harness or recorded
@@ -2538,6 +2590,8 @@ pub struct Runner {
     #[cfg(any(test, feature = "test-seams"))]
     thinking_for_test: Mutex<Option<bool>>,
     run_waits: Mutex<host_retry::RunWaits>,
+    /// Changes whenever a provider holds a call of any session.
+    pub(crate) holds: tokio::sync::watch::Sender<u64>,
     /// The reason given for each session's newest recorded step refusal, with the run and
     /// code it was recorded under ([`Runner::step_refusal_why`]). Memory only: the stored
     /// refusal keeps its code, and a run that ends on it after a restart reads without it.
@@ -3005,6 +3059,7 @@ impl Runner {
             #[cfg(any(test, feature = "test-seams"))]
             thinking_for_test: Mutex::new(None),
             run_waits: Mutex::new(BTreeMap::new()),
+            holds: Default::default(),
             step_refusal_whys: Mutex::new(BTreeMap::new()),
             reattach_evidence: Default::default(),
             restart_display_gaps,
@@ -4069,6 +4124,7 @@ impl Runner {
                         no_tools: a.no_tools && b.no_tools,
                         max_output_tokens: a.max_output_tokens && b.max_output_tokens,
                         max_steps: a.max_steps && b.max_steps,
+                        temperature: a.temperature && b.temperature,
                     })
                     .unwrap_or_default();
                 let mut contract = describe_contract(limits);

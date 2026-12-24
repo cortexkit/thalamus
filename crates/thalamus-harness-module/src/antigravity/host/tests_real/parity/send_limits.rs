@@ -278,6 +278,39 @@ async fn real_antigravity_no_reply_may_be_longer_than_the_send_allows() {
     module.stop().await;
 }
 
+/// A send's temperature is in each request of its own run, and in none of the next run's nor in
+/// the agent's own request for a title.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs offline Linux, a pinned Antigravity in THALAMUS_ANTIGRAVITY_BIN, module image and python3"]
+async fn real_antigravity_a_sends_temperature_reaches_its_own_run_only() {
+    let temperatures = |requests: &[Value]| -> Vec<Value> {
+        requests
+            .iter()
+            .map(|request| request["generationConfig"]["temperature"].clone())
+            .collect()
+    };
+    let rig = Rig::new();
+    let module = rig.start().await;
+    let owner = rig.binding();
+    let warm = json!({"generation": {"temperature": 0.2}});
+    completed(&module, &owner, opening("warm", PROMPT, warm)).await;
+    let own = turns_from(&rig, 0);
+    assert_eq!(temperatures(&own), [0.2, 0.2]);
+    let from = rig.requests().len();
+    completed(
+        &module,
+        &owner,
+        json!({"send_id": "next", "prompt": "Go on."}),
+    )
+    .await;
+    let next = turns_from(&rig, from);
+    assert_eq!(next.len(), 1);
+    assert!(temperatures(&next).iter().all(|value| *value != 0.2));
+    let titles: Vec<_> = rig.requests().into_iter().filter(is_title).collect();
+    assert!(temperatures(&titles).iter().all(|value| *value != 0.2));
+    module.stop().await;
+}
+
 /// Google ends a reply at its output limit after its first words. The agent alone would throw
 /// it away and ask again; the gateway tells it that the reply ended, so the words stay: live,
 /// in every read, in the next request and after a restart. The run is `completed` and says

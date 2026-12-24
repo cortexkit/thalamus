@@ -267,7 +267,7 @@ pub(super) fn waiting_for_a_result(
     describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
     boundary: Boundary,
     now: u64,
-    running_tier: Option<super::service_tier::ServiceTier>,
+    running: Option<super::temperature::Terms>,
 ) -> Vec<(usize, Mode)> {
     sends
         .iter()
@@ -277,8 +277,7 @@ pub(super) fn waiting_for_a_result(
                 && send.state == SendState::Accepted
                 && send.delivery.is_empty()
                 && send.prompt.is_some()
-                && running_tier
-                    .is_none_or(|tier| super::service_tier::may_join(send.requested_tier, tier))
+                && running.is_none_or(|run| run.admit(send))
         })
         .filter_map(|(index, send)| {
             let ordered = send.ordered.as_ref()?;
@@ -311,13 +310,13 @@ pub(super) fn waiting_for_a_result(
 impl Runner {
     // A waiting send with no explicit choice can join any run, so ordinary requests
     // need no run read just to find out whether such a send is waiting.
-    pub(super) fn waiting_join_tier(
+    pub(super) fn waiting_join_terms(
         &self,
         reference: &str,
         lineage: &str,
         sends: &[SendRecord],
-    ) -> Result<Option<super::service_tier::ServiceTier>, Error> {
-        if sends.iter().all(|send| send.requested_tier.is_none()) {
+    ) -> Result<Option<super::temperature::Terms>, Error> {
+        if !sends.iter().any(super::temperature::Terms::named_by) {
             return Ok(None);
         }
         let runs: Vec<super::read::RunMeta> = self.store.read(reference, |tx| tx.live_runs())?;
@@ -329,7 +328,7 @@ impl Runner {
                     runs.iter()
                         .find(|run| run.lineage == lineage && run.state == "pending")
                 })
-                .map_or_else(Default::default, |run| run.requested_tier),
+                .map_or_else(Default::default, super::temperature::Terms::of),
         ))
     }
 
@@ -351,13 +350,13 @@ impl Runner {
         };
         let describe = self.delivery_describe(&harness);
         let now = self.now();
-        let tier = self.waiting_join_tier(session_ref, &lineage, &sends)?;
+        let running = self.waiting_join_terms(session_ref, &lineage, &sends)?;
         Ok(sends.iter().any(|send| {
             send.lineage == lineage
                 && send.state == SendState::Accepted
                 && send.delivery.is_empty()
                 && send.prompt.is_some()
-                && tier.is_none_or(|tier| super::service_tier::may_join(send.requested_tier, tier))
+                && running.is_none_or(|run| run.admit(send))
                 && send.ordered.as_ref().is_some_and(|ordered| {
                     !ordered.withdraw_requested
                         && !ordered.expires_at_ms.is_some_and(|at| now >= at)
@@ -389,9 +388,9 @@ impl Runner {
             .with_run_in_progress();
         let describe = self.delivery_describe(&harness);
         let now = self.now();
-        let tier = self.waiting_join_tier(session_ref, &lineage, &sends)?;
+        let running = self.waiting_join_terms(session_ref, &lineage, &sends)?;
         Ok([false, true].into_iter().any(|notes| {
-            !waiting_for_a_result(&lineage, &sends, notes, &describe, boundary, now, tier)
+            !waiting_for_a_result(&lineage, &sends, notes, &describe, boundary, now, running)
                 .is_empty()
         }))
     }
@@ -775,7 +774,7 @@ impl Runner {
         let describe = self.delivery_describe(&session.harness);
         // Only sends still waiting can land.
         let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
-        let tier = self.waiting_join_tier(session_ref, &session.lineage, &sends)?;
+        let running = self.waiting_join_terms(session_ref, &session.lineage, &sends)?;
         let waiting = waiting_for_a_result(
             &session.lineage,
             &sends,
@@ -783,7 +782,7 @@ impl Runner {
             &describe,
             boundary,
             now,
-            tier,
+            running,
         );
         if waiting.is_empty() {
             return Ok(false);
@@ -861,10 +860,8 @@ impl Runner {
         let mut landed = Vec::new();
         for (index, mode) in waiting {
             let mut send = sends[index].clone();
-            if !super::service_tier::may_join(
-                send.requested_tier,
-                carrying.map_or_else(Default::default, |run| run.requested_tier),
-            ) {
+            let running = carrying.map_or_else(Default::default, super::temperature::Terms::of);
+            if !running.admit(&send) {
                 continue;
             }
             let Some(ordered) = send.ordered.as_mut() else {

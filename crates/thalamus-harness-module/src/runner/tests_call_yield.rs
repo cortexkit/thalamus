@@ -1623,7 +1623,7 @@ async fn pi_head_with_person_plan() -> (
 
 /// A real Pi head, adopted by core, whose plan core then changes to `change` of the plan it
 /// was adopted with, to apply from the next run.
-async fn pi_head_with_plan(
+pub(crate) async fn pi_head_with_plan(
     change: impl FnOnce(Value) -> Value,
 ) -> (
     crate::pi_head::open::tests::Fixture,

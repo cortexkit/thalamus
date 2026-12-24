@@ -3,6 +3,7 @@ use crate::runner::test_providers::{attach_to_runner, Mc};
 use crate::runner::tests_call_yield::{
     asked_to_hand_back, bash_call_key, finish, waiting_bash, with_urgent_owner, yielding,
 };
+use crate::runner::tests_held_calls::{self, Ends};
 
 /// Record the actual reply or event body parsed by the referring module.
 pub(super) fn sample(name: &str, body: &Value) {
@@ -301,6 +302,56 @@ async fn yield_waiting_call(urgent: bool) {
     assert_eq!(notice["notice"], true, "{notice}");
     sample(&format!("{label}-late-read"), &page);
     gate.add_permits(1);
+}
+
+async fn held_call(ends: Ends) {
+    require_test_support();
+    let label = "cc-held-call";
+    let rig = Rig::start_with(label, None, &json!({"cc-held-tool": [
+        {"text": "Asking for the tool.", "tools": [{"name": "mcp__thalamus__bash", "input": {"command": "true"}}]},
+        {"text": "The tool answered."}
+    ]})).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding(label);
+    tests_held_calls::hold_bash(&rig.provider);
+    let plan = crate::runner::tests_opencode2_real::plan(&["aft", "prefrontal-core"]);
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-held-tool]] use the tool", "send_id": "start",
+                "model": model(), "plan": ends.plan(plan, "prefrontal-core")}),
+        )
+        .await;
+    let key =
+        tests_held_calls::until_held(&rig.provider, run.as_str().unwrap(), |method, params| {
+            rig.call(&binding, method, params)
+        })
+        .await;
+    if let Some((module, send)) = ends.message("prefrontal-core") {
+        rig.call(&as_module(&binding, module), "session.send", send)
+            .await;
+    }
+    tests_held_calls::answer(&rig.provider, &key, ends);
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    let requests: Vec<String> = rig
+        .requests()
+        .iter()
+        .map(|request| request["messages"].to_string())
+        .collect();
+    tests_held_calls::check_continued(&rig.provider, &key, &status, &requests, ends);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs --features test-support, Claude Code 2.1.330 in THALAMUS_CLAUDE_CODE_BIN and python3"]
+async fn real_claude_code_a_held_call_waits_for_its_late_answer() {
+    held_call(Ends::Answer).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs --features test-support, Claude Code 2.1.330 in THALAMUS_CLAUDE_CODE_BIN and python3"]
+async fn real_claude_code_a_message_lets_a_held_call_go() {
+    held_call(Ends::Person).await;
+    held_call(Ends::Urgent).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

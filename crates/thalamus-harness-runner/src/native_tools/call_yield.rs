@@ -59,13 +59,38 @@ pub(super) enum Ask {
 /// Listed calls by runner and session, each by call key. A process may run several
 /// runners (tests do), each with its own provider, so the provider's address is part of
 /// the key, as a feed's ledger is for [`late_feed`].
-type SessionKey = (usize, String);
+pub(super) type SessionKey = (usize, String);
 
 #[derive(Default)]
-struct Registry {
+pub(super) struct Registry {
     calls: HashMap<SessionKey, HashMap<String, Arc<Waiting>>>,
+    /// Calls their providers hold ([`held_release`]).
+    pub(super) held: HashMap<SessionKey, HashMap<String, Arc<held_release::HeldCall>>>,
+    /// Held calls whose provider was asked to let them go since this module started. The
+    /// key stays after the call has ended, so that a wait for it which starts anew, after
+    /// a daemon upgrade say, asks no second time.
+    released: HashSet<(SessionKey, String)>,
     /// Person steers by delivery id.
     steers: HashMap<SessionKey, HashMap<String, PersonSteer>>,
+}
+
+impl Registry {
+    /// Whether a person's steer still waits to reach the session's run.
+    pub(super) fn person_waits(&self, key: &SessionKey) -> bool {
+        self.steers
+            .get(key)
+            .is_some_and(|steers| steers.values().any(|steer| steer.pending))
+    }
+
+    /// Whether the held call `call` may be asked for now: no message has asked for it yet.
+    pub(super) fn claim_release(&mut self, key: &SessionKey, call: &str) -> bool {
+        self.released.insert((key.clone(), call.to_owned()))
+    }
+
+    /// The provider never got the request: the next message may ask.
+    pub(super) fn unclaim_release(&mut self, key: &SessionKey, call: &str) {
+        self.released.remove(&(key.clone(), call.to_owned()));
+    }
 }
 
 struct PersonSteer {
@@ -73,7 +98,7 @@ struct PersonSteer {
     pending: bool,
 }
 
-fn registry() -> std::sync::MutexGuard<'static, Registry> {
+pub(super) fn registry() -> std::sync::MutexGuard<'static, Registry> {
     static CALLS: std::sync::OnceLock<std::sync::Mutex<Registry>> = std::sync::OnceLock::new();
     CALLS
         .get_or_init(Default::default)
@@ -81,7 +106,7 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
         .unwrap_or_else(|p| p.into_inner())
 }
 
-fn provider_key(provider: &Arc<dyn Provider>) -> usize {
+pub(super) fn provider_key(provider: &Arc<dyn Provider>) -> usize {
     Arc::as_ptr(provider) as *const () as usize
 }
 
@@ -186,9 +211,7 @@ pub(super) fn list(
             .or_default()
             .insert(call_key.to_owned(), call.clone());
         registry
-            .steers
-            .get(&key)
-            .is_some_and(|steers| steers.values().any(|steer| steer.pending))
+            .person_waits(&key)
             .then(|| claim(std::iter::once(&call)))
     };
     if let Some(asks) = asks {
@@ -286,25 +309,39 @@ fn message_hand_back(
     ready: Option<&str>,
 ) -> tokio::task::JoinHandle<()> {
     let key = (provider_key(provider), session.to_owned());
-    let calls = {
+    let (calls, held) = {
         let mut registry = registry();
         if let Some(steer) = ready.and_then(|id| registry.steers.get_mut(&key)?.get_mut(id)) {
             steer.pending = true;
         }
-        claim(
+        let calls = claim(
             registry
                 .calls
                 .get(&key)
                 .into_iter()
                 .flat_map(|calls| calls.values()),
-        )
+        );
+        // Only a message lets a held call go. A restart asks running calls alone.
+        let held = if matches!(reason, PERSON_MESSAGE | URGENT_NOTICE) {
+            held_release::claim_held(&mut registry, &key)
+        } else {
+            Vec::new()
+        };
+        (calls, held)
     };
-    tracing::info!(target: "native_tools", session, reason, waiting = calls.len(),
+    tracing::info!(target: "native_tools", session, reason, waiting = calls.len(), held = held.len(),
         "a message could hand back waiting calls");
     let provider = provider.clone();
     let session = session.to_owned();
     tokio::spawn(async move {
-        ask_waiting(&provider, calls, Some(&session), reason, None, false).await;
+        let releases = held
+            .into_iter()
+            .map(|call| held_release::release(key.clone(), call, reason));
+        futures_util::future::join(
+            ask_waiting(&provider, calls, Some(&session), reason, None, false),
+            futures_util::future::join_all(releases),
+        )
+        .await;
     })
 }
 
@@ -461,7 +498,11 @@ async fn ask(
         .await
         .ok()?
         .ok()?;
-    // The answer is the reply's body; a relay may wrap it in `result`.
+    read_answer(answer)
+}
+
+/// The answer is the reply's body; a relay may wrap it in `result`.
+pub(super) fn read_answer(answer: Value) -> Option<YieldAnswer> {
     let answer = match answer.get("answer") {
         Some(_) => answer,
         None => answer.get("result").cloned().unwrap_or(answer),

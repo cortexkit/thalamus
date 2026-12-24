@@ -78,6 +78,12 @@ pub trait Render: Send + Sync {
         Ok(None)
     }
 
+    /// The temperature of the replies to the session's run, if its send asked for one and the
+    /// model takes one.
+    async fn temperature(&self, _session: &Session) -> Result<Option<f64>, String> {
+        Ok(None)
+    }
+
     /// What a restart left behind in the session, by the ids of its triggers: the prompts
     /// that made the agent go on with a cut turn, which no request may carry.
     async fn left_out(

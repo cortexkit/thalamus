@@ -1,0 +1,12 @@
+{
+  "event": {
+    "awaits": {
+      "party": "runner",
+      "reason": "tool_held",
+      "since_ms": 1000000
+    },
+    "type": "run_status"
+  },
+  "kind": "display",
+  "seq": 2
+}

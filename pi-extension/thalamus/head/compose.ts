@@ -13,6 +13,7 @@ import type { Recorder } from "./record.ts";
 import { createKeptRequests, modelRoute, registerForks } from "./forks.ts";
 import type { MediaLimits } from "./media.ts";
 import { capPayload } from "./output-cap.ts";
+import { temperaturePayload } from "./temperature.ts";
 import { copyCachePolicy, installRouting, validCachePolicy, validOutputCap, validTurnNotes } from "./routing.ts";
 import { clearChosenTier, tierPayload } from "./service-tier.ts";
 import { createStep, loadPiHelpers, renderRestored } from "./step.ts";
@@ -108,12 +109,17 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // whose cap routing resolved (`output_exact`): their requests ask for exactly the cap.
   const outputCaps = new Map<string, number>();
   const exactCaps = new Set<string>();
+  // Each session's run temperature, from the same answers. Most runs have none.
+  const temperatures = new Map<string, number>();
   const keepLimits = (id: string, limits: unknown) => {
     const cap = validOutputCap(limits);
     if (cap === null) outputCaps.delete(id);
     else outputCaps.set(id, cap);
     if (cap !== null && (limits as { output_exact?: unknown }).output_exact === true) exactCaps.add(id);
     else exactCaps.delete(id);
+    const temperature = (limits as { temperature?: unknown } | null | undefined)?.temperature;
+    if (typeof temperature === "number" && Number.isFinite(temperature)) temperatures.set(id, temperature);
+    else temperatures.delete(id);
   };
   // Each session's media limits (head/media.ts), from the module's answer at the run's
   // start and to each request it answered in full. An answer naming none clears them.
@@ -221,7 +227,10 @@ export function registerManagedHead(pi: ExtensionAPI, {
     if (!id || !managed.session(id)) return undefined;
     const cap = outputCaps.get(id);
     const capped = cap === undefined ? undefined : capPayload(event.payload, cap, exactCaps.has(id));
-    return tierPayload(id, ctx.model, capped ?? event.payload) ?? capped;
+    const temperature = temperatures.get(id);
+    const warmed = temperature === undefined ? undefined : temperaturePayload(capped ?? event.payload, temperature);
+    const changed = warmed ?? capped;
+    return tierPayload(id, ctx.model, changed ?? event.payload) ?? changed;
   });
 
   const untrusted = createTrustCheck({ env: headOptions?.env ?? process.env });
@@ -416,6 +425,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     caches.delete(id);
     clearChosenTier(id);
     outputCaps.delete(id);
+    temperatures.delete(id);
     exactCaps.delete(id);
     mediaLimits.delete(id);
     asks.forget(id);

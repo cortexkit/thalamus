@@ -3866,6 +3866,7 @@ impl Host for Opencode2Host {
     /// The plugin enforces all three limits on each model request (`runner::run_params`).
     fn run_limit_support(&self) -> crate::runner::host::RunLimitSupport {
         crate::runner::host::RunLimitSupport {
+            temperature: true,
             no_tools: true,
             max_output_tokens: true,
             max_steps: true,

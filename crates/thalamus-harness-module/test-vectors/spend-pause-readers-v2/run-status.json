@@ -1,0 +1,10 @@
+{
+  "awaits": {"party": "runner", "reason": "spend_limit", "since_ms": 1000000},
+  "reason": "spend_limit",
+  "spend_limit": {
+    "card_id": "card-a",
+    "limit": {"limit_nanos": 80000, "period": "month", "resets_at_ms": 2000000, "scope": "overall", "spent_nanos": 80000}
+  },
+  "state": "paused",
+  "usage": {"by_model": [], "steps": 0, "unreported_steps": 0}
+}

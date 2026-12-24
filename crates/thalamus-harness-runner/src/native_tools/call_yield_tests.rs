@@ -16,6 +16,8 @@ enum Answer {
     NotYieldable,
 }
 
+#[path = "held_release_tests.rs"]
+mod held_release_tests;
 #[path = "late_bus_tests.rs"]
 mod late_bus_tests;
 
@@ -33,6 +35,7 @@ struct Yielding {
     requests: std::sync::Mutex<Vec<Value>>,
     late: std::sync::Mutex<Vec<LateEntry>>,
     interim_text: std::sync::Mutex<Option<String>>,
+    release: held_release_tests::Release,
     /// Ends a waiting call: `true` hands it back, `false` gives its ordinary result.
     end: tokio::sync::watch::Sender<Option<bool>>,
     called: tokio::sync::Notify,
@@ -48,6 +51,7 @@ impl Yielding {
             requests: Default::default(),
             late: Default::default(),
             interim_text: Default::default(),
+            release: Default::default(),
             end: tokio::sync::watch::channel(None).0,
             called: Default::default(),
         })
@@ -124,7 +128,7 @@ impl Route for YieldingRoute {
                     let text = provider.interim_text.lock().unwrap();
                     let text = text.as_deref().unwrap_or("Still waiting on the worker.");
                     json!({"content": [{"type": "text", "text": text}],
-                        "held": {"reason": "running", "yielded": true}})
+                        "held": {"reason": "running", "yielded": !provider.release.served()}})
                 } else {
                     json!({"content": [{"type": "text", "text": "The worker finished."}]})
                 })
@@ -173,13 +177,24 @@ impl Provider for YieldingProvider {
         Ok(vec!["prefrontal-core".into()])
     }
     async fn modules_providing(&self, capability: &str) -> Result<Vec<String>, Outcome> {
-        Ok(
-            if capability == cortexkit_role_tool_provider::CALL_YIELD_V1 && self.0.serves_yield {
-                vec!["prefrontal-core".into()]
-            } else {
-                Vec::new()
-            },
-        )
+        let serves = match capability {
+            cortexkit_role_tool_provider::CALL_YIELD_V1 => self.0.serves_yield,
+            cortexkit_role_tool_provider::HELD_RELEASE_V1 => self.0.release.served(),
+            _ => false,
+        };
+        Ok(if serves {
+            vec!["prefrontal-core".into()]
+        } else {
+            Vec::new()
+        })
+    }
+    async fn open_release(
+        &self,
+        module_id: &str,
+        bind: Option<&subc_protocol::BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, RouteOpenError> {
+        held_release_tests::open(&self.0, module_id, bind, scope)
     }
     async fn open(
         &self,
@@ -205,7 +220,7 @@ struct Log {
 
 #[async_trait]
 impl CallLog for Log {
-    fn held(&self) {
+    fn held(&self, _: &str, _: bool) {
         self.held.store(true, Ordering::SeqCst);
     }
     fn late(&self, _: &Intake) {}

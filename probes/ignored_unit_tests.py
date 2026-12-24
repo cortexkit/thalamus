@@ -107,6 +107,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module antigravity::host::tests_real::neighbouring_steps::real_antigravity_joins_neighbouring_moved_replies",
     "thalamus-harness-module antigravity::host::tests_real::neighbouring_steps::real_antigravity_takes_moved_words_after_a_slash",
     "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_call_yield_hands_back_a_waiting_call_for_a_persons_steer",
+    "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_a_held_call_waits_for_its_late_answer",
+    "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_a_message_lets_a_held_call_go",
+    "thalamus-harness-module antigravity::host::tests_real::parity::send_limits::real_antigravity_a_sends_temperature_reaches_its_own_run_only",
     "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_crash_neither_loses_nor_repeats_a_note",
     "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_note_rides_a_plan_tools_result",
     "thalamus-harness-module antigravity::host::tests_real::notes::real_antigravity_note_without_room_and_a_persons_words_are_messages",
@@ -759,6 +762,15 @@ LOCAL_HOST_BINARY = {
     # call with reason `urgent_notice`, whose late result then comes as a notice.
     "thalamus-harness-module runner_tests::runner_tests_call_yield::real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call",
     "thalamus-harness-module runner_tests::runner_tests_call_yield::real_pi_the_owners_urgent_message_hands_back_a_waiting_call",
+    # The same hosts: a run waits for a call that its provider holds and goes on with the
+    # late answer, or a message lets the call go.
+    "thalamus-harness-module runner_tests::runner_tests_held_calls::real_opencode2_a_held_call_waits_for_its_late_answer",
+    "thalamus-harness-module runner_tests::runner_tests_held_calls::real_opencode2_a_message_lets_a_held_call_go",
+    "thalamus-harness-module runner_tests::runner_tests_held_calls::real_pi_a_held_call_waits_for_its_late_answer",
+    "thalamus-harness-module runner_tests::runner_tests_held_calls::real_pi_a_message_lets_a_held_call_go",
+    # The same hosts: a send's temperature is in the model requests of its own run only.
+    "thalamus-harness-module runner_tests::runner_tests_temperature::real_opencode2_a_sends_temperature_reaches_its_own_run_only",
+    "thalamus-harness-module runner_tests::runner_tests_temperature::real_pi_a_sends_temperature_reaches_its_own_run_only",
     # PI_BIN (the pinned Pi) and python3: a Stop while a plan tool call is out answers within
     # seconds, rather than waiting on Pi's next model step until its deadline.
     "thalamus-harness-module runner_tests::runner_tests_call_yield::real_pi_stop_with_a_tool_call_out_ends_the_turn_promptly",
@@ -1092,6 +1104,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::parity::real_claude_code_pre_user_runs_on_first_and_later_sends",
     "thalamus-harness-module runner::tests_claude_code_real::parity::real_claude_code_send_ids_name_the_sender_key_on_opted_in_reads_and_raw_history",
     "thalamus-harness-module runner::tests_claude_code_real::parity::real_claude_code_call_yield_hands_back_a_waiting_mcp_call_for_a_persons_steer",
+    "thalamus-harness-module runner::tests_claude_code_real::parity::real_claude_code_a_held_call_waits_for_its_late_answer",
+    "thalamus-harness-module runner::tests_claude_code_real::parity::real_claude_code_a_message_lets_a_held_call_go",
+    "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_a_sends_temperature_reaches_its_own_run_only",
     "thalamus-harness-module runner::tests_claude_code_real::parity::real_claude_code_notice_yield_hands_back_a_waiting_mcp_call_for_an_urgent_notice",
     "thalamus-harness-module runner::tests_claude_code_real::parity::real_claude_code_required_refresh_relaunches_only_its_session_without_rewriting_history",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_stops_a_running_turn",

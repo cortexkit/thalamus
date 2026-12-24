@@ -2,7 +2,9 @@
 //! arrive independently. Dropping a waiting caller sends Cancel to the owner,
 //! because abandoning a local future alone would leave its command running.
 use super::*;
-use cortexkit_role_tool_provider::{CALL_YIELD_V1, HELD_REPLY_V1, TOOL_RESULT_V1_CAPABILITY};
+use cortexkit_role_tool_provider::{
+    CALL_YIELD_V1, HELD_RELEASE_V1, HELD_REPLY_V1, TOOL_RESULT_V1_CAPABILITY,
+};
 use std::{path::Path, sync::atomic::Ordering};
 use subc_client_rs::{CatalogEntry, CatalogState};
 use subc_protocol::{BindIdentity, ErrorBody, RouteTarget};
@@ -589,6 +591,14 @@ pub(super) const CUSTODY_CAPABILITIES: &[&str] = &[
     HELD_REPLY_V1,
     CALL_YIELD_V1,
     cortexkit_role_tool_provider::reply_custody::CAPABILITY,
+];
+/// A route that asks a provider to let a held call go. Ordinary call routes don't opt in, so
+/// what they declare stays as providers know it.
+pub(super) const RELEASE_CAPABILITIES: &[&str] = &[
+    TOOL_RESULT_V1_CAPABILITY,
+    HELD_REPLY_V1,
+    CALL_YIELD_V1,
+    HELD_RELEASE_V1,
 ];
 pub(super) const FORK_CAPABILITIES: &[&str] = &[TOOL_RESULT_V1_CAPABILITY];
 

@@ -10,7 +10,7 @@ async fn spend_pause_reader_samples_match_all_four_projections() {
     macro_rules! sample {
         ($file:literal) => {
             serde_json::from_str::<Value>(include_str!(concat!(
-                "../../../../../thalamus-harness-module/test-vectors/spend-pause-readers-v1/",
+                "../../../../../thalamus-harness-module/test-vectors/spend-pause-readers-v2/",
                 $file
             )))
             .unwrap()

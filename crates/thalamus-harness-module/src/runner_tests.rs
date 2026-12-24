@@ -87,6 +87,8 @@ mod runner_tests_attachments;
 pub(crate) mod runner_tests_body_reads;
 #[path = "runner/tests_call_yield.rs"]
 pub(crate) mod runner_tests_call_yield;
+#[path = "runner/tests_held_calls.rs"]
+pub(crate) mod runner_tests_held_calls;
 #[path = "runner/tests_held_withdrawn.rs"]
 mod runner_tests_held_ends_withdrawn;
 #[path = "runner/tests_held_hosts.rs"]
@@ -113,6 +115,8 @@ mod runner_tests_recovery;
 mod runner_tests_retention_tests;
 #[path = "runner/tests_sweep_cost_module.rs"]
 mod runner_tests_sweep_cost_module;
+#[path = "runner/tests_temperature.rs"]
+mod runner_tests_temperature;
 #[path = "runner/tests_turn_notes.rs"]
 mod runner_tests_turn_notes;
 #[path = "runner/tests_pi_rows.rs"]

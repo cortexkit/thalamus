@@ -575,6 +575,11 @@ pub trait GatewaySessions: Send + Sync {
         Ok(None)
     }
 
+    /// The temperature that this request's run asks for, if its model takes one.
+    fn run_temperature(&self, _session_ref: &str, _run_id: &str) -> Result<Option<f64>, String> {
+        Ok(None)
+    }
+
     /// How a forwarded request's response ended, once it has (or Claude Code stopped
     /// reading it).
     fn response_finished(&self, _session_ref: &str, _outcome: &ResponseOutcome) {}
@@ -1726,6 +1731,15 @@ async fn serve(
     let mut sending = None;
     let mut renewed = false;
     let held = state.sessions.run_catalog(&hosted.session_ref);
+    // Only the run's own requests carry its temperature. The request that is kept for a
+    // question about the chat goes without it.
+    let temperature = match media_run_id.filter(|_| causes.is_some()) {
+        Some(run_id) => state
+            .sessions
+            .run_temperature(&hosted.session_ref, run_id)
+            .map_err(|why| Refusal::plan_unavailable(&why))?,
+        None => None,
+    };
     // The accounts that refused this request at their usage limit.
     let mut refused_by = Vec::new();
     // Whether the next send starts the request, rather than repeats it on a renewed token.
@@ -1763,7 +1777,10 @@ async fn serve(
                 &chosen.lease.upstream,
                 path,
                 headers,
-                outbound.clone(),
+                match temperature {
+                    Some(temperature) => with_temperature(&outbound, temperature)?,
+                    None => outbound.clone(),
+                },
             )
             .await?
             .map(|body| body.map_err(|e| -> BoxError { e.into() }).boxed_unsync());
@@ -2091,6 +2108,13 @@ fn with_account_cap(
             .thinking_budget_lowered(&hosted.session_ref, written, sent);
     }
     Ok(Bytes::from(capped.body))
+}
+
+/// `outbound` with `temperature`, unless its model thinks before it answers.
+fn with_temperature(outbound: &Bytes, temperature: f64) -> Result<Bytes, Refusal> {
+    let set = render::set_temperature(outbound, temperature)
+        .map_err(|error| Refusal::invalid(&format!("could not set the temperature: {error:?}")))?;
+    Ok(set.map_or_else(|| outbound.clone(), Bytes::from))
 }
 
 /// The spending limits' step token for sending on `chosen`, or the refusal when they pause

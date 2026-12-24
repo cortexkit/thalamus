@@ -59,6 +59,7 @@ async fn every_role_describe_matches_the_pinned_wire_bytes() {
         no_tools: true,
         max_output_tokens: true,
         max_steps: true,
+        temperature: true,
     };
     for (name, now) in [
         ("opencode2-served", served),
@@ -201,6 +202,7 @@ fn a_describe_advertises_host_start_exactly_when_its_harness_serves_it() {
         no_tools: true,
         max_output_tokens: true,
         max_steps: true,
+        temperature: true,
     };
     for (harness, describe) in [
         (

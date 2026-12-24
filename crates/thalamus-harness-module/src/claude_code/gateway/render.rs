@@ -369,6 +369,36 @@ pub(super) fn set_output_cap(body: &[u8], max_tokens: u64) -> Result<Capped, Mal
     })
 }
 
+/// Put `temperature` in the request, in place of Claude Code's own. `None` when the request
+/// lets its model think: Anthropic then takes no temperature.
+pub(super) fn set_temperature(body: &[u8], temperature: f64) -> Result<Option<Vec<u8>>, Malformed> {
+    let top = scan::object(body, &scan::root(body)?)?;
+    if let Some(thinking) = scan::member(&top, "thinking") {
+        let written: Value =
+            serde_json::from_slice(&body[thinking.value.clone()]).unwrap_or(Value::Null);
+        if !matches!(written["type"].as_str(), None | Some("disabled")) {
+            return Ok(None);
+        }
+    }
+    let value = Value::from(temperature).to_string().into_bytes();
+    let mut edits = Edits::default();
+    match scan::member(&top, "temperature") {
+        Some(member) => edits.replace(member.value.clone(), value),
+        None => {
+            let close = scan::root(body)?.end - 1;
+            let mut member = if top.is_empty() {
+                Vec::new()
+            } else {
+                b",".to_vec()
+            };
+            member.extend_from_slice(b"\"temperature\":");
+            member.extend(value);
+            edits.replace(close..close, member);
+        }
+    }
+    Ok(Some(edits.apply(body)?))
+}
+
 pub(super) struct Capped {
     pub body: Vec<u8>,
     pub thinking: Option<(u64, u64)>,

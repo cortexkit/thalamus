@@ -2100,6 +2100,9 @@ impl Endpoint {
         if limits["output_exact"] == true {
             surface["limits"]["output_exact"] = json!(true);
         }
+        if limits["temperature"].is_number() {
+            surface["limits"]["temperature"] = limits["temperature"].clone();
+        }
         Ok(None)
     }
 }

@@ -13,6 +13,7 @@ const CHECKPOINT: &str =
 struct Allowed {
     /// The output limit answered to each question in turn; the last one stays.
     output: Mutex<VecDeque<Result<Option<u64>, String>>>,
+    temperature: Option<f64>,
     tools: Option<Result<Option<Vec<String>>, String>>,
     services: Mutex<Option<Arc<Services>>>,
 }
@@ -28,6 +29,10 @@ impl Compaction for Allowed {
             return output.pop_front().unwrap();
         }
         output.front().cloned().unwrap_or(Ok(None))
+    }
+
+    async fn temperature(&self, _: &Session) -> Result<Option<f64>, String> {
+        Ok(self.temperature)
     }
 
     async fn only_tools(&self, _: &Session) -> Result<Option<Vec<String>>, String> {
@@ -128,6 +133,31 @@ async fn a_planner_request_goes_out_with_the_lowest_output_limit() {
         let (status, _) = fixture.generate(request(prompt, system)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(sent(&fixture), [request(prompt, system)]);
+    }
+}
+
+/// The run's temperature goes into its own requests, and not into those that the agent makes
+/// for itself.
+#[tokio::test]
+async fn a_planner_request_goes_out_with_the_runs_temperature() {
+    let warm = |temperature| Allowed {
+        temperature,
+        ..Allowed::default()
+    };
+    for (temperature, prompt, system, expected) in [
+        (None, "Go.", "A plan.", None),
+        (Some(0.2), "Go.", "A plan.", Some(0.2)),
+        (Some(0.2), "Go.", TITLE, None),
+        (Some(0.2), CHECKPOINT, "A plan.", None),
+    ] {
+        let fixture = fixture(vec![success()], warm(temperature)).await;
+        let (status, _) = fixture.generate(request(prompt, system)).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut body = request(prompt, system);
+        if let Some(expected) = expected {
+            body["generationConfig"]["temperature"] = json!(expected);
+        }
+        assert_eq!(sent(&fixture), [body], "{temperature:?} {prompt}");
     }
 }
 

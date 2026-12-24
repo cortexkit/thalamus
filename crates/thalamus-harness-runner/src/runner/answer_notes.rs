@@ -85,7 +85,7 @@ impl Runner {
             &self.delivery_describe(&session.harness),
             boundary,
             self.now(),
-            self.waiting_join_tier(session_ref, &session.lineage, sends)?,
+            self.waiting_join_terms(session_ref, &session.lineage, sends)?,
         )
         .into_iter()
         .filter(|(_, mode)| *mode == Mode::ToolResult)
@@ -143,7 +143,7 @@ impl Runner {
         let mut given = Vec::new();
         for index in waiting {
             let send = &mut sends[index];
-            if !super::service_tier::may_join(send.requested_tier, run.requested_tier) {
+            if !super::temperature::Terms::of(run).admit(send) {
                 continue;
             }
             let (Some(text), Some(ordered)) = (&send.prompt, &mut send.ordered) else {
