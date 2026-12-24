@@ -601,6 +601,9 @@ fn a_model_missing_from_the_base_gets_a_complete_row_and_a_listed_one_keeps_its_
         "model.release_date":"2026-12-21", "capability.attachment":true,
         "capability.temperature":false, "capability.tool_call":true,
         "capability.output_modalities":["text"], "model.status":null,
+        "wire.family":"openai.responses",
+        "wire.npm":{"value":"@ai-sdk/openai", "from":"model"},
+        "wire.api":{"value":"https://api.example.com/v1", "from":"provider"},
     });
     for id in ["openai/gpt-example", "openai/gpt-example-mini"] {
         let row = snapshot.ordinary.models.get_mut(id).unwrap();
@@ -610,7 +613,11 @@ fn a_model_missing_from_the_base_gets_a_complete_row_and_a_listed_one_keeps_its_
     }
     // Fusiform answers only the facts it is asked for.
     let asked = super::refresh::tests_args();
-    for (fact, _) in NEW_MODEL_FACTS {
+    for fact in NEW_MODEL_FACTS
+        .iter()
+        .map(|(fact, _)| fact)
+        .chain(WIRE_FACTS)
+    {
         let asked = asked["fact_prefixes"].as_array().unwrap();
         assert!(asked.contains(&json!(fact)), "{fact}");
     }
@@ -622,13 +629,33 @@ fn a_model_missing_from_the_base_gets_a_complete_row_and_a_listed_one_keeps_its_
     assert_eq!(new["temperature"], false);
     assert_eq!(new["tool_call"], true);
     assert_eq!(new["modalities"]["output"], json!(["text"]));
+    assert_eq!(
+        new["provider"],
+        json!({"npm":"@ai-sdk/openai", "api":"https://api.example.com/v1"})
+    );
     let listed = &rendered["openai"]["models"]["gpt-example"];
-    for key in ["release_date", "attachment", "temperature", "tool_call"] {
+    for key in [
+        "release_date",
+        "attachment",
+        "temperature",
+        "tool_call",
+        "provider",
+    ] {
         assert_eq!(
             listed.get(key),
             base["openai"]["models"]["gpt-example"].get(key),
             "{key}"
         );
+    }
+    // Neither an unverified kind of request nor one that isn't a chat's is offered.
+    for family in [None, Some("openai.images")] {
+        let row = snapshot.ordinary.models.get_mut("openai/gpt-example-mini");
+        let row = row.unwrap();
+        row.remove("wire.family");
+        row.extend(family.map(|family| ("wire.family".to_owned(), json!(family))));
+        let rendered = snapshot.render_models(base.clone()).unwrap();
+        let left_out = &rendered["openai"]["models"]["gpt-example-mini"];
+        assert!(left_out.get("release_date").is_none(), "{family:?}");
     }
 }
 

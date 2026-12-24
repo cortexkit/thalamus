@@ -149,6 +149,37 @@ const NEW_MODEL_FACTS: &[(&str, &str)] = &[
     ("capability.output_modalities", "modalities.output"),
 ];
 
+/// How a request for the model goes out, which a provider can settle per model: the kind of
+/// request, OpenCode's name for it, and the address.
+const WIRE_FAMILY: &str = "wire.family";
+const WIRE_NPM: &str = "wire.npm";
+const WIRE_API: &str = "wire.api";
+const WIRE_FACTS: &[&str] = &[WIRE_FAMILY, WIRE_NPM, WIRE_API];
+
+/// The kinds of request a chat can go out as.
+const CHAT_FAMILIES: &[&str] = &[
+    "openai.responses",
+    "openai.chat_completions",
+    "anthropic.messages",
+    "google.generate_content",
+];
+
+/// OpenCode's `provider` member for the model of `row`. `None` when the catalog hasn't verified
+/// how its requests go out, or they aren't a chat's.
+fn wire(row: &Row) -> Option<Value> {
+    let fact = |key| {
+        let fact = row.get(key)?;
+        fact.get("value").unwrap_or(fact).as_str()
+    };
+    CHAT_FAMILIES.contains(&fact(WIRE_FAMILY)?).then(|| {
+        let members = [("npm", fact(WIRE_NPM)), ("api", fact(WIRE_API))];
+        members
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_owned(), Value::from(value?))))
+            .collect()
+    })
+}
+
 type Row = BTreeMap<String, Value>;
 type Planes = BTreeMap<(String, String), BTreeSet<String>>;
 
@@ -369,7 +400,10 @@ impl Snapshot {
                     model.insert(key, value);
                 }
             }
-            if !listed {
+            // Without its kind of request a new model's row stays incomplete, and OpenCode
+            // leaves it out instead of sending requests the provider refuses.
+            if let Some(wire) = wire(row).filter(|_| !listed) {
+                model.insert("provider".into(), wire);
                 for (fact, key) in NEW_MODEL_FACTS {
                     if let Some(value) = row.get(*fact).filter(|value| !value.is_null()) {
                         put(model, key, value.clone());
